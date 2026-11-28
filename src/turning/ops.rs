@@ -335,6 +335,11 @@ pub enum TurnOperation {
     /// Outside roughing in axial passes (G71 type I): each pass at a radius
     /// `depth_of_cut_mm` below the last, from beyond the stock end toward the
     /// chuck until the part (plus `allowance_mm`) is reached, then retract.
+    /// Behind a front larger than what follows (#450, type II), a pass goes
+    /// on at feed along the profile over the front and down to its level,
+    /// then along it, where the insert can follow the front down (where
+    /// not, a wall facing the chuck among others, the pass stops at the
+    /// front and what lies behind is left).
     Rough {
         id: String,
         tool: String,
@@ -721,8 +726,9 @@ pub struct TurnReport {
     /// The z ranges of the part's profile a roughing or finishing operation
     /// did not turn, because the jaws hold the work there or its own bounds
     /// end before them (#418), or, for roughing, because they lie below a
-    /// front larger than them that stops every pass before it gets there
-    /// (#447): left for another operation or chucking, not a failure.
+    /// front larger than them that no pass goes over (#447; #450: the
+    /// tool cannot follow its far side down, a wall facing the chuck among
+    /// others): left for another operation or chucking, not a failure.
     /// Ascending; ranges that meet are joined. Reported with a grip or
     /// bounds only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2364,6 +2370,212 @@ fn first_reach(points: &[[f64; 2]], v: f64, inner: bool) -> Option<f64> {
     best
 }
 
+/// How steeply an outside tool's nose centre can follow a profile toward
+/// the chuck (#450), radians from the axis: `down` where the profile falls
+/// toward the chuck, else where it rises. Derived from the insert as the
+/// move checks model it (its outline and its body's image on the centre
+/// plane, relative to the nose centre): the nose, a nose radius from the
+/// profile's offset, is the insert's lowest point across the profile up to
+/// that angle, so no other part of it reaches below the nose's offset.
+/// Falling, the side that limits it is the one trailing the nose (an ISO
+/// insert's trailing edge: 180 degrees less the approach and included
+/// angles); rising, the one leading it. At most 90 degrees: a single-valued
+/// profile is never steeper.
+fn follow_limit(tool: &ToolGeom, down: bool) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let rn = tool.rn;
+    // The nose's own vertices: its circumscribed polygon (`tool::circumscribed`,
+    // steps of at most 2 degrees), as `cutting_face` takes them.
+    let nose = rn / 1f64.to_radians().cos() * (1. + 1e-9) + 1e-12;
+    let points = tool
+        .insert
+        .iter()
+        .flatten()
+        .copied()
+        .chain(tool.insert_body.iter().flatten().map(|p| [p[0], p[1]]));
+    let mut limit = FRAC_PI_2;
+    for x in points {
+        let rho = x[0].hypot(x[1]);
+        if rho <= nose {
+            continue;
+        }
+        // Across a profile at angle t, the insert reaches past the nose's
+        // offset at x where x's angle lies within acos(rn / rho) of the
+        // direction into the profile: t from the axis, falling (that
+        // direction turned from straight down toward +z), or rising.
+        let half = (rn / rho).acos();
+        let phi = x[1].atan2(x[0]);
+        let centre = if down {
+            phi + FRAC_PI_2
+        } else {
+            -(phi + FRAC_PI_2)
+        };
+        for k in [-1., 0., 1.] {
+            let (lo, hi) = (centre + k * TAU - half, centre + k * TAU + half);
+            if lo < 0. && hi > 0. {
+                return 0.;
+            }
+            if lo >= 0. {
+                limit = limit.min(lo);
+            }
+        }
+    }
+    limit
+}
+
+/// What a roughing pass does behind where its axial cut is stopped (#450).
+#[derive(Default)]
+struct Behind {
+    /// The nose centre's feed moves after the stop: along the path over the
+    /// rise that stopped the pass and down it to the pass's level, along the
+    /// level until the path rises above it again (then over that rise the
+    /// same way), to the window's end. Empty: the pass ends at its stop.
+    moves: Vec<[f64; 2]>,
+    /// The highest point of the rise the pass ended at without going over
+    /// it: no pass at or below its level gets behind it.
+    blocked: Option<[f64; 2]>,
+}
+
+/// Behind a larger front: a stock removal cycle of type II (#450). A pass
+/// at radius `v` stopped where the nose-centre path `points` (front to
+/// back, z falling) rises above it goes on along the path, over the rise
+/// and down its far side to `v`, a feed move along the profile, then along
+/// `v` toward the chuck until the path rises above `v` again (gone over the
+/// same way) or the window ends at `z_end`. "After each pass along the Z
+/// axis, the tool will follow the path defined by PQ" (Haas Lathe
+/// Programming Manual, Haas Factory Outlet, rev. 12/2024, "G71 O.D./I.D.
+/// Stock Removal Cycle", Type II, p. 32), the profile not being monotonic
+/// in X there.
+///
+/// A rise is gone over only where the tool can follow all of it, from where
+/// the pass meets it down to the pass's level: no stretch of it steeper
+/// than `limits` (falling and rising, from `follow_limit`), which a wall
+/// facing the chuck (straight down, as behind a collar) always is. Where it
+/// cannot, the pass ends at the rise, as type I passes do, and the rise's
+/// highest point is returned as `blocked`: what lies behind it below its
+/// top is left (for a sharper insert, a groove or the part's other
+/// chucking), as it always was. Planning the pass down it would cut into
+/// the part. The first rise is `blocked` too when the path stands above the
+/// pass where it starts (the first point), or ends above it.
+///
+/// Where the window ends on a rise, the rise is followed only as far as it
+/// falls: one that only climbs to the window's end (a profile not getting
+/// smaller toward the chuck) is left to type I.
+fn behind_stop(points: &[[f64; 2]], v: f64, z_end: f64, [fall, climb]: [f64; 2]) -> Behind {
+    let beyond = |p: [f64; 2]| p[1] - v > 1e-9;
+    // Where a segment leaving the level (from `on`, not beyond it, to
+    // `off`) meets it: `first_reach`'s rule.
+    let level_at = |on: [f64; 2], off: [f64; 2]| {
+        if on[1] < v {
+            [on[0] + (v - on[1]) / (off[1] - on[1]) * (off[0] - on[0]), v]
+        } else {
+            [on[0], v]
+        }
+    };
+    let highest = |stretch: &[[f64; 2]]| {
+        stretch
+            .iter()
+            .copied()
+            .reduce(|a, p| if p[1] > a[1] { p } else { a })
+    };
+    // A stretch the tool follows: toward the chuck, falling no steeper than
+    // `fall` and rising no steeper than `climb` (radians from the axis).
+    let follows = |p: [f64; 2], q: [f64; 2]| {
+        let (du, dv) = (p[0] - q[0], q[1] - p[1]);
+        if du < -1e-9 {
+            return false;
+        }
+        if dv < 0. {
+            (-dv).atan2(du) <= fall + 1e-9
+        } else {
+            dv.atan2(du) <= climb + 1e-9
+        }
+    };
+    let n = points.len();
+    let Some(first) = points.iter().position(|&p| beyond(p)) else {
+        return Behind::default();
+    };
+    if first == 0 {
+        let rise: Vec<_> = points.iter().copied().take_while(|&p| beyond(p)).collect();
+        return Behind {
+            moves: vec![],
+            blocked: highest(&rise),
+        };
+    }
+    let mut moves = vec![];
+    let mut k = first;
+    let mut at = level_at(points[k - 1], points[k]);
+    loop {
+        if at[0] <= z_end {
+            return Behind {
+                moves,
+                blocked: None,
+            };
+        }
+        // The rise: `points[k..j]` beyond the level, `j` the first after
+        // them that is not (or the path's end).
+        let j = (k..n).find(|&m| !beyond(points[m])).unwrap_or(n);
+        let mut rise = vec![at];
+        let mut window_end = false;
+        for m in k..=j.min(n - 1) {
+            let (p, q) = (points[m - 1], points[m]);
+            let q = if m == j { level_at(q, p) } else { q };
+            if q[0] < z_end {
+                rise.push(chucking::cut(p, q, z_end));
+                window_end = true;
+                break;
+            }
+            rise.push(q);
+        }
+        if j == n && !window_end {
+            // The path ends above the level: no descent to follow.
+            return Behind {
+                moves,
+                blocked: highest(&rise),
+            };
+        }
+        if window_end {
+            match rise.windows(2).rposition(|w| w[1][1] < w[0][1] - 1e-9) {
+                Some(last) => rise.truncate(last + 2),
+                None => {
+                    return Behind {
+                        moves,
+                        blocked: None,
+                    };
+                }
+            }
+        }
+        if !rise.windows(2).all(|w| follows(w[0], w[1])) {
+            return Behind {
+                moves,
+                blocked: highest(&rise),
+            };
+        }
+        moves.extend_from_slice(&rise[1..]);
+        if window_end {
+            return Behind {
+                moves,
+                blocked: None,
+            };
+        }
+        // Along the level to where the path rises above it again.
+        match (j + 1..n).find(|&m| beyond(points[m])) {
+            Some(m) if level_at(points[m - 1], points[m])[0] > z_end => {
+                at = level_at(points[m - 1], points[m]);
+                moves.push(at);
+                k = m;
+            }
+            _ => {
+                moves.push([z_end, v]);
+                return Behind {
+                    moves,
+                    blocked: None,
+                };
+            }
+        }
+    }
+}
+
 /// The refusal of a roughing pass behind a front bound that cannot be
 /// reached (#427): the move kernel refused the rapid down to the pass at
 /// `v` (the nose centre's radius), a clearance in front of the bound `hi`
@@ -2997,24 +3209,6 @@ impl<'a> TurnSession<'a> {
                         .map_or(z_end, |u| u.max(z_end))
                 };
                 let z_top = window.hi.map_or(z_hi, |hi| hi.min(z_hi));
-                // Left for another operation or chucking (bounded only):
-                // the profile outside the window and what in it lies below
-                // a front larger than it (in front of the window's front
-                // end, the front bound or the part's front face, where the
-                // passes start), which no pass reaches (#447).
-                report.left_for_another_setup_z_mm = if window.bounded {
-                    let mut left = window.left.clone();
-                    left.extend(chucking::behind_front(
-                        &points,
-                        [z_end, z_top],
-                        begin,
-                        tol,
-                        job.part.z_range(),
-                    ));
-                    chucking::joined(left)
-                } else {
-                    window.left.clone()
-                };
                 // The front face's offset is not a diameter to rough to.
                 let lowest = if window.bounded {
                     // Cut at the window's ends: a diameter or taper crossing
@@ -3037,12 +3231,32 @@ impl<'a> TurnSession<'a> {
                         "{id}: no part of the profile lies between z {z_end} and z {z_top}, where this operation turns"
                     ));
                 }
+                // Behind a front larger than what follows (#450): how
+                // steeply the tool follows the profile down and up.
+                let limits = [follow_limit(&geom, true), follow_limit(&geom, false)];
+                // The tops of the rises no pass gets over (for the report).
+                let mut blocked: Vec<[f64; 2]> = vec![];
                 let mut first = true;
                 for v_pass in
                     pass_levels(&points, [z_end, z_top], top + rn, lowest, *depth_of_cut_mm)
                 {
                     let stop = reach(v_pass);
-                    if stop < enter - tol {
+                    // Type II (#450): behind the rise that stops the axial
+                    // cut, along the profile over it and down to the pass.
+                    // On the one piece of path the pass meets; it goes on
+                    // only from a stop behind where it starts.
+                    let mut behind = match ahead.as_slice() {
+                        [piece] => behind_stop(piece, v_pass, z_end, limits),
+                        _ => Behind::default(),
+                    };
+                    let goes_on = stop < begin - tol;
+                    if !goes_on {
+                        behind.moves.clear();
+                    }
+                    blocked.extend(behind.blocked);
+                    // How far toward the chuck the pass gets.
+                    let deepest = behind.moves.iter().map(|p| p[0]).fold(stop, f64::min);
+                    if deepest < enter - tol {
                         let descent = if first {
                             first = false;
                             approach(&mut *planner, &mut report, [begin, v_pass])
@@ -3095,14 +3309,31 @@ impl<'a> TurnSession<'a> {
                             feed,
                             &mut report,
                         )?;
+                        for &to in &behind.moves {
+                            planner.emit(&geom, &id, to, MoveKind::Cut, feed, &mut report)?;
+                        }
+                        let end = planner.position;
                         planner.emit(
                             &geom,
                             &id,
-                            [stop + retract_mm, v_pass + retract_mm],
+                            [end[0] + retract_mm, end[1] + retract_mm],
                             MoveKind::Retract,
                             feed,
                             &mut report,
                         )?;
+                        let pos = planner.position;
+                        if !behind.moves.is_empty() {
+                            // Behind the rise: out to the safe radius over it
+                            // before going back to where the passes start.
+                            planner.emit(
+                                &geom,
+                                &id,
+                                [pos[0], pos[1].max(safe_r)],
+                                MoveKind::Rapid,
+                                None,
+                                &mut report,
+                            )?;
+                        }
                         let pos = planner.position;
                         planner.emit(
                             &geom,
@@ -3114,6 +3345,24 @@ impl<'a> TurnSession<'a> {
                         )?;
                         report.passes += 1;
                     }
+                }
+                // Left for another operation or chucking (bounded only):
+                // the profile outside the window and, in it, what lies
+                // behind a rise no pass gets over (#447, #450), below its top.
+                if window.bounded {
+                    let mut left = window.left.clone();
+                    left.extend(blocked.iter().filter_map(|&peak| {
+                        chucking::behind_peak(
+                            &points,
+                            [z_end, z_top],
+                            peak,
+                            tol,
+                            job.part.z_range(),
+                        )
+                    }));
+                    report.left_for_another_setup_z_mm = chucking::joined(left);
+                } else {
+                    report.left_for_another_setup_z_mm = window.left.clone();
                 }
             }
             TurnOperation::Groove {

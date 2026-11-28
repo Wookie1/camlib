@@ -1167,7 +1167,13 @@ class TurnRough:
     is reached and retracts ``retract_mm`` at 45 degrees. Every diameter of
     the profile gets a pass at its own level, which ends where the profile
     leaves the diameter (a shoulder, or the start of a taper or fillet); a
-    taper is left in steps for the finishing pass.
+    taper is left in steps for the finishing pass. Behind a front larger
+    than what follows (a barrel tapered toward the chuck), a pass stopped by
+    the front goes on at feed along the profile, over the front and down to
+    its level, then along it (G71 type II), where the insert can follow the
+    front down (its trailing side: 180 degrees less the approach and
+    included angles). A steeper far side, a wall facing the chuck (behind a
+    collar) among others, is not gone over: what lies behind it is left.
 
     ``z_from_mm``, ``z_to_mm``: the stretch of the profile this operation
     turns (its nose centre works between them; either may be left out). The
@@ -1179,8 +1185,8 @@ class TurnRough:
     the profile, in front of ``z_from_mm`` too, blocks it, and one blocked
     before it enters the window is not cut. The rest of the profile is left
     for another operation or chucking, and the operation's report lists it
-    (``left_for_another_setup_z_mm``), with, behind a front larger than what
-    follows, the window's profile below that front."""
+    (``left_for_another_setup_z_mm``), with, behind a front no pass goes
+    over, the window's profile below that front."""
 
     id: str
     tool: str

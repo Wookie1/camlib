@@ -237,7 +237,7 @@ pub(super) fn window(
 }
 
 /// The point of the segment p-q at u = `at` (which lies between their u).
-fn cut(p: [f64; 2], q: [f64; 2], at: f64) -> [f64; 2] {
+pub(super) fn cut(p: [f64; 2], q: [f64; 2], at: f64) -> [f64; 2] {
     [at, p[1] + (at - p[0]) / (q[0] - p[0]) * (q[1] - p[1])]
 }
 
@@ -268,83 +268,52 @@ pub(super) fn clip(points: &[[f64; 2]], lo: f64, hi: f64) -> Vec<Vec<[f64; 2]>> 
     pieces
 }
 
-/// Behind a front larger than what follows (#447): the stretches of a
-/// roughing window `[lo, hi]` (`hi` its front end: the front bound, or the
-/// part's front face) that no pass reaches down to the nose-centre path
-/// `points`.
+/// Behind a rise no roughing pass gets over (#447, #450): the stretch of
+/// a roughing window `[lo, hi]` behind the rise's highest point `peak`
+/// that no pass reaches down to the nose-centre path `points`.
 ///
-/// Every pass starts at `begin`, in front of `hi`, and runs
-/// toward the chuck until the path stands above it (`first_reach`), so no
-/// pass gets into the window below the path's highest point between `hi`
-/// and `begin`: the front. Where the window's path lies lower than the
-/// front, a stock removal cycle from the front leaves the material above it
-/// (its passes stop "before [they intersect] the programmed tool path":
-/// Haas Lathe Programming Manual, Haas Factory Outlet, rev. 12/2024, "G71
-/// O.D./I.D. Stock Removal Cycle", Type I details, p. 32). That stretch is
-/// left for another operation or chucking, like the profile outside the
-/// window.
+/// Passes at or below `peak` stop where they meet the rise (type I: "stopped
+/// before it intersects the programmed tool path", Haas Lathe Programming
+/// Manual, Haas Factory Outlet, rev. 12/2024, "G71 O.D./I.D. Stock Removal
+/// Cycle", Type I details, p. 32) and do not go on over it (a wall on its
+/// far side, see `ops::behind_stop`); passes above it run over it. So the
+/// material over the path behind it, as far as the path stays at or below
+/// the peak, is left for another operation or chucking, like the profile
+/// outside the window.
 ///
-/// Returned: each stretch of the window's path that is nowhere above the
-/// front by more than `tol` and somewhere lower than it by more than `tol`, within the part's
-/// z range `[z_lo, z_hi]`, ascending. A front only as high as the window's
-/// path leaves nothing.
-pub(super) fn behind_front(
+/// Returned: the stretch from the peak (or `hi`, behind it) toward the
+/// chuck while the path stays within `tol` of the peak or below it, if the
+/// path lies lower than the peak by more than `tol` somewhere in it, within
+/// the part's z range `[z_lo, z_hi]`. The tolerance: the planner's chain
+/// round an arc (its chords' corners) stands up to a fraction of it outside
+/// the arc, so the chain round a corner the peak lies on is as high as the
+/// peak within it.
+pub(super) fn behind_peak(
     points: &[[f64; 2]],
     [lo, hi]: [f64; 2],
-    begin: f64,
+    peak: [f64; 2],
     tol: f64,
     [z_lo, z_hi]: [f64; 2],
-) -> Vec<[f64; 2]> {
-    if hi >= begin {
-        return vec![];
+) -> Option<[f64; 2]> {
+    let level = peak[1] + tol;
+    let piece = clip(points, lo, hi.min(peak[0])).into_iter().next()?;
+    let start = piece[0];
+    if start[1] > level {
+        return None;
     }
-    let front = clip(points, hi, begin)
-        .iter()
-        .flatten()
-        .map(|p| p[1])
-        .fold(f64::NEG_INFINITY, f64::max);
-    if !front.is_finite() {
-        return vec![];
-    }
-    // Above the front only past it by more than the tolerance: the chain
-    // round an arc (its chords' corners, `chain`) stands up to a fraction
-    // of it outside the arc, so the window's chain round the corner the
-    // front ends on is as high as the front within it.
-    let level = front + tol;
-    // The z extent of each segment's stretch at or below the front, and
-    // whether it lies lower than the front by more than the tolerance.
-    let mut runs: Vec<([f64; 2], bool)> = vec![];
-    for piece in clip(points, lo, hi) {
-        for w in piece.windows(2) {
-            let (p, q) = (w[0], w[1]);
-            let at =
-                |a: [f64; 2], b: [f64; 2]| a[0] + (level - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
-            let (a, b) = match (p[1] <= level, q[1] <= level) {
-                (true, true) => (p[0], q[0]),
-                (true, false) => (p[0], at(p, q)),
-                (false, true) => (at(p, q), q[0]),
-                (false, false) => continue,
-            };
-            runs.push(([a.min(b), a.max(b)], p[1].min(q[1]) < front - tol));
+    let mut end = piece[piece.len() - 1][0];
+    let mut deep = false;
+    for w in piece.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        if q[1] > level {
+            end = p[0] + (level - p[1]) / (q[1] - p[1]) * (q[0] - p[0]);
+            deep |= p[1] < peak[1] - tol;
+            break;
         }
+        deep |= p[1].min(q[1]) < peak[1] - tol;
     }
-    runs.sort_by(|x, y| x.0[0].total_cmp(&y.0[0]));
-    let mut joined: Vec<([f64; 2], bool)> = vec![];
-    for (span, deep) in runs {
-        match joined.last_mut() {
-            Some((last, low)) if span[0] <= last[1] + SLIVER => {
-                last[1] = last[1].max(span[1]);
-                *low |= deep;
-            }
-            _ => joined.push((span, deep)),
-        }
-    }
-    joined
-        .into_iter()
-        .filter(|&(_, deep)| deep)
-        .map(|([a, b], _)| [a.max(z_lo), b.min(z_hi)])
-        .filter(|[a, b]| b - a > SLIVER)
-        .collect()
+    let range = [end.max(z_lo), start[0].min(z_hi)];
+    (deep && range[1] - range[0] > SLIVER).then_some(range)
 }
 
 /// z ranges, ascending, with those that overlap or meet joined.

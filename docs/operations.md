@@ -3218,7 +3218,8 @@ roughing setup its allowance.
 
 - `TurnFace(z_mm, stepdown_mm)`: passes across the axis down to `z_mm`.
 - `TurnRough(depth_of_cut_mm, allowance_mm, retract_mm)`: axial passes (G71
-  type I), each ending where the part plus allowance is reached, retracting
+  type I; type II behind a larger front, below), each ending where the part
+  plus allowance is reached, retracting
   at 45 degrees. Besides the depth-of-cut steps there is a pass at every
   diameter of the profile, so each one is left at the allowance (never up
   to a depth of cut more). A diameter's own pass runs along it and ends
@@ -3230,6 +3231,36 @@ roughing setup its allowance.
   allowances": Haas lathe, "G71 O.D./I.D. Stock Removal Cycle", Type I
   details, in Haas Lathe Programming Manual, Haas Factory Outlet, rev.
   12/2024, p. 32); `TurnFinish` takes the steps off.
+
+  Behind a front larger than what follows (a barrel tapered toward the
+  chuck, a hollow or a falling taper behind a collar), a pass stopped by
+  the front goes on as a stock removal cycle of type II does ("after each
+  pass along the Z axis, the tool will follow the path defined by PQ": the
+  same manual, Type II, p. 32): at feed along the part plus allowance and
+  the nose radius, over the front and down its far side to the pass's
+  level, then along that level toward the chuck until the profile rises
+  above it again (over which it goes the same way) or the operation's end.
+  It then retracts at 45 degrees and goes out to the safe radius before
+  returning to where the passes start. No rapid enters the material behind
+  the front, and each pass removes at most a depth of cut there: the stretch
+  above the previous pass was taken by that pass's own way down. Passes that
+  meet no such front (a profile that does not get smaller toward the chuck)
+  are planned exactly as before.
+
+  How steeply the tool follows the profile down comes from its insert as
+  declared (its outline and body on the centre plane): the side trailing
+  the nose must stay above the part (an ISO insert's trailing edge, at 180
+  degrees less the approach and included angles: 5 degrees for an 80 degree
+  insert on a 95 degree holder, 52 for a 35 degree one on 93); rising, the
+  side leading it. A pass goes over a front only where the tool can follow
+  all of it down to the pass. Where the far side is steeper (a chamfer or
+  a thread relief falling toward the chuck faster than the insert trails,
+  and always a wall facing the chuck, as behind a collar), no pass goes
+  over it: planning one would cut into the part. The passes stop at the
+  front as type I passes do, and what lies behind it below the front's top
+  is left, for a sharper insert (a finishing pass with a 35 degree one, a
+  second rough), a groove or the part's other chucking. With bounds or a
+  grip it is reported in `left_for_another_setup_z_mm`.
 - `TurnGroove(z_from_mm, z_to_mm, bottom_radius_mm, peck_mm=None,
   overlap_mm=0.2)`: plunges of a `GrooveInsert` tool across a groove that is
   in the profile (internal grooves with a `side="inner"` tool: in the
@@ -4017,13 +4048,15 @@ lathe `Setup` with its own program. Four declarations make the pair:
   Each pass runs from where it starts and stops where the nose-centre path
   stands above it, the path between `z_from_mm` and that start included: a
   pass that the profile in front of `z_from_mm` stops before it enters the
-  window removes nothing there and is not cut. Behind a front larger than
-  what follows (a collar's far shoulder at the bound, or a barrel tapered
-  toward the chuck), the window's profile lying below that front is
-  therefore not turned to its allowance; a bounded `TurnRough` (either
-  bound, or a grip) lists it in `left_for_another_setup_z_mm` with the rest
-  of the profile outside the window (ranges that meet are joined). Turn it
-  from the part's other end, or groove it.
+  window removes nothing there, unless it goes on over that profile into
+  the window along it (type II, see `TurnRough`): a barrel tapered toward
+  the chuck is roughed in a window behind its front face that way. Behind a
+  front the tool cannot follow down (a collar's far shoulder at the bound),
+  the window's profile lying below that front is not turned to its
+  allowance; a bounded `TurnRough` (either bound, or a grip) lists it in
+  `left_for_another_setup_z_mm` with the rest of the profile outside the
+  window (ranges that meet are joined). Turn it from the part's other end,
+  or groove it.
   The bar may be well over the largest diameter (45 mm for a 30 mm collar):
   roughing then leaves a wall at `z_to_mm`, each of its passes leaving it
   at 45 degrees as before, and the finishing pass feeds out along X up

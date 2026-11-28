@@ -21,7 +21,12 @@ fn cnmg() -> Value {
 /// An 80 degree insert (`edge` long, nose radius `nose`) on a 95 degree
 /// right-hand holder `width` square.
 fn rhombic(id: &str, edge: f64, nose: f64, width: f64) -> Value {
-    let insert = Insert::iso_turning(80., 95., edge, nose).unwrap();
+    rhombic_at(id, 80., 95., edge, nose, width)
+}
+
+/// An `included` degree insert on an `approach` degree right-hand holder.
+fn rhombic_at(id: &str, included: f64, approach: f64, edge: f64, nose: f64, width: f64) -> Value {
+    let insert = Insert::iso_turning(included, approach, edge, nose).unwrap();
     let holder = Holder::rectangle(&insert, nose, TurnSide::Outer, width, 100., 0.).unwrap();
     json!({
         "tool": {
@@ -1139,59 +1144,24 @@ fn replays(j: &TurningJob, plan: &TurnPlan) {
     assert_eq!(material["gouge"]["definite_cells"], 0, "{material}");
 }
 
-#[test]
-fn a_rough_behind_a_larger_front_cuts_no_pass_through_it_and_reports_what_it_leaves() {
-    // #447: the deepest pass inside the window (the nose centre at
-    // r(-10) + 0.3 + 0.4 = 14.3) lies below the front corner's own offset
-    // (14.7). It cannot enter the window without crossing the corner: from
-    // z_from_mm 0 or -1 alike it was cut from the clearance plane through
-    // the corner, 0.4 - 0.3 = 0.1 mm into the part.
-    for z_from in [0., -1.] {
-        let j = barrel(between(rough(), Some(z_from), Some(-10.)));
-        let plan = planned(&j).unwrap_or_else(|e| panic!("z_from {z_from}: {e}"));
-        // Its only pass level (one depth of cut under the bar would be
-        // below it already) is that deepest one, and it is not cut: the
-        // rough makes no cut, plunge or retract anywhere, only its rapids
-        // back to the initial position from in front of the stock (z 2).
-        let rough = motions(&plan, "rough");
-        assert!(
-            !rough.is_empty()
-                && rough
-                    .iter()
-                    .all(|m| m.kind == MoveKind::Rapid && line(m).iter().all(|p| p[1] >= 2.)),
-            "z_from {z_from}: {rough:?}"
-        );
-        assert_eq!(plan.reports[1].passes, 0);
-        replays(&j, &plan);
-        // The window's taper, behind a front larger than all of it, is
-        // left with the rest of the profile outside the window: here the
-        // whole profile, as one range.
-        assert_eq!(
-            plan.reports[1].left_for_another_setup_z_mm,
-            vec![[-75., 0.]],
-            "z_from {z_from}"
-        );
+/// How far the stock stands over the barrel (r = 14 + 0.04 z) between z0
+/// and z1, at most: each bin's outer bound less the part's largest radius
+/// over the bin (at its front end).
+fn over_barrel(stock: &TurnStock, z0: f64, z1: f64) -> f64 {
+    let mut worst = f64::NEG_INFINITY;
+    for (i, c) in stock.cells().iter().enumerate() {
+        let [a, b] = stock.bin(i);
+        if a >= z0 && b <= z1 {
+            worst = worst.max(c.outer.upper_mm - (14. + 0.04 * b));
+        }
     }
-    // Ending at -10 only (no front bound): the passes come in from in
-    // front of the stock as always and stop at the front face's offset, as
-    // without bounds. The window's taper lies below the front corner there
-    // too: reported with what lies behind z -10.
-    let j = barrel(between(rough(), None, Some(-10.)));
-    let plan = planned(&j).unwrap();
-    replays(&j, &plan);
-    assert_eq!(
-        plan.reports[1].left_for_another_setup_z_mm,
-        vec![[-75., 0.]]
-    );
+    assert!(worst.is_finite(), "no bins between z {z0} and z {z1}");
+    worst
 }
 
-#[test]
-fn the_unbounded_barrel_rough_plans_as_before() {
-    let j = barrel(rough());
-    let plan = planned(&j).unwrap();
-    replays(&j, &plan);
-    assert!(plan.reports[1].left_for_another_setup_z_mm.is_empty());
-    let moves: Vec<String> = motions(&plan, "rough")
+/// The rough's moves: kind, then the tool tip's radius and z from -> to.
+fn listed(plan: &TurnPlan, operation: &str) -> Vec<String> {
+    motions(plan, operation)
         .iter()
         .map(|m| {
             let [from, to] = line(m);
@@ -1200,26 +1170,170 @@ fn the_unbounded_barrel_rough_plans_as_before() {
                 m.kind, from[0], from[1], to[0], to[1]
             )
         })
-        .collect();
-    assert_eq!(moves, BARREL_ROUGH);
+        .collect()
 }
 
-/// The unbounded barrel rough's moves (kind, then the tool tip's radius
-/// and z from -> to), as planned before #447. Both passes (nose centre at
-/// 13.4 and 11.7, below the front corner's 14.7) stop where they meet the
-/// front face's offset, at z 0.7 (the tip at 0.3), as every pass stops
-/// where it meets the path.
-const BARREL_ROUGH: [&str; 12] = [
+#[test]
+fn the_barrel_is_roughed_behind_its_front_face() {
+    // #450: the passes below the front corner (nose centre 13.4 and 11.7)
+    // were stopped at the front face's offset and left the bar over the
+    // whole taper (up to 15 - 11 = 4 mm). Each now goes on along the
+    // profile, over the corner and down the taper to its level (a stock
+    // removal cycle of type II), then along its level to the chuck
+    // clearance.
+    let j = barrel(rough());
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    assert!(plan.reports[1].left_for_another_setup_z_mm.is_empty());
+    assert_eq!(plan.reports[1].passes, 2);
+    // At most the allowance plus one depth of cut over the taper; in fact
+    // the second pass follows the taper to its end, so the allowance (and
+    // the stock model's bin) is all that is left.
+    let over = over_barrel(&plan.stock, -75., 0.);
+    assert!(over <= 0.3 + 2. + 1e-6, "{over}");
+    assert!(over <= 0.3 + 0.04 * 0.25 + 1e-6, "{over}");
+    // Every pass starts as before: down at the clearance in front of the
+    // stock, cut to the front face's offset (z 0.7, the tip at 0.3).
+    let moves = listed(&plan, "rough");
+    assert_eq!(moves[..4], BARREL_ROUGH[..4]);
+    let ends = ends(&plan, "rough", MoveKind::Cut);
+    // ...then up the face, over the corner, down the taper to the pass
+    // (the nose centre at 13.4, where the taper's offset 14.7006 + 0.04 z
+    // is: z -32.514; the tip 0.4 lower and 0.4 toward the chuck) and along
+    // it to the chuck clearance (z -80, the tip at -80.4).
+    assert!(
+        ends.iter()
+            .any(|p| (p[0] - 13.).abs() < 1e-9 && (p[1] + 32.914).abs() < 0.01),
+        "{ends:?}"
+    );
+    assert!(
+        ends.iter()
+            .any(|p| (p[0] - 13.).abs() < 1e-9 && (p[1] + 80.4).abs() < 1e-9),
+        "{ends:?}"
+    );
+    // Its way down is at feed along the path, never a rapid into the
+    // stock: every rapid of the rough is in front of the stock, above the
+    // bar, or straight out from where a pass retracted (the move checks and
+    // the replay above refuse a rapid that touches the stock).
+    for m in motions(&plan, "rough") {
+        if m.kind == MoveKind::Rapid {
+            let [from, to] = line(m);
+            assert!(
+                [from, to].iter().all(|p| p[0] >= 15. || p[1] >= 2.)
+                    || (from[1] == to[1] && to[0] > from[0]),
+                "{m:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bounded_rough_behind_a_larger_front_goes_over_it_along_the_profile() {
+    // #447 left the window's taper (below the front corner's offset, 14.7)
+    // unturned and reported it; its one pass (the nose centre at
+    // r(-10) + 0.3 + 0.4 = 14.3) now goes over the corner and down the
+    // taper to the window's end (#450).
+    for (z_from, left) in [
+        (0., vec![[-75., -10.]]),
+        (-1., vec![[-75., -10.], [-1., 0.]]),
+    ] {
+        let j = barrel(between(rough(), Some(z_from), Some(-10.)));
+        let plan = planned(&j).unwrap_or_else(|e| panic!("z_from {z_from}: {e}"));
+        assert_eq!(plan.reports[1].passes, 1, "z_from {z_from}");
+        replays(&j, &plan);
+        let over = over_barrel(&plan.stock, -9.75, 0.);
+        assert!(over <= 0.3 + 2. + 1e-6, "z_from {z_from}: {over}");
+        assert_eq!(
+            plan.reports[1].left_for_another_setup_z_mm, left,
+            "z_from {z_from}"
+        );
+    }
+    // Ending at -10 only: the same, from in front of the stock.
+    let j = barrel(between(rough(), None, Some(-10.)));
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    assert!(over_barrel(&plan.stock, -9.75, 0.) <= 0.3 + 2. + 1e-6);
+    assert_eq!(
+        plan.reports[1].left_for_another_setup_z_mm,
+        vec![[-75., -10.]]
+    );
+}
+
+/// The barrel's job with another profile and tool.
+fn cone(profile: &[[f64; 3]], tool: Value, rough: Value) -> TurningJob {
+    let mut j = barrel(rough);
+    let tool: crate::turning::ops::TurnToolSetting = serde_json::from_value(tool).unwrap();
+    j.tools = vec![tool];
+    j.part = serde_json::from_value(json!({"points": profile})).unwrap();
+    j
+}
+
+#[test]
+fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs_it() {
+    // A cone falling 30 degrees toward the chuck behind its front face
+    // (r 14 to 11 over z 0 to -5.196), then a diameter. The 80 degree
+    // insert on its 95 degree holder trails the nose at 180 - 95 - 80 = 5
+    // degrees: it cannot follow that cone down, so no pass goes over the
+    // front (planning one would cut into the part). The passes stop at the
+    // front face as type I passes do, and what lies behind it is left:
+    // reported with bounds.
+    let profile = [
+        [0., 0., 0.],
+        [14., 0., 0.],
+        [11., -5.196, 0.],
+        [11., -60., 0.],
+    ];
+    let j = cone(&profile, rhombic("ccmt", 9.7, 0.4, 16.), rough());
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    let moves = listed(&plan, "rough");
+    assert_eq!(moves[..4], BARREL_ROUGH[..4]);
+    assert!(
+        ends(&plan, "rough", MoveKind::Cut)
+            .iter()
+            .all(|p| (p[1] - 0.3).abs() < 1e-9),
+        "{moves:?}"
+    );
+    let j = cone(
+        &profile,
+        rhombic("ccmt", 9.7, 0.4, 16.),
+        between(rough(), None, Some(-60.)),
+    );
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    assert_eq!(
+        plan.reports[1].left_for_another_setup_z_mm,
+        vec![[-60., 0.]]
+    );
+    // A 35 degree insert on a 93 degree holder trails at 52 degrees: the
+    // same cone is roughed down to its allowance plus one depth of cut.
+    let j = cone(
+        &profile,
+        rhombic_at("ccmt", 35., 93., 11., 0.4, 16.),
+        rough(),
+    );
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    for (i, c) in plan.stock.cells().iter().enumerate() {
+        let [a, b] = plan.stock.bin(i);
+        if a >= -60. && b <= 0. {
+            let part = if b >= -5.196 {
+                14. + 3. / 5.196 * b
+            } else {
+                11.
+            };
+            assert!(c.outer.upper_mm - part <= 2.3 + 1e-6, "z {a}..{b}: {c:?}");
+        }
+    }
+}
+
+/// The unbounded barrel rough's first moves (kind, then the tool tip's
+/// radius and z from -> to) before #450: the first pass (nose centre at
+/// 13.4, below the front corner's 14.7) stops where it meets the front
+/// face's offset, at z 0.7 (the tip at 0.3). The pass still starts so.
+const BARREL_ROUGH: [&str; 4] = [
     "Rapid -0.400000 2.000000 -> 17.000000 2.000000",
     "Rapid 17.000000 2.000000 -> 17.000000 3.600000",
     "Rapid 17.000000 3.600000 -> 13.000000 3.600000",
     "Cut 13.000000 3.600000 -> 13.000000 0.300000",
-    "Retract 13.000000 0.300000 -> 13.500000 0.800000",
-    "Rapid 13.500000 0.800000 -> 13.500000 3.600000",
-    "Rapid 13.500000 3.600000 -> 11.299441 3.600000",
-    "Cut 11.299441 3.600000 -> 11.299441 0.300000",
-    "Retract 11.299441 0.300000 -> 11.799441 0.800000",
-    "Rapid 11.799441 0.800000 -> 11.799441 3.600000",
-    "Rapid 11.799441 3.600000 -> 30.000000 3.600000",
-    "Rapid 30.000000 3.600000 -> 30.000000 20.000000",
 ];
