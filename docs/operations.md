@@ -2473,6 +2473,17 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   toward the scrap, on the left of travel; G42 with `reverse=True`), turned on
   over the straight lead-in and off over the straight lead-out, so the
   operator can trim the kerf at the controller.
+- **Kerf proof**: every kerf path, lead, link and pierce point is proven
+  clear of every part (a cylinder the kerf wide, the pierce clearance for a
+  pierce) before any motion is planned. A kerf path runs only half of
+  `boundary_tolerance_mm` from its part along its whole length, and a lead
+  ends tangent to it, so each piece of a move is decided by its distance to
+  every boundary segment of the part at once, not only by bisecting it to
+  that margin (#451): a full sheet of parts with many holes is decided. What
+  is not proven clear is refused, naming the part and loop, the move
+  (lead-in, lead-out, kerf path or pierce point), the part it meets and
+  where, what the proof found (a cut into it, a pass too close to separate,
+  or no decision within its work budget) and what to change.
 - **Controller kerf** (`compensation="control"`, #384): for controllers that
   apply the whole kerf themselves (plasma tables whose nesting software is
   set to "in control"). The program carries the part side of the kerf path,
