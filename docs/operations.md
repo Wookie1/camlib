@@ -3270,8 +3270,9 @@ roughing setup its allowance.
   over it: planning one would cut into the part. The passes stop at the
   front as type I passes do, and what lies behind it below the front's top
   is left, for a sharper insert (a finishing pass with a 35 degree one, a
-  second rough), a groove or the part's other chucking. With bounds or a
-  grip it is reported in `left_for_another_setup_z_mm`.
+  second rough), a groove or the part's other chucking. It is reported in
+  `left_for_another_tool_z_mm` (#458), not with the profile outside the
+  operation's stretch: another chucking does not reach a groove either.
 - `TurnGroove(z_from_mm, z_to_mm, bottom_radius_mm, peck_mm=None,
   overlap_mm=0.2)`: plunges of a `GrooveInsert` tool across a groove that is
   in the profile (internal grooves with a `side="inner"` tool: in the
@@ -3323,7 +3324,27 @@ roughing setup its allowance.
   represented endpoint, so rounding at their join does not introduce a tiny
   connecting move (#242). A feature too small for the nose is
   refused (a concave arc no larger than the nose radius plus allowance
-  included). Arcs of that path are planned as arcs and posted as one G2/G3
+  included). Where the insert cannot follow that path (#458), it is
+  bridged: where the path falls toward the chuck more steeply than the
+  insert trails its nose (180 degrees less the approach and included
+  angles for an ISO insert: 5 degrees for an 80 degree insert on a 95
+  degree holder, 32 for a 55 degree one on 93), or rises more steeply than
+  it leads, the nose centre leaves it along the line at that steepest
+  angle, from where the path first becomes too steep, and comes down on
+  it again where the path meets that line (the falling line from in front
+  and the rising one from behind meeting where they cross). The angles
+  are those `TurnRough` goes over a front with, derived from the insert
+  and its body as the move checks model them: across such a line the nose
+  is the insert's lowest point, so a nose centre on or above every such
+  line drawn from the path keeps the whole insert out of the part. The
+  bridge never passes below the path, and every move is still checked,
+  with no tolerance relaxed. A groove, an undercut or a wall facing the
+  chuck under a bridge is left: the report lists the profile's z ranges
+  under the bridges in `left_for_another_tool_z_mm` (ascending, joined),
+  for a sharper insert or a grooving tool; another chucking would not
+  reach them either, so they are not in `left_for_another_setup_z_mm`.
+  A path the insert follows wholly is planned exactly as before.
+  Arcs of that path are planned as arcs and posted as one G2/G3
   block each (G18): the profile's own arcs, offset by the nose radius (a
   fillet of radius R is followed at R - nose radius, a ball end or convex
   radius at R + nose radius), and the nose rolling round each sharp convex
@@ -3769,8 +3790,9 @@ roughing setup its allowance.
     sizes 12 and 25 each name two diameters and are refused (give an
     outline).
 - Checks on every move: the swept insert body against the part (a
-  tolerance of touching allowed), so a profile the insert's trailing edge
-  cannot follow is refused; drills and boring tools inside the `bore` on both sides of the
+  tolerance of touching allowed), so a move along a profile the insert's
+  trailing edge cannot follow is refused (roughing and finishing plan no
+  such move: they go over or bridge it, and report what they leave); drills and boring tools inside the `bore` on both sides of the
   axis; the holder (outline and bar, swept like the insert, in convex
   pieces when it is not convex) against the part, its bore and the stock
   left after the move; non-cutting insert segments that lead against the
@@ -4064,10 +4086,11 @@ lathe `Setup` with its own program. Four declarations make the pair:
   the chuck is roughed in a window behind its front face that way. Behind a
   front the tool cannot follow down (a collar's far shoulder at the bound),
   the window's profile lying below that front is not turned to its
-  allowance; a bounded `TurnRough` (either bound, or a grip) lists it in
-  `left_for_another_setup_z_mm` with the rest of the profile outside the
-  window (ranges that meet are joined). Turn it from the part's other end,
-  or groove it.
+  allowance; `TurnRough` lists it in `left_for_another_tool_z_mm`, apart
+  from the rest of the profile outside the window, which a bounded
+  operation (either bound, or a grip) lists in
+  `left_for_another_setup_z_mm` (in each, ranges that meet are joined).
+  Turn it from the part's other end, or groove it.
   The bar may be well over the largest diameter (45 mm for a 30 mm collar):
   roughing then leaves a wall at `z_to_mm`, each of its passes leaving it
   at 45 degrees as before, and the finishing pass feeds out along X up
@@ -4131,8 +4154,10 @@ second = camlib.Setup(
 ```
 
 Each setup is posted and released like any lathe setup (`job.post_nc`).
-Without `z_to_mm` the first finish would be refused where the insert's
-trailing edge cannot follow the collar's far shoulder; with it, that
+Without `z_to_mm` the first finish could not follow the collar's far
+shoulder down (the insert's trailing edge cannot): it would bridge it at
+the trailing edge's angle to the chuck clearance and report the profile
+under the bridge in `left_for_another_tool_z_mm` (#458). With it, that
 shoulder is the second chucking's, which turns it as a shoulder facing the
 tool.
 

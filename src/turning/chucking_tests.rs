@@ -530,15 +530,18 @@ fn ends(plan: &TurnPlan, operation: &str, kind: MoveKind) -> Vec<[f64; 2]> {
 #[test]
 fn roughing_and_finishing_turn_the_stretch_of_the_profile_they_are_given() {
     let held = |operations: Value| job(bar(), &A_SIDE, -44., Some([18., 16.]), operations);
-    // The whole profile as the target: the finish is refused at the
-    // collar's far shoulder, which the insert's trailing edge cannot follow.
-    let error = planned(&held(json!([face(), rough(), finish()])))
-        .err()
-        .unwrap();
-    assert!(
-        error.starts_with("finish: the insert would cut") && error.contains("into the part"),
-        "{error}"
-    );
+    // The whole profile as the target: the insert's trailing edge cannot
+    // follow the collar's far shoulder down. The finish was refused there
+    // (it cut into the part); since #458 it bridges the shoulder at the
+    // trailing edge's 5 degrees to the chuck clearance, and reports the
+    // profile under the bridge as left for another tool, apart from what
+    // the jaws hold.
+    let whole = held(json!([face(), rough(), finish()]));
+    let plan = planned(&whole).unwrap();
+    replays(&whole, &plan);
+    let report = &plan.reports[2];
+    assert_eq!(report.left_for_another_setup_z_mm, vec![[-60., -42.]]);
+    assert_eq!(report.left_for_another_tool_z_mm, vec![[-42., -40.]]);
     // Told to turn as far as that shoulder, both operations plan.
     let to_collar = json!([
         face(),
@@ -1053,8 +1056,9 @@ fn a_front_bound_at_a_larger_diameter_leaves_what_lies_below_it() {
     // front of the passes that would reach the 24 mm diameter, within the
     // clearance in front of the bound where the passes start (#447). Those
     // passes cannot enter the window without crossing the collar and are
-    // not cut; the ones above the collar are, and what lies below the
-    // collar is reported left with the rest of the profile in front.
+    // not cut; the ones above the collar are. What lies below the collar
+    // is reported left for another tool (#458: before, it was joined with
+    // the rest of the profile in front, left for another operation).
     let operations = json!([
         face(),
         between(rough(), None, Some(-40.)),
@@ -1072,7 +1076,11 @@ fn a_front_bound_at_a_larger_diameter_leaves_what_lies_below_it() {
     replays(&j, &plan);
     assert_eq!(
         plan.reports[2].left_for_another_setup_z_mm,
-        vec![[-60., 0.]]
+        vec![[-40., 0.]]
+    );
+    assert_eq!(
+        plan.reports[2].left_for_another_tool_z_mm,
+        vec![[-60., -40.]]
     );
 }
 
@@ -1275,8 +1283,8 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
     // insert on its 95 degree holder trails the nose at 180 - 95 - 80 = 5
     // degrees: it cannot follow that cone down, so no pass goes over the
     // front (planning one would cut into the part). The passes stop at the
-    // front face as type I passes do, and what lies behind it is left:
-    // reported with bounds.
+    // front face as type I passes do, and what lies behind it is left for
+    // another tool: reported, with bounds or without (#458).
     let profile = [
         [0., 0., 0.],
         [14., 0., 0.],
@@ -1294,6 +1302,7 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
             .all(|p| (p[1] - 0.3).abs() < 1e-9),
         "{moves:?}"
     );
+    assert_eq!(plan.reports[1].left_for_another_tool_z_mm, vec![[-60., 0.]]);
     let j = cone(
         &profile,
         rhombic("ccmt", 9.7, 0.4, 16.),
@@ -1301,10 +1310,10 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
     );
     let plan = planned(&j).unwrap();
     replays(&j, &plan);
-    assert_eq!(
-        plan.reports[1].left_for_another_setup_z_mm,
-        vec![[-60., 0.]]
-    );
+    // Left for another tool (#458), not another chucking: the window is
+    // the whole profile.
+    assert!(plan.reports[1].left_for_another_setup_z_mm.is_empty());
+    assert_eq!(plan.reports[1].left_for_another_tool_z_mm, vec![[-60., 0.]]);
     // A 35 degree insert on a 93 degree holder trails at 52 degrees: the
     // same cone is roughed down to its allowance plus one depth of cut.
     let j = cone(
@@ -1336,4 +1345,185 @@ const BARREL_ROUGH: [&str; 4] = [
     "Rapid 17.000000 2.000000 -> 17.000000 3.600000",
     "Rapid 17.000000 3.600000 -> 13.000000 3.600000",
     "Cut 13.000000 3.600000 -> 13.000000 0.300000",
+];
+
+/// The barrel with a round groove (#458): a circle of radius 1 about r 13,
+/// z -35 cut out of it, between where the circle meets the taper.
+fn grooved_barrel() -> Vec<[f64; 3]> {
+    // Where r = 14 + 0.04 z meets the circle: w = z + 35 solves
+    // w^2 + (0.04 w - 0.4)^2 = 1.
+    let (a, b, c) = (1. + 0.04f64.powi(2), -2. * 0.04 * 0.4, 0.4f64.powi(2) - 1.);
+    let root = (b * b - 4. * a * c).sqrt();
+    let front = -35. + (-b + root) / (2. * a);
+    let back = -35. + (-b - root) / (2. * a);
+    let r = |z: f64| 14. + 0.04 * z;
+    // Clockwise (in (z, r)) under the circle's centre, from the front edge
+    // to the back one.
+    let angle = |z: f64| (r(z) - 13.).atan2(z + 35.);
+    let sweep = angle(back) - angle(front);
+    vec![
+        [0., 0., 0.],
+        [14., 0., 0.],
+        [r(front), front, (sweep / 4.).tan()],
+        [r(back), back, 0.],
+        [11., -75., 0.],
+    ]
+}
+
+/// The barrel's bar and chuck with `profile`, faced, roughed and finished
+/// by `tool` (its id "t").
+fn turned_with(profile: &[[f64; 3]], tool: Value) -> TurningJob {
+    let bar = json!({
+        "version": 1, "units": "mm", "z_min_mm": -92.0, "z_max_mm": 2.0,
+        "outer_radius_mm": 15.0, "cell_mm": 0.25, "max_cells": 10000,
+    });
+    let mut operations = vec![face(), rough(), finish()];
+    for op in &mut operations {
+        op["tool"] = json!("t");
+    }
+    job_with(tool, bar, profile, -82., None, json!(operations))
+}
+
+/// CCMT 09T304 (80 degrees, 9.7 mm edge, 0.4 mm nose) in an SCLCR holder
+/// (95 degrees).
+fn sclcr() -> Value {
+    rhombic_at("t", 80., 95., 9.7, 0.4, 16.)
+}
+
+/// DCMT 11T304 (55 degrees, 11.6 mm edge, 0.4 mm nose) in an SDJCR holder
+/// (93 degrees).
+fn sdjcr() -> Value {
+    rhombic_at("t", 55., 93., 11.6, 0.4, 16.)
+}
+
+#[test]
+fn a_groove_the_insert_cannot_follow_is_bridged_and_left_for_another_tool() {
+    let profile = grooved_barrel();
+    let segments = crate::turning::profile::TurnProfile {
+        points: profile.clone(),
+    }
+    .segments()
+    .unwrap();
+    let crate::turning::profile::Seg::Arc { c, .. } = segments[2] else {
+        panic!("{segments:?}");
+    };
+    assert!(
+        (c[0] + 35.).abs() < 1e-9 && (c[1] - 13.).abs() < 1e-9,
+        "{c:?}"
+    );
+    let [front, back] = [profile[2][1], profile[3][1]];
+    let mut left = vec![];
+    for tool in [sclcr(), sdjcr()] {
+        let j = turned_with(&profile, tool);
+        // #458: the finish followed the whole nose-centre offset, down into
+        // the groove where the insert cannot follow, and was refused.
+        let plan = planned(&j).unwrap();
+        replays(&j, &plan);
+        let report = &plan.reports[2];
+        assert_eq!(report.id, "finish");
+        // Nothing is left for another chucking; the groove is left for
+        // another tool: from its front edge, where the bridge leaves the
+        // profile, to where the bridge comes down on it again.
+        assert!(report.left_for_another_setup_z_mm.is_empty());
+        let groove = report.left_for_another_tool_z_mm.clone();
+        assert_eq!(groove.len(), 1, "{groove:?}");
+        let [lo, hi] = groove[0];
+        assert!((hi - front).abs() < 1e-9, "{groove:?}");
+        assert!(lo > back - 1. && lo < front, "{groove:?}");
+        // The rest of the taper is finished: in front of the groove and
+        // behind it, the bar stands over the part by no more than the
+        // taper's rise over one stock bin.
+        let over = |z0: f64, z1: f64| over_barrel(&plan.stock, z0, z1);
+        assert!(
+            over(front + 0.5, -0.5) <= 0.04 * 0.25 + 2e-3,
+            "{}",
+            over(front + 0.5, -0.5)
+        );
+        assert!(
+            over(-74.5, back - 1.5) <= 0.04 * 0.25 + 2e-3,
+            "{}",
+            over(-74.5, back - 1.5)
+        );
+        left.push([lo, hi]);
+    }
+    // The sharper insert leaves no more of the groove than the CCMT.
+    assert!(
+        left[1][0] >= left[0][0] && left[1][1] <= left[0][1],
+        "{left:?}"
+    );
+}
+
+/// FNV-1a of an operation's motions as their exact debug text, and how
+/// many there are: a plan's fingerprint.
+fn fingerprint(plan: &TurnPlan) -> (usize, u64) {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut n = 0;
+    for event in &plan.events {
+        if let Event::Motion { motion } = event {
+            n += 1;
+            for byte in format!("{} {:?} {:?}", motion.operation, motion.kind, motion.curve).bytes()
+            {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    (n, hash)
+}
+
+#[test]
+fn a_profile_the_insert_follows_wholly_is_planned_as_before() {
+    // #458 only changes a path the insert cannot follow: these plans'
+    // moves are, bit for bit, what they were before it.
+    let cases = [
+        ("barrel sclcr", turned_with(&BARREL, sclcr())),
+        ("barrel sdjcr", turned_with(&BARREL, sdjcr())),
+        (
+            "long cnmg",
+            job(bar(), &LONG, -70., None, json!([face(), rough(), finish()])),
+        ),
+        (
+            "a side to the collar",
+            job(
+                bar(),
+                &A_SIDE,
+                -44.,
+                Some([18., 16.]),
+                json!([
+                    face(),
+                    between(rough(), None, Some(-40.)),
+                    between(finish(), None, Some(-40.))
+                ]),
+            ),
+        ),
+    ];
+    let mut got = vec![];
+    for (name, j) in &cases {
+        let plan = planned(j).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            plan.reports
+                .iter()
+                .all(|r| r.left_for_another_tool_z_mm.is_empty()),
+            "{name}"
+        );
+        got.push((*name, fingerprint(&plan)));
+    }
+    // The fingerprints hash the moves' f64 bits, recorded on Linux x86-64
+    // before #458. Other platforms' maths libraries may round the
+    // planner's trigonometry differently in the last bits (Windows gives
+    // other values), so the recorded values are held there only.
+    // Everywhere, a path the
+    // insert follows wholly is returned by `finish_reach` as the very
+    // segments it was given (its early return), and nothing is left.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(got, AS_BEFORE);
+    }
+}
+
+/// The fingerprints of the plans above, from before #458.
+const AS_BEFORE: [(&str, (usize, u64)); 4] = [
+    ("barrel sclcr", (98, 5128824428424117692)),
+    ("barrel sdjcr", (98, 5128824428424117692)),
+    ("long cnmg", (38, 8449726938701209623)),
+    ("a side to the collar", (38, 11280587137284529687)),
 ];

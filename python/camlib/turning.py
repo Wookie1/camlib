@@ -1185,8 +1185,10 @@ class TurnRough:
     the profile, in front of ``z_from_mm`` too, blocks it, and one blocked
     before it enters the window is not cut. The rest of the profile is left
     for another operation or chucking, and the operation's report lists it
-    (``left_for_another_setup_z_mm``), with, behind a front no pass goes
-    over, the window's profile below that front."""
+    (``left_for_another_setup_z_mm``). Behind a front no pass goes over, the
+    window's profile below that front is left for another tool (a sharper
+    insert or a grooving tool), listed apart in
+    ``left_for_another_tool_z_mm``."""
 
     id: str
     tool: str
@@ -1393,6 +1395,15 @@ class TurnFinish:
     radially at it, and it leaves radially at ``z_to_mm``. The rest of the
     profile is left for another operation or chucking, and the operation's
     report lists it (``left_for_another_setup_z_mm``).
+
+    Where the insert cannot follow the path (a groove, an undercut, a wall
+    facing the chuck: the profile falls toward the chuck more steeply than
+    the insert trails its nose, or rises more steeply than it leads), the
+    nose centre bridges it on straight lines at the steepest angles the
+    insert follows, never below the path, and the profile under each bridge
+    is left for another tool: the report lists it in
+    ``left_for_another_tool_z_mm``. A path the insert follows wholly is
+    planned as it always was.
 
     The exit is a feed along X, then the rapid: one ``clearance_mm`` off the
     last diameter, or, where the path ends against stock still standing (a
