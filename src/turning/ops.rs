@@ -2591,6 +2591,169 @@ fn behind_stop(points: &[[f64; 2]], v: f64, z_end: f64, [fall, climb]: [f64; 2])
     }
 }
 
+/// A dip in a roughing path that the insert cannot follow down, bridged
+/// (#463).
+#[derive(Clone, Copy, Debug)]
+struct Dip {
+    /// The bridge's z range on the nose-centre path, ascending.
+    path: [f64; 2],
+    /// The profile's z range under it, ascending: from the profile point
+    /// the bridge leaves the path above to the one it comes down on it
+    /// above (each the profile's point nearest that path point: the
+    /// offset's point a nose radius and allowance from it).
+    left: [f64; 2],
+}
+
+/// The z of the point of the profile `segs` nearest to `p` (lines and
+/// arcs, each exactly).
+fn nearest_z(segs: &[Seg], p: [f64; 2]) -> f64 {
+    use std::f64::consts::TAU;
+    let dist = |q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
+    let mut best = (f64::INFINITY, p[0]);
+    let mut take = |q: [f64; 2]| {
+        let d = dist(q);
+        if d < best.0 {
+            best = (d, q[0]);
+        }
+    };
+    for seg in segs {
+        take(seg.start());
+        take(seg.end());
+        match *seg {
+            Seg::Line { a, b } => {
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let l2 = e[0] * e[0] + e[1] * e[1];
+                if l2 > 0. {
+                    let s = (((p[0] - a[0]) * e[0] + (p[1] - a[1]) * e[1]) / l2).clamp(0., 1.);
+                    take([a[0] + s * e[0], a[1] + s * e[1]]);
+                }
+            }
+            Seg::Arc { a, c, sweep, .. } => {
+                let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                let phi = (p[1] - c[1]).atan2(p[0] - c[0]);
+                let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
+                let rel = if sweep > 0. { phi - a0 } else { a0 - phi };
+                if rel.rem_euclid(TAU) <= sweep.abs() {
+                    take([c[0] + r * phi.cos(), c[1] + r * phi.sin()]);
+                }
+            }
+        }
+    }
+    best.1
+}
+
+/// The nose-centre path `points` (front to back, z falling) with each dip
+/// the insert cannot follow bridged (#463), for a roughing pass to descend
+/// along behind a larger front: a stretch falling toward the chuck more
+/// steeply than `fall` (from `follow_limit`), from where it starts along
+/// the line falling at `fall` to where the path comes back up to that line
+/// on a stretch rising toward the chuck (the dip's far side: a groove's
+/// back wall); and then the same, mirrored, for a stretch rising more
+/// steeply than `climb`, back from where it ends. The bridges are made as
+/// `finish_reach` makes them (#458), here on the planner's chain of the
+/// path: each meets the chain first where it comes down on it, so it
+/// passes over the dip and never below the chain, and across it the nose
+/// is the insert's lowest point (`follow_limit`). The move checks still
+/// check every move along them.
+///
+/// Only a dip is bridged. Where the line meets the path first on a stretch
+/// that does not rise (a step down to a smaller diameter, a steep taper
+/// ending on one) or never meets it again, the steep stretch is kept: it
+/// is a descent the insert cannot follow, not a recess it can pass over,
+/// and a pass stops at it as before (`behind_stop`). `profile`: the part's
+/// segments, for the profile's z range under each bridge.
+fn bridge_dips(
+    points: &[[f64; 2]],
+    profile: &[Seg],
+    [fall, climb]: [f64; 2],
+) -> (Vec<[f64; 2]>, Vec<Dip>) {
+    let mirror =
+        |pts: &[[f64; 2]]| -> Vec<[f64; 2]> { pts.iter().rev().map(|p| [-p[0], p[1]]).collect() };
+    let foot = |p: [f64; 2]| nearest_z(profile, p);
+    let (fallen, mut dips) = bridge_dip_falls(points, &foot, fall);
+    let (back, climbs) = bridge_dip_falls(&mirror(&fallen), &|p| -foot([-p[0], p[1]]), climb);
+    dips.extend(climbs.into_iter().map(|dip| Dip {
+        path: [-dip.path[1], -dip.path[0]],
+        left: [-dip.left[1], -dip.left[0]],
+    }));
+    (mirror(&back), dips)
+}
+
+/// `bridge_dips` for falls only: travel toward -z, falling steeper than
+/// `limit` bridged where the falling line comes down on a rising stretch.
+/// `foot`: the z of the profile's point under a path point.
+fn bridge_dip_falls(
+    points: &[[f64; 2]],
+    foot: &dyn Fn([f64; 2]) -> f64,
+    limit: f64,
+) -> (Vec<[f64; 2]>, Vec<Dip>) {
+    let n = points.len();
+    let Some(&start) = points.first() else {
+        return (vec![], vec![]);
+    };
+    let dir = [-limit.cos(), -limit.sin()];
+    let cross = |x: [f64; 2], y: [f64; 2]| x[0] * y[1] - x[1] * y[0];
+    let mut out = vec![start];
+    let mut dips = vec![];
+    let (mut cur, mut i) = (start, 0);
+    while i + 1 < n {
+        let q = points[i + 1];
+        let (du, dv) = (cur[0] - q[0], q[1] - cur[1]);
+        let len = du.hypot(dv);
+        if len <= 1e-12 {
+            i += 1;
+            continue;
+        }
+        if dv < 0. && (-dv).atan2(du) > limit + 1e-9 {
+            // Where the line falling at `limit` from `cur` first meets the
+            // path again (beyond `cur`, on this chord or a later one).
+            let mut hit: Option<(f64, usize, [f64; 2])> = None;
+            for j in i..n - 1 {
+                let (a, b) = (if j == i { cur } else { points[j] }, points[j + 1]);
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let den = cross(dir, e);
+                if den.abs() <= 1e-15 * e[0].hypot(e[1]) {
+                    continue;
+                }
+                let w = [a[0] - cur[0], a[1] - cur[1]];
+                let (k, s) = (cross(w, e) / den, cross(w, dir) / den);
+                if k > 1e-9
+                    && (-1e-12..=1. + 1e-12).contains(&s)
+                    && hit.is_none_or(|(best, ..)| k < best)
+                {
+                    let s = s.clamp(0., 1.);
+                    let at = if s == 1. {
+                        b
+                    } else {
+                        [cur[0] + k * dir[0], cur[1] + k * dir[1]]
+                    };
+                    hit = Some((k, j, at));
+                }
+            }
+            // A dip: the path comes back up to the line there.
+            if let Some((_, j, at)) = hit
+                && points[j + 1][1] > points[j][1]
+            {
+                let (from, to) = (foot(cur), foot(at));
+                dips.push(Dip {
+                    path: [at[0], cur[0]],
+                    left: [from.min(to), from.max(to)],
+                });
+                if at != cur {
+                    out.push(at);
+                }
+                cur = at;
+                i = j;
+                continue;
+            }
+        }
+        out.push(q);
+        cur = q;
+        i += 1;
+    }
+    (out, dips)
+}
+
 /// One stretch of a finishing path (#458): a piece of the nose-centre
 /// offset, or a bridge over profile the insert cannot follow.
 #[derive(Clone, Copy, Debug)]
@@ -3576,6 +3739,11 @@ impl<'a> TurnSession<'a> {
                 let limits = [follow_limit(&geom, true), follow_limit(&geom, false)];
                 // The tops of the rises no pass gets over (for the report).
                 let mut blocked: Vec<[f64; 2]> = vec![];
+                // The path with its dips bridged (#463), made when a pass
+                // first needs it, and the dips the passes went past.
+                let mut bridged: Option<(Vec<[f64; 2]>, Vec<Dip>)> = None;
+                let profile = job.part.segments()?;
+                let mut left_dips: Vec<Dip> = vec![];
                 let mut first = true;
                 for v_pass in
                     pass_levels(&points, [z_end, z_top], top + rn, lowest, *depth_of_cut_mm)
@@ -3585,15 +3753,65 @@ impl<'a> TurnSession<'a> {
                     // cut, along the profile over it and down to the pass.
                     // On the one piece of path the pass meets; it goes on
                     // only from a stop behind where it starts.
+                    // Where the path down is stopped by a dip the insert
+                    // cannot follow (a groove behind the front, #463), the
+                    // pass descends along the path with the dip bridged.
+                    // Only then: a pass the path never stops is planned as
+                    // before.
+                    let mut crossed: Vec<Dip> = vec![];
                     let mut behind = match ahead.as_slice() {
-                        [piece] => behind_stop(piece, v_pass, z_end, limits),
+                        [piece] => {
+                            let plain = behind_stop(piece, v_pass, z_end, limits);
+                            if plain.blocked.is_none() {
+                                plain
+                            } else {
+                                let (path, dips) = bridged
+                                    .get_or_insert_with(|| bridge_dips(piece, &profile, limits));
+                                let over = behind_stop(path, v_pass, z_end, limits);
+                                // Taken only where it brings the pass down
+                                // to its level behind a dip: a bridge the
+                                // pass rides without coming down behind it
+                                // (a groove in a collar the pass is below)
+                                // gains nothing, and the pass is left as
+                                // it was.
+                                let reached = over
+                                    .moves
+                                    .iter()
+                                    .filter(|p| (p[1] - v_pass).abs() <= 1e-9)
+                                    .map(|p| p[0])
+                                    .fold(f64::INFINITY, f64::min);
+                                let past_stop = |dip: &&Dip| dip.path[1] <= stop;
+                                if dips
+                                    .iter()
+                                    .filter(past_stop)
+                                    .any(|dip| dip.path[0] >= reached)
+                                {
+                                    // The dips the pass goes past.
+                                    let deepest = over
+                                        .moves
+                                        .iter()
+                                        .map(|p| p[0])
+                                        .fold(f64::INFINITY, f64::min);
+                                    crossed.extend(
+                                        dips.iter()
+                                            .filter(past_stop)
+                                            .filter(|dip| dip.path[0] >= deepest),
+                                    );
+                                    over
+                                } else {
+                                    plain
+                                }
+                            }
+                        }
                         _ => Behind::default(),
                     };
                     let goes_on = stop < begin - tol;
                     if !goes_on {
                         behind.moves.clear();
+                        crossed.clear();
                     }
                     blocked.extend(behind.blocked);
+                    left_dips.extend(crossed);
                     // How far toward the chuck the pass gets.
                     let deepest = behind.moves.iter().map(|p| p[0]).fold(stop, f64::min);
                     if deepest < enter - tol {
@@ -3692,7 +3910,8 @@ impl<'a> TurnSession<'a> {
                 // Left for another tool (#458): in the window, what lies
                 // behind a rise no pass gets over (#447, #450), below its
                 // top. Another chucking would not reach it either: a
-                // sharper insert or a grooving tool does.
+                // sharper insert or a grooving tool does. And the profile
+                // under each dip a pass went past on its bridge (#463).
                 report.left_for_another_tool_z_mm = chucking::joined(
                     blocked
                         .iter()
@@ -3705,6 +3924,10 @@ impl<'a> TurnSession<'a> {
                                 job.part.z_range(),
                             )
                         })
+                        .chain(left_dips.iter().filter_map(|dip| {
+                            let range = [dip.left[0].max(z_end), dip.left[1].min(z_top)];
+                            (range[1] - range[0] > 1e-9).then_some(range)
+                        }))
                         .collect(),
                 );
             }

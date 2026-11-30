@@ -1527,3 +1527,147 @@ const AS_BEFORE: [(&str, (usize, u64)); 4] = [
     ("long cnmg", (38, 8449726938701209623)),
     ("a side to the collar", (38, 11280587137284529687)),
 ];
+
+/// The barrel's stock left over the part's offset by the allowance, at
+/// most, between z0 and z1, outside the z ranges `skip`: each bin's outer
+/// bound less the cone's radius at its front end and the allowance.
+fn over_allowance(stock: &TurnStock, z0: f64, z1: f64, skip: &[[f64; 2]]) -> f64 {
+    let mut worst = f64::NEG_INFINITY;
+    for (i, c) in stock.cells().iter().enumerate() {
+        let [a, b] = stock.bin(i);
+        if a >= z0 && b <= z1 && !skip.iter().any(|s| b > s[0] && a < s[1]) {
+            worst = worst.max(c.outer.upper_mm - (14. + 0.04 * b) - 0.3);
+        }
+    }
+    assert!(worst.is_finite(), "no bins between z {z0} and z {z1}");
+    worst
+}
+
+#[test]
+fn the_barrel_is_roughed_down_its_taper_and_nothing_is_reported_left() {
+    // #463's barrel with its tool as named there: a CCMT 09T304 (80
+    // degrees, 0.4 mm nose) in an SCLCR holder (95 degrees, trailing at 5
+    // degrees), depth of cut 2, allowance 0.3. The taper falls at 2.3
+    // degrees: roughed (#450), and not reported left.
+    let j = cone(
+        &BARREL,
+        rhombic_at("ccmt", 80., 95., 9.7, 0.4, 16.),
+        rough(),
+    );
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    let report = &plan.reports[1];
+    assert!(report.left_for_another_tool_z_mm.is_empty(), "{report:?}");
+    assert!(report.left_for_another_setup_z_mm.is_empty(), "{report:?}");
+    let over = over_allowance(&plan.stock, -75., 0., &[]);
+    assert!(over <= 2. + 1e-6, "{over}");
+}
+
+#[test]
+fn a_groove_behind_the_front_is_bridged_and_the_taper_behind_it_roughed() {
+    // #463: the barrel with an R1 groove at z -35. The insert cannot follow
+    // the groove's front wall down (it falls far more steeply than 5
+    // degrees). Before, the pass below the groove's offset (nose centre
+    // 11.7) gave up its whole descent at it: it stopped at the front face,
+    // the bar was left at r 13.02 (the first pass's level) over the taper
+    // in front of the groove's offset level, and everything behind the
+    // front corner was reported left: [[-75, 0]]. Now that pass goes down
+    // the taper, over the groove on the line falling at the insert's 5
+    // degrees, and on down the taper behind it: only the groove is left.
+    let profile = grooved_barrel();
+    let [front, back] = [profile[2][1], profile[3][1]];
+    let j = cone(
+        &profile,
+        rhombic_at("ccmt", 80., 95., 9.7, 0.4, 16.),
+        rough(),
+    );
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    let report = &plan.reports[1];
+    assert_eq!(report.passes, 2, "{report:?}");
+    assert!(report.left_for_another_setup_z_mm.is_empty(), "{report:?}");
+    let left = report.left_for_another_tool_z_mm.clone();
+    assert_eq!(left.len(), 1, "{left:?}");
+    let [lo, hi] = left[0];
+    // From the groove's front edge (where the bridge leaves the path, over
+    // the corner) to where the bridge comes down on its back wall.
+    assert!((hi - front).abs() < 1e-3, "{left:?} front {front}");
+    assert!(lo > back - 1e-3 && lo < front - 1., "{left:?} back {back}");
+    // In front of the groove and behind it, at most the allowance plus one
+    // depth of cut stands over the part: in fact the allowance and the
+    // taper's rise over a stock bin.
+    let over = over_allowance(&plan.stock, -75., 0., &[[lo, hi]]);
+    assert!(over <= 2. + 1e-6, "{over}");
+    assert!(over <= 0.04 * 0.25 + 1e-3, "{over}");
+}
+
+#[test]
+fn a_taper_steeper_than_the_insert_follows_is_still_left_and_reported() {
+    // A cone falling 10 degrees toward the chuck behind its front face, then
+    // a diameter: the 80 degree insert on its 95 degree holder trails at 5
+    // degrees and cannot follow it down. It is a descent, not a dip (the
+    // line falling at 5 degrees from its top comes down on the diameter,
+    // not on a wall rising out of a recess), so nothing changes: the passes
+    // stop at the front face and the rest is left for another tool.
+    let drop = 3. / 10f64.to_radians().tan();
+    let profile = [
+        [0., 0., 0.],
+        [14., 0., 0.],
+        [11., -drop, 0.],
+        [11., -60., 0.],
+    ];
+    let j = cone(
+        &profile,
+        rhombic_at("ccmt", 80., 95., 9.7, 0.4, 16.),
+        rough(),
+    );
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    assert!(
+        ends(&plan, "rough", MoveKind::Cut)
+            .iter()
+            .all(|p| (p[1] - 0.3).abs() < 1e-9),
+        "{:?}",
+        listed(&plan, "rough")
+    );
+    assert_eq!(plan.reports[1].left_for_another_tool_z_mm, vec![[-60., 0.]]);
+}
+
+/// A shaft with a square groove (3 mm wide, 3 deep) in a collar behind a
+/// smaller front, as the lathe-groove benchmark turns it.
+const GROOVED_COLLAR: [[f64; 3]; 9] = [
+    [0., 0., 0.],
+    [10., 0., 0.],
+    [10., -20., 0.],
+    [15., -20., 0.],
+    [15., -25., 0.],
+    [12., -25., 0.],
+    [12., -28., 0.],
+    [15., -28., 0.],
+    [15., -40., 0.],
+];
+
+#[test]
+fn a_dip_a_pass_cannot_come_down_behind_is_planned_as_before() {
+    // The passes below the collar (between the groove's bottom and the
+    // collar) stop at its front shoulder. The groove's wall is a dip the
+    // insert cannot follow, but behind it the collar stands above those
+    // passes to its end: a pass riding the bridge would never come down to
+    // its level, so none does (#463), and the plan and its report are what
+    // they were.
+    let j = job(bar(), &GROOVED_COLLAR, -50., None, json!([face(), rough()]));
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    let got = (
+        fingerprint(&plan),
+        plan.reports[1].left_for_another_tool_z_mm.clone(),
+    );
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(got.0, GROOVED_COLLAR_BEFORE.0);
+        assert_eq!(got.1, GROOVED_COLLAR_BEFORE.1);
+    }
+}
+
+/// The plan above's fingerprint and left ranges, from before #463.
+const GROOVED_COLLAR_BEFORE: ((usize, u64), &[[f64; 2]]) =
+    ((28, 16027074422406403039), &[[-40.0, -19.97664681723867]]);

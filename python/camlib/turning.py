@@ -1174,6 +1174,10 @@ class TurnRough:
     front down (its trailing side: 180 degrees less the approach and
     included angles). A steeper far side, a wall facing the chuck (behind a
     collar) among others, is not gone over: what lies behind it is left.
+    A dip the insert cannot follow down (a groove in a taper) is bridged at
+    the insert's limit, as ``TurnFinish`` bridges it, and the pass goes on
+    down the profile behind it; only the dip is left and reported in
+    ``left_for_another_tool_z_mm``.
 
     ``z_from_mm``, ``z_to_mm``: the stretch of the profile this operation
     turns (its nose centre works between them; either may be left out). The

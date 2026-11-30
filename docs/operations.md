@@ -3273,6 +3273,21 @@ roughing setup its allowance.
   second rough), a groove or the part's other chucking. It is reported in
   `left_for_another_tool_z_mm` (#458), not with the profile outside the
   operation's stretch: another chucking does not reach a groove either.
+
+  A dip on the way down that the insert cannot follow (a round or narrow
+  groove in a taper behind the front) does not stop the pass (#463). Its
+  steep wall is bridged as `TurnFinish` bridges it: from where the path
+  starts falling too steeply, along the line falling at the insert's limit
+  to where the dip's far wall comes back up to that line (and, mirrored,
+  for a far wall rising more steeply than the leading side allows). The
+  pass follows that bridge and goes on down the profile behind the dip, so
+  only the dip is left; the profile under the bridge is reported in
+  `left_for_another_tool_z_mm`, for a grooving tool. A bridge is made only
+  over a dip: where the line comes down on a stretch that does not rise
+  (a step down to a smaller diameter, a steep taper ending on one) or on
+  nothing, the steep stretch is a descent the insert cannot follow, and
+  the pass stops at the front as above. A pass is planned along a bridge
+  only when the plain path stops it; every other pass is planned as before.
 - `TurnGroove(z_from_mm, z_to_mm, bottom_radius_mm, peck_mm=None,
   overlap_mm=0.2)`: plunges of a `GrooveInsert` tool across a groove that is
   in the profile (internal grooves with a `side="inner"` tool: in the
