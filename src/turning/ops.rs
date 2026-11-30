@@ -936,6 +936,9 @@ pub(crate) struct ToolGeom {
     /// Grooving blade: the trailing corner's nose center this far along z
     /// (signed by hand) from the leading corner's; zero for one nose.
     blade: f64,
+    /// A grooving blade (a Groove or FaceGroove insert), told by its kind:
+    /// a full-radius blade (width two nose radii) has `blade` zero (#461).
+    groove: bool,
     /// A drill on the axis: its radius and point length.
     drill: Option<(f64, f64)>,
     /// Works inside the part's bore (a drill or a boring tool).
@@ -1197,6 +1200,10 @@ pub(crate) fn tool_geometry(
             super::tool::Insert::FaceGroove { width_mm, .. } => width_mm - 2. * t.nose_radius_mm,
             _ => 0.,
         },
+        groove: matches!(
+            t.insert,
+            super::tool::Insert::Groove { .. } | super::tool::Insert::FaceGroove { .. }
+        ),
         drill: match t.insert {
             super::tool::Insert::Drill {
                 diameter_mm,
@@ -1389,7 +1396,7 @@ impl Planner<'_> {
                 // One nose following the arc while cutting: a grooving
                 // blade's flat, a drill and a thread are swept as lines only.
                 if matches!(kind, MoveKind::Rapid | MoveKind::Thread)
-                    || tool.blade != 0.
+                    || tool.groove
                     || tool.axial
                     || tool.drill.is_some()
                 {
@@ -2293,7 +2300,7 @@ fn native_arc(tool: &ToolGeom, seg: &Seg, sag: f64) -> bool {
         return false;
     };
     let r = (a[0] - c[0]).hypot(a[1] - c[1]);
-    tool.blade == 0.
+    !tool.groove
         && !tool.axial
         && tool.drill.is_none()
         && r >= 1e-6
@@ -3713,7 +3720,7 @@ impl<'a> TurnSession<'a> {
                 let feed = feed_of(*feed_mm_rev)?;
                 let width = geom.blade.abs() + 2. * rn;
                 let (z_lo, z_hi) = (z_from_mm.min(*z_to_mm), z_from_mm.max(*z_to_mm));
-                if geom.blade == 0.
+                if !geom.groove
                     || z_hi - z_lo < width - tol
                     || !(*overlap_mm >= 0. && *overlap_mm < width)
                 {
@@ -4332,7 +4339,7 @@ impl<'a> TurnSession<'a> {
                 ..
             } => {
                 let feed = feed_of(*feed_mm_rev)?;
-                if geom.blade == 0. || geom.inner {
+                if !geom.groove || geom.inner {
                     return Err(format!(
                         "{id}: parting off needs an outside grooving insert"
                     ));
@@ -5859,6 +5866,189 @@ mod tests {
             surface_speed_m_min: None,
         };
         assert!(plan_err(&bad).contains("into the part"));
+    }
+
+    /// #461: a cone barrel (r 11 at z 0 to r 13.5 at z -50) with a round
+    /// groove of radius 1 centred at r 13, z -35 (its walls the arc, where
+    /// it meets the cone), faced and roughed with the shaft's insert, then
+    /// grooved with a full-radius blade 2 mm wide (nose radius 1) in one
+    /// plunge across z -34..-36 to r 12; `depth` the blade's.
+    fn full_radius_job(depth: f64) -> TurningJob {
+        let mut j = job();
+        // Where the cone (11 + 2.5 t, -50 t) meets the groove's circle.
+        let (c, rg): ([f64; 2], f64) = ([13., -35.], 1.);
+        let (p, d): ([f64; 2], [f64; 2]) = ([11., 0.], [2.5, -50.]);
+        let f = [p[0] - c[0], p[1] - c[1]];
+        let (a, b, cc) = (
+            d[0] * d[0] + d[1] * d[1],
+            2. * (f[0] * d[0] + f[1] * d[1]),
+            f[0] * f[0] + f[1] * f[1] - rg * rg,
+        );
+        let root = (b * b - 4. * a * cc).sqrt();
+        let at = |t: f64| [p[0] + d[0] * t, p[1] + d[1] * t];
+        let (front, back) = (at((-b - root) / (2. * a)), at((-b + root) / (2. * a)));
+        // The arc bulges toward the axis (clockwise going -z); the cone runs
+        // below the centre, so the arc is the chord's minor one.
+        let half = (front[0] - back[0]).hypot(front[1] - back[1]) / 2.;
+        let bulge = -(2. * (half / rg).asin() / 4.).tan();
+        j.part.points = vec![
+            [0., 0., 0.],
+            [11., 0., 0.],
+            [front[0], front[1], bulge],
+            [back[0], back[1], 0.],
+            [13.5, -50., 0.],
+        ];
+        // Roughed with a 0.4 mm nose: its path (nose and allowance, 0.7 mm off
+        // the profile) passes over the groove's 1 mm arc.
+        j.tools[0].tool = test_tool(
+            "cnmg".into(),
+            Insert::iso_turning(80., 95., 12., 0.4).unwrap(),
+            0.4,
+            TurnSide::Outer,
+            Hand::Right,
+            20.,
+            100.,
+            0.,
+        );
+        j.chuck_z_mm = -55.;
+        j.stock.z_min_mm = -70.;
+        j.stock.outer_radius_mm = 15.;
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "full_r".into(),
+                Insert::Groove {
+                    width_mm: 2.,
+                    depth_mm: depth,
+                },
+                1.,
+                TurnSide::Outer,
+                Hand::Right,
+                2.,
+                60.,
+                0.,
+            ),
+            number: 2,
+            offset: 2,
+            carriage_to_tip_mm: None,
+        });
+        j.operations.truncate(2); // face, rough
+        j.operations.push(TurnOperation::Groove {
+            id: "groove".into(),
+            tool: "full_r".into(),
+            z_from_mm: -34.,
+            z_to_mm: -36.,
+            bottom_radius_mm: 12.,
+            peck_mm: None,
+            overlap_mm: 0.2,
+            feed_mm_rev: 0.04,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        });
+        j
+    }
+
+    #[test]
+    fn a_full_radius_blade_plunges_a_round_groove_once() {
+        let j = full_radius_job(5.);
+        // The groove's arc: the cone meets it at z -34.045 and -35.980 (a
+        // groove 1.934 mm wide, narrower than the blade).
+        let [front, back] = [j.part.points[2], j.part.points[3]];
+        assert!((front[1] + 34.045_35).abs() < 1e-4 && (back[1] + 35.979_59).abs() < 1e-4);
+        let plan = plan(&j).unwrap();
+        assert_eq!(plan.reports[2].passes, 1);
+        // One plunge: the nose's centre straight down to r 13 at z -35 (the
+        // controlled point is the leading imaginary tip, a nose radius off).
+        let cuts: Vec<[f64; 3]> = plan
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motion { motion }
+                    if motion.operation == "groove" && motion.kind != MoveKind::Rapid =>
+                {
+                    match motion.curve {
+                        Curve::Line { end, .. } => Some(end),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        let deepest = cuts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        assert!((deepest - 12.).abs() < 1e-9, "{cuts:?}");
+        assert!(cuts.iter().all(|p| (p[2] + 36.).abs() < 1e-9), "{cuts:?}");
+        // The stock in the groove is the arc's: in each bin the radius lies
+        // between the circle's lowest and highest there.
+        let below = |z: f64| 13. - (1. - (z + 35f64).powi(2)).max(0.).sqrt();
+        let mut checked = 0;
+        for (i, cell) in plan.stock.cells().iter().enumerate() {
+            let [z0, z1] = plan.stock.bin(i);
+            if z0 >= -35.75 && z1 <= -34.25 {
+                // (The bins end at z -35, the arc's lowest point.)
+                let (lo, hi) = (below(z0).min(below(z1)), below(z0).max(below(z1)));
+                assert!(
+                    cell.outer.upper_mm <= hi + 1e-6 && cell.outer.lower_mm >= lo - 1e-6,
+                    "bin {z0}..{z1}: {:?}, arc {lo}..{hi}",
+                    cell.outer
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 6);
+        // Nothing of the part cut, and the plan replays move for move.
+        let report = material_report(&j, &plan.stock).unwrap();
+        assert_eq!(report["gouge"]["definite_cells"], 0, "{report}");
+        let mut replay = TurnReplay::new(j.clone()).unwrap();
+        let mut stock = TurnStock::new(j.stock.clone()).unwrap();
+        for e in &plan.events {
+            if let Event::Motion { motion } = e {
+                let d = replay.motion(motion).unwrap();
+                stock.apply_move(&d.changes, &d.rings).unwrap();
+            }
+        }
+        assert_eq!(stock.cells(), plan.stock.cells());
+        // A full-radius blade 0.1 mm off the arc's centre cuts the part.
+        let mut off = j.clone();
+        if let TurnOperation::Groove {
+            z_from_mm, z_to_mm, ..
+        } = &mut off.operations[2]
+        {
+            (*z_from_mm, *z_to_mm) = (-33.9, -35.9);
+        }
+        assert!(
+            plan_err(&off).contains("into the part"),
+            "{}",
+            plan_err(&off)
+        );
+        // Its nose follows no arc: a blade's moves are lines.
+        let geom = tool_geometry(&j.tools[1].tool, ControlledPoint::Tip).unwrap();
+        assert!(geom.groove && geom.blade == 0.);
+    }
+
+    #[test]
+    fn a_full_radius_blade_parts_off() {
+        // Deeper than the stock's radius, so it reaches the axis; parting off
+        // after the roughing (the groove left to the test above).
+        let mut j = full_radius_job(22.);
+        j.operations.truncate(2);
+        j.operations.push(TurnOperation::PartOff {
+            id: "part_off".into(),
+            tool: "full_r".into(),
+            z_mm: -50.,
+            peck_mm: None,
+            feed_mm_rev: 0.04,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        });
+        let plan = plan(&j).unwrap();
+        assert_eq!(plan.reports[2].passes, 1);
+        for (i, c) in plan.stock.cells().iter().enumerate() {
+            let [z0, z1] = plan.stock.bin(i);
+            if z0 >= -52. && z1 <= -50. {
+                assert_eq!(c.outer.upper_mm, 0., "parted {z0}");
+            }
+        }
+        let report = material_report(&j, &plan.stock).unwrap();
+        assert_eq!(report["gouge"]["definite_cells"], 0, "{report}");
     }
 
     #[test]

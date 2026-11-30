@@ -3280,7 +3280,11 @@ roughing setup its allowance.
   along the axis); `TurnPartOff(z_mm)`: the blade's +z side at the part's back
   face, plunged to the axis (the blade must be deeper than the stock radius;
   the holder is checked). A rapid back out along the plunge it just made is
-  clear by construction.
+  clear by construction. A full-radius blade (`GrooveInsert` exactly two
+  nose radii wide, its front one round edge) is a blade like any other: a
+  round groove of its radius, `z_from_mm`..`z_to_mm` the arc's centre ±
+  that radius and `bottom_radius_mm` its lowest radius, is one plunge with
+  the nose on the arc. Its moves are lines, as every blade's are.
 - `TurnThread(z_start_mm, z_end_mm, major_radius_mm, pitch_mm, depth_mm,
   passes=6, infeed_angle_deg=29.5, spring_passes=1)`: single-point threading
   with a `ThreadInsert` tool, spindle-synchronized passes of constant chip
