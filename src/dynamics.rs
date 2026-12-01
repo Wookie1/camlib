@@ -71,24 +71,67 @@ pub struct Report {
 
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
-        let positive = |x: f64, hi: f64| x.is_finite() && (1e-6..=hi).contains(&x);
-        if !positive(self.policy.tangential_accel_mm_s2, 1e9)
-            || !positive(self.policy.rapid_feed_mm_min, 1e7)
-            || !positive(self.max_feed_mm_min, 1e7)
-            || !self.policy.feed_reserve_fraction.is_finite()
+        let positive = |x: f64| x.is_finite() && x > 0.;
+        // Numeric safety only: these values are the machine's declarations
+        // (#433).
+        if !positive(self.policy.tangential_accel_mm_s2) {
+            return Err(format!(
+                "motion policy: tangential_accel_mm_s2 {} must be positive and finite (MotionPolicy.tangential_accel_mm_s2)",
+                self.policy.tangential_accel_mm_s2
+            ));
+        }
+        if !positive(self.policy.rapid_feed_mm_min) {
+            return Err(format!(
+                "motion policy: rapid_feed_mm_min {} must be positive and finite (MotionPolicy.rapid_feed_mm_min)",
+                self.policy.rapid_feed_mm_min
+            ));
+        }
+        if !positive(self.max_feed_mm_min) {
+            return Err(format!(
+                "motion policy: max_feed_mm_min {} must be positive and finite (Machine.max_feed_mm_min)",
+                self.max_feed_mm_min
+            ));
+        }
+        // Definition: a fraction in [0, 1) so (1 - reserve) stays positive.
+        if !self.policy.feed_reserve_fraction.is_finite()
             || !(0.0..1.0).contains(&self.policy.feed_reserve_fraction)
-            || !self.policy.per_block_s.is_finite()
-            || !(0.0..=10.0).contains(&self.policy.per_block_s)
-            || !self.feed_quantum_mm_min.is_finite()
-            || !(1e-12..=1e3).contains(&self.feed_quantum_mm_min)
-            || self
-                .max_normal_accel_mm_s2
-                .is_some_and(|x| !positive(x, 1e9))
-            || self
-                .max_axis_feed_mm_min
-                .is_some_and(|v| v.into_iter().any(|x| !positive(x, 1e7)))
         {
-            return Err("invalid motion policy, machine limits or feed quantum".into());
+            return Err(format!(
+                "motion policy: feed_reserve_fraction {} must be finite and in [0, 1) (MotionPolicy.feed_reserve_fraction)",
+                self.policy.feed_reserve_fraction
+            ));
+        }
+        // Numeric safety only: finite and nonnegative (#433).
+        if !(self.policy.per_block_s.is_finite() && self.policy.per_block_s >= 0.) {
+            return Err(format!(
+                "motion policy: per_block_s {} must be finite and nonnegative (MotionPolicy.per_block_s)",
+                self.policy.per_block_s
+            ));
+        }
+        // Numeric safety only: positive and finite (derived from
+        // Machine.output_units and Machine.decimals); quantization checks that
+        // the resulting scheduled feed is finite and positive.
+        if !positive(self.feed_quantum_mm_min) {
+            return Err(format!(
+                "motion policy: feed_quantum_mm_min {} must be positive and finite",
+                self.feed_quantum_mm_min
+            ));
+        }
+        if let Some(x) = self.max_normal_accel_mm_s2
+            && !positive(x)
+        {
+            return Err(format!(
+                "motion policy: max_normal_accel_mm_s2 {x} must be positive and finite (Machine.max_normal_accel_mm_s2)"
+            ));
+        }
+        if let Some(v) = self.max_axis_feed_mm_min {
+            for (k, x) in v.into_iter().enumerate() {
+                if !positive(x) {
+                    return Err(format!(
+                        "motion policy: max_axis_feed_mm_min[{k}] {x} must be positive and finite (Machine.max_axis_feed_mm_min)"
+                    ));
+                }
+            }
         }
         self.work_to_machine.validate()
     }
@@ -150,14 +193,26 @@ pub(crate) fn capped_segment(
     if let Some(limit) = settings.max_normal_accel_mm_s2 {
         let at_unit = path.nominal_normal_acceleration(60.)?;
         if at_unit > 0. {
-            cap = cap.min(60. * (limit / at_unit).sqrt());
+            let ratio = limit / at_unit;
+            let max_speed = if ratio.is_normal() {
+                ratio.sqrt()
+            } else {
+                limit.sqrt() / at_unit.sqrt()
+            };
+            cap = cap.min(60. * max_speed);
         }
     }
     if let Some(limits) = settings.max_axis_feed_mm_min {
         let peaks = path.nominal_axis_feed(60., &settings.work_to_machine)?;
         for k in 0..3 {
             if peaks[k] > 0. {
-                cap = cap.min(60. * limits[k] / peaks[k]);
+                let scaled = 60. * limits[k];
+                let max_feed = if scaled.is_finite() {
+                    scaled / peaks[k]
+                } else {
+                    limits[k] / (peaks[k] / 60.)
+                };
+                cap = cap.min(max_feed);
             }
         }
     }
@@ -179,13 +234,13 @@ pub(crate) fn capped_segment(
             feed = cap;
         }
     }
-    if !feed.is_finite() || feed < 1e-6 {
+    let speed = feed / 60.;
+    if !speed.is_finite() || speed <= 0. {
         return Err(format!(
             "motion {} has no representable positive scheduled feed",
             motion.id
         ));
     }
-    let speed = feed / 60.;
     let mut segment = Segment {
         event_index,
         motion_id: motion.id,
@@ -200,22 +255,48 @@ pub(crate) fn capped_segment(
         rapid_estimate: original.is_none(),
     };
     time_segment(&mut segment, 0., 0., settings.policy.tangential_accel_mm_s2);
-    segment.seconds += settings.policy.per_block_s;
+    segment.seconds = add_seconds(segment.seconds, settings.policy.per_block_s, motion.id)?;
     Ok(segment)
 }
 
+/// Check the computed duration, including sums of individually finite blocks.
+pub(crate) fn add_seconds(prior: f64, increment: f64, motion_id: u64) -> Result<f64, String> {
+    let seconds = prior + increment;
+    if !seconds.is_finite() {
+        return Err(format!(
+            "motion {motion_id}: motion time exceeds the finite seconds range; check the motion policy and per_block_s"
+        ));
+    }
+    Ok(seconds)
+}
+
+/// Euclidean norm of the speed terms in v² = u² + 2as, without
+/// squaring a large speed or underflowing the square of a small one.
+fn speed_norm(x: f64, y: f64, z: f64) -> f64 {
+    let scale = x.max(y).max(z);
+    if scale == 0. {
+        return 0.;
+    }
+    scale * ((x / scale).powi(2) + (y / scale).powi(2) + (z / scale).powi(2)).sqrt()
+}
+
 pub(crate) fn time_segment(s: &mut Segment, u: f64, v: f64, a: f64) {
-    let peak = (a * s.length_mm + (u * u + v * v) / 2.)
-        .sqrt()
-        .min(s.speed_cap_mm_s)
-        .max(u.max(v));
-    let acc = (peak - u).max(0.);
-    let dec = (peak - v).max(0.);
-    let ramps = (acc * (peak + u) + dec * (peak + v)) / (2. * a);
+    // The uncapped peak satisfies vp² = aL + (u² + v²)/2.
+    let peak = speed_norm(
+        a.sqrt() * s.length_mm.sqrt(),
+        u * std::f64::consts::FRAC_1_SQRT_2,
+        v * std::f64::consts::FRAC_1_SQRT_2,
+    )
+    .min(s.speed_cap_mm_s)
+    .max(u.max(v));
+    let accel_s = (peak - u).max(0.) / a;
+    let decel_s = (peak - v).max(0.) / a;
+    // Each ramp covers its duration times its mean speed.
+    let ramps = accel_s * ((peak + u) * 0.5) + decel_s * ((peak + v) * 0.5);
     s.entry_mm_s = u;
     s.exit_mm_s = v;
     s.peak_mm_s = peak;
-    s.seconds = (acc + dec) / a + (s.length_mm - ramps).max(0.) / peak;
+    s.seconds = accel_s + decel_s + (s.length_mm - ramps).max(0.) / peak;
 }
 
 /// Use the actual decoded feed, without applying a scheduling reserve twice.
@@ -241,7 +322,7 @@ pub(crate) fn decoded_seconds(
         rapid_estimate: false,
     };
     time_segment(&mut segment, 0., 0., settings.policy.tangential_accel_mm_s2);
-    Ok(segment.seconds + settings.policy.per_block_s)
+    add_seconds(segment.seconds, settings.policy.per_block_s, motion.id)
 }
 
 /// O(n) forward/backward lookahead on one complete, validated program. Returns
@@ -324,22 +405,28 @@ pub fn schedule(
     let a = settings.policy.tangential_accel_mm_s2;
     for i in (0..segments.len()).rev() {
         cancelled(cancel)?;
-        joins[i] =
-            joins[i].min((joins[i + 1] * joins[i + 1] + 2. * a * segments[i].length_mm).sqrt());
+        joins[i] = joins[i].min(speed_norm(
+            joins[i + 1],
+            a.sqrt() * (2. * segments[i].length_mm).sqrt(),
+            0.,
+        ));
     }
     for i in 0..segments.len() {
         cancelled(cancel)?;
-        joins[i + 1] =
-            joins[i + 1].min((joins[i] * joins[i] + 2. * a * segments[i].length_mm).sqrt());
+        joins[i + 1] = joins[i + 1].min(speed_norm(
+            joins[i],
+            a.sqrt() * (2. * segments[i].length_mm).sqrt(),
+            0.,
+        ));
     }
     let mut seconds = 0.;
     for (i, s) in segments.iter_mut().enumerate() {
         cancelled(cancel)?;
         time_segment(s, joins[i], joins[i + 1], a);
         if joins[i + 1] == 0. {
-            s.seconds += settings.policy.per_block_s;
+            s.seconds = add_seconds(s.seconds, settings.policy.per_block_s, s.motion_id)?;
         }
-        seconds += s.seconds;
+        seconds = add_seconds(seconds, s.seconds, s.motion_id)?;
         identity.update(s.scheduled_feed_mm_min.unwrap_or(0.).to_le_bytes());
     }
     cancelled(cancel)?;

@@ -85,6 +85,27 @@ fn exact_stop_triangle_and_trapezoid_match_integrated_velocity() {
     }
 }
 #[test]
+fn timing_handles_finite_feeds_and_accelerations_across_scales() {
+    let p = program(vec![line(0., 10.), line(10., 20.)], vec![1e300; 2]);
+    let mut s = settings(JunctionMode::Tangent);
+    s.policy.tangential_accel_mm_s2 = 1e308;
+    s.max_feed_mm_min = 1e300;
+    let r = schedule(&p, s, &|| false).unwrap();
+    // A single triangle over 20 mm: accelerate for 10 mm, then brake.
+    let expected = 2. * (20.0_f64 / 1e308).sqrt();
+    assert!((r.motion_seconds / expected - 1.).abs() < 1e-12);
+    let slow = program(vec![line(0., 1.)], vec![6e-8]);
+    let r = schedule(&slow, settings(JunctionMode::ExactStop), &|| false).unwrap();
+    assert!((r.motion_seconds / 1e9 - 1.).abs() < 1e-12);
+}
+#[test]
+fn finite_block_delays_must_have_a_representable_total() {
+    let p = program(vec![line(0., 20.), line(20., 40.)], vec![1200.; 2]);
+    let mut s = settings(JunctionMode::ExactStop);
+    s.policy.per_block_s = f64::MAX;
+    assert!(schedule(&p, s, &|| false).unwrap_err().contains("motion 2: motion time"));
+}
+#[test]
 fn fixed_stop_cost_matches_synthetic_controller_timeline() {
     let p = program(vec![line(0., 20.), line(20., 40.), line(40., 60.)], vec![1200.; 3]);
     let mut s = settings(JunctionMode::ExactStop);
@@ -125,13 +146,18 @@ fn omitted_stop_cost_defaults_to_zero_and_preserves_schedule_identity() {
 }
 
 #[test]
-fn stop_cost_requires_finite_seconds_in_range() {
+fn stop_cost_requires_finite_nonnegative_seconds() {
     let p = program(vec![line(0., 20.)], vec![1200.]);
-    for invalid in [-0.001, f64::NAN, f64::INFINITY, 10.001] {
+    for invalid in [-0.001, f64::NAN, f64::INFINITY] {
         let mut s = settings(JunctionMode::ExactStop);
         s.policy.per_block_s = invalid;
-        assert!(schedule(&p, s, &|| false).is_err(), "{invalid} accepted");
+        let err = schedule(&p, s, &|| false).unwrap_err();
+        assert!(err.contains("per_block_s"), "{invalid} -> {err}");
     }
+    // Previously refused only by the invented 10 s cap (#433).
+    let mut s = settings(JunctionMode::ExactStop);
+    s.policy.per_block_s = 10.001;
+    near(schedule(&p, s, &|| false).unwrap().motion_seconds, 11.201);
     let mut s = settings(JunctionMode::ExactStop);
     s.policy.per_block_s = 10.;
     near(schedule(&p, s, &|| false).unwrap().motion_seconds, 11.2);
