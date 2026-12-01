@@ -539,6 +539,18 @@ class TurningTest(unittest.TestCase):
         g33 = [line for line in nc if line.startswith("G33")]
         self.assertEqual(len(g33), 7)
         self.assertTrue(all(line.endswith("K2") for line in g33), g33)
+        # A lead the control cannot write is refused by name, with the
+        # nearest one it can (#469: 2 mm at 4 decimals in inches is K0.0787,
+        # 1.99898 mm; it was refused only when read back, as a motion that
+        # "differs"). A lead it writes exactly posts.
+        import dataclasses
+
+        inch = dataclasses.replace(m, output_units='inch', decimals=4)
+        with self.assertRaisesRegex(
+            Exception,
+            r"thread lead 2(\.0)? mm is written K0\.0787: .* 4 decimals \(inch\): the nearest is 1\.99898 mm",
+        ):
+            text(plan, inch)
         # Without a declared threading code the post refuses.
         with self.assertRaisesRegex(Exception, "thread_synchronized"):
             text(
@@ -746,7 +758,8 @@ class TurningTest(unittest.TestCase):
         # Inch output: surface speed in ft/min, feed per rev in inches. A
         # metric feed (0.15 mm = F0.0059 in) is off by more than the feed
         # tolerance at full speed: refused; inch feeds are written exactly.
-        with self.assertRaisesRegex(Exception, "F0.0059"):
+        # The refusal names the nearest feed the control writes (#469).
+        with self.assertRaisesRegex(Exception, r"F0\.0059: .*the nearest is 0\.14986 mm"):
             text(plan, machine(linuxcnc, output_units="inch", decimals=4))
         inch = job(
             feed_per_rev=True,
