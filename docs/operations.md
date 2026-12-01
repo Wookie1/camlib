@@ -3345,7 +3345,9 @@ roughing setup its allowance.
   (`side="inner"`) the thread is internal: the `bore` is its minor
   diameter, the passes cut out to `major_radius_mm`, pull out toward the
   axis and leave along it inside the crests; a blind bore needs room past
-  `z_end_mm` for the run-out.
+  `z_end_mm` for the run-out. The post writes `G33 Z… K<lead>` (LinuxCNC)
+  or `G32 Z… F<lead>` where the dialect declares `thread_synchronized` and
+  `thread_lead_word`.
 - `TurnFaceGroove(inner_radius_mm, outer_radius_mm, bottom_z_mm,
   peck_mm=None, overlap_mm=0.2)`: axial plunges of a
   `FaceGrooveInsert(width_mm, depth_mm)` tool (blade pointing -z, its
@@ -3373,9 +3375,20 @@ roughing setup its allowance.
   bore leaves that diameter (a step, or the start of a taper or fillet).
   `TurnBoreFinish(z_end_mm, allowance_mm=0)`: along the
   bore from the front face to `z_end_mm` (arcs as arcs, like `TurnFinish`),
-  then out at 45 degrees and along the axis. Posted as `G33 Z… K<lead>` (LinuxCNC)
-  or `G32 Z… F<lead>` where the dialect declares `thread_synchronized` and
-  `thread_lead_word`; dialects without them refuse it.
+  then out at 45 degrees and along the axis. Where the insert cannot follow
+  the bore (#475: a relief groove behind an internal thread, an undercut,
+  any stretch that opens out toward the chuck more steeply than the insert
+  trails its nose, or closes in more steeply than it leads), the path is
+  bridged as `TurnFinish` bridges an outside profile (#458): the nose
+  leaves the wall along the steepest line the insert follows and comes back
+  to the bore where that line meets it, never outside the path. The angles
+  are the insert's own, with its body below the cutting face taken as the
+  move checks take it in a bore (its radial image). The bore under a bridge
+  is left for another tool (a grooving tool) and listed in
+  `left_for_another_tool_z_mm`; a bore the insert follows wholly is planned
+  as before. The planner keeps the original bore path when the installed
+  tool passes the move checks along it. The report includes only the portion of a relief reached
+  before `z_end_mm`. Every move still passes the insert and holder checks.
 - `TurnFinish(allowance_mm)`: the profile from the front face, the nose
   center a nose radius (plus allowance) outside it: rounded at convex
   corners, trimmed at concave ones. Tangent offset segments share one

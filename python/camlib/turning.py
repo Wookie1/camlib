@@ -1375,7 +1375,15 @@ class TurnBoreRough:
 class TurnBoreFinish:
     """Inside finishing along the job's ``bore`` from the front face to
     ``z_end_mm`` with a boring tool, the nose center ``nose radius +
-    allowance_mm`` inside it; out toward the axis and along it."""
+    allowance_mm`` inside it; out toward the axis and along it.
+
+    Where the insert cannot follow the bore (a relief groove, an undercut:
+    the bore opens out toward the chuck more steeply than the insert trails
+    its nose, or closes in more steeply than it leads), the nose centre
+    bridges it on straight lines at the steepest angles the insert follows,
+    as ``TurnFinish`` does outside, and the bore under each bridge is left
+    for another tool: the report lists it in ``left_for_another_tool_z_mm``.
+    A bore the insert follows wholly is planned as it always was."""
 
     id: str
     tool: str
