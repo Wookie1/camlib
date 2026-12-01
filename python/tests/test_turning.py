@@ -392,8 +392,8 @@ class TurningTest(unittest.TestCase):
                 id, insert=insert, side="outer", hand="right", holder=holder, seat=camlib.TurningSeat(0, 0)
             )
 
-        def posted(tolerance):
-            plan = job(
+        def planned(tolerance):
+            return job(
                 profile=profile,
                 tolerance_mm=tolerance,
                 tools=(
@@ -409,6 +409,8 @@ class TurningTest(unittest.TestCase):
                 ),
                 initial_position_mm=(40, 30),
             ).plan()
+
+        def posted(plan):
             tools = tuple(
                 ToolSetting.for_tool(t, number=i, length_register=i, position_after_mm=plan.program.initial_position_mm)
                 for i, t in enumerate(plan.program.tools, 1)
@@ -440,8 +442,30 @@ class TurningTest(unittest.TestCase):
                 lowering=camlib.LoweringOptions(native_arcs=True),
             )
 
+        tight = planned(1e-3)
+        # The 80-degree rougher cannot follow the 30-degree flank. The relief
+        # runs from the end of the 10 mm radius land to the shoulder at -23.
+        reports = {r["id"]: r for r in tight.reports}
+        for report in reports.values():
+            self.assertNotIn("left_for_another_setup_z_mm", report)
+        for op in ("face", "finish"):
+            self.assertNotIn("left_for_another_tool_z_mm", reports[op])
+        rough = reports["rough"]
+        self.assertEqual(rough["left_for_another_tool_z_mm"], [[-23, -16]])
+        # On the relief floor the stock is still at the land radius plus
+        # the rougher's 0.3 mm allowance.
+        floor = [
+            cell for cell in rough["material"]["findings"] if -21.5 <= cell["z_mm"][0] and cell["z_mm"][1] <= relief_z
+        ]
+        self.assertTrue(floor)
+        for cell in floor:
+            self.assertEqual(cell["residual"], "definite_excess")
+            for radius in cell["actual_radius_mm"]:
+                self.assertAlmostEqual(radius, 10.3)
+            self.assertEqual(cell["target_radius_mm"], [8.2, 8.2])
+
         with self.assertRaises(Exception) as refused:
-            posted(1e-3)
+            posted(tight)
         message = str(refused.exception)
         self.assertIn("into the part", message)
         self.assertIn("in the program as it was read back", message)
@@ -449,7 +473,7 @@ class TurningTest(unittest.TestCase):
         self.assertIn("setup's tolerance_mm (0.001)", message)
         self.assertNotIn("insert's angles", message)
         # With a setup tolerance the posting fits in, the same program is released.
-        self.assertTrue(posted(2e-3).text)
+        self.assertTrue(posted(planned(2e-3)).text)
 
     def test_linuxcnc_radius_mode_post(self):
         plan = job().plan()
