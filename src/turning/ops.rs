@@ -3719,7 +3719,11 @@ impl<'a> TurnSession<'a> {
                         "{id}: depth_of_cut_mm and retract_mm must be positive, allowance_mm not negative"
                     ));
                 }
-                let path = job.part.offset(rn + allowance_mm)?;
+                // What the nose cannot enter (a groove narrower than it, a
+                // step lower than it) the path passes over, and is reported
+                // as left for another tool (#467).
+                let super::profile::Reach { path, left: tight } =
+                    job.part.reach(rn + allowance_mm)?;
                 let points = chain(&path, tol / 4.);
                 // Where the passes work (#418): between the operation's
                 // bounds, at most to the clearance in front of the chuck.
@@ -3996,10 +4000,16 @@ impl<'a> TurnSession<'a> {
                                 job.part.z_range(),
                             )
                         })
-                        .chain(left_dips.iter().filter_map(|dip| {
-                            let range = [dip.left[0].max(z_end), dip.left[1].min(z_top)];
-                            (range[1] - range[0] > 1e-9).then_some(range)
-                        }))
+                        .chain(
+                            left_dips
+                                .iter()
+                                .map(|dip| dip.left)
+                                .chain(tight)
+                                .filter_map(|left| {
+                                    let range = [left[0].max(z_end), left[1].min(z_top)];
+                                    (range[1] - range[0] > 1e-9).then_some(range)
+                                }),
+                        )
                         .collect(),
                 );
             }
@@ -4254,7 +4264,11 @@ impl<'a> TurnSession<'a> {
                         "{id}: inside roughing needs a boring tool (side inner), a positive depth of cut and retract, allowance not negative"
                     ));
                 }
-                let points = chain(&bore.bore_path(rn + allowance_mm)?, tol / 4.);
+                // What of the bore the nose cannot enter the path passes
+                // over, and is reported as left for another tool (#467).
+                let reach = bore.bore_reach(rn + allowance_mm)?;
+                report.left_for_another_tool_z_mm = reach.left;
+                let points = chain(&reach.path, tol / 4.);
                 let front = job.part.z_range()[1];
                 // The hole already open: the least certain bore over the
                 // length to rough.
@@ -4345,7 +4359,10 @@ impl<'a> TurnSession<'a> {
                         "{id}: compensation=\"control\" is planned for thermal cutting only (ThermalCut): use \"computer\" or \"wear\""
                     ));
                 }
-                let path = bore.bore_path(rn + allowance_mm)?;
+                // What of the bore the nose cannot enter the path passes
+                // over, and is reported as left for another tool (#467).
+                let super::profile::Reach { path, left } = bore.bore_reach(rn + allowance_mm)?;
+                report.left_for_another_tool_z_mm = left;
                 let first = path[0].start();
                 approach(&mut *planner, &mut report, [z_start, first[1]])?;
                 // Wear compensation: inside, the tool is on the left of the
@@ -4674,7 +4691,10 @@ impl<'a> TurnSession<'a> {
                     ));
                 }
                 let feed = feed_of(*feed_mm_rev)?;
-                let path = job.part.offset(rn + allowance_mm)?;
+                // What the nose cannot enter the path passes over, and is
+                // reported as left for another tool (#467).
+                let super::profile::Reach { path, left: tight } =
+                    job.part.reach(rn + allowance_mm)?;
                 // Where the path is followed (#418): between the operation's
                 // bounds, at most to the clearance in front of the chuck.
                 // With bounds or a grip the path is cut exactly there, and
@@ -4682,6 +4702,15 @@ impl<'a> TurnSession<'a> {
                 // operation or chucking.
                 let window = chucking::window(&id, job, *z_from_mm, *z_to_mm)?;
                 report.left_for_another_setup_z_mm = window.left.clone();
+                let in_window = |left: [f64; 2]| {
+                    let range = [
+                        left[0].max(window.lo),
+                        left[1].min(window.hi.unwrap_or(f64::INFINITY)),
+                    ];
+                    (range[1] - range[0] > 1e-9).then_some(range)
+                };
+                report.left_for_another_tool_z_mm =
+                    tight.iter().copied().filter_map(in_window).collect();
                 // Where the insert cannot follow the path (#458): bridged at
                 // the steepest angles it follows, as roughing goes over a
                 // rise (#450), and the profile under the bridge reported as
@@ -4696,7 +4725,13 @@ impl<'a> TurnSession<'a> {
                         [follow_limit(&geom, true), follow_limit(&geom, false)],
                         [window.lo, window.hi.unwrap_or(f64::INFINITY)],
                     );
-                    report.left_for_another_tool_z_mm = reach.left;
+                    report.left_for_another_tool_z_mm = chucking::joined(
+                        reach
+                            .left
+                            .into_iter()
+                            .chain(std::mem::take(&mut report.left_for_another_tool_z_mm))
+                            .collect(),
+                    );
                     reach.path
                 };
                 if path.is_empty() {

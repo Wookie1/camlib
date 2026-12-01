@@ -1876,3 +1876,113 @@ fn a_shoulder_behind_a_ball_collar_and_a_back_taper_is_roughed_at_least_as_befor
     assert_eq!(left[0][0], -85., "{left:?}");
     assert!((left[0][1] + 35.946).abs() < 1e-3, "{left:?}");
 }
+
+/// #467: r 24 from the front to z -115, a 0.05 mm step down, r 23.95 on to
+/// the back at z -120.
+const LOW_STEP: [[f64; 3]; 5] = [
+    [0., 0., 0.],
+    [24., 0., 0.],
+    [24., -115., 0.],
+    [23.95, -115., 0.],
+    [23.95, -120., 0.],
+];
+
+/// #467: r 23 with a groove 1.6 mm wide and 4 mm deep at z -104 to -105.6.
+const NARROW_GROOVE: [[f64; 3]; 7] = [
+    [0., 0., 0.],
+    [23., 0., 0.],
+    [23., -104., 0.],
+    [19., -104., 0.],
+    [19., -105.6, 0.],
+    [23., -105.6, 0.],
+    [23., -120., 0.],
+];
+
+/// Face, rough (the allowance given) and finish with the one tool.
+fn roughed_and_finished(profile: &[[f64; 3]], allowance: f64, to: Option<f64>) -> TurningJob {
+    let mut j = on_r25(profile, ccmt_by_code());
+    let mut operations = serde_json::to_value(&j.operations).unwrap();
+    operations[1]["allowance_mm"] = json!(allowance);
+    let mut finish = finish();
+    finish["tool"] = json!("t");
+    if let Some(to) = to {
+        operations[1]["z_to_mm"] = json!(to);
+        finish["z_to_mm"] = json!(to);
+    }
+    operations.as_array_mut().unwrap().push(finish);
+    j.operations = serde_json::from_value(operations).unwrap();
+    j
+}
+
+#[test]
+fn a_step_lower_than_the_nose_does_not_stop_roughing_or_finishing() {
+    // #467: the step's wall (0.05 mm) is lower than the nose (0.4, with the
+    // rough's allowance 0.7), so its foot had no nose-centre point and
+    // both operations were refused whole ("the concave corner ... is too
+    // tight"), wherever they worked. The nose now rolls round the step's
+    // edge onto the lower diameter, and the stretch it lands past is
+    // reported.
+    let landing = |d: f64| -115. - (d * d - (d - 0.05) * (d - 0.05)).sqrt();
+    let j = roughed_and_finished(&LOW_STEP, 0.3, None);
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    // (The rough's range is joined with what its own passes leave behind
+    // the front; the finish's with the fall from the step's edge its
+    // insert cannot follow, #458.)
+    let covers = |got: &[[f64; 2]], want: [f64; 2]| {
+        got.iter()
+            .any(|r| r[0] <= want[0] + 1e-9 && r[1] >= want[1] - 1e-9)
+    };
+    let rough = &plan.reports[1].left_for_another_tool_z_mm;
+    assert!(covers(rough, [landing(0.7), -115.]), "{rough:?}");
+    let finish = &plan.reports[2].left_for_another_tool_z_mm;
+    assert_eq!(finish.len(), 1, "{finish:?}");
+    assert!(covers(finish, [landing(0.4), -115.]), "{finish:?}");
+    assert!(finish[0][0] > -116. && finish[0][1] == -115., "{finish:?}");
+    // The finish turned both diameters to size.
+    for (i, cell) in plan.stock.cells().iter().enumerate() {
+        let [a, b] = plan.stock.bin(i);
+        if a >= -114. && b <= -1. {
+            assert!(cell.outer.upper_mm <= 24. + 1e-6, "z {a}..{b}: {cell:?}");
+        }
+        if a >= -119. && b <= -116. {
+            assert!(cell.outer.upper_mm <= 23.95 + 1e-6, "z {a}..{b}: {cell:?}");
+        }
+    }
+    // Stopped in front of the step, the operations report nothing of it.
+    let j = roughed_and_finished(&LOW_STEP, 0.3, Some(-40.));
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    for report in &plan.reports[1..] {
+        assert!(report.left_for_another_tool_z_mm.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn a_groove_narrower_than_the_nose_does_not_stop_roughing_or_finishing() {
+    // #467: with the rough's allowance 0.5 the nose centre needs 1.8 mm,
+    // and the groove is 1.6 wide: no pass goes into it. The rough was
+    // refused whole; it now passes over the groove and reports it. The
+    // finish's nose (0.4) fits, but its insert cannot follow the wall
+    // down: bridged and reported as before (#458).
+    let j = roughed_and_finished(&NARROW_GROOVE, 0.5, None);
+    let plan = planned(&j).unwrap();
+    replays(&j, &plan);
+    for report in &plan.reports[1..] {
+        let left = &report.left_for_another_tool_z_mm;
+        assert_eq!(left.len(), 1, "{report:?}");
+        assert!(
+            left[0][0] <= -105.6 + 1e-9 && left[0][1] >= -104. - 1e-9,
+            "{left:?}"
+        );
+    }
+    let finish = &plan.reports[2].left_for_another_tool_z_mm;
+    assert!(finish[0][0] > -112. && finish[0][1] < -103., "{finish:?}");
+    // Behind the groove the bar is turned to size.
+    for (i, cell) in plan.stock.cells().iter().enumerate() {
+        let [a, b] = plan.stock.bin(i);
+        if (a >= -103. && b <= -1.) || (a >= -119. && b <= -113.) {
+            assert!(cell.outer.upper_mm <= 23. + 1e-6, "z {a}..{b}: {cell:?}");
+        }
+    }
+}

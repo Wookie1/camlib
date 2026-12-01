@@ -3347,9 +3347,16 @@ roughing setup its allowance.
   center a nose radius (plus allowance) outside it: rounded at convex
   corners, trimmed at concave ones. Tangent offset segments share one
   represented endpoint, so rounding at their join does not introduce a tiny
-  connecting move (#242). A feature too small for the nose is
-  refused (a concave arc no larger than the nose radius plus allowance
-  included). Where the insert cannot follow that path (#458), it is
+  connecting move (#242). A feature too small for the nose (a step lower
+  than the nose radius plus allowance, a groove narrower than twice it, a
+  fillet tighter than it) is passed over (#467): the nose center keeps to
+  the boundary of where it can be (the same offsets and corner arcs, cut
+  where they cross), and the stretch of the profile between the two points
+  the nose touches on either side of the feature is reported in
+  `left_for_another_tool_z_mm`. `TurnRough`, `TurnBoreRough` and
+  `TurnBoreFinish` take the same path and report the same stretch. Only a
+  profile whose own ends have no room for the nose is refused. Where the
+  insert cannot follow that path (#458), it is
   bridged: where the path falls toward the chuck more steeply than the
   insert trails its nose (180 degrees less the approach and included
   angles for an ISO insert: 5 degrees for an 80 degree insert on a 95

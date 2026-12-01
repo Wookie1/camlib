@@ -1179,6 +1179,9 @@ class TurnRough:
     down the profile behind it; only the dip is left and reported in
     ``left_for_another_tool_z_mm``. A pass whose bridged path any move
     check would refuse is planned without the bridge, as before (#466).
+    A feature the nose (with the allowance) cannot enter, as a groove
+    narrower than it or a step lower than it, is passed over and reported
+    there too (#467).
 
     ``z_from_mm``, ``z_to_mm``: the stretch of the profile this operation
     turns (its nose centre works between them; either may be left out). The
@@ -1408,7 +1411,9 @@ class TurnFinish:
     insert follows, never below the path, and the profile under each bridge
     is left for another tool: the report lists it in
     ``left_for_another_tool_z_mm``. A path the insert follows wholly is
-    planned as it always was.
+    planned as it always was. A feature the nose cannot enter (a groove
+    narrower than it, a step lower than it, a fillet tighter than it) is
+    passed over and reported there too (#467).
 
     The exit is a feed along X, then the rapid: one ``clearance_mm`` off the
     last diameter, or, where the path ends against stock still standing (a
