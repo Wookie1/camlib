@@ -1178,6 +1178,85 @@ mod tests {
         assert_eq!(fillet.bore_reach(0.1).unwrap().left, Vec::<[f64; 2]>::new());
     }
 
+    /// Generated profiles (diameters, steps up and down from 0.02 mm to
+    /// 4 mm, tapers, runs from 0.02 mm to 6 mm), each offset by noses from
+    /// smaller than its smallest feature to larger than most of them:
+    /// every path `reach` gives is joined from the profile's start to its
+    /// end and exactly the nose's distance from the profile along its
+    /// length, and what it reports left lies within the profile.
+    #[test]
+    fn generated_profiles_are_offset_to_the_boundary_or_refused() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            // xorshift64*: a fixed sequence.
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut planned, mut general) = (0, 0);
+        for _ in 0..400 {
+            let mut r = 8. + 10. * next();
+            let mut z = 0.;
+            let mut points = vec![[0., 0., 0.], [r, 0., 0.]];
+            for _ in 0..(3 + (next() * 6.) as usize) {
+                let run = if next() < 0.4 {
+                    0.02 + 0.6 * next()
+                } else {
+                    0.5 + 5.5 * next()
+                };
+                let rise = if next() < 0.5 {
+                    0.02 + 0.5 * next()
+                } else {
+                    0.5 + 3.5 * next()
+                } * if next() < 0.5 { -1. } else { 1. };
+                let taper = next() < 0.3;
+                z -= run;
+                if !taper {
+                    points.push([r, z, 0.]);
+                }
+                r = (r + rise).clamp(4., 30.);
+                if points.last().unwrap()[..2] != [r, z] {
+                    points.push([r, z, 0.]);
+                }
+            }
+            points.push([r, z - 5., 0.]);
+            let profile = TurnProfile { points };
+            if profile.segments().is_err() {
+                continue;
+            }
+            let [z_lo, z_hi] = profile.z_range();
+            for d in [0.01, 0.2, 0.4, 0.7, 1.2] {
+                let Ok(reach) = profile.reach(d) else {
+                    continue;
+                };
+                planned += 1;
+                general += usize::from(profile.offset_pairwise(d).is_err());
+                assert_boundary(&profile, &reach.path, d);
+                let (start, end) = (
+                    reach.path.first().unwrap().start(),
+                    reach.path.last().unwrap().end(),
+                );
+                assert!(
+                    (start[0] - d).abs() < 1e-9 && start[1].abs() < 1e-9,
+                    "{profile:?} {d}"
+                );
+                assert!(
+                    (end[0] - z_lo).abs() < 1e-9 && (end[1] - r - d).abs() < 1e-9,
+                    "{profile:?} {d}"
+                );
+                for left in &reach.left {
+                    assert!(
+                        left[0] >= z_lo - 1e-9 && left[1] <= z_hi + 1e-9 && left[0] < left[1],
+                        "{profile:?} {d}: {left:?}"
+                    );
+                }
+            }
+        }
+        // Every one is planned, most of them only by the general path.
+        assert!(planned == 2000 && general > 1000, "{planned} {general}");
+    }
+
     #[test]
     fn a_profile_with_no_room_at_its_end_is_still_refused() {
         // The profile ends in a groove narrower than the nose: no path
