@@ -1177,7 +1177,8 @@ class TurnRough:
     A dip the insert cannot follow down (a groove in a taper) is bridged at
     the insert's limit, as ``TurnFinish`` bridges it, and the pass goes on
     down the profile behind it; only the dip is left and reported in
-    ``left_for_another_tool_z_mm``.
+    ``left_for_another_tool_z_mm``. A pass whose bridged path any move
+    check would refuse is planned without the bridge, as before (#466).
 
     ``z_from_mm``, ``z_to_mm``: the stretch of the profile this operation
     turns (its nose centre works between them; either may be left out). The

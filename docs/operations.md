@@ -3288,6 +3288,12 @@ roughing setup its allowance.
   nothing, the steep stretch is a descent the insert cannot follow, and
   the pass stops at the front as above. A pass is planned along a bridge
   only when the plain path stops it; every other pass is planned as before.
+  And only when every one of its moves passes the move checks (#466): a
+  pass along a bridge that the checks would refuse anywhere (behind a
+  front-facing shoulder, the insert's body under its trailing side can
+  meet the stock its own descent at the insert's limit left) is planned on
+  the plain path instead, exactly as before #463, and what lies behind the
+  rise it stops at is reported in `left_for_another_tool_z_mm`.
 - `TurnGroove(z_from_mm, z_to_mm, bottom_radius_mm, peck_mm=None,
   overlap_mm=0.2)`: plunges of a `GrooveInsert` tool across a groove that is
   in the profile (internal grooves with a `side="inner"` tool: in the

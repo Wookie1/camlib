@@ -1218,9 +1218,50 @@ pub(crate) fn tool_geometry(
     })
 }
 
+/// Where the planner stood (`Planner::mark`), to go back to: everything a
+/// move changes.
+struct Mark {
+    stock: TurnStock,
+    events: usize,
+    deltas: usize,
+    position: [f64; 2],
+    emitted: [f64; 2],
+    next_id: u64,
+    last_cut: Option<([f64; 2], [f64; 2])>,
+    last_thread: Option<[f64; 2]>,
+}
+
 impl Planner<'_> {
     fn geometry(&self, t: &TurningTool) -> Result<ToolGeom, String> {
         tool_geometry(t, self.job.controlled_point)
+    }
+
+    /// Where the planner stands now, for `back_to`.
+    fn mark(&self) -> Mark {
+        Mark {
+            stock: self.stock.clone(),
+            events: self.events.len(),
+            deltas: self.deltas.len(),
+            position: self.position,
+            emitted: self.emitted,
+            next_id: self.next_id,
+            last_cut: self.last_cut,
+            last_thread: self.last_thread,
+        }
+    }
+
+    /// Undo every move planned since `mark`: as if they had never been
+    /// planned (nothing leaves the planner before an operation is planned
+    /// whole).
+    fn back_to(&mut self, mark: Mark) {
+        self.stock = mark.stock;
+        self.events.truncate(mark.events);
+        self.deltas.truncate(mark.deltas);
+        self.position = mark.position;
+        self.emitted = mark.emitted;
+        self.next_id = mark.next_id;
+        self.last_cut = mark.last_cut;
+        self.last_thread = mark.last_thread;
     }
 
     /// Check the tool standing where it is, with a rapid's checks (no tool
@@ -3758,76 +3799,82 @@ impl<'a> TurnSession<'a> {
                     // pass descends along the path with the dip bridged.
                     // Only then: a pass the path never stops is planned as
                     // before.
-                    let mut crossed: Vec<Dip> = vec![];
-                    let mut behind = match ahead.as_slice() {
-                        [piece] => {
-                            let plain = behind_stop(piece, v_pass, z_end, limits);
-                            if plain.blocked.is_none() {
-                                plain
-                            } else {
-                                let (path, dips) = bridged
-                                    .get_or_insert_with(|| bridge_dips(piece, &profile, limits));
-                                let over = behind_stop(path, v_pass, z_end, limits);
-                                // Taken only where it brings the pass down
-                                // to its level behind a dip: a bridge the
-                                // pass rides without coming down behind it
-                                // (a groove in a collar the pass is below)
-                                // gains nothing, and the pass is left as
-                                // it was.
-                                let reached = over
-                                    .moves
-                                    .iter()
-                                    .filter(|p| (p[1] - v_pass).abs() <= 1e-9)
-                                    .map(|p| p[0])
-                                    .fold(f64::INFINITY, f64::min);
-                                let past_stop = |dip: &&Dip| dip.path[1] <= stop;
-                                if dips
-                                    .iter()
-                                    .filter(past_stop)
-                                    .any(|dip| dip.path[0] >= reached)
-                                {
-                                    // The dips the pass goes past.
-                                    let deepest = over
-                                        .moves
-                                        .iter()
-                                        .map(|p| p[0])
-                                        .fold(f64::INFINITY, f64::min);
-                                    crossed.extend(
-                                        dips.iter()
-                                            .filter(past_stop)
-                                            .filter(|dip| dip.path[0] >= deepest),
-                                    );
-                                    over
-                                } else {
-                                    plain
-                                }
-                            }
-                        }
+                    let goes_on = stop < begin - tol;
+                    let mut plain = match ahead.as_slice() {
+                        [piece] => behind_stop(piece, v_pass, z_end, limits),
                         _ => Behind::default(),
                     };
-                    let goes_on = stop < begin - tol;
-                    if !goes_on {
-                        behind.moves.clear();
-                        crossed.clear();
+                    // The pass over the bridged path, and the dips it goes
+                    // past, where it takes that path.
+                    let mut over: Option<(Behind, Vec<Dip>)> = None;
+                    if let [piece] = ahead.as_slice()
+                        && plain.blocked.is_some()
+                    {
+                        let (path, dips) =
+                            bridged.get_or_insert_with(|| bridge_dips(piece, &profile, limits));
+                        let bridged_pass = behind_stop(path, v_pass, z_end, limits);
+                        // Taken only where it brings the pass down to its
+                        // level behind a dip: a bridge the pass rides
+                        // without coming down behind it (a groove in a
+                        // collar the pass is below) gains nothing, and the
+                        // pass is left as it was. Where the pass ends on
+                        // the wall the bridge comes down on (a shoulder
+                        // facing the front, #466), its end and the
+                        // bridge's are the same z computed two ways: equal
+                        // within rounding.
+                        let reached = bridged_pass
+                            .moves
+                            .iter()
+                            .filter(|p| (p[1] - v_pass).abs() <= 1e-9)
+                            .map(|p| p[0])
+                            .fold(f64::INFINITY, f64::min);
+                        let past_stop = |dip: &&Dip| dip.path[1] <= stop;
+                        if dips
+                            .iter()
+                            .filter(past_stop)
+                            .any(|dip| dip.path[0] >= reached - 1e-9)
+                        {
+                            // The dips the pass goes past.
+                            let deepest = bridged_pass
+                                .moves
+                                .iter()
+                                .map(|p| p[0])
+                                .fold(f64::INFINITY, f64::min);
+                            let crossed = dips
+                                .iter()
+                                .filter(past_stop)
+                                .filter(|dip| dip.path[0] >= deepest)
+                                .copied()
+                                .collect();
+                            over = Some((bridged_pass, crossed));
+                        }
                     }
-                    blocked.extend(behind.blocked);
-                    left_dips.extend(crossed);
-                    // How far toward the chuck the pass gets.
-                    let deepest = behind.moves.iter().map(|p| p[0]).fold(stop, f64::min);
-                    if deepest < enter - tol {
-                        let descent = if first {
-                            first = false;
-                            approach(&mut *planner, &mut report, [begin, v_pass])
+                    if !goes_on {
+                        plain.moves.clear();
+                        if let Some((pass, crossed)) = &mut over {
+                            pass.moves.clear();
+                            crossed.clear();
+                        }
+                    }
+                    // The pass along `behind`: down to its level beyond the
+                    // stock end, along it to its stop, on behind it, and
+                    // back out to where the passes start.
+                    let cut = |planner: &mut Planner,
+                               report: &mut TurnReport,
+                               behind: &Behind,
+                               first: &mut bool|
+                     -> Result<(), String> {
+                        // How far toward the chuck the pass gets.
+                        let deepest = behind.moves.iter().map(|p| p[0]).fold(stop, f64::min);
+                        if deepest >= enter - tol {
+                            return Ok(());
+                        }
+                        let descent = if *first {
+                            *first = false;
+                            approach(&mut *planner, report, [begin, v_pass])
                         } else {
                             // Beyond the stock end: straight down to the pass.
-                            planner.emit(
-                                &geom,
-                                &id,
-                                [begin, v_pass],
-                                MoveKind::Rapid,
-                                None,
-                                &mut report,
-                            )
+                            planner.emit(&geom, &id, [begin, v_pass], MoveKind::Rapid, None, report)
                         };
                         if let Err(error) = descent {
                             // A pass behind a front bound inside the stock is
@@ -3859,16 +3906,9 @@ impl<'a> TurnSession<'a> {
                             }
                             return Err(error);
                         }
-                        planner.emit(
-                            &geom,
-                            &id,
-                            [stop, v_pass],
-                            MoveKind::Cut,
-                            feed,
-                            &mut report,
-                        )?;
+                        planner.emit(&geom, &id, [stop, v_pass], MoveKind::Cut, feed, report)?;
                         for &to in &behind.moves {
-                            planner.emit(&geom, &id, to, MoveKind::Cut, feed, &mut report)?;
+                            planner.emit(&geom, &id, to, MoveKind::Cut, feed, report)?;
                         }
                         let end = planner.position;
                         planner.emit(
@@ -3877,7 +3917,7 @@ impl<'a> TurnSession<'a> {
                             [end[0] + retract_mm, end[1] + retract_mm],
                             MoveKind::Retract,
                             feed,
-                            &mut report,
+                            report,
                         )?;
                         let pos = planner.position;
                         if !behind.moves.is_empty() {
@@ -3889,20 +3929,52 @@ impl<'a> TurnSession<'a> {
                                 [pos[0], pos[1].max(safe_r)],
                                 MoveKind::Rapid,
                                 None,
-                                &mut report,
+                                report,
                             )?;
                         }
                         let pos = planner.position;
-                        planner.emit(
-                            &geom,
-                            &id,
-                            [begin, pos[1]],
-                            MoveKind::Rapid,
-                            None,
-                            &mut report,
-                        )?;
+                        planner.emit(&geom, &id, [begin, pos[1]], MoveKind::Rapid, None, report)?;
                         report.passes += 1;
-                    }
+                        Ok(())
+                    };
+                    // The bridged pass is planned only where every one of
+                    // its moves passes the move checks as it is (#466). Where
+                    // one is refused, the pass is undone and planned on the
+                    // plain path, exactly as before #463: what the bridge
+                    // would have reached stays reported as left for another
+                    // tool (`blocked`), and nothing reaches the program but
+                    // checked moves. (Behind a front-facing shoulder, a
+                    // pass coming down the bridge at the insert's trailing
+                    // angle could start along its level with the
+                    // worst-case insert body under its trailing side
+                    // inside the stock the descent left, as the stock
+                    // model holds it.)
+                    let (behind, crossed) = match over {
+                        Some((pass, crossed)) if !pass.moves.is_empty() => {
+                            let (mark, kept, was_first) = (planner.mark(), report.clone(), first);
+                            match cut(&mut *planner, &mut report, &pass, &mut first) {
+                                Ok(()) => (pass, crossed),
+                                Err(error) if error == CANCELLED => return Err(error),
+                                Err(_) => {
+                                    planner.back_to(mark);
+                                    report = kept;
+                                    first = was_first;
+                                    cut(&mut *planner, &mut report, &plain, &mut first)?;
+                                    (plain, vec![])
+                                }
+                            }
+                        }
+                        Some((pass, crossed)) => {
+                            cut(&mut *planner, &mut report, &pass, &mut first)?;
+                            (pass, crossed)
+                        }
+                        None => {
+                            cut(&mut *planner, &mut report, &plain, &mut first)?;
+                            (plain, vec![])
+                        }
+                    };
+                    blocked.extend(behind.blocked);
+                    left_dips.extend(crossed);
                 }
                 // Left for another operation or chucking (bounded only):
                 // the profile outside the window.
