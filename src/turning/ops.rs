@@ -3230,15 +3230,114 @@ fn pass_levels(
     levels
 }
 
+/// The stock in hand (#468): the largest outer radius still standing over
+/// z `z0` to `z1` (the smallest inner one, `inside` a bore), over the bins
+/// that may hold material. None where none may.
+fn standing(stock: &TurnStock, [z0, z1]: [f64; 2], inside: bool) -> Option<f64> {
+    let radii = (0..stock.cells().len())
+        .filter(|&i| {
+            let [a, b] = stock.bin(i);
+            let c = stock.cells()[i];
+            b > z0 && a < z1 && c.outer.upper_mm > c.inner.lower_mm
+        })
+        .map(|i| {
+            let c = stock.cells()[i];
+            if inside {
+                c.inner.lower_mm
+            } else {
+                c.outer.upper_mm
+            }
+        });
+    let found = if inside {
+        radii.fold(f64::INFINITY, f64::min)
+    } else {
+        radii.fold(f64::NEG_INFINITY, f64::max)
+    };
+    found.is_finite().then_some(found)
+}
+
+/// The stock in hand (#468): the frontmost z at which material may still
+/// stand between radii `r0` and `r1`. None where none may.
+fn standing_face(stock: &TurnStock, [r0, r1]: [f64; 2]) -> Option<f64> {
+    let face = (0..stock.cells().len())
+        .filter(|&i| {
+            let c = stock.cells()[i];
+            c.outer.upper_mm > c.inner.lower_mm && c.outer.upper_mm > r0 && c.inner.lower_mm < r1
+        })
+        .map(|i| stock.bin(i)[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    face.is_finite().then_some(face)
+}
+
+/// A rapid on trial (#468): planned if every check passes it, and
+/// otherwise undone as if it had never been planned (false). The checks
+/// are the rapid's own, unchanged.
+fn rapid_if_clear(
+    p: &mut Planner,
+    geom: &ToolGeom,
+    id: &str,
+    to: [f64; 2],
+    report: &mut TurnReport,
+) -> Result<bool, String> {
+    let (mark, kept) = (p.mark(), report.clone());
+    match p.emit(geom, id, to, MoveKind::Rapid, None, report) {
+        Ok(()) => Ok(true),
+        Err(error) if error == CANCELLED => Err(error),
+        Err(_) => {
+            p.back_to(mark);
+            *report = kept;
+            Ok(false)
+        }
+    }
+}
+
+/// Before a radial plunge at `u` from `top` (where the tool is, clear of
+/// the bar) to `bottom` (#468): a rapid toward the stock still standing
+/// under the blade (z `z0` to `z1`), to one clearance short of it, so the
+/// feed starts at the stock in hand and not at the bar it was cut from.
+/// Returned: the nose-center radius the feed starts from (`top` where that
+/// rapid is not clear, or nothing is gained) and the one the stock begins
+/// at.
+#[allow(clippy::too_many_arguments)]
+fn down_to_stock(
+    p: &mut Planner,
+    geom: &ToolGeom,
+    id: &str,
+    u: f64,
+    [top, bottom]: [f64; 2],
+    over: [f64; 2],
+    [rn, clearance]: [f64; 2],
+    report: &mut TurnReport,
+) -> Result<[f64; 2], String> {
+    let inside = bottom > top;
+    let Some(stands) = standing(&p.stock, over, inside) else {
+        return Ok([top, top]);
+    };
+    let (surface, start) = if inside {
+        let surface = (stands - rn).clamp(top, bottom);
+        (surface, (surface - clearance).max(top))
+    } else {
+        let surface = (stands + rn).clamp(bottom, top);
+        (surface, (surface + clearance).min(top))
+    };
+    if (start - top).abs() <= 1e-6 || !rapid_if_clear(p, geom, id, [u, start], report)? {
+        return Ok([top, surface]);
+    }
+    Ok([start, surface])
+}
+
 /// A radial plunge of the nose center at `u` from `top` down to `bottom`,
-/// in pecks (retracting half a peck after each) when `peck` is set.
+/// in pecks (retracting half a peck after each, no further than `top`)
+/// when `peck` is set. The pecks count from `surface`, where the stock in
+/// hand begins (#468): the first one feeds through the clearance over it
+/// and one peck in.
 #[allow(clippy::too_many_arguments)]
 fn plunge(
     p: &mut Planner,
     geom: &ToolGeom,
     id: &str,
     u: f64,
-    top: f64,
+    [top, surface]: [f64; 2],
     bottom: f64,
     peck: Option<f64>,
     feed: Option<f64>,
@@ -3248,7 +3347,11 @@ fn plunge(
     let s = if bottom < top { 1. } else { -1. };
     match peck {
         Some(step) if step > 0. => {
-            let mut r = top;
+            let mut r = surface;
+            if s * (r - bottom) <= 1e-9 {
+                // Nothing stands over the bottom: one feed to it.
+                return p.emit(geom, id, [u, bottom], MoveKind::Plunge, feed, report);
+            }
             while s * (r - bottom) > 1e-9 {
                 r = if s > 0. {
                     (r - step).max(bottom)
@@ -3790,9 +3893,18 @@ impl<'a> TurnSession<'a> {
                 let profile = job.part.segments()?;
                 let mut left_dips: Vec<Dip> = vec![];
                 let mut first = true;
-                for v_pass in
-                    pass_levels(&points, [z_end, z_top], top + rn, lowest, *depth_of_cut_mm)
-                {
+                // From the stock in hand over the stretch (#468), not from
+                // the bar: what an earlier operation turned down is not
+                // passed over again level by level.
+                let stands = standing(&planner.stock, [z_end, z_top], false)
+                    .map_or(top, |stands| stands.min(top));
+                for v_pass in pass_levels(
+                    &points,
+                    [z_end, z_top],
+                    stands + rn,
+                    lowest,
+                    *depth_of_cut_mm,
+                ) {
                     let stop = reach(v_pass);
                     // Type II (#450): behind the rise that stops the axial
                     // cut, along the profile over it and down to the pass.
@@ -3941,6 +4053,24 @@ impl<'a> TurnSession<'a> {
                         report.passes += 1;
                         Ok(())
                     };
+                    // A pass that cuts nothing is not made (#468): one
+                    // stopped in front of the faced end, or over what an
+                    // earlier operation turned down. Planned, and undone
+                    // where it left the stock as it was.
+                    let cut = |planner: &mut Planner,
+                               report: &mut TurnReport,
+                               behind: &Behind,
+                               first: &mut bool|
+                     -> Result<(), String> {
+                        let (mark, kept, was_first) = (planner.mark(), report.clone(), *first);
+                        cut(planner, report, behind, first)?;
+                        if planner.stock.cells() == mark.stock.cells() {
+                            planner.back_to(mark);
+                            *report = kept;
+                            *first = was_first;
+                        }
+                        Ok(())
+                    };
                     // The bridged pass is planned only where every one of
                     // its moves passes the move checks as it is (#466). Where
                     // one is refused, the pass is undone and planned on the
@@ -3991,7 +4121,28 @@ impl<'a> TurnSession<'a> {
                 report.left_for_another_tool_z_mm = chucking::joined(
                     blocked
                         .iter()
-                        .filter_map(|&peak| {
+                        .flat_map(|&peak| {
+                            // The stretches are the nose centre's: it
+                            // leaves the peak's level up to a nose (and
+                            // the allowance) behind the profile's corner
+                            // the fall begins at, and is back at it as far
+                            // in front of the corner a rise ends at. The
+                            // report is of the profile: each end is put on
+                            // that corner, where there is one.
+                            let d = rn + allowance_mm;
+                            let corner = move |z: f64, ahead: f64| {
+                                job.part
+                                    .points
+                                    .iter()
+                                    .filter(|p| p[0] >= peak[1] - d - tol)
+                                    .map(|p| p[1])
+                                    .filter(|c| {
+                                        let off = (c - z) * ahead;
+                                        (-1e-9..=d + tol).contains(&off)
+                                    })
+                                    .min_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs()))
+                                    .unwrap_or(z)
+                            };
                             chucking::behind_peak(
                                 &points,
                                 [z_end, z_top],
@@ -3999,6 +4150,10 @@ impl<'a> TurnSession<'a> {
                                 tol,
                                 job.part.z_range(),
                             )
+                            .into_iter()
+                            .map(move |[end, start]| {
+                                [corner(end, -1.).max(z_end), corner(start, 1.).min(z_top)]
+                            })
                         })
                         .chain(
                             left_dips
@@ -4103,12 +4258,24 @@ impl<'a> TurnSession<'a> {
                     } else {
                         planner.emit(&geom, &id, [u, clear], MoveKind::Rapid, None, &mut report)?;
                     }
+                    // The feed starts at the stock in hand under the blade
+                    // (#468), not at the bar.
+                    let from = down_to_stock(
+                        &mut *planner,
+                        &geom,
+                        &id,
+                        u,
+                        [clear, bottom],
+                        [z - rn, z + geom.blade.abs() + rn],
+                        [rn, job.clearance_mm],
+                        &mut report,
+                    )?;
                     plunge(
                         &mut *planner,
                         &geom,
                         &id,
                         u,
-                        clear,
+                        from,
                         bottom,
                         *peck_mm,
                         feed,
@@ -4529,9 +4696,34 @@ impl<'a> TurnSession<'a> {
                     } else {
                         planner.emit(&geom, &id, [entry, v], MoveKind::Rapid, None, &mut report)?;
                     }
+                    // The feed starts at the face in hand under the blade
+                    // (#468: the bar's end may have been faced off), one
+                    // clearance in front of it where a rapid there is
+                    // clear, and the pecks count from that face.
+                    let surface = standing_face(&planner.stock, [v - rn, v + geom.blade + rn])
+                        .map_or(entry, |face| (face + rn).clamp(bottom, entry));
+                    let start = (surface + job.clearance_mm).min(entry);
+                    let entry_k = if start < entry - 1e-6
+                        && rapid_if_clear(&mut *planner, &geom, &id, [start, v], &mut report)?
+                    {
+                        start
+                    } else {
+                        entry
+                    };
                     match peck_mm {
                         Some(step) if *step > 0. => {
-                            let mut u = entry;
+                            let mut u = surface;
+                            if u <= bottom + 1e-9 {
+                                // Nothing stands over the bottom.
+                                planner.emit(
+                                    &geom,
+                                    &id,
+                                    [bottom, v],
+                                    MoveKind::Plunge,
+                                    feed,
+                                    &mut report,
+                                )?;
+                            }
                             while u > bottom + 1e-9 {
                                 u = (u - step).max(bottom);
                                 planner.emit(
@@ -4543,7 +4735,7 @@ impl<'a> TurnSession<'a> {
                                     &mut report,
                                 )?;
                                 if u > bottom {
-                                    let back = (u + step / 2.).min(entry);
+                                    let back = (u + step / 2.).min(entry_k);
                                     planner.emit(
                                         &geom,
                                         &id,
@@ -4589,7 +4781,10 @@ impl<'a> TurnSession<'a> {
                 match peck_mm {
                     Some(step) if *step > 0. => {
                         let mut z = z_start;
-                        let face = job.stock.z_max_mm;
+                        // The face in hand on the axis (#468), not the
+                        // bar's end before it was faced.
+                        let face = standing_face(&planner.stock, [0., 1e-9])
+                            .map_or(job.stock.z_max_mm, |face| face.min(job.stock.z_max_mm));
                         while z > depth_z_mm + tol {
                             let to = (z.min(face) - step).max(*depth_z_mm);
                             planner.emit(
@@ -4663,12 +4858,24 @@ impl<'a> TurnSession<'a> {
                     z_mm - rn
                 };
                 approach(&mut *planner, &mut report, [u, safe_r])?;
+                // The feed starts at the stock in hand under the blade
+                // (#468), not at the bar.
+                let from = down_to_stock(
+                    &mut *planner,
+                    &geom,
+                    &id,
+                    u,
+                    [safe_r, 0.],
+                    [u - rn, u + geom.blade.abs() + rn],
+                    [rn, job.clearance_mm],
+                    &mut report,
+                )?;
                 plunge(
                     &mut *planner,
                     &geom,
                     &id,
                     u,
-                    safe_r,
+                    from,
                     0.,
                     *peck_mm,
                     feed,
@@ -6198,6 +6405,98 @@ mod tests {
         assert!(plan_err(&bad).contains("into the part"));
     }
 
+    /// An operation's moves of a kind: the tool tip's (x, z) at each one's
+    /// start and end.
+    fn tips(plan: &TurnPlan, op: &str, kind: MoveKind) -> Vec<[[f64; 2]; 2]> {
+        plan.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motion { motion } if motion.operation == op && motion.kind == kind => {
+                    let (a, b) = (motion.curve.start(), motion.curve.end());
+                    Some([[a[0], a[2]], [b[0], b[2]]])
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #468: a groove and a part-off after the rough feed from one
+    /// clearance over the diameter the rough left (15.3), not from over
+    /// the 40 mm bar, and the groove's pecks count from that diameter.
+    #[test]
+    fn plunges_start_at_the_stock_in_hand() {
+        let j = groove_job();
+        let plan = plan(&j).unwrap();
+        let clearance = j.clearance_mm;
+        for op in ["groove", "part_off"] {
+            let plunges = tips(&plan, op, MoveKind::Plunge);
+            let from = plunges[0][0][0];
+            assert!(
+                from > 15.3 && from <= 15.3 + clearance + 1e-6,
+                "{op}: {plunges:?}"
+            );
+            // The rapid down to there comes from over the bar.
+            let rapids = tips(&plan, op, MoveKind::Rapid);
+            assert!(
+                rapids
+                    .iter()
+                    .any(|r| r[0][0] > 20. && (r[1][0] - from).abs() < 1e-9 && r[0][1] == r[1][1]),
+                "{op}: {rapids:?}"
+            );
+        }
+        // The first peck (1 mm) ends 1 mm into the stock in hand; before,
+        // five pecks were fed between the bar's clearance and it.
+        let pecks = tips(&plan, "groove", MoveKind::Plunge);
+        assert!((pecks[0][1][0] - 14.3).abs() < 1e-6, "{pecks:?}");
+        assert!(pecks.iter().all(|p| p[1][0] < 15.3), "{pecks:?}");
+        // The groove and the cut-off are what they were.
+        for (i, c) in plan.stock.cells().iter().enumerate() {
+            let [z0, z1] = plan.stock.bin(i);
+            if z0 >= -27.75 && z1 <= -25.25 {
+                assert!((c.outer.upper_mm - 12.).abs() < 1e-6, "groove {z0} {c:?}");
+            }
+        }
+        // With no rough before them, the bar is the stock in hand: the
+        // plunges start over it as they always did.
+        let mut bare = j.clone();
+        bare.operations.remove(1);
+        let plan = self::plan(&bare).unwrap();
+        let plunges = tips(&plan, "groove", MoveKind::Plunge);
+        assert!(plunges[0][0][0] > 20., "{plunges:?}");
+    }
+
+    /// #468: a rough over what an earlier rough turned makes no pass.
+    #[test]
+    fn a_second_rough_over_the_same_stretch_cuts_nothing() {
+        let mut j = job();
+        j.operations.truncate(2);
+        let mut again = j.operations[1].clone();
+        if let TurnOperation::Rough { id, .. } = &mut again {
+            *id = "rough_again".into();
+        }
+        j.operations.push(again);
+        let plan = plan(&j).unwrap();
+        assert!(plan.reports[1].passes > 0);
+        assert_eq!(plan.reports[2].passes, 0, "{:?}", plan.reports[2]);
+        assert!(tips(&plan, "rough_again", MoveKind::Cut).is_empty());
+        // A rough with a smaller depth of cut after it starts from the
+        // stock in hand: no pass above what the first one left.
+        let mut finer = j.clone();
+        if let TurnOperation::Rough {
+            depth_of_cut_mm,
+            allowance_mm,
+            ..
+        } = &mut finer.operations[2]
+        {
+            *depth_of_cut_mm = 0.1;
+            *allowance_mm = 0.1;
+        }
+        let plan = self::plan(&finer).unwrap();
+        let cuts = tips(&plan, "rough_again", MoveKind::Cut);
+        assert!(!cuts.is_empty());
+        assert!(cuts.iter().all(|c| c[0][0] < 15.3), "{cuts:?}");
+    }
+
     /// #461: a cone barrel (r 11 at z 0 to r 13.5 at z -50) with a round
     /// groove of radius 1 centred at r 13, z -35 (its walls the arc, where
     /// it meets the cone), faced and roughed with the shaft's insert, then
@@ -7119,6 +7418,21 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         });
         let plan = plan(&j).unwrap();
         assert_eq!(plan.reports[1].passes, 2); // a 3 mm ring, a 2 mm blade
+        // #468: the bar's end (z 2) was faced to z 0. Each plunge feeds from
+        // one clearance in front of the face in hand, and its pecks count
+        // from that face: every one ends in the material (before, they
+        // counted from the clearance in front of the bar's end, and four
+        // of seven were in air).
+        let pecks = tips(&plan, "fg", MoveKind::Plunge);
+        assert_eq!(pecks.len(), 6, "{pecks:?}");
+        for plunge in pecks.chunks(3) {
+            assert!(
+                plunge[0][0][1] > 0. && plunge[0][0][1] <= j.clearance_mm + 1e-6,
+                "{pecks:?}"
+            );
+            let ends: Vec<f64> = plunge.iter().map(|p| p[1][1]).collect();
+            assert_eq!(ends, vec![-1., -2., -3.]);
+        }
         // The material check finds the groove cut (only its corner radii left).
         let grooves = |stock: &TurnStock| {
             material_report(&j, stock).unwrap()["findings"]

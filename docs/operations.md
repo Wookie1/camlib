@@ -3294,6 +3294,14 @@ roughing setup its allowance.
   meet the stock its own descent at the insert's limit left) is planned on
   the plain path instead, exactly as before #463, and what lies behind the
   rise it stops at is reported in `left_for_another_tool_z_mm`.
+  The passes start from the stock in hand over the stretch, not from the
+  bar it was cut from, and a pass that would leave the stock as it is (one
+  stopped in front of the faced end, or over what an earlier operation
+  turned down) is not made (#468). Behind a rise no pass gets over, the
+  report lists the stretches where the profile lies below the rise's top,
+  each from the profile's corner where it falls to the one where it is
+  back; a diameter running on at the top's own level is turned by the
+  passes at that level and is not listed.
 - `TurnGroove(z_from_mm, z_to_mm, bottom_radius_mm, peck_mm=None,
   overlap_mm=0.2)`: plunges of a `GrooveInsert` tool across a groove that is
   in the profile (internal grooves with a `side="inner"` tool: in the
@@ -3306,6 +3314,11 @@ roughing setup its allowance.
   round groove of its radius, `z_from_mm`..`z_to_mm` the arc's centre ±
   that radius and `bottom_radius_mm` its lowest radius, is one plunge with
   the nose on the arc. Its moves are lines, as every blade's are.
+  Each plunge (grooving and parting off) feeds from one `clearance_mm` over
+  the stock in hand under the blade, where a rapid down to there from over
+  the bar passes every rapid's checks (otherwise from over the bar, as
+  before), and its pecks count from that stock: none is fed in air above a
+  diameter an earlier operation turned (#468).
 - `TurnThread(z_start_mm, z_end_mm, major_radius_mm, pitch_mm, depth_mm,
   passes=6, infeed_angle_deg=29.5, spring_passes=1)`: single-point threading
   with a `ThreadInsert` tool, spindle-synchronized passes of constant chip
@@ -3325,11 +3338,15 @@ roughing setup its allowance.
   r_out, bottom_z),))`, within the flat front face; below the face the blade
   is checked to stay inside it. The stock records the ring as removed
   (`state.stock()["rings"]`; its radius bounds still count it as possible
-  material, which keeps other tools' checks conservative).
+  material, which keeps other tools' checks conservative). Each plunge
+  feeds from one `clearance_mm` in front of the face in hand under the
+  blade (the bar's end may have been faced off), and its pecks count from
+  that face (#468).
 - `TurnDrill(depth_z_mm, peck_mm=None)`: a `DrillInsert(diameter_mm,
   point_angle_deg, flute_length_mm)` tool on the axis, its tip to
   `depth_z_mm`, in full-retract pecks if set (back in to just above the last
-  depth). The point and body stay inside the `bore`, the holder clear of the
+  depth; the first peck counts from the face in hand on the axis, #468).
+  The point and body stay inside the `bore`, the holder clear of the
   stock; the stock's hole (inner bounds, cone at the bottom) is updated.
 - `TurnBoreRough(z_end_mm, depth_of_cut_mm=1.5, allowance_mm=0.2,
   retract_mm=0.5)`: inside roughing with a boring tool: axial passes opening

@@ -1284,7 +1284,10 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
     // degrees: it cannot follow that cone down, so no pass goes over the
     // front (planning one would cut into the part). The passes stop at the
     // front face as type I passes do, and what lies behind it is left for
-    // another tool: reported, with bounds or without (#458).
+    // another tool: reported, with bounds or without (#458). Stopped in
+    // front of the faced end they cut nothing, and are not made (#468:
+    // each was once fed from the clearance to the face's allowance, in
+    // air).
     let profile = [
         [0., 0., 0.],
         [14., 0., 0.],
@@ -1295,13 +1298,8 @@ fn a_descent_steeper_than_the_insert_follows_is_left_and_a_sharper_insert_roughs
     let plan = planned(&j).unwrap();
     replays(&j, &plan);
     let moves = listed(&plan, "rough");
-    assert_eq!(moves[..4], BARREL_ROUGH[..4]);
-    assert!(
-        ends(&plan, "rough", MoveKind::Cut)
-            .iter()
-            .all(|p| (p[1] - 0.3).abs() < 1e-9),
-        "{moves:?}"
-    );
+    assert!(ends(&plan, "rough", MoveKind::Cut).is_empty(), "{moves:?}");
+    assert_eq!(plan.reports[1].passes, 0);
     assert_eq!(plan.reports[1].left_for_another_tool_z_mm, vec![[-60., 0.]]);
     let j = cone(
         &profile,
@@ -1608,7 +1606,9 @@ fn a_taper_steeper_than_the_insert_follows_is_still_left_and_reported() {
     // degrees and cannot follow it down. It is a descent, not a dip (the
     // line falling at 5 degrees from its top comes down on the diameter,
     // not on a wall rising out of a recess), so nothing changes: the passes
-    // stop at the front face and the rest is left for another tool.
+    // stop at the front face (where, in front of the faced end, they cut
+    // nothing and are not made, #468) and the rest is left for another
+    // tool.
     let drop = 3. / 10f64.to_radians().tan();
     let profile = [
         [0., 0., 0.],
@@ -1624,9 +1624,7 @@ fn a_taper_steeper_than_the_insert_follows_is_still_left_and_reported() {
     let plan = planned(&j).unwrap();
     replays(&j, &plan);
     assert!(
-        ends(&plan, "rough", MoveKind::Cut)
-            .iter()
-            .all(|p| (p[1] - 0.3).abs() < 1e-9),
+        ends(&plan, "rough", MoveKind::Cut).is_empty(),
         "{:?}",
         listed(&plan, "rough")
     );
@@ -1653,8 +1651,10 @@ fn a_dip_a_pass_cannot_come_down_behind_is_planned_as_before() {
     // collar) stop at its front shoulder. The groove's wall is a dip the
     // insert cannot follow, but behind it the collar stands above those
     // passes to its end: a pass riding the bridge would never come down to
-    // its level, so none does (#463), and the plan and its report are what
-    // they were.
+    // its level, so none does (#463), and the plan is what it was. Its
+    // report was the whole stretch behind the collar's front shoulder
+    // ([-40, -19.98]); the passes over the collar turn it, and only the
+    // groove under them is left (#468).
     let j = job(bar(), &GROOVED_COLLAR, -50., None, json!([face(), rough()]));
     let plan = planned(&j).unwrap();
     replays(&j, &plan);
@@ -1663,14 +1663,13 @@ fn a_dip_a_pass_cannot_come_down_behind_is_planned_as_before() {
         plan.reports[1].left_for_another_tool_z_mm.clone(),
     );
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        assert_eq!(got.0, GROOVED_COLLAR_BEFORE.0);
-        assert_eq!(got.1, GROOVED_COLLAR_BEFORE.1);
+        assert_eq!(got.0, GROOVED_COLLAR_BEFORE);
     }
+    assert_eq!(got.1, vec![[-28., -25.]]);
 }
 
-/// The plan above's fingerprint and left ranges, from before #463.
-const GROOVED_COLLAR_BEFORE: ((usize, u64), &[[f64; 2]]) =
-    ((28, 16027074422406403039), &[[-40.0, -19.97664681723867]]);
+/// The plan above's fingerprint, from before #463.
+const GROOVED_COLLAR_BEFORE: (usize, u64) = (28, 16027074422406403039);
 
 /// #466's shaft: r 17 from the front to a collar with 45 degree sides up
 /// to r 20 (z -33 to -36) and back down to r 17 at z -39, there a step
@@ -1771,7 +1770,11 @@ fn a_shoulder_behind_a_collar_is_roughed_as_before_where_the_bridge_is_refused()
     // largest insert the code's tolerance allows has its body under the
     // trailing side on that line: 0.0208 mm into it. Now a bridged pass
     // with a refused move is planned on its plain path, as before #463:
-    // the plan is the one camlib made before (820b813), move for move.
+    // the plan is the one camlib made before (820b813), move for move,
+    // less its last two passes (8 moves), which stopped in front of the
+    // faced end and cut nothing (#468). Left: the profile behind the
+    // collar's top, which the pass over the collar stays above, to the
+    // shoulder (820b813 reported the nose's reach, [-84.3, -32.98]).
     let j = on_r25(&COLLAR_SHOULDER, ccmt_by_code());
     let plan = planned(&j).unwrap();
     replays(&j, &plan);
@@ -1780,9 +1783,11 @@ fn a_shoulder_behind_a_collar_is_roughed_as_before_where_the_bridge_is_refused()
         plan.reports[1].left_for_another_tool_z_mm.clone(),
     );
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        assert_eq!(got.0, COLLAR_SHOULDER_BEFORE.0);
+        assert_eq!(got.0, COLLAR_SHOULDER_PLAN);
     }
-    assert_eq!(got.1, COLLAR_SHOULDER_BEFORE.1);
+    assert_eq!(got.1, vec![[-85., -36.]]);
+    let cuts = ends(&plan, "rough", MoveKind::Cut);
+    assert!(cuts.iter().all(|p| p[1] < 0.), "{cuts:?}");
     // The tool as the other tests declare it (3 mm thick, its outline at
     // its nominal size) clears there: both passes below the collar come
     // down behind it on the bridge and run to the shoulder (the tip 0.4 in
@@ -1804,10 +1809,9 @@ fn a_shoulder_behind_a_collar_is_roughed_as_before_where_the_bridge_is_refused()
     }
 }
 
-/// The plan above's fingerprint and left ranges, from 820b813 (before
-/// #463).
-const COLLAR_SHOULDER_BEFORE: ((usize, u64), &[[f64; 2]]) =
-    ((44, 11590133541700855555), &[[-84.3, -32.98166985490157]]);
+/// The plan above's fingerprint: 820b813's (before #463: 44 moves,
+/// 11590133541700855555) less the two passes in air.
+const COLLAR_SHOULDER_PLAN: (usize, u64) = (36, 6432016612452224865);
 
 #[test]
 fn a_shoulder_behind_a_ball_collar_and_a_back_taper_is_roughed_at_least_as_before() {
@@ -1868,13 +1872,13 @@ fn a_shoulder_behind_a_ball_collar_and_a_back_taper_is_roughed_at_least_as_befor
         }
     }
     // Left for another tool: the profile from the ball's top to the
-    // shoulder (before: [[-84.3, -35.946]], the nose's reach there; now
-    // the profile under the bridge the pass at 20.2 went past, which runs
-    // to the shoulder's foot).
+    // shoulder's foot. From where the nose centre is lower than over the
+    // ball's top (z -36) by more than the tolerance: 0.124 behind it
+    // (#468; before, from the nose's reach in front of the top, -35.946).
     let left = &plan.reports[1].left_for_another_tool_z_mm;
     assert_eq!(left.len(), 1, "{left:?}");
     assert_eq!(left[0][0], -85., "{left:?}");
-    assert!((left[0][1] + 35.946).abs() < 1e-3, "{left:?}");
+    assert!((left[0][1] + 36.124).abs() < 1e-3, "{left:?}");
 }
 
 /// #467: r 24 from the front to z -115, a 0.05 mm step down, r 23.95 on to
