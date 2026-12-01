@@ -439,6 +439,10 @@ def _slot():
     return _options(_support("trochoidal_slot").slot_job())
 
 
+def _slot_over_rough():
+    return _options(_support("trochoidal_slot").over_rough_job())
+
+
 def _chamfer():
     return _options(_support("chamfer").chamfer_job())
 
@@ -1146,6 +1150,14 @@ WORKLOADS = (
         "Straight trochoidal slot",
         {"slot": ("TrochoidalSlot", 34)},
         _slot,
+        _solid("trochoidal_slot"),
+    ),
+    Workload(
+        "trochoidal-slot-over-rough",
+        "mill",
+        "Straight trochoidal slot over a narrower rough on its centreline",
+        {"rough": ("TrochoidalSlot", 34), "slot": ("TrochoidalSlot", 34)},
+        _slot_over_rough,
         _solid("trochoidal_slot"),
     ),
     Workload(

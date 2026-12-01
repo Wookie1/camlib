@@ -1,0 +1,46 @@
+{
+  "name": "trochoidal-slot-over-rough",
+  "operations": {
+    "rough": {
+      "air_cut_mm": 289.17,
+      "cut_mm": 739.946,
+      "cycle_seconds_exact_stop": 115.458,
+      "cycle_seconds_tangent": 98.047,
+      "link_mm": 40.0,
+      "moves": 2844,
+      "plunges": 28,
+      "rapid_mm": 38.631,
+      "removed_mm3": 186.999,
+      "retracts": 4
+    },
+    "slot": {
+      "air_cut_mm": 195.499,
+      "cut_mm": 584.261,
+      "cycle_seconds_exact_stop": 84.654,
+      "cycle_seconds_tangent": 79.654,
+      "link_mm": 40.0,
+      "moves": 522,
+      "plunges": 10,
+      "rapid_mm": 44.014,
+      "removed_mm3": 82.0,
+      "retracts": 4
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 200.112,
+    "cycle_seconds_tangent": 177.7,
+    "material": {
+      "leftover_mm3": [
+        0.0,
+        407.817
+      ],
+      "overcut_mm3": [
+        0.0,
+        53.658
+      ]
+    },
+    "moves": 3366,
+    "post_error": null,
+    "posted_blocks": 3397
+  }
+}

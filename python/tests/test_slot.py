@@ -532,3 +532,29 @@ class TrochoidalSlotWallFinishTest(unittest.TestCase):
         lower, upper = removed(narrow, walls)
         self.assertLessEqual(lower, drawn)
         self.assertGreaterEqual(upper, drawn)
+
+
+class TrochoidalSlotOverRoughTest(unittest.TestCase):
+    """#34: over a rough an earlier operation cut, the slot measures longer advances; on fresh stock it does not."""
+
+    @staticmethod
+    def run_job(job):
+        reports = {}
+        with Simulation(**job) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, OperationUpdate):
+                    reports[update.operation] = update.report
+        return reports
+
+    def test_measured_advances_need_fewer_orbits_within_the_limit(self):
+        from support.trochoidal_slot import over_rough_job, slot_job
+
+        fresh = self.run_job(slot_job())["slot"]
+        over = self.run_job(over_rough_job())["slot"]
+        self.assertNotIn("measured_steps", fresh)
+        self.assertNotIn("step_proof_work", fresh)
+        self.assertGreater(over["measured_steps"], 0)
+        self.assertGreater(over["measured_extra_mm"], 0)
+        self.assertGreater(over["step_proof_work"], 0)
+        self.assertLess(over["controlled_orbits"], fresh["controlled_orbits"])
+        self.assertLessEqual(over["max_bounded_engagement_deg"], 90)

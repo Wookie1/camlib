@@ -722,7 +722,7 @@ impl CommittedColumns {
 /// Undo, wire/foreign deltas and diverged forks replace or differ in that
 /// leaf, and the consumer must rebuild. Holding the `Arc` keeps the allocation
 /// alive, so a pointer match can never be a reused address.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ClearanceCursor {
     seen: usize,
     last: Option<Arc<ColumnNode>>,

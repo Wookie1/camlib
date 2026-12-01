@@ -1356,6 +1356,22 @@ TrochoidalSlot("s", tool, None, None, 6, 10, 8, 1, 12,
 - Where the stock along the rest of a piece (a line or an arc) is already
   clear, one link covers it (`stock_clear_advances`); the next orbit is then a
   full circle.
+- Over stock an earlier operation in the setup has cut (any committed cut, not
+  only one on this slot's path), each advance is measured against that stock
+  instead of taking the closed-form step, so where an earlier cut left less to
+  remove the advance can be longer within the same limit. The planner
+  tries the longest advance the wall coverage allows (`boundary_tolerance_mm`),
+  then half way to it, and keeps the first whose link and the full circle at
+  the new station are both proven within `max_engagement_deg` against every
+  committed cut (an upper bound, not a sample). Otherwise the advance is the
+  closed-form step, as on fresh stock. A slot whose every piece is limited by
+  coverage, not engagement, or is shorter than one step has no longer advance
+  to try and does not read the earlier cuts. On fresh stock nothing changes. One work budget across the
+  slot bounds the proofs (`step_proof_work`; `step_proof_work_exhausted` says
+  when it ran out and the remaining advances took the closed-form step). The
+  report counts the measured advances (`measured_steps`) and the length they
+  added (`measured_extra_mm`); `max_bounded_engagement_deg` includes their
+  proven angles.
 - Links run on the left of the centreline for `clockwise=True`, on the right
   otherwise. An arc bending toward that side needs a radius above the orbit
   radius (width/2 − tool radius), otherwise the slot is refused, naming the

@@ -421,6 +421,15 @@ pub enum UnresolvedReason {
     Resolution,
     Depth,
 }
+const EMPTY_REPORT: EngagementReport = EngagementReport {
+    status: EngagementStatus::Bounded,
+    upper_angle_deg: 0.,
+    nodes: 0,
+    support_tests: 0,
+    index_visits: 0,
+    maximum_depth: 0,
+    reason: None,
+};
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EngagementReport {
     pub status: EngagementStatus,
@@ -1081,6 +1090,53 @@ impl EngagementScene {
         metric: Metric,
         cancel: &impl CancelSignal,
     ) -> Result<EngagementReport, String> {
+        let mut report = EMPTY_REPORT;
+        self.check_metric_into::<REFUTE>(
+            motion,
+            radius,
+            max_angle_deg,
+            options,
+            metric,
+            &mut report,
+            cancel,
+        )
+    }
+    /// `check_leading` that adds the work it spent (index visits and support
+    /// tests) to `spent`, also when it returns an error such as cancellation:
+    /// for callers that charge it to a budget.
+    pub(crate) fn check_leading_charged(
+        &self,
+        motion: &Motion,
+        radius: f64,
+        max_angle_deg: f64,
+        options: EngagementOptions,
+        spent: &mut u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<EngagementReport, String> {
+        let mut report = EMPTY_REPORT;
+        let result = self.check_metric_into::<true>(
+            motion,
+            radius,
+            max_angle_deg,
+            options,
+            Metric::Leading,
+            &mut report,
+            cancel,
+        );
+        *spent += report.index_visits + report.support_tests;
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn check_metric_into<const REFUTE: bool>(
+        &self,
+        motion: &Motion,
+        radius: f64,
+        max_angle_deg: f64,
+        options: EngagementOptions,
+        metric: Metric,
+        report: &mut EngagementReport,
+        cancel: &impl CancelSignal,
+    ) -> Result<EngagementReport, String> {
         #[cfg(feature = "profile-planning")]
         let _profile = crate::planning_profile::span(match metric {
             Metric::Total => "engagement.total",
@@ -1101,7 +1157,7 @@ impl EngagementScene {
         let path = motion.curve.prepare(options.tolerance_mm)?;
         let error = crate::verification::path_error(motion, options.tolerance_mm);
         let b = path.bounds();
-        let mut report = EngagementReport {
+        *report = EngagementReport {
             status: EngagementStatus::Bounded,
             upper_angle_deg: 0.,
             nodes: 0,
@@ -1118,7 +1174,7 @@ impl EngagementScene {
                     || b.min[k] - radius - error > material[1][k]
             })
         {
-            return Ok(report);
+            return Ok(report.clone());
         }
         // Only a root certificate may be reused. It covers every position of
         // this one motion; pose rejection and subdivisions cannot populate it.
@@ -1129,7 +1185,7 @@ impl EngagementScene {
                 return Err("engagement query cancelled".into());
             }
             if report.nodes >= options.max_nodes {
-                return Ok(unresolved(report, UnresolvedReason::Work));
+                return Ok(unresolved(report.clone(), UnresolvedReason::Work));
             }
             report.nodes += 1;
             report.maximum_depth = report.maximum_depth.max(depth);
@@ -1157,7 +1213,7 @@ impl EngagementScene {
             let Some(upper) = self.angular_bound::<REFUTE>(
                 &span,
                 radius,
-                &mut report,
+                report,
                 options.max_work,
                 metric,
                 max_angle_deg,
@@ -1165,7 +1221,7 @@ impl EngagementScene {
                 cancel,
             )?
             else {
-                return Ok(unresolved(report, UnresolvedReason::Work));
+                return Ok(unresolved(report.clone(), UnresolvedReason::Work));
             };
             let deg = upper.to_degrees().min(360.);
             if deg <= max_angle_deg {
@@ -1183,7 +1239,7 @@ impl EngagementScene {
                         return Err("engagement query cancelled".into());
                     }
                     if report.nodes >= options.max_nodes {
-                        return Ok(unresolved(report, UnresolvedReason::Work));
+                        return Ok(unresolved(report.clone(), UnresolvedReason::Work));
                     }
                     report.nodes += 1;
                     let pose = Span {
@@ -1196,7 +1252,7 @@ impl EngagementScene {
                     let Some(upper) = self.angular_bound::<REFUTE>(
                         &pose,
                         radius,
-                        &mut report,
+                        report,
                         options.max_work,
                         metric,
                         max_angle_deg,
@@ -1204,24 +1260,24 @@ impl EngagementScene {
                         cancel,
                     )?
                     else {
-                        return Ok(unresolved(report, UnresolvedReason::Work));
+                        return Ok(unresolved(report.clone(), UnresolvedReason::Work));
                     };
                     if upper.to_degrees().min(360.) > max_angle_deg {
-                        return Ok(unresolved(report, UnresolvedReason::Resolution));
+                        return Ok(unresolved(report.clone(), UnresolvedReason::Resolution));
                     }
                 }
             }
             if depth >= options.max_depth {
-                return Ok(unresolved(report, UnresolvedReason::Depth));
+                return Ok(unresolved(report.clone(), UnresolvedReason::Depth));
             }
             if path.length_mm() * (b - a) <= options.resolution_mm {
-                return Ok(unresolved(report, UnresolvedReason::Resolution));
+                return Ok(unresolved(report.clone(), UnresolvedReason::Resolution));
             }
             let mid = (a + b) / 2.;
             stack.push((mid, b, depth + 1));
             stack.push((a, mid, depth + 1));
         }
-        Ok(report)
+        Ok(report.clone())
     }
     #[allow(clippy::too_many_arguments)]
     fn angular_bound<const REFUTE: bool>(

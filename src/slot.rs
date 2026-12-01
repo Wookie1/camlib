@@ -45,6 +45,13 @@ const STOCK_QUERY_WORK: usize = 1_000_000;
 /// the history of the passes before it); out of work a plunge is not proven
 /// and the pass takes its helix or is refused.
 const PLUNGE_PROOF_WORK: u64 = 1_000_000;
+/// Engagement-measurement work one slot operation may spend lengthening its
+/// advances over stock that earlier operations already cut, shared by every
+/// station; out of it, the advances keep their closed-form step.
+const STEP_PROOF_WORK: u64 = 100_000_000;
+/// Work one engagement check may take (the engagement module's own cap is
+/// 100 million).
+const STEP_CHECK_WORK: u64 = 20_000_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,6 +128,20 @@ pub struct SlotReport {
     pub stock_clear_advances: usize,
     pub stock_query_work: usize,
     pub stock_query_work_exhausted: bool,
+    /// Advances lengthened beyond the closed-form step because the measured
+    /// engagement against the stock (cut earlier by other operations) stays
+    /// within `max_engagement_deg`, and the extra centreline length they
+    /// advanced in all.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub measured_steps: usize,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub measured_extra_mm: f64,
+    /// Engagement-measurement work spent on those advances, and whether its
+    /// shared budget (`STEP_PROOF_WORK`) ran out.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub step_proof_work: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub step_proof_work_exhausted: bool,
     /// History-proof work spent on straight-plunge proofs, all passes
     /// together (at most `PLUNGE_PROOF_WORK`).
     #[serde(skip_serializing_if = "is_zero")]
@@ -392,6 +413,14 @@ struct OrbitPiece {
     air: bool,
 }
 
+/// The engagement scene of the stock's committed cuts, kept up to date as the
+/// plan's own motions commit, and what is left of `STEP_PROOF_WORK`.
+struct ExactStep {
+    scene: crate::engagement::EngagementScene,
+    cursor: crate::stock::ClearanceCursor,
+    work_left: u64,
+}
+
 /// Stores only a scalar path cursor, not a list of generated orbits/motions.
 pub struct SlotPlan {
     op: TrochoidalSlotOperation,
@@ -402,6 +431,15 @@ pub struct SlotPlan {
     pieces: Vec<Piece>,
     /// Bounded advance per piece (mm on a line, radians on an arc).
     steps: Vec<f64>,
+    /// The longest advance per piece that keeps the walls covered (the
+    /// coverage step, geometry only): how far a measured advance may reach.
+    ceilings: Vec<f64>,
+    /// Measuring advances against the stock: set on the first call when
+    /// earlier operations have cut the stock (None on fresh stock, where the
+    /// closed-form step is already exact).
+    exact: Option<ExactStep>,
+    /// Whether the first call has looked for earlier cuts yet.
+    exact_checked: bool,
     /// +1: links run on the left of the centreline (clockwise orbits), -1 right.
     side: f64,
     piece: usize,
@@ -645,9 +683,13 @@ impl SlotPlan {
         // centreline (moving forward there), counter-clockwise on the right.
         let side = if op.clockwise { 1. } else { -1. };
         let mut steps = Vec::with_capacity(pieces.len());
+        let mut ceilings = Vec::with_capacity(pieces.len());
         for (i, piece) in pieces.iter().enumerate() {
             steps.push(match *piece {
-                Piece::Line { .. } => pitch,
+                Piece::Line { .. } => {
+                    ceilings.push(coverage_pitch * (1. - 1e-9));
+                    pitch
+                }
                 Piece::Arc { radius: big, sweep, .. } => {
                     // The links' offset radius on the orbit side.
                     let offset = big - side * sweep.signum() * radius;
@@ -666,6 +708,7 @@ impl SlotPlan {
                     let chord = metallic::asin((engagement_pitch * (1. - 1e-9) / (2. * big)).min(1.));
                     let cover = arc_coverage_half_angle(big, a, t);
                     let step = 2. * chord.min(cover) * (1. - 1e-9);
+                    ceilings.push(2. * cover * (1. - 1e-9));
                     if !step.is_finite() || step * big <= guard {
                         return Err(format!(
                             "slot {}: path piece {i} (radius {big:.4} mm) leaves no bounded advance; \
@@ -698,6 +741,10 @@ impl SlotPlan {
             stock_clear_advances: 0,
             stock_query_work: 0,
             stock_query_work_exhausted: false,
+            measured_steps: 0,
+            measured_extra_mm: 0.,
+            step_proof_work: 0,
+            step_proof_work_exhausted: false,
             plunge_proof_work: 0,
             plunge_proof_work_exhausted: false,
             path_pieces: pieces.len(),
@@ -726,6 +773,9 @@ impl SlotPlan {
             position: initial,
             pieces,
             steps,
+            ceilings,
+            exact: None,
+            exact_checked: false,
             side,
             piece: 0,
             radius,
@@ -1010,6 +1060,144 @@ impl SlotPlan {
         }
         pieces
     }
+    /// The link from the current position along the orbit-side offset to the
+    /// orbit start at cursor `next` of the current piece, and the chord
+    /// between the two stations.
+    fn advance_link(&self, piece: Piece, next: f64, z: f64) -> (Curve, f64) {
+        let end = self.orbit_start(next, z);
+        match piece {
+            Piece::Line { .. } => (
+                Curve::Line {
+                    start: self.position,
+                    end,
+                },
+                next - self.distance,
+            ),
+            Piece::Arc { center, sweep, .. } => (
+                Curve::Arc {
+                    start: self.position,
+                    end,
+                    center: [center[0], center[1], z],
+                    plane: Plane::Xy,
+                    sweep_rad: sweep.signum() * (next - self.distance),
+                },
+                distance(self.center(self.distance, z), self.center(next, z)),
+            ),
+        }
+    }
+    /// A longer advance than `floor` (the closed-form step) where the stock
+    /// earlier operations cut leaves less material ahead: the longest of a
+    /// few candidates up to the piece's coverage ceiling whose link and next
+    /// orbit both measure, against the committed cuts, within
+    /// `max_engagement_deg` (`check_leading`, an upper bound). The orbit is
+    /// measured as the full circle and without what the link clears, both of
+    /// which can only overstate it. Returns the advance and the larger
+    /// measured angle; None keeps `floor` (nothing longer proven, no earlier
+    /// cuts, or the shared work spent).
+    fn measured_advance(
+        &mut self,
+        stock: &Stock,
+        piece: Piece,
+        z: f64,
+        floor: f64,
+        remaining: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<(f64, f64)>, String> {
+        let ceiling = self.ceilings[self.piece].min(remaining);
+        let Some(mut exact) = self.exact.take() else {
+            return Ok(None);
+        };
+        let result = (|| {
+            if exact.work_left == 0 || ceiling <= floor * (1. + 1e-6) {
+                return Ok(None);
+            }
+            // The cursor moves only with the scene: a rebuild that fails or is
+            // cancelled keeps both as they were, so a retry rebuilds again.
+            let mut cursor = exact.cursor.clone();
+            let (rebuild, sweeps) =
+                stock.committed_clearance_since(&mut cursor, self.op.tolerance_mm, cancel)?;
+            if rebuild {
+                exact.scene = crate::engagement::EngagementScene::new_with_cancel(
+                    stock.spec().clone(),
+                    sweeps,
+                    cancel,
+                )?;
+            } else {
+                for sweep in sweeps {
+                    exact.scene.append(sweep)?;
+                }
+            }
+            exact.cursor = cursor;
+            let extent = piece.extent();
+            for candidate in [ceiling, (floor + ceiling) / 2.] {
+                let next = if candidate >= self.pieces[self.piece].extent() - self.distance {
+                    extent
+                } else {
+                    self.distance + candidate
+                };
+                let (link, _) = self.advance_link(piece, next, z);
+                let start = self.orbit_start(next, z);
+                let orbit = Curve::Arc {
+                    start,
+                    end: start,
+                    center: self.center(next, z),
+                    plane: Plane::Xy,
+                    sweep_rad: if self.op.clockwise { -TAU } else { TAU },
+                };
+                let mut worst = 0f64;
+                let mut bounded = true;
+                for (curve, kind) in [(link, MoveKind::Link), (orbit, MoveKind::Cut)] {
+                    if exact.work_left == 0 {
+                        bounded = false;
+                        break;
+                    }
+                    let options = crate::engagement::EngagementOptions {
+                        tolerance_mm: self.op.tolerance_mm,
+                        resolution_mm: self.op.tolerance_mm.max(1e-3),
+                        max_work: exact.work_left.min(STEP_CHECK_WORK),
+                        ..Default::default()
+                    };
+                    let motion = Motion {
+                        id: self.next_id,
+                        operation: self.op.id.clone(),
+                        tool: self.op.tool.clone(),
+                        kind,
+                        curve,
+                        feed_mm_min: Some(self.op.feed_mm_min),
+                    };
+                    // Charged before a cancelled check returns: the budget is
+                    // spent either way.
+                    let mut spent = 0;
+                    let report = exact.scene.check_leading_charged(
+                        &motion,
+                        self.cutter_radius,
+                        self.op.max_engagement_deg,
+                        options,
+                        &mut spent,
+                        cancel,
+                    );
+                    let spent = spent.min(exact.work_left);
+                    exact.work_left -= spent;
+                    self.report.step_proof_work += spent as usize;
+                    let report = report?;
+                    if report.status != crate::engagement::EngagementStatus::Bounded
+                        || report.upper_angle_deg > self.op.max_engagement_deg
+                    {
+                        bounded = false;
+                        break;
+                    }
+                    worst = worst.max(report.upper_angle_deg);
+                }
+                if bounded {
+                    return Ok(Some((next - self.distance, worst)));
+                }
+            }
+            Ok(None)
+        })();
+        self.report.step_proof_work_exhausted |= exact.work_left == 0;
+        self.exact = Some(exact);
+        result
+    }
     fn emit(&mut self, curve: Curve, kind: MoveKind, entry: bool) -> Result<Motion, String> {
         curve.prepare(self.op.tolerance_mm)?;
         let m = Motion {
@@ -1049,6 +1237,41 @@ impl SlotPlan {
                 .is_some_and(|g| g != stock.generation())
         {
             return Err("commit preceding slot motion to matching stock before planning".into());
+        }
+        // Earlier operations' cuts, once, before this plan's first motion:
+        // only over such stock is an advance measured (fresh stock keeps the
+        // closed-form step).
+        if !self.exact_checked {
+            // Only where the wall coverage allows more than the closed-form
+            // step, within the piece's length (the bound measured_advance
+            // uses), can a measured advance be longer: otherwise the history
+            // is not collected at all.
+            let room = self
+                .pieces
+                .iter()
+                .zip(self.ceilings.iter().zip(&self.steps))
+                .any(|(piece, (ceiling, step))| {
+                    let extent = piece.extent();
+                    ceiling.min(extent) > step.min(extent) * (1. + 1e-6)
+                });
+            if room && !stock.heightfield_unproven() {
+                let mut cursor = crate::stock::ClearanceCursor::default();
+                let (_, sweeps) =
+                    stock.committed_clearance_since(&mut cursor, self.op.tolerance_mm, cancel)?;
+                if !sweeps.is_empty() {
+                    self.exact = Some(ExactStep {
+                        scene: crate::engagement::EngagementScene::new_with_cancel(
+                            stock.spec().clone(),
+                            sweeps,
+                            cancel,
+                        )?,
+                        cursor,
+                        work_left: STEP_PROOF_WORK,
+                    });
+                }
+            }
+            // Set once the scene is built: a cancelled build is retried.
+            self.exact_checked = true;
         }
         loop {
             if cancel.is_cancelled() {
@@ -1405,35 +1628,35 @@ impl SlotPlan {
                             self.prev_center = None;
                         }
                     }
+                    // Over stock earlier operations cut: a longer advance
+                    // where the measured engagement stays within the limit.
+                    let floor = advance;
+                    let mut measured = None;
+                    if !known_clear && remaining > advance {
+                        measured =
+                            self.measured_advance(stock, piece, z, advance, remaining, cancel)?;
+                        if let Some((longer, _)) = measured {
+                            advance = longer;
+                        }
+                    }
                     // Choose exact endpoint when consuming the remainder; no cumulative overshoot.
                     let next = if advance == remaining {
                         extent
                     } else {
                         self.distance + advance
                     };
-                    let end = self.orbit_start(next, z);
-                    let (link, chord) = match piece {
-                        Piece::Line { .. } => (
-                            Curve::Line {
-                                start: self.position,
-                                end,
-                            },
-                            advance,
-                        ),
-                        Piece::Arc { center, sweep, .. } => (
-                            Curve::Arc {
-                                start: self.position,
-                                end,
-                                center: [center[0], center[1], z],
-                                plane: Plane::Xy,
-                                sweep_rad: sweep.signum() * (next - self.distance),
-                            },
-                            distance(self.center(self.distance, z), self.center(next, z)),
-                        ),
-                    };
+                    let (link, chord) = self.advance_link(piece, next, z);
                     let motion = self.emit(link, MoveKind::Link, false)?;
                     if known_clear {
                         self.report.stock_clear_advances += 1;
+                    } else if let Some((longer, angle)) = measured {
+                        self.report.measured_steps += 1;
+                        self.report.measured_extra_mm += match piece {
+                            Piece::Line { .. } => longer - floor,
+                            Piece::Arc { radius, .. } => (longer - floor) * radius,
+                        };
+                        self.report.max_bounded_engagement_deg =
+                            self.report.max_bounded_engagement_deg.max(angle);
                     } else {
                         let r = self.cutter_radius;
                         let a = self.radius + r;

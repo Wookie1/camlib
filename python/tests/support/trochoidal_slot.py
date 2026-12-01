@@ -45,3 +45,14 @@ def cadquery_target():
     blank = cq.Workplane("XY").box(40, 24, 10, centered=(False, False, False))
     removal = cq.Workplane("XY").slot2D(26, 6).extrude(2).translate((18, 12, 8))
     return blank.cut(removal)
+
+
+def over_rough_job():
+    """The slot job's slot over a narrower slot an earlier operation cut on the
+    same centreline (a rough): the slot meets material only beside its walls."""
+    from dataclasses import replace
+
+    job = slot_job()
+    (slot,) = job["operations"]
+    rough = replace(slot, id="rough", width_mm=4.5)
+    return dict(job, operations=(rough, slot), revision="trochoidal-slot-over-rough-1")

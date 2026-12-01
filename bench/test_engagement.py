@@ -217,5 +217,69 @@ class PublishedRecordTest(unittest.TestCase):
         self.assertEqual(compare.toolpath_changes(new, new), [])
 
 
+class TrochoidalSlotOverRoughTest(unittest.TestCase):
+    """#34: over stock a rough already cut, the slot measures longer advances
+    against the stock; this measure, independent of the planner and of the
+    engine's engagement module, checks they keep the declared limit."""
+
+    def worst_controlled(self, limit_deg=None):
+        """The slot's measured steps and the worst contact angle of its
+        controlled moves, with its max_engagement_deg set to limit_deg."""
+        from dataclasses import replace
+
+        from camlib.simulation import OperationUpdate, Simulation
+
+        from workloads import BY_NAME
+
+        config = BY_NAME["trochoidal-slot-over-rough"].build()
+        if limit_deg is not None:
+            config["operations"] = tuple(
+                replace(op, max_engagement_deg=limit_deg) if op.id == "slot" else op for op in config["operations"]
+            )
+        slot = next(op for op in config["operations"] if op.id == "slot")
+        motions, reports = [], {}
+        with Simulation(**config) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, OperationUpdate):
+                    reports[update.operation] = update.report
+                else:
+                    motions.append(update.motion)
+        spec = config["stock"]
+        cell = spec.cell_size_mm
+        nx = round((spec.max_mm[0] - spec.min_mm[0]) / cell)
+        ny = round((spec.max_mm[1] - spec.min_mm[1]) / cell)
+        heights = np.tile([spec.min_mm[2], spec.max_mm[2]], nx * ny)
+        # The rough's moves come first in the stream, so each slot move is
+        # measured against everything cut before it, the rough included.
+        result = engagement.contact_angles(
+            motions, slot.tool.cutter.diameter_mm / 2, (spec.min_mm[0], spec.min_mm[1], cell, cell, nx, ny), heights
+        )
+        angle = {i: float(a.max()) for i, _, a in result if len(a)}
+        # Controlled: a link, and the orbit moves after it. A depth pass's
+        # entry and first (seed) orbit are outside the limit by design.
+        worst, controlled = 0.0, False
+        for i, m in enumerate(motions):
+            if m["operation"] != "slot":
+                continue
+            kind = m["kind"]
+            controlled = kind == "link" or (controlled and kind in ("cut", "air"))
+            if controlled and i in angle:
+                worst = max(worst, angle[i])
+        return reports["slot"].get("measured_steps", 0), worst, slot.max_engagement_deg
+
+    def test_controlled_moves_stay_within_the_declared_limit(self):
+        steps, worst, limit = self.worst_controlled()
+        self.assertGreater(steps, 0)
+        self.assertGreater(worst, 0)
+        self.assertLessEqual(worst, limit + engagement.OVER_DEG)
+
+    def test_a_tight_limit_still_holds(self):
+        # At 45 deg the longest advance the wall coverage allows would exceed
+        # the limit, so an advance taken without measuring it fails here.
+        steps, worst, limit = self.worst_controlled(45.0)
+        self.assertGreater(steps, 0)
+        self.assertLessEqual(worst, limit + engagement.OVER_DEG)
+
+
 if __name__ == "__main__":
     unittest.main()
