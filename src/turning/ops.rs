@@ -3896,12 +3896,23 @@ impl<'a> TurnSession<'a> {
                 ..
             } => {
                 let feed = feed_of(*feed_mm_rev)?;
-                if !(stepdown_mm.is_finite() && *stepdown_mm > 0.)
-                    || *z_mm >= job.stock.z_max_mm
-                    || *z_mm < z_hi - tol
-                {
+                // Each fault named with its value and the limit (#478).
+                if !(stepdown_mm.is_finite() && *stepdown_mm > 0.) {
                     return Err(format!(
-                        "{id}: face z must be below the stock end and not into the part's front face; stepdown positive"
+                        "{id}: stepdown_mm {stepdown_mm} must be positive and finite"
+                    ));
+                }
+                let stock_end = job.stock.z_max_mm;
+                // A z_mm that is not a number is refused here too (before,
+                // it passed this check).
+                if z_mm.is_nan() || *z_mm >= stock_end {
+                    return Err(format!(
+                        "{id}: z_mm {z_mm} must be behind the stock's end (z {stock_end}): there is no stock to face at or in front of it"
+                    ));
+                }
+                if *z_mm < z_hi - tol {
+                    return Err(format!(
+                        "{id}: z_mm {z_mm} is behind the part's front face (z {z_hi}): facing there would cut into the part"
                     ));
                 }
                 let mut z = job.stock.z_max_mm;
@@ -7807,6 +7818,56 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         }
         let err = plan_err(&deep);
         assert!(err.contains("holder") || err.contains("back"), "{err}");
+    }
+
+    #[test]
+    fn a_face_refused_for_its_z_or_stepdown_says_which_and_the_limit() {
+        // #478: one message covered three faults and gave no numbers.
+        let with = |z: f64, step: f64| {
+            let mut j = job();
+            j.operations.truncate(1);
+            if let TurnOperation::Face {
+                z_mm, stepdown_mm, ..
+            } = &mut j.operations[0]
+            {
+                *z_mm = z;
+                *stepdown_mm = step;
+            }
+            j
+        };
+        let end = job().stock.z_max_mm;
+        assert!(
+            end > 0.,
+            "the bar's end is in front of the part's face (z 0)"
+        );
+        // As it was: the part's own front face plans.
+        assert!(plan(&with(0., 1.)).is_ok());
+        // At or in front of the bar's end: nothing to face.
+        for z in [end, end + 8.] {
+            assert_eq!(
+                plan_err(&with(z, 1.)),
+                format!(
+                    "face: z_mm {z} must be behind the stock's end (z {end}): there is no stock to face at or in front of it"
+                )
+            );
+        }
+        assert!(plan_err(&with(f64::NAN, 1.)).contains("must be behind the stock's end"));
+        // Into the part (behind the jaws' face it is the chucking's refusal).
+        for z in [-0.5, -40.] {
+            assert_eq!(
+                plan_err(&with(z, 1.)),
+                format!(
+                    "face: z_mm {z} is behind the part's front face (z 0): facing there would cut into the part"
+                )
+            );
+        }
+        // The stepdown.
+        for step in [0., -1., f64::NAN] {
+            assert_eq!(
+                plan_err(&with(0., step)),
+                format!("face: stepdown_mm {step} must be positive and finite")
+            );
+        }
     }
 
     #[test]
