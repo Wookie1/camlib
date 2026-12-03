@@ -2311,6 +2311,85 @@ impl ThermalCutPlan {
             let out = leads::lead_out(e, te, ne, &lout);
             let (c_out, b) = (out.center, out.b);
             let q = beside(out.q, out.dir);
+            // A dogleg lead-out turns back towards the lead-in: it may cross
+            // the same loop's lead-in kerf, but not run along it, and must end
+            // in uncut skeleton, off the lead-in's kerf and the pierce crater
+            // (#486, `thermal/leads.rs`). Nothing else changes, so a cut
+            // without a dogleg is planned as before.
+            if lout.is_dogleg() {
+                let own = leads::OwnLeadIn {
+                    pierce: (!edge_start && !linked).then_some(pierce),
+                    line: (lin.length_mm > 0.).then_some((pierce, a)),
+                    arc: (lin.radius_mm > 0.).then_some((
+                        a,
+                        start,
+                        center,
+                        side * lin.sweep_rad() > 0.,
+                    )),
+                };
+                if let Some(fault) = leads::dogleg_fault(
+                    e,
+                    &out,
+                    &lout,
+                    kerf,
+                    kerf / 2. + pierce_clearance,
+                    &own,
+                    op.tolerance_mm,
+                ) {
+                    use leads::DoglegFault;
+                    let found = match fault {
+                        DoglegFault::Along {
+                            from,
+                            to,
+                            inside_mm,
+                            crossings,
+                        } => format!(
+                            "from ({:.3}, {:.3}) to ({:.3}, {:.3}) it runs {inside_mm:.3} mm inside the lead-in's kerf {}, over the open kerf instead of across it",
+                            from[0],
+                            from[1],
+                            to[0],
+                            to[1],
+                            if crossings == 0 {
+                                "without crossing it".to_string()
+                            } else {
+                                format!("crossing its centre line {crossings} times")
+                            }
+                        ),
+                        DoglegFault::Long {
+                            at,
+                            inside_mm,
+                            allowed_mm,
+                            angle_deg,
+                        } => format!(
+                            "it crosses the lead-in at ({:.3}, {:.3}) at {angle_deg:.1} degrees but stays {inside_mm:.3} mm inside its kerf, more than the {allowed_mm:.3} mm the crossing takes",
+                            at[0], at[1]
+                        ),
+                        DoglegFault::End {
+                            what,
+                            distance_mm,
+                            needed_mm,
+                        } => format!(
+                            "its last kerf width ends {distance_mm:.3} mm from this loop's {what}, inside {} (it must end {needed_mm:.3} mm or more from it, in uncut skeleton)",
+                            if what == "pierce point" {
+                                "the pierce crater (half a kerf and pierce_clearance_mm)"
+                            } else {
+                                "the lead-in's kerf"
+                            }
+                        ),
+                    };
+                    return Err(format!(
+                        "thermal cut {}: {}: the dogleg lead-out (Lead.line {} mm at {} degrees) from ({:.3}, {:.3}) to ({:.3}, {:.3}) runs back over the loop's own lead-in: {found}; a dogleg turns into the skeleton and ends there, crossing the lead-in's kerf at most once (Hypertherm, Thick metal cutting techniques, white paper 807850 r2, pp. 3-6): change the lead-out's angle_deg or length_mm, or the lead-in's angle so that the lead-out crosses it into the skeleton",
+                        op.id,
+                        loop_name(lp),
+                        lout.length_mm,
+                        lout.angle_deg.unwrap_or_default(),
+                        e[0],
+                        e[1],
+                        out.q[0],
+                        out.q[1],
+                    ));
+                }
+            }
             if lout.radius_mm > 0. {
                 for arc in lead_arcs(e, b, c_out, side * lout.sweep_rad(), z_cut, control) {
                     cuts.push((arc, MoveKind::Lead));

@@ -2583,9 +2583,22 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     tangent, from 0 (in line with the edge, along its extension) to 90 (square
     to it) for a lead-in, and from 0 up to below 180 for a lead-out. A
     lead-out angle above 90 turns back into the scrap as a dogleg (for example
-    120 degrees); 180 would run straight back along the cut and is refused. An
-    in-line lead-out is the in-line overrun along the cut. An in-line lead-in
-    belongs at a corner (below): on a straight edge its pierce would lie on
+    120 degrees); 180 would run straight back along the cut and is refused.
+    A dogleg turns back towards the loop's own lead-in. It may cross the
+    lead-in's kerf, and must end in uncut skeleton (Hypertherm, *Thick metal
+    cutting techniques*, white paper 807850 r2: p. 3 turns about 120 degrees
+    "into the skeleton" so the molten metal "melts the tab"; p. 6 cuts the
+    segment after the turn fast for the arc "to reattach to the opposite side
+    of the kerf"). So, from where its kerf has left the loop's
+    (`kerf / sin(angle_deg)` along it), each stretch of its centre line
+    inside the lead-in's kerf must cross the lead-in's centre line exactly
+    once, taking no longer over it than a crossing at that angle does
+    (`kerf / sin` of the angle), and its last kerf width must lie outside the
+    lead-in's kerf and the pierce crater (half a kerf and
+    `pierce_clearance_mm` round the pierce). A dogleg that runs back along the
+    lead-in (60 degrees in, 120 out ends on the pierce point) is refused,
+    naming the loop and what to change (#486). An in-line lead-out is the
+    in-line overrun along the cut. An in-line lead-in belongs at a corner (below): on a straight edge its pierce would lie on
     the kerf path, against the part, and is refused by the pierce clearance.
   - `Lead.arc(radius_mm, sweep_deg)`: a tangent arc of that sweep, more than 0
     and at most 180 degrees (beyond a half turn the arc turns back towards the

@@ -2031,7 +2031,9 @@ class Lead:
       edge's tangent: 0 in line with it (along the edge's extension; at a
       corner, past the corner), 90 square to it. Lead-ins allow 0..90;
       lead-outs allow 0 up to below 180 (above 90 turns back into the scrap as
-      a dogleg, e.g. 120).
+      a dogleg, e.g. 120). A dogleg may cross the same loop's lead-in kerf
+      but must end in uncut skeleton: one that runs along the lead-in's kerf,
+      or ends in it or in the pierce crater, is refused.
     - ``Lead.arc(radius_mm, sweep_deg)``: a tangent arc of that sweep (up to
       180).
     - ``Lead.line_arc(length_mm, radius_mm, sweep_deg=90)``: a straight part
