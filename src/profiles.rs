@@ -134,7 +134,7 @@ pub(crate) fn stroke_length(s: &Stroke) -> f64 {
 /// The nearest point of a stroke to p, as (distance, stroke parameter). A
 /// point within `eps` of an arc's center is equally near the whole arc: its
 /// middle is taken.
-fn stroke_nearest(s: &Stroke, p: crate::Point, eps: f64) -> (f64, f64) {
+pub(crate) fn stroke_nearest(s: &Stroke, p: crate::Point, eps: f64) -> (f64, f64) {
     use std::f64::consts::TAU;
     let t = match s.arc {
         None => {

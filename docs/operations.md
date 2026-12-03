@@ -2569,6 +2569,14 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   final rapids are checked again against the freed pieces apart from the
   routing, and the report counts the `rerouted_rapids`. Not planned together
   with `common_line`.
+- **Features under the kerf**: every boundary of every part is measured
+  against its own kerf path, point by point. Inside corners keep the kerf's
+  rounding (the circle of the kerf path's offset tangent to both edges; turns
+  closer together than their roundings reach, such as a curve drawn as short
+  lines, round as one corner). Any other material left is a notch, slot or
+  gap narrower than the kerf, or an arm of a hole likewise, that the path
+  would cross at its mouth and leave uncut: it is refused, naming the loop,
+  where, the material left, the opening and the width to draw instead.
 - **Direction**: outlines clockwise, holes counter-clockwise (the part on the
   right of travel, the good side of a plasma arc with clockwise swirl);
   `reverse=True` swaps both.
@@ -2664,6 +2672,16 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     short straight lead-in with "a small leadout (positive overburn)";
     Hypertherm FAQ "How can I cut better holes?": "Don't program a lead-out;
     instead, use an overburn technique ... staying on the hole radius").
+    The beam must stop where its kerf still meets the kerf cut at the
+    loop's start (its lead-in, or the start itself), so the loop is cut
+    through: the plasma off command "issued before crossing the kerf",
+    with the slug dropping as the arc extinguishes (Hypertherm, "Techniques
+    to improve small hole cut quality on carbon steel with a CNC plasma
+    system", 2001, "Kerf crossing point"). A negative overcut that stops
+    further back, or before half the loop, is refused: it would leave a
+    tab, and tabs are `micro_joints`. Any stop within one kerf along the
+    loop always meets it. The report lists each loop cut short with its
+    uncut length (`stopped_short`: part, hole, `uncut_mm`).
     `Lead.line(length_mm, 0)` as the lead-out is the straight overrun: at a
     straight edge it continues along the cut, at a corner along the previous
     edge's extension.

@@ -659,6 +659,99 @@ class ThermalCutTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             camlib.SpreadHeat()  # no default distance
 
+    def test_features_under_the_kerf_and_a_negative_overcut_measured_on_the_posted_program(self):
+        # #487. The posted program is read back as plain G0/G1 blocks (arcs lowered to lines) and measured
+        # against the drawing: the beam's path with the torch on, M3 S1 to M5.
+        def posted(**cut):
+            j = job(**cut)
+            m = Machine(
+                "plasma",
+                table(j),
+                dialect=GCodeDialect(beam_s_max=1, height_control_word="P2", dwell_max_s=1e5).with_commands(
+                    height_control_on="M63", height_control_off="M62"
+                ),
+                tool_change_position_mode="preserve_tip",
+                output_units="mm",
+                decimals=4,
+                max_feed_mm_min=10000,
+                max_spindle_rpm=30000,
+                planes=("xy", "xz", "yz"),
+                arcs=True,
+                helices=True,
+                max_sweep_rad=math.tau,
+                max_tool_number=99999,
+                max_length_register=99999,
+                tool_changes=True,
+                flood=True,
+                mist=True,
+                rapid_mm_min=6000,
+            )
+            text = j.post_nc(
+                "sheet",
+                machine=m,
+                lowering=camlib.LoweringOptions(native_arcs=False, chord_tolerance_mm=0.001),
+                accept={"unchecked_machine"},
+            ).text
+            paths, path, at, on = [], [], [0.0, 0.0], False
+            for line in text.splitlines():
+                words = line.split()
+                if words[:1] in (["G0"], ["G1"]):
+                    for w in words[1:]:
+                        if w[0] in "XY":
+                            at["XY".index(w[0])] = float(w[1:])
+                    if on:
+                        path.append(tuple(at))
+                elif words == ["M3", "S1"]:
+                    on, path = True, [tuple(at)]
+                elif words == ["M5"] and on:
+                    on = False
+                    paths.append(path)
+            return paths
+
+        def reach(path, p):
+            """The least distance from p to the polyline."""
+            best = math.inf
+            for a, b in zip(path, path[1:]):
+                d = (b[0] - a[0], b[1] - a[1])
+                n = d[0] ** 2 + d[1] ** 2
+                t = 0 if n == 0 else max(0, min(1, ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / n))
+                best = min(best, math.dist(p, (a[0] + t * d[0], a[1] + t * d[1])))
+            return best
+
+        def notched(width):
+            left, right = 40 - width / 2, 40 + width / 2
+            points = ((20, 20), (100, 20), (100, 60), (right, 60), (right, 50), (left, 50), (left, 60), (20, 60))
+            return PlanarRegion("parts", (Component(Boundary(tuple((x, y, 0) for x, y in points))),), 0)
+
+        offset = 1.5 / 2 + 0.005
+        with self.assertRaisesRegex(
+            Exception, r"part 0 outline: the 1\.5 mm kerf cannot reach .* opening is 1\.000 mm"
+        ):
+            posted(parts=notched(1.0), small_holes=None)
+        (path,) = posted(parts=notched(2.0), small_holes=None)
+        self.assertLessEqual(reach(path, (40, 50)), offset + 0.01)  # the beam reaches the notch's floor
+
+        # -0.5 mm: each loop's cut meets the kerf at its own start (two points of the path a kerf apart, one
+        # early and one late in it), and the report lists each loop with its uncut length.
+        paths = posted()
+        self.assertEqual(len(paths), 6)
+        for path in paths:
+            lengths = [0.0]
+            for a, b in zip(path, path[1:]):
+                lengths.append(lengths[-1] + math.dist(a, b))
+            early = [p for p, s in zip(path, lengths) if s <= 0.25 * lengths[-1]]
+            late = [p for p, s in zip(path, lengths) if s >= 0.6 * lengths[-1]]
+            self.assertLessEqual(min(reach(early, q) for q in late), 1.5 - 0.01)
+        report = None
+        with job().regenerate() as run:
+            for u in run:
+                if isinstance(u.update, OperationUpdate) and u.update.stage == "end":
+                    report = u.update.report
+        self.assertEqual(len(report["stopped_short"]), 6)
+        self.assertEqual({s["uncut_mm"] for s in report["stopped_short"]}, {0.5})
+        with self.assertRaisesRegex(Exception, r"overcut_mm -10\.?0? stops the beam .*micro_joints"):
+            posted(overcut_mm=-10)
+
     def test_grbl_laser_m4_power(self):
         laser = camlib.LaserHead("laser", kerf_width=0.2)
         j = job(

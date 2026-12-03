@@ -2357,7 +2357,10 @@ class ThermalCut:
     holes before their part's outline, parts nested in another part's hole
     before that hole. It is entered from a pierce point in the scrap over the
     ``lead_in`` and left over the ``lead_out``; ``overcut_mm`` continues past
-    the start (negative: stops short, for holes). Every lead and kerf path is
+    the start (negative: stops short, for holes, at most where the kerf still
+    meets the kerf at the loop's start; the report lists ``stopped_short``).
+    A notch, slot or hole arm narrower than the kerf is refused (inside
+    corners keep the kerf's rounding). Every lead and kerf path is
     proven clear of every part and each pierce point keeps
     ``pierce_clearance_mm`` (default one kerf) from them; in a hole that is
     too small for the leads the pierce moves to the hole center. Every pierce

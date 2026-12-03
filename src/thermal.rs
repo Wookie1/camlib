@@ -32,6 +32,7 @@ mod control;
 mod corners;
 mod lead_placement;
 mod leads;
+mod reach;
 mod sheet;
 mod skeleton;
 mod tip_up;
@@ -376,7 +377,22 @@ pub struct ThermalCutReport {
     /// The common lines, in cutting order (empty unless `common_line`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub common_lines: Vec<CommonLineReport>,
+    /// The loops a negative `overcut_mm` leaves the beam off before they
+    /// close, and how much of each loop's path is not cut (empty unless the
+    /// overcut is negative).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stopped_short: Vec<StoppedShort>,
     pub diagnostics: Vec<String>,
+}
+
+/// A loop cut short by a negative overcut: its path's last `uncut_mm` is
+/// not cut (the arc ramping down closes it, within a kerf of the start).
+#[derive(Clone, Debug, Serialize)]
+pub struct StoppedShort {
+    pub part: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hole: Option<usize>,
+    pub uncut_mm: f64,
 }
 
 enum Step {
@@ -965,6 +981,41 @@ impl ThermalCutPlan {
         if loops.is_empty() {
             return Err("thermal cut has no part loops".into());
         }
+        // Every loop reaches its whole boundary (#487): a notch or slot
+        // narrower than the kerf keeps the offset loop and its topology, but
+        // the loop runs across its mouth and leaves it uncut. Measured on
+        // the boundary itself, against the loop's path; the kerf's own
+        // rounding of inside corners is expected (see `reach.rs`).
+        for lp in &loops {
+            if cancel.is_cancelled() {
+                return Err("thermal cut planning cancelled".into());
+            }
+            let component = &definition.components[lp.part];
+            let boundary = Stroke::from_boundary(match lp.hole {
+                Some(h) => &component.holes[h],
+                None => &component.outer,
+            });
+            if let Some(u) = reach::unreached(
+                &boundary,
+                lp.hole.is_some(),
+                &lp.strokes,
+                offset,
+                op.boundary_tolerance_mm,
+                (kerf / 8.).max(guard),
+            ) {
+                return Err(format!(
+                    "thermal cut {}: {}: the {kerf} mm kerf cannot reach {:.3} mm of it near ({:.3}, {:.3}), where {:.3} mm of material would be left: a notch, slot or gap narrower than the kerf (its opening is {:.3} mm), which the kerf path crosses instead of entering. Widen it in the drawing to at least {:.3} mm (the kerf and twice boundary_tolerance_mm), leave it out of the drawing, or cut with a narrower kerf",
+                    op.id,
+                    loop_name(lp),
+                    u.length_mm,
+                    u.at[0],
+                    u.at[1],
+                    u.left_mm,
+                    u.opening_mm,
+                    kerf + 2. * op.boundary_tolerance_mm,
+                ));
+            }
+        }
         // Common lines: each group of parts joined by them gets one
         // outline, and each shared edge one open cut.
         let mut common = common_line::Plan::default();
@@ -1381,6 +1432,7 @@ impl ThermalCutPlan {
         // Edge starts: how many, and the straight kerfs cut so far (centre
         // lines), which a later loop may start over.
         let mut edge_starts = 0usize;
+        let mut stopped_short = vec![];
         let mut cut_kerfs: Vec<([f64; 2], [f64; 2])> = vec![];
         for (index, &l) in order.iter().enumerate() {
             if l >= loops.len() {
@@ -2252,6 +2304,56 @@ impl ThermalCutPlan {
                 tags.resize(cuts.len() - 1, 0);
                 tags.push(if in_loop[k] { LOOP } else { 0 });
             }
+            // A negative overcut turns the beam off before the kerf
+            // crossing so that the slug drops as the arc ramps down
+            // (Hypertherm, "Techniques to improve small hole cut quality on
+            // carbon steel with a CNC plasma system", 2001, "Kerf crossing
+            // point": "the plasma off command is issued before crossing the
+            // kerf ... ideally the center slug should drop at the same
+            // moment that the arc extinguishes"). It is bounded by the kerf
+            // already cut at the loop's start: the beam stops where its kerf
+            // still meets the lead-in's (or the start's), so the loop is cut
+            // through by geometry alone (#487). Stopping further short leaves
+            // material joining the part to the scrap: a tab, which this does
+            // not make (micro_joints do, checked and reported).
+            let stopped = (-op.overcut_mm).max(0.);
+            if stopped > guard {
+                let stop = end.0;
+                let mut gap = (stop[0] - start[0]).hypot(stop[1] - start[1]);
+                for (c, _) in &cuts[..lead_in_moves] {
+                    let length = match *c {
+                        Curve::Arc {
+                            start,
+                            center,
+                            sweep_rad,
+                            ..
+                        } => (start[0] - center[0]).hypot(start[1] - center[1]) * sweep_rad.abs(),
+                        _ => (c.end()[0] - c.start()[0]).hypot(c.end()[1] - c.start()[1]),
+                    };
+                    let n = (length / op.boundary_tolerance_mm).ceil().max(1.) as usize;
+                    for i in 0..=n {
+                        let p = point_at(c, i as f64 / n as f64);
+                        gap = gap.min((p[0] - stop[0]).hypot(p[1] - stop[1]));
+                    }
+                }
+                let bound = kerf - op.boundary_tolerance_mm;
+                if stopped >= 0.5 * loop_length || gap > bound {
+                    return Err(format!(
+                        "thermal cut {}: part {} {}: overcut_mm {} stops the beam {stopped} mm before the loop closes, where its kerf is {gap:.3} mm from the kerf cut at the loop's start: it must stop within {bound:.3} mm of it (the {kerf} mm kerf less boundary_tolerance_mm) so the loop is cut through. A negative overcut turns the beam off just before the kerf crossing; it does not leave tabs: for parts held in the sheet use micro_joints, or set overcut_mm between -{:.3} and 0",
+                        op.id,
+                        lp.part,
+                        lp.hole.map_or("outline".into(), |h| format!("hole {h}")),
+                        op.overcut_mm,
+                        // At most the bound along the loop always meets it.
+                        bound,
+                    ));
+                }
+                stopped_short.push(StoppedShort {
+                    part: lp.part,
+                    hole: lp.hole,
+                    uncut_mm: stopped,
+                });
+            }
             // Overcut: on around the loop from its start.
             let mut left = op.overcut_mm.clamp(0., loop_length);
             for s in &strokes {
@@ -3076,6 +3178,7 @@ impl ThermalCutPlan {
             bridges: bridge_reports,
             bridged_groups: bridge_groups.clone(),
             common_lines,
+            stopped_short,
             diagnostics,
         };
         Ok(Self {
