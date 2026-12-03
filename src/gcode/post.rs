@@ -63,6 +63,8 @@ pub struct DefaultPost {
     /// The operation currently being posted (for dwell refusals that name it).
     pub operation: Option<String>,
     spindle_on: bool,
+    /// The beam is fired (`Event::Beam`/`Event::BeamMark` on, not yet off).
+    beam_on: bool,
     /// The beam process the controller is in (`beam_mark = "mode"`): marking
     /// (true), cutting (false) or not yet selected by this program.
     beam_marking: Option<bool>,
@@ -227,6 +229,7 @@ impl DefaultPost {
             source_event: None,
             operation: None,
             spindle_on: false,
+            beam_on: false,
             beam_marking: None,
             coolant_mode: Coolant::Off,
             css: false,
@@ -576,6 +579,7 @@ impl DefaultPost {
                     self.emit(&[code, &s])?;
                 }
                 self.spindle_on = *rpm != 0.;
+                self.beam_on = false;
                 self.rpm = *rpm;
                 if *rpm != 0. {
                     self.spindle_direction = Some(*direction);
@@ -615,6 +619,7 @@ impl DefaultPost {
                 if *power_percent == 0. {
                     self.emit(&[d.code("spindle_off")?])?;
                     self.spindle_on = false;
+                    self.beam_on = false;
                     return Ok(());
                 }
                 // After marking (or at the program's first cut) the cutting
@@ -626,6 +631,7 @@ impl DefaultPost {
                 let s = self.word(&d.speed_word, power_percent * s_max / 100., false)?;
                 self.emit(&[d.code(&d.beam_effect)?, &s])?;
                 self.spindle_on = true;
+                self.beam_on = true;
                 Ok(())
             }
             Event::BeamStart { .. } => Err(
@@ -655,6 +661,7 @@ impl DefaultPost {
                 let s = self.word(&d.speed_word, power_percent * s_max / 100., false)?;
                 self.emit(&[d.code(&d.beam_effect)?, &s])?;
                 self.spindle_on = true;
+                self.beam_on = true;
                 Ok(())
             }
             Event::HeightControl { on } => {
@@ -703,6 +710,7 @@ impl DefaultPost {
                     self.emit(&[d.code("css_on")?, &limit, &s, spindle])?;
                 }
                 self.spindle_on = true;
+                self.beam_on = false;
                 self.css = true;
                 self.rpm = *max_rpm;
                 self.spindle_direction = Some(*direction);
@@ -756,9 +764,20 @@ impl DefaultPost {
                 }
                 self.emit(&[d.code("spindle_orient")?])?;
                 self.spindle_on = false;
+                self.beam_on = false;
                 Ok(())
             }
             Event::Dwell { seconds } => {
+                if self.beam_on && d.beam_effect == "spindle_ccw" {
+                    // The beam is off while the machine stands still (#488,
+                    // `Dialect::dark_dwell`): refused, not written as a dwell
+                    // that pierces nothing.
+                    let prefix = self
+                        .operation
+                        .as_deref()
+                        .map_or(String::new(), |op| format!("{op}: "));
+                    return Err(format!("{prefix}{}", d.dark_dwell(*seconds)?));
+                }
                 let text = self.dwell_value(*seconds, false)?;
                 self.emit(&[d.code("dwell")?, &format!("{}{text}", d.dwell_word)])
             }
@@ -1198,6 +1217,7 @@ impl DefaultPost {
             None | Some(Controller::Carvera(_)) => {}
         }
         self.spindle_on = false;
+        self.beam_on = false;
         self.coolant_mode = Coolant::Off;
         Ok(())
     }

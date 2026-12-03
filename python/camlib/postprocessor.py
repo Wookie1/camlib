@@ -419,7 +419,13 @@ class GCodeDialect:
     # Beam tools (plasma torch, laser head) use the spindle words: the beam
     # fires with beam_effect ('spindle_cw' M3, or 'spindle_ccw' M4: GRBL
     # dynamic laser power) and S = power x beam_s_max / 100, and M5 turns it
-    # off. None: beam tools are refused.
+    # off. None: beam tools are refused. Under 'spindle_ccw' the beam is off
+    # while the machine stands still ("When not in motion, M4 dynamic mode
+    # turns off the laser", Grbl v1.1 Laser Mode, gnea/grbl
+    # doc/markdown/laser_mode.md, "Laser Mode Operation"), so a dwell under
+    # it (a pierce delay) is refused by GCodePost.on_dwell and by the
+    # decoder; a post for such a controller writes the dwell with the beam
+    # on itself (examples/grbl_post.py).
     beam_s_max: float | None = None
     beam_effect: str = 'spindle_cw'
     # How this machine marks with its beam (ThermalMark), declared by its
@@ -1170,6 +1176,22 @@ def _machine_memo(machine):
     return memo
 
 
+def _dark_dwell(dialect, seconds):
+    """The refusal of a dwell under a beam fired with M4 (beam_effect
+    'spindle_ccw'): GRBL's dynamic laser power, where "When not in motion,
+    M4 dynamic mode turns off the laser" (Grbl v1.1 Laser Mode,
+    doc/markdown/laser_mode.md, "Laser Mode Operation"; spindle_control.c
+    spindle_set_state sets the power to zero for M4 in laser mode). The beam
+    would be off for the whole dwell."""
+    code = dialect.code('spindle_ccw')
+    return (
+        f'dwell {seconds} s with the beam fired by {code}: this beam is off while the machine stands still '
+        f'({code} is dynamic laser power, Grbl v1.1 Laser Mode), so the dwell would pierce nothing. '
+        'Plan with pierce_delay_s=0, or post with a post that holds the beam on for the dwell '
+        '(examples/grbl_post.py writes it at constant power)'
+    )
+
+
 class PostProcessor(_TransactionCopy):
     """Subclass in any normal .py file. Hooks emit blocks or return an iterable.
 
@@ -1720,6 +1742,7 @@ class GCodePost(PostProcessor):
             None if event.rpm == 0 else self.word(d.speed_word, event.rpm, dimensional=False),
         )
         self._spindle_on = event.rpm != 0
+        self._beam_on = False
         self._rpm = event.rpm
         if event.rpm != 0:
             self._spindle_direction = event.direction
@@ -1810,6 +1833,7 @@ class GCodePost(PostProcessor):
         if event.power_percent == 0:
             self.emit(d.code('spindle_off'))
             self._spindle_on = False
+            self._beam_on = False
             return
         # After marking (or at the program's first cut) the cutting process
         # is stated before the beam fires.
@@ -1820,6 +1844,7 @@ class GCodePost(PostProcessor):
             d.code(d.beam_effect), self.word(d.speed_word, event.power_percent * d.beam_s_max / 100, dimensional=False)
         )
         self._spindle_on = True
+        self._beam_on = True
 
     def on_beam_mark(self, event):
         """Marking beam on, as the dialect declares the machine marks
@@ -1840,6 +1865,7 @@ class GCodePost(PostProcessor):
             d.code(d.beam_effect), self.word(d.speed_word, event.power_percent * d.beam_s_max / 100, dimensional=False)
         )
         self._spindle_on = True
+        self._beam_on = True
 
     def on_height_control(self, event):
         d = self.machine.dialect
@@ -1867,6 +1893,7 @@ class GCodePost(PostProcessor):
             d.code('spindle_' + event.direction),
         )
         self._spindle_on = True
+        self._beam_on = False
         self._css = True
         self._rpm = event.max_rpm
         self._spindle_direction = event.direction
@@ -1912,9 +1939,13 @@ class GCodePost(PostProcessor):
             )
         self.emit(d.code('spindle_orient'))
         self._spindle_on = False
+        self._beam_on = False
 
     def on_dwell(self, event):
         d = self.machine.dialect
+        if getattr(self, '_beam_on', False) and d.beam_effect == 'spindle_ccw':
+            op = getattr(self, '_operation', None)
+            raise ValueError((f'{op}: ' if op else '') + _dark_dwell(d, event.seconds))
         self.emit(d.code('dwell'), d.dwell_word + self._dwell_value(event.seconds, milliseconds=False))
 
     def on_cycle(self, event):
@@ -2379,6 +2410,16 @@ class GCodeDecoder(_TransactionCopy):
         self.tool_pending = False
         return [replace(change, position_after_mm=target)]
 
+    def beam_on_at_rest(self):
+        """Whether the fired beam is on while the machine stands still, as
+        the blocks read so far leave the controller: asked at every dwell
+        read with the beam fired, and a dwell with the beam off is refused
+        (the pierce it stands for would not happen). A beam fired with M3
+        stays on; one fired with M4 (beam_effect 'spindle_ccw': GRBL dynamic
+        laser power) is off at rest. A decoder for a controller with more
+        states than that answers from the blocks it has read."""
+        return self.machine.dialect.beam_effect != 'spindle_ccw'
+
     def hold_axes(self):
         """Call from ``read_line`` while reading a block that sets an offset
         or a mode and moves no axis, whose axis words are parameters of that
@@ -2795,6 +2836,13 @@ class GCodeDecoder(_TransactionCopy):
                         f'NC dwell {seconds} s exceeds the controller range {d.dwell_max_s} s '
                         '(GCodeDialect.dwell_max_s)'
                     )
+                if (
+                    self.active is not None
+                    and self.active.tool in self.beams
+                    and self.rpm
+                    and not self.beam_on_at_rest()
+                ):
+                    raise ValueError('NC ' + _dark_dwell(d, seconds))
                 output.append(Dwell(seconds))
             elif effect == 'end':
                 if (

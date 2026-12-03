@@ -2666,6 +2666,10 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   control (QtPlasmaC, lasers). `height_mode="program"` writes the moves itself:
   up to `travel_height_mm`, down to `pierce_height_mm`, beam on, `pierce_delay_s`,
   down to `cut_height_mm` at `plunge_mm_min`.
+  The pierce delay is a dwell with the beam on. On a GRBL laser (M4, dynamic
+  power, off while the machine stands still) the GRBL post holds the beam on
+  for it at constant power (`G1 M3`, `G4`, `M4`); a post that cannot is
+  refused rather than writing a dwell with the beam off.
 - **Posts**: generic G-code (`M3 S`/`M5`, declared THC words), GRBL laser
   (`M4 S`, [examples/grbl_post.py](../examples/grbl_post.py)), [QtPlasmaC](qtplasmac-post.md), [Centroid CNC12
   plasma](centroid-plasma-post.md) and [WinCNC plasma](wincnc-plasma-post.md).

@@ -616,6 +616,22 @@ impl Dialect {
             .map(|c| c.code.as_str())
             .ok_or_else(|| format!("dialect does not declare {effect}"))
     }
+    /// The refusal of a dwell under a beam fired with M4 (`beam_effect`
+    /// "spindle_ccw", `postprocessor._dark_dwell`): GRBL's dynamic laser
+    /// power, where "When not in motion, M4 dynamic mode turns off the
+    /// laser" (Grbl v1.1 Laser Mode, gnea/grbl doc/markdown/laser_mode.md,
+    /// "Laser Mode Operation"; spindle_control.c spindle_set_state sets the
+    /// power to zero for M4 in laser mode). The beam is off for the whole
+    /// dwell (#488).
+    pub fn dark_dwell(&self, seconds: f64) -> Result<String, String> {
+        let code = self.code("spindle_ccw")?;
+        Ok(format!(
+            "dwell {seconds} s with the beam fired by {code}: this beam is off while the machine stands still \
+             ({code} is dynamic laser power, Grbl v1.1 Laser Mode), so the dwell would pierce nothing. \
+             Plan with pierce_delay_s=0, or post with a post that holds the beam on for the dwell \
+             (examples/grbl_post.py writes it at constant power)"
+        ))
+    }
     pub fn compensation_word_free(&self) -> bool {
         let w = self.compensation_word.as_str();
         letter(w)

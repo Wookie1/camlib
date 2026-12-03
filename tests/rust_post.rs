@@ -608,3 +608,88 @@ fn a_t_word_within_a_stated_bound_must_be_followed_by_its_regroup_rapid() {
             .contains("two finite distances")
     );
 }
+
+#[test]
+fn a_dwell_under_a_beam_fired_by_m4_is_refused_written_and_read() {
+    // #488. A beam fired with M4 (beam_effect "spindle_ccw") is GRBL's
+    // dynamic laser power: "When not in motion, M4 dynamic mode turns off
+    // the laser" (Grbl v1.1 Laser Mode). A pierce delay written as a G4
+    // after it dwells with the beam off. The default post refuses to write
+    // one and the decoder refuses to read one; under M3 the beam stays on
+    // and the same blocks are read as before.
+    use camlib::gcode::post::{DefaultPost, Hook};
+    use camlib::motion::Event;
+    let laser = |effect: &str| {
+        let mut machine = fixture()["machine"].clone();
+        machine["dialect"]["beam_s_max"] = 1000.into();
+        machine["dialect"]["beam_effect"] = effect.into();
+        Machine::from_json(machine).unwrap()
+    };
+    let read = |effect: &str, blocks: &[&str]| {
+        let machine = laser(effect);
+        let tool = machine.tools[0].clone();
+        let mut decoder =
+            Decoder::new(&machine, [0., 0., 8.], [tool.tool.clone()].into()).unwrap();
+        let mut prelude: Vec<String> = [
+            "G21", "G90", "G91.1", "G17", "G94", "G97", "G40", "G49", "G80", "G92.1", "G61.1",
+            "M5", "M9", "G54",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        prelude.extend([
+            format!("T{}", tool.number),
+            "M6".into(),
+            format!("G43 H{}", tool.length_register),
+        ]);
+        decoder.read(&prelude, None).unwrap();
+        let blocks: Vec<String> = blocks.iter().map(|s| s.to_string()).collect();
+        decoder.read(&blocks, None)
+    };
+    // Read: the beam's state during the dwell decides.
+    let error = read("spindle_ccw", &["M4 S1000", "G4 P0.2"]).unwrap_err();
+    assert!(
+        error.contains("dwell 0.2 s with the beam fired by M4")
+            && error.contains("off while the machine stands still")
+            && error.contains("pierce_delay_s=0"),
+        "{error}"
+    );
+    let events = read("spindle_cw", &["M3 S1000", "G4 P0.2"]).unwrap();
+    assert!(matches!(
+        events[..],
+        [
+            Event::Beam { power_percent },
+            Event::Dwell { seconds }
+        ] if power_percent == 100. && seconds == 0.2
+    ));
+    // With the beam off again a dwell is an ordinary one.
+    let events = read("spindle_ccw", &["M4 S1000", "M5", "G4 P0.2"]).unwrap();
+    assert!(matches!(events[..], [_, _, Event::Dwell { .. }]));
+
+    // Written: the same refusal, before any block.
+    let write = |effect: &str, events: &[Event]| {
+        let mut post = DefaultPost::new(laser(effect));
+        let mut lines = vec![];
+        for event in events {
+            lines.extend(post.call(Hook::Event(event), 8)?);
+        }
+        Ok::<_, String>(lines)
+    };
+    let on = Event::Beam { power_percent: 100. };
+    let off = Event::Beam { power_percent: 0. };
+    let dwell = Event::Dwell { seconds: 0.2 };
+    let error = write("spindle_ccw", &[on.clone(), dwell.clone()]).unwrap_err();
+    assert!(
+        error.contains("dwell 0.2 s with the beam fired by M4")
+            && error.contains("examples/grbl_post.py"),
+        "{error}"
+    );
+    assert_eq!(
+        write("spindle_cw", &[on.clone(), dwell.clone()]).unwrap(),
+        ["M3 S1000", "G4 P0.2"]
+    );
+    assert_eq!(
+        write("spindle_ccw", &[on, off, dwell]).unwrap(),
+        ["M4 S1000", "M5", "G4 P0.2"]
+    );
+}

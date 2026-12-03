@@ -720,6 +720,176 @@ class ThermalCutTest(unittest.TestCase):
         moves = [line for line in lines if line.startswith(("G0 ", "G1 "))]
         self.assertEqual({w for line in moves for w in line.split() if w[0] == "Z"}, {"Z7"})
 
+    def test_grbl_laser_pierce_delay_dwells_with_the_beam_on(self):
+        # #488. Grbl v1.1 Laser Mode: "When not in motion, M4 dynamic mode turns off the laser"; M3 "keeps the
+        # laser power as programmed, regardless if the machine is moving, accelerating, or stopped"; "The laser
+        # will only turn on when Grbl is in a G1, G2, or G3 motion mode". The posted text is replayed here with
+        # those three rules alone (not with the decoder): at every G4 the beam must be on.
+        examples = str(Path(__file__).resolve().parents[2] / "examples")
+        sys.path.insert(0, examples)
+        try:
+            from grbl_post import GrblDecoder, GrblPost, define_machine
+        finally:
+            sys.path.remove(examples)
+        laser = camlib.LaserHead("laser", kerf_width=0.2)
+        fixed = dict(height_mode="fixed", pierce_height_mm=None, travel_height_mm=None, plunge_mm_min=None)
+        common = dict(
+            pierce_delay_s=0.2,
+            power_percent=80,
+            height_control=False,
+            small_holes=None,
+            lead_in=camlib.Lead(1, 1),
+            lead_out=camlib.Lead(0.5, 0.5),
+            cut_height_mm=1,
+        )
+
+        def posted(post=GrblPost, **cut):
+            j = job(laser, **{**common, **cut})
+            setup = j.compile().setup("sheet")
+            header = setup.program_header()
+            machine = define_machine(
+                "GRBL laser",
+                ToolSetting.for_tool(
+                    header.tools[0], number=1, length_register=1, position_after_mm=header.initial_position_mm
+                ),
+                work_offset_machine_mm=(0, 0, 0),
+                initial_machine_mm=header.initial_position_mm,
+                beam_s_max=1000,
+                dwell_max_s=3276.75,
+                output_units="mm",
+                decimals=6,
+                max_feed_mm_min=10000,
+                max_spindle_rpm=1000,
+                rapid_mm_min=10000,
+                flood=False,
+                mist=False,
+            )
+            source = OperationEvents(Simulation(**setup.simulation_options(None)), reuse_active_tool=True)
+            try:
+                chunks = post_events(
+                    header,
+                    source,
+                    machine=machine,
+                    post=post,
+                    decoder=GrblDecoder,
+                    lowering=camlib.LoweringOptions(chord_tolerance_mm=0.001),
+                )
+                return "".join(chunk.text for chunk in chunks).splitlines()
+            finally:
+                source.close()
+
+        def beam_at_dwells(lines):
+            """GRBL's laser state at each G4, and the words of the moves cut; raises where GRBL would."""
+            spindle, motion, power, feed, dwells, fed_under = None, "G0", 0.0, 0.0, [], set()
+            for line in lines:
+                words = line.split()
+                values = {w[0]: float(w[1:]) for w in words if w[0] in "SFP"}
+                codes = [w for w in words if w[0] in "GM"]
+                if "S" in values:
+                    power = values["S"]
+                if "F" in values:
+                    feed = values["F"]
+                for code in codes:
+                    if code in ("G0", "G1"):
+                        motion = code
+                    elif code in ("M3", "M4"):
+                        spindle = code
+                    elif code == "M5":
+                        spindle = None
+                if "G1" in codes:
+                    self.assertGreater(feed, 0, line)  # gcode.c: G1 with no feed is error 22
+                    if any(w[0] in "XYZ" for w in words):
+                        fed_under.add(spindle)
+                if "G4" in codes:
+                    on = spindle == "M3" and motion == "G1" and power > 0
+                    dwells.append((on, values["P"], power))
+            return dwells, fed_under
+
+        for cut in (fixed, {}):  # one Z, and the program moving Z (pierce height, plunge)
+            lines = posted(**cut)
+            dwells, fed_under = beam_at_dwells(lines)
+            self.assertEqual(dwells, [(True, 0.2, 800.0)] * 6)  # six loops, each pierced with the beam on
+            self.assertEqual(fed_under, {"M4"})  # every cut move under dynamic power, as declared
+            self.assertEqual(lines.count("M4 S800"), 6)
+            self.assertEqual(lines.count("M4"), 6)
+            at = [i for i, line in enumerate(lines) if line == "G4 P0.2"]
+            for n, i in enumerate(at):
+                self.assertEqual(lines[i + 1], "M4")
+                self.assertRegex(lines[i - 1], r"^G1( F[0-9.]+)? M3$")
+                self.assertEqual(lines[i - 2], "M4 S800")
+                # Only what GRBL needs: the feed word only until the program has stated a feed.
+                stated = any(w[0] == "F" for line in lines[: i - 1] for w in line.split())
+                self.assertEqual(lines[i - 1], "G1 M3" if stated else "G1 F10000 M3", n)
+            # The rapids to the first pierce state no feed: its block carries one, the later ones none.
+            self.assertEqual([lines[i - 1] for i in at], ["G1 F10000 M3"] + ["G1 M3"] * 5)
+
+        # The dwell as it was written before (a G4 under M4) is refused when it is read back.
+        class DarkDwell(GrblPost):
+            def on_dwell(self, event):
+                self.emit(f"G4 P{event.seconds}")
+
+        with self.assertRaisesRegex(
+            Exception, r"dwell 0\.2\d* s with the beam fired by M4.*off while the machine stands"
+        ):
+            posted(DarkDwell, **fixed)
+
+        # A move left under constant power, or the pierce stated in the G0 mode, is refused as well.
+        class StaysConstant(GrblPost):
+            def on_dwell(self, event):
+                super().on_dwell(event)
+                self._lines.pop()
+
+        with self.assertRaisesRegex(Exception, "a move under constant power"):
+            posted(StaysConstant, **fixed)
+
+        class RapidMode(GrblPost):
+            def on_dwell(self, event):
+                self.emit("M3 S800")
+                self.emit(f"G4 P{event.seconds}")
+                self.emit("M4 S800")
+
+        with self.assertRaises(Exception):
+            posted(RapidMode, **fixed)
+
+        # Without a pierce delay nothing changes: M4 alone.
+        lines = posted(**{**fixed, "pierce_delay_s": 0})
+        self.assertFalse([line for line in lines if {"M3", "G4"} & set(line.split()) or line == "M4"])
+
+    def test_dwell_under_a_beam_that_is_off_at_rest_is_refused(self):
+        # A dialect that fires its beam with M4 and the default post: the pierce delay is refused by name
+        # instead of written as a dwell with the beam off (#488); under M3 it is written as before.
+        from dataclasses import replace
+
+        j = job()
+        base = dict(
+            tool_change_position_mode="preserve_tip",
+            output_units="mm",
+            decimals=3,
+            max_feed_mm_min=10000,
+            max_spindle_rpm=30000,
+            planes=("xy", "xz", "yz"),
+            arcs=True,
+            helices=True,
+            max_sweep_rad=math.tau,
+            max_tool_number=99999,
+            max_length_register=99999,
+            tool_changes=True,
+            flood=True,
+            mist=True,
+            rapid_mm_min=6000,
+        )
+        dialect = GCodeDialect(beam_s_max=1, height_control_word="P2", dwell_max_s=1e5).with_commands(
+            height_control_on="M63", height_control_off="M62"
+        )
+        options = dict(lowering=camlib.LoweringOptions(native_arcs=True), accept={"unchecked_machine"})
+        dynamic = Machine("laser", table(j), dialect=replace(dialect, beam_effect="spindle_ccw"), **base)
+        with self.assertRaisesRegex(
+            Exception, r"plasma: dwell 0\.5 s with the beam fired by M4.*pierce_delay_s=0.*examples/grbl_post\.py"
+        ):
+            j.post_nc("sheet", machine=dynamic, **options)
+        nc = j.post_nc("sheet", machine=Machine("plasma", table(j), dialect=dialect, **base), **options).text
+        self.assertEqual(nc.count("G4 P0.5\n"), 6)
+
 
 def wincnc_edge_start_job(units="mm", material_feed=False, from_kerfs=False, delay_s=0.125):
     from dataclasses import replace
