@@ -3415,7 +3415,14 @@ roughing setup its allowance.
 - `TurnThread(z_start_mm, z_end_mm, major_radius_mm, pitch_mm, depth_mm,
   passes=6, infeed_angle_deg=29.5, spring_passes=1)`: single-point threading
   with a `ThreadInsert` tool, spindle-synchronized passes of constant chip
-  area. The thread must start where the diameter starts (the passes run
+  area. `infeed_angle_deg` is at most the thread's flank, half the insert's
+  profile angle (30 for a 60 degree insert): radial infeed (0), flank
+  infeed (the half angle) or modified flank infeed between them, which
+  threading-insert makers recommend 1 to 5 degrees less than the flank
+  (ISCAR, "General Thread" technical information, "Infeed Methods"). A
+  steeper infeed would put every pass but the last outside the finished
+  thread form, and is refused before any move, naming both angles (#490).
+  The thread must start where the diameter starts (the passes run
   through everything before it), and its run-out (depth × tan of half the
   profile angle) must be free of shoulders. The stock keeps its crests (only
   its solid bound moves to the root). With a boring-side tool

@@ -403,7 +403,8 @@ pub enum TurnOperation {
     /// (constant chip area: depth x sqrt(k / n)) from `z_start_mm` (plus two
     /// leads of run-up) to `z_end_mm`, the insert tip down to the root at
     /// `major_radius_mm - depth_mm`, infeeding along `infeed_angle_deg` (0
-    /// radial, 29.5 flank), then `spring_passes` at full depth.
+    /// radial, 29.5 modified flank; at most the flank, half the insert's
+    /// profile angle, #490), then `spring_passes` at full depth.
     Thread {
         id: String,
         tool: String,
@@ -4592,6 +4593,29 @@ impl<'a> TurnSession<'a> {
                         "{id}: threading needs a threading insert, z_end < z_start, a positive pitch, depth below the major radius, 1..200 passes and an infeed angle 0..45"
                     ));
                 }
+                // The infeed within the thread's flank (#490): radial (0),
+                // along the flank (half the insert's profile angle) or
+                // between, as the modified flank infeed threading-insert
+                // makers recommend, 1 to 5 degrees less than the flank
+                // (ISCAR, "General Thread" technical information sheet,
+                // "Infeed Methods": radial, flank, modified flank 1-5
+                // degrees, alternating flank; iscar.com eCatalog
+                // INFO/GENERAL THREAD.pdf, one page). Steeper than the
+                // flank, each pass's trailing flank stands outside the
+                // finished form (behind the last pass by more than the
+                // depth still to cut times the flank's tangent) and cuts
+                // the thread away there.
+                if let super::tool::Insert::Thread {
+                    profile_angle_deg, ..
+                } = setting.tool.insert
+                    && *infeed_angle_deg > profile_angle_deg / 2.
+                {
+                    return Err(format!(
+                        "{id}: infeed_angle_deg {infeed_angle_deg} is steeper than the thread's flank, half the insert's {profile_angle_deg} degree profile ({} degrees): every pass but the last would cut outside the finished thread form; infeed radially (0), along the flank ({}) or 1 to 5 degrees less than the flank (modified flank infeed, the usual choice)",
+                        profile_angle_deg / 2.,
+                        profile_angle_deg / 2.
+                    ));
+                }
                 let internal = geom.inner;
                 let root = major_radius_mm - depth_mm;
                 let (part, bore) = (planner.part.clone(), planner.bore.clone());
@@ -7002,6 +7026,11 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("tool_change_tip_within_mm");
+        // Spindle-synchronized threading, as LinuxCNC writes it (G33 K).
+        machine["dialect"]["commands"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"effect": "thread_synchronized", "code": "G33"}));
         machine["tools"] = j
             .tools
             .iter()
@@ -7020,8 +7049,8 @@ mod tests {
         program["tools"] = serde_json::to_value(&plan.tools).unwrap();
         program["events"] = serde_json::to_value(&plan.events).unwrap();
         let input = serde_json::json!({"program": program, "machine": machine}).to_string();
-        let report =
-            crate::gcode::post_program(&input, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let report = crate::gcode::post_program(&input, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap_or_else(|e| panic!("posting: {e}"));
         let report: serde_json::Value = serde_json::from_str(&report).unwrap();
         report["program"]
             .as_str()
@@ -7081,6 +7110,85 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The shaft of `job` with an M30 x 2 thread (60 degree insert) cut
+    /// from its shoulder, infeeding at `infeed_angle_deg`.
+    fn thread_job(infeed_angle_deg: f64) -> TurningJob {
+        let mut j = job();
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "thread60".into(),
+                Insert::Thread {
+                    profile_angle_deg: 60.,
+                    depth_mm: 3.,
+                },
+                0.1,
+                TurnSide::Outer,
+                Hand::Right,
+                16.,
+                60.,
+                0.,
+            ),
+            number: 3,
+            offset: 3,
+            carriage_to_tip_mm: None,
+        });
+        j.operations.push(TurnOperation::Thread {
+            id: "thread".into(),
+            tool: "thread60".into(),
+            z_start_mm: -20.,
+            z_end_mm: -38.,
+            major_radius_mm: 15.,
+            pitch_mm: 2.,
+            depth_mm: 1.227,
+            passes: 6,
+            infeed_angle_deg,
+            spring_passes: 1,
+            rpm: 600.,
+            surface_speed_m_min: None,
+        });
+        j
+    }
+
+    #[test]
+    fn a_thread_infeed_is_held_within_the_flank() {
+        // #490: radial (0), modified flank (camlib's default 29.5) and along
+        // the flank (30, half the 60 degree profile) are released, and read
+        // back from the posted program every pass lies within the finished
+        // thread form: behind or ahead of the last pass along z by no more
+        // than the depth still to cut times the flank's tangent (the
+        // words' last decimal allowed).
+        for infeed in [0., 29.5, 30.] {
+            let j = thread_job(infeed);
+            let plan = plan(&j).unwrap();
+            let passes: Vec<[f64; 2]> = read_blocks(&posted_blocks(&plan, &j))
+                .into_iter()
+                .filter(|(g, _)| *g == 33)
+                .map(|(_, p)| p)
+                .collect();
+            assert_eq!(passes.len(), 7, "{infeed}: {passes:?}");
+            let last = passes[passes.len() - 1];
+            for p in &passes {
+                let still = p[0] - last[0];
+                let off = (p[1] - last[1]).abs();
+                assert!(
+                    still >= -1e-4 && off <= still * 30f64.to_radians().tan() + 2e-4,
+                    "{infeed}: pass {p:?} outside the form of the last {last:?}"
+                );
+            }
+        }
+        // Steeper than the flank: refused before any move, naming both
+        // angles (before, 45 was released and cut the form away).
+        for infeed in [30.5, 45.] {
+            let error = plan_err(&thread_job(infeed));
+            assert!(
+                error.starts_with(&format!(
+                    "thread: infeed_angle_deg {infeed} is steeper than the thread's flank, half the insert's 60 degree profile (30 degrees)"
+                )),
+                "{error}"
+            );
+        }
     }
 
     /// One grooving blade `depth_mm` deep (camlib's rectangle holder, as

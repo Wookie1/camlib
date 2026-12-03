@@ -1267,7 +1267,8 @@ class TurnThread:
     """Single-point threading with a ``ThreadInsert`` tool: ``passes``
     spindle-synchronized passes (constant chip area) from ``z_start_mm`` to
     ``z_end_mm``, infeeding along ``infeed_angle_deg`` (0 radial, 29.5
-    flank), plus ``spring_passes``. Outside: down to ``major_radius_mm -
+    modified flank; at most the flank, half the insert's profile angle),
+    plus ``spring_passes``. Outside: down to ``major_radius_mm -
     depth_mm``. Inside (a boring-side tool, the job's ``bore`` at the
     minor diameter): out to ``major_radius_mm``, pulling out toward the
     axis. Posted as G33 K<lead> (LinuxCNC) or G32 F<lead> where the
