@@ -3388,6 +3388,102 @@ fn standing_face(stock: &TurnStock, [r0, r1]: [f64; 2]) -> Option<f64> {
     face.is_finite().then_some(face)
 }
 
+/// Which walls a blade's plunge cuts (#491): outside, the outer diameter
+/// beside it; inside a bore, the bore beside it; a face groove, the front
+/// face beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BladeWalls {
+    Outside,
+    Inside,
+    Face,
+}
+
+/// How deep a blade's plunge is between the walls it cuts (#491): from its
+/// tip at the bottom of the plunge (`tip`: a radius, or a z for a face
+/// groove) to the highest stock standing over the blade's whole width
+/// `span` (z, or r for a face groove) and in the bins touching it on both
+/// sides, as `stock` holds it before the plunge, its possible bounds (the
+/// conservative side). None where no stock stands there.
+fn depth_between_walls(
+    stock: &TurnStock,
+    [lo, hi]: [f64; 2],
+    tip: f64,
+    walls: BladeWalls,
+) -> Option<(f64, f64)> {
+    let cells = stock.cells();
+    let held = |i: usize| cells[i].outer.upper_mm > cells[i].inner.lower_mm;
+    let wall = match walls {
+        BladeWalls::Outside | BladeWalls::Inside => {
+            let touching = (0..cells.len()).filter(|&i| {
+                let [a, b] = stock.bin(i);
+                held(i) && b >= lo && a <= hi
+            });
+            if walls == BladeWalls::Outside {
+                touching
+                    .map(|i| cells[i].outer.upper_mm)
+                    .fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                touching
+                    .map(|i| cells[i].inner.lower_mm)
+                    .fold(f64::INFINITY, f64::min)
+            }
+        }
+        BladeWalls::Face => (0..cells.len())
+            .filter(|&i| held(i) && cells[i].outer.upper_mm >= lo && cells[i].inner.lower_mm <= hi)
+            .map(|i| stock.bin(i)[1])
+            .fold(f64::NEG_INFINITY, f64::max),
+    };
+    if !wall.is_finite() {
+        return None;
+    }
+    let depth = if walls == BladeWalls::Inside {
+        tip - wall
+    } else {
+        wall - tip
+    };
+    Some((depth, wall))
+}
+
+/// A grooving or parting blade is held to its declared depth (#491): the
+/// insert's `depth_mm` (`GrooveInsert`, `FaceGrooveInsert`) is how deep it
+/// reaches below the walls it cuts, whatever holder outline is declared
+/// behind it (camlib's rectangle for a blade is as wide as the blade, so it
+/// follows the blade down its own groove and bounds nothing). Each plunge
+/// `(span, tip)` is measured against the stock in hand before the
+/// operation's first move, and one deeper than the blade is refused.
+fn hold_blade_depth(
+    stock: &TurnStock,
+    id: &str,
+    tool: &TurningTool,
+    walls: BladeWalls,
+    plunges: &[([f64; 2], f64)],
+) -> Result<(), String> {
+    let (super::tool::Insert::Groove { depth_mm, .. }
+    | super::tool::Insert::FaceGroove { depth_mm, .. }) = tool.insert
+    else {
+        return Ok(());
+    };
+    for &(span, tip) in plunges {
+        let Some((deep, wall)) = depth_between_walls(stock, span, tip, walls) else {
+            continue;
+        };
+        if deep > depth_mm + 1e-9 {
+            let (along, at) = match walls {
+                BladeWalls::Face => ("r", format!("the face in hand stands at z {wall:.3}")),
+                BladeWalls::Inside => ("z", format!("the bore in hand is radius {wall:.3}")),
+                BladeWalls::Outside => {
+                    ("z", format!("the stock in hand stands to radius {wall:.3}"))
+                }
+            };
+            return Err(format!(
+                "{id}: the blade would cut {deep:.3} mm deep between the walls beside it ({at} over {along} {:.3}..{:.3}, its tip goes to {tip:.3}), deeper than tool {:?} reaches: its insert's depth_mm is {depth_mm}; use a blade that reaches at least {deep:.3} mm, or cut less deep",
+                span[0], span[1], tool.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A rapid on trial (#468): planned if every check passes it, and
 /// otherwise undone as if it had never been planned (false). The checks
 /// are the rapid's own, unchanged.
@@ -4387,6 +4483,26 @@ impl<'a> TurnSession<'a> {
                 } else {
                     (bottom_radius_mm + rn, safe_r)
                 };
+                // Every plunge within the blade's declared depth (#491),
+                // before the first move: the blade spans its two noses'
+                // centres (the leading one at z) and a nose radius beyond,
+                // and its tip reaches the groove's bottom.
+                let plunges: Vec<([f64; 2], f64)> = (0..=n)
+                    .map(|k| {
+                        let z = if n == 0 {
+                            first
+                        } else {
+                            first + (last - first) * k as f64 / n as f64
+                        };
+                        ([z - rn, z + geom.blade.abs() + rn], *bottom_radius_mm)
+                    })
+                    .collect();
+                let walls = if inner {
+                    BladeWalls::Inside
+                } else {
+                    BladeWalls::Outside
+                };
+                hold_blade_depth(&planner.stock, &id, &setting.tool, walls, &plunges)?;
                 for k in 0..=n {
                     let z = if n == 0 {
                         first
@@ -4844,6 +4960,27 @@ impl<'a> TurnSession<'a> {
                     )
                 };
                 let bottom = bottom_z_mm + rn;
+                // Every plunge within the blade's declared depth (#491),
+                // before the first move: from the face in hand beside the
+                // blade (its two noses' centres at v and v + blade, and a
+                // nose radius beyond) to its tip at the groove's bottom.
+                let plunges: Vec<([f64; 2], f64)> = (0..=n)
+                    .map(|k| {
+                        let v = if n == 0 {
+                            first
+                        } else {
+                            first + (last - first) * k as f64 / n as f64
+                        };
+                        ([v - rn, v + geom.blade + rn], *bottom_z_mm)
+                    })
+                    .collect();
+                hold_blade_depth(
+                    &planner.stock,
+                    &id,
+                    &setting.tool,
+                    BladeWalls::Face,
+                    &plunges,
+                )?;
                 let entry = face.max(job.stock.z_max_mm) + rn + job.clearance_mm;
                 for k in 0..=n {
                     let v = if n == 0 {
@@ -5017,6 +5154,17 @@ impl<'a> TurnSession<'a> {
                 } else {
                     z_mm - rn
                 };
+                // Within the blade's declared depth (#491), before the
+                // first move: from the walls beside it to its tip, a nose
+                // radius past the axis.
+                let span = [u.min(u + geom.blade) - rn, u.max(u + geom.blade) + rn];
+                hold_blade_depth(
+                    &planner.stock,
+                    &id,
+                    &setting.tool,
+                    BladeWalls::Outside,
+                    &[(span, -rn)],
+                )?;
                 approach(&mut *planner, &mut report, [u, safe_r])?;
                 // The feed starts at the stock in hand under the blade
                 // (#468), not at the bar.
@@ -6838,6 +6986,232 @@ mod tests {
         }
         let report = material_report(&j, &plan.stock).unwrap();
         assert_eq!(report["gouge"]["definite_cells"], 0, "{report}");
+    }
+
+    /// A lathe plan posted through the Rust post (`gcode::post_program`,
+    /// which decodes every block and compares it with its event) on the
+    /// regroup fixture's lathe (X in diameter), with the plan's own tools and
+    /// tip-kept tool changes: the program's lines.
+    fn posted_blocks(plan: &TurnPlan, j: &TurningJob) -> Vec<String> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../fixtures/posts/rust/lathe-regroup.json"))
+                .unwrap();
+        let mut machine = fixture["machine"].clone();
+        machine["tool_change_position_mode"] = "preserve_tip".into();
+        machine
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_change_tip_within_mm");
+        machine["tools"] = j
+            .tools
+            .iter()
+            .zip(&plan.tools)
+            .map(|(t, proxy)| {
+                serde_json::json!({
+                    "tool": t.tool.id, "number": t.number, "length_register": t.offset,
+                    "gauge_length_mm": proxy.gauge_length_mm, "position_after_mm": null,
+                    "diameter_register": null,
+                })
+            })
+            .collect();
+        let mut program = fixture["program"].clone();
+        let [r, z] = j.initial_position_mm;
+        program["initial_position_mm"] = serde_json::json!([r, 0., z]);
+        program["tools"] = serde_json::to_value(&plan.tools).unwrap();
+        program["events"] = serde_json::to_value(&plan.events).unwrap();
+        let input = serde_json::json!({"program": program, "machine": machine}).to_string();
+        let report =
+            crate::gcode::post_program(&input, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+        report["program"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// The (radius, z) each motion block of a posted lathe program ends at,
+    /// read from its words alone (X a diameter, modal X and Z), with its G
+    /// word (modal).
+    fn read_blocks(lines: &[String]) -> Vec<(u32, [f64; 2])> {
+        let (mut g, mut at) = (0, [f64::NAN, f64::NAN]);
+        let mut out = vec![];
+        for line in lines {
+            let mut moved = false;
+            // Words only: comments (in parentheses) dropped.
+            let mut nested = 0;
+            let words: String = line
+                .chars()
+                .filter(|c| match c {
+                    '(' => {
+                        nested += 1;
+                        false
+                    }
+                    ')' => {
+                        nested -= 1;
+                        false
+                    }
+                    _ => nested == 0,
+                })
+                .collect();
+            for word in words.split_whitespace() {
+                let (letter, value) = word.split_at(1);
+                match letter {
+                    "G" => {
+                        if let Ok(v) = value.parse::<u32>()
+                            && matches!(v, 0..=3 | 32 | 33)
+                        {
+                            g = v;
+                        }
+                    }
+                    "X" => {
+                        at[0] = value.parse::<f64>().unwrap() / 2.;
+                        moved = true;
+                    }
+                    "Z" => {
+                        at[1] = value.parse::<f64>().unwrap();
+                        moved = true;
+                    }
+                    _ => {}
+                }
+            }
+            if moved {
+                out.push((g, at));
+            }
+        }
+        out
+    }
+
+    /// One grooving blade `depth_mm` deep (camlib's rectangle holder, as
+    /// wide as the blade) and one operation of it, on the grooved shaft of
+    /// `groove_job` with the bar already turned to radius 15.3.
+    fn blade_job(depth_mm: f64, op: TurnOperation) -> TurningJob {
+        let mut j = groove_job();
+        j.stock.outer_radius_mm = 15.3;
+        let mut setting = j.tools[1].clone();
+        setting.tool.insert = Insert::Groove {
+            width_mm: 2.,
+            depth_mm,
+        };
+        rebuild_holder(&mut setting.tool, 2., 60., 0.);
+        j.tools = vec![setting];
+        j.operations = vec![op];
+        j
+    }
+
+    #[test]
+    fn a_blade_is_held_to_its_declared_depth() {
+        // #491: a blade sent deeper than its declared depth breaks. The
+        // rectangle holder follows the blade down its own kerf, so nothing
+        // but the declared depth bounds it.
+        let groove = TurnOperation::Groove {
+            id: "groove".into(),
+            tool: "groove3".into(),
+            z_from_mm: -25.,
+            z_to_mm: -28.,
+            bottom_radius_mm: 12.,
+            peck_mm: None,
+            overlap_mm: 0.2,
+            feed_mm_rev: 0.05,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        };
+        let part_off = TurnOperation::PartOff {
+            id: "part_off".into(),
+            tool: "groove3".into(),
+            z_mm: -40.,
+            peck_mm: None,
+            feed_mm_rev: 0.05,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        };
+        // Between the bar's walls (radius 15.3): the groove's bottom at
+        // radius 12, 3.3 deep; parting off to a nose radius past the axis,
+        // 15.5 deep.
+        for (op, needed) in [(groove, 3.3), (part_off, 15.5)] {
+            let id = op.id().to_string();
+            // A blade that reaches as deep is released; read back from the
+            // posted program, its deepest feed ends that deep below the
+            // bar and no deeper than the blade.
+            let j = blade_job(needed, op.clone());
+            let plan = plan(&j).unwrap();
+            let blocks = read_blocks(&posted_blocks(&plan, &j));
+            let deepest = blocks
+                .iter()
+                .filter(|(g, _)| *g == 1)
+                .map(|(_, p)| p[0])
+                .fold(f64::INFINITY, f64::min);
+            let deep = 15.3 - deepest;
+            assert!((deep - needed).abs() < 1e-3, "{id}: {deep} {blocks:?}");
+            assert!(deep <= needed + 1e-3, "{id}: {deep}");
+            // A blade 0.1 mm shorter is refused before any move, with the
+            // depth asked and the blade's.
+            let error = plan_err(&blade_job(needed - 0.1, op));
+            assert!(
+                error.starts_with(&format!("{id}: the blade would cut {needed:.3} mm deep"))
+                    && error.contains(&format!("its insert's depth_mm is {}", needed - 0.1)),
+                "{error}"
+            );
+        }
+        // Face grooving: the ring r 4..7, 3 mm deep in the faced front.
+        let face_groove = |depth_mm: f64| {
+            let mut j = job();
+            j.part.points = vec![[0., 0., 0.], [12., 0., 0.], [12., -40., 0.]];
+            j.stock.z_max_mm = 0.;
+            j.stock.outer_radius_mm = 12.;
+            j.face_grooves = vec![FaceGroove {
+                inner_radius_mm: 4.,
+                outer_radius_mm: 7.,
+                bottom_z_mm: -3.,
+            }];
+            j.tools = vec![TurnToolSetting {
+                tool: test_tool(
+                    "face_groove".into(),
+                    Insert::FaceGroove {
+                        width_mm: 2.,
+                        depth_mm,
+                    },
+                    0.2,
+                    TurnSide::Outer,
+                    Hand::Right,
+                    2.,
+                    40.,
+                    0.,
+                ),
+                number: 8,
+                offset: 8,
+                carriage_to_tip_mm: None,
+            }];
+            j.operations = vec![TurnOperation::FaceGroove {
+                id: "fg".into(),
+                tool: "face_groove".into(),
+                inner_radius_mm: 4.,
+                outer_radius_mm: 7.,
+                bottom_z_mm: -3.,
+                peck_mm: None,
+                overlap_mm: 0.2,
+                feed_mm_rev: 0.03,
+                rpm: 600.,
+                surface_speed_m_min: None,
+            }];
+            j
+        };
+        let j = face_groove(3.);
+        let plan = plan(&j).unwrap();
+        let blocks = read_blocks(&posted_blocks(&plan, &j));
+        let deepest = blocks
+            .iter()
+            .filter(|(g, _)| *g == 1)
+            .map(|(_, p)| p[1])
+            .fold(f64::INFINITY, f64::min);
+        assert!((0. - deepest - 3.).abs() < 1e-3, "{deepest} {blocks:?}");
+        let error = plan_err(&face_groove(2.9));
+        assert!(
+            error.starts_with("fg: the blade would cut 3.000 mm deep")
+                && error.contains("the face in hand stands at z 0.000"),
+            "{error}"
+        );
     }
 
     #[test]

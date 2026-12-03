@@ -3359,7 +3359,18 @@ roughing setup its allowance.
   `bore`, plunging outward from inside the open hole, entered and left
   along the axis); `TurnPartOff(z_mm)`: the blade's +z side at the part's back
   face, plunged to the axis (the blade must be deeper than the stock radius;
-  the holder is checked). A rapid back out along the plunge it just made is
+  the holder is checked). A blade is held to its declared depth (#491): the
+  `depth_mm` of its `GrooveInsert` (or `FaceGrooveInsert`) is how deep it
+  reaches below the walls it cuts, measured from its tip at the bottom of
+  each plunge to the highest stock in hand over the blade's width and in the
+  stock bins touching it on both sides (for a face groove, the face in hand
+  beside it; inside a bore, the bore beside it). A grooving, parting or face
+  grooving operation with a plunge deeper than that is refused before any
+  move, naming the depth asked and the blade's; parting off counts to the
+  blade's tip, a nose radius past the axis. This holds whatever holder is
+  declared: `TurningHolder.rectangle` for a blade is as wide as the blade
+  and follows it down its own groove, so it bounds nothing. A rapid back
+  out along the plunge it just made is
   clear by construction. A full-radius blade (`GrooveInsert` exactly two
   nose radii wide, its front one round edge) is a blade like any other: a
   round groove of its radius, `z_from_mm`..`z_to_mm` the arc's centre ±
@@ -3522,7 +3533,9 @@ roughing setup its allowance.
     and for a boring bar a `TurningBar(diameter_mm, axis_x_mm, z_mm,
     axis_y_mm)`. `TurningHolder.rectangle(insert=, nose_radius_mm=, side=,
     width_mm=, length_mm=, offset_mm=, y_mm=)` builds camlib's rectangle:
-    outside, a shank behind the insert's reach; boring, an axial bar
+    outside, a shank behind the insert's reach (for a grooving blade, as
+    wide as the blade: it cannot show the body behind a blade, whose
+    declared depth is the bound instead, #491); boring, an axial bar
     `width_mm` across, its top `offset_mm` under the nose center,
     `length_mm` out of the bore.
   - Holders from the maker's model (#110): `TurningHolder.from_model(model)`
