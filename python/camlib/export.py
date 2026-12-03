@@ -9,6 +9,8 @@ results into a refusal unless the caller accepts that kind explicitly.
 
 from __future__ import annotations
 
+import math
+
 ACCEPTABLE = frozenset(("uncertain", "violation", "unchecked_machine"))
 
 
@@ -21,14 +23,22 @@ class ExportRefused(ValueError):
     def __init__(self, findings, statuses):
         self.findings = tuple(findings)
         self.statuses = tuple(sorted(statuses))
-        first = self.findings[0] if self.findings else {}
+        # The first result shown is a violation when there is one.
+        first = next((f for f in self.findings if f.get("status") == "violation"), None)
+        first = first or (self.findings[0] if self.findings else {})
         moves, routes = located(self.findings)
         count = f"{len(moves)} move(s)" + (f" and {len(routes)} route(s)" if routes else "")
+        # A violation is a definite fault (a gouge beyond the tolerance, a
+        # collision): the way out is a changed job, never an acceptance or a
+        # tolerance (#495). Only uncertainty is offered an acceptance.
+        if "violation" in self.statuses:
+            remedy = "fix the job: a violation is not released by accepting it or by a larger tolerance"
+        else:
+            remedy = f"fix the job, or pass accept={{{', '.join(repr(s) for s in self.statuses)}}} to release it anyway"
         super().__init__(
             f"export refused: {count} with unaccepted "
             f"{'/'.join(self.statuses)} verification results (first at {_at(first)}: "
-            f"{describe(first)}); fix the job, or pass "
-            f"accept={{{', '.join(repr(s) for s in self.statuses)}}} to release it anyway"
+            f"{describe(first)}); {remedy}"
         )
 
 
@@ -92,16 +102,64 @@ def _material(report):
             # Which work budget stopped it, and what would complete it (#108).
             text += f" ({stop['message']})"
     proof = report.get("sweep_proof")
+    if gouge["definite_cells"]:
+        # A definite gouge: where, how deep, which moves; no tolerance hint.
+        return text + _definite_gouge(report.get("deepest_gouge"), proof)
     if proof is not None and proof["decided_cells"] != gouge["possible_only_cells"]:
         if proof.get("unavailable"):
             text += f"; per-move proof unavailable: {proof['unavailable']}"
         else:
             text += (
                 f"; per-move proof: {proof['unproven_moves']} of {proof['proven_moves'] + proof['unproven_moves']} "
-                f"moves not proven within {proof['tolerance_mm']} mm (a larger comparison_tolerance_mm can decide "
-                "cells along walls the tool runs tangent to)"
+                f"moves not proven within {proof['tolerance_mm']} mm{_tangent_bound(proof)}"
             )
     return text
+
+
+# The largest XY distance a 3-decimal (0.001 mm) program's rounding puts a
+# tool centre from its planned position: half a unit on each axis.
+_ROUNDING_3_DECIMALS_MM = math.hypot(0.0005, 0.0005)
+
+
+def _tangent_bound(proof):
+    """Which setting decides moves tangent to the part, and why (#495).
+
+    The per-move proof (src/material/sweep_proof.rs, docs/ARCHITECTURE.md)
+    shrinks the tool by a = (t - e) / k and grows it by the target's surface
+    error e, so a move whose tool touches a wall or floor exactly is proven
+    only when e + d < a, d being how far the program's own rounding puts it
+    into the part: t > e + k (e + d). k is sqrt(2) for a flat end, the
+    common case. That is the gouge tolerance a tangent pass needs; a finer
+    target lowers e but not d."""
+    e = proof["surface_error_mm"]
+    k = math.sqrt(2)
+    exact = e + k * e
+    rounded = e + k * (e + _ROUNDING_3_DECIMALS_MM)
+    return (
+        f". A flat end mill run tangent to the part's wall or floor is proven only above a gouge tolerance of "
+        f"e + sqrt(2)(e + d), with this target's surface error e {e:.6f} mm and d the program's rounding into "
+        f"the part: {exact:.4f} mm on exact coordinates, {rounded:.4f} mm at 3 decimals (d up to "
+        f"{_ROUNDING_3_DECIMALS_MM:.5f} mm). MaterialCheck(options=Options(gouge_tolerance_mm=...)) decides those "
+        "moves when set at or above that and no deeper than the part may be cut: the proof then shows no move "
+        "cuts deeper than it into the part, and a gouge deeper than it stays refused. A move that cuts into the "
+        "part stays unproven at any tolerance"
+    )
+
+
+def _definite_gouge(cell, proof):
+    if cell is None:
+        return "; change the tool, its offset or allowance, or the operation that cuts the part"
+    x0, y0, x1, y1 = cell["xy_mm"]
+    low, high = cell["gouge_height_mm"]
+    text = (
+        f"; the program cuts the part {low:.3f} to {high:.3f} mm below its surface at "
+        f"X{(x0 + x1) / 2:.3f} Y{(y0 + y1) / 2:.3f} (the deepest cell, X{x0:.3f}..{x1:.3f} Y{y0:.3f}..{y1:.3f})"
+    )
+    moves = None if proof is None else proof.get("gouge_moves")
+    if moves:
+        shown = ", ".join(str(m) for m in moves[:8]) + (f" and {len(moves) - 8} more" if len(moves) > 8 else "")
+        text += f"; the moves not proven to clear the part that reach that deep there: {shown}"
+    return text + "; change the tool, its offset or allowance, or the operation that cuts there"
 
 
 def _cells(summary):
