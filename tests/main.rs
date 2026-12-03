@@ -81,6 +81,7 @@ modules! {
     thermal_control,
     thermal_lead_proof,
     thermal_mark,
+    thermal_sheet,
     thread_mill,
     trace,
     undercut,

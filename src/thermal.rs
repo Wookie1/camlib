@@ -32,6 +32,7 @@ mod control;
 mod corners;
 mod lead_placement;
 mod leads;
+mod sheet;
 mod skeleton;
 mod tip_up;
 pub use bridges::{BridgeReport, Bridges};
@@ -457,6 +458,68 @@ fn part_of(c: &Curve, t0: f64, t1: f64) -> Curve {
             sweep_rad: sweep_rad * (t1 - t0),
         },
     }
+}
+
+/// Where the cut leaves a loop for its lead-out, and its direction there:
+/// the loop's close, on round it by a positive `overcut` or back from it by
+/// a negative one, as the loop's cut is built in `ThermalCutPlan::prepare`
+/// (the same arithmetic), so the lead-out is measured on the sheet where it
+/// is cut (#485).
+fn loop_end(strokes: &[Stroke], overcut: f64, guard: f64) -> ([f64; 2], [f64; 2]) {
+    let length: f64 = strokes.iter().map(crate::profiles::stroke_length).sum();
+    let mut end = (strokes[0].a, strokes[0].tangent(false));
+    // A negative overcut stops that far before the loop closes.
+    let mut short = (-overcut).clamp(0., 0.5 * length);
+    let mut kept = strokes.len();
+    while short > guard && kept > 0 {
+        let stroke_length = crate::profiles::stroke_length(&strokes[kept - 1]);
+        if stroke_length > short + guard {
+            break;
+        }
+        short -= stroke_length;
+        kept -= 1;
+    }
+    if kept > 0 {
+        let s = strokes[kept - 1];
+        end = if short > guard {
+            let f = 1. - short / crate::profiles::stroke_length(&s);
+            let e = crate::profiles::stroke_point(&s, f);
+            (
+                e,
+                Stroke {
+                    a: e,
+                    b: s.b,
+                    arc: s.arc,
+                }
+                .tangent(false),
+            )
+        } else {
+            (s.b, s.tangent(true))
+        };
+    }
+    // Overcut: on around the loop from its start.
+    let mut left = overcut.clamp(0., length);
+    for s in strokes {
+        if left <= guard {
+            break;
+        }
+        let stroke_length = crate::profiles::stroke_length(s);
+        let f = (left / stroke_length).min(1.);
+        let e = crate::profiles::stroke_point(s, f);
+        let tangent = if f >= 1. {
+            s.tangent(true)
+        } else {
+            Stroke {
+                a: e,
+                b: s.b,
+                arc: s.arc,
+            }
+            .tangent(false)
+        };
+        end = (e, tangent);
+        left -= stroke_length * f;
+    }
+    end
 }
 
 fn cross(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -1238,6 +1301,8 @@ impl ThermalCutPlan {
         let kerf_probe = probe_tool(kerf, thickness + 1.).prepare()?;
         let pierce_clearance = op.pierce_clearance_mm.unwrap_or(kerf);
         let crater_probe = probe_tool(kerf + 2. * pierce_clearance, thickness + 1.).prepare()?;
+        // The sheet the pierces and leads must lie on (#485).
+        let sheet = sheet::Sheet::new(spec, kerf, op.tolerance_mm);
         let probe = |tool: &crate::tool::PreparedAssembly,
                      curve: Curve,
                      what: &str|
@@ -1325,6 +1390,7 @@ impl ThermalCutPlan {
                     probe: &probe,
                     kerf_probe: &kerf_probe,
                     crater_probe: &crater_probe,
+                    sheet: &sheet,
                     lead_mm: op.lead_in.length_mm,
                     top,
                     z_check,
@@ -1527,7 +1593,65 @@ impl ThermalCutPlan {
                 }
                 Ok(())
             };
-            let clear_at = |strokes: &[Stroke]| clear_with(strokes, lin, true);
+            // The pierce point and the leads on the sheet, with their kerf
+            // (#485, `thermal/sheet.rs`); the lead-out where it leaves the
+            // loop, after the overcut. `edge`: an edge start, whose straight
+            // lead-in begins beyond the sheet's edge on purpose and fires
+            // without a pierce.
+            let on_sheet = |strokes: &[Stroke], lin: Lead, edge: bool| -> Result<(), String> {
+                let settled = settle(strokes, &lin);
+                let strokes = settled.as_deref().unwrap_or(strokes);
+                let (start, t) = (strokes[0].a, strokes[0].tangent(false));
+                let lead = leads::lead_in(start, t, scrap(t), &lin);
+                let pierce = beside(lead.pierce, lead.dir);
+                let flat = |p: [f64; 2]| at_z(p, z_cut);
+                if !edge {
+                    sheet.point(pierce).map_err(|o| o.refusal("pierce point"))?;
+                    if lin.length_mm > 0. {
+                        sheet
+                            .curve(&line(flat(pierce), flat(lead.a)))
+                            .map_err(|o| o.refusal("lead-in"))?;
+                    }
+                }
+                if lin.radius_mm > 0. {
+                    sheet
+                        .curve(&Curve::Arc {
+                            start: flat(lead.a),
+                            end: flat(start),
+                            center: flat(lead.center),
+                            plane: Plane::Xy,
+                            sweep_rad: side * lin.sweep_rad(),
+                        })
+                        .map_err(|o| o.refusal("lead-in"))?;
+                }
+                let (e, te) = if skips(strokes, &lin) {
+                    let last = strokes[strokes.len() - 1];
+                    (last.a, last.tangent(false))
+                } else {
+                    loop_end(strokes, op.overcut_mm, guard)
+                };
+                let out = leads::lead_out(e, te, scrap(te), &lout);
+                if lout.radius_mm > 0. {
+                    sheet
+                        .curve(&Curve::Arc {
+                            start: flat(e),
+                            end: flat(out.b),
+                            center: flat(out.center),
+                            plane: Plane::Xy,
+                            sweep_rad: side * lout.sweep_rad(),
+                        })
+                        .map_err(|o| o.refusal("lead-out"))?;
+                }
+                if lout.length_mm > 0. {
+                    sheet
+                        .curve(&line(flat(out.b), flat(beside(out.q, out.dir))))
+                        .map_err(|o| o.refusal("lead-out"))?;
+                }
+                Ok(())
+            };
+            let clear_at = |strokes: &[Stroke]| {
+                clear_with(strokes, lin, true).and_then(|()| on_sheet(strokes, lin, false))
+            };
             // Chain cutting, the beam still on from the last outline: this
             // outline starts where a link reaches it, the shortest first.
             // Its possible starts are its stroke ends and the middles of
@@ -1690,19 +1814,16 @@ impl ThermalCutPlan {
                             }
                         }
                     }
+                    let edge_in = Lead {
+                        length_mm: reach,
+                        ..lin
+                    };
                     if reach <= edge.max_lead_mm
                         && edge_lead
                             .as_ref()
                             .is_none_or(|(best, _)| reach < *best - guard)
-                        && clear_with(
-                            &r,
-                            Lead {
-                                length_mm: reach,
-                                ..lin
-                            },
-                            false,
-                        )
-                        .is_ok()
+                        && clear_with(&r, edge_in, false).is_ok()
+                        && on_sheet(&r, edge_in, true).is_ok()
                     {
                         edge_lead = Some((reach, r));
                     }
@@ -1737,9 +1858,18 @@ impl ThermalCutPlan {
                 };
                 let mut chosen = first.rotate(&strokes);
                 if clear_at(&chosen).is_err() {
+                    // Clear of the parts but not on the sheet: say why the
+                    // start that would have been taken was not.
+                    let off_sheet = clear_with(&chosen, lin, true).is_ok();
                     for start in allowed {
                         let r = start.rotate(&strokes);
                         if clear_at(&r).is_ok() {
+                            if off_sheet {
+                                diagnostics.push(format!(
+                                    "{}: the leads at the first start lead_placement allows are off the sheet; started at the next one, where they are on it",
+                                    loop_name(lp)
+                                ));
+                            }
                             chosen = r;
                             break;
                         }
@@ -1748,6 +1878,13 @@ impl ThermalCutPlan {
                 leads_moved += usize::from(chosen[0].a != strokes[0].a);
                 strokes = chosen;
             } else if clear_at(&strokes).is_err() {
+                // The loop's own start clear of the parts: it was moved for
+                // the sheet (#485).
+                let where_ = if clear_with(&strokes, lin, true).is_ok() {
+                    "clear of the parts and on the sheet"
+                } else {
+                    "clear of the parts"
+                };
                 // Straight strokes only: a hole bounded by arcs keeps the
                 // center pierce below (small round holes).
                 let mut by_length: Vec<usize> = (0..strokes.len())
@@ -1804,13 +1941,13 @@ impl ThermalCutPlan {
                 if let Some(r) = at_corner {
                     strokes = r;
                     diagnostics.push(format!(
-                        "part {} hole {:?}: in-line leads moved from the loop's start to a corner, where they are clear of the parts",
+                        "part {} hole {:?}: in-line leads moved from the loop's start to a corner, where they are {where_}",
                         lp.part, lp.hole
                     ));
                 } else if let Some(r) = found {
                     strokes = r;
                     diagnostics.push(format!(
-                        "part {} hole {:?}: leads moved from the loop's start to the middle of an edge, where they are clear of the parts",
+                        "part {} hole {:?}: leads moved from the loop's start to the middle of an edge, where they are {where_}",
                         lp.part, lp.hole
                     ));
                 } else if let Some(r) = fallback {
@@ -1861,6 +1998,7 @@ impl ThermalCutPlan {
                 Ok(())
             } else {
                 probe(&crater_probe, crater(pierce), "pierce point")
+                    .and_then(|()| sheet.point(pierce).map_err(|o| o.refusal("pierce point")))
             };
             if let Err(error) = first {
                 // In a hole: pierce at its center instead (Hypertherm's
@@ -1889,7 +2027,9 @@ impl ThermalCutPlan {
                             }
                         })
                         .find(|l| {
-                            probe(&crater_probe, crater(geometry(*l).2), "pierce point").is_ok()
+                            let pierce = geometry(*l).2;
+                            probe(&crater_probe, crater(pierce), "pierce point").is_ok()
+                                && sheet.point(pierce).is_ok()
                         })
                 });
                 let Some(l) = fallback else {
@@ -2363,6 +2503,23 @@ impl ThermalCutPlan {
                         e
                     }
                 })?;
+                // Every lead on the sheet with its kerf (#485), but the
+                // straight lead-in of an edge start, which begins beyond the
+                // sheet's edge on purpose.
+                if kind == MoveKind::Lead && !(edge_start && k == 0 && lin.length_mm > 0.) {
+                    sheet.curve(&curve).map_err(|o| {
+                        format!(
+                            "thermal cut {}: {}: {}",
+                            op.id,
+                            loop_name(lp),
+                            o.refusal(if k < lead_in_moves {
+                                "lead-in"
+                            } else {
+                                "lead-out"
+                            })
+                        )
+                    })?;
+                }
                 if wear && k == 0 {
                     steps.push_back(Step::Event(Event::CutterCompensation {
                         side: comp_side,

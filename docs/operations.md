@@ -2657,6 +2657,29 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
 - **Pierce**: each pierce point keeps `pierce_clearance_mm` (default one kerf)
   beyond half a kerf from every part. In a hole too small for the leads, the
   pierce moves to the hole center (reported).
+- **On the sheet**: the sheet is the setup's stock box. Every pierce point and
+  every lead-in and lead-out lies on it with its kerf (half a kerf inside each
+  edge, within `tolerance_mm`), so the torch is never fired beside the plate:
+  a pierce needs the plate under it (Hypertherm, *Thick metal cutting
+  techniques*, white paper 807850 r2, p. 8: the torch is positioned "over the
+  pierce location" for its initial height sensing, and the arc must "transfer
+  to the surface of the plate"). A loop whose leads would leave the sheet at
+  its own start is started where they are on it and clear of the parts: the
+  middle of its longest straight edge that allows it, or the next start
+  `lead_placement` allows, with the lead-out measured where it leaves the
+  loop after `overcut_mm` (reported in the diagnostics). A loop with no such
+  start, or a start declared with `starts=` whose leads leave the sheet, is
+  refused before any move, naming the loop, the point furthest out, the
+  sheet's edge and by how much its kerf is past it: move the start
+  (`lead_placement`), shorten the lead or use a larger sheet. Chain links and
+  a common line's pierce and lead are held to the same rule. Not held to it,
+  because they are meant to start or end beyond an edge: the lead-in of an
+  edge start (`edge_starts`), the crop cut and the skeleton cut-up, whose
+  ends the caller places. The loop itself is not checked against the sheet:
+  a part drawn on the sheet's very edge is cut along it, with its kerf path
+  beside the plate there. A nest keeps this
+  room and its edge margin for every part ([nesting](nesting.md)); the cut
+  itself knows the stock box only, not a remnant's outline or holes.
 - **Small holes** (`SmallHoles(feed_percent=60, max_diameter_mm=None,
   height_control_off=True)`): holes up to `max_diameter_mm` (default 1.5 ×
   the sheet thickness, Hypertherm's definition) are cut at the reduced feed,

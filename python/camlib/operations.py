@@ -2358,7 +2358,10 @@ class ThermalCut:
     the start (negative: stops short, for holes). Every lead and kerf path is
     proven clear of every part and each pierce point keeps
     ``pierce_clearance_mm`` (default one kerf) from them; in a hole that is
-    too small for the leads the pierce moves to the hole center.
+    too small for the leads the pierce moves to the hole center. Every pierce
+    point and lead also lies on the sheet (the setup's stock box) with its
+    kerf: a loop is started where its leads are on it, or refused before any
+    move, naming the point and the sheet's edge.
 
     ``height_mode="fixed"`` (default) keeps one Z (the controller handles
     pierce and cut height); ``"program"`` moves to ``travel_height_mm``,
