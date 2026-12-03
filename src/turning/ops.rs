@@ -742,6 +742,13 @@ pub struct TurnReport {
     /// failure. Ascending; ranges that meet are joined.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_for_another_tool_z_mm: Vec<[f64; 2]>,
+    /// The z ranges of a thread's length (`z_end_mm`..`z_start_mm`) its
+    /// deepest pass does not meet the stock in hand (#492): no thread is cut
+    /// there (a relief groove it runs out into, a diameter turned below its
+    /// root). Ascending; ranges that meet are joined. A thread that meets
+    /// no stock at all is refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub thread_uncut_z_mm: Vec<[f64; 2]>,
 }
 
 /// The exact stock change of one move: changed cells (ascending index) and
@@ -3485,6 +3492,57 @@ fn hold_blade_depth(
     Ok(())
 }
 
+/// Where a thread's deepest pass meets the stock in hand (#492), before the
+/// thread is cut: over the thread's length `[z_end, z_start]`, the bins in
+/// which stock may stand beyond the thread's root (outside: above
+/// `major - depth`; inside a bore: below the major radius the passes cut
+/// out to), by the stock's possible bounds. Returned: whether any does, the
+/// stretches of the length where none does (ascending, joined, clipped to
+/// the length), and the stock's furthest reach toward the thread over the
+/// length (the largest outer radius outside, the least bore inside; None
+/// where no stock stands at all).
+fn thread_meets_stock(
+    stock: &TurnStock,
+    [z_end, z_start]: [f64; 2],
+    root: f64,
+    internal: bool,
+) -> (bool, Vec<[f64; 2]>, Option<f64>) {
+    let cells = stock.cells();
+    let mut uncut: Vec<[f64; 2]> = vec![];
+    let (mut meets, mut reach) = (false, None::<f64>);
+    for (i, c) in cells.iter().enumerate() {
+        let [a, b] = stock.bin(i);
+        let (lo, hi) = (a.max(z_end), b.min(z_start));
+        if hi <= lo {
+            continue;
+        }
+        let held = c.outer.upper_mm > c.inner.lower_mm;
+        let cut = held
+            && if internal {
+                c.inner.lower_mm < root
+            } else {
+                c.outer.upper_mm > root
+            };
+        if held {
+            reach = Some(match (reach, internal) {
+                (None, true) => c.inner.lower_mm,
+                (None, false) => c.outer.upper_mm,
+                (Some(r), true) => r.min(c.inner.lower_mm),
+                (Some(r), false) => r.max(c.outer.upper_mm),
+            });
+        }
+        if cut {
+            meets = true;
+        } else {
+            match uncut.last_mut() {
+                Some(last) if (last[1] - lo).abs() <= 1e-9 => last[1] = hi,
+                _ => uncut.push([lo, hi]),
+            }
+        }
+    }
+    (meets, uncut, reach)
+}
+
 /// A rapid on trial (#468): planned if every check passes it, and
 /// otherwise undone as if it had never been planned (false). The checks
 /// are the rapid's own, unchanged.
@@ -3872,6 +3930,7 @@ impl<'a> TurnSession<'a> {
                 .and_then(|m| m.max_hull_error_mm),
             left_for_another_setup_z_mm: vec![],
             left_for_another_tool_z_mm: vec![],
+            thread_uncut_z_mm: vec![],
         };
         if active.as_deref() != Some(tool_id.as_str()) {
             if active.is_some() {
@@ -4618,6 +4677,46 @@ impl<'a> TurnSession<'a> {
                 }
                 let internal = geom.inner;
                 let root = major_radius_mm - depth_mm;
+                // The thread must cut the work (#492): its deepest pass
+                // (outside the root, inside the major radius) against the
+                // stock in hand over its length, before any move. One that
+                // meets no stock is refused; the stretches it does not
+                // meet are reported.
+                let (meets, uncut, reach) = thread_meets_stock(
+                    &planner.stock,
+                    [*z_end_mm, *z_start_mm],
+                    if internal { *major_radius_mm } else { root },
+                    internal,
+                );
+                if !meets {
+                    let stands = match (reach, internal) {
+                        (None, _) => "no stock stands there".to_string(),
+                        (Some(r), false) => {
+                            format!("the stock in hand there is at most diameter {:.3}", 2. * r)
+                        }
+                        (Some(r), true) => format!(
+                            "the bore in hand there is already diameter {:.3} or larger",
+                            2. * r
+                        ),
+                    };
+                    let (deepest, fix) = if internal {
+                        (
+                            *major_radius_mm,
+                            "bore to the thread's minor diameter first, or correct major_radius_mm",
+                        )
+                    } else {
+                        (
+                            root,
+                            "turn the diameter to the thread's major diameter first, or correct major_radius_mm",
+                        )
+                    };
+                    return Err(format!(
+                        "{id}: the thread never touches the work: its major diameter is {:.3} and its deepest pass reaches diameter {:.3}, but over z {z_end_mm:.3}..{z_start_mm:.3} {stands}; {fix}",
+                        2. * major_radius_mm,
+                        2. * deepest
+                    ));
+                }
+                report.thread_uncut_z_mm = uncut;
                 let (part, bore) = (planner.part.clone(), planner.bore.clone());
                 let (relieved_part, relieved_bore) = thread_relief(
                     op,
@@ -5718,6 +5817,7 @@ impl TurnReplay {
                     max_model_hull_error_mm: None,
                     left_for_another_setup_z_mm: vec![],
                     left_for_another_tool_z_mm: vec![],
+                    thread_uncut_z_mm: vec![],
                 };
                 planner.position = [start[2] - geom.tip[0], start[0] - geom.tip[1]];
                 // Read back, the regroup goes where the posted program writes
@@ -5775,6 +5875,7 @@ impl TurnReplay {
                     .and_then(|m| m.max_hull_error_mm),
                 left_for_another_setup_z_mm: vec![],
                 left_for_another_tool_z_mm: vec![],
+                thread_uncut_z_mm: vec![],
             };
             // Program point to nose center: a translation, the arc's center
             // with it.
@@ -7390,6 +7491,98 @@ mod tests {
                     (c.outer.lower_mm - (15. - 1.227)).abs() < 1e-6,
                     "{z0} {c:?}"
                 );
+            }
+        }
+    }
+
+    /// The shaft of `job` (faced, roughed and finished) with `points` as
+    /// its profile, then a 60 degree thread of pitch 2 and depth 1.227 from
+    /// the shoulder at z -20 to z -38 at `major_radius_mm`.
+    fn thread_over(points: Vec<[f64; 3]>, major_radius_mm: f64) -> TurningJob {
+        let mut j = job();
+        j.part.points = points;
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "thread60".into(),
+                Insert::Thread {
+                    profile_angle_deg: 60.,
+                    depth_mm: 3.,
+                },
+                0.1,
+                TurnSide::Outer,
+                Hand::Right,
+                16.,
+                60.,
+                0.,
+            ),
+            number: 3,
+            offset: 3,
+            carriage_to_tip_mm: None,
+        });
+        j.operations.push(TurnOperation::Thread {
+            id: "thread".into(),
+            tool: "thread60".into(),
+            z_start_mm: -20.,
+            z_end_mm: -38.,
+            major_radius_mm,
+            pitch_mm: 2.,
+            depth_mm: 1.227,
+            passes: 6,
+            infeed_angle_deg: 29.5,
+            spring_passes: 1,
+            rpm: 600.,
+            surface_speed_m_min: None,
+        });
+        j
+    }
+
+    #[test]
+    fn a_thread_must_cut_the_work() {
+        // #492. The independent check is the part's profile: the shaft is
+        // finished to it (allowance 0) before the thread, so the thread's
+        // root meets the stock exactly where the profile stands above it.
+        // The shaft, its first 8 mm behind the shoulder at radius `front`.
+        let shaft = |front: f64| {
+            let mut points = vec![[0., 0., 0.], [10., 0., 0.], [10., -20., 0.]];
+            if front != 15. {
+                points.extend([[front, -20., 0.], [front, -28., 0.], [15., -28., 0.]]);
+            } else {
+                points.push([15., -20., 0.]);
+            }
+            points.push([15., -40., 0.]);
+            points
+        };
+        // An M30 x 2 on the 30 mm diameter: cut over its whole length.
+        let whole = thread_over(shaft(15.), 15.);
+        let report = plan(&whole).unwrap().reports[3].clone();
+        assert!(report.thread_uncut_z_mm.is_empty(), "{report:?}");
+        // Its first 8 mm turned to diameter 26, below the root (diameter
+        // 27.546): released, and the stretch it does not cut reported.
+        let part = thread_over(shaft(13.), 15.);
+        let report = plan(&part).unwrap().reports[3].clone();
+        assert_eq!(report.thread_uncut_z_mm.len(), 1, "{report:?}");
+        let [lo, hi] = report.thread_uncut_z_mm[0];
+        // The profile is below the root from z -28 (the step's corner, a
+        // stock bin either way) to the shoulder at -20.
+        assert!((lo + 28.).abs() <= 0.25 + 1e-9 && hi == -20., "{lo} {hi}");
+        // A major diameter of 34 on the 30 mm diameter: the root (diameter
+        // 31.546) is above the stock everywhere. Before, released with no
+        // finding: now refused before any move, with both diameters.
+        let air = thread_over(shaft(15.), 17.);
+        let error = plan_err(&air);
+        assert!(
+            error.starts_with("thread: the thread never touches the work: its major diameter is 34.000 and its deepest pass reaches diameter 31.546, but over z -38.000..-20.000 the stock in hand there is at most diameter 30.000"),
+            "{error}"
+        );
+        // The finished stock the thread meets, read bin by bin, stands
+        // nowhere above that root.
+        let mut before = air.clone();
+        before.operations.pop();
+        let stock = plan(&before).unwrap().stock;
+        for (i, c) in stock.cells().iter().enumerate() {
+            let [z0, z1] = stock.bin(i);
+            if z1 > -38. && z0 < -20. {
+                assert!(c.outer.upper_mm <= 17. - 1.227, "{z0}: {c:?}");
             }
         }
     }

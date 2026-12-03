@@ -1272,7 +1272,9 @@ class TurnThread:
     depth_mm``. Inside (a boring-side tool, the job's ``bore`` at the
     minor diameter): out to ``major_radius_mm``, pulling out toward the
     axis. Posted as G33 K<lead> (LinuxCNC) or G32 F<lead> where the
-    dialect declares ``thread_synchronized``."""
+    dialect declares ``thread_synchronized``. A thread whose deepest pass
+    meets no stock in hand is refused; the stretches of its length it does
+    not cut are in its report's ``thread_uncut_z_mm``."""
 
     id: str
     tool: str

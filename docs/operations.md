@@ -3425,7 +3425,16 @@ roughing setup its allowance.
   The thread must start where the diameter starts (the passes run
   through everything before it), and its run-out (depth × tan of half the
   profile angle) must be free of shoulders. The stock keeps its crests (only
-  its solid bound moves to the root). With a boring-side tool
+  its solid bound moves to the root). The thread must cut the work (#492):
+  before any move, its deepest pass (outside, the root at `major_radius_mm
+  - depth_mm`; inside, the major radius) is held against the stock in hand
+  over `z_end_mm`..`z_start_mm`. A thread that meets no stock there (a
+  major diameter above the turned diameter, an internal thread in a bore
+  already past it) is refused, naming its major diameter, the diameter its
+  deepest pass reaches and the stock's. Where it meets the stock over only
+  part of its length, the report lists the stretches it does not cut in
+  `thread_uncut_z_mm` (a relief groove it runs out into, a diameter turned
+  below its root). With a boring-side tool
   (`side="inner"`) the thread is internal: the `bore` is its minor
   diameter, the passes cut out to `major_radius_mm`, pull out toward the
   axis and leave along it inside the crests; a blind bore needs room past
