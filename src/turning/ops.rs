@@ -3530,11 +3530,25 @@ impl<'a> TurnSession<'a> {
         let [z_lo, z_hi] = job.part.z_range();
         // The part in front of the chuck face, unless a declared grip says
         // the jaws hold it over part of its own length (#418).
-        if (job.chuck_z_mm > z_lo && job.grip.is_none())
-            || z_hi > job.stock.z_max_mm
-            || z_lo < job.stock.z_min_mm
-        {
-            return Err("the part must lie within the stock and in front of the chuck face; a part the jaws hold over part of its own length (a second chucking) declares that grip (TurningJob.grip)".into());
+        if job.chuck_z_mm > z_lo && job.grip.is_none() {
+            return Err(format!(
+                "the part's chuck-side end (z {z_lo}) is behind the chuck face (z {}): the part must lie in front of the chuck face; a part the jaws hold over part of its own length (a second chucking) declares that grip (TurningJob.grip)",
+                job.chuck_z_mm
+            ));
+        }
+        // Along z the part lies within the stock (across it: `within_stock`,
+        // below, once the stock's cells are there to compare with).
+        if z_hi > job.stock.z_max_mm {
+            return Err(format!(
+                "the part's front face (z {z_hi}) is in front of the stock's end (z {}): the part must lie within the stock",
+                job.stock.z_max_mm
+            ));
+        }
+        if z_lo < job.stock.z_min_mm {
+            return Err(format!(
+                "the part's chuck-side end (z {z_lo}) is behind the stock's end (z {}): the part must lie within the stock",
+                job.stock.z_min_mm
+            ));
         }
         // Face grooves lie within the flat front face (the profile's points at
         // the face z, from the axis out).
@@ -3587,6 +3601,10 @@ impl<'a> TurnSession<'a> {
         if let Some(grip) = &job.grip {
             grip.check(job, &planner.part, &planner.stock)?;
         }
+        // The part within the stock across z too (#482). After the grip,
+        // whose own refusals say more of a part larger than what the jaws
+        // close on.
+        super::chucking::within_stock(job, &planner.part, &planner.stock)?;
         Ok(Self {
             job,
             planner,
@@ -7929,6 +7947,79 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
 
     fn plan_err(j: &TurningJob) -> String {
         plan(j).err().unwrap()
+    }
+
+    #[test]
+    fn a_part_larger_than_its_stock_is_refused_with_the_radius_and_where() {
+        // #482: only the z ranges were compared, so a bar thinner than the
+        // part planned and posted. The fixture's part is radius 10 from z 0
+        // to z -20 and radius 15 from there to z -40, in a bar of radius 20.
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let new = |j: &TurningJob| TurnSession::new(j, &never).map(|_| ()).err();
+        let bar = |radius: f64| {
+            let mut j = job();
+            j.stock.outer_radius_mm = radius;
+            j
+        };
+        // As it was: a bar larger than the part, and one of the part's own
+        // largest radius, plan.
+        assert!(plan(&job()).is_ok());
+        assert_eq!(new(&bar(15.)), None);
+        // Thinner than the part: refused before any move, at the first
+        // stretch where the part is more than the bar.
+        for radius in [12., 8.] {
+            assert_eq!(
+                plan_err(&bar(radius)),
+                format!(
+                    "the part reaches radius 15 between z -40 and z -39.75, more than the stock's radius {radius} there: the part must lie within the stock; use stock at least as large as the part (outer_radius_mm), or correct where the part sits"
+                )
+            );
+        }
+        // Stock that is not a bar is compared stretch by stretch: one that
+        // is the part's own radius everywhere passes; one thinner than the
+        // part over the front 20 mm is refused there, though its largest
+        // radius covers the part's.
+        let stepped = |front: f64| {
+            let mut j = bar(15.);
+            j.stock.sections = vec![
+                crate::turning::stock::TurnStockSection {
+                    z_mm: [-60., -20.],
+                    outer_mm: [15., 15.],
+                    inner_mm: [0., 0.],
+                },
+                crate::turning::stock::TurnStockSection {
+                    z_mm: [-20., 2.],
+                    outer_mm: [front, front],
+                    inner_mm: [0., 0.],
+                },
+            ];
+            j
+        };
+        assert_eq!(new(&stepped(10.)), None);
+        assert_eq!(
+            new(&stepped(8.)).unwrap(),
+            "the part reaches radius 10 between z -20 and z -19.75, more than the stock's radius 8 there: the part must lie within the stock; use stock at least as large as the part (outer_radius_mm), or correct where the part sits"
+        );
+        // Along z each fault is its own refusal, with both z values.
+        let mut j = job();
+        j.chuck_z_mm = -30.;
+        assert_eq!(
+            plan_err(&j),
+            "the part's chuck-side end (z -40) is behind the chuck face (z -30): the part must lie in front of the chuck face; a part the jaws hold over part of its own length (a second chucking) declares that grip (TurningJob.grip)"
+        );
+        let mut j = job();
+        j.stock.z_max_mm = -1.;
+        assert_eq!(
+            plan_err(&j),
+            "the part's front face (z 0) is in front of the stock's end (z -1): the part must lie within the stock"
+        );
+        let mut j = job();
+        j.stock.z_min_mm = -35.;
+        j.chuck_z_mm = -45.;
+        assert_eq!(
+            plan_err(&j),
+            "the part's chuck-side end (z -40) is behind the stock's end (z -35): the part must lie within the stock"
+        );
     }
 
     #[test]

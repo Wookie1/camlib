@@ -3054,6 +3054,14 @@ with job.record("lathe", rapid_mm_min=6000) as run:   # playback: Player(run)
 program = job.post_nc("lathe", machine=machine)        # checked NC text
 ```
 
+The part must lie within the stock: a setup whose part reaches in front of
+the stock's end, behind its chuck-side end, or to a radius the stock does
+not have anywhere along its length is refused before any move, with the
+values (`the part reaches radius 15 between z -40 and z -39.75, more than
+the stock's radius 12 there`). Stock that is not a bar (sections, or what an
+earlier chucking left) is compared stretch by stretch, with the setup's
+`tolerance_mm`. A tube's bore is not compared with the part's bore.
+
 ### Lathe tool changes
 
 What a lathe does at a tool change is the machine's own (a turret, a gang
