@@ -1841,3 +1841,44 @@ fn a_negative_overcut_stops_within_a_kerf_of_the_cut_and_is_reported() {
     let (_, plan, _) = run(operation(serde_json::json!({"overcut_mm": 0.}))).unwrap();
     assert!(plan.report().stopped_short.is_empty());
 }
+
+#[test]
+fn refusals_name_the_value_the_limit_and_the_change() {
+    // #489. The parts' boundary error must fit boundary_tolerance_mm: the
+    // refusal names the error and the tolerance needed, and that one cuts.
+    let with_error = |error: f64, tolerance: f64| {
+        let mut op = operation(serde_json::json!({"boundary_tolerance_mm": tolerance}));
+        op.parts.boundary_error_mm = error;
+        run(op)
+    };
+    let error = with_error(0.01, 0.01).err().unwrap();
+    assert!(error.contains("the parts' boundary error 0.0100 mm"), "{error}");
+    assert!(error.contains("needs a boundary_tolerance_mm of at least 0.0403 mm"), "{error}");
+    assert!(error.contains("raise boundary_tolerance_mm to at least 0.0403"), "{error}");
+    with_error(0.01, 0.0404).unwrap();
+    // Past what boundary_tolerance_mm may be: only a smaller error helps.
+    let error = with_error(0.03, 0.1).err().unwrap();
+    assert!(!error.contains("raise boundary_tolerance_mm"), "{error}");
+    assert!(error.contains("smaller max_error_mm"), "{error}");
+    // A hole the kerf path cannot fit in, and two parts closer than it: named,
+    // with the width (twice the offset: the kerf and the margins).
+    let mut small = parts();
+    small.components[0].holes.push(circle([40., 40.], 0.5));
+    let mut op = operation(serde_json::json!({}));
+    op.parts = small;
+    let error = run(op).err().unwrap();
+    assert!(error.contains("part 0 hole 3 is lost: it is nowhere wider than 1.510 mm"), "{error}");
+    assert!(error.contains("topology"), "{error}");
+    let close = PlanarRegion {
+        components: vec![
+            Component { outer: rect(20., 20., 60., 60.), holes: vec![] },
+            Component { outer: rect(61.3, 20., 100., 60.), holes: vec![] },
+        ],
+        ..parts()
+    };
+    let mut op = operation(serde_json::json!({"small_holes": null}));
+    op.parts = close;
+    let error = run(op).err().unwrap();
+    assert!(error.contains("parts 0 and 1 are closer together than 1.510 mm"), "{error}");
+    assert!(error.contains("at least 1.510 mm apart"), "{error}");
+}

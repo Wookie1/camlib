@@ -2488,7 +2488,13 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   same path with G41/G42 (G41 for the usual direction: the controller offsets
   toward the scrap, on the left of travel; G42 with `reverse=True`), turned on
   over the straight lead-in and off over the straight lead-out, so the
-  operator can trim the kerf at the controller.
+  operator can trim the kerf at the controller. The parts' own boundary
+  error (the CAD export's `max_error_mm`, or the largest gap a DXF join
+  closed) must fit the tolerance: `boundary_tolerance_mm` holds twice the
+  error twice plus 16 x `tolerance_mm`, and a refusal names the error and the
+  `boundary_tolerance_mm` it needs. A hole nowhere wider than the kerf path's
+  width, or two parts closer than that, is refused naming the hole or parts
+  and the width.
 - **Kerf proof**: every kerf path, lead, link and pierce point is proven
   clear of every part (a cylinder the kerf wide, the pierce clearance for a
   pierce) before any motion is planned. A kerf path runs only half of

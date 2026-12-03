@@ -28,10 +28,17 @@ class ExportRefused(ValueError):
         first = first or (self.findings[0] if self.findings else {})
         moves, routes = located(self.findings)
         count = f"{len(moves)} move(s)" + (f" and {len(routes)} route(s)" if routes else "")
-        # A violation is a definite fault (a gouge beyond the tolerance, a
-        # collision): the way out is a changed job, never an acceptance or a
-        # tolerance (#495). Only uncertainty is offered an acceptance.
-        if "violation" in self.statuses:
+        # Leaving the machine's travel is not something to accept (#489): say
+        # what moves the program back inside it. Any other violation is a
+        # definite fault (a gouge beyond the tolerance, a collision): the way
+        # out is a changed job, never an acceptance or a tolerance (#495).
+        # Only uncertainty is offered an acceptance.
+        if leaves_travel(self.findings):
+            remedy = (
+                "move the parts, the setup's work offset or its start inside the machine's travel, or declare "
+                "the machine's real travel if this one is wrong"
+            )
+        elif "violation" in self.statuses:
             remedy = "fix the job: a violation is not released by accepting it or by a larger tolerance"
         else:
             remedy = f"fix the job, or pass accept={{{', '.join(repr(s) for s in self.statuses)}}} to release it anyway"
@@ -40,6 +47,16 @@ class ExportRefused(ValueError):
             f"{'/'.join(self.statuses)} verification results (first at {_at(first)}: "
             f"{describe(first)}); {remedy}"
         )
+
+
+def leaves_travel(results):
+    """Whether any gated result is a move beyond the machine's travel."""
+    for result in results:
+        for detail in result.get("findings") or ():
+            inner = detail.get("finding", detail) if isinstance(detail, dict) else None
+            if isinstance(inner, dict) and inner.get("kind") == "machine_travel":
+                return True
+    return False
 
 
 def located(results):
@@ -85,7 +102,16 @@ def describe(result):
     if "bodies" in detail:
         return f"{detail.get('kind', 'machine check')} {' / '.join(detail['bodies'])}: {detail.get('detail', '')}"
     detail = detail.get("finding", detail)
-    return f"{detail.get('kind', 'finding')} {detail.get('object_id', '(no object)')}"
+    text = f"{detail.get('kind', 'finding')} {detail.get('object_id', '(no object)')}"
+    if detail.get("kind") == "machine_travel":
+        # Where, by how much, and (when the finding states it) which axis and limit (#489).
+        if detail.get("detail"):
+            text += f": {detail['detail']}"
+        witness = detail.get("witness") or {}
+        tip, beyond = witness.get("tip_mm"), witness.get("margin_lower_mm")
+        if tip is not None and beyond is not None:
+            text += f" (the tip at work ({', '.join(f'{v:.3f}' for v in tip)}) mm, {beyond:.3f} mm or more beyond it)"
+    return text
 
 
 def _material(report):

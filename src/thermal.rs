@@ -858,9 +858,21 @@ impl ThermalCutPlan {
         let error = source.summary().boundary_error_mm;
         let margin = op.boundary_tolerance_mm / 2.;
         if 2. * error + margin + guard > op.boundary_tolerance_mm {
-            return Err(
-                "thermal cut CAD/source uncertainty exceeds boundary tolerance budget".into(),
-            );
+            // The budget: twice the source error, half the tolerance as the
+            // kerf margin and the planning guard (16 x tolerance_mm) must fit
+            // in boundary_tolerance_mm (#489: name the values and the change).
+            let needed = 2. * (2. * error + guard);
+            let raise = if needed <= 0.1 {
+                format!(
+                    "raise boundary_tolerance_mm to at least {needed:.4} (it may be at most 0.1, and tolerance_mm at most a 64th of it), or "
+                )
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "thermal cut {}: the parts' boundary error {error:.4} mm (how far the drawn boundary may be from the true one: the CAD export's max_error_mm, or the largest gap a DXF join_tolerance_mm closed) needs a boundary_tolerance_mm of at least {needed:.4} mm (twice the error twice, the kerf margin of half the tolerance and 16 x tolerance_mm), and it is {} mm: {raise}give the parts with a smaller error (export with a smaller max_error_mm, close the drawing's gaps)",
+                op.id, op.boundary_tolerance_mm
+            ));
         }
         let offset = kerf / 2. + error + margin;
         let definition = source.definition().clone();

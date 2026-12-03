@@ -752,6 +752,57 @@ class ThermalCutTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, r"overcut_mm -10\.?0? stops the beam .*micro_joints"):
             posted(overcut_mm=-10)
 
+    def test_a_program_past_the_machine_travel_is_refused_saying_where_and_without_an_acceptance(self):
+        # #489: the refusal names the axis, the position and the limit, and says to move the job inside the
+        # travel; it does not offer to accept leaving it.
+        from dataclasses import replace
+        from camlib.export import ExportRefused
+        import re
+
+        from camlib.verification import MachineLimits, Scene
+
+        j = job(height_mode="fixed", pierce_height_mm=None, travel_height_mm=None, plunge_mm_min=None)
+        travel = Scene("table", "1", machine=MachineLimits((-1000, -1000, -1000), (100, 1000, 1000), 100000))
+        checks = camlib.StreamChecks(scene=travel, stock_contact=camlib.StockContactOptions())
+        j = replace(j, setups=(replace(j.setups[0], verification=checks),))
+        dialect = GCodeDialect(beam_s_max=1, height_control_word="P2", dwell_max_s=1e5).with_commands(
+            height_control_on="M63", height_control_off="M62"
+        )
+        m = Machine(
+            "plasma",
+            table(j),
+            dialect=dialect,
+            tool_change_position_mode="preserve_tip",
+            output_units="mm",
+            decimals=3,
+            max_feed_mm_min=10000,
+            max_spindle_rpm=30000,
+            planes=("xy", "xz", "yz"),
+            arcs=True,
+            helices=True,
+            max_sweep_rad=math.tau,
+            max_tool_number=99999,
+            max_length_register=99999,
+            tool_changes=True,
+            flood=True,
+            mist=True,
+            rapid_mm_min=6000,
+        )
+        with self.assertRaises(ExportRefused) as refused:
+            j.post_nc(
+                "sheet", machine=m, lowering=camlib.LoweringOptions(native_arcs=True), accept={"unchecked_machine"}
+            )
+        message = str(refused.exception)
+        # Where the tip leaves the travel (X beyond 100) and by how much, measured independently here.
+        at = re.search(
+            r"the tip at work \(([-0-9.]+), ([-0-9.]+), ([-0-9.]+)\) mm, ([0-9.]+) mm or more beyond", message
+        )
+        self.assertIsNotNone(at, message)
+        self.assertGreater(float(at.group(1)), 100)
+        self.assertLessEqual(float(at.group(4)), float(at.group(1)) - 100 + 1e-3)
+        self.assertIn("move the parts, the setup's work offset or its start inside the machine's travel", message)
+        self.assertNotIn("accept=", message)
+
     def test_grbl_laser_m4_power(self):
         laser = camlib.LaserHead("laser", kerf_width=0.2)
         j = job(

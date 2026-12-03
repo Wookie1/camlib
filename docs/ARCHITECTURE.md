@@ -340,7 +340,10 @@ work refuses the move, independent of optional verification settings.
   `gouge_moves`; known only for a proof that saw every move since the raw
   stock). An uncertain
   gouge the proof leaves undecided names the gouge tolerance a tangent flat-end
-  pass needs (below).
+  pass needs (below). A move beyond the
+  machine's travel is named with its axis, position and limit, and that
+  refusal says to move the parts, the work offset or the start inside the
+  travel (#489).
 
 ## Posting
 
