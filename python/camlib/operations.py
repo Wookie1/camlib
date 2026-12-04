@@ -695,7 +695,10 @@ class Tapping:
 
     Each hole is tapped from the R plane (``feed_z_mm``, default the retract
     height) to ``depth_z_mm`` and back at the synchronized feed
-    ``pitch_mm`` x ``spindle_rpm``. The post writes one controller cycle per
+    ``pitch_mm`` x ``spindle_rpm``. In a streamed run, thread reach, upper
+    assembly clearance, the R plane (``feed_z_mm``), and between-hole rapid
+    travel (``retract_z_mm``) are checked against the remaining stock around
+    the holes and tool assembly. The post writes one controller cycle per
     hole (G33.1 on LinuxCNC, G84 ... G80 where the machine declares it) and
     reads it back for checking. Each hole must already be drilled below the
     tap depth plus ``bottom_clearance_mm`` (default one pitch) in the stock.

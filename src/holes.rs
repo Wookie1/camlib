@@ -411,6 +411,16 @@ impl Core {
         feed: f64,
         stock: &Stock,
     ) -> Result<Option<Motion>, String> {
+        self.emit_checked(curve, kind, feed, stock, |_| Ok(()))
+    }
+    fn emit_checked(
+        &mut self,
+        curve: Curve,
+        kind: MoveKind,
+        feed: f64,
+        stock: &Stock,
+        check: impl FnOnce(&Motion) -> Result<(), String>,
+    ) -> Result<Option<Motion>, String> {
         if matches!(curve,Curve::Line {start,end} if start==end) {
             return Ok(None);
         }
@@ -423,6 +433,7 @@ impl Core {
             kind,
             feed_mm_min: if kind.is_rapid() { None } else { Some(feed) },
         };
+        check(&m)?;
         self.position = m.curve.end();
         self.next_id += 1;
         self.expected_generation = Some(stock.generation() + 1);

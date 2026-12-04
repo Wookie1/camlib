@@ -546,5 +546,174 @@ class ReamingTest(unittest.TestCase):
                 list(sim.run_operations())
 
 
+class PocketFloorTappingTest(unittest.TestCase):
+    def _pocket_job(
+        self,
+        *,
+        pocket_bounds=((-2, -2, 34, 18),),
+        tap_stickout=40,
+        holder_radius=4,
+        feed_z_mm=13,
+        retract_z_mm=None,
+        skip_pocket=False,
+        hand="right",
+        depth_z_mm=4,
+    ):
+        from camlib.planar import Boundary, Component, PlanarRegion
+
+        cutter = camlib.EndMill("em6", diameter=6, flute_length=30, overall_length=80)
+        pocket_tool = ToolAssembly("em6", cutter, 40, 80, (HolderSection(40, 80, 3, 3),))
+        drill = ToolAssembly(
+            "drill5",
+            camlib.Drill("d5", diameter=5, flute_length=35, overall_length=80),
+            40,
+            80,
+            (HolderSection(40, 80, 6, 6),),
+        )
+        tap = ToolAssembly(
+            "m6",
+            Tap("m6-tap", drill_diameter=5, thread_length=12, overall_length=80, shank_diameter=6),
+            tap_stickout,
+            80,
+            (HolderSection(tap_stickout, 80, holder_radius, holder_radius),),
+        )
+        ops = []
+        if not skip_pocket:
+            components = tuple(
+                Component(Boundary.polygon(((x0, y0), (x1, y0), (x1, y1), (x0, y1))))
+                for x0, y0, x1, y1 in pocket_bounds
+            )
+            ops.append(
+                camlib.Pocket(
+                    "pocket",
+                    pocket_tool,
+                    PlanarRegion("pocket", components),
+                    30,
+                    12,
+                    8,
+                    3,
+                    32,
+                    tool_number=1,
+                    length_register=1,
+                    feed_mm_min=600,
+                    plunge_mm_min=200,
+                    spindle_rpm=6000,
+                    coolant="flood",
+                )
+            )
+        ops.extend(
+            (
+                camlib.Drilling(
+                    "drill",
+                    drill,
+                    HOLES,
+                    0.5,
+                    32,
+                    tool_number=2,
+                    length_register=2,
+                    feed_mm_min=150,
+                    retract_feed_mm_min=600,
+                    spindle_rpm=6000,
+                    coolant="flood",
+                ),
+                camlib.Tapping(
+                    "tap",
+                    tap,
+                    HOLES,
+                    1,
+                    depth_z_mm,
+                    32,
+                    hand=hand,
+                    spindle_rpm=600,
+                    tool_number=3,
+                    length_register=3,
+                    coolant="flood",
+                    feed_z_mm=feed_z_mm,
+                    retract_z_mm=retract_z_mm,
+                ),
+            )
+        )
+        setup = camlib.Setup(
+            "top",
+            stock=camlib.StockSpec((0, 0, 0), (32, 16, 30), 0.25),
+            tools=(pocket_tool, drill, tap),
+            operations=tuple(camlib.OperationNode(op, sources=()) for op in ops),
+            initial_position_mm=(0, 0, 32),
+            verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+        )
+        return camlib.Job("pocket-tap", "1", (setup,))
+
+    def test_pocket_floor_tapping_posts_and_passes_stock_and_machine_checks(self):
+        from camlib.motion import WorkFrame
+
+        j = self._pocket_job()
+        nc = posted_text(j, machine(j))
+        cycles = [line for line in nc if line.startswith("G33.1")]
+        self.assertEqual(cycles, ["G33.1 Z4 K1"] * 2)
+        for i, line in enumerate(nc):
+            if line.startswith("G33.1"):
+                self.assertTrue(any("Z13" in nc[k] for k in range(i - 3, i)), nc[i - 3 : i + 1])
+
+        haas = example("haas_ngc_post")
+        header = j.compile().setup("top").program_header()
+        t_settings = tuple(
+            ToolSetting.for_tool(t, number=i, length_register=i, position_after_mm=header.initial_position_mm)
+            for i, t in enumerate(header.tools, 1)
+        )
+        m = haas.define_machine(
+            "Haas",
+            t_settings,
+            traverse_feed_mm_min=5000,
+            coordinate_system="fanuc",
+            h_t_agreement=True,
+            g92_shift_mm=(0, 0, 0),
+            rotation_scaling=False,
+            work_to_machine=WorkFrame(),
+            decimals=3,
+            tool_change_position_mode="preserve_tip",
+            rigid_tapping=True,
+            output_units="mm",
+            max_feed_mm_min=10000,
+            max_spindle_rpm=30000,
+            max_sweep_rad=6.283185307179586,
+            tool_changes=True,
+            flood=True,
+            rapid_mm_min=6000,
+        )
+        for hand, code in (("right", "G84"), ("left", "G74")):
+            with self.subTest(hand=hand):
+                tapping_job = j if hand == "right" else self._pocket_job(hand=hand)
+                nc = posted_text(tapping_job, m, haas.HaasNGCPost, haas.HaasNGCDecoder)
+                cycles = [line for line in nc if line.startswith(("G74", "G84"))]
+                self.assertEqual(cycles, [f"{code} X8. Y8. Z4. R13. F600.", f"{code} X20. Y8. Z4. R13. F600."])
+
+    def test_pocket_floor_r_plane_must_be_above_tap_depth(self):
+        job = self._pocket_job(depth_z_mm=15)
+        with Simulation(**job.compile().setup("top").simulation_options()) as sim:
+            with self.assertRaisesRegex(SimulationError, "feed_z_mm 13 must be above depth_z_mm 15"):
+                list(sim.run_operations())
+
+    def test_pocket_floor_tapping_refuses_obstructed_holder_uncleared_threads_and_wall(self):
+        from camlib.simulation import ReachRefused
+
+        uncleared = self._pocket_job(skip_pocket=True, feed_z_mm=31)
+        with Simulation(**uncleared.compile().setup("top").simulation_options()) as sim:
+            with self.assertRaises(ReachRefused) as caught:
+                list(sim.run_operations())
+            self.assertEqual(caught.exception.refusal.limit, "cutting_length")
+
+        two_pockets = ((2, 2, 13, 14), (15, 2, 26, 14))
+        holder_blocked = self._pocket_job(pocket_bounds=two_pockets, tap_stickout=18, holder_radius=12, feed_z_mm=31)
+        with Simulation(**holder_blocked.compile().setup("top").simulation_options()) as sim:
+            with self.assertRaises(ReachRefused) as caught:
+                list(sim.run_operations())
+            self.assertEqual(caught.exception.refusal.limit, "holder")
+
+        wall_blocked = self._pocket_job(pocket_bounds=two_pockets, feed_z_mm=13, retract_z_mm=15)
+        with Simulation(**wall_blocked.compile().setup("top").simulation_options()) as sim:
+            with self.assertRaisesRegex(SimulationError, "retract_z_mm"):
+                list(sim.run_operations())
+
+
 if __name__ == "__main__":
     unittest.main()

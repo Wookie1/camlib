@@ -214,6 +214,7 @@ impl OperationPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        let op = hole_limits(op, tool)?;
         probe_only_probes(&op, tool)?;
         match op {
             Operation::Parallel(p) => Ok(Self::Parallel(Box::new(
@@ -236,6 +237,9 @@ impl OperationPlan {
             Operation::Roughing(p) => Ok(Self::Roughing(Box::new(
                 RoughingPlan::prepare_with_stock(p, tool, stock, initial, first_id, cancel)?,
             ))),
+            Operation::Tapping(p) => Ok(Self::Tapping(Box::new(TappingPlan::prepare_with_stock(
+                p, tool, stock, initial, first_id, cancel,
+            )?))),
             // A mark is planned against the stock: its parts must not be cut yet.
             Operation::ThermalMark(p) => Ok(Self::ThermalMark(Box::new(
                 crate::thermal_mark::ThermalMarkPlan::prepare_with_stock(
@@ -244,12 +248,9 @@ impl OperationPlan {
             ))),
             // An R plane over lower, cleared floors is proven on the stock
             // (#496); the hole limits are checked first, as in `prepare`.
-            Operation::Drilling(p) => match hole_limits(Operation::Drilling(p), tool)? {
-                Operation::Drilling(p) => Ok(Self::Drilling(Box::new(
-                    DrillingPlan::prepare_with_stock(p, tool, stock, initial, first_id, cancel)?,
-                ))),
-                _ => Err("hole limits changed the operation kind".into()),
-            },
+            Operation::Drilling(p) => Ok(Self::Drilling(Box::new(
+                DrillingPlan::prepare_with_stock(p, tool, stock, initial, first_id, cancel)?,
+            ))),
             // A chamfer on a lower, cleared floor is held to the stock its
             // shank meets, move by move (#496).
             Operation::Chamfer(p) => Ok(Self::Chamfer(Box::new(ChamferPlan::prepare_with_stock(

@@ -1189,6 +1189,45 @@ impl Stock {
         }
         Some(highest)
     }
+    /// The highest whole-cell upper bound of any cell whose circumcircle
+    /// (`cell_radius`) comes within `reach` of the axis-aligned XY box `lo..=hi`
+    /// (matching `MoveDepth` and `preview_sweep`). Refuses when inputs are
+    /// not finite, or `spec.min_mm[2]` when no cell is within reach.
+    pub(crate) fn highest_within_box(
+        &self,
+        lo: [f64; 2],
+        hi: [f64; 2],
+        reach: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<f64, String> {
+        if !reach.is_finite() || lo.iter().chain(&hi).any(|v| !v.is_finite()) {
+            return Err("non-finite tap reach".into());
+        }
+        let [wx, wy] = self.step;
+        let cell_radius = (wx * wx + wy * wy).sqrt() / 2.;
+        let limit = reach + cell_radius;
+        let min = self.spec.min_mm;
+        let i0 = (((lo[0] - limit - min[0]) / wx).floor().max(0.) as usize).min(self.nx);
+        let j0 = (((lo[1] - limit - min[1]) / wy).floor().max(0.) as usize).min(self.ny);
+        let i1 = (((hi[0] + limit - min[0]) / wx).floor() + 1.).clamp(0., self.nx as f64) as usize;
+        let j1 = (((hi[1] + limit - min[1]) / wy).floor() + 1.).clamp(0., self.ny as f64) as usize;
+        let mut highest = self.spec.min_mm[2];
+        for j in j0..j1 {
+            if cancel.is_cancelled() {
+                return Err("tapping stock clearance check cancelled".into());
+            }
+            for i in i0..i1 {
+                let cx = min[0] + (i as f64 + 0.5) * wx;
+                let cy = min[1] + (j as f64 + 0.5) * wy;
+                let dx = (lo[0] - cx).max(cx - hi[0]).max(0.);
+                let dy = (lo[1] - cy).max(cy - hi[1]).max(0.);
+                if dx * dx + dy * dy <= limit * limit {
+                    highest = highest.max(self.cells[j * self.nx + i].upper_mm);
+                }
+            }
+        }
+        Ok(highest)
+    }
     /// Calls `keep` with the upper bound of every cell whose whole-cell box
     /// comes within `reach` of the vertical axis through `xy`, stopping at
     /// the first it answers false for. Some(true) when every call answered

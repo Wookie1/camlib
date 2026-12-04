@@ -1286,7 +1286,11 @@ is tapped from the R plane (`feed_z_mm`, default the retract height) to
   decoded spindle direction must match the plan.
 - Each hole must already be drilled below the tap depth plus
   `bottom_clearance_mm` (default one pitch: synchronized taps such as G33.1
-  overrun while the spindle reverses) in the stock.
+  overrun while the spindle reverses) in the stock. In a run, thread length,
+  upper assembly clearance (neck, shank, holder), `feed_z_mm`, and
+  `retract_z_mm` are checked against the remaining stock around the holes and
+  tool assembly. The R plane must also be above the tap depth so the
+  synchronized stroke starts downward.
 - The tap is modeled by its drill diameter, so the stock keeps the thread
   flanks (conservative). Feed limits that would change the synchronized feed
   are refused.
