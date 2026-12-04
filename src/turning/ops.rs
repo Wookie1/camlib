@@ -3089,9 +3089,24 @@ fn ray_meets(p: [f64; 2], d: [f64; 2], seg: &Seg, after: f64) -> Option<(f64, [f
 /// line falling at `limit` to where the path comes up to that line again
 /// (or, where it never does, to the path's last z). `window`: the z range
 /// where the path is followed; a bridge wholly outside it is not made.
-fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2]) -> Vec<Stretch> {
+///
+/// Posted with rounded words (#526): the program states each end of a
+/// bridge to within `rounding` on each axis (the setup's tolerance), so the
+/// posted bridge's direction may differ from the planned one by up to
+/// asin(2 sqrt(2) rounding / length). Planned at exactly `limit`, rounding
+/// that made it a hair steeper turned the insert's trailing side from
+/// parallel to the move to leading it, and the posted program's replay
+/// then refused what the plan released. Each bridge therefore falls at
+/// `limit` less that angle for its own length: whatever the rounding, its
+/// posted words describe no steeper a descent than the insert follows. A
+/// shallower line from the same point stays over the path the steeper one
+/// did (it meets the path where it comes back up, later), so the bridge
+/// still never passes below the path; it leaves a little more of the
+/// profile, reported as the rest. Where no angle above the axis holds (a
+/// bridge too short for its rounding, or a limit smaller than the turn),
+/// the bridge runs parallel to the axis, which is posted exactly so.
+fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2], rounding: f64) -> Vec<Stretch> {
     let n = path.len();
-    let d = [-limit.cos(), -limit.sin()];
     let mut out = vec![];
     let mut i = 0;
     let mut rest = path.first().copied();
@@ -3105,33 +3120,77 @@ fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2]) -> Vec<Stretch
             rest = next(&mut out, &mut i);
             continue;
         };
-        // Where the path comes up to the line again: on this segment past
-        // `p` (an arc bending down only leaves its tangent), else on the
-        // first later segment that meets it.
-        let hit = (!tangent)
-            .then(|| ray_meets(p, d, &here.seg, s).map(|(t, q)| (i, here, t, q)))
-            .flatten()
-            .or_else(|| {
-                (i + 1..n).find_map(|j| {
-                    ray_meets(p, d, &path[j].seg, -1.).map(|(t, q)| (j, path[j], t, q))
-                })
-            });
-        let end = match hit {
-            Some((.., q)) => q,
-            None => {
-                let last = path[n - 1].seg.end()[0];
-                if limit.cos() > 1e-12 && last < p[0] {
-                    let k = (p[0] - last) / limit.cos();
-                    [p[0] + k * d[0], p[1] + k * d[1]]
-                } else {
-                    p
+        // Where the path comes up to the line falling at `angle` from `p`
+        // again: on this segment past `p` (an arc bending down only leaves
+        // its tangent, and a shallower line lies above that), else on the
+        // first later segment that meets it; and the bridge's end.
+        let ray = |angle: f64| {
+            let d = [-angle.cos(), -angle.sin()];
+            let hit = (!tangent)
+                .then(|| ray_meets(p, d, &here.seg, s).map(|(t, q)| (i, here, t, q)))
+                .flatten()
+                .or_else(|| {
+                    (i + 1..n).find_map(|j| {
+                        ray_meets(p, d, &path[j].seg, -1.).map(|(t, q)| (j, path[j], t, q))
+                    })
+                });
+            let end = match hit {
+                Some((.., q)) => q,
+                None => {
+                    let last = path[n - 1].seg.end()[0];
+                    if angle.cos() > 1e-12 && last < p[0] {
+                        let k = (p[0] - last) / angle.cos();
+                        [p[0] + k * d[0], p[1] + k * d[1]]
+                    } else {
+                        p
+                    }
                 }
-            }
+            };
+            (hit, end)
         };
+        // How far the posted bridge's direction may turn from the plan's:
+        // each end within `rounding` on each axis moves the bridge's vector
+        // by at most 2 sqrt(2) rounding (with a hair more for the floating
+        // point). None: no angle holds (the bridge is not longer than that).
+        let turn = |end: [f64; 2]| {
+            let length = (end[0] - p[0]).hypot(end[1] - p[1]);
+            let ratio = 2. * std::f64::consts::SQRT_2 * rounding * (1. + 1e-9) / length;
+            (ratio < 1.).then(|| ratio.asin())
+        };
+        let (mut hit, mut end) = ray(limit);
         if p[0] < lo || end[0] > hi {
             // Wholly outside where the path is followed.
             rest = next(&mut out, &mut i);
             continue;
+        }
+        if end != p && rounding > 0. {
+            // The angle for the bridge's own length. A shallower bridge is
+            // no shorter where it comes down on the path's far side, so this
+            // settles at once; it is checked all the same: never steeper
+            // than `limit` less the turn its own length allows. Where no
+            // such angle above the axis exists (a bridge too short, or a
+            // limit smaller than the turn), the bridge runs parallel to the
+            // axis: both its ends have the same radius, which the posted
+            // words state as the same word, so it is posted exactly
+            // parallel, and no steeper than any limit.
+            let mut angle = limit;
+            let mut settled = false;
+            for _ in 0..32 {
+                match turn(end) {
+                    Some(need) if angle <= limit - need => {
+                        settled = true;
+                        break;
+                    }
+                    Some(need) if limit - need > 0. => {
+                        angle = angle.min(limit - need);
+                        (hit, end) = ray(angle);
+                    }
+                    _ => break,
+                }
+            }
+            if !settled && angle != 0. {
+                (hit, end) = ray(0.);
+            }
         }
         out.extend(
             piece_of(&here.seg, (0., here.seg.start()), (s, p)).map(|seg| Stretch {
@@ -3214,13 +3273,24 @@ struct Reach {
 /// Nothing is changed when the insert follows the whole offset (the path
 /// is the same segments). `window`: the z range where the path is followed;
 /// the ranges reported are inside it.
-fn finish_reach(path: Vec<Seg>, d: f64, [fall, climb]: [f64; 2], [lo, hi]: [f64; 2]) -> Reach {
+fn finish_reach(
+    path: Vec<Seg>,
+    d: f64,
+    [fall, climb]: [f64; 2],
+    [lo, hi]: [f64; 2],
+    rounding: f64,
+) -> Reach {
     let stretches: Vec<Stretch> = path
         .iter()
         .map(|&seg| Stretch { seg, bridge: false })
         .collect();
-    let fallen = bridge_falls(&stretches, fall, [lo, hi]);
-    let both = turned_round(&bridge_falls(&turned_round(&fallen), climb, [-hi, -lo]));
+    let fallen = bridge_falls(&stretches, fall, [lo, hi], rounding);
+    let both = turned_round(&bridge_falls(
+        &turned_round(&fallen),
+        climb,
+        [-hi, -lo],
+        rounding,
+    ));
     if both.len() == path.len() && both.iter().zip(&path).all(|(s, seg)| s.seg == *seg) {
         return Reach { path, left: vec![] };
     }
@@ -3335,8 +3405,14 @@ fn across_the_axis(path: &[Seg]) -> Vec<Seg> {
 /// where that line meets it; what lies under that line is left for another
 /// tool. A bore the insert follows wholly keeps its path, segment for
 /// segment.
-fn bore_finish_reach(path: &[Seg], d: f64, limits: [f64; 2], window: [f64; 2]) -> Reach {
-    let Reach { path, left } = finish_reach(across_the_axis(path), d, limits, window);
+fn bore_finish_reach(
+    path: &[Seg],
+    d: f64,
+    limits: [f64; 2],
+    window: [f64; 2],
+    rounding: f64,
+) -> Reach {
+    let Reach { path, left } = finish_reach(across_the_axis(path), d, limits, window, rounding);
     Reach {
         path: across_the_axis(&path),
         left,
@@ -5242,6 +5318,7 @@ impl<'a> TurnSession<'a> {
                     rn + allowance_mm,
                     bore_follow_limits(&geom, least),
                     [*z_end_mm, f64::INFINITY],
+                    tol,
                 );
                 let finish = |planner: &mut Planner<'_>,
                               report: &mut TurnReport,
@@ -5723,6 +5800,7 @@ impl<'a> TurnSession<'a> {
                         rn + allowance_mm,
                         [follow_limit(&geom, true), follow_limit(&geom, false)],
                         [window.lo, window.hi.unwrap_or(f64::INFINITY)],
+                        tol,
                     );
                     report.left_for_another_tool_z_mm = chucking::joined(
                         reach
@@ -8502,8 +8580,10 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
         );
         // Over it: the nose rolls round the wall's corner (r 9.2, z -15)
         // until its path opens out at the trailing edge's 5 degrees, then
-        // one straight feed at that angle to the relief's back face (the
-        // tip is a nose radius outward and toward -z of the nose centre).
+        // one straight feed to the relief's back face (the tip is a nose
+        // radius outward and toward -z of the nose centre), opening out
+        // less than 5 degrees by the most its words' rounding within the
+        // tolerance could turn it (#526).
         let cuts = tips(&plan, "bore_finish", MoveKind::Cut);
         let bridge = cuts
             .iter()
@@ -8516,8 +8596,11 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
             "{bridge:?}"
         );
         assert!((a[1] + 15.4 + 0.4 * five.sin()).abs() < 1e-6, "{bridge:?}");
-        let slope = (b[0] - a[0]) / (a[1] - b[1]);
-        assert!((slope - five.tan()).abs() < 1e-6, "{bridge:?}");
+        let angle = (b[0] - a[0]).atan2(a[1] - b[1]);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let turn = (2. * std::f64::consts::SQRT_2 * j.tolerance_mm / length).asin();
+        assert!(angle <= five - turn + 1e-12, "{bridge:?}");
+        assert!(angle >= five - 2. * turn, "{bridge:?}");
         // Nowhere in the relief is the bore opened beyond that line.
         for (i, c) in plan.stock.cells().iter().enumerate() {
             let [z0, z1] = plan.stock.bin(i);
@@ -9452,6 +9535,112 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         let err = plan(&j).err().unwrap();
         assert!(
             err.starts_with("finish: the depth of cut reaches the insert's back"),
+            "{err}"
+        );
+    }
+
+    /// #526 (found in #519's adversarial cases, c03b): a back taper falling
+    /// at 60 degrees (r 18 at z -12 to r 10), faced and roughed with an 80
+    /// degree insert, a waist to z -30 opened with a 3 mm grooving blade,
+    /// finished with a DNMG 150608 (55 degrees, negative: its sides stand
+    /// straight below the face) on a 93 degree holder, its trailing side
+    /// following 32 degrees, declared at its exact size; flat seats. The
+    /// tools are as the Python API builds them from their ISO codes.
+    fn back_taper_job() -> TurningJob {
+        serde_json::from_str(include_str!(
+            "../../fixtures/regressions/turning-back-taper-526.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_bridge_posted_with_rounded_words_replays_as_planned() {
+        // #526: the finish bridges the back taper at the steepest angle its
+        // insert's trailing side follows. A posted program rounds the
+        // bridge's ends to the control's resolution (3 decimals of a mm
+        // here: half a micrometre); rounded the way that makes the descent
+        // steeper, its replay refused the bridge for the insert's back. The
+        // bridge is planned so its words, anywhere within the tolerance,
+        // describe no steeper a descent: the replay takes it.
+        let j = back_taper_job();
+        let planned = plan(&j).unwrap();
+        let finish = planned.reports.iter().find(|r| r.id == "finish").unwrap();
+        let left = finish.left_for_another_tool_z_mm.clone();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!((left[0][1] + 12.).abs() < 1e-6, "{left:?}");
+        // The bridge: the finish's line from the taper's top edge down
+        // onto the waist.
+        let bridge = planned
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motion { motion } if motion.operation == "finish" => Some(motion),
+                _ => None,
+            })
+            .find(|m| match m.curve {
+                Curve::Line { start, end } => start[2] > -14. && end[2] < -20.,
+                _ => false,
+            })
+            .unwrap_or_else(|| {
+                let moves: Vec<_> = planned
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::Motion { motion } if motion.operation == "finish" => {
+                            Some((motion.kind, motion.curve.start(), motion.curve.end()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                panic!("no bridge: {moves:?}")
+            })
+            .id;
+        // The bridge's end moved the way that steepens the descent (down
+        // and toward +z): by half a word of 3 decimals on both axes (as in
+        // #526), and by the whole tolerance along z (down by the whole
+        // tolerance would also be into the waist, which the replay refuses
+        // for that, as for any move). The next move starts there, as the
+        // control's would.
+        let tol = j.tolerance_mm;
+        let replayed = |[dr, dz]: [f64; 2]| -> Result<(), String> {
+            let mut replay = TurnReplay::new(j.clone()).unwrap();
+            let mut moved: Option<[f64; 3]> = None;
+            for event in &planned.events {
+                let Event::Motion { motion } = event else {
+                    continue;
+                };
+                let mut m = motion.clone();
+                if let Some(p) = moved.take() {
+                    match &mut m.curve {
+                        Curve::Line { start, .. } | Curve::Arc { start, .. } => *start = p,
+                        Curve::Helix { .. } => unreachable!(),
+                    }
+                }
+                if m.id == bridge {
+                    let Curve::Line { end, .. } = &mut m.curve else {
+                        unreachable!()
+                    };
+                    end[0] -= dr;
+                    end[2] += dz;
+                    moved = Some(*end);
+                }
+                replay
+                    .motion(&m)
+                    .map_err(|err| format!("move {}: {err}", m.id))?;
+            }
+            Ok(())
+        };
+        for moved in [[0., 0.], [0.0005, 0.0005], [0., tol], [0.00025, tol]] {
+            replayed(moved).unwrap_or_else(|err| panic!("moved by {moved:?}: {err}"));
+        }
+        // A descent steeper than the insert follows by more than any
+        // rounding (its end 0.2 mm toward the front: about 0.4 degrees on
+        // this 15 mm bridge) is still refused: its trailing side leads, and
+        // here the part check refuses it first, the side cutting into the
+        // taper behind the bridge's start.
+        let err = replayed([0., 0.2]).unwrap_err();
+        assert!(
+            err.contains("into the part") || err.contains("reaches the insert's back"),
             "{err}"
         );
     }

@@ -3608,8 +3608,9 @@ roughing setup its allowance.
   any stretch that opens out toward the chuck more steeply than the insert
   trails its nose, or closes in more steeply than it leads), the path is
   bridged as `TurnFinish` bridges an outside profile (#458): the nose
-  leaves the wall along the steepest line the insert follows and comes back
-  to the bore where that line meets it, never outside the path. The angles
+  leaves the wall along the steepest line the insert follows (less the turn
+  the posted words' rounding could give it, as `TurnFinish`'s, #526) and
+  comes back to the bore where that line meets it, never outside the path. The angles
   are the insert's own, with its body below the cutting face taken as the
   move checks take it in a bore (its radial image). The bore under a bridge
   is left for another tool (a grooving tool) and listed in
@@ -3642,7 +3643,22 @@ roughing setup its allowance.
   are those `TurnRough` goes over a front with, derived from the insert
   and its body as the move checks model them: across such a line the nose
   is the insert's lowest point, so a nose centre on or above every such
-  line drawn from the path keeps the whole insert out of the part. The
+  line drawn from the path keeps the whole insert out of the part. Each
+  bridge is laid a little shallower than that angle (#526): the program
+  states its ends to within the setup's `tolerance_mm` on each axis, which
+  can turn a bridge of length L by up to asin(2 √2 tolerance / L), so it is
+  planned that much shallower and its posted words never describe a steeper
+  descent (or climb) than the insert follows; planned at exactly the angle,
+  a bridge rounded a hair steeper was refused in the posted program's
+  replay for the insert's back. With a 1 µm tolerance that is under 0.02
+  degrees for a bridge 10 mm long; it leaves a little more of the profile
+  under the bridge, reported as the rest. Where no such angle above the
+  axis exists (a bridge no longer than 2 √2 tolerance, or an insert that
+  follows less than that turn), the bridge runs parallel to the axis: its
+  ends have the same radius, posted as the same word. That
+  takes the posted words to be within the setup's tolerance, as the
+  posted program's replay does where it refuses a move for the control's
+  resolution ("use more decimals"). The
   bridge never passes below the path, and every move is still checked,
   with no tolerance relaxed. A groove, an undercut or a wall facing the
   chuck under a bridge is left: the report lists the profile's z ranges

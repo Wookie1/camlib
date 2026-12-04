@@ -1,0 +1,495 @@
+{
+ "id": "back-taper-526",
+ "stock": {
+  "version": 1,
+  "units": "mm",
+  "z_min_mm": -75.0,
+  "z_max_mm": 1.0,
+  "outer_radius_mm": 20.0,
+  "bore_radius_mm": 0.0,
+  "cell_mm": 0.25,
+  "max_cells": 1000000
+ },
+ "part": {
+  "points": [
+   [
+    0,
+    0,
+    0
+   ],
+   [
+    18,
+    0,
+    0
+   ],
+   [
+    18,
+    -12,
+    0
+   ],
+   [
+    10,
+    -16.61880215351701,
+    0
+   ],
+   [
+    10,
+    -30,
+    0
+   ],
+   [
+    18,
+    -30,
+    0
+   ],
+   [
+    18,
+    -45,
+    0
+   ]
+  ]
+ },
+ "chuck_z_mm": -60,
+ "tools": [
+  {
+   "tool": {
+    "id": "cnmg",
+    "insert": {
+     "kind": "outline",
+     "outline": {
+      "start_mm": [
+       0.18539713379410805,
+       11.298069532584597
+      ],
+      "segments": [
+       {
+        "kind": "line",
+        "to_mm": [
+         -0.7969557584733965,
+         0.06972459419812638
+        ]
+       },
+       {
+        "kind": "arc",
+        "center_mm": [
+         0.0,
+         0.0
+        ],
+        "radius_mm": 0.8,
+        "start_deg": -185.0,
+        "end_deg": -85.0
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         11.298069532584595,
+         0.18539713379410916
+        ]
+       },
+       {
+        "kind": "arc",
+        "center_mm": [
+         11.228344938386469,
+         0.9823528922675058
+        ],
+        "radius_mm": 0.8,
+        "start_deg": -85.0,
+        "end_deg": -5.0
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         13.00765358912737,
+         12.140973236455848
+        ]
+       },
+       {
+        "kind": "arc",
+        "center_mm": [
+         12.210697830653974,
+         12.210697830653974
+        ],
+        "radius_mm": 0.8,
+        "start_deg": -5.0,
+        "end_deg": 95.0
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         0.9126282980693781,
+         12.025300696859867
+        ]
+       },
+       {
+        "kind": "arc",
+        "center_mm": [
+         0.9823528922675047,
+         11.22834493838647
+        ],
+        "radius_mm": 0.8,
+        "start_deg": 95.0,
+        "end_deg": 175.0
+       }
+      ]
+     },
+     "corner": 1,
+     "cutting": [
+      0,
+      1,
+      2
+     ],
+     "programming_point_mm": [
+      -0.8,
+      -0.8
+     ]
+    },
+    "nose_radius_mm": 0.8,
+    "side": "outer",
+    "hand": "right",
+    "holder": {
+     "outline": {
+      "start_mm": [
+       13.0108196930891,
+       0.0
+      ],
+      "segments": [
+       {
+        "kind": "line",
+        "to_mm": [
+         163.0108196930891,
+         0.0
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         163.0108196930891,
+         32.0
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         13.0108196930891,
+         32.0
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         13.0108196930891,
+         0.0
+        ]
+       }
+      ]
+     }
+    },
+    "body": {
+     "holder_y_mm": [
+      -25.0,
+      0.0
+     ],
+     "bar_axis_y_mm": 0.0,
+     "insert": {
+      "insert_thickness_mm": 5.13,
+      "insert_clearance_deg": 0.0,
+      "rake_deg": 0.0,
+      "inclination_deg": 0.0,
+      "edge_deg": 5.0,
+      "size_tolerance": {
+       "d_mm": 0.08,
+       "m_mm": 0.13
+      }
+     }
+    }
+   },
+   "number": 1,
+   "offset": 1
+  },
+  {
+   "tool": {
+    "id": "dnmg",
+    "insert": {
+     "kind": "outline",
+     "outline": {
+      "start_mm": [
+       6.5022844108436715,
+       11.915494192158363
+      ],
+      "segments": [
+       {
+        "kind": "line",
+        "to_mm": [
+         -0.6784384769251409,
+         0.4239354113865639
+        ]
+       },
+       {
+        "kind": "arc",
+        "center_mm": [
+         0.0,
+         0.0
+        ],
+        "radius_mm": 0.8,
+        "start_deg": -212.0,
+        "end_deg": -87.0
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         13.57389607672151,
+         -0.08972012719857692
+        ]
+       },
+       {
+        "kind": "arc",
+        "center_mm": [
+         13.532027311727155,
+         0.7091835006050822
+        ],
+        "radius_mm": 0.8,
+        "start_deg": -87.0,
+        "end_deg": -32.0
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         21.39118867642111,
+         11.77680686999031
+        ]
+       },
+       {
+        "kind": "arc",
+        "center_mm": [
+         20.71275019949597,
+         12.200742281376876
+        ],
+        "radius_mm": 0.8,
+        "start_deg": -32.0,
+        "end_deg": 93.0
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         7.1388541227744575,
+         12.290462408575458
+        ]
+       },
+       {
+        "kind": "arc",
+        "center_mm": [
+         7.1807228877688125,
+         11.491558780771797
+        ],
+        "radius_mm": 0.8,
+        "start_deg": 93.0,
+        "end_deg": 148.0
+       }
+      ]
+     },
+     "corner": 1,
+     "cutting": [
+      0,
+      1,
+      2
+     ],
+     "programming_point_mm": [
+      -0.8,
+      -0.8
+     ]
+    },
+    "nose_radius_mm": 0.8,
+    "side": "outer",
+    "hand": "right",
+    "holder": {
+     "outline": {
+      "start_mm": [
+       21.51280374565904,
+       0.0
+      ],
+      "segments": [
+       {
+        "kind": "line",
+        "to_mm": [
+         171.51280374565903,
+         0.0
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         171.51280374565903,
+         32.0
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         21.51280374565904,
+         32.0
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         21.51280374565904,
+         0.0
+        ]
+       }
+      ]
+     }
+    },
+    "body": {
+     "holder_y_mm": [
+      -25.0,
+      0.0
+     ],
+     "bar_axis_y_mm": 0.0,
+     "insert": {
+      "insert_thickness_mm": 7.13,
+      "insert_clearance_deg": 0.0,
+      "rake_deg": 0.0,
+      "inclination_deg": 0.0,
+      "edge_deg": 3.0,
+      "size_tolerance": {
+       "d_mm": 0.0,
+       "m_mm": 0.0
+      }
+     }
+    }
+   },
+   "number": 2,
+   "offset": 2
+  },
+  {
+   "tool": {
+    "id": "gr3",
+    "insert": {
+     "kind": "groove",
+     "width_mm": 3.0,
+     "depth_mm": 26.0
+    },
+    "nose_radius_mm": 0.2,
+    "side": "outer",
+    "hand": "right",
+    "holder": {
+     "outline": {
+      "start_mm": [
+       25.8,
+       -0.2
+      ],
+      "segments": [
+       {
+        "kind": "line",
+        "to_mm": [
+         125.8,
+         -0.2
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         125.8,
+         24.8
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         25.8,
+         24.8
+        ]
+       },
+       {
+        "kind": "line",
+        "to_mm": [
+         25.8,
+         -0.2
+        ]
+       }
+      ]
+     }
+    },
+    "body": {
+     "holder_y_mm": [
+      -25.0,
+      5.0
+     ],
+     "bar_axis_y_mm": 0.0,
+     "insert": {
+      "insert_thickness_mm": 4.0,
+      "insert_clearance_deg": 2.0,
+      "rake_deg": 0.0,
+      "inclination_deg": 0.0,
+      "edge_deg": 90.0,
+      "blade_clearance": {
+       "front_deg": 7.0,
+       "side_deg": [
+        2.0,
+        2.0
+       ]
+      }
+     }
+    }
+   },
+   "number": 3,
+   "offset": 3
+  }
+ ],
+ "operations": [
+  {
+   "kind": "face",
+   "id": "face",
+   "tool": "cnmg",
+   "z_mm": 0.0,
+   "stepdown_mm": 1,
+   "feed_mm_rev": 0.15,
+   "rpm": 1200
+  },
+  {
+   "kind": "rough",
+   "id": "rough",
+   "tool": "cnmg",
+   "depth_of_cut_mm": 2.0,
+   "allowance_mm": 0.3,
+   "feed_mm_rev": 0.25,
+   "rpm": 1200,
+   "retract_mm": 0.5
+  },
+  {
+   "kind": "groove",
+   "id": "waist",
+   "tool": "gr3",
+   "z_from_mm": -17,
+   "z_to_mm": -30,
+   "bottom_radius_mm": 10,
+   "overlap_mm": 0.2,
+   "feed_mm_rev": 0.06,
+   "rpm": 900
+  },
+  {
+   "kind": "finish",
+   "id": "finish",
+   "tool": "dnmg",
+   "allowance_mm": 0,
+   "feed_mm_rev": 0.12,
+   "rpm": 1600,
+   "compensation": "computer"
+  },
+  {
+   "kind": "part_off",
+   "id": "part_off",
+   "tool": "gr3",
+   "z_mm": -45,
+   "feed_mm_rev": 0.06,
+   "rpm": 900
+  }
+ ],
+ "initial_position_mm": [
+  60.0,
+  30.0
+ ],
+ "clearance_mm": 2.0,
+ "tolerance_mm": 0.001,
+ "controlled_point": "tip"
+}
