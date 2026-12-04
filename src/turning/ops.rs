@@ -1639,8 +1639,29 @@ impl Planner<'_> {
                     ),
                     None => String::new(),
                 };
+                // A move to the clearance in front of the chuck (#519):
+                // where passes end by default. Say which setting puts it
+                // there, and the value that keeps the tool off the chuck.
+                let lowest = insert
+                    .iter()
+                    .chain(&holder)
+                    .flatten()
+                    .map(|p| p[0])
+                    .fold(f64::INFINITY, f64::min);
+                let limit = self.job.chuck_z_mm + self.job.clearance_mm;
+                let setting = if (to[0] - limit).abs() <= 1e-9 && lowest.is_finite() {
+                    let behind = to[0] - lowest;
+                    let need = ((behind + self.guard) * 1000.).ceil() / 1000.;
+                    format!(
+                        "; the move ends clearance_mm ({} mm) in front of the chuck face, where a pass ends unless the operation's z_to_mm ends it sooner, and the tool reaches {behind:.3} mm behind its nose centre: set clearance_mm to at least {need:.3} mm, or end the operation in front of z {:.3} with z_to_mm",
+                        self.job.clearance_mm,
+                        self.job.chuck_z_mm + need
+                    )
+                } else {
+                    String::new()
+                };
                 return Err(format!(
-                    "{op}: the tool would reach the chuck (z below {:.3}) moving to r {:.3}, z {:.3}{held}",
+                    "{op}: the tool would reach the chuck (z below {:.3}) moving to r {:.3}, z {:.3}{held}{setting}",
                     self.job.chuck_z_mm, to[1], to[0]
                 ));
             }
@@ -1749,6 +1770,43 @@ impl Planner<'_> {
                     }
                     None => String::new(),
                 };
+                // A move to the setup's start position (#519): a start
+                // inside the bar's radius is reached across the work.
+                let [start_r, start_z] = self.job.initial_position_mm;
+                let bar = self.job.stock.outer_radius_mm;
+                let reach = tool.rn + self.job.tolerance_mm;
+                if (to[0] - start_z).abs() <= reach
+                    && (to[1] - start_r).abs() <= reach
+                    && start_r < bar
+                {
+                    return Err(format!(
+                        "{op}: the insert would cut {part:.4} mm into the part moving to r {:.3}, z {:.3}, the setup's start position (initial_position_mm: radius {start_r}, z {start_z}): that start is inside the bar's radius ({bar} mm), so the moves to and from it cross the work. Move the start outside the bar's radius, and clear of it by the tool's size",
+                        to[1], to[0]
+                    ));
+                }
+                // A boring bar in a bore smaller than it fits (#519): the
+                // nose here works at a diameter the bar cannot enter.
+                let bar = self
+                    .job
+                    .tools
+                    .iter()
+                    .find(|s| s.tool.id == tool.id)
+                    .and_then(|s| {
+                        let least = s.tool.bar_least_bore_radius_mm()?;
+                        Some((least, s.tool.holder.bar.as_ref()?.diameter_mm))
+                    });
+                if let Some((least, diameter)) = bar
+                    && tool.inner
+                    && to[1] + tool.rn < least - self.job.tolerance_mm
+                {
+                    return Err(format!(
+                        "{op}: the insert would cut {part:.4} mm into the part moving to r {:.3}, z {:.3}: the nose works there at Ø{:.3}, smaller than the boring bar fits: the Ø{diameter} bar needs a bore of at least Ø{:.3} with the nose on its wall (the bar alone; the insert needs more). Bore that diameter with a smaller bar, or end this operation in front of it (z_end_mm)",
+                        to[1],
+                        to[0],
+                        2. * (to[1] + tool.rn),
+                        2. * least
+                    ));
+                }
                 return Err(format!(
                     "{op}: the insert would cut {part:.4} mm into the part moving to r {:.3}, z {:.3}; check the insert's angles against the profile{note}{size}",
                     to[1], to[0]
@@ -3574,6 +3632,116 @@ fn hold_blade_depth(
     Ok(())
 }
 
+/// The steepest fall toward the chuck of an outside profile within
+/// `[lo, hi]` (each straight piece, an arc by its chord) that is steeper
+/// than `limit` (radians from the axis, `follow_limit` falling): its angle
+/// and the limit in degrees, and its z (front, back).
+fn steepest_fall(
+    part: &TurnProfile,
+    limit: f64,
+    [lo, hi]: [f64; 2],
+) -> Option<(f64, f64, [f64; 2])> {
+    let mut best: Option<(f64, f64, [f64; 2])> = None;
+    for w in part.points.windows(2) {
+        let ([r0, z0, _], [r1, z1, _]) = (w[0], w[1]);
+        let (dz, dr) = (z0 - z1, r0 - r1);
+        if !(dz > 0. && dr > 0. && z1 < hi && z0 > lo) {
+            continue;
+        }
+        let angle = dr.atan2(dz);
+        if angle > limit + 1e-6 && best.is_none_or(|b| angle.to_degrees() > b.0) {
+            best = Some((angle.to_degrees(), limit.to_degrees(), [z0, z1]));
+        }
+    }
+    best
+}
+
+/// A finish's refusal for its insert's body or back behind a fall steeper
+/// than its trailing side follows (#519): the measurement kept, and the
+/// cause and what to change in place of the per-pass advice.
+fn explain_steep_fall(
+    error: String,
+    (angle, limit, [front, back]): (f64, f64, [f64; 2]),
+    tol: f64,
+) -> String {
+    if !(error.contains("would rub the stock") || error.contains("reaches the insert's back")) {
+        return error;
+    }
+    let Some(at) = error.find("moving to r ") else {
+        return error;
+    };
+    let Some(z_at) = error[at..].find(", z ").map(|k| at + k + 4) else {
+        return error;
+    };
+    let end = error[z_at..]
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .map_or(error.len(), |k| z_at + k);
+    let Ok(z) = error[z_at..end].parse::<f64>() else {
+        return error;
+    };
+    if z > front + tol {
+        return error;
+    }
+    format!(
+        "{}: the profile falls toward the chuck at {angle:.1} degrees from the axis between z {front:.3} and z {back:.3}, steeper than the insert's trailing side can follow ({limit:.1} degrees), so the finish comes down behind that fall at the insert's angle and its body meets stock it cannot cut. Leave that fall for a sharper insert or a back-turning tool: end this finish in front of it (z_to_mm {front:.3}) and finish the rest with that tool",
+        &error[..end]
+    )
+}
+
+/// Inside roughing finds no hole open wider than its nose over `[z_end,
+/// front]` (#519): say so. Where a hole is open at the front (drilled), say
+/// how deep it is open to its full diameter and that the bore reaches past
+/// it, into what the drill's point or a narrower hole leaves.
+fn no_open_hole(id: &str, stock: &TurnStock, z_end: f64, front: f64, rn: f64) -> String {
+    let cells = stock.cells();
+    // The bins over the length, front first, that hold material.
+    let bins: Vec<usize> = (0..cells.len())
+        .rev()
+        .filter(|&i| {
+            let [a, b] = stock.bin(i);
+            let c = cells[i];
+            b > z_end && a < front && c.outer.upper_mm > c.inner.lower_mm
+        })
+        .collect();
+    let widest = bins
+        .iter()
+        .map(|&i| cells[i].inner.lower_mm)
+        .fold(0., f64::max);
+    let Some(&first) = bins.first() else {
+        return format!("{id}: no open hole to bore (drill it first)");
+    };
+    if widest <= rn || cells[first].inner.lower_mm <= rn {
+        return format!("{id}: no open hole to bore (drill it first)");
+    }
+    // From the front, as far as the hole keeps its front diameter.
+    let size = cells[first].inner.lower_mm;
+    let mut full = stock.bin(first)[0];
+    let mut narrow = None;
+    for &i in &bins {
+        if cells[i].inner.lower_mm >= size - 1e-9 {
+            full = stock.bin(i)[0];
+        } else {
+            narrow = Some(i);
+            break;
+        }
+    }
+    let least = bins
+        .iter()
+        .map(|&i| cells[i].inner.lower_mm)
+        .fold(f64::INFINITY, f64::min);
+    let deeper = match narrow {
+        Some(_) => format!(
+            "; deeper it narrows (as a drill's point leaves it) to Ø{:.3} before z {z_end:.3}, too small for the insert's nose (radius {rn} mm) to enter",
+            2. * least
+        ),
+        None => String::new(),
+    };
+    format!(
+        "{id}: the bore is programmed to z {z_end:.3} (z_end_mm), but the hole in hand is open to its full Ø{:.3} only to z {full:.3}{deeper}. Stop the bore at or in front of z {full:.3}, or drill deeper",
+        2. * size
+    )
+}
+
 /// Where a thread's deepest pass meets the stock in hand (#492), before the
 /// thread is cut: over the thread's length `[z_end, z_start]`, the bins in
 /// which stock may stand beyond the thread's root (outside: above
@@ -4768,6 +4936,48 @@ impl<'a> TurnSession<'a> {
                         profile_angle_deg / 2.
                     ));
                 }
+                // A thread deeper than the insert's tooth (#519): the crests
+                // would stand against the insert's body above the tooth, a
+                // collision the move checks find only as the holder or body
+                // meeting the stock. Said here, with what to change.
+                if let (
+                    Some(reach),
+                    super::tool::Insert::Thread {
+                        profile_angle_deg,
+                        depth_mm: tooth,
+                    },
+                ) = (setting.tool.thread_tooth_reach_mm(), &setting.tool.insert)
+                    && *depth_mm > reach + tol
+                {
+                    // The 60 degree form's depth for this pitch: external,
+                    // ISO 965-1 h3 = 17/24 H = 0.61343 P (ASME B1.1 gives
+                    // the same for UN external threads); internal, the
+                    // basic profile's H1 = 5/8 H = 0.54127 P (ISO 68-1),
+                    // with H = 0.866025 P.
+                    let standard = if (profile_angle_deg - 60.).abs() < 1e-9 {
+                        let (k, what) = if geom.inner {
+                            (
+                                0.54127,
+                                "an internal 60 degree thread's basic depth, ISO 68-1",
+                            )
+                        } else {
+                            (
+                                0.61343,
+                                "an external 60 degree thread's depth, ISO 965-1 and ASME B1.1",
+                            )
+                        };
+                        format!(
+                            "; for pitch {pitch_mm} mm, {what}, is {:.3} mm",
+                            k * pitch_mm
+                        )
+                    } else {
+                        String::new()
+                    };
+                    return Err(format!(
+                        "{id}: the thread is {depth_mm:.3} mm deep (depth_mm), deeper than the insert's tooth forms: {reach:.3} mm from its tip (its declared depth {tooth} mm and its {} mm nose){standard}. Use an insert made for this pitch, or correct depth_mm",
+                        setting.tool.nose_radius_mm
+                    ));
+                }
                 let internal = geom.inner;
                 let root = major_radius_mm - depth_mm;
                 // The thread must cut the work (#492): its deepest pass
@@ -4927,7 +5137,7 @@ impl<'a> TurnSession<'a> {
                     .map(|i| planner.stock.cells()[i].inner.lower_mm)
                     .fold(f64::INFINITY, f64::min);
                 if !open.is_finite() || open <= rn {
-                    return Err(format!("{id}: no open hole to bore (drill it first)"));
+                    return Err(no_open_hole(&id, &planner.stock, *z_end_mm, front, rn));
                 }
                 let target = points
                     .iter()
@@ -5518,6 +5728,22 @@ impl<'a> TurnSession<'a> {
                         "{id}: the insert can follow none of the profile's nose-centre path: check the insert's angles against the profile"
                     ));
                 }
+                // A fall toward the chuck steeper than the insert's trailing
+                // side follows (#519): where a move behind it is refused for
+                // the insert's body or back, that fall is why.
+                let steep = if geom.inner || geom.axial || geom.drill.is_some() {
+                    None
+                } else {
+                    steepest_fall(
+                        &job.part,
+                        follow_limit(&geom, true),
+                        [window.lo, window.hi.unwrap_or(f64::INFINITY)],
+                    )
+                };
+                let explain = |e: String| match steep {
+                    Some(fall) => explain_steep_fall(e, fall, tol),
+                    None => e,
+                };
                 let limit = window.lo;
                 let begin = path[0].start();
                 let (first, moves) = if window.bounded {
@@ -5579,24 +5805,21 @@ impl<'a> TurnSession<'a> {
                         amount_mm: None,
                     });
                 }
-                planner.emit(&geom, &id, first, MoveKind::Plunge, feed, &mut report)?;
+                planner
+                    .emit(&geom, &id, first, MoveKind::Plunge, feed, &mut report)
+                    .map_err(explain)?;
                 // A point where the tool already is makes no move.
                 for piece in moves {
                     match piece {
                         Piece::To(p) => {
-                            planner.emit(&geom, &id, p, MoveKind::Cut, feed, &mut report)?;
+                            planner
+                                .emit(&geom, &id, p, MoveKind::Cut, feed, &mut report)
+                                .map_err(explain)?;
                         }
                         Piece::Arc { c, sweep, b } => {
-                            planner.emit_arc(
-                                &geom,
-                                &id,
-                                c,
-                                sweep,
-                                b,
-                                MoveKind::Cut,
-                                feed,
-                                &mut report,
-                            )?;
+                            planner
+                                .emit_arc(&geom, &id, c, sweep, b, MoveKind::Cut, feed, &mut report)
+                                .map_err(explain)?;
                         }
                     }
                 }
@@ -7924,6 +8147,183 @@ mod tests {
         let mut none = j.clone();
         none.bore = None;
         assert!(plan_err(&none).contains("TurningJob.bore"));
+    }
+
+    #[test]
+    fn a_bore_past_the_drilled_hole_names_both_depths() {
+        // #519: a flat-bottomed Ø22 bore 20 deep, drilled Ø10 with a 118
+        // degree point to z -20 (its full diameter from z -20 + 3.004 up),
+        // bored to z -20: the boring nose cannot enter the point's cone.
+        let mut j = bore_job();
+        j.stock.bore_radius_mm = 0.;
+        j.bore = Some(TurnProfile {
+            points: vec![[11., 0., 0.], [11., -20., 0.], [0., -20., 0.]],
+        });
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "drill10".into(),
+                Insert::Drill {
+                    diameter_mm: 10.,
+                    point_angle_deg: 118.,
+                    flute_length_mm: 40.,
+                },
+                0.,
+                TurnSide::Outer,
+                Hand::Right,
+                30.,
+                60.,
+                0.,
+            ),
+            number: 4,
+            offset: 4,
+            carriage_to_tip_mm: None,
+        });
+        let bar = j.operations[0].clone();
+        let TurnOperation::BoreRough { .. } = bar else {
+            panic!("{bar:?}")
+        };
+        j.operations = vec![
+            TurnOperation::Drill {
+                id: "drill".into(),
+                tool: "drill10".into(),
+                depth_z_mm: -20.,
+                peck_mm: Some(6.),
+                feed_mm_rev: 0.12,
+                rpm: 900.,
+                surface_speed_m_min: None,
+            },
+            bar,
+        ];
+        if let TurnOperation::BoreRough { z_end_mm, .. } = &mut j.operations[1] {
+            *z_end_mm = -20.;
+        }
+        let err = plan_err(&j);
+        // The drill's full diameter reaches z -20 + 5 / tan 59° = -16.996:
+        // in bins of 0.25, the hole is known full to z -16.75.
+        assert!(
+            err.starts_with(
+                "bore_rough: the bore is programmed to z -20.000 (z_end_mm), but the hole in hand is open to its full Ø10.000 only to z -16.750"
+            ) && err.contains("Stop the bore at or in front of z -16.750, or drill deeper"),
+            "{err}"
+        );
+        // Bored only that deep, it is not refused for the hole.
+        if let TurnOperation::BoreRough { z_end_mm, .. } = &mut j.operations[1] {
+            *z_end_mm = -16.75;
+        }
+        if let Err(e) = plan(&j) {
+            assert!(!e.contains("open"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_thread_deeper_than_the_tooth_is_refused_by_its_depths() {
+        // #519: the 3 mm tooth (nose 0.1) forms a 60 degree thread up to
+        // 3 + 0.1 + 0.1 sin 30° = 3.15 mm deep.
+        let mut j = thread_job(29.5);
+        if let Some(TurnOperation::Thread { depth_mm, .. }) = j.operations.last_mut() {
+            *depth_mm = 3.2;
+        }
+        let err = plan_err(&j);
+        assert!(
+            err.starts_with(
+                "thread: the thread is 3.200 mm deep (depth_mm), deeper than the insert's tooth forms: 3.150 mm from its tip"
+            ) && err.contains("for pitch 2 mm, an external 60 degree thread's depth, ISO 965-1 and ASME B1.1, is 1.227 mm")
+                && err.contains("Use an insert made for this pitch, or correct depth_mm"),
+            "{err}"
+        );
+        // Within the tooth it is planned as before.
+        plan(&thread_job(29.5)).unwrap();
+    }
+
+    #[test]
+    fn a_pass_run_to_a_too_small_chuck_clearance_names_the_setting() {
+        // #519: clearance_mm 0.1 puts a rough's end 0.1 mm in front of the
+        // chuck face; the insert reaches a nose radius (0.8) behind its
+        // nose centre.
+        let mut j = job();
+        j.clearance_mm = 0.1;
+        let err = plan_err(&j);
+        assert!(
+            err.contains("the tool would reach the chuck (z below -50.000)")
+                && err.contains("the move ends clearance_mm (0.1 mm) in front of the chuck face")
+                && err.contains("set clearance_mm to at least"),
+            "{err}"
+        );
+        let need: f64 = err
+            .split_once("set clearance_mm to at least ")
+            .and_then(|(_, rest)| rest.split_once(" mm"))
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!(need > 0.8 && need < 1., "{err}");
+        // That value clears the chuck for that pass.
+        j.clearance_mm = need;
+        if let Err(e) = plan(&j) {
+            assert!(!e.contains("reach the chuck"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_fall_steeper_than_the_trailing_edge_is_named_when_the_finish_is_refused_behind_it() {
+        // #519: a back taper falling at 60 degrees from r 18 to r 10, then
+        // a waist to z -30 and a shoulder, finished with the 80 degree
+        // insert on its 95 degree holder: its trailing edge follows a fall
+        // of 5 degrees. The finish bridges the taper at that angle, over a
+        // waist still full of stock, and is refused at the shoulder for
+        // the insert's back. The refusal says why: the fall.
+        let mut j = job();
+        let z1 = -12. - 8. / 60f64.to_radians().tan();
+        j.part.points = vec![
+            [0., 0., 0.],
+            [18., 0., 0.],
+            [18., -12., 0.],
+            [10., z1, 0.],
+            [10., -30., 0.],
+            [18., -30., 0.],
+            [18., -45., 0.],
+        ];
+        let err = plan_err(&j);
+        assert!(
+            err.starts_with("finish: the depth of cut reaches the insert's back, beyond its cutting edges (")
+                && err.contains(": the profile falls toward the chuck at 60.0 degrees from the axis between z -12.000 and z -16.619, steeper than the insert's trailing side can follow (5.0 degrees)")
+                && err.contains("Leave that fall for a sharper insert or a back-turning tool: end this finish in front of it (z_to_mm -12.000)")
+                && !err.contains("take less per pass"),
+            "{err}"
+        );
+        // A refusal in front of the fall, or for anything else, is as it
+        // was.
+        let moved = explain_steep_fall(
+            "finish: the insert's body below its cutting face would rub the stock (0.1 mm) moving to r 18.800, z -5.000; it needs more clearance here".into(),
+            (60., 5., [-12., -16.619]),
+            1e-3,
+        );
+        assert!(moved.ends_with("it needs more clearance here"), "{moved}");
+        let other = explain_steep_fall(
+            "finish: the holder would hit the part (0.1 mm) moving to r 18.800, z -20.000".into(),
+            (60., 5., [-12., -16.619]),
+            1e-3,
+        );
+        assert_eq!(
+            other,
+            "finish: the holder would hit the part (0.1 mm) moving to r 18.800, z -20.000"
+        );
+    }
+
+    #[test]
+    fn a_start_inside_the_bars_radius_is_named() {
+        // #519: the start in front of the bar but at radius 10 (bar 20).
+        let mut j = job();
+        j.initial_position_mm = [10., 20.];
+        let err = plan_err(&j);
+        assert!(
+            err.contains("the setup's start position (initial_position_mm: radius 10, z 20)")
+                && err.contains("inside the bar's radius (20 mm)")
+                && err.contains("Move the start outside the bar's radius"),
+            "{err}"
+        );
+        j.initial_position_mm = [30., 20.];
+        plan(&j).unwrap();
     }
 
     /// A tube (8 mm bore) to bore out to a stepped hole: r 11 to 20 deep,

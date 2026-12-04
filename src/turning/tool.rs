@@ -1230,6 +1230,52 @@ fn insert_shape(
 }
 
 impl TurningTool {
+    /// How deep a thread a threading insert's tooth can form (#519): from
+    /// its tip (the nose, `nose_radius_mm` below its centre) to where its
+    /// flanks end, as `insert_shape` draws them. Deeper, the crests stand
+    /// above the tooth, against the insert's body. None for other inserts.
+    pub fn thread_tooth_reach_mm(&self) -> Option<f64> {
+        if !matches!(self.insert, Insert::Thread { .. }) {
+            return None;
+        }
+        let shape = insert_shape(&self.insert, self.nose_radius_mm, None).ok()?;
+        let top = shape
+            .insert
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        top.is_finite().then_some(top + self.nose_radius_mm)
+    }
+
+    /// The least bore radius a round boring bar fits with its nose on the
+    /// bore's wall (#519): its section, `diameter_mm` about an axis
+    /// `axis_x_mm` from the nose centre toward the spindle axis and
+    /// `bar_axis_y_mm` off the centre plane, within the bore. Its farthest
+    /// point is hypot(R - rn - axis_x, y) + D/2 from the spindle axis, which
+    /// less R never grows with R: bisected. The bar alone (the insert and
+    /// clearances need more): a lower bound. None for a tool without a bar.
+    pub fn bar_least_bore_radius_mm(&self) -> Option<f64> {
+        let bar = self.holder.bar.as_ref()?;
+        if self.side != TurnSide::Inner {
+            return None;
+        }
+        let y = self.body.as_ref().map_or(0., |b| b.bar_axis_y_mm);
+        let rn = self.nose_radius_mm;
+        let over = |r: f64| (r - rn - bar.axis_x_mm).hypot(y) + bar.diameter_mm / 2. - r;
+        let (mut lo, mut hi) = (rn, 1e4);
+        if over(lo) <= 0. {
+            return Some(lo);
+        }
+        if over(hi) > 0. {
+            return None;
+        }
+        for _ in 0..100 {
+            let mid = (lo + hi) / 2.;
+            if over(mid) > 0. { lo = mid } else { hi = mid }
+        }
+        Some(hi)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         // Numeric safety: insert and bar dimensions <= 1e4 mm keep derived
         // tool geometry inside `finite`'s ±1e4 mm coordinate envelope (ULP <=

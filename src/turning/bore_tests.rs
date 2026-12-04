@@ -327,3 +327,27 @@ fn a_boring_bar_on_an_outside_operation_is_refused_as_that() {
         );
     }
 }
+
+#[test]
+fn a_step_smaller_than_the_bar_fits_is_refused_as_that() {
+    // #519: a Ø20 bore 15 deep, then a Ø12 step to z -30, in a tube with a
+    // Ø10 hole, roughed with the 16 mm bar: it fits no bore under Ø17 (its
+    // section with the nose on the wall: (8.6 + 0.4 + 8) / 2 = 8.5).
+    let bore = [
+        [10., 0., 0.],
+        [10., -15., 0.],
+        [6., -15., 0.],
+        [6., -30., 0.],
+    ];
+    let err = planned(&bushing(&bore, 5., json!([face(), bore_rough(-30.)])))
+        .err()
+        .unwrap();
+    assert!(
+        err.contains(
+            "smaller than the boring bar fits: the Ø16 bar needs a bore of at least Ø17.000"
+        ) && err.contains(
+            "Bore that diameter with a smaller bar, or end this operation in front of it (z_end_mm)"
+        ),
+        "{err}"
+    );
+}

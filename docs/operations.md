@@ -3508,6 +3508,13 @@ roughing setup its allowance.
   (ISCAR, "General Thread" technical information, "Infeed Methods"). A
   steeper infeed would put every pass but the last outside the finished
   thread form, and is refused before any move, naming both angles (#490).
+  A thread deeper (`depth_mm`) than the insert's tooth forms, from its tip
+  to where its flanks end (`ThreadInsert` depth plus the nose), is refused
+  before any move too: its crests would stand against the insert's body.
+  The refusal gives both depths and, for a 60 degree insert, the form's
+  depth for that pitch (external 0.61343 P, ISO 965-1 and ASME B1.1;
+  internal 0.54127 P, ISO 68-1), so a depth typed as a diameter or a pitch
+  too coarse for the insert shows as such (#519).
   The thread must start where the diameter starts (the passes run
   through everything before it), and its run-out (depth × tan of half the
   profile angle) must be free of shoulders. The stock keeps its crests (only
