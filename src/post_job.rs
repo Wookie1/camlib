@@ -165,10 +165,11 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     }
     let items = source_events(&manifest, !stages.is_empty(), cancel)?;
 
-    let (mut engine, first) = Engine::begin(
+    let (mut engine, first) = Engine::begin_with_setup_tolerance(
         &header,
         machine.clone(),
         input.lowering,
+        manifest.turning.as_ref().map(|t| t.tolerance_mm),
         run_id.clone(),
         cancel,
     )?;

@@ -340,6 +340,22 @@ explicitly how to post with `lowering=`:
 | `LoweringOptions()` | Every curve as checked line segments |
 | `Machine(decimals=4)` | More precision, if the controller accepts it |
 
+For a turning setup, `Job.post` / `PostedRun` supplies the setup's
+`tolerance_mm` to the post as `setup_tolerance_mm` (also available on
+`PostEngine`, `stream_program`, `post_events`, `post_program`, and in Rust on
+`Engine::begin_with_setup_tolerance` and `camlib::gcode::ProgramInput`). Arc word selection and
+chord lowering are bounded by `min(machine.tolerance_mm, setup_tolerance_mm)`
+(with `chord_tolerance_mm` capped to at most half that bound after validating
+against `machine.tolerance_mm / 2`). The post decodes the written coordinates
+and checks the entire arc or each lowered segment against that same bound.
+If the controller grid cannot represent the path within tolerance, posting
+refuses the program. Other moves retain the machine's output tolerance. An arc that
+cannot be written within that bound is refused at posting (naming the arc and
+the setup's tolerance), or lowered to checked segments when
+`LoweringOptions(native_arcs=True)` is used. When
+`machine.tolerance_mm <= setup_tolerance_mm` (or `setup_tolerance_mm` is unset),
+output is byte-identical.
+
 Rounded arc words rarely put the end exactly on the start circle. Controllers
 accept a small start/end radius mismatch and cut a spiral between the two radii:
 

@@ -6001,18 +6001,17 @@ impl TurnReplay {
         if let Err(error) = result {
             // The planner's hint is about the plan (an insert that does not
             // fit the profile). A move read back from a posted program was
-            // planned clear: what differs is the posting, which rounds to
-            // the control's resolution and may write an arc, or its chords,
-            // anywhere within the machine's tolerance of the plan. Say so,
+            // planned clear: what differs is the posting, which rounds words
+            // to the control's resolution (and bounds arcs and chords to
+            // min(machine, setup) tolerance when the setup's tolerance is
+            // supplied, or the machine's tolerance_mm otherwise). Say so,
             // and what to change.
             return Err(
                 match error.split_once("; check the insert's angles against the profile") {
                     Some((what, rest)) => format!(
-                        "{what}, in the program as it was read back: a posted move is rounded to the control's \
-                         resolution, and an arc (or the chords it is written as) lies within the machine's \
-                         tolerance_mm of the planned one, which the setup's tolerance_mm ({}) does not allow \
-                         here. Post with a machine tolerance_mm no larger than the setup's (it needs decimals \
-                         to match), or raise the setup's tolerance_mm{rest}",
+                        "{what}, in the program as it was read back: at the control's resolution the insert \
+                         exceeds the setup's tolerance_mm ({}) on the part. Use more decimals if the controller \
+                         accepts them and set the machine's tolerance_mm to match{rest}",
                         self.job.tolerance_mm
                     ),
                     None => error,
