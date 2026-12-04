@@ -3204,7 +3204,22 @@ earlier chucking left) is compared stretch by stretch, with the setup's
 bore certainly smaller than the hole the stock already has there (a tube
 whose hole is larger than the part's bore) is refused before any move (`the
 part's bore is radius 12.5 between z -30 and z -29.75, but the stock already
-has a hole of radius 14 there`): no cut fills it.
+has a hole of radius 14 there`): no cut fills it. Where the part is solid
+on the axis, so is the stock to be (#483): a part with no `bore` has no hole
+open at its front face, and a `bore` that ends on the axis in front of the
+back face (a drill point, a flat or round bottom) is a blind hole, solid
+behind its deepest point. A stock hole certainly open just behind the front
+face, or just behind that deepest point, more than `tolerance_mm` across
+where the part is solid, is refused before any move (`the part declares no
+bore, so it is solid across the axis behind its front face (z 0) out to
+radius 20, but the stock already has a hole of radius 5 between z -0.25 and
+z 0`). Only that is certain: the one hole a setup cannot declare, one bored
+from the part's other end (`turning_section(...).back_bore`, turned in the
+chucking that holds this end), opens at the back face and ends behind solid
+material, so stock carrying such a hole (a second chucking after the hole
+was bored) is not refused for it. A `bore` whose last point is off the axis
+in front of the back face does not say what lies behind that point; the
+stock is not compared there (the tools' checks still treat it as closed).
 
 A `bore` whose deepest point is on the part's back face (within the setup's
 `tolerance_mm`) goes through the part: past it there is no part, so a

@@ -129,7 +129,8 @@ impl ChuckGrip {
 /// where, and the stock's there. Inside likewise (#493): nowhere is the
 /// part's bore certainly smaller than the hole the stock already has there
 /// (a tube whose hole is larger than the part's bore), which no cut can
-/// fill. Compared over the bore's own length only.
+/// fill. Compared over the bore's own length, and behind the end of the
+/// part's hole from the front (#483, `solid_behind_front_hole`).
 ///
 /// Compared cell by cell on the stock's bounds, with the setup's tolerance
 /// (as `ChuckGrip::check` compares the part with the jaws' radius): a plain
@@ -185,6 +186,104 @@ pub(super) fn within_stock(
                 c.outer.upper_mm
             ));
         }
+    }
+    solid_behind_front_hole(job, part, stock)
+}
+
+/// A tube against a part that is solid on the axis (#483): with no `bore`,
+/// behind its front face; with a blind `bore` closed on the axis, behind
+/// that bore's deepest point.
+///
+/// What the setup's part means there, from its documented model:
+/// - The profile runs from the front face on the axis, and "a part with a
+///   hole also declares its bore" (docs/operations.md, Turning); the
+///   CadQuery reader returns a `bore` whenever the front face has a hole
+///   (`turning_section`). A part with no `bore` has no hole open at its
+///   front face.
+/// - A `bore` runs from the front face to its deepest point; one closed on
+///   the axis there (a drill point, a flat or round bottom: what the reader
+///   returns for a blind hole) is a blind hole, solid past its bottom.
+/// - The one hole a setup cannot declare is one open at the part's back
+///   face (`turning_section(...).back_bore`: a part bored from its other
+///   end, machined in the chucking that holds this one). Such a hole ends
+///   on the axis behind solid material: were there none, it would join the
+///   front hole as one hole through the part, which is declared as a `bore`
+///   to the back face. So it leaves some solid material just behind the
+///   front hole's end, however thin.
+///
+/// The stock's certain hole in a cell (its inner lower bound) is open at
+/// every z of the cell. The cell just behind the front hole's end therefore
+/// lacks, wherever the part is solid within it, all material inside that
+/// hole: refused when that is more than the tolerance across. Where nothing
+/// is certain it is not compared: a bore that ends off the axis in front of
+/// the back face does not say what lies behind its last point (the tools'
+/// checks treat it as closed there, which keeps them clear either way), and
+/// a face groove reaching behind the end may open the axis's material there
+/// from its inner radius out.
+fn solid_behind_front_hole(
+    job: &TurningJob,
+    part: &Envelope,
+    stock: &TurnStock,
+) -> Result<(), String> {
+    let tol = job.tolerance_mm;
+    let [z_lo, z_hi] = job.part.z_range();
+    // The z the front hole ends at, and whether it is a blind bore.
+    let (end, blind) = match &job.bore {
+        None => (z_hi, false),
+        Some(b) => {
+            let envelope = b.envelope(tol / 4.)?;
+            let points = envelope.points();
+            let deepest = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            let closed = points
+                .last()
+                .is_some_and(|p| p[0] == deepest && p[1] <= tol);
+            // A bore to the back face goes through the part (`bore_envelope`).
+            if !closed || deepest <= z_lo + tol {
+                return Ok(());
+            }
+            (deepest, true)
+        }
+    };
+    // How far out from the axis the part is certainly solid just behind
+    // `end`: its outer radius there (the envelope is an upper bound, by at
+    // most its sagitta tol / 4), short of any face groove reaching behind.
+    let Some([outer, _]) = part.radius_range(end - 2. * SLIVER, end - SLIVER) else {
+        return Ok(());
+    };
+    let solid = job
+        .face_grooves
+        .iter()
+        .filter(|g| g.bottom_z_mm < end)
+        .map(|g| g.inner_radius_mm)
+        .fold(outer - tol / 4., f64::min);
+    for (i, c) in stock.cells().iter().enumerate() {
+        let [z0, z1] = stock.bin(i);
+        if !(z0 < end - SLIVER && z1 > end - 2. * SLIVER) {
+            continue;
+        }
+        let hole = c.inner.lower_mm;
+        if !(c.outer.upper_mm > hole && hole > tol && hole.min(solid) > tol) {
+            continue;
+        }
+        let what = if blind {
+            format!(
+                "the part's bore ends on the axis at z {end} (a blind hole), so the part is solid behind it out to radius {solid}"
+            )
+        } else {
+            format!(
+                "the part declares no bore, so it is solid across the axis behind its front face (z {end}) out to radius {solid}"
+            )
+        };
+        let fix = if blind {
+            format!(
+                "use stock whose hole ends in front of z {end}, or declare the part's bore as it is (TurningJob.bore; a hole through the part runs to its back face)"
+            )
+        } else {
+            "use stock without a hole there (bore_radius_mm), or declare the part's hole (TurningJob.bore)".to_string()
+        };
+        return Err(format!(
+            "{what}, but the stock already has a hole of radius {hole} between z {z0} and z {z1}: the part must lie within the stock; {fix}"
+        ));
     }
     Ok(())
 }

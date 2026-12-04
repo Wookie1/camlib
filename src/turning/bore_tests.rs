@@ -10,7 +10,7 @@ use crate::{
     motion::{Curve, Event, Motion, MoveKind},
     turning::{
         ops::{TurnPlan, TurningJob, plan},
-        stock::TurnSide,
+        stock::{TurnSide, TurnStockSection},
         tool::{Hand, Holder, Insert},
     },
 };
@@ -178,14 +178,25 @@ fn a_bore_through_the_part_is_bored_out_through_its_back_face() {
     // A blind bore with its bottom 1 mm in front of the back face is solid
     // there: boring to the back face is still refused for reaching into
     // the part (the insert, or here the bar behind it, below its bottom).
+    // Its stock is cored to that bottom only: a tube's hole through it
+    // would lack the part's material behind the bottom, refused for that
+    // before any move (#483).
     let blind = [[12.5, 0., 0.], [12.5, -29., 0.], [0., -29., 0.]];
-    let err = planned(&bushing(
+    let tube = planned(&bushing(
         &blind,
         9.,
         json!([face(), bore_rough(-30.), bore_finish(-30.)]),
     ))
     .err()
     .unwrap();
+    assert!(
+        tube.starts_with("the part's bore ends on the axis at z -29"),
+        "{tube}"
+    );
+    // Bored to size to that bottom, the finish to the back face is.
+    let mut cored = bushing(&blind, 12.5, json!([face(), bore_finish(-30.)]));
+    hole_in_front_of(&mut cored, 12.5, -29.);
+    let err = planned(&cored).err().unwrap();
     assert!(
         err.starts_with("bore_")
             && (err.contains("into the part") || err.contains("would hit the part")),
@@ -298,6 +309,96 @@ fn a_tube_whose_hole_is_larger_than_the_parts_bore_is_refused_by_name() {
     );
     // A hole as large as the bore, or smaller, is not refused for that.
     planned(&bushing(&bore, 12.5, json!([face(), bore_finish(-30.)]))).unwrap();
+}
+
+/// The bushing's stock with a hole of radius `back` behind `z` and of
+/// radius `front` in front of it.
+fn holes(job: &mut TurningJob, back: f64, front: f64, z: f64) {
+    let s = &mut job.stock;
+    // The sections carry the holes; every radius lies above the bar's.
+    s.bore_radius_mm = 0.;
+    s.sections = vec![
+        TurnStockSection {
+            z_mm: [s.z_min_mm, z],
+            outer_mm: [21., 21.],
+            inner_mm: [back, back],
+        },
+        TurnStockSection {
+            z_mm: [z, s.z_max_mm],
+            outer_mm: [21., 21.],
+            inner_mm: [front, front],
+        },
+    ];
+}
+
+/// The bushing's stock with a hole of radius `hole` only from its back end
+/// to `z`, solid in front of it: a hole bored from the part's other end.
+fn back_hole(job: &mut TurningJob, hole: f64, z: f64) {
+    holes(job, hole, 0., z);
+}
+
+/// The bushing's stock with a hole of radius `hole` only from its front
+/// end to `z`, solid behind it: a cored blank.
+fn hole_in_front_of(job: &mut TurningJob, hole: f64, z: f64) {
+    holes(job, 0., hole, z);
+}
+
+#[test]
+fn a_tube_under_a_part_solid_on_the_axis_is_refused_by_name() {
+    // #483. No bore: the front face is solid across the axis, and a Ø10
+    // hole through the tube lacks what the part needs there.
+    let mut none = bushing(&[[12.5, 0., 0.], [12.5, -30., 0.]], 5., json!([face()]));
+    none.bore = None;
+    let err = planned(&none).err().unwrap();
+    assert_eq!(
+        err,
+        "the part declares no bore, so it is solid across the axis behind its front face (z 0) out to radius 19.99975, but the stock already has a hole of radius 5 between z -0.25 and z 0: the part must lie within the stock; use stock without a hole there (bore_radius_mm), or declare the part's hole (TurningJob.bore)"
+    );
+    // From a bar it plans; and from stock whose hole is bored from the
+    // other end, 1 mm behind the front face (a hole this setup cannot
+    // declare: `back_bore`).
+    none.stock.bore_radius_mm = 0.;
+    planned(&none).unwrap();
+    back_hole(&mut none, 5., -1.);
+    planned(&none).unwrap();
+
+    // A flat-bottomed Ø25 blind bore 20 deep: solid behind its bottom.
+    let flat = [[12.5, 0., 0.], [12.5, -20., 0.], [0., -20., 0.]];
+    let err = planned(&bushing(&flat, 5., json!([face()]))).err().unwrap();
+    assert_eq!(
+        err,
+        "the part's bore ends on the axis at z -20 (a blind hole), so the part is solid behind it out to radius 19.99975, but the stock already has a hole of radius 5 between z -20.25 and z -20: the part must lie within the stock; use stock whose hole ends in front of z -20, or declare the part's bore as it is (TurningJob.bore; a hole through the part runs to its back face)"
+    );
+    // A hole from the other end behind a 1 mm web is the part's own.
+    let mut web = bushing(&flat, 0., json!([face()]));
+    back_hole(&mut web, 5., -21.);
+    planned(&web).unwrap();
+    // A hole of the tolerance or less is not certainly missing material.
+    planned(&bushing(&flat, 1e-3, json!([face()]))).unwrap();
+
+    // A drill point closes the bore on the axis: the tube's hole is wider
+    // than the point near its tip (refused over the bore's length, #493).
+    let point = [[12.5, 0., 0.], [12.5, -20., 0.], [0., -27.5, 0.]];
+    let err = planned(&bushing(&point, 5., json!([face()])))
+        .err()
+        .unwrap();
+    assert!(
+        err.starts_with("the part's bore is radius ")
+            && err.contains("but the stock already has a hole of radius 5 there"),
+        "{err}"
+    );
+
+    // A bore that ends off the axis in front of the back face does not say
+    // what lies behind its last point: not compared there.
+    let open = [[12.5, 0., 0.], [12.5, -20., 0.]];
+    planned(&bushing(&open, 5., json!([face()]))).unwrap();
+    // A through bore: no part behind it.
+    planned(&bushing(
+        &[[12.5, 0., 0.], [12.5, -30., 0.]],
+        5.,
+        json!([face()]),
+    ))
+    .unwrap();
 }
 
 #[test]

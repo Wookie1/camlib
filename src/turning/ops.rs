@@ -8682,7 +8682,32 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
         blind.bore = Some(TurnProfile {
             points: vec![[11., 0., 0.], [11., -20.2, 0.], [0., -20.2, 0.]],
         });
-        assert!(plan_err(&blind).contains("into the part"));
+        // The tube's hole through the part lacks its material behind that
+        // bottom: refused for that before any move (#483).
+        assert!(
+            plan_err(&blind).starts_with("the part's bore ends on the axis at z -20.2"),
+            "{}",
+            plan_err(&blind)
+        );
+        // From a blank cored only to the bottom, the thread itself is.
+        blind.stock.bore_radius_mm = 0.;
+        blind.stock.sections = vec![
+            crate::turning::stock::TurnStockSection {
+                z_mm: [blind.stock.z_min_mm, -20.2],
+                outer_mm: [20., 20.],
+                inner_mm: [0., 0.],
+            },
+            crate::turning::stock::TurnStockSection {
+                z_mm: [-20.2, blind.stock.z_max_mm],
+                outer_mm: [20., 20.],
+                inner_mm: [11., 11.],
+            },
+        ];
+        assert!(
+            plan_err(&blind).contains("into the part"),
+            "{}",
+            plan_err(&blind)
+        );
     }
 
     #[test]
