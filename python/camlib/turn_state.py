@@ -103,7 +103,8 @@ class TurnStockState:
     def checkpoint_bytes(self):
         """The stock cells' and rings' bytes in a checkpoint."""
         stock = self.stock()
-        return 32 * (len(stock["cells"]) + len(stock["rings"])) + 4
+        nose = stock.get("nose_rings", ())
+        return 32 * (len(stock["cells"]) + len(stock["rings"])) + 4 + (8 + 32 * len(nose) if nose else 0)
 
     @property
     def manifest(self):
@@ -228,7 +229,8 @@ class TurnStockState:
 
     def stock(self):
         """The turning stock: spec, cells (outer and bore radius bounds per z
-        bin, each [lower, upper]), removed rings [z0, z1, r0, r1] and the
+        bin, each [lower, upper]), face-groove rings and partial-bin nose
+        clearance (both [z0, z1, r0, r1]), and the
         remaining volume bounds."""
         shown = self.__dict__.get("_shown")
         return shown if shown is not None else json.loads(self._receiver.stock_json())

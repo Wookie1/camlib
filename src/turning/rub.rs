@@ -59,7 +59,9 @@
 //!   the same piece.
 //! - A threading pass leaves its crests: only the face where it is counts.
 //! - The stock a move finds holds, per z bin, the highest material left in
-//!   the bin: where an earlier move ended inside a bin, its sweep there is
+//!   the bin, lowered where an earlier straight move's nose certainly
+//!   cleared part of the bin (`TurnStock::line_rings`, #509); the sweep of
+//!   an arc piece or of an insert's straight sides ending inside a bin is
 //!   not known to the next move.
 //! - The face is the polygon the body is built from (arcs circumscribed
 //!   within 0.00015 x their radius, `tool.rs`).

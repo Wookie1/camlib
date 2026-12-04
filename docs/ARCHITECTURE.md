@@ -176,8 +176,14 @@ can say clear, violation or uncertain honestly.
   no other allowance). The roughing planner's shank check, the sweep's
   cutting-length check and stock contact all use this one proof (#200).
 - **Turning** (`src/turning/stock.rs`, `TurnStock`): per z bin, bounds of the
-  outer radius and of the bore radius, plus rings certainly removed inside the
-  material (face grooves). Lathe moves carry their changes computed by the
+  outer radius and of the bore radius, plus rings certainly removed (face
+  grooves inside the material, and the part of a bin an outside nose's
+  straight move cleared where it covers the bin only in part, #509: a wall a
+  rounding short of a bin boundary leaves only its sliver at full height).
+  Clearance records stay above the cell’s lower OD bound. Move frames and
+  checkpoints store them in an optional `NOSE` section after the face-groove
+  rings. Earlier recordings end after the face-groove rings and remain readable.
+  Lathe moves carry their changes computed by the
   turning planner's move kernel (`Planner::emit` for a line, `emit_arc` for
   an XZ arc), which also checks the insert against the part, bore and chuck,
   and the holder and rapids against the stock. During a cutting move every

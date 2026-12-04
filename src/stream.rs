@@ -888,7 +888,7 @@ impl CheckpointFields {
     }
     fn validate(&self, manifest: &StreamManifest, cell_bytes: usize) -> Result<(), String> {
         // Height cells: 16 bytes. Turning cells: 32 bytes, then a u32 ring
-        // count and 32 bytes per ring.
+        // count and 32 bytes per ring, optionally followed by NOSE and its list.
         let shape = match &manifest.stock {
             RunStockSpec::Height(_) | RunStockSpec::Mesh(_) => {
                 // A producer checkpoint may end with its proof states.
@@ -900,7 +900,8 @@ impl CheckpointFields {
             }
             RunStockSpec::Turn(spec) => {
                 let rest = cell_bytes.checked_sub(self.count * 32 + 4);
-                self.count == spec.validate()? && rest.is_some_and(|r| r % 32 == 0)
+                self.count == spec.validate()?
+                    && rest.is_some_and(|r| r % 32 == 0 || (r >= 40 && r % 32 == 8))
             }
             // Tri-dexel rays: two u32 counts each, then their intervals.
             RunStockSpec::Dexel(spec) => {
@@ -1985,14 +1986,20 @@ impl StreamReceiver {
             .ok_or("stream cursor exhausted")?;
         self.check_motion(&chunk.motion)?;
         if chunk.motion.kind == MoveKind::Rapid
-            && (!chunk.delta.changes.is_empty() || !chunk.delta.rings.is_empty())
+            && (!chunk.delta.changes.is_empty()
+                || !chunk.delta.rings.is_empty()
+                || !chunk.delta.nose_rings.is_empty())
         {
             return Err("a rapid removes no turning stock".into());
         }
         let RunStock::Turn(stock) = &mut self.stock else {
             return Err("turning chunk on a height-field run".into());
         };
-        stock.apply_move(&chunk.delta.changes, &chunk.delta.rings)?;
+        stock.apply_with_nose(
+            &chunk.delta.changes,
+            &chunk.delta.rings,
+            &chunk.delta.nose_rings,
+        )?;
         self.sequence = to_complete;
         self.position = chunk.motion.curve.end();
         self.last_motion_id = Some(chunk.motion.id);
@@ -2185,18 +2192,14 @@ impl StreamReceiver {
                 if let Some(t) = recorded {
                     put_u32(&mut body, t);
                 }
-                let bytes = stock.cells().len() * 32 + 4 + stock.rings().len() * 32;
+                let bytes =
+                    stock.cells().len() * 32 + turn_ring_bytes(stock.rings(), stock.nose_rings());
                 check_size(body.len() + bytes, limit)?;
                 body.reserve(bytes);
                 for c in stock.cells() {
                     put_turn_cell(&mut body, *c);
                 }
-                put_u32(&mut body, stock.rings().len() as u32);
-                for r in stock.rings() {
-                    for v in r {
-                        put_f64(&mut body, *v);
-                    }
-                }
+                put_turn_rings(&mut body, stock.rings(), stock.nose_rings());
             }
             RunStock::Dexel(stock) => {
                 put_u64(&mut body, stock.generation());
@@ -2261,15 +2264,9 @@ impl StreamReceiver {
         for _ in 0..fields.count {
             cells.push(body.turn_cell()?);
         }
-        let count = body.u32()? as usize;
-        if body.left() != count * 32 {
-            return Err("invalid turning checkpoint ring count/length".into());
-        }
-        let mut rings = Vec::with_capacity(count);
-        for _ in 0..count {
-            rings.push([body.f64()?, body.f64()?, body.f64()?, body.f64()?]);
-        }
-        let stock = TurnStock::from_parts(spec.clone(), cells, rings)?;
+        let (rings, nose_rings) = read_turn_rings(body)?;
+        let mut stock = TurnStock::from_parts(spec.clone(), cells, rings)?;
+        stock.apply_with_nose(&[], &[], &nose_rings)?;
         let (last_tool, last_tool_known) = fields.spindle_tool(&manifest);
         Ok(Self {
             identity: identity_bytes(&manifest)?,
@@ -2537,7 +2534,7 @@ impl StreamReceiver {
         partial.curve = partial_curve;
         let delta = replay.motion(&partial)?;
         let mut shown = stock.clone();
-        shown.apply_move(&delta.changes, &delta.rings)?;
+        shown.apply_with_nose(&delta.changes, &delta.rings, &delta.nose_rings)?;
         Ok(shown)
     }
     /// A tri-dexel move's first `fraction` from the stock at its start (the
@@ -2638,7 +2635,9 @@ fn encode_turn_chunk(
         put_u64(&mut body, value);
     }
     put_motion(&mut body, &chunk.motion)?;
-    let bytes = 4 + chunk.delta.changes.len() * 68 + 4 + chunk.delta.rings.len() * 32;
+    let bytes = 4
+        + chunk.delta.changes.len() * 68
+        + turn_ring_bytes(&chunk.delta.rings, &chunk.delta.nose_rings);
     check_size(body.len() + bytes, limit)?;
     body.reserve(bytes);
     put_u32(&mut body, chunk.delta.changes.len() as u32);
@@ -2650,14 +2649,64 @@ fn encode_turn_chunk(
         put_turn_cell(&mut body, c.before);
         put_turn_cell(&mut body, c.after);
     }
-    put_u32(&mut body, chunk.delta.rings.len() as u32);
-    for r in &chunk.delta.rings {
-        for v in r {
-            put_f64(&mut body, *v);
-        }
-    }
+    put_turn_rings(&mut body, &chunk.delta.rings, &chunk.delta.nose_rings);
     frame(TURN_CHUNK, body, limit)
 }
+// Legacy frames end after the face-groove rectangles. A tagged optional
+// suffix carries partial-bin clearance; old readers refuse the extra bytes.
+fn turn_ring_bytes(face: &[[f64; 4]], nose: &[[f64; 4]]) -> usize {
+    4 + face.len() * 32
+        + if nose.is_empty() {
+            0
+        } else {
+            8 + nose.len() * 32
+        }
+}
+
+fn put_turn_rings(body: &mut Vec<u8>, face: &[[f64; 4]], nose: &[[f64; 4]]) {
+    let mut put = |rings: &[[f64; 4]], tagged| {
+        if tagged {
+            body.extend_from_slice(b"NOSE");
+        }
+        put_u32(body, rings.len() as u32);
+        for r in rings {
+            for v in r {
+                put_f64(body, *v);
+            }
+        }
+    };
+    put(face, false);
+    if !nose.is_empty() {
+        put(nose, true);
+    }
+}
+
+type TurnRings = Vec<[f64; 4]>;
+
+fn read_turn_rings(body: &mut Decoder<'_>) -> Result<(TurnRings, TurnRings), String> {
+    let read = |body: &mut Decoder<'_>| -> Result<TurnRings, String> {
+        let n = body.u32()? as usize;
+        if n > body.left() / 32 {
+            return Err("invalid turning ring count/length".into());
+        }
+        (0..n)
+            .map(|_| Ok([body.f64()?, body.f64()?, body.f64()?, body.f64()?]))
+            .collect()
+    };
+    let face = read(body)?;
+    if body.left() == 0 {
+        return Ok((face, vec![]));
+    }
+    if body.take(4)? != b"NOSE" {
+        return Err("unknown turning stock ring section".into());
+    }
+    let nose = read(body)?;
+    if nose.is_empty() || body.left() != 0 {
+        return Err("invalid turning nose-clearance section".into());
+    }
+    Ok((face, nose))
+}
+
 fn decode_turn_chunk(
     manifest: &StreamManifest,
     identity: &[u8],
@@ -2689,19 +2738,14 @@ fn decode_turn_chunk(
             after: body.turn_cell()?,
         });
     }
-    let rings = body.u32()? as usize;
-    if body.left() != rings * 32 {
-        return Err("invalid turning chunk ring count/length".into());
-    }
-    let rings = (0..rings)
-        .map(|_| Ok([body.f64()?, body.f64()?, body.f64()?, body.f64()?]))
-        .collect::<Result<_, String>>()?;
+    let (rings, nose_rings) = read_turn_rings(&mut body)?;
     Ok(TurnMotionChunk {
         sequence,
         delta: TurnDelta {
             motion_id: motion.id,
             changes,
             rings,
+            nose_rings,
         },
         motion,
     })
@@ -3745,6 +3789,30 @@ impl<'a> Decoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turning_clearance_section_reads_legacy_data_and_rejects_malformed_suffixes() {
+        let face = [[-2., 0., 3., 5.]];
+        let nose = [[-0.3, -0.2, 6., 8.]];
+        let read = |bytes: &[u8]| read_turn_rings(&mut Decoder { bytes, offset: 0 });
+        let mut legacy = 1u32.to_le_bytes().to_vec();
+        for v in face[0] {
+            legacy.extend_from_slice(&f64::to_le_bytes(v));
+        }
+        assert_eq!(read(&legacy).unwrap(), (face.to_vec(), vec![]));
+        let mut bytes = vec![];
+        put_turn_rings(&mut bytes, &face, &nose);
+        assert!(bytes.starts_with(&legacy));
+        assert_eq!(bytes.len(), turn_ring_bytes(&face, &nose));
+        assert_eq!(read(&bytes).unwrap(), (face.to_vec(), nose.to_vec()));
+        for n in legacy.len() + 1..bytes.len() {
+            assert!(read(&bytes[..n]).is_err(), "truncated at {n}");
+        }
+        bytes.push(0);
+        assert!(read(&bytes).is_err());
+        bytes[legacy.len()] = 0;
+        assert!(read(&bytes).is_err());
+    }
 
     #[test]
     fn a_checkpoints_cleared_columns_round_trip_and_a_damaged_section_is_refused() {

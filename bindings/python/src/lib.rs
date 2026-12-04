@@ -1478,6 +1478,7 @@ fn turn_stock_json(stock: &camlib::turning::stock::TurnStock) -> PyResult<String
         "spec": stock.spec(),
         "cells": stock.cells(),
         "rings": stock.rings(),
+        "nose_rings": stock.nose_rings(),
         "remaining_lower_mm3": lower,
         "remaining_upper_mm3": upper,
     }))

@@ -3776,9 +3776,16 @@ roughing setup its allowance.
     center's end) and gives the depth in the stock as the move found it.
     A bar or shank that follows its insert through what the pass has
     already cut is admitted. The stock a move finds keeps, per z bin
-    (`cell_mm`), the most material the bin can still hold: where an
-    earlier move ended inside a bin, a part of the tool beside the face
-    there is still checked against that bin's material.
+    (`cell_mm`), the most material the bin can still hold, lowered over
+    the part of the bin an earlier straight move's nose certainly cleared.
+    The recorded removal must fit between both sides of the swept nose.
+    Material above that cut still counts for holder and rapid clearance
+    until an earlier cut accounts for it. For example, when inch rounding
+    leaves a groove wall 0.001 mm inside a bin, the shoulder keeps its
+    full height at that wall (#509).
+    Where an arc or an insert's straight side ended inside a bin, a part
+    of the tool beside the face there is still checked against that bin's
+    material; a smaller `cell_mm` narrows it.
   - <a id="turning-insert-premises"></a>**Cutting radius and side directions.**
     The catalogue code supplies the nominal outline. The planner uses its
     nose radius to offset the path around tapers and fillets. To plan with

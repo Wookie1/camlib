@@ -200,7 +200,8 @@ class TurningTest(unittest.TestCase):
         from camlib.playback import Cursor, Player, RecordedRun
 
         lathe_job = job().job
-        live = job().plan().stock["cells"]
+        live_stock = job().plan().stock
+        live = live_stock["cells"]
         with tempfile.TemporaryDirectory() as directory:
             with lathe_job.record("lathe", rapid_mm_min=6000, checkpoint_every=8, directory=directory) as run:
                 run.wait()
@@ -211,6 +212,8 @@ class TurningTest(unittest.TestCase):
                 player.seek(Cursor(total))
                 self.assertTrue(player.state.finished)
                 self.assertEqual(player.state.stock()["cells"], live)
+                self.assertTrue(live_stock["nose_rings"])
+                self.assertEqual(player.state.stock()["nose_rings"], live_stock["nose_rings"])
                 end = player.state.volume()
                 # Back to the start: nothing removed; forward again from a
                 # checkpoint: the same stock as the run.

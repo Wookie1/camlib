@@ -18,6 +18,7 @@ from pathlib import Path
 
 import camlib
 from camlib.post import ToolSetting
+from camlib.turning import Line, Outline
 from test_turning import body as test_body
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -282,6 +283,65 @@ class ThreadPostingTest(unittest.TestCase):
                 status = posted.status()
                 self.assertTrue(status["finished"])
                 self.assertIsNone(status["error"])
+
+    def test_an_inch_relief_wall_keeps_its_position_in_thread_replay(self):
+        # #509: the 4-decimal inch post leaves the wall 0.00106 mm in front
+        # of z -22. The holder extends 1.7 mm toward that shoulder.
+        gi = camlib.GrooveInsert(2, 6)
+        groove = turning_tool(
+            "groove", insert=gi, nose_radius_mm=0.2, side="outer", hand="right", holder=holder(gi, 0.2, width=2)
+        )
+        ti = camlib.ThreadInsert(60, 1.95)
+        head = Outline((2, -1.7), tuple(Line(p) for p in ((32, -1.7), (32, 20), (2, 20), (2, -1.7))))
+        thread = turning_tool(
+            "thread60",
+            insert=ti,
+            nose_radius_mm=0.05,
+            side="outer",
+            hand="right",
+            holder=camlib.TurningHolder(head, y_mm=test_body(ti, "outer")[0]["y_mm"]),
+        )
+        stock = camlib.TurnStockSpec(
+            z_min_mm=-60,
+            z_max_mm=0,
+            outer_radius_mm=9.3,
+            cell_mm=0.25,
+            sections=(camlib.TurnStockSection((-60, -19), 9.3), camlib.TurnStockSection((-19, 0), 6.35)),
+        )
+        pitch = 25.4 / 13
+        setup = replace(
+            self.job.setups[0],
+            stock=stock,
+            tools=(camlib.TurnToolSetting(groove, 1, 1), camlib.TurnToolSetting(thread, 2, 2)),
+            operations=(
+                camlib.TurnGroove("relief", "groove", -19, -22, 5, feed_mm_rev=0.05, rpm=800),
+                camlib.TurnThread("thread", "thread60", 0, -20.5, 6.35, pitch, 0.61343 * pitch, rpm=600),
+            ),
+            turning=camlib.TurningSetup(
+                profile=((0, 0, 0), (6.35, 0, 0), (6.35, -19, 0), (5, -19, 0), (5, -22, 0), (9, -22, 0), (9, -35, 0)),
+                chuck_z_mm=-50,
+                clearance_mm=2,
+                tolerance_mm=0.00254,
+            ),
+        )
+        job = camlib.Job("unc", "1", (setup,))
+        header = job.compile().setups[0].program_header()
+        tools = tuple(
+            ToolSetting.for_tool(t, number=i, length_register=i, position_after_mm=header.initial_position_mm)
+            for i, t in enumerate(header.tools, 1)
+        )
+        module = example("fanuc_lathe_post")
+        inch = dict(self.declared, output_units="inch", decimals=4, tolerance_mm=0.00254)
+        machine = module.define_machine("Lathe", tools, program_number=1001, **inch)
+        nc = job.post_nc(
+            "lathe",
+            machine=machine,
+            post=module.FanucLathePost,
+            decoder=module.FanucLatheDecoder,
+            accept={"unchecked_machine"},
+        )
+        self.assertIn("F0.076923", nc.text)
+        self.assertIn("Z-0.8661", nc.text)
 
     def test_an_inch_lead_is_written_to_the_decimals_fanuc_reads_it_to(self):
         # #493: a 1/2-13 UNC lead (1/13 inch) on an inch FANUC lathe. At

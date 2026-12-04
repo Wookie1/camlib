@@ -778,6 +778,8 @@ pub struct TurnDelta {
     pub motion_id: u64,
     pub changes: Vec<TurnChange>,
     pub rings: Vec<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nose_rings: Vec<[f64; 4]>,
 }
 
 pub struct TurnPlan {
@@ -872,6 +874,26 @@ fn bore_envelope(job: &TurningJob) -> Result<Option<Envelope>, String> {
 
 /// The upper boundary of the stock's possible material as an envelope.
 fn stock_envelope(stock: &TurnStock) -> Envelope {
+    if stock.rings().is_empty() && stock.nose_rings().is_empty() {
+        return bins_envelope(stock);
+    }
+    // Within a bin, rings certainly removed (#509) may lower it in part.
+    let mut points: Vec<[f64; 2]> = vec![];
+    for [z0, z1, r] in stock.outer_top() {
+        match points.len() {
+            n if n >= 2 && points[n - 1][1] == r && points[n - 1][0] == z0 => points[n - 1][0] = z1,
+            _ => {
+                points.push([z0, r]);
+                points.push([z1, r]);
+            }
+        }
+    }
+    Envelope::new(points)
+}
+
+/// The stock's outer upper bound per bin alone, without the rings that
+/// lower it within a bin.
+fn bins_envelope(stock: &TurnStock) -> Envelope {
     runs(stock, |c| {
         if c.outer.upper_mm > c.inner.lower_mm {
             c.outer.upper_mm
@@ -1846,6 +1868,11 @@ impl Planner<'_> {
                             step.slack,
                         )?;
                         after.apply(&changes)?;
+                        // Where it covers a bin in part, what it certainly
+                        // cleared there (#509).
+                        for r in after.line_rings(&c, tool.rn, side, step.slack) {
+                            after.record_nose_ring(r);
+                        }
                     }
                     // With a size tolerance (#113): material may be gone
                     // wherever the largest insert's sides sweep (nothing
@@ -1890,13 +1917,27 @@ impl Planner<'_> {
                             step.slack,
                         )?;
                         after.apply(&changes)?;
+                        // Where it covers a bin in part, what it certainly
+                        // cleared there (#509).
+                        for r in after.line_rings(&c, tool.rn, side, step.slack) {
+                            after.record_nose_ring(r);
+                        }
                     }
                 }
             }
             // The holder against the stock this step leaves (a rapid: the
             // stock as it is). Where it is while the step cuts is checked
             // further down.
-            let stock = stock_envelope(&after);
+            // Asked whether stock stands beside a pose (`beside_stock`,
+            // #425: a finish feeds out up a wall it ends against), the bins
+            // alone answer: a wall a pass ended against inside a bin stands
+            // there, beside the nose, however exactly its face is known
+            // (#509 keeps it in the move checks).
+            let stock = if self.asking.is_some() {
+                bins_envelope(&after)
+            } else {
+                stock_envelope(&after)
+            };
             let open = stock_bore(&after);
             let holder_hit = holder
                 .iter()
@@ -2130,6 +2171,7 @@ impl Planner<'_> {
             } else {
                 after.rings()[self.stock.rings().len()..].to_vec()
             },
+            nose_rings: after.nose_rings()[self.stock.nose_rings().len()..].to_vec(),
         };
         if kind != MoveKind::Rapid {
             self.stock = after;
@@ -6022,6 +6064,7 @@ impl TurnReplay {
             motion_id: motion.id,
             changes: vec![],
             rings: vec![],
+            nose_rings: vec![],
         }))
     }
 }
@@ -6139,16 +6182,7 @@ pub fn material_report(job: &TurningJob, stock: &TurnStock) -> Result<serde_json
     for (k, g) in job.face_grooves.iter().enumerate() {
         let rect = [g.bottom_z_mm, z_hi, g.inner_radius_mm, g.outer_radius_mm];
         let area = (rect[1] - rect[0]) * (rect[3] - rect[2]);
-        let covered: f64 = stock
-            .rings()
-            .iter()
-            .map(|r| {
-                let dz = r[1].min(rect[1]) - r[0].max(rect[0]);
-                let dr = r[3].min(rect[3]) - r[2].max(rect[2]);
-                dz.max(0.) * dr.max(0.)
-            })
-            .sum();
-        let left = (area - covered).max(0.);
+        let left = (area - stock.removed_area(rect)).max(0.);
         // The blade's nose radii stay in the two bottom corners (by the
         // groove's definition); the removed rings are rectangles, which
         // credit neither corner's rn x rn square. And the tolerance along
@@ -6252,7 +6286,9 @@ mod tests {
                     .collect();
                 assert_eq!(ids, deltas.iter().map(|d| d.motion_id).collect::<Vec<_>>());
                 for d in &deltas {
-                    replay.apply_move(&d.changes, &d.rings).unwrap();
+                    replay
+                        .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                        .unwrap();
                 }
                 motions += ids.len();
                 // Every move of an operation is attributed to it.
@@ -6263,11 +6299,14 @@ mod tests {
             }
             session.finish().unwrap();
             for d in session.take_deltas() {
-                replay.apply_move(&d.changes, &d.rings).unwrap();
+                replay
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
             assert!(motions > 0);
             assert_eq!(replay.cells(), session.stock().cells());
             assert_eq!(replay.rings(), session.stock().rings());
+            assert_eq!(replay.nose_rings(), session.stock().nose_rings());
             assert_eq!(replay.cells(), plan(&j).unwrap().stock.cells());
         }
     }
@@ -6376,6 +6415,7 @@ mod tests {
             let streamed = receiver.run_stock().turn().unwrap();
             assert_eq!(streamed.cells(), batch.stock.cells());
             assert_eq!(streamed.rings(), batch.stock.rings());
+            assert_eq!(streamed.nose_rings(), batch.stock.nose_rings());
             // A checkpoint restores mid-run and replays the rest identically.
             let (at, bytes) = checkpoint.unwrap();
             let mut restored =
@@ -6421,7 +6461,9 @@ mod tests {
         for e in &batch.events {
             if let Event::Motion { motion } = e {
                 let d = replay.motion(motion).unwrap();
-                stock.apply_move(&d.changes, &d.rings).unwrap();
+                stock
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
         }
         assert_eq!(stock.cells(), batch.stock.cells());
@@ -6461,7 +6503,9 @@ mod tests {
             for e in &batch.events {
                 if let Event::Motion { motion } = e {
                     let d = replay.motion(motion).unwrap();
-                    stock.apply_move(&d.changes, &d.rings).unwrap();
+                    stock
+                        .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                        .unwrap();
                 }
             }
             assert_eq!(stock.cells(), batch.stock.cells());
@@ -6903,6 +6947,141 @@ mod tests {
         j
     }
 
+    /// A 1/2-13 thread run out into a relief groove whose chuck-side wall
+    /// stands `short` in front of a stock bin boundary (z -22), as an inch
+    /// control's rounding posts it (#509: Z-0.8661 in is z -21.99894).
+    fn relief_thread_job(short: f64) -> TurningJob {
+        let mut j = job();
+        let wall = -22. + short;
+        j.stock.outer_radius_mm = 10.;
+        j.tolerance_mm = 0.00254;
+        j.part.points = vec![
+            [0., 0., 0.],
+            [6.35, 0., 0.],
+            [6.35, -19., 0.],
+            [5., -19., 0.],
+            [5., wall, 0.],
+            [9., wall, 0.],
+            [9., -35., 0.],
+        ];
+        j.operations.truncate(3); // face, rough, finish
+        if let TurnOperation::Finish { z_to_mm, .. } = &mut j.operations[2] {
+            *z_to_mm = Some(-19.);
+        }
+        j.tools.push(TurnToolSetting {
+            tool: test_tool(
+                "groove2".into(),
+                Insert::Groove {
+                    width_mm: 2.,
+                    depth_mm: 6.,
+                },
+                0.2,
+                TurnSide::Outer,
+                Hand::Right,
+                2.,
+                60.,
+                0.,
+            ),
+            number: 2,
+            offset: 2,
+            carriage_to_tip_mm: None,
+        });
+        // A threading tool whose holder starts 2 mm above the tooth's tip
+        // nose center and 1.7 mm toward the chuck from it.
+        let mut thread = test_tool(
+            "thread60".into(),
+            Insert::Thread {
+                profile_angle_deg: 60.,
+                depth_mm: 1.95,
+            },
+            0.05,
+            TurnSide::Outer,
+            Hand::Right,
+            16.,
+            60.,
+            0.,
+        );
+        thread.holder = head_ahead(1.7, 2.);
+        j.tools.push(TurnToolSetting {
+            tool: thread,
+            number: 3,
+            offset: 3,
+            carriage_to_tip_mm: None,
+        });
+        j.operations.push(TurnOperation::Groove {
+            id: "groove".into(),
+            tool: "groove2".into(),
+            z_from_mm: -19.,
+            z_to_mm: wall,
+            bottom_radius_mm: 5.,
+            peck_mm: None,
+            overlap_mm: 0.2,
+            feed_mm_rev: 0.05,
+            rpm: 800.,
+            surface_speed_m_min: None,
+        });
+        let pitch = 25.4 / 13.;
+        j.operations.push(TurnOperation::Thread {
+            id: "thread".into(),
+            tool: "thread60".into(),
+            z_start_mm: 0.,
+            z_end_mm: -20.5,
+            major_radius_mm: 6.35,
+            pitch_mm: pitch,
+            // ASME B1.1: external UN thread depth 0.61343 P.
+            depth_mm: 0.61343 * pitch,
+            passes: 6,
+            infeed_angle_deg: 29.5,
+            spring_passes: 1,
+            rpm: 600.,
+            surface_speed_m_min: None,
+        });
+        j
+    }
+
+    #[test]
+    fn a_wall_a_rounding_short_of_a_bin_boundary_keeps_its_place_in_the_stock() {
+        // #509: the groove's wall 0.00106 mm in front of the bin boundary at
+        // z -22. The bin [-22, -21.75] keeps that sliver at the shoulder's
+        // height, but the rest of the bin is certainly cut to the groove:
+        // the threading holder, 0.077 mm clear of the wall, is not refused.
+        let on_boundary = plan(&relief_thread_job(0.)).unwrap();
+        let plan = plan(&relief_thread_job(0.00106)).unwrap();
+        assert!(
+            plan.reports.last().unwrap().min_holder_clearance_mm > 0.,
+            "{:?}",
+            plan.reports.last()
+        );
+        // What the stock may still hold there: the sliver at its height,
+        // the groove beside it no higher than its corner nose's center.
+        let top = plan.stock.outer_top();
+        let at = |z: f64| {
+            top.iter()
+                .find(|p| p[0] <= z && z < p[1])
+                .map(|p| p[2])
+                .unwrap()
+        };
+        assert!(at(-21.9995) > 8.9, "{top:?}");
+        assert!(at(-21.99) <= 5.2 + 1e-9, "{top:?}");
+        assert!(at(-21.8) <= 5.2 + 1e-9, "{top:?}");
+        // The cells themselves are what they were: the bin's bounds hold
+        // for its whole length.
+        let bin = ((-21.9 - plan.stock.spec().z_min_mm) / plan.stock.spec().cell_mm) as usize;
+        assert!(plan.stock.cells()[bin].outer.upper_mm > 8.9);
+        assert!(on_boundary.stock.cells()[bin].outer.upper_mm <= 5.2 + 1e-9);
+        // The thread really is run out past a holder's reach: ending it
+        // 0.1 mm nearer the shoulder puts the holder over it.
+        let mut over = relief_thread_job(0.00106);
+        if let Some(TurnOperation::Thread { z_end_mm, .. }) = over.operations.last_mut() {
+            *z_end_mm = -20.6;
+        }
+        assert!(
+            plan_err(&over).contains("holder would hit"),
+            "{}",
+            plan_err(&over)
+        );
+    }
+
     #[test]
     fn groove_and_part_off() {
         let j = groove_job();
@@ -7160,7 +7339,9 @@ mod tests {
         for e in &plan.events {
             if let Event::Motion { motion } = e {
                 let d = replay.motion(motion).unwrap();
-                stock.apply_move(&d.changes, &d.rings).unwrap();
+                stock
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
         }
         assert_eq!(stock.cells(), plan.stock.cells());
@@ -9579,7 +9760,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         for e in &finished.events {
             if let Event::Motion { motion } = e {
                 let d = replay.motion(motion).unwrap();
-                stock.apply_move(&d.changes, &d.rings).unwrap();
+                stock
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
         }
         assert_eq!(stock.cells(), finished.stock.cells());
@@ -9826,7 +10009,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 position = Some(*end);
             }
             let d = replay.motion(&m).unwrap();
-            stock.apply_move(&d.changes, &d.rings).unwrap();
+            stock
+                .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                .unwrap();
         }
         let tol = j.tolerance_mm;
         let mut differs = false;
@@ -10128,7 +10313,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 {
                     return (stock, [a[2], a[0]], [b[2], b[0]]);
                 }
-                stock.apply_move(&d.changes, &d.rings).unwrap();
+                stock
+                    .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                    .unwrap();
             }
         }
         panic!("{op} has no pass");
@@ -10339,7 +10526,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                     }
                 }
             }
-            stock.apply_move(&d.changes, &d.rings).unwrap();
+            stock
+                .apply_with_nose(&d.changes, &d.rings, &d.nose_rings)
+                .unwrap();
         }
         assert!(needed_the_cut > 100 && samples > 5 * needed_the_cut);
         // And a bar reaching 1 mm ahead of the nose center, 0.6 mm ahead
