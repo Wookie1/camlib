@@ -2015,6 +2015,8 @@ class GCodePost(PostProcessor):
             raise ValueError(
                 f'{prefix}dwell {seconds} s cannot be written: '
                 'the dialect declares no dwell range (GCodeDialect.dwell_max_s)'
+                "; declare the controller's longest dwell, from its manual, as GCodeDialect.dwell_max_s "
+                '(camlib assumes none for any controller)'
             )
         step = 0.001 if milliseconds else d.dwell_resolution_s
         outside = (

@@ -242,6 +242,19 @@ impl OperationPlan {
                     p, tool, stock, initial, first_id, cancel,
                 )?,
             ))),
+            // An R plane over lower, cleared floors is proven on the stock
+            // (#496); the hole limits are checked first, as in `prepare`.
+            Operation::Drilling(p) => match hole_limits(Operation::Drilling(p), tool)? {
+                Operation::Drilling(p) => Ok(Self::Drilling(Box::new(
+                    DrillingPlan::prepare_with_stock(p, tool, stock, initial, first_id, cancel)?,
+                ))),
+                _ => Err("hole limits changed the operation kind".into()),
+            },
+            // A chamfer on a lower, cleared floor is held to the stock its
+            // shank meets, move by move (#496).
+            Operation::Chamfer(p) => Ok(Self::Chamfer(Box::new(ChamferPlan::prepare_with_stock(
+                p, tool, stock, initial, first_id, cancel,
+            )?))),
             other => Self::prepare(other, tool, stock.spec(), initial, first_id, cancel),
         }
     }

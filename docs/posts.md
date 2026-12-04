@@ -137,6 +137,16 @@ Key settings:
   `face: the programmed feed, the feed per revolution 250 mm/rev at 2500 rpm
   (the highest along the move), 625000 mm/min, is above the machine's
   maximum feed 10000 mm/min (Machine.max_feed_mm_min) (move 3, event 7)`.
+- **Path and axis feed limits**: `max_feed_mm_min` is the limit on the feed
+  along the path, the controller's coordinated-move limit (LinuxCNC: `[TRAJ]
+  MAX_LINEAR_VELOCITY`, "the maximum velocity for any axis or coordinated
+  move", INI configuration). `max_axis_feed_mm_min` holds each axis to its own
+  limit (LinuxCNC: `[AXIS_<letter>] MAX_VELOCITY`): a move's speed along X, Y
+  and Z is checked against X's, Y's and Z's, and a move over one is a
+  violation. A machine whose axes have different rates (a mill whose Z is
+  slower than X and Y, say) declares them there; declaring the slowest axis's
+  rate as `max_feed_mm_min` instead would hold an XY move to the Z axis's limit
+  (#496).
 - **Dynamics**: `max_normal_accel_mm_s2` and `max_axis_feed_mm_min` report curve
   feeds the machine cannot reach. `motion_policy=MotionPolicy(
   tangential_accel_mm_s2, rapid_feed_mm_min, junction_mode="exact_stop" or
@@ -463,7 +473,9 @@ with the time in seconds in `dwell_word` (P), rounded up to
 `dwell_resolution_s` and checked against `dwell_max_s`. `dwell_max_s` has no
 default (`None`): when unset, `on_dwell` and canned-cycle dwells refuse by
 name (`<op>: dwell <seconds> s cannot be written: the dialect declares no dwell
-range (GCodeDialect.dwell_max_s)`), and when set, a dwell outside
+range (GCodeDialect.dwell_max_s); declare the controller's longest dwell, from
+its manual, as GCodeDialect.dwell_max_s (camlib assumes none for any
+controller)`), and when set, a dwell outside
 `dwell_resolution_s..dwell_max_s` is refused naming the value, range and
 `GCodeDialect.dwell_max_s`.
 

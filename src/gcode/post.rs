@@ -1431,7 +1431,7 @@ impl DefaultPost {
             .map_or(String::new(), |op| format!("{op}: "));
         let Some(max_s) = d.dwell_max_s else {
             return Err(format!(
-                "{prefix}dwell {seconds} s cannot be written: the dialect declares no dwell range (GCodeDialect.dwell_max_s)"
+                "{prefix}dwell {seconds} s cannot be written: the dialect declares no dwell range (GCodeDialect.dwell_max_s); declare the controller's longest dwell, from its manual, as GCodeDialect.dwell_max_s (camlib assumes none for any controller)"
             ));
         };
         let step = if milliseconds {

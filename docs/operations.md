@@ -240,7 +240,11 @@ without a word:
   operation that opens a start there, or a region without that area.
 - **A region the cutter fits nowhere in refuses the operation**, since it
   can do nothing it was asked to. (This used to be an empty plan with a
-  `CamWarning`.)
+  `CamWarning`.) That includes a slot exactly the cutter's width (plus twice
+  the radial allowance): the tool centres have only its centre line, no area
+  to clear. Established CAM practice cuts a slot the tool's width as one pass
+  with the tool centre on the path: cut it with `Trace` along the centre line,
+  as the refusal says.
 - `Pocket` and `RestPocket` refuse before any
   motion. `AdaptivePocket` plans from the stock, so it
   refuses when a level starts, before that level's first motion: for the
@@ -930,7 +934,15 @@ Required: `region` (the part footprint to **keep**), `floor_z_mm`,
 `stepdown_mm`, `clearance_z_mm`. Cuts along the outside (`boundaries="outer"`),
 inside of holes (`"holes"`) or both (`"all"`). Optional tangent leads
 (`lead_in_mm`, `lead_out_mm`) and allowances. It cuts a band one tool wide
-next to the wall, not all the stock outside it. `cutting_sense` is `"climb"`
+next to the wall, not all the stock outside it.
+
+A lead is a straight line tangent to the path where the loop starts (in) or
+ends (out). Where the wall curves towards the cutter there (a round bore, a
+rounded pocket corner, a notch) a straight lead leaves it at once and would cut
+the part: the operation is then refused before any motion, naming the loop and
+the lead, where it would cut, and the longest straight lead that fits there (to
+the micrometre), or that none does and the lead should be 0. Arc leads,
+tangent to the wall, are not available yet (#510). `cutting_sense` is `"climb"`
 (default) or `"conventional"` for a clockwise spindle; `reverse` overrides it
 with an explicit loop direction.
 
@@ -1110,8 +1122,8 @@ optimization remains separate work.
 
 Clearance travel and fixed pecks remain the defaults. `r_plane_travel=True`
 returns to `retract_z_mm` between holes. The first approach and final exit
-retain the original clearance pose. R remains strictly above the stock top,
-as before. The stream requires both `StreamChecks.scene` and `stock_contact`;
+retain the original clearance pose. R stays strictly above the material under
+the holes (see [the R plane](#the-r-plane) below). The stream requires both `StreamChecks.scene` and `stock_contact`;
 every XY rapid must have **Clear** reports from both before it is committed.
 Missing checks, obstruction, exhausted proof budgets and uncertain clearance
 refuse the run. There is no automatic clearance-route fallback. Correct the
@@ -1128,7 +1140,7 @@ new series. This follows [LinuxCNC 2.9, G98/G99](https://linuxcnc.org/docs/2.9/h
 For explicit pecks, use `peck_schedule=PeckSchedule(first_mm, decrement_mm,
 minimum_mm, max_pecks=10000)` and omit `peck_mm`. All dimensions are caller
 cutting data, not recommendations. The first increment is measured from the
-stock top; each later increment decreases to the declared minimum. The last
+stock top (from the R plane when it is over lower, cleared floors); each later increment decreases to the declared minimum. The last
 partial increment stops exactly at the original tip/full-diameter target.
 `peck_mode` still selects full retract or chip break, with the existing fed
 returns/reentry and declared distances. A budget counts pecks per hole;
@@ -1181,6 +1193,25 @@ controller settings (LinuxCNC: 0.254 mm, i.e. 0.010 in), so set
 refuses a mismatch. Posts without the cycle write the same moves explicitly.
 The stock checks prove each rapid inside a hole clear from the plunge that
 drilled it. Pecking with a dwell has no standard cycle and is refused.
+
+### The R plane
+
+`retract_z_mm` is the R plane: where the rapid down from the clearance height
+stops and feeding starts (LinuxCNC G-code reference, canned cycles G81-G89,
+"Preliminary and In-Between Motion"). It must be
+above the material where the drill comes down, and not above `clearance_z_mm`.
+Above the stock top it is always accepted. Below the original stock top (holes
+on floors already cleared beside a taller rib, say) it is accepted in a run,
+where the operation is planned against the stock the earlier operations left:
+the remaining stock under every hole's drill footprint (whole cells, so an
+overestimate) must be below it. Otherwise the operation is refused with the
+hole, the height of the stock there and the fix (raise `retract_z_mm` above it,
+or clear that stock first). Stock only loses material, so a top proven before
+the first hole holds for every hole. Pecks, the peck schedule and the flute
+length are then measured from the R plane, as the canned cycles measure their
+pecks; over the stock top they are measured from the stock top, as before.
+Planned against the stock box alone (`DrillingPlan::prepare`), R must be above
+the stock top.
 
 ## Bore milling: `Bore`
 
@@ -1554,6 +1585,14 @@ it. Wider chamfers are cut in steps of `width_step_mm` (default: one pass).
 cone from the tool's tip (radially), so the flank cuts, not the point. `lead_in_mm`/`lead_out_mm` add tangent
 leads. A tool that does not cut at its center needs its entry proven cleared
 in the stock first.
+
+The tip must be within the flutes' reach of the stock top. In a run, planned
+against the stock the earlier operations left, a chamfer on an edge of a lower
+floor already cleared (deeper below the original stock top than the flutes
+reach, though the cutter meets only the stock at that floor) is instead checked
+move by move, as `Parallel` and `Waterline` are (#161): the parts above the
+flutes (neck, shank, holder) must stay above the committed stock within their
+reach, or the move is refused naming the part, the stock's top and the tip.
 
 ## Deburr: `Deburr`
 

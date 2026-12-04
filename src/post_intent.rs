@@ -1117,6 +1117,7 @@ impl IntentChecker {
             deviation_bound_mm: deviation,
             control_effects: Some(control_effects),
             cycle_event_index,
+            opens_cycle: matches!(expected, Event::Cycle { .. }) && !lines.is_empty(),
         });
         Ok(chunk)
     }
