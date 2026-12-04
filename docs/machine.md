@@ -82,6 +82,13 @@ assumed to be permitted cutting contact. Controller wear compensation has no
 declared physical displacement bound here and makes the check incomplete;
 use computer compensation for a proven nominal path.
 
+For a lathe whose carriage stays in place during indexing, a full machine check
+requires measured `carriage_to_tip_mm` offsets and a complete declared route
+for each tool. With only `tip_within_mm`, the tool-and-stock check can bound
+the new tip's rapid back to the start. The machine model needs the carriage
+position to sweep the turret and its other tools along that rapid, so this
+combination is refused before posting.
+
 ## What is checked
 
 The model is copied into the post definition and its identity, saved with the

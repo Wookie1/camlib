@@ -238,6 +238,10 @@ def _check_lathe_tool_change(machine, config):
                 f'carriage_kept), but the machine states tool_change_tip_within_mm={stated}: one tool post has '
                 'one bound; state the same value in both'
             )
+        if machine.crash_model is not None:
+            from ._buffers import native
+
+            native.check_lathe_machine_route(json.dumps(change))
         if machine.tip_travel_mm is not None:
             # Check the regroup region against tip_travel_mm before any
             # simulation or program is written (#432). The first tool is

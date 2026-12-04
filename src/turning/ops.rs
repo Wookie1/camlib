@@ -158,6 +158,16 @@ pub(crate) fn regroup_region(old: [f64; 2], bound: [f64; 2], to: [f64; 2]) -> [[
 }
 
 impl TurnToolChange {
+    /// The full machine model checks declared carriage routes in axis space.
+    /// A bounded tip displacement does not identify the carriage start of
+    /// the decoded regroup rapid after indexing (docs/machine.md, #431).
+    pub fn check_machine_route(&self) -> Result<(), String> {
+        if matches!(self, Self::CarriageKeptWithin { .. }) {
+            return Err("the machine crash model cannot sweep a bounded lathe tool-change regroup: declare each tool's measured carriage_to_tip_mm and use the exact carriage_kept mode with its complete machine routes".into());
+        }
+        Ok(())
+    }
+
     pub fn is_tip_kept(&self) -> bool {
         *self == Self::TipKept
     }
@@ -6485,6 +6495,28 @@ mod tests {
 
     fn plan(job: &TurningJob) -> Result<TurnPlan, String> {
         super::plan(job, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    #[test]
+    fn full_machine_routes_require_a_known_post_index_carriage_pose() {
+        let bounded = TurnToolChange::CarriageKeptWithin {
+            tip_within_mm: [30., 40.],
+        };
+        assert!(
+            bounded
+                .check_machine_route()
+                .unwrap_err()
+                .contains("bounded lathe tool-change regroup")
+        );
+        for mode in [
+            TurnToolChange::CarriageKept,
+            TurnToolChange::TipKept,
+            TurnToolChange::MachinePosition {
+                position_mm: [50., 80.],
+            },
+        ] {
+            mode.check_machine_route().unwrap();
+        }
     }
 
     #[test]

@@ -294,17 +294,11 @@ class MachineLatheAndPersistenceTest(unittest.TestCase):
                 run.export(accept={'uncertain'})
             self.assertEqual(refused.exception.statuses, ('violation',))
 
-    def test_lathe_turret_other_tool_tailstock_and_indexing_are_modelled(self):
-        import camlib
-        from test_turning import job, lathe
-
-        plan = job(
-            initial_position_mm=(100, 100), operations=(camlib.TurnFace('face', 'cnmg', 0, feed_mm_rev=0.15, rpm=1000),)
-        ).plan()
-        m = lathe(plan)
+    @staticmethod
+    def lathe_model():
         # Physical turret datum is the controlled point, not the milling proxy's
         # fake gauge dimensions. Native turning bodies supply the real tool.
-        base = MachineModel(
+        return MachineModel(
             1,
             'mm',
             'synthetic-lathe',
@@ -344,6 +338,33 @@ class MachineLatheAndPersistenceTest(unittest.TestCase):
             (),
             MachineCheckOptions(0.00001, 0.05, 1_000_000, 128, StockContactOptions()),
         )
+
+    def test_bounded_turret_regroup_refuses_the_crash_model_before_posting(self):
+        from test_turning_tool_change import bounded, posts, within
+
+        plan = within().plan()
+        module, post, decoder = next(iter(posts()))
+        machine = bounded(module, plan)
+        base = self.lathe_model()
+        declared = replace(
+            base,
+            initial_axes_mm=plan.program.initial_position_mm,
+            tools=tuple(ToolCalibration(t.tool, t.length_register, (), (0, 0, 0), (0, 0, 0)) for t in machine.tools),
+            tool_change_routes={t.tool: base.tool_change_routes["cnmg"] for t in machine.tools},
+        )
+        with self.assertRaisesRegex(ValueError, "bounded.*regroup.*carriage_to_tip_mm"):
+            with plan.job.post("lathe", machine=replace(machine, crash_model=declared), post=post, decoder=decoder):
+                pass
+
+    def test_lathe_turret_other_tool_tailstock_and_indexing_are_modelled(self):
+        import camlib
+        from test_turning import job, lathe
+
+        plan = job(
+            initial_position_mm=(100, 100), operations=(camlib.TurnFace('face', 'cnmg', 0, feed_mm_rev=0.15, rpm=1000),)
+        ).plan()
+        m = lathe(plan)
+        base = self.lathe_model()
 
         # Turret is indexed, so all its state endpoints must be in the envelope.
         def check(declared):

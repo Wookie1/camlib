@@ -106,6 +106,9 @@ impl Session {
         if (model.process == Process::Turning) != manifest.turning.is_some() {
             return Err("machine process differs from posted stock/setup".into());
         }
+        if let Some(turning) = &manifest.turning {
+            turning.tool_change.check_machine_route()?;
+        }
         let machine = definition
             .get("machine")
             .ok_or("machine check needs bound posting definition")?;
