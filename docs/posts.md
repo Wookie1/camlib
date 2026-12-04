@@ -155,7 +155,16 @@ Key settings:
   violation. A machine whose axes have different rates (a mill whose Z is
   slower than X and Y, say) declares them there; declaring the slowest axis's
   rate as `max_feed_mm_min` instead would hold an XY move to the Z axis's limit
-  (#496).
+  (#496). A move over an axis's limit is refused naming the operation, the
+  kind of move, the axis's feed and its limit, and the feed to lower and
+  below what (the programmed feed at which that axis reaches its limit;
+  a feed exactly on it is refused too, #518), for example `face: a plunge or
+  ramp (move 3) feeds Z at 2600 mm/min, faster than the machine's Z axis
+  allows (at most 2286 mm/min, Machine.max_axis_feed_mm_min): lower its
+  plunge or ramp feed (plunge_mm_min, or the entry's own feed) below 2286
+  mm/min`. When the posted words make a move faster than planned (a feed or
+  coordinates rounded to the output's decimals), the refusal says so and
+  that writing more decimals is the other fix.
 - **Dynamics**: `max_normal_accel_mm_s2` and `max_axis_feed_mm_min` report curve
   feeds the machine cannot reach. `motion_policy=MotionPolicy(
   tangential_accel_mm_s2, rapid_feed_mm_min, junction_mode="exact_stop" or
