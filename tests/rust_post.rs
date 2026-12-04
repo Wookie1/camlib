@@ -693,3 +693,68 @@ fn a_dwell_under_a_beam_fired_by_m4_is_refused_written_and_read() {
         ["M4 S1000", "M5", "G4 P0.2"]
     );
 }
+
+/// The lathe fixture with a 1/2-13 UNC pass (lead 1/13 inch) in inch
+/// output at 4 decimals, the lead word K at `lead_decimals` (#493).
+fn inch_thread(lead_decimals: Option<u32>) -> Value {
+    let mut input: Value = serde_json::from_str(LATHE_REGROUP).unwrap();
+    let machine = &mut input["machine"];
+    machine["dialect"]["commands"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"effect": "thread_synchronized", "code": "G33"}));
+    machine["output_units"] = "inch".into();
+    if let Some(places) = lead_decimals {
+        machine["thread_lead_decimals"] = places.into();
+    }
+    let lead = 25.4 / 13.;
+    let events = input["program"]["events"].as_array_mut().unwrap();
+    let motion = |id: u64, start: [f64; 3], end: [f64; 3], feed: Option<f64>, kind: &str| {
+        serde_json::json!({"kind": "motion", "motion": {"id": id, "operation": "thread", "tool": "t2",
+            "curve": {"kind": "line", "start": start, "end": end}, "feed_mm_min": feed, "kind": kind}})
+    };
+    let last = events.pop().unwrap();
+    events.truncate(events.len() - 2);
+    events.extend([
+        motion(5, [20., 0., 5.], [20., 0., 3.], None, "rapid"),
+        motion(6, [20., 0., 3.], [20., 0., -10.], Some(lead * 600.), "thread"),
+        motion(7, [20., 0., -10.], [25., 0., -10.], None, "rapid"),
+        motion(8, [25., 0., -10.], [25., 0., 5.], None, "rapid"),
+        motion(9, [25., 0., 5.], [20., 0., 5.], None, "rapid"),
+        last,
+    ]);
+    input
+}
+
+#[test]
+fn a_thread_lead_is_written_to_the_decimals_the_control_reads_it_to() {
+    // FANUC lathes at IS-B read the G32 lead to 6 inch decimals, their axis
+    // words to 4 (B-64604EN-1/01, Table 3.2 (a)): 1/13 inch is K0.076923,
+    // within 0.000002 mm of the lead asked.
+    let report = camlib::gcode::post_program(
+        &inch_thread(Some(6)).to_string(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let program = report["program"].as_str().unwrap();
+    let line = program.lines().find(|l| l.starts_with("G33")).unwrap();
+    assert_eq!(line, "G33 X1.5748 Z-0.3937 K0.076923", "{program}");
+    // At the axis words' 4 decimals the word is K0.0769, a lead 0.03 % short:
+    // refused, naming the declaration that writes the real one.
+    let error =
+        camlib::gcode::post_program(&inch_thread(None).to_string(), &AtomicBool::new(false))
+            .unwrap_err();
+    assert!(
+        error.contains("is written K0.0769")
+            && error.contains("a thread of another lead")
+            && error.contains("Machine.thread_lead_decimals"),
+        "{error}"
+    );
+    // Fewer than the axis words' decimals, or more than nine: not a
+    // control's lead word.
+    for places in [3, 10] {
+        let error = Machine::from_json(inch_thread(Some(places))["machine"].clone()).unwrap_err();
+        assert!(error.contains("thread_lead_decimals"), "{places}: {error}");
+    }
+}

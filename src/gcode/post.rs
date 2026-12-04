@@ -333,6 +333,17 @@ impl DefaultPost {
         values: &[f64],
         dimensional: bool,
     ) -> Result<Vec<String>, String> {
+        self.words_at(addresses, values, dimensional, self.machine.decimals)
+    }
+    /// `words` at `decimals` (a thread lead at the machine's
+    /// `thread_lead_decimals`), every other rule of the word the same.
+    fn words_at(
+        &self,
+        addresses: &[&str],
+        values: &[f64],
+        dimensional: bool,
+        decimals: u32,
+    ) -> Result<Vec<String>, String> {
         let d = &self.machine.dialect;
         let mut values = values.to_vec();
         if d.x_diameter && dimensional {
@@ -347,7 +358,7 @@ impl DefaultPost {
             &addresses.concat(),
             &values,
             unit,
-            self.machine.decimals as usize,
+            decimals as usize,
         )?;
         match &self.machine.controller {
             Some(Controller::HaasNGC(_)) if dimensional => {
@@ -1503,19 +1514,22 @@ impl DefaultPost {
             // tolerance (#469: a 2 mm lead at 4 decimals in inches is
             // F0.0787, 1.99898 mm, and was refused only when the program
             // was read back, as a motion that "differs").
+            // A control may read the lead finer than its axis words
+            // (`Machine::thread_lead_decimals`: FANUC's G32 F to 6 inch
+            // decimals at IS-B).
             let lead = feed / rpm;
-            let word = self.words(&[&d.thread_lead_word], &[lead], true)?;
             let m = &self.machine;
+            let decimals = m.thread_lead_decimals.unwrap_or(m.decimals);
+            let word = self.words_at(&[&d.thread_lead_word], &[lead], true, decimals)?;
             let written: f64 = word[0][d.thread_lead_word.len()..]
                 .parse::<f64>()
                 .map_err(|e| e.to_string())?
                 * m.unit();
             if (written - lead).abs() > m.feed_tolerance_mm_min / rpm {
                 return Err(format!(
-                    "thread lead {} mm is written {}: not within the feed tolerance at {rpm} rpm; use a lead representable at {} decimals ({}): the nearest is {} mm",
+                    "thread lead {} mm is written {}: not within the feed tolerance at {rpm} rpm; the lead word is written at {decimals} decimals ({}): the nearest is {} mm, a thread of another lead. If the control reads the lead to more decimals than that, declare them (Machine.thread_lead_decimals, from the control's manual)",
                     (lead * 1e9).round() / 1e9,
                     word[0],
-                    m.decimals,
                     m.output_units,
                     (written * 1e9).round() / 1e9
                 ));

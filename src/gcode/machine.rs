@@ -188,6 +188,13 @@ pub struct Machine {
     pub tool_change_tip_within_mm: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash_model: Option<serde_json::Value>,
+    /// The decimals of the thread lead word where the control reads the
+    /// lead finer than its axis words (`Machine.thread_lead_decimals`):
+    /// FANUC lathes at IS-B read the G32 lead to 4 decimals of a millimetre
+    /// and 6 of an inch (B-64604EN-1/01, 3.2, Table 3.2 (a), p. 25). None:
+    /// at `decimals`, as every word. Left out when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_lead_decimals: Option<u32>,
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -794,6 +801,14 @@ impl Machine {
             || !(2..=9).contains(&self.decimals)
         {
             return Err("invalid machine output units/precision".into());
+        }
+        if let Some(lead) = self.thread_lead_decimals
+            && !(self.decimals..=9).contains(&lead)
+        {
+            return Err(format!(
+                "thread_lead_decimals {lead} must be a whole number from decimals ({}) to 9: the decimals the control reads in a thread lead word",
+                self.decimals
+            ));
         }
         for (name, value) in [
             ("tolerance_mm", self.tolerance_mm),

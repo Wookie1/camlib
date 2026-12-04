@@ -749,6 +749,26 @@ pub struct TurnReport {
     /// no stock at all is refused.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub thread_uncut_z_mm: Vec<[f64; 2]>,
+    /// A bore finish whose exit backed off the wall by less than the
+    /// setup's clearance (#493): the bar had less room than that in the
+    /// bore. Reported only then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_back_off: Option<ExitBackOff>,
+}
+
+/// How far a bore finish's exit backed off the wall (`TurnReport`), when
+/// it is less than the clearance asked.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ExitBackOff {
+    /// The back-off used toward the axis, mm (radius).
+    pub back_off_mm: f64,
+    /// The setup's clearance_mm, which the exit backs off by when it fits.
+    pub clearance_mm: f64,
+    /// Why: the room the bar has in the bore there, the largest back-off
+    /// the move checks admit for the exit and the way out (the back-off is
+    /// its middle).
+    pub room_mm: f64,
+    pub reason: String,
 }
 
 /// The exact stock change of one move: changed cells (ascending index) and
@@ -828,6 +848,26 @@ pub(super) fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     upper.pop();
     lower.extend(upper);
     lower
+}
+
+/// The part's bore as the checks compare tools with it (`Envelope::excess`),
+/// or None without one. A bore whose deepest point is on the part's back
+/// face (within the setup's tolerance: no wall is thinner) goes through the
+/// part (#493): past it there is no part, and a boring bar or drill may run
+/// out through the back face into the stock that is parted off.
+fn bore_envelope(job: &TurningJob) -> Result<Option<Envelope>, String> {
+    let tol = job.tolerance_mm;
+    job.bore
+        .as_ref()
+        .map(|b| {
+            let envelope = b.envelope(tol / 4.)?;
+            Ok(if b.z_range()[0] <= job.part.z_range()[0] + tol {
+                envelope.through()
+            } else {
+                envelope
+            })
+        })
+        .transpose()
 }
 
 /// The upper boundary of the stock's possible material as an envelope.
@@ -3733,11 +3773,7 @@ impl<'a> TurnSession<'a> {
             job,
             cancel,
             part: job.part.envelope(tol / 4.)?,
-            bore: job
-                .bore
-                .as_ref()
-                .map(|b| b.envelope(tol / 4.))
-                .transpose()?,
+            bore: bore_envelope(job)?,
             stock,
             events: vec![Event::WorkOffset { number: 1 }],
             deltas: vec![],
@@ -3915,6 +3951,20 @@ impl<'a> TurnSession<'a> {
                 "{id}: face grooving needs a face grooving insert, which only face grooving uses"
             ));
         }
+        // A boring tool on an outside operation (#493): named as that, not
+        // as a missing bore.
+        if geom.inner
+            && let Some(work) = match op {
+                TurnOperation::Face { .. } => Some("facing"),
+                TurnOperation::Rough { .. } => Some("outside roughing"),
+                TurnOperation::Finish { .. } => Some("outside finishing"),
+                _ => None,
+            }
+        {
+            return Err(format!(
+                "{id}: {work} needs an outside tool (side outer), and {tool_id:?} is a boring tool (side inner) that cuts only inside a bore; choose an outside tool for it, or bore with TurnBoreRough / TurnBoreFinish"
+            ));
+        }
         let mut report = TurnReport {
             id: id.clone(),
             passes: 0,
@@ -3931,6 +3981,7 @@ impl<'a> TurnSession<'a> {
             left_for_another_setup_z_mm: vec![],
             left_for_another_tool_z_mm: vec![],
             thread_uncut_z_mm: vec![],
+            exit_back_off: None,
         };
         if active.as_deref() != Some(tool_id.as_str()) {
             if active.is_some() {
@@ -4976,7 +5027,55 @@ impl<'a> TurnSession<'a> {
                             amount_mm: None,
                         });
                     }
-                    let back = (low - job.clearance_mm).max(0.);
+                    // Off the wall by the clearance, toward the axis, and
+                    // out along the axis at that radius. Where the bar has
+                    // less room than that in the bore (its far side would
+                    // meet the opposite wall, #493), it backs off to the
+                    // middle of the room it has instead: the largest
+                    // back-off the move checks admit for the exit and the
+                    // way out, halved. Every move is still checked.
+                    let exit = |d: f64| {
+                        let back = (low - d).max(0.);
+                        [[pos[0] + (pos[1] - back), back], [z_start, back]]
+                    };
+                    let clear = |planner: &mut Planner<'_>, d: f64| -> Result<bool, String> {
+                        let mut scratch = report.clone();
+                        match planner.stand_over(&geom, &id, &exit(d), &mut scratch) {
+                            Ok(()) => Ok(true),
+                            Err(error) if error == CANCELLED => Err(error),
+                            Err(_) => Ok(false),
+                        }
+                    };
+                    let mut off = job.clearance_mm;
+                    if !clear(planner, off)? {
+                        let (mut lo, mut hi, mut room) = (0., off, None);
+                        for _ in 0..40 {
+                            let mid = 0.5 * (lo + hi);
+                            if clear(planner, mid)? {
+                                room = Some(mid);
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        // No room worth backing off into: the clearance's
+                        // exit, refused by the move checks in their words.
+                        if let Some(room) = room
+                            && 0.5 * room > tol
+                        {
+                            off = 0.5 * room;
+                            report.exit_back_off = Some(ExitBackOff {
+                                back_off_mm: off,
+                                clearance_mm: job.clearance_mm,
+                                room_mm: room,
+                                reason: format!(
+                                    "the bar has {room:.3} mm of room toward the axis in the bore here, less than the clearance ({} mm): the exit backs off to the middle of it",
+                                    job.clearance_mm
+                                ),
+                            });
+                        }
+                    }
+                    let back = (low - off).max(0.);
                     // At 45 degrees toward the axis and the front, off the wall
                     // and any step or bottom the cut ended at.
                     planner.emit(
@@ -5708,11 +5807,7 @@ impl TurnReplay {
         let tol = job.tolerance_mm;
         Ok(Self {
             part: Some(job.part.envelope(tol / 4.)?),
-            bore: job
-                .bore
-                .as_ref()
-                .map(|b| b.envelope(tol / 4.))
-                .transpose()?,
+            bore: bore_envelope(&job)?,
             stock: Some(TurnStock::new(job.stock.clone())?),
             geometry: job.tools.iter().map(|_| None).collect(),
             job,
@@ -5818,6 +5913,7 @@ impl TurnReplay {
                     left_for_another_setup_z_mm: vec![],
                     left_for_another_tool_z_mm: vec![],
                     thread_uncut_z_mm: vec![],
+                    exit_back_off: None,
                 };
                 planner.position = [start[2] - geom.tip[0], start[0] - geom.tip[1]];
                 // Read back, the regroup goes where the posted program writes
@@ -5876,6 +5972,7 @@ impl TurnReplay {
                 left_for_another_setup_z_mm: vec![],
                 left_for_another_tool_z_mm: vec![],
                 thread_uncut_z_mm: vec![],
+                exit_back_off: None,
             };
             // Program point to nose center: a translation, the arc's center
             // with it.
@@ -9934,11 +10031,32 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         );
         // The geometry is checked whatever the premises say: backing 2 mm
         // off the wall of the Ø6.5 bore puts the far side of the Ø5 round
-        // into the opposite wall.
+        // into the opposite wall. (The finish's exit used to back off by the
+        // setup's clearance and was refused here; it now backs off into the
+        // room the bar has, #493, so a roughing retract the job declares
+        // shows it.)
         let mut wide = solid_bar_job(20., 5.5);
         wide.clearance_mm = 2.;
+        let exit = plan(&wide)
+            .unwrap()
+            .events
+            .iter()
+            .find_map(|e| match e {
+                Event::Motion { motion }
+                    if motion.operation == "bore_finish" && motion.kind == MoveKind::Retract =>
+                {
+                    Some(motion.curve.start()[0] - motion.curve.end()[0])
+                }
+                _ => None,
+            })
+            .unwrap();
+        // Within the 1.5 mm the Ø5 bar has across the Ø6.5 bore.
+        assert!(exit > 0.1 && exit < 1.5, "{exit}");
+        if let TurnOperation::BoreRough { retract_mm, .. } = &mut wide.operations[0] {
+            *retract_mm = 2.;
+        }
         let err = plan_err(&wide);
-        assert!(err.contains("bore_finish: the insert would cut"), "{err}");
+        assert!(err.contains("bore_rough: the insert would cut"), "{err}");
         // A head that fouls: 7 degrees below the side edge clears a bore's
         // curvature down to Ø7.47 only. Declared for Ø5.5 it contradicts
         // itself; declared honestly (Ø7.6) it is refused in the Ø6.5 bore.

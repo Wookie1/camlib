@@ -3163,7 +3163,21 @@ not have anywhere along its length is refused before any move, with the
 values (`the part reaches radius 15 between z -40 and z -39.75, more than
 the stock's radius 12 there`). Stock that is not a bar (sections, or what an
 earlier chucking left) is compared stretch by stretch, with the setup's
-`tolerance_mm`. A tube's bore is not compared with the part's bore.
+`tolerance_mm`. Inside likewise: over the length of the part's `bore`, a
+bore certainly smaller than the hole the stock already has there (a tube
+whose hole is larger than the part's bore) is refused before any move (`the
+part's bore is radius 12.5 between z -30 and z -29.75, but the stock already
+has a hole of radius 14 there`): no cut fills it.
+
+A `bore` whose deepest point is on the part's back face (within the setup's
+`tolerance_mm`) goes through the part: past it there is no part, so a
+boring bar or a drill may run out through the back face into the stock that
+is parted off (a through bore bored to `z_end_mm` at the back face). A bore
+that ends in front of the back face is a blind hole, solid past its bottom.
+
+An outside operation (`TurnFace`, `TurnRough`, `TurnFinish`) with a boring
+tool (`side="inner"`) is refused by name before any move: the bar cuts only
+inside a bore (`TurnBoreRough`, `TurnBoreFinish`).
 
 ### Lathe tool changes
 
@@ -3513,7 +3527,15 @@ roughing setup its allowance.
   bore leaves that diameter (a step, or the start of a taper or fillet).
   `TurnBoreFinish(z_end_mm, allowance_mm=0)`: along the
   bore from the front face to `z_end_mm` (arcs as arcs, like `TurnFinish`),
-  then out at 45 degrees and along the axis. Where the insert cannot follow
+  then out at 45 degrees and along the axis, backed off the wall by
+  `clearance_mm`. Where the bar has less room than that in the bore (its far
+  side would meet the opposite wall: a bore just above the bar's smallest
+  bore, #493), it backs off to the middle of the room it has instead (half
+  the largest back-off the move checks admit for that exit and the way
+  out), and the moves are checked as every move is. The operation's report
+  then has `exit_back_off`: the back-off used (`back_off_mm`), the
+  clearance asked (`clearance_mm`), the room found (`room_mm`) and why
+  (`reason`); with the full clearance it has none. Where the insert cannot follow
   the bore (#475: a relief groove behind an internal thread, an undercut,
   any stretch that opens out toward the chuck more steeply than the insert
   trails its nose, or closes in more steeply than it leads), the path is

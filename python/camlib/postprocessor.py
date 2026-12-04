@@ -7,7 +7,7 @@ This is a declared controller model, not external interpreter/machine qualificat
 
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, localcontext
 from itertools import islice
@@ -756,6 +756,14 @@ class Machine:
     # ToolSetting.carriage_to_tip_mm is read. Never assumed: None (the
     # default) is the exact form, placed by each tool's carriage_to_tip_mm.
     tool_change_tip_within_mm: tuple | None = None
+    # Decimals of the thread lead word (G32/G33 F or K), where the control
+    # reads a lead finer than its axis words: FANUC lathes read the G32 lead
+    # to 4 decimals of a millimetre and 6 of an inch at increment system
+    # IS-B, whose axis words have 3 and 4 (FANUC Series 0i-MODEL F for Lathe
+    # System Operator's Manual, B-64604EN-1/01, 3.2 "Constant lead threading
+    # (G32)", Table 3.2 (a) "Ranges of lead sizes that can be specified",
+    # p. 25). None: the lead is written at `decimals`, as every word.
+    thread_lead_decimals: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if self.dialect.beam_mark == 'mode' and not {'mark_mode', 'cut_mode'} <= {
@@ -893,6 +901,13 @@ class Machine:
             raise ValueError('rapid_mm_min must be the positive, finite rapid traverse rate')
         if self.output_units not in ('mm', 'inch') or not isinstance(self.decimals, int) or not 2 <= self.decimals <= 9:
             raise ValueError('invalid machine output units/precision')
+        if self.thread_lead_decimals is not None and (
+            type(self.thread_lead_decimals) is not int or not self.decimals <= self.thread_lead_decimals <= 9
+        ):
+            raise ValueError(
+                f'thread_lead_decimals {self.thread_lead_decimals!r} must be a whole number from decimals '
+                f'({self.decimals}) to 9: the decimals the control reads in a thread lead word'
+            )
         for name in ('tolerance_mm', 'feed_tolerance_mm_min'):
             value = getattr(self, name)
             if not math.isfinite(value) or not 1e-9 <= value <= 0.1:
@@ -996,6 +1011,7 @@ class Machine:
             'crash_model',
             'gauge_travel_mm',
             'tool_change_tip_within_mm',
+            'thread_lead_decimals',
         ):
             if data[key] is None:
                 data.pop(key)
@@ -1272,6 +1288,26 @@ class PostProcessor(_TransactionCopy):
             unit = 25.4 if dimensional and self.machine.output_units == 'inch' else 1
             return native.format_post_words(''.join(addresses), values, unit, self.machine.decimals)
         return [self.word(a, v, dimensional=dimensional) for a, v in zip(addresses, values)]
+
+    def lead_word(self, address, lead):
+        """The thread lead word: at ``Machine.thread_lead_decimals`` where
+        the machine declares them (a control that reads the lead finer than
+        its axis words), else as ``words`` writes every word. Either way it
+        is written by the post's own ``words`` (a post's decimal point or
+        other word form applies to it as to every word), at those decimals,
+        as the Rust post writes it."""
+        m = self.machine
+        if m.thread_lead_decimals is None:
+            return self.words((address,), (lead,))[0]
+        # The post's words at the lead's decimals: a copy of the machine
+        # with that precision, for this one word.
+        lead_machine = copy(m)
+        object.__setattr__(lead_machine, 'decimals', m.thread_lead_decimals)
+        self.machine = lead_machine
+        try:
+            return self.words((address,), (lead,))[0]
+        finally:
+            self.machine = m
 
     def modal(self, group, word):
         """Return a word only when changed. Decoder independently checks omissions."""
@@ -2065,17 +2101,23 @@ class GCodePost(PostProcessor):
             # tolerance (#469: a 2 mm lead at 4 decimals in inches is
             # F0.0787, 1.99898 mm, and was refused only when the program
             # was read back, as a motion that "differs").
+            # A control may read the lead finer than its axis words
+            # (Machine.thread_lead_decimals: FANUC's G32 F to 6 inch
+            # decimals at IS-B).
             m = self.machine
             lead = motion.feed_mm_min / rpm
-            word = self.words((d.thread_lead_word,), (lead,))
-            written = float(word[0][len(d.thread_lead_word) :]) * (25.4 if m.output_units == 'inch' else 1)
+            word = self.lead_word(d.thread_lead_word, lead)
+            written = float(word[len(d.thread_lead_word) :]) * (25.4 if m.output_units == 'inch' else 1)
             if abs(written - lead) > m.feed_tolerance_mm_min / rpm:
+                decimals = m.decimals if m.thread_lead_decimals is None else m.thread_lead_decimals
                 raise ValueError(
-                    f'thread lead {round(lead, 9)!r} mm is written {word[0]}: not within the feed '
-                    f'tolerance at {rpm} rpm; use a lead representable at '
-                    f'{m.decimals} decimals ({m.output_units}): the nearest is {round(written, 9)!r} mm'
+                    f'thread lead {round(lead, 9)!r} mm is written {word}: not within the feed '
+                    f'tolerance at {rpm} rpm; the lead word is written at {decimals} decimals '
+                    f'({m.output_units}): the nearest is {round(written, 9)!r} mm, a thread of another lead. '
+                    'If the control reads the lead to more decimals than that, declare them '
+                    "(Machine.thread_lead_decimals, from the control's manual)"
                 )
-            self.emit(d.code('thread_synchronized'), *self.words(addresses, values), *word)
+            self.emit(d.code('thread_synchronized'), *self.words(addresses, values), word)
             return
         if isinstance(c, Arc):
             self.select_plane(c.plane)
