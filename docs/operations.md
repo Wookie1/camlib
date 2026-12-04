@@ -1598,6 +1598,16 @@ move by move, as `Parallel` and `Waterline` are (#161): the parts above the
 flutes (neck, shank, holder) must stay above the committed stock within their
 reach, or the move is refused naming the part, the stock's top and the tip.
 
+Before a streamed chamfer starts, the planner checks the cone along the
+entire loop and its leads against remaining stock above `top_z_mm`. A wall
+or boss can meet the wide end of the cone even when the tip clears the edge.
+If the stock proves contact, the refusal names the loop, location and depth.
+If the stock bounds allow contact but cannot establish its depth, the refusal
+names the location and possible depth. Clear the obstruction or use a smaller
+cone. Finer stock bounds can resolve an uncertain result.
+Standalone planning with only a `StockSpec` cannot check a previously cut
+wall or boss. Use a streamed setup to check the remaining stock.
+
 ## Deburr: `Deburr`
 
 Required: `surface` (the finished part as a `SurfaceMesh`), `levels`, the
