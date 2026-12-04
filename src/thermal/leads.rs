@@ -32,9 +32,9 @@
 //!   the corner's arc is not cut: the two straight kerfs cross beyond it (see
 //!   `corner`).
 use super::{Lead, add};
-use crate::nesting::check::{Edge, point_segment, segment_arc, segment_segment};
+use crate::nesting::check::{Edge, edge_distance, on_arc, point_arc, point_segment};
 use crate::pocket::Stroke;
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 type P2 = [f64; 2];
 
@@ -276,8 +276,8 @@ pub(crate) fn lead_out(end: P2, t: P2, n: P2, l: &Lead) -> Out {
     }
 }
 
-/// The same loop's lead-in, as a dogleg lead-out is measured against it
-/// (#486).
+/// The same loop's lead-in, as its lead-out is measured against it (#486,
+/// #524).
 pub(crate) struct OwnLeadIn {
     /// The pierce point, where the loop is pierced (not an edge start or a
     /// chain link, which fire nothing there).
@@ -288,9 +288,223 @@ pub(crate) struct OwnLeadIn {
     pub arc: Option<(P2, P2, P2, bool)>,
 }
 
-/// How a dogleg lead-out fails to end in uncut skeleton (#486).
+impl OwnLeadIn {
+    /// Its straight part and its arc, as edges.
+    fn edges(&self) -> Vec<Edge> {
+        let mut edges = vec![];
+        if let Some((a, b)) = self.line
+            && (b[0] - a[0]).hypot(b[1] - a[1]) > 0.
+        {
+            edges.push(Edge::Line(a, b));
+        }
+        if let Some((a, b, c, ccw)) = self.arc {
+            let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+            if r > 0. {
+                edges.push(Edge::Arc { a, b, c, r, ccw });
+            }
+        }
+        edges
+    }
+}
+
+/// A piece of a lead-out as the torch runs it: its arc off the loop (when
+/// it has one), then its straight part.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Piece {
+    /// From `a` along the unit vector `d`, `length` long.
+    Line { a: P2, d: P2, length: f64 },
+    /// About `c` at radius `r`, from the angle `from` (radians), turning
+    /// counter-clockwise when `ccw`, through `sweep` radians (at most a half
+    /// turn).
+    Arc {
+        c: P2,
+        r: f64,
+        from: f64,
+        ccw: bool,
+        sweep: f64,
+    },
+}
+
+fn sub2(a: P2, b: P2) -> P2 {
+    [a[0] - b[0], a[1] - b[1]]
+}
+fn dot2(a: P2, b: P2) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+fn cross2(a: P2, b: P2) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+impl Piece {
+    fn length(&self) -> f64 {
+        match *self {
+            Piece::Line { length, .. } => length,
+            Piece::Arc { r, sweep, .. } => r * sweep,
+        }
+    }
+
+    fn angle(&self, s: f64) -> f64 {
+        match *self {
+            Piece::Arc { r, from, ccw, .. } => from + if ccw { s / r } else { -s / r },
+            Piece::Line { .. } => 0.,
+        }
+    }
+
+    /// The point `s` along it.
+    fn at(&self, s: f64) -> P2 {
+        match *self {
+            Piece::Line { a, d, .. } => add(a, d, s),
+            Piece::Arc { c, r, .. } => {
+                let u = self.angle(s);
+                [c[0] + r * u.cos(), c[1] + r * u.sin()]
+            }
+        }
+    }
+
+    /// The direction of travel `s` along it.
+    fn tangent(&self, s: f64) -> P2 {
+        match *self {
+            Piece::Line { d, .. } => d,
+            Piece::Arc { ccw, .. } => {
+                let (k, u) = (if ccw { 1. } else { -1. }, self.angle(s));
+                [-k * u.sin(), k * u.cos()]
+            }
+        }
+    }
+
+    /// How far along it the point `p` of its line or circle lies (negative
+    /// before its start).
+    fn param(&self, p: P2) -> f64 {
+        match *self {
+            Piece::Line { a, d, .. } => dot2(sub2(p, a), d),
+            Piece::Arc {
+                c,
+                r,
+                from,
+                ccw,
+                sweep,
+            } => {
+                let t = (p[1] - c[1]).atan2(p[0] - c[0]);
+                let mut u = (if ccw { t - from } else { from - t }).rem_euclid(TAU);
+                // Nearer its start than its end the long way round: before it.
+                if u > PI + sweep / 2. {
+                    u -= TAU;
+                }
+                r * u
+            }
+        }
+    }
+
+    /// The part from `s0` to `s1`, as an edge.
+    fn edge(&self, s0: f64, s1: f64) -> Edge {
+        let (a, b) = (self.at(s0), self.at(s1));
+        match *self {
+            Piece::Line { .. } => Edge::Line(a, b),
+            Piece::Arc { c, r, ccw, .. } => Edge::Arc { a, b, c, r, ccw },
+        }
+    }
+}
+
+/// The parameters `s` (along the line `e + s d`, `d` a unit vector) where
+/// the line is inside the open disc about `c` of radius `r`.
+fn in_disc(e: P2, d: P2, c: P2, r: f64) -> Option<(f64, f64)> {
+    let w = [e[0] - c[0], e[1] - c[1]];
+    let b = w[0] * d[0] + w[1] * d[1];
+    let disc = b * b - (w[0] * w[0] + w[1] * w[1] - r * r);
+    (r > 0. && disc > 0.).then(|| (-b - disc.sqrt(), -b + disc.sqrt()))
+}
+
+/// A whole line (through a point, along a unit vector) or a circle.
+enum Shape {
+    Line(P2, P2),
+    Circle(P2, f64),
+}
+
+/// Where `piece` crosses `shape` (touching is not crossing), as distances
+/// along the piece, within it.
+fn meets(piece: &Piece, shape: &Shape) -> Vec<f64> {
+    let points: Vec<P2> = match (*piece, shape) {
+        (Piece::Line { a, d, .. }, Shape::Line(p, e)) => {
+            let den = cross2(d, *e);
+            if den.abs() <= 1e-12 {
+                vec![]
+            } else {
+                vec![add(a, d, cross2(sub2(*p, a), *e) / den)]
+            }
+        }
+        (Piece::Line { a, d, .. }, Shape::Circle(c, r)) => in_disc(a, d, *c, *r)
+            .filter(|(s0, s1)| s1 - s0 > 1e-6 * r)
+            .map_or(vec![], |(s0, s1)| vec![add(a, d, s0), add(a, d, s1)]),
+        (Piece::Arc { c, r, .. }, Shape::Line(p, e)) => in_disc(*p, *e, c, r)
+            .filter(|(s0, s1)| s1 - s0 > 1e-6 * r)
+            .map_or(vec![], |(s0, s1)| vec![add(*p, *e, s0), add(*p, *e, s1)]),
+        (Piece::Arc { c, r, .. }, Shape::Circle(c2, r2)) => {
+            let v = sub2(*c2, c);
+            let d = v[0].hypot(v[1]);
+            if d <= 1e-12 || d >= r + r2 || d <= (r - r2).abs() {
+                vec![]
+            } else {
+                let u = [v[0] / d, v[1] / d];
+                let along = (d * d + r * r - r2 * r2) / (2. * d);
+                let h = (r * r - along * along).max(0.).sqrt();
+                if h <= 1e-6 * r {
+                    vec![]
+                } else {
+                    let m = add(c, u, along);
+                    vec![add(m, [-u[1], u[0]], h), add(m, [-u[1], u[0]], -h)]
+                }
+            }
+        }
+    };
+    let length = piece.length();
+    points
+        .into_iter()
+        .map(|p| piece.param(p))
+        .filter(|s| (0. ..=length).contains(s))
+        .collect()
+}
+
+/// The distance from `p` to an edge, exact.
+fn to_edge(p: P2, e: &Edge) -> f64 {
+    match *e {
+        Edge::Line(a, b) => point_segment(p, a, b),
+        Edge::Arc { a, b, c, r, ccw } => point_arc(p, a, b, c, r, ccw),
+    }
+}
+
+/// What bounds the band within `half` of an edge (a superset: every place a
+/// line or arc enters or leaves the band is where it meets one of these).
+fn band(e: &Edge, half: f64) -> Vec<Shape> {
+    match *e {
+        Edge::Line(a, b) => {
+            let ab = sub2(b, a);
+            let span = ab[0].hypot(ab[1]);
+            let u = [ab[0] / span, ab[1] / span];
+            let n = [-u[1], u[0]];
+            vec![
+                Shape::Line(add(a, n, half), u),
+                Shape::Line(add(a, n, -half), u),
+                Shape::Circle(a, half),
+                Shape::Circle(b, half),
+            ]
+        }
+        Edge::Arc { a, b, c, r, .. } => {
+            let mut shapes = vec![
+                Shape::Circle(c, r + half),
+                Shape::Circle(a, half),
+                Shape::Circle(b, half),
+            ];
+            if r > half {
+                shapes.push(Shape::Circle(c, r - half));
+            }
+            shapes
+        }
+    }
+}
+
+/// How a lead-out fails to end in uncut plate (#486, #524).
 #[derive(Debug, PartialEq)]
-pub(crate) enum DoglegFault {
+pub(crate) enum LeadOutFault {
     /// Inside the lead-in's kerf from `from` to `to` (`inside_mm` along
     /// it) without crossing its centre line once: it runs along the open
     /// kerf (`crossings` 0) or weaves across it (2 or more).
@@ -300,8 +514,9 @@ pub(crate) enum DoglegFault {
         inside_mm: f64,
         crossings: usize,
     },
-    /// It crosses the lead-in's straight part at `angle_deg`, but stays
-    /// inside its kerf longer than that crossing takes (`kerf / sin`).
+    /// Its straight part crosses the lead-in's straight part at
+    /// `angle_deg`, but stays inside its kerf longer than that crossing
+    /// takes (`kerf / sin`).
     Long {
         at: P2,
         inside_mm: f64,
@@ -317,33 +532,10 @@ pub(crate) enum DoglegFault {
     },
 }
 
-/// The parameters `s` (along the line `e + s d`, `d` a unit vector) where
-/// the line is inside the open disc about `c` of radius `r`.
-fn in_disc(e: P2, d: P2, c: P2, r: f64) -> Option<(f64, f64)> {
-    let w = [e[0] - c[0], e[1] - c[1]];
-    let b = w[0] * d[0] + w[1] * d[1];
-    let disc = b * b - (w[0] * w[0] + w[1] * w[1] - r * r);
-    (r > 0. && disc > 0.).then(|| (-b - disc.sqrt(), -b + disc.sqrt()))
-}
-
-/// Where `p + q s` lies within (`lo`, `hi`).
-fn in_range(p: f64, q: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
-    if q.abs() < 1e-15 {
-        return (lo < p && p < hi).then_some((f64::NEG_INFINITY, f64::INFINITY));
-    }
-    let (a, b) = ((lo - p) / q, (hi - p) / q);
-    Some((a.min(b), a.max(b)))
-}
-
-fn meet(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<(f64, f64)> {
-    let ((a0, a1), (b0, b1)) = (a?, b?);
-    let (lo, hi) = (a0.max(b0), a1.min(b1));
-    (lo < hi).then_some((lo, hi))
-}
-
-/// Whether a dogleg lead-out (`Lead.line` above 90 degrees), leaving the
-/// loop at `end` and running to `out.q`, ends in uncut skeleton or runs
-/// back over the same loop's lead-in (#486).
+/// Whether a lead-out of any shape (`pieces`: its arc, then its straight
+/// part), leaving the loop at `end` (`normal` the scrap side there), ends
+/// in uncut plate or runs back over the same loop's lead-in (#486 for the
+/// dogleg, #524 for every shape).
 ///
 /// Hypertherm, *Thick metal cutting techniques*, white paper 807850 r2:
 /// p. 3, "Just as the arc breaks through to kerf, change the cut direction
@@ -351,180 +543,193 @@ fn meet(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<(f64, f64)> {
 /// from cutting into the skeleton melts the tab"; p. 4, the turn "toward
 /// the skeleton ... allows the arc to transfer to the skeleton material";
 /// p. 6, the segment after the turn is cut fast "to minimize the time it
-/// takes for the arc to reattach to the opposite side of the kerf": the
-/// dogleg may cross the lead-in's kerf, and must end in skeleton. So:
+/// takes for the arc to reattach to the opposite side of the kerf": a
+/// lead-out may cross the lead-in's kerf, and must end on plate. So:
 ///
-/// - From where its kerf has left the loop's (`kerf / sin(angle)` along it:
-///   its centre line a kerf from the loop's tangent), each stretch of its
-///   centre line inside the lead-in's kerf (within half a kerf of the
-///   lead-in's centre line) must cross that centre line exactly once, and
-///   where it crosses the straight part be no longer than the crossing
-///   takes at that angle, `kerf / sin(theta)`. Running along the kerf, or
-///   in and out of it, is refused.
-/// - Its last kerf width must lie outside the lead-in's kerf and outside
-///   the pierce crater (`crater`: half a kerf and the pierce clearance from
-///   the pierce point).
+/// - From where its kerf has left the loop's (its centre line a kerf from
+///   the loop's tangent at `end`: `kerf / sin(angle)` along a straight
+///   lead-out), each stretch of its centre line inside the lead-in's kerf
+///   (within half a kerf of the lead-in's centre line) must cross that
+///   centre line exactly once, and where its straight part crosses the
+///   lead-in's straight part be no longer than the crossing takes at that
+///   angle, `kerf / sin(theta)`. Running along the kerf, or in and out of
+///   it, is refused.
+/// - Its last kerf width (from where it has left the loop's kerf) must lie
+///   outside the lead-in's kerf, and its last kerf width (of a lead-out
+///   that never leaves the loop's kerf: the whole of it) outside the pierce
+///   crater (`crater`: half a kerf and the pierce clearance from the pierce
+///   point).
 ///
-/// Distances are exact on the lines and arcs; `tolerance` is the
-/// operation's.
-pub(crate) fn dogleg_fault(
+/// Distances are exact on the lines and arcs (the band edges are solved in
+/// closed form and each stretch between them decided by the exact distance
+/// of its middle); `tolerance` is the operation's.
+pub(crate) fn lead_out_fault(
     end: P2,
-    out: &Out,
-    l: &Lead,
+    normal: P2,
+    pieces: &[Piece],
     kerf: f64,
     crater: f64,
     lead_in: &OwnLeadIn,
     tolerance: f64,
-) -> Option<DoglegFault> {
-    let angle = l.angle_deg.filter(|_| l.is_dogleg())?;
-    let (d, length) = (out.dir, l.length_mm);
-    let skip = kerf / turn(angle).1;
-    if skip >= length {
+) -> Option<LeadOutFault> {
+    let r = kerf / 2.;
+    let length: f64 = pieces.iter().map(Piece::length).sum();
+    if length <= tolerance {
         return None;
     }
-    let r = kerf / 2.;
-    let at = |s: f64| add(end, d, s);
-    let cross2 = |a: P2, b: P2| a[0] * b[1] - a[1] * b[0];
-    let sub2 = |a: P2, b: P2| [a[0] - b[0], a[1] - b[1]];
-    // Where the lead-out's line is inside the lead-in's kerf, piece by
-    // piece, and where it crosses the lead-in's centre line (with the
-    // lead-in's direction there, and whether that is its straight part).
-    let mut inside: Vec<(f64, f64)> = vec![];
-    let mut crossings: Vec<(f64, P2, bool)> = vec![];
-    if let Some((a, b)) = lead_in.line {
-        let ab = sub2(b, a);
-        let span = ab[0].hypot(ab[1]);
-        if span > 0. {
-            let u = [ab[0] / span, ab[1] / span];
-            let w = sub2(end, a);
-            let along = in_range(
-                w[0] * u[0] + w[1] * u[1],
-                d[0] * u[0] + d[1] * u[1],
-                0.,
-                span,
-            );
-            let side = in_range(cross2(u, w), cross2(u, d), -r, r);
-            inside.extend(meet(along, side));
-            inside.extend(in_disc(end, d, a, r));
-            inside.extend(in_disc(end, d, b, r));
-            let denominator = cross2(d, ab);
-            if denominator.abs() > 1e-12 * span {
-                let s = cross2(w, ab) / -denominator;
-                let t = cross2(w, d) / -denominator;
-                if (0. ..=1.).contains(&t) {
-                    crossings.push((s, u, true));
+    let starts: Vec<f64> = pieces
+        .iter()
+        .scan(0., |s, p| {
+            let here = *s;
+            *s += p.length();
+            Some(here)
+        })
+        .collect();
+    let at = |s: f64| {
+        let k = starts.iter().rposition(|&s0| s0 <= s).unwrap_or(0);
+        pieces[k].at(s - starts[k])
+    };
+    // Where its centre line is first a kerf from the loop's tangent.
+    let off = |p: P2| dot2(sub2(p, end), normal);
+    let level = Shape::Line(add(end, normal, kerf), [normal[1], -normal[0]]);
+    let mut skip = f64::INFINITY;
+    for (piece, &s0) in pieces.iter().zip(&starts) {
+        if off(piece.at(0.)) >= kerf {
+            skip = s0;
+            break;
+        }
+        if let Some(s) = meets(piece, &level).into_iter().reduce(f64::min) {
+            skip = s0 + s;
+            break;
+        }
+    }
+    let edges = lead_in.edges();
+    if skip < length {
+        // Where its centre line is inside the lead-in's kerf, piece by
+        // piece, and where it crosses the lead-in's centre line (and
+        // whether both are straight there, with the lead-out's and the
+        // lead-in's directions).
+        let mut inside: Vec<(f64, f64)> = vec![];
+        let mut crossings: Vec<(f64, Option<(P2, P2)>)> = vec![];
+        for (piece, &s0) in pieces.iter().zip(&starts) {
+            let mut cuts: Vec<f64> = vec![0., piece.length()];
+            for e in &edges {
+                for shape in band(e, r) {
+                    cuts.extend(meets(piece, &shape));
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            for w in cuts.windows(2) {
+                let mid = piece.at((w[0] + w[1]) / 2.);
+                if w[1] > w[0] && edges.iter().any(|e| to_edge(mid, e) < r) {
+                    inside.push((s0 + w[0], s0 + w[1]));
+                }
+            }
+            for e in &edges {
+                match *e {
+                    Edge::Line(a, b) => {
+                        let ab = sub2(b, a);
+                        let span = ab[0].hypot(ab[1]);
+                        let u = [ab[0] / span, ab[1] / span];
+                        for s in meets(piece, &Shape::Line(a, u)) {
+                            let along = dot2(sub2(piece.at(s), a), u);
+                            if (0. ..=span).contains(&along) {
+                                let straight = matches!(piece, Piece::Line { .. });
+                                crossings.push((s0 + s, straight.then_some((piece.tangent(s), u))));
+                            }
+                        }
+                    }
+                    Edge::Arc {
+                        a,
+                        b,
+                        c,
+                        r: radius,
+                        ccw,
+                    } => {
+                        for s in meets(piece, &Shape::Circle(c, radius)) {
+                            if on_arc(a, b, ccw, piece.at(s)) {
+                                crossings.push((s0 + s, None));
+                            }
+                        }
+                    }
                 }
             }
         }
-    }
-    if let Some((a, b, c, ccw)) = lead_in.arc {
-        let radius = (a[0] - c[0]).hypot(a[1] - c[1]);
-        let sign = if ccw { 1. } else { -1. };
-        let (ca, cb, w) = (sub2(a, c), sub2(b, c), sub2(end, c));
-        // The arc's sector (at most a half turn): from `a` round to `b`.
-        let sector = meet(
-            in_range(
-                sign * cross2(ca, w),
-                sign * cross2(ca, d),
-                0.,
-                f64::INFINITY,
-            ),
-            in_range(
-                -sign * cross2(cb, w),
-                -sign * cross2(cb, d),
-                0.,
-                f64::INFINITY,
-            ),
-        );
-        if let Some((o0, o1)) = in_disc(end, d, c, radius + r) {
-            let ring: Vec<(f64, f64)> = match in_disc(end, d, c, radius - r) {
-                Some((i0, i1)) => vec![(o0, i0), (i1, o1)],
-                None => vec![(o0, o1)],
+        // The stretches inside, merged, beyond the loop's kerf.
+        inside.retain(|i| i.1 > skip && i.0 < length);
+        inside.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut merged: Vec<(f64, f64)> = vec![];
+        for (s0, s1) in inside {
+            let (s0, s1) = (s0.max(skip), s1.min(length));
+            match merged.last_mut() {
+                Some(last) if s0 <= last.1 => last.1 = last.1.max(s1),
+                _ => merged.push((s0, s1)),
+            }
+        }
+        for &(s0, s1) in merged.iter().filter(|(s0, s1)| s1 - s0 > tolerance) {
+            // One crossing (the end of the straight part and the start of
+            // the arc are the same place).
+            let mut here: Vec<&(f64, Option<(P2, P2)>)> = crossings
+                .iter()
+                .filter(|c| c.0 >= s0 - tolerance && c.0 <= s1 + tolerance)
+                .collect();
+            here.sort_by(|x, y| x.0.total_cmp(&y.0));
+            here.dedup_by(|x, y| (x.0 - y.0).abs() <= tolerance);
+            let [(s, straight)] = here.as_slice() else {
+                return Some(LeadOutFault::Along {
+                    from: at(s0),
+                    to: at(s1),
+                    inside_mm: s1 - s0,
+                    crossings: here.len(),
+                });
             };
-            for piece in ring {
-                inside.extend(meet(Some(piece), sector));
-            }
-        }
-        inside.extend(in_disc(end, d, a, r));
-        inside.extend(in_disc(end, d, b, r));
-        // Where the line meets the arc's circle, on the arc, not touching.
-        let along = w[0] * d[0] + w[1] * d[1];
-        let disc = along * along - (w[0] * w[0] + w[1] * w[1] - radius * radius);
-        if disc > 1e-12 * radius * radius {
-            for s in [-along - disc.sqrt(), -along + disc.sqrt()] {
-                let q = sub2(at(s), c);
-                if sign * cross2(ca, q) >= 0. && sign * cross2(q, cb) >= 0. {
-                    let n = q[0].hypot(q[1]);
-                    crossings.push((s, [-sign * q[1] / n, sign * q[0] / n], false));
+            if let Some((d, u)) = straight {
+                let sine = cross2(*d, *u).abs();
+                if s1 - s0 > kerf / sine + tolerance {
+                    return Some(LeadOutFault::Long {
+                        at: at(*s),
+                        inside_mm: s1 - s0,
+                        allowed_mm: kerf / sine,
+                        angle_deg: sine.asin().to_degrees(),
+                    });
                 }
             }
         }
     }
-    // The stretches inside, merged, beyond the loop's kerf.
-    inside.retain(|i| i.1 > skip && i.0 < length);
-    inside.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut merged: Vec<(f64, f64)> = vec![];
-    for (s0, s1) in inside {
-        let (s0, s1) = (s0.max(skip), s1.min(length));
-        match merged.last_mut() {
-            Some(last) if s0 <= last.1 => last.1 = last.1.max(s1),
-            _ => merged.push((s0, s1)),
-        }
-    }
-    for &(s0, s1) in merged.iter().filter(|(s0, s1)| s1 - s0 > tolerance) {
-        // One crossing (the end of the straight part and the start of the
-        // arc are the same place).
-        let mut here: Vec<&(f64, P2, bool)> = crossings
+    // The last kerf width: on uncut plate.
+    let from = if skip < length {
+        (length - kerf).max(skip)
+    } else {
+        (length - kerf).max(0.)
+    };
+    let last: Vec<Edge> = pieces
+        .iter()
+        .zip(&starts)
+        .filter_map(|(piece, &s0)| {
+            let (a, b) = ((from - s0).max(0.), piece.length());
+            (b > a).then(|| piece.edge(a, b))
+        })
+        .collect();
+    if skip < length {
+        let to_lead_in = last
             .iter()
-            .filter(|c| c.0 >= s0 - tolerance && c.0 <= s1 + tolerance)
-            .collect();
-        here.sort_by(|x, y| x.0.total_cmp(&y.0));
-        here.dedup_by(|x, y| (x.0 - y.0).abs() <= tolerance);
-        let [(s, u, straight)] = here.as_slice() else {
-            return Some(DoglegFault::Along {
-                from: at(s0),
-                to: at(s1),
-                inside_mm: s1 - s0,
-                crossings: here.len(),
-            });
-        };
-        let sine = cross2(d, *u).abs();
-        if *straight && s1 - s0 > kerf / sine + tolerance {
-            return Some(DoglegFault::Long {
-                at: at(*s),
-                inside_mm: s1 - s0,
-                allowed_mm: kerf / sine,
-                angle_deg: sine.asin().to_degrees(),
+            .flat_map(|x| edges.iter().map(move |e| edge_distance(x, e)))
+            .fold(f64::INFINITY, f64::min);
+        if to_lead_in < r - tolerance {
+            return Some(LeadOutFault::End {
+                what: "lead-in",
+                distance_mm: to_lead_in,
+                needed_mm: r,
             });
         }
-    }
-    // The last kerf width: in uncut skeleton.
-    let (p, q) = (at((length - kerf).max(skip)), out.q);
-    let mut to_lead_in = f64::INFINITY;
-    if let Some((a, b)) = lead_in.line {
-        to_lead_in = to_lead_in.min(segment_segment(p, q, a, b));
-    }
-    if let Some((a, b, c, ccw)) = lead_in.arc {
-        let arc = Edge::Arc {
-            a,
-            b,
-            c,
-            r: (a[0] - c[0]).hypot(a[1] - c[1]),
-            ccw,
-        };
-        to_lead_in = to_lead_in.min(segment_arc(p, q, &arc));
-    }
-    if to_lead_in < r - tolerance {
-        return Some(DoglegFault::End {
-            what: "lead-in",
-            distance_mm: to_lead_in,
-            needed_mm: r,
-        });
     }
     if let Some(pierce) = lead_in.pierce {
-        let distance = point_segment(pierce, p, q);
+        let distance = last
+            .iter()
+            .map(|x| to_edge(pierce, x))
+            .fold(f64::INFINITY, f64::min);
         if distance < crater - tolerance {
-            return Some(DoglegFault::End {
+            return Some(LeadOutFault::End {
                 what: "pierce point",
                 distance_mm: distance,
                 needed_mm: crater,

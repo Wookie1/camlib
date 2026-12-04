@@ -2664,7 +2664,26 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     lead-in's kerf and the pierce crater (half a kerf and
     `pierce_clearance_mm` round the pierce). A dogleg that runs back along the
     lead-in (60 degrees in, 120 out ends on the pierce point) is refused,
-    naming the loop and what to change (#486). An in-line lead-out is the
+    naming the loop and what to change (#486). Every lead-out shape is held
+    to the same rule (#524): a square `Lead.line` back along a square lead-in,
+    a `Lead.arc` half turn mirroring the lead-in's (ending on its pierce
+    point), or a lead-out shortened to fit a small hole whose end lies in the
+    pierce crater is refused, saying how much further it must end. The arc's
+    "kerf has left the loop's" point is where its centre line is a kerf from
+    the loop's tangent; a lead-out that never gets that far is held only to
+    the pierce crater, over its last kerf width. In a hole whose leads the
+    planner fitted to it (shortened to the hole, or pierced at its centre),
+    a lead-out that still cannot end on plate has its straight part
+    shortened (to 3/4, 1/2, 1/4 or 1/10: a part of the lead-out already
+    proven clear) until it does; where none does, the hole is cut without
+    one (Hypertherm FAQ "How can I cut better holes?": "Don't program a
+    lead-out; instead, use an overburn technique ... staying on the hole
+    radius"). Both are reported in `diagnostics`. With cutter compensation,
+    which goes off over the lead-out's straight part, a hole with no such
+    lead-out is refused. A lead-out as declared
+    (an outline, or a hole large enough for its leads) is refused, saying
+    what to change; in a hole, `lead_out=Lead(0, 0)` programs none. An
+    in-line lead-out is the
     in-line overrun along the cut. An in-line lead-in belongs at a corner (below): on a straight edge its pierce would lie on
     the kerf path, against the part, and is refused by the pierce clearance.
   - `Lead.arc(radius_mm, sweep_deg)`: a tangent arc of that sweep, more than 0

@@ -3,23 +3,23 @@
   "operations": {
     "plasma": {
       "air_cut_mm": 0.0,
-      "cut_mm": 757.079,
-      "cycle_seconds_exact_stop": 26.47,
-      "cycle_seconds_tangent": 25.487,
+      "cut_mm": 754.492,
+      "cycle_seconds_exact_stop": 26.304,
+      "cycle_seconds_tangent": 25.371,
       "link_mm": 0.0,
-      "moves": 66,
+      "moves": 64,
       "plunges": 6,
-      "rapid_mm": 397.183,
-      "removed_mm3": 4689.375,
+      "rapid_mm": 395.912,
+      "removed_mm3": 4678.875,
       "retracts": 6
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 26.47,
-    "cycle_seconds_tangent": 25.487,
+    "cycle_seconds_exact_stop": 26.304,
+    "cycle_seconds_tangent": 25.371,
     "material": null,
-    "moves": 66,
+    "moves": 64,
     "post_error": null,
-    "posted_blocks": 270
+    "posted_blocks": 268
   }
 }

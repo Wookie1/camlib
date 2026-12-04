@@ -184,7 +184,9 @@ class LeadShapesTest(unittest.TestCase):
         cases = (
             (camlib.Lead.line(5, 30), camlib.Lead.line(4, 60)),
             (camlib.Lead.line(5, 30), camlib.Lead.line(4, 120)),
-            (camlib.Lead.line(4, 90), camlib.Lead.line(4, 90)),
+            # Square in, 45 out (square both ways runs the lead-out back
+            # along the lead-in: refused since #524).
+            (camlib.Lead.line(4, 90), camlib.Lead.line(4, 45)),
             (camlib.Lead.line_arc(2, 3), camlib.Lead.line(5, 0)),
             (camlib.Lead.arc(6, 45), camlib.Lead.arc(3, 150)),
             (camlib.Lead.line_arc(3, 2, 60), camlib.Lead.arc_line(2, 3, 120)),
@@ -349,7 +351,9 @@ class LeadShapesTest(unittest.TestCase):
                 ),
             ),
         )
-        with make_job(camlib.Lead.line(8, 90)).regenerate() as run:
+        # 60 degrees turns away from the neighbour (90 would run back along
+        # the square lead-in: refused since #524).
+        with make_job(camlib.Lead.line(8, 60)).regenerate() as run:
             list(run)
         with self.assertRaisesRegex(SimulationError, "not clear"):
             with make_job(camlib.Lead.line(8, 120)).regenerate() as run:
@@ -383,6 +387,15 @@ class LeadShapesTest(unittest.TestCase):
             (camlib.Lead.line(6, 0), camlib.Lead.line(6, 0), (70, 40)),
         )
         for i, (lead_in, lead_out, start) in enumerate(cases):
+            if i == 2:
+                from camlib.simulation import SimulationError
+
+                # Square both ways: the lead-out runs back along the
+                # lead-in's open kerf to its pierce point, refused since
+                # #524 (its program is no longer released, so has no hash).
+                with self.assertRaisesRegex(SimulationError, "runs back over the loop's own lead-in"):
+                    list(programs(lead_in, lead_out, start))
+                continue
             for name, lines, _, _ in programs(lead_in, lead_out, start):
                 digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
                 self.assertEqual(digest, expected[(i, name)], (i, name))

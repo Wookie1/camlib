@@ -1482,8 +1482,10 @@ fn each_lead_shape_lies_as_declared_and_in_the_scrap() {
         (json!({"length_mm": 5., "angle_deg": 30.}), json!({"length_mm": 4., "angle_deg": 60.})),
         // A dogleg lead-out at 120 degrees (Hypertherm 807850 r2, p. 3).
         (json!({"length_mm": 5., "angle_deg": 30.}), json!({"length_mm": 4., "angle_deg": 120.})),
-        // Square lines at 90 degrees both ways.
-        (json!({"length_mm": 4., "angle_deg": 90.}), json!({"length_mm": 4., "angle_deg": 90.})),
+        // A square line in, at 45 degrees out. (Square both ways, the
+        // lead-out runs back along the lead-in to its pierce point: refused
+        // since #524, see tests/thermal_dogleg.rs.)
+        (json!({"length_mm": 4., "angle_deg": 90.}), json!({"length_mm": 4., "angle_deg": 45.})),
         // Arcs of 45 and 150 degrees.
         (json!({"radius_mm": 6., "sweep_deg": 45.}), json!({"radius_mm": 3., "sweep_deg": 150.})),
         // Line then arc in, arc then line out.
@@ -1649,13 +1651,14 @@ fn dogleg_lead_out_checks_neighbours_and_refusals() {
     // towards -x, scrap -y): a 90-degree lead-in pierces at (55, 35.245),
     // clear of a neighbour at [58.5, 25, 68, 34]. An 8 mm 120-degree dogleg
     // lead-out runs to (59.0, 32.317) inside that neighbour, while an 8 mm
-    // 90-degree lead-out stays at x = 55 and clears it.
+    // 60-degree lead-out turns away from it and clears it. (A 90-degree one
+    // would run back along the lead-in: refused since #524.)
     let lead_in = json!({"length_mm": 4., "angle_deg": 90.});
     let neighbour = vec![rect(58.5, 25., 68., 34.)];
     assert!(
         shaped(
             lead_in.clone(),
-            json!({"length_mm": 8., "angle_deg": 90.}),
+            json!({"length_mm": 8., "angle_deg": 60.}),
             [55., 40.],
             neighbour.clone(),
             json!({}),
@@ -1693,7 +1696,9 @@ fn dogleg_lead_out_checks_neighbours_and_refusals() {
 fn controller_kerf_lead_arcs_are_cut_in_quarter_turns() {
     use serde_json::json;
     let lead = json!({"length_mm": 3., "radius_mm": 2., "sweep_deg": 150.});
-    let events = shaped(lead.clone(), lead, [55., 40.], vec![], json!({"compensation": "control"})).unwrap();
+    // An 8 mm overcut first: the lead-out, the lead-in's mirror image, would
+    // otherwise end in the lead-in's kerf (refused since #524).
+    let events = shaped(lead.clone(), lead, [55., 40.], vec![], json!({"compensation": "control", "overcut_mm": 8.})).unwrap();
     let (lin, lout) = &leads_by_loop(&events)[0];
     for moves in [lin, lout] {
         let arcs: Vec<f64> = moves.iter().filter_map(|c| match c { Curve::Arc { sweep_rad, .. } => Some(sweep_rad.abs()), _ => None }).collect();

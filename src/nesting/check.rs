@@ -133,7 +133,7 @@ pub(super) fn edges(boundary: &Boundary) -> Result<Vec<Edge>, String> {
 
 /// Whether the point `q` of an arc's circle lies on the arc: an arc of at
 /// most half a turn is the part of its circle on one side of its chord.
-fn on_arc(a: P2, b: P2, ccw: bool, q: P2) -> bool {
+pub(crate) fn on_arc(a: P2, b: P2, ccw: bool, q: P2) -> bool {
     let s = cross(sub(b, a), sub(q, a));
     if ccw { s <= 0. } else { s >= 0. }
 }
@@ -144,7 +144,7 @@ pub(crate) fn point_segment(p: P2, a: P2, b: P2) -> f64 {
     dist(p, [a[0] + t * d[0], a[1] + t * d[1]])
 }
 
-fn point_arc(p: P2, a: P2, b: P2, c: P2, r: f64, ccw: bool) -> f64 {
+pub(crate) fn point_arc(p: P2, a: P2, b: P2, c: P2, r: f64, ccw: bool) -> f64 {
     let v = sub(p, c);
     let n = v[0].hypot(v[1]);
     if n > 0. {
@@ -276,7 +276,7 @@ fn arc_arc(first: &Edge, second: &Edge) -> f64 {
 }
 
 /// The smallest distance between two edges, in closed form.
-pub(super) fn edge_distance(e: &Edge, f: &Edge) -> f64 {
+pub(crate) fn edge_distance(e: &Edge, f: &Edge) -> f64 {
     match (e, f) {
         (Edge::Line(a, b), Edge::Line(c, d)) => segment_segment(*a, *b, *c, *d),
         (Edge::Line(a, b), arc @ Edge::Arc { .. }) | (arc @ Edge::Arc { .. }, Edge::Line(a, b)) => {

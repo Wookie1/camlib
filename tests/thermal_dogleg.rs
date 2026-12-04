@@ -4,7 +4,9 @@
 //! lead-in's kerf, and ends in skeleton. One that ran back along the
 //! lead-in's open kerf to the pierce point was released; it is refused by
 //! name. Doglegs that cross the lead-in and end in skeleton are released,
-//! and their ends measured here from the planned moves alone.
+//! and their ends measured here from the planned moves alone. Issue #524:
+//! every other lead-out shape (square lines, arcs, a lead shortened to fit
+//! a hole) is held to the same rule.
 use camlib::{
     motion::*,
     planar::{Boundary, Component, PlanarRegion},
@@ -297,12 +299,134 @@ fn a_dogleg_that_crosses_its_lead_in_into_the_skeleton_is_released() {
 }
 
 #[test]
-fn leads_that_are_not_doglegs_are_not_held_to_it() {
-    // A square lead-out beside a square lead-in shares its line (not a
-    // dogleg: #486 is about doglegs; the shapes as before).
-    let events = run(operation(json!({"lead_in": line(4., 90.), "lead_out": line(2., 90.)}))).unwrap();
-    let cut = loops(&events);
-    assert_eq!(cut.len(), 1);
-    let (a, b) = (&cut[0].lead_in[0], &cut[0].lead_out[0]);
-    assert!(dist([a.end()[0], a.end()[1]], [b.start()[0], b.start()[1]]) < 1e-9);
+fn a_square_lead_out_along_a_square_lead_in_is_refused() {
+    // #524: before it, leads that were not doglegs were not held to #486's
+    // rule, and this pair was released with the lead-out running back along
+    // the lead-in's open kerf (they share one line). Now every lead-out
+    // shape is: it runs along the lead-in's kerf, crossing nothing.
+    let error = run(operation(json!({"lead_in": line(4., 90.), "lead_out": line(2., 90.)})))
+        .err()
+        .unwrap();
+    assert!(error.starts_with("thermal cut profile: part 0 outline: the lead-out (Lead.line 2 mm at 90 degrees)"), "{error}");
+    assert!(error.contains("inside the lead-in's kerf without crossing it"), "{error}");
+    // Longer, out past the pierce point into the skeleton: still along the
+    // open kerf first.
+    let error = run(operation(json!({"lead_in": line(4., 90.), "lead_out": line(8., 90.)})))
+        .err()
+        .unwrap();
+    assert!(error.contains("inside the lead-in's kerf without crossing it"), "{error}");
+}
+
+fn circle(c: [f64; 2], r: f64) -> Boundary {
+    Boundary {
+        vertices: vec![[c[0] + r, c[1], 1.], [c[0] - r, c[1], 1.]],
+    }
+}
+
+/// The plate with round holes of the given radii along y = 60.
+fn plate_with_holes(radii: &[f64]) -> PlanarRegion {
+    let mut region = plate();
+    region.components[0].holes = radii
+        .iter()
+        .enumerate()
+        .map(|(k, r)| circle([40. + 20. * k as f64, 60.], *r))
+        .collect();
+    region
+}
+
+fn arc(radius: f64, sweep: f64) -> serde_json::Value {
+    json!({"length_mm": 0., "radius_mm": radius, "sweep_deg": sweep})
+}
+
+#[test]
+fn every_lead_out_shape_that_ends_on_its_own_lead_in_or_pierce_is_refused() {
+    // #524's cases (adversarial sheet cases 15a, 15d, 15i) on the plate's
+    // outline, the leads as declared: a lead-out of the lead-in's shape,
+    // mirrored, runs back over the lead-in or ends by its pierce point.
+    for (case, lead_in, lead_out) in [
+        ("15a", line(4., 90.), line(2., 90.)),
+        ("15d", arc(3., 180.), arc(2., 180.)),
+        ("15i", arc(6., 180.), arc(6., 180.)),
+    ] {
+        let error = run(operation(json!({"lead_in": lead_in, "lead_out": lead_out})))
+            .err()
+            .unwrap_or_else(|| panic!("{case}: released"));
+        assert!(error.starts_with("thermal cut profile: part 0 outline: the lead-out ("), "{case}: {error}");
+        assert!(error.contains("runs back over the loop's own lead-in"), "{case}: {error}");
+        assert!(error.contains("so that the lead-out ends on uncut plate"), "{case}: {error}");
+    }
+    // 15d: the 2 mm half turn ends 2 mm beyond the lead-in's centre, on
+    // the line to its pierce point, 4 mm out: 2 mm from the pierce point,
+    // inside its crater (half a kerf and the pierce clearance, one kerf by
+    // default: 2.1 mm). The refusal says how much further it must end.
+    let error = run(operation(json!({"lead_in": arc(3., 180.), "lead_out": arc(2., 180.)})))
+        .err()
+        .unwrap();
+    assert!(error.contains("the lead-out (Lead.arc of radius 2 mm through 180 degrees)"), "{error}");
+    assert!(error.contains("ends 2.000 mm from this loop's pierce point, inside the pierce crater"), "{error}");
+    assert!(error.contains("2.100 mm or more from it") && error.contains("0.100 mm further"), "{error}");
+}
+
+#[test]
+fn a_lead_out_fitted_to_a_small_hole_that_cannot_end_on_plate_is_left_out() {
+    // #524, adversarial case 03c: holes of 3 and 4 mm with a 0.5 mm pierce
+    // clearance. The leads are shortened to fit each hole (the 3 mm one is
+    // pierced at its centre), and both lead-outs would end within half a
+    // kerf and the clearance (1.2 mm) of the pierce point. Released before
+    // #524 so; now each hole is cut without a lead-out (Hypertherm: no
+    // lead-out in holes), or with its straight part shortened until it
+    // does, both reported; the outline keeps its own.
+    let parts = plate_with_holes(&[1.5, 2.]);
+    let cancel = AtomicBool::new(false);
+    let op = operation(json!({"parts": parts.clone(), "pierce_clearance_mm": 0.5}));
+    let plan = ThermalCutPlan::prepare(op.clone(), &torch(), &spec(), [0., 0., 40.], 1, &cancel).unwrap();
+    let diagnostics = &plan.report().diagnostics;
+    let fitted = diagnostics
+        .iter()
+        .filter(|d| d.contains("cut without a lead-out") || d.contains("lead-out's straight part shortened"))
+        .count();
+    assert_eq!(fitted, 2, "{diagnostics:?}");
+    // The 3 mm hole, pierced at its centre: no lead-out ends on plate there.
+    assert!(diagnostics.iter().any(|d| d.contains("hole Some(0): cut without a lead-out")), "{diagnostics:?}");
+    let cut = loops(&run(op).unwrap());
+    assert_eq!(cut.len(), 3);
+    let without = diagnostics.iter().filter(|d| d.contains("cut without a lead-out")).count();
+    assert_eq!(cut.iter().filter(|l| l.lead_out.is_empty()).count(), without);
+    // Measured from the moves alone: a lead-out left in a hole ends out of
+    // the pierce crater (half a kerf and the 0.5 mm clearance).
+    let step = 0.0005;
+    for l in cut.iter().filter(|l| !l.lead_out.is_empty()) {
+        let (_, to_pierce, _) = end_reach(l, step);
+        assert!(to_pierce - step / 2. >= KERF / 2. + 0.5, "{to_pierce}");
+    }
+    assert!(!cut[2].lead_out.is_empty());
+    // With cutter compensation the lead-out is where it goes off: refused.
+    let error = run(operation(json!({
+        "parts": parts, "pierce_clearance_mm": 0.5, "compensation": "wear"
+    })))
+    .err()
+    .unwrap();
+    assert!(error.contains("part 0 hole ") && error.contains(": the lead-out (Lead("), "{error}");
+    assert!(error.contains("program no lead-out (lead_out=Lead(0, 0))"), "{error}");
+}
+
+#[test]
+fn lead_outs_of_every_shape_that_end_on_uncut_plate_are_released() {
+    // Measured from the planned moves alone: the lead-out's last kerf width
+    // is off the lead-in's kerf, the loop's and the pierce crater.
+    for (case, lead_in, lead_out) in [
+        ("plain", json!({"length_mm": 2., "radius_mm": 2.}), json!({"length_mm": 1., "radius_mm": 1.})),
+        ("quarter arcs", arc(3., 90.), arc(3., 90.)),
+        ("line and arc", json!({"length_mm": 2., "radius_mm": 3., "sweep_deg": 45.}), json!({"length_mm": 2., "radius_mm": 3., "sweep_deg": 45.})),
+        ("square lines apart", line(4., 90.), line(4., 45.)),
+    ] {
+        let events = run(operation(json!({"lead_in": lead_in, "lead_out": lead_out})))
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        let cut = loops(&events);
+        assert_eq!(cut.len(), 1, "{case}");
+        let step = 0.01;
+        let (to_lead_in, to_pierce, _) = end_reach(&cut[0], step);
+        assert!(to_lead_in - step / 2. >= KERF / 2., "{case}: {to_lead_in}");
+        assert!(to_pierce - step / 2. >= KERF / 2. + KERF, "{case}: {to_pierce}");
+    }
 }

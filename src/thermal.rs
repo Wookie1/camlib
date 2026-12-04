@@ -1549,7 +1549,13 @@ impl ThermalCutPlan {
                 radius_mm: l.radius_mm.min(limit),
                 ..l
             };
-            let (mut lin, lout) = (lead(op.lead_in), lead(op.lead_out));
+            let (mut lin, mut lout) = (lead(op.lead_in), lead(op.lead_out));
+            // Whether the leads were fitted to a hole here (shortened, or
+            // the pierce moved to its centre below), not as declared.
+            let mut fitted = lin.length_mm < op.lead_in.length_mm
+                || lin.radius_mm < op.lead_in.radius_mm
+                || lout.length_mm < op.lead_out.length_mm
+                || lout.radius_mm < op.lead_out.radius_mm;
             if lin.length_mm < op.lead_in.length_mm || lin.radius_mm < op.lead_in.radius_mm {
                 diagnostics.push(format!(
                     "part {} hole {:?}: leads shortened to fit the hole",
@@ -2136,6 +2142,7 @@ impl ThermalCutPlan {
                     lp.part, lp.hole, l.length_mm, l.radius_mm
                 ));
                 lin = l;
+                fitted = true;
                 (center, a, pierce) = geometry(l);
             }
             // Chain cutting: straight through the scrap from where the last
@@ -2454,88 +2461,184 @@ impl ThermalCutPlan {
             // Lead-out: the tangent arc, then straight into the scrap.
             let (e, te) = end;
             let ne = scrap(te);
-            let out = leads::lead_out(e, te, ne, &lout);
-            let (c_out, b) = (out.center, out.b);
-            let q = beside(out.q, out.dir);
-            // A dogleg lead-out turns back towards the lead-in: it may cross
-            // the same loop's lead-in kerf, but not run along it, and must end
-            // in uncut skeleton, off the lead-in's kerf and the pierce crater
-            // (#486, `thermal/leads.rs`). Nothing else changes, so a cut
-            // without a dogleg is planned as before.
-            if lout.is_dogleg() {
-                let own = leads::OwnLeadIn {
-                    pierce: (!edge_start && !linked).then_some(pierce),
-                    line: (lin.length_mm > 0.).then_some((pierce, a)),
-                    arc: (lin.radius_mm > 0.).then_some((
-                        a,
-                        start,
-                        center,
-                        side * lin.sweep_rad() > 0.,
-                    )),
-                };
-                if let Some(fault) = leads::dogleg_fault(
+            // A lead-out of any shape may cross the same loop's lead-in kerf
+            // (a dogleg turns back across it), but not run along it, and
+            // must end on uncut plate, off the lead-in's kerf and the pierce
+            // crater (#486, #524, `thermal/leads.rs`).
+            let own = leads::OwnLeadIn {
+                pierce: (!edge_start && !linked).then_some(pierce),
+                line: (lin.length_mm > 0.).then_some((pierce, a)),
+                arc: (lin.radius_mm > 0.).then_some((
+                    a,
+                    start,
+                    center,
+                    side * lin.sweep_rad() > 0.,
+                )),
+            };
+            let fault_of = |l: &Lead| {
+                let out = leads::lead_out(e, te, ne, l);
+                let mut pieces: Vec<leads::Piece> = vec![];
+                if l.radius_mm > 0. {
+                    pieces.push(leads::Piece::Arc {
+                        c: out.center,
+                        r: l.radius_mm,
+                        from: (e[1] - out.center[1]).atan2(e[0] - out.center[0]),
+                        ccw: side * l.sweep_rad() > 0.,
+                        sweep: l.sweep_rad(),
+                    });
+                }
+                if l.length_mm > 0. {
+                    pieces.push(leads::Piece::Line {
+                        a: out.b,
+                        d: out.dir,
+                        length: l.length_mm,
+                    });
+                }
+                if pieces.is_empty() {
+                    return None;
+                }
+                leads::lead_out_fault(
                     e,
-                    &out,
-                    &lout,
+                    ne,
+                    &pieces,
                     kerf,
                     kerf / 2. + pierce_clearance,
                     &own,
                     op.tolerance_mm,
-                ) {
-                    use leads::DoglegFault;
-                    let found = match fault {
-                        DoglegFault::Along {
-                            from,
-                            to,
-                            inside_mm,
-                            crossings,
-                        } => format!(
-                            "from ({:.3}, {:.3}) to ({:.3}, {:.3}) it runs {inside_mm:.3} mm inside the lead-in's kerf {}, over the open kerf instead of across it",
-                            from[0],
-                            from[1],
-                            to[0],
-                            to[1],
-                            if crossings == 0 {
-                                "without crossing it".to_string()
-                            } else {
-                                format!("crossing its centre line {crossings} times")
-                            }
-                        ),
-                        DoglegFault::Long {
-                            at,
-                            inside_mm,
-                            allowed_mm,
-                            angle_deg,
-                        } => format!(
-                            "it crosses the lead-in at ({:.3}, {:.3}) at {angle_deg:.1} degrees but stays {inside_mm:.3} mm inside its kerf, more than the {allowed_mm:.3} mm the crossing takes",
-                            at[0], at[1]
-                        ),
-                        DoglegFault::End {
-                            what,
-                            distance_mm,
-                            needed_mm,
-                        } => format!(
-                            "its last kerf width ends {distance_mm:.3} mm from this loop's {what}, inside {} (it must end {needed_mm:.3} mm or more from it, in uncut skeleton)",
-                            if what == "pierce point" {
-                                "the pierce crater (half a kerf and pierce_clearance_mm)"
-                            } else {
-                                "the lead-in's kerf"
-                            }
-                        ),
+                )
+            };
+            if let Some(fault) = fault_of(&lout) {
+                use leads::LeadOutFault;
+                let found = match fault {
+                    LeadOutFault::Along {
+                        from,
+                        to,
+                        inside_mm,
+                        crossings,
+                    } => format!(
+                        "from ({:.3}, {:.3}) to ({:.3}, {:.3}) it runs {inside_mm:.3} mm inside the lead-in's kerf {}, over the open kerf instead of across it",
+                        from[0],
+                        from[1],
+                        to[0],
+                        to[1],
+                        if crossings == 0 {
+                            "without crossing it".to_string()
+                        } else {
+                            format!("crossing its centre line {crossings} times")
+                        }
+                    ),
+                    LeadOutFault::Long {
+                        at,
+                        inside_mm,
+                        allowed_mm,
+                        angle_deg,
+                    } => format!(
+                        "it crosses the lead-in at ({:.3}, {:.3}) at {angle_deg:.1} degrees but stays {inside_mm:.3} mm inside its kerf, more than the {allowed_mm:.3} mm the crossing takes",
+                        at[0], at[1]
+                    ),
+                    LeadOutFault::End {
+                        what,
+                        distance_mm,
+                        needed_mm,
+                    } => format!(
+                        "its last kerf width ends {distance_mm:.3} mm from this loop's {what}, inside {} (it must end {needed_mm:.3} mm or more from it, in uncut skeleton: {:.3} mm further)",
+                        if what == "pierce point" {
+                            "the pierce crater (half a kerf and pierce_clearance_mm)"
+                        } else {
+                            "the lead-in's kerf"
+                        },
+                        needed_mm - distance_mm
+                    ),
+                };
+                // Lengths as the lead was cut (shortened in a hole), to
+                // the micrometre.
+                let mm = |v: f64| {
+                    let text = format!("{v:.3}");
+                    text.trim_end_matches('0').trim_end_matches('.').to_string()
+                };
+                let (length, radius) = (mm(lout.length_mm), mm(lout.radius_mm));
+                let sweep = mm(lout.sweep_deg.unwrap_or(90.));
+                let shape = if let Some(angle) = lout.angle_deg {
+                    format!("Lead.line {length} mm at {} degrees", mm(angle))
+                } else if lout.plain() {
+                    format!(
+                        "Lead({length}, {radius}): a quarter-turn arc of radius {radius} mm, then {length} mm straight"
+                    )
+                } else if lout.length_mm > 0. {
+                    format!(
+                        "Lead.arc_line: an arc of radius {radius} mm through {sweep} degrees, then {length} mm straight"
+                    )
+                } else {
+                    format!("Lead.arc of radius {radius} mm through {sweep} degrees")
+                };
+                let change = if lout.is_dogleg() {
+                    "change the lead-out's angle_deg or length_mm, or the lead-in's angle so that the lead-out crosses it into the skeleton".to_string()
+                } else {
+                    format!(
+                        "change the lead-out's length, radius, sweep or angle, or the lead-in, so that the lead-out ends on uncut plate{}",
+                        if lp.hole.is_some() {
+                            "; in a hole too small for both, program no lead-out (lead_out=Lead(0, 0)) and use overcut_mm instead (Hypertherm FAQ \"How can I cut better holes?\": \"Don't program a lead-out; instead, use an overburn technique\")"
+                        } else {
+                            ""
+                        }
+                    )
+                };
+                // A lead-out the planner fitted to a hole (shortened to it,
+                // or with the pierce moved to its centre) that still cannot
+                // end on plate there is fitted further: its straight part
+                // shortened (a part of the lead-out already proven clear of
+                // the parts and on the sheet) until it ends on plate, or,
+                // where none does, the hole is cut without a lead-out, the
+                // practice for holes (Hypertherm FAQ "How can I cut better
+                // holes?": "Don't program a lead-out; instead, use an
+                // overburn technique ... staying on the hole radius"). Both
+                // are reported. Cutter compensation goes off over the
+                // lead-out's straight part, so with it the lead-out keeps
+                // one, or the cut is refused.
+                let hole_fit = fitted && lp.hole.is_some();
+                let shorter = [0.75, 0.5, 0.25, 0.1]
+                    .into_iter()
+                    .map(|k| Lead {
+                        length_mm: lout.length_mm * k,
+                        ..lout
+                    })
+                    .filter(|l| hole_fit && l.length_mm > guard)
+                    .find(|l| fault_of(l).is_none());
+                if let Some(l) = shorter {
+                    diagnostics.push(format!(
+                        "part {} hole {:?}: lead-out's straight part shortened to {:.3} mm to end on uncut plate: as fitted to the hole ({shape}) {found}",
+                        lp.part, lp.hole, l.length_mm
+                    ));
+                    lout = l;
+                } else if hole_fit && op.compensation == Compensation::Computer {
+                    diagnostics.push(format!(
+                        "part {} hole {:?}: cut without a lead-out: the lead-out fitted to the hole ({shape}) would not end on uncut plate: {found} (Hypertherm: no lead-out in holes)",
+                        lp.part, lp.hole
+                    ));
+                    lout = Lead {
+                        length_mm: 0.,
+                        radius_mm: 0.,
+                        sweep_deg: None,
+                        angle_deg: None,
                     };
+                } else {
+                    let out = leads::lead_out(e, te, ne, &lout);
+                    let end_at = if lout.length_mm > 0. { out.q } else { out.b };
                     return Err(format!(
-                        "thermal cut {}: {}: the dogleg lead-out (Lead.line {} mm at {} degrees) from ({:.3}, {:.3}) to ({:.3}, {:.3}) runs back over the loop's own lead-in: {found}; a dogleg turns into the skeleton and ends there, crossing the lead-in's kerf at most once (Hypertherm, Thick metal cutting techniques, white paper 807850 r2, pp. 3-6): change the lead-out's angle_deg or length_mm, or the lead-in's angle so that the lead-out crosses it into the skeleton",
+                        "thermal cut {}: {}: the {}lead-out ({shape}) from ({:.3}, {:.3}) to ({:.3}, {:.3}) runs back over the loop's own lead-in: {found}; a lead-out ends on uncut plate, crossing the lead-in's kerf at most once, as a dogleg turns into the skeleton and ends there (Hypertherm, Thick metal cutting techniques, white paper 807850 r2, pp. 3-6): {change}",
                         op.id,
                         loop_name(lp),
-                        lout.length_mm,
-                        lout.angle_deg.unwrap_or_default(),
+                        if lout.is_dogleg() { "dogleg " } else { "" },
                         e[0],
                         e[1],
-                        out.q[0],
-                        out.q[1],
+                        end_at[0],
+                        end_at[1],
                     ));
                 }
             }
+            let out = leads::lead_out(e, te, ne, &lout);
+            let (c_out, b) = (out.center, out.b);
+            let q = beside(out.q, out.dir);
             if lout.radius_mm > 0. {
                 for arc in lead_arcs(e, b, c_out, side * lout.sweep_rad(), z_cut, control) {
                     cuts.push((arc, MoveKind::Lead));
