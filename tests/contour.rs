@@ -669,3 +669,82 @@ fn tabs_at_positions_refuse_what_cannot_be_placed() {
     both.count = Some(4);
     assert!(refused(both, Boundaries::Outer).contains("applies only to positions_mm"));
 }
+
+fn square(x0: f64, y0: f64, x1: f64, y1: f64) -> Boundary {
+    Boundary {
+        vertices: vec![[x0, y0, 0.], [x1, y0, 0.], [x1, y1, 0.], [x0, y1, 0.]],
+    }
+}
+fn region_of(components: Vec<Component>) -> PlanarRegion {
+    PlanarRegion {
+        version: 1,
+        units: "mm".into(),
+        name: "part".into(),
+        boundary_error_mm: 0.,
+        components,
+        source: serde_json::Value::Null,
+    }
+}
+/// #521: a 10 mm island (X15..25, Y15..25) in a pocket whose walls stand
+/// `gap` mm from it all round, contoured with the fixture's 4 mm cutter
+/// (the island alone in `region`), the pocket's walls declared in
+/// `protect`.
+fn island_in_pocket(gap: f64) -> ContourOperation {
+    let mut op = operation();
+    op.boundaries = Boundaries::Outer;
+    op.region = region_of(vec![Component {
+        outer: square(15., 15., 25., 25.),
+        holes: vec![],
+    }]);
+    op.protect = Some(region_of(vec![Component {
+        outer: square(0., 0., 40., 40.),
+        holes: vec![square(15. - gap, 15. - gap, 25. + gap, 25. + gap)],
+    }]));
+    op
+}
+
+#[test]
+fn a_contour_whose_cutter_reaches_into_protected_walls_is_refused_before_any_move() {
+    // Without `protect` the 3 mm gap is planned: the walls are stock like
+    // the gap, the contour's to cut (the band is 4.005 mm wide: the cutter
+    // and the 0.005 mm safety margin).
+    let mut op = island_in_pocket(3.);
+    op.protect = None;
+    plan(op).unwrap();
+    // With them declared: refused, naming the loop, the point and the
+    // depth. The path runs 2.005 mm from the island, its far side 4.005 mm:
+    // 1.005 mm into the walls, exactly (the closed-form distance from the
+    // path's lines and arcs to the walls).
+    let error = plan(island_in_pocket(3.)).err().unwrap();
+    assert!(
+        error.starts_with("contour profile, loop 0: the cutter would cut 1.005 mm into the protected material (protect) at X"),
+        "{error}"
+    );
+    assert!(error.contains("use a cutter smaller than 2.995 mm in diameter"), "{error}");
+}
+
+#[test]
+fn a_contour_clear_of_its_protected_walls_is_planned_and_stays_out_of_them() {
+    // A 5 mm gap: the band (4.005 mm) fits. Every fed move keeps the
+    // cutter out of the walls, checked here from the moves alone: the
+    // axis at least the cutter's radius from the walls' inner square
+    // (X10..30, Y10..30), sampled with the distance travelled between
+    // samples as margin.
+    let (moves, _, _) = run(plan(island_in_pocket(5.)).unwrap());
+    let mut least = f64::INFINITY;
+    for m in moves.iter().filter(|m| !m.kind.is_rapid()) {
+        let curve = m.curve.prepare(1e-6).unwrap();
+        let (a, b) = (m.curve.start(), m.curve.end());
+        let length = match m.curve {
+            Curve::Arc { center, sweep_rad, .. } => (a[0] - center[0]).hypot(a[1] - center[1]) * sweep_rad.abs(),
+            _ => (b[0] - a[0]).hypot(b[1] - a[1]),
+        };
+        for k in 0..=1024 {
+            let p = curve.position(k as f64 / 1024.).unwrap();
+            // Distance to the walls from inside their square.
+            let d = (p[0] - 10.).min(30. - p[0]).min(p[1] - 10.).min(30. - p[1]);
+            least = least.min(d - length / 2048.);
+        }
+    }
+    assert!(least >= 2., "{least}");
+}

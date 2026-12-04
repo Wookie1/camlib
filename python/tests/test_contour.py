@@ -132,6 +132,34 @@ class ContourTest(unittest.TestCase):
             self.assertEqual(sim.state.completed, 0)
             self.assertFalse(sim.state.finished)
 
+    def test_protected_walls_beside_the_band_are_refused_before_the_first_motion(self):
+        # #521: the annulus's outer band (radius 8 to 12.005 with the 4 mm
+        # cutter) beside a wall declared to stand from radius 11: 1.005 mm
+        # into it. From radius 12.5 the band fits and the job runs.
+        from camlib.planar import Boundary, Component, PlanarRegion
+
+        def wall(radius):
+            return PlanarRegion(
+                "wall",
+                (
+                    Component(
+                        Boundary.polygon(((0, 0), (40, 0), (40, 40), (0, 40))), (Boundary.circle((20, 20), radius),)
+                    ),
+                ),
+            )
+
+        config = example().contour_job()
+        op = config["operations"][0]
+        config["operations"] = (replace(op, boundaries="outer", protect=wall(11)),)
+        with Simulation(**config) as sim:
+            with self.assertRaisesRegex(SimulationError, "would cut 1.005 mm into the protected material"):
+                list(sim.run_operations())
+            self.assertEqual(sim.state.completed, 0)
+        config["operations"] = (replace(op, boundaries="outer", protect=wall(12.5)),)
+        with Simulation(**config) as sim:
+            list(sim.run_operations())
+            self.assertTrue(sim.state.finished)
+
     def test_facing_and_contour_share_stock_and_ordinary_python_tool_setup(self):
         config = example().contour_job()
         profile = replace(config["operations"][0], tool_number=2, length_register=2)

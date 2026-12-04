@@ -1436,6 +1436,11 @@ class Contour:
     # None: a pass per level, plunging at its start. RampEntry(angle_deg):
     # each loop is one continuous descent around it, then a flat lap at depth.
     entry: object | None = None
+    # Material beside the contour that must stand but is not contoured (a
+    # neighbouring pocket's walls, other islands, the part's section at the
+    # floor), as a PlanarRegion standing over the stock's height. A path
+    # whose cutter would reach into it is refused before any move.
+    protect: object | None = None
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
@@ -1451,6 +1456,9 @@ class Contour:
         tabs = result.pop("tabs")
         if tabs is not None:
             result["tabs"] = tabs.to_dict() if hasattr(tabs, "to_dict") else dict(tabs)
+        protect = result.pop("protect")
+        if protect is not None:
+            result["protect"] = protect.to_dict() if hasattr(protect, "to_dict") else protect
         for key in ('retract_z_mm', 'feed_z_mm'):
             if result[key] is None:
                 result.pop(key)

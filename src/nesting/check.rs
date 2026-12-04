@@ -91,7 +91,7 @@ fn dist(a: P2, b: P2) -> f64 {
 }
 
 /// The edges of a closed boundary (bulge = tan(sweep / 4), at most 1).
-pub(super) fn edges(boundary: &Boundary) -> Result<Vec<Edge>, String> {
+pub(crate) fn edges(boundary: &Boundary) -> Result<Vec<Edge>, String> {
     let v = &boundary.vertices;
     if v.len() < 2 {
         return Err("a boundary needs at least two vertices".into());

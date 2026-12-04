@@ -67,6 +67,16 @@ pub struct ContourOperation {
     /// fit a helix in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<crate::entry::PocketEntry>,
+    /// Material beside the contour that must stand but is not contoured
+    /// (#521): a neighbouring pocket's walls, other islands, or the part's
+    /// whole section at the floor. It is taken to stand over the stock's
+    /// whole height. Every path and lead is held off it by the same
+    /// continuous protected-part admission as `region`, and a contour whose
+    /// cutter would reach into it is refused before any move, naming the
+    /// loop, the point and how deep. None: only `region` is protected (the
+    /// stock beside the band is the contour's to cut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect: Option<PlanarRegion>,
 }
 /// Holding tabs: `count` per loop (or one per `spacing_mm` of loop length),
 /// or one at each of `positions_mm`; `width_mm` wide along the part edge,
@@ -412,8 +422,42 @@ impl ContourPlan {
                 ..Default::default()
             },
         )?;
+        // The material declared to stand beside it (#521): the same
+        // continuous admission, over the stock's height.
+        let protect = match &op.protect {
+            None => None,
+            Some(region) => {
+                let prepared = region
+                    .prepare(options)
+                    .map_err(|e| format!("contour {}: protect: {e}", op.id))?;
+                let edges = prepared
+                    .definition()
+                    .components
+                    .iter()
+                    .flat_map(|c| std::iter::once(&c.outer).chain(&c.holes))
+                    .map(crate::nesting::check::edges)
+                    .collect::<Result<Vec<_>, String>>()
+                    .map_err(|e| format!("contour {}: protect: {e}", op.id))?
+                    .concat();
+                let scenes = verification::ComponentScenes::new(
+                    "contour-protect",
+                    &op.id,
+                    "protected-material",
+                    prepared.definition(),
+                    [spec.min_mm[2], spec.max_mm[2]],
+                    verification::Options {
+                        tolerance_mm: op.tolerance_mm,
+                        spatial_resolution_mm: (op.boundary_tolerance_mm / 16.)
+                            .max(op.tolerance_mm),
+                        ..Default::default()
+                    },
+                )?;
+                Some((scenes, prepared, edges))
+            }
+        };
         let mut nodes = 0;
         let mut tests = 0;
+        // The first check a move fails, and whether it is `protect`'s.
         let mut verify = |curve: Curve| {
             let motion = Motion {
                 id: first_id,
@@ -426,7 +470,16 @@ impl ContourPlan {
             let checked = scene.verify_motion(&tool, &motion, cancel)?;
             nodes += checked.nodes;
             tests += checked.boundary_tests;
-            Ok::<_, String>(checked.unclear)
+            if let Some(report) = checked.unclear {
+                return Ok::<_, String>(Some((report, false)));
+            }
+            if let Some((scenes, _, _)) = &protect {
+                let checked = scenes.verify_motion(&tool, &motion, cancel)?;
+                nodes += checked.nodes;
+                tests += checked.boundary_tests;
+                return Ok(checked.unclear.map(|r| (r, true)));
+            }
+            Ok(None)
         };
         for (index, ring) in loops.iter().enumerate() {
             let start = ring[0].curve(target).start();
@@ -454,7 +507,7 @@ impl ContourPlan {
                 if matches!(curve,Curve::Line{start,end} if start==end) {
                     continue;
                 }
-                let Some(check) = verify(curve)? else {
+                let Some((check, protected)) = verify(curve.clone())? else {
                     continue;
                 };
                 // Said in the job's words (#496): which move of which loop,
@@ -474,6 +527,21 @@ impl ContourPlan {
                 } else {
                     "is not shown clear of the part"
                 };
+                if protected && which.is_none() {
+                    let (_, region, edges) = protect.as_ref().unwrap();
+                    return Err(protect_refusal(
+                        &op.id,
+                        index,
+                        &curve,
+                        &loops,
+                        target,
+                        cutter.diameter_mm,
+                        region,
+                        edges,
+                        check.status == verification::Status::Violation,
+                        &at,
+                    ));
+                }
                 let Some(out) = which else {
                     return Err(format!(
                         "contour {}, loop {index}: the cutter {verdict}{at} on the contour path itself (protected-part continuous admission): the path does not fit this cutter there; use a smaller cutter or a smaller radial allowance, or correct the region",
@@ -504,6 +572,13 @@ impl ContourPlan {
                     format!(
                         "no straight lead fits here: set {field} to 0 (the cut then starts on the wall)"
                     )
+                };
+                let verdict = match (protected, check.status == verification::Status::Violation) {
+                    (false, _) => verdict.to_string(),
+                    (true, true) => "would cut into the protected material (protect)".to_string(),
+                    (true, false) => {
+                        "cannot be proven clear of the protected material (protect)".to_string()
+                    }
                 };
                 return Err(format!(
                     "contour {}, loop {index}: the {name}, a straight line of {length} mm tangent to the path where it {place}, {verdict}{at} (protected-part continuous admission). A straight lead leaves a wall that curves towards the cutter (a round bore, a rounded corner, a notch) at once: {fix}; or use a smaller cutter",
@@ -722,5 +797,131 @@ impl ContourPlan {
         self.report.cut_edges_emitted = self.motion.cuts;
         self.report.loops_completed = self.motion.closed_loops;
         Ok(motion)
+    }
+}
+
+/// A move's path in plan, as exact lines and arcs (arcs in pieces of at
+/// most a quarter turn).
+fn plan_edges(curve: &Curve) -> Vec<crate::nesting::check::Edge> {
+    use crate::nesting::check::Edge;
+    match *curve {
+        Curve::Line { start, end } => vec![Edge::Line([start[0], start[1]], [end[0], end[1]])],
+        Curve::Arc {
+            start,
+            center,
+            sweep_rad,
+            ..
+        }
+        | Curve::Helix {
+            start,
+            center,
+            sweep_rad,
+            ..
+        } => {
+            let pieces = (sweep_rad.abs() / std::f64::consts::FRAC_PI_2)
+                .ceil()
+                .max(1.) as usize;
+            let u = [start[0] - center[0], start[1] - center[1]];
+            let r = u[0].hypot(u[1]);
+            let at = |k: usize| {
+                let (s, c) = (sweep_rad * k as f64 / pieces as f64).sin_cos();
+                [
+                    center[0] + c * u[0] - s * u[1],
+                    center[1] + s * u[0] + c * u[1],
+                ]
+            };
+            (0..pieces)
+                .map(|k| Edge::Arc {
+                    a: at(k),
+                    b: at(k + 1),
+                    c: [center[0], center[1]],
+                    r,
+                    ccw: sweep_rad > 0.,
+                })
+                .collect()
+        }
+    }
+}
+
+/// How far a cutter of `radius` on `curve` reaches into the protected
+/// material (`edges` its boundary, `region` to tell inside from out): its
+/// radius less the least distance from its axis to that boundary, exact on
+/// lines and arcs. None where the axis itself touches or runs inside it.
+fn reach_into(
+    curve: &Curve,
+    radius: f64,
+    region: &crate::planar::PreparedRegion,
+    edges: &[crate::nesting::check::Edge],
+) -> Option<f64> {
+    let path = plan_edges(curve);
+    let least = path
+        .iter()
+        .flat_map(|p| {
+            edges
+                .iter()
+                .map(move |e| crate::nesting::check::edge_distance(p, e))
+        })
+        .fold(f64::INFINITY, f64::min);
+    let start = curve.start();
+    let inside = region
+        .query([start[0], start[1]])
+        .ok()
+        .and_then(|q| q.signed_clearance_mm)
+        .is_none_or(|s| s > 0.);
+    (least > 0. && !inside).then_some(radius - least)
+}
+
+/// The refusal of a contour path whose cutter reaches into the material
+/// `protect` declares (#521), in the job's words: the loop, where, how deep
+/// on this move, and the cutter that fits every loop (a cutter smaller in
+/// diameter by the deepest reach moves the path in by half of it and its
+/// far side in by all of it). As #515's chamfer check: a proven cut is
+/// named with its depth; a path the admission cannot prove clear is refused
+/// as such.
+#[allow(clippy::too_many_arguments)]
+fn protect_refusal(
+    id: &str,
+    index: usize,
+    curve: &Curve,
+    loops: &[Vec<crate::pocket::Stroke>],
+    z: f64,
+    diameter: f64,
+    region: &crate::planar::PreparedRegion,
+    edges: &[crate::nesting::check::Edge],
+    certain: bool,
+    at: &str,
+) -> String {
+    let radius = diameter / 2.;
+    let Some(here) = reach_into(curve, radius, region, edges) else {
+        return format!(
+            "contour {id}, loop {index}: the contour path itself runs into the protected material (protect){at}: the band it cuts overlaps material declared to stand; correct region, boundaries or protect"
+        );
+    };
+    let deepest = loops
+        .iter()
+        .flatten()
+        .filter_map(|s| reach_into(&s.curve(z), radius, region, edges))
+        .fold(here, f64::max);
+    let fits = if deepest > 0. {
+        format!(
+            "use a cutter smaller than {:.3} mm in diameter ({deepest:.3} mm less than this {diameter} mm one, for the deepest of the loops), a smaller radial allowance, or clear that material first",
+            diameter - deepest
+        )
+    } else {
+        "use a smaller cutter or a smaller radial allowance, or give the source finer boundary tolerances".to_string()
+    };
+    if certain {
+        format!(
+            "contour {id}, loop {index}: the cutter would cut {here:.3} mm into the protected material (protect){at} on the contour path itself: the gap between the contoured wall and that material is narrower than the band this cutter cuts; {fits}"
+        )
+    } else {
+        let how = if here > 0. {
+            format!("it may reach {here:.3} mm into it")
+        } else {
+            format!("it passes within {:.3} mm of it", -here)
+        };
+        format!(
+            "contour {id}, loop {index}: cannot prove the cutter clears the protected material (protect){at} on the contour path itself: {how}; {fits}"
+        )
     }
 }
