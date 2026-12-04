@@ -2751,9 +2751,13 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   a common line's pierce and lead are held to the same rule. Not held to it,
   because they are meant to start or end beyond an edge: the lead-in of an
   edge start (`edge_starts`), the crop cut and the skeleton cut-up, whose
-  ends the caller places. The loop itself is not checked against the sheet:
-  a part drawn on the sheet's very edge is cut along it, with its kerf path
-  beside the plate there. A nest keeps this
+  ends the caller places. The loop's own cut is held to it too (#517): the
+  kerf path runs half a kerf outside the part, so a part drawn on the
+  sheet's edge would be cut there with its whole kerf off the plate, the
+  beam on (a plasma arc loses its transfer, a laser cuts the table). Such a
+  cut is refused before any move, naming the loop, the point furthest out,
+  the sheet's edge, and how far to move the part in from it (at least the
+  kerf, so the whole kerf lands on the plate), or use a larger sheet. A nest keeps this
   room and its edge margin for every part ([nesting](nesting.md)); the cut
   itself knows the stock box only, not a remnant's outline or holes.
 - **Small holes** (`SmallHoles(feed_percent=60, max_diameter_mm=None,

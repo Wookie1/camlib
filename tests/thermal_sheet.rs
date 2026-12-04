@@ -247,8 +247,7 @@ fn a_pierce_that_fits_nowhere_on_the_sheet_is_refused_naming_the_point_and_the_e
     // A part in the sheet's corner, 2 mm from both edges (no room for the
     // leads there; released before #485 with the pierce off the plate): its
     // leads go to a side with room, on the sheet. (A part drawn on the
-    // sheet's very edge has its kerf path off the plate, which this check
-    // does not cover: see the docs.)
+    // sheet's very edge is refused for its cut: #517, below.)
     let spec = sheet(100., 80.);
     let (events, _) = run(operation(plate(2., 2., 62., 42.), json!({})), &spec).unwrap();
     let b = assert_on_sheet(&events, &spec);
@@ -455,4 +454,43 @@ fn a_common_lines_pierce_is_on_the_sheet_too() {
     let error = run(operation(pair(2., 78.), common), &spec).err().unwrap();
     assert!(error.contains("common line between parts 0 and 1"), "{error}");
     assert!(error.contains("is not on the sheet") && error.contains("off the sheet"), "{error}");
+}
+
+#[test]
+fn an_outline_on_the_sheets_edge_is_refused_with_how_far_to_move_the_part_in() {
+    // #517: a 60 x 40 plate with a hole, its corner on the sheet's corner.
+    // The kerf path runs OFFSET outside the part, so along the two edges on
+    // the sheet's edges the whole kerf (and its rim another half kerf) is
+    // off the plate. Released before #517 with `G1 X0 Y-0.705`.
+    let spec = sheet(100., 80.);
+    let parts = |x: f64, y: f64| {
+        region(vec![Component {
+            outer: rect(x, y, x + 60., y + 40.),
+            holes: vec![circle([x + 30., y + 20.], 8.)],
+        }])
+    };
+    let error = run(operation(parts(0., 0.), json!({})), &spec).err().unwrap();
+    let reach = OFFSET + KERF / 2.;
+    assert!(error.starts_with("thermal cut profile: part 0 outline: the cut at ("), "{error}");
+    assert!(error.contains("is off the sheet"), "{error}");
+    assert!(error.contains(&format!("{reach:.3} mm past the sheet's edge")), "{error}");
+    assert!(
+        error.contains(&format!("Move the part at least {reach:.3} mm in from that edge")),
+        "{error}"
+    );
+    // On one edge only: named by that edge.
+    let error = run(operation(parts(20., 0.), json!({})), &spec).err().unwrap();
+    assert!(error.contains("edge Y = 0.000"), "{error}");
+    let error = run(operation(parts(40., 20.), json!({})), &spec).err().unwrap();
+    assert!(error.contains("edge X = 100.000"), "{error}");
+    // Moved in by what the refusal says, the kerf's rim is on the edge and
+    // the cut is released, every beam-on point on the plate.
+    let (events, _) = run(operation(parts(reach, reach), json!({})), &spec).unwrap();
+    let b = assert_on_sheet(&events, &spec);
+    assert!(b.beam_inside >= KERF / 2. - 1e-9, "{}", b.beam_inside);
+    // A hundredth less, refused.
+    let error = run(operation(parts(reach - 0.01, 20.), json!({})), &spec)
+        .err()
+        .unwrap();
+    assert!(error.contains("0.010 mm past the sheet's edge X = 0.000"), "{error}");
 }

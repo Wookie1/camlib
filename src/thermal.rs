@@ -1028,6 +1028,38 @@ impl ThermalCutPlan {
                 ));
             }
         }
+        // Every loop's cut lies on the sheet with its kerf (#517), as its
+        // pierce and leads do (#485, `thermal/sheet.rs`): an edge of a part
+        // drawn on the sheet's edge has its kerf path half a kerf beyond it,
+        // so the whole kerf runs off the plate with the beam on (a plasma
+        // arc loses its transfer there, a laser cuts the table). Refused
+        // before any move, naming the loop, the point furthest out, the
+        // edge and how far to move the part in.
+        let sheet_rim = sheet::Sheet::new(spec, kerf, op.tolerance_mm);
+        for lp in &loops {
+            let mut worst: Option<sheet::Off> = None;
+            for s in &lp.strokes {
+                if let Err(off) = sheet_rim.curve(&s.curve(0.))
+                    && worst.as_ref().is_none_or(|w| off.by_mm > w.by_mm)
+                {
+                    worst = Some(off);
+                }
+            }
+            if let Some(off) = worst {
+                return Err(format!(
+                    "thermal cut {}: {}: {}",
+                    op.id,
+                    loop_name(lp),
+                    off.refusal_with(
+                        "cut",
+                        &format!(
+                            "the kerf path runs half a kerf outside the part, so an edge drawn on the sheet's edge is cut with its kerf off the plate. Move the part at least {:.3} mm in from that edge, so the whole kerf lands on the plate, or use a larger sheet",
+                            off.by_mm
+                        )
+                    )
+                ));
+            }
+        }
         // Common lines: each group of parts joined by them gets one
         // outline, and each shared edge one open cut.
         let mut common = common_line::Plan::default();
