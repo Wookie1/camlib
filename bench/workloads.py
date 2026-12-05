@@ -754,6 +754,17 @@ def _lathe(**changes):
     return build
 
 
+def _lathe_face_finish():
+    import camlib
+    from test_turning import job
+
+    stages = job().job.setups[0].operations
+    face = camlib.TurnFace(
+        "face", "cnmg", 0, stepdown_mm=1.8, feed_mm_rev=0.3, rpm=1000, finish_depth_mm=0.25, finish_feed_mm_rev=0.12
+    )
+    return _lathe(operations=(face, *stages[1:]))()
+
+
 def _lathe_groove():
     import camlib
     from test_turning import cnmg, tool
@@ -1343,6 +1354,13 @@ WORKLOADS = (
         "Face, rough and finish a stepped shaft",
         {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
         _lathe(),
+    ),
+    Workload(
+        "lathe-shaft-face-finish",
+        "lathe",
+        "Same stepped shaft with a reserved face finish pass and separate rough and finish feeds",
+        {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
+        _lathe_face_finish,
     ),
     Workload(
         "lathe-groove",

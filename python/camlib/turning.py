@@ -1156,6 +1156,9 @@ class TurnFace:
     rpm: float = field(kw_only=True)
     surface_speed_m_min: float | None = None
 
+    finish_depth_mm: float | None = field(default=None, kw_only=True)
+    finish_feed_mm_rev: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         return _op("face", self.__dict__)
 

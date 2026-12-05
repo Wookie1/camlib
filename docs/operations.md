@@ -3444,7 +3444,13 @@ outside and in the bore; definite or possible) and per declared face groove
 reported, not refused: a sharp inside corner keeps the nose radius, a
 roughing setup its allowance.
 
-- `TurnFace(z_mm, stepdown_mm)`: passes across the axis down to `z_mm`.
+- `TurnFace(z_mm, stepdown_mm)` divides the facing allowance into equal rough
+  passes within the specified maximum depth. To reserve stock for a finishing
+  pass, supply both `finish_depth_mm` and `finish_feed_mm_rev`. The final radial
+  cut uses that feed and the insert withdraws axially off the finished face.
+  With constant surface speed, feed per revolution maintains the declared pitch
+  as the spindle reaches its RPM limit. The operation uses the setup's existing
+  spindle limit throughout. See [Haas lathe G72 and G70](https://www.haascnc.com/service/codes-settings.type=gcode.machine=lathe.value=G72.html).
 - `TurnRough(depth_of_cut_mm, allowance_mm, retract_mm)`: axial passes (G71
   type I; type II behind a larger front, below), each ending where the part
   plus allowance is reached, retracting

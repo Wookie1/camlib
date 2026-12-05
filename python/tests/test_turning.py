@@ -653,6 +653,40 @@ class TurningTest(unittest.TestCase):
         self.assertIn("T0101", nc)
         self.assertNotIn("M6", nc)
 
+    def test_facing_reserves_finish_depth_and_switches_at_the_final_plane(self):
+        from camlib.motion import Motion, FeedPerRev
+
+        face = camlib.TurnFace(
+            "face",
+            "cnmg",
+            0,
+            stepdown_mm=0.8,
+            feed_mm_rev=0.24,
+            rpm=1000,
+            surface_speed_m_min=100,
+            finish_depth_mm=0.2,
+            finish_feed_mm_rev=0.08,
+        )
+        plan = job(operations=(face,), feed_per_rev=True).plan()
+        cuts = []
+        pitch = None
+        for e in plan.program.events:
+            if isinstance(e, FeedPerRev):
+                pitch = e.mm_rev
+            if isinstance(e, Motion) and e.operation == "face" and e.kind == "cut":
+                cuts.append((e.curve.end[2], pitch))
+        self.assertEqual([f for _, f in cuts], [0.24, 0.24, 0.24, 0.08])
+        for actual, expected in zip([cuts[i - 1][0] - cuts[i][0] for i in range(1, 4)], [0.6, 0.6, 0.2]):
+            self.assertAlmostEqual(actual, expected)
+        dialect = GCodeDialect(css_limit_word="D").with_commands(
+            lathe_radius_mode="G8", css_on="G96", feed_per_rev="G95"
+        )
+        with plan.job.post("lathe", machine=lathe(plan, dialect)) as run:
+            run.wait()
+        for invalid in [replace(face, finish_feed_mm_rev=None), replace(face, finish_depth_mm=2.5)]:
+            with self.assertRaisesRegex(camlib.SimulationError, "finish_depth_mm"):
+                job(operations=(invalid,), feed_per_rev=True).plan()
+
     def test_axis_drilling(self):
         import math
 

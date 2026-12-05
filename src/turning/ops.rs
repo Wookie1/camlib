@@ -342,6 +342,10 @@ pub enum TurnOperation {
         tool: String,
         z_mm: f64,
         stepdown_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_depth_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_feed_mm_rev: Option<f64>,
         feed_mm_rev: f64,
         rpm: f64,
         /// Constant surface speed (G96, m/min) instead of a fixed rpm; `rpm`
@@ -4433,9 +4437,11 @@ impl<'a> TurnSession<'a> {
                 z_mm,
                 stepdown_mm,
                 feed_mm_rev,
+                finish_depth_mm,
+                finish_feed_mm_rev,
                 ..
             } => {
-                let feed = feed_of(*feed_mm_rev)?;
+                let rough_feed = feed_of(*feed_mm_rev)?;
                 // Each fault named with its value and the limit (#478).
                 if !(stepdown_mm.is_finite() && *stepdown_mm > 0.) {
                     return Err(format!(
@@ -4455,9 +4461,57 @@ impl<'a> TurnSession<'a> {
                         "{id}: z_mm {z_mm} is behind the part's front face (z {z_hi}): facing there would cut into the part"
                     ));
                 }
-                let mut z = job.stock.z_max_mm;
-                while z > *z_mm + tol {
-                    z = (z - stepdown_mm).max(*z_mm);
+                let (end_rough, finish_feed) = match (finish_depth_mm, finish_feed_mm_rev) {
+                    (None, None) => (*z_mm, None),
+                    (Some(depth), Some(f)) if depth.is_finite() && *depth > 0. => {
+                        let end = *z_mm + depth;
+                        if end > stock_end || end <= *z_mm {
+                            return Err(format!(
+                                "{id}: finish_depth_mm must fit the stock ahead of the face and give a distinct pass"
+                            ));
+                        }
+                        (end, feed_of(*f)?)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{id}: declare positive finish_depth_mm and finish_feed_mm_rev together"
+                        ));
+                    }
+                };
+                // Equal rough passes leave the stated axial stock for one finish
+                // pass (Haas lathe G72 / G70). The last plane is taken directly
+                // from the declaration to avoid accumulated depth error.
+                let rough_depth = stock_end - end_rough;
+                let count = (rough_depth / stepdown_mm).ceil();
+                if !count.is_finite() || count > 1_000_000. {
+                    return Err(format!(
+                        "{id}: facing exceeds one million rough passes; increase stepdown_mm"
+                    ));
+                }
+                let rough_passes = count as usize;
+                let mut previous = stock_end;
+                for pass in 1..=rough_passes + usize::from(finish_feed.is_some()) {
+                    let finishing = pass > rough_passes;
+                    let z = if finishing {
+                        *z_mm
+                    } else if pass == rough_passes {
+                        end_rough
+                    } else {
+                        stock_end - rough_depth * (pass as f64 / count)
+                    };
+                    if z >= previous {
+                        return Err(format!(
+                            "{id}: face passes do not make representable axial progress"
+                        ));
+                    }
+                    previous = z;
+                    let feed = if finishing { finish_feed } else { rough_feed };
+                    if finishing && job.feed_per_rev && feed_rev != feed {
+                        planner.events.push(Event::FeedPerRev {
+                            mm_rev: feed.unwrap(),
+                        });
+                        feed_rev = feed;
+                    }
                     let u = z + rn;
                     approach(&mut *planner, &mut report, [u, safe_r])?;
                     planner.emit(&geom, &id, [u, 0.], MoveKind::Cut, feed, &mut report)?;
@@ -7102,6 +7156,8 @@ mod tests {
                     tool: "cnmg".into(),
                     z_mm: 0.,
                     stepdown_mm: 1.,
+                    finish_depth_mm: None,
+                    finish_feed_mm_rev: None,
                     feed_mm_rev: 0.15,
                     rpm: 1200.,
                     surface_speed_m_min: None,
@@ -7138,6 +7194,42 @@ mod tests {
             tool_change: TurnToolChange::TipKept,
             face_grooves: vec![],
         }
+    }
+
+    #[test]
+    fn facing_uses_equal_rough_depths_and_one_finish_feed() {
+        let mut j = job();
+        j.operations.truncate(1);
+        j.feed_per_rev = true;
+        let TurnOperation::Face {
+            stepdown_mm,
+            finish_depth_mm,
+            finish_feed_mm_rev,
+            ..
+        } = &mut j.operations[0]
+        else {
+            unreachable!()
+        };
+        *stepdown_mm = 0.8;
+        *finish_depth_mm = Some(0.2);
+        *finish_feed_mm_rev = Some(0.08);
+        let result = plan(&j).unwrap();
+        let mut pitch = None;
+        let mut cuts = vec![];
+        for event in result.events {
+            match event {
+                Event::FeedPerRev { mm_rev } => pitch = Some(mm_rev),
+                Event::Motion { motion } if motion.kind == MoveKind::Cut => {
+                    cuts.push((motion.curve.end()[2], pitch))
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(cuts.len(), 4);
+        for (pair, dz) in cuts.windows(2).zip([0.6, 0.6, 0.2]) {
+            assert!((pair[0].0 - pair[1].0 - dz).abs() < 1e-9);
+        }
+        assert_eq!(cuts.last().unwrap().1, Some(0.08));
     }
 
     #[test]
@@ -9398,6 +9490,8 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             tool: "face_groove".into(),
             z_mm: 0.,
             stepdown_mm: 0.4,
+            finish_depth_mm: None,
+            finish_feed_mm_rev: None,
             feed_mm_rev: 0.1,
             rpm: 800.,
             surface_speed_m_min: None,
@@ -9424,6 +9518,8 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             tool: "cnmg".into(),
             z_mm: 0.,
             stepdown_mm: 3.,
+            finish_depth_mm: None,
+            finish_feed_mm_rev: None,
             feed_mm_rev: 0.15,
             rpm: 1200.,
             surface_speed_m_min: None,
