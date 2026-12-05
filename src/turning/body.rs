@@ -1790,6 +1790,7 @@ mod tests {
             Insert::Groove {
                 width_mm: 3.,
                 depth_mm: 8.,
+                side_turn_depth_mm: None,
             },
             0.2,
             TurnSide::Outer,
@@ -2451,6 +2452,7 @@ mod tests {
         blade.insert = Insert::Groove {
             width_mm: 1.,
             depth_mm: 2.,
+            side_turn_depth_mm: None,
         };
         assert!(err(&blade).contains("grooving"));
         let mut both = test_solid_bar(20., 5.5);

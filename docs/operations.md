@@ -3584,6 +3584,21 @@ roughing setup its allowance.
   round groove of its radius, `z_from_mm`..`z_to_mm` the arc's centre ±
   that radius and `bottom_radius_mm` its lowest radius, is one plunge with
   the nose on the arc. Its moves are lines, as every blade's are.
+  For a wide radial groove, `alternate_plunges=True` cuts the even-numbered
+  stations before removing the ribs between them. To machine the floor with
+  axial passes instead, declare the installed blade's allowable radial depth
+  for cuts toward +Z using `GrooveInsert(..., side_turn_depth_mm=...)` and
+  set `TurnGroove(..., side_turn_feed_mm_rev=...)`. Each layer starts with a
+  radial plunge at the operation's normal feed. The far wall is plunged first
+  so the axial cut ends in its open kerf. Each axial pass returns at
+  clearance. Both walls and the floor are checked against the declared profile.
+  [Sandvik Coromant Turning Handbook, external grooving](https://www.sandvik.coromant.com/api/publications/view?fileName=C-1020-18.pdf&url=92df68b7-b8c0-494d-b290-e27f540b5885.pdf#page=24).
+  With `finish_edges=True` each groove wall must meet its adjacent land
+  through a chamfer or a convex radius in the part profile (bore profile
+  for internal grooves). Once the channel is open, the corner on each
+  side of the blade follows that edge at the plunge feed. Rounded portions
+  use tangent segments on the open side, checked to half the setup
+  tolerance. The full blade and holder are checked on each move.
   Each plunge (grooving and parting off) feeds from one `clearance_mm` over
   the stock in hand under the blade, where a rapid down to there from over
   the bar passes every rapid's checks (otherwise from over the bar, as

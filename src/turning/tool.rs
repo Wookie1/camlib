@@ -72,7 +72,13 @@ pub enum Insert {
     /// A grooving or parting insert of `width_mm`, `depth_mm` deep, with the
     /// nose radius at both corners. The reference point is its leading
     /// corner's nose center (the corner toward -z for a right-hand tool).
-    Groove { width_mm: f64, depth_mm: f64 },
+    Groove {
+        width_mm: f64,
+        depth_mm: f64,
+        /// Installed groove-turning insert's maximum radial cut on an axial pass.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side_turn_depth_mm: Option<f64>,
+    },
     /// A face grooving insert: a grooving blade pointing along -z into the
     /// front face, `width_mm` across in r, reaching `depth_mm` deep, with the
     /// nose radius at both corners. The reference point is its inner
@@ -1029,6 +1035,7 @@ impl Holder {
             Insert::Groove {
                 width_mm: w,
                 depth_mm,
+                ..
             }
             | Insert::FaceGroove {
                 width_mm: w,
@@ -1150,7 +1157,9 @@ fn insert_shape(
                 nose,
             }
         }
-        insert_kind @ (Insert::Groove { width_mm, depth_mm }
+        insert_kind @ (Insert::Groove {
+            width_mm, depth_mm, ..
+        }
         | Insert::FaceGroove { width_mm, depth_mm }) => {
             // Nose centers at z = 0 (leading corner) and z = w; the blade
             // reaches depth_mm toward +r.
@@ -1281,6 +1290,18 @@ impl TurningTool {
         // tool geometry inside `finite`'s ±1e4 mm coordinate envelope (ULP <=
         // 1.9e-12 mm, orient2d products well below overflow).
         let positive = |v: f64| v.is_finite() && v > 0. && v <= 1e4;
+        if let Insert::Groove {
+            side_turn_depth_mm: Some(step),
+            depth_mm,
+            ..
+        } = self.insert
+            && (!positive(step) || step > depth_mm)
+        {
+            return Err(format!(
+                "turning tool {:?}: side_turn_depth_mm must be positive and within the blade's reach",
+                self.id
+            ));
+        }
         if !crate::tool::valid_id(&self.id)
             || !(self.nose_radius_mm.is_finite()
                 && self.nose_radius_mm >= 0.
@@ -1351,7 +1372,10 @@ impl TurningTool {
                     }
                 }
             }
-            Insert::Groove { width_mm, depth_mm } | Insert::FaceGroove { width_mm, depth_mm } => {
+            Insert::Groove {
+                width_mm, depth_mm, ..
+            }
+            | Insert::FaceGroove { width_mm, depth_mm } => {
                 if !positive(*width_mm)
                     || !positive(*depth_mm)
                     || *width_mm < 2. * self.nose_radius_mm
@@ -1675,6 +1699,7 @@ mod tests {
             Insert::Groove {
                 width_mm: 3.,
                 depth_mm: 15.,
+                side_turn_depth_mm: None,
             },
             Insert::Thread {
                 profile_angle_deg: 60.,

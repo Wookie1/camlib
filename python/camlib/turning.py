@@ -332,8 +332,10 @@ class GrooveInsert:
     width_mm: float
     depth_mm: float
 
+    side_turn_depth_mm: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
-        return dict(kind="groove", width_mm=self.width_mm, depth_mm=self.depth_mm)
+        return _op("groove", self.__dict__)
 
 
 @dataclass(frozen=True)
@@ -1237,8 +1239,16 @@ class TurnGroove:
     rpm: float = field(kw_only=True)
     surface_speed_m_min: float | None = None
 
+    finish_edges: bool = field(default=False, kw_only=True)
+    alternate_plunges: bool = field(default=False, kw_only=True)
+    side_turn_feed_mm_rev: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         data = _op("groove", self.__dict__)
+        if not self.finish_edges:
+            data.pop("finish_edges")
+        if self.alternate_plunges is False:
+            data.pop("alternate_plunges")
         if self.peck_mm is None:
             data.pop("peck_mm", None)
         return data

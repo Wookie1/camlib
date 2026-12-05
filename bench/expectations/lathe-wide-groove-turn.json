@@ -1,0 +1,34 @@
+{
+  "name": "lathe-wide-groove-turn",
+  "operations": {
+    "groove": {
+      "air_cut_mm": 0.0,
+      "cut_mm": 31.9,
+      "cycle_seconds_exact_stop": 33.962,
+      "cycle_seconds_tangent": 33.962,
+      "link_mm": 0.0,
+      "moves": 14,
+      "plunges": 3,
+      "rapid_mm": 133.5,
+      "removed_mm3": 2986.209,
+      "retracts": 1
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 33.962,
+    "cycle_seconds_tangent": 33.962,
+    "material": {
+      "leftover_mm3": [
+        0.0,
+        371.368
+      ],
+      "overcut_mm3": [
+        0.0,
+        0.0
+      ]
+    },
+    "moves": 14,
+    "post_error": null,
+    "posted_blocks": 38
+  }
+}

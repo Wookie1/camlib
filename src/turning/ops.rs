@@ -398,6 +398,15 @@ pub enum TurnOperation {
         peck_mm: Option<f64>,
         #[serde(default = "overlap")]
         overlap_mm: f64,
+        /// Follow the two land-to-wall chamfers or rounds of the declared profile.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        finish_edges: bool,
+        /// Plunge at alternate stations, leaving narrow ribs for the return passes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        alternate_plunges: bool,
+        /// Sweep axially at this feed with a declared groove-turning insert.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side_turn_feed_mm_rev: Option<f64>,
         feed_mm_rev: f64,
         rpm: f64,
         /// Constant surface speed (G96, m/min) instead of a fixed rpm; `rpm`
@@ -1108,6 +1117,99 @@ fn cutting_face(tool: &ToolGeom) -> Vec<Vec<[f64; 2]>> {
         .chain(tool.edges.iter().flatten().copied())
         .collect();
     vec![hull(points)]
+}
+
+/// Finish one specified land-to-wall edge of a radial groove using the
+/// corner of the blade facing that wall. In (z,r), the nose centre is one
+/// nose radius along the outward normal of the designed line or circle.
+/// At a sharp junction the nose rolls about the contact point.
+#[allow(clippy::too_many_arguments)]
+fn groove_edge_path(
+    profile: &TurnProfile,
+    wall: f64,
+    into: f64,
+    outside: f64,
+    blade: f64,
+    rn: f64,
+    bottom: f64,
+    tol: f64,
+) -> Result<Vec<Seg>, String> {
+    let mut paths = vec![];
+    for edge in profile.segments()? {
+        let (mut land, mut lower) = (edge.start(), edge.end());
+        let reverse = (land[0] - wall).abs() <= tol;
+        if reverse {
+            std::mem::swap(&mut land, &mut lower);
+        }
+        if (lower[0] - wall).abs() > tol
+            || (wall - land[0]) * into <= tol
+            || (land[1] - lower[1]) * outside <= tol
+            || (lower[1] - bottom) * outside <= tol
+        {
+            continue;
+        }
+        let direction = if reverse { -1. } else { 1. };
+        let norm = |at_end| {
+            let [z, r] = edge.tangent(at_end);
+            [
+                -r * direction * into * outside,
+                z * direction * into * outside,
+            ]
+        };
+        let (enter, leave) = (norm(reverse), norm(!reverse));
+        if [enter, leave]
+            .iter()
+            .any(|n| n[0] * into < -1e-9 || n[1] * outside < -1e-9)
+            || matches!(edge, Seg::Arc { sweep, .. } if sweep.abs() > std::f64::consts::FRAC_PI_2 + 1e-9 || sweep * direction * into * outside >= 0.)
+        {
+            return Err(format!(
+                "the groove edge at z {wall} must be a straight chamfer or convex quarter-round between the land and wall"
+            ));
+        }
+        let shift = if into > 0. {
+            blade.min(0.)
+        } else {
+            blade.max(0.)
+        };
+        let offset = |p: [f64; 2], n: [f64; 2]| [p[0] - shift + rn * n[0], p[1] + rn * n[1]];
+        let start = offset(land, [0., outside]);
+        let a = offset(land, enter);
+        let b = offset(lower, leave);
+        let end = offset(lower, [into, 0.]);
+        let roll = |p: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+            let c = [p[0] - shift, p[1]];
+            let (u, v) = ([a[0] - c[0], a[1] - c[1]], [b[0] - c[0], b[1] - c[1]]);
+            Seg::Arc {
+                a,
+                b,
+                c,
+                sweep: (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]),
+            }
+        };
+        let mut path = vec![];
+        if (start[0] - a[0]).hypot(start[1] - a[1]) > 1e-10 {
+            path.push(roll(land, start, a));
+        }
+        path.push(match edge {
+            Seg::Line { .. } => Seg::Line { a, b },
+            Seg::Arc { c, sweep, .. } => Seg::Arc {
+                a,
+                b,
+                c: [c[0] - shift, c[1]],
+                sweep: sweep * direction,
+            },
+        });
+        if (end[0] - b[0]).hypot(end[1] - b[1]) > 1e-10 {
+            path.push(roll(lower, b, end));
+        }
+        paths.push(path);
+    }
+    match paths.len() {
+        1 => Ok(paths.pop().unwrap()),
+        _ => Err(format!(
+            "expected one designed chamfer or round from the land to the groove wall at z {wall}"
+        )),
+    }
 }
 
 /// The polygon mirrored across the spindle axis.
@@ -5000,6 +5102,9 @@ impl<'a> TurnSession<'a> {
                 bottom_radius_mm,
                 peck_mm,
                 overlap_mm,
+                finish_edges,
+                alternate_plunges,
+                side_turn_feed_mm_rev,
                 feed_mm_rev,
                 ..
             } => {
@@ -5032,6 +5137,24 @@ impl<'a> TurnSession<'a> {
                         ((last - first) / (width - overlap_mm)).ceil() as usize,
                     )
                 };
+                // A rib must fit the straight part of the blade between the
+                // two corner radii. Make extra stations if the overlap alone
+                // would leave a rib as wide as, or wider than, that edge.
+                let n = if *alternate_plunges && n > 1 {
+                    let straight = geom.blade.abs();
+                    if straight <= 0. {
+                        return Err(format!(
+                            "{id}: alternating plunges require a straight cutting edge between the corners"
+                        ));
+                    }
+                    n.max(
+                        (((last - first) / ((width + straight) * 0.5)).floor() as usize)
+                            .saturating_add(1),
+                    )
+                } else {
+                    n
+                };
+                crate::resources::check_memory((n as u128 + 1) * 32, "turning groove stations")?;
                 // Inside a bore (an internal groove) the plunges go outward
                 // from a radius clear of the open hole, which the tool enters
                 // and leaves along the axis.
@@ -5085,50 +5208,290 @@ impl<'a> TurnSession<'a> {
                     BladeWalls::Outside
                 };
                 hold_blade_depth(&planner.stock, &id, &setting.tool, walls, &plunges)?;
-                for k in 0..=n {
-                    let z = if n == 0 {
-                        first
-                    } else {
-                        first + (last - first) * k as f64 / n as f64
+                if let Some(side_feed) = side_turn_feed_mm_rev {
+                    let super::tool::Insert::Groove {
+                        side_turn_depth_mm: Some(step),
+                        ..
+                    } = setting.tool.insert
+                    else {
+                        return Err(format!(
+                            "{id}: axial groove turning requires the installed insert's side_turn_depth_mm"
+                        ));
                     };
-                    let u = if geom.blade < 0. {
-                        z + geom.blade.abs()
-                    } else {
-                        z
-                    };
-                    if k == 0 && inner {
-                        approach(&mut *planner, &mut report, [z_start, clear])?;
-                        planner.emit(&geom, &id, [u, clear], MoveKind::Rapid, None, &mut report)?;
-                    } else if k == 0 {
-                        approach(&mut *planner, &mut report, [u, clear])?;
-                    } else {
-                        planner.emit(&geom, &id, [u, clear], MoveKind::Rapid, None, &mut report)?;
+                    if *alternate_plunges || peck_mm.is_some() {
+                        return Err(format!(
+                            "{id}: alternating or peck plunges cannot be combined with axial groove turning"
+                        ));
                     }
-                    // The feed starts at the stock in hand under the blade
-                    // (#468), not at the bar.
-                    let from = down_to_stock(
-                        &mut *planner,
+                    let axial_feed = feed_of(*side_feed)?;
+                    if n == 0 {
+                        return Err(format!(
+                            "{id}: axial groove turning needs room for axial travel; use a plunge for a blade-width groove"
+                        ));
+                    }
+                    let shift = -geom.blade.min(0.);
+                    let (start, wall) = (first + shift, last + shift);
+                    // First plunge the far wall radially. End each lateral cut
+                    // inside that open kerf, clear of the finished shoulder.
+                    let end = wall - (geom.blade.abs() * 0.5).min((wall - start) * 0.5);
+                    let entry = if inner {
+                        [z_start, clear]
+                    } else {
+                        [wall, clear]
+                    };
+                    approach(&mut *planner, &mut report, entry)?;
+                    planner.emit(
                         &geom,
                         &id,
-                        u,
-                        [clear, bottom],
-                        [z - rn, z + geom.blade.abs() + rn],
-                        [rn, job.clearance_mm],
+                        [wall, clear],
+                        MoveKind::Rapid,
+                        None,
                         &mut report,
                     )?;
-                    plunge(
-                        &mut *planner,
+                    planner.emit(
                         &geom,
                         &id,
-                        u,
-                        from,
-                        bottom,
-                        *peck_mm,
+                        [wall, bottom],
+                        MoveKind::Plunge,
                         feed,
                         &mut report,
                     )?;
-                    planner.emit(&geom, &id, [u, clear], MoveKind::Rapid, None, &mut report)?;
+                    planner.emit(
+                        &geom,
+                        &id,
+                        [wall, clear],
+                        MoveKind::Rapid,
+                        None,
+                        &mut report,
+                    )?;
+                    planner.emit(
+                        &geom,
+                        &id,
+                        [start, clear],
+                        MoveKind::Rapid,
+                        None,
+                        &mut report,
+                    )?;
                     report.passes += 1;
+                    let surface =
+                        standing(&planner.stock, [z_lo, z_hi], inner).unwrap_or(*bottom_radius_mm);
+                    let sign = if inner { 1. } else { -1. };
+                    let mut radius =
+                        (surface - sign * rn).clamp(clear.min(bottom), clear.max(bottom));
+                    loop {
+                        let next = if inner {
+                            (radius + step).min(bottom)
+                        } else {
+                            (radius - step).max(bottom)
+                        };
+                        if next == radius && radius != bottom {
+                            return Err(format!(
+                                "{id}: side_turn_depth_mm cannot make representable progress"
+                            ));
+                        }
+                        if job.feed_per_rev && feed_rev != feed {
+                            planner.events.push(Event::FeedPerRev {
+                                mm_rev: *feed_mm_rev,
+                            });
+                            feed_rev = feed;
+                        }
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [start, next],
+                            MoveKind::Plunge,
+                            feed,
+                            &mut report,
+                        )?;
+                        if job.feed_per_rev && feed_rev != axial_feed {
+                            planner
+                                .events
+                                .push(Event::FeedPerRev { mm_rev: *side_feed });
+                            feed_rev = axial_feed;
+                        }
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [end, next],
+                            MoveKind::Cut,
+                            axial_feed,
+                            &mut report,
+                        )?;
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [end, clear],
+                            MoveKind::Rapid,
+                            None,
+                            &mut report,
+                        )?;
+                        report.passes += 1;
+                        if next == bottom {
+                            break;
+                        }
+                        radius = next;
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [start, clear],
+                            MoveKind::Rapid,
+                            None,
+                            &mut report,
+                        )?;
+                    }
+                } else {
+                    for pass in 0..=n {
+                        let k = if !*alternate_plunges {
+                            pass
+                        } else if pass <= n / 2 {
+                            2 * pass
+                        } else {
+                            2 * (pass - n / 2) - 1
+                        };
+                        let z = if n == 0 {
+                            first
+                        } else {
+                            first + (last - first) * k as f64 / n as f64
+                        };
+                        let u = if geom.blade < 0. {
+                            z + geom.blade.abs()
+                        } else {
+                            z
+                        };
+                        if k == 0 && inner {
+                            approach(&mut *planner, &mut report, [z_start, clear])?;
+                            planner.emit(
+                                &geom,
+                                &id,
+                                [u, clear],
+                                MoveKind::Rapid,
+                                None,
+                                &mut report,
+                            )?;
+                        } else if k == 0 {
+                            approach(&mut *planner, &mut report, [u, clear])?;
+                        } else {
+                            planner.emit(
+                                &geom,
+                                &id,
+                                [u, clear],
+                                MoveKind::Rapid,
+                                None,
+                                &mut report,
+                            )?;
+                        }
+                        // The feed starts at the stock in hand under the blade
+                        // (#468), not at the bar.
+                        let from = down_to_stock(
+                            &mut *planner,
+                            &geom,
+                            &id,
+                            u,
+                            [clear, bottom],
+                            [z - rn, z + geom.blade.abs() + rn],
+                            [rn, job.clearance_mm],
+                            &mut report,
+                        )?;
+                        plunge(
+                            &mut *planner,
+                            &geom,
+                            &id,
+                            u,
+                            from,
+                            bottom,
+                            *peck_mm,
+                            feed,
+                            &mut report,
+                        )?;
+                        planner.emit(&geom, &id, [u, clear], MoveKind::Rapid, None, &mut report)?;
+                        report.passes += 1;
+                    }
+                }
+                if *finish_edges {
+                    let profile = if inner {
+                        job.bore
+                            .as_ref()
+                            .ok_or("an internal groove edge needs the part's bore profile")?
+                    } else {
+                        &job.part
+                    };
+                    if job.feed_per_rev && feed_rev != feed {
+                        planner.events.push(Event::FeedPerRev {
+                            mm_rev: *feed_mm_rev,
+                        });
+                        feed_rev = feed;
+                    }
+                    for (wall, into) in [(z_lo, 1.), (z_hi, -1.)] {
+                        let path = groove_edge_path(
+                            profile,
+                            wall,
+                            into,
+                            if inner { -1. } else { 1. },
+                            geom.blade,
+                            rn,
+                            *bottom_radius_mm,
+                            tol,
+                        )
+                        .map_err(|why| format!("{id}: {why}"))?;
+                        let start = path[0].start();
+                        let end = path.last().unwrap().end();
+                        let span = [
+                            start[0].min(end[0]) + geom.blade.min(0.) - rn,
+                            start[0].max(end[0]) + geom.blade.max(0.) + rn,
+                        ];
+                        let radial_extremum = end[1] + if inner { rn } else { -rn };
+                        hold_blade_depth(
+                            &planner.stock,
+                            &id,
+                            &setting.tool,
+                            walls,
+                            &[(span, radial_extremum)],
+                        )?;
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [start[0], clear],
+                            MoveKind::Rapid,
+                            None,
+                            &mut report,
+                        )?;
+                        planner.emit(&geom, &id, start, MoveKind::Plunge, feed, &mut report)?;
+                        for segment in path {
+                            // Turn a convex blend using tangents on its open side. Each
+                            // emitted line is checked with both noses and the whole blade.
+                            let points = segment.polyline(tol / 4., true);
+                            if let Seg::Arc { a, c, .. } = segment {
+                                let radius = (a[0] - c[0]).hypot(a[1] - c[1]);
+                                if points
+                                    .iter()
+                                    .any(|p| (p[0] - c[0]).hypot(p[1] - c[1]) - radius > tol / 2.)
+                                {
+                                    return Err(format!(
+                                        "{id}: the groove edge exceeds the tangent path tolerance"
+                                    ));
+                                }
+                            }
+                            for point in points.into_iter().skip(1) {
+                                planner.emit(
+                                    &geom,
+                                    &id,
+                                    point,
+                                    MoveKind::Cut,
+                                    feed,
+                                    &mut report,
+                                )?;
+                            }
+                        }
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [end[0], clear],
+                            MoveKind::Rapid,
+                            None,
+                            &mut report,
+                        )?;
+                        report.passes += 1;
+                    }
                 }
                 if inner {
                     planner.emit(
@@ -7610,6 +7973,7 @@ mod tests {
                 Insert::Groove {
                     width_mm: 2.,
                     depth_mm: 22.,
+                    side_turn_depth_mm: None,
                 },
                 0.2,
                 TurnSide::Outer,
@@ -7631,6 +7995,9 @@ mod tests {
             bottom_radius_mm: 12.,
             peck_mm: Some(1.),
             overlap_mm: 0.2,
+            finish_edges: false,
+            alternate_plunges: false,
+            side_turn_feed_mm_rev: None,
             feed_mm_rev: 0.05,
             rpm: 800.,
             surface_speed_m_min: None,
@@ -7677,6 +8044,7 @@ mod tests {
                 Insert::Groove {
                     width_mm: 2.,
                     depth_mm: 6.,
+                    side_turn_depth_mm: None,
                 },
                 0.2,
                 TurnSide::Outer,
@@ -7719,6 +8087,9 @@ mod tests {
             bottom_radius_mm: 5.,
             peck_mm: None,
             overlap_mm: 0.2,
+            finish_edges: false,
+            alternate_plunges: false,
+            side_turn_feed_mm_rev: None,
             feed_mm_rev: 0.05,
             rpm: 800.,
             surface_speed_m_min: None,
@@ -7844,11 +8215,45 @@ mod tests {
             bottom_radius_mm: 12.,
             peck_mm: None,
             overlap_mm: 0.2,
+            finish_edges: false,
+            alternate_plunges: false,
+            side_turn_feed_mm_rev: None,
             feed_mm_rev: 0.05,
             rpm: 800.,
             surface_speed_m_min: None,
         };
         assert!(plan_err(&bad).contains("into the part"));
+    }
+
+    #[test]
+    fn groove_edge_paths_follow_the_designed_chamfer_and_round() {
+        let quarter = (std::f64::consts::PI / 8.).tan();
+        let profile = TurnProfile {
+            points: vec![
+                [0., 0., 0.],
+                [15., 0., 0.],
+                [15., -14., 0.],
+                [14., -15., 0.],
+                [12., -15., 0.],
+                [12., -27., 0.],
+                [14., -27., quarter],
+                [15., -28., 0.],
+                [15., -40., 0.],
+            ],
+        };
+        for blade in [-1.6, 1.6] {
+            let slope = groove_edge_path(&profile, -15., -1., 1., blade, 0.2, 12., 0.001).unwrap();
+            assert_eq!(slope.len(), 3);
+            let line = slope[1];
+            let physical_z = line.start()[0] + blade.max(0.);
+            assert!(((line.start()[1] - physical_z - 29.) / 2f64.sqrt() - 0.2).abs() < 1e-10);
+            let arc = groove_edge_path(&profile, -27., 1., 1., blade, 0.2, 12., 0.001).unwrap();
+            let Seg::Arc { a, c, sweep, .. } = arc[0] else {
+                panic!("expected a circular blend")
+            };
+            assert!(((a[0] - c[0]).hypot(a[1] - c[1]) - 1.2).abs() < 1e-10);
+            assert!((sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-10);
+        }
     }
 
     /// An operation's moves of a kind: the tool tip's (x, z) at each one's
@@ -7994,6 +8399,7 @@ mod tests {
                 Insert::Groove {
                     width_mm: 2.,
                     depth_mm: depth,
+                    side_turn_depth_mm: None,
                 },
                 1.,
                 TurnSide::Outer,
@@ -8015,6 +8421,9 @@ mod tests {
             bottom_radius_mm: 12.,
             peck_mm: None,
             overlap_mm: 0.2,
+            finish_edges: false,
+            alternate_plunges: false,
+            side_turn_feed_mm_rev: None,
             feed_mm_rev: 0.04,
             rpm: 800.,
             surface_speed_m_min: None,
@@ -8320,6 +8729,7 @@ mod tests {
         setting.tool.insert = Insert::Groove {
             width_mm: 2.,
             depth_mm,
+            side_turn_depth_mm: None,
         };
         rebuild_holder(&mut setting.tool, 2., 60., 0.);
         j.tools = vec![setting];
@@ -8340,6 +8750,9 @@ mod tests {
             bottom_radius_mm: 12.,
             peck_mm: None,
             overlap_mm: 0.2,
+            finish_edges: false,
+            alternate_plunges: false,
+            side_turn_feed_mm_rev: None,
             feed_mm_rev: 0.05,
             rpm: 800.,
             surface_speed_m_min: None,
@@ -9426,7 +9839,7 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
         j.tools.push(TurnToolSetting {
             tool: // A 10 mm bar, its top the blade's depth under the tip.
 test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
-                    depth_mm: 4. }, 0.2, TurnSide::Inner, Hand::Right, 10., 80., 4.),
+                    depth_mm: 4., side_turn_depth_mm: None }, 0.2, TurnSide::Inner, Hand::Right, 10., 80., 4.),
             number: 7,
             offset: 7,
             carriage_to_tip_mm: None,
@@ -9440,6 +9853,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             bottom_radius_mm: 13.,
             peck_mm: Some(1.),
             overlap_mm: 0.2,
+            finish_edges: false,
+            alternate_plunges: false,
+            side_turn_feed_mm_rev: None,
             feed_mm_rev: 0.04,
             rpm: 600.,
             surface_speed_m_min: None,
@@ -12241,12 +12657,16 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 .find(|(_, s)| matches!(s.tool.insert, Insert::Groove { .. }))
                 .unwrap();
             let mut other = setting.tool.clone();
-            let Insert::Groove { width_mm, depth_mm } = other.insert else {
+            let Insert::Groove {
+                width_mm, depth_mm, ..
+            } = other.insert
+            else {
                 unreachable!()
             };
             other.insert = Insert::Groove {
                 width_mm: width_mm + 1.,
                 depth_mm,
+                side_turn_depth_mm: None,
             };
             let (lo, hi) = bounds(&geometry(&setting.tool).holder_body);
             let mut model = checked(box_mesh(lo, hi), insert_model(&other, [0.; 3], 0.));

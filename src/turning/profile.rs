@@ -194,7 +194,7 @@ impl Seg {
     /// `sag` of it, on the arc (`outside` false) or as the corners of its
     /// tangent lines (`outside` true: the polyline contains the arc's
     /// convex side). Both ends are exact.
-    fn polyline(&self, sag: f64, outside: bool) -> Vec<[f64; 2]> {
+    pub(super) fn polyline(&self, sag: f64, outside: bool) -> Vec<[f64; 2]> {
         match *self {
             Seg::Line { a, b } => vec![a, b],
             Seg::Arc { a, b, c, sweep } => {

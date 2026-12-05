@@ -598,6 +598,66 @@ class TurningTest(unittest.TestCase):
         self.assertAlmostEqual(cells[int((-26.5 - -60) / 0.25)]["outer"]["upper_mm"], 12, places=6)
         self.assertEqual(cells[int((-41 - -60) / 0.25)]["outer"]["upper_mm"], 0)
 
+    def test_wide_groove_axial_passes_agree_with_the_plunged_floor(self):
+        from camlib.motion import Motion
+
+        grooving = camlib.TurnGroove("channel", "blade", -15, -27, 12, overlap_mm=0.8, feed_mm_rev=0.05, rpm=800)
+
+        def planned(operation, side_depth=None):
+            insert = camlib.GrooveInsert(2, 22, side_turn_depth_mm=side_depth)
+            blade = tool("blade", insert, nose_radius_mm=0.2, width_mm=2, length_mm=60)
+            profile = ((0, 0, 0), (15, 0, 0), (15, -15, 0), (12, -15, 0), (12, -27, 0), (15, -27, 0), (15, -40, 0))
+            return job(
+                stock=camlib.TurnStockSpec(-60, 0, 15),
+                profile=profile,
+                tools=(camlib.TurnToolSetting(blade, 1, 1),),
+                operations=(operation,),
+            ).plan()
+
+        side = replace(grooving, side_turn_feed_mm_rev=0.12)
+        axial = planned(side, 1)
+        conventional = planned(grooving)
+        ribs = planned(replace(grooving, alternate_plunges=True))
+        cuts = [e for e in axial.program.events if isinstance(e, Motion) and e.kind == "cut"]
+        self.assertTrue(cuts)
+        self.assertTrue(all(e.curve.end[2] > e.curve.start[2] for e in cuts))
+        for i in range(int((-26.5 + 60) / 0.25), int((-15.5 + 60) / 0.25)):
+            for program in (axial, conventional, ribs):
+                self.assertAlmostEqual(program.stock["cells"][i]["outer"]["upper_mm"], 12)
+        for z in (-14, -28):
+            self.assertEqual(axial.stock["cells"][int((z + 60) / 0.25)]["outer"]["lower_mm"], 15)
+        with axial.job.post("lathe", machine=lathe(axial)) as run:
+            run.wait()
+        with self.assertRaisesRegex(camlib.SimulationError, "side_turn_depth_mm"):
+            planned(side)
+        with self.assertRaisesRegex(camlib.SimulationError, "cannot be combined"):
+            planned(replace(side, peck_mm=0.5), 1)
+
+    def test_groove_finishes_a_chamfer_and_round_from_the_profile(self):
+        blade = tool("blade", camlib.GrooveInsert(2, 22), nose_radius_mm=0.2, width_mm=2, length_mm=60)
+        op = camlib.TurnGroove("groove", "blade", -15, -27, 12, finish_edges=True, feed_mm_rev=0.05, rpm=800)
+        profile = (
+            (0, 0, 0),
+            (15, 0, 0),
+            (15, -14, 0),
+            (14, -15, 0),
+            (12, -15, 0),
+            (12, -27, 0),
+            (14, -27, math.tan(math.pi / 8)),
+            (15, -28, 0),
+            (15, -40, 0),
+        )
+        settings = dict(
+            stock=camlib.TurnStockSpec(-60, 0, 15), profile=profile, tools=(camlib.TurnToolSetting(blade, 1, 1),)
+        )
+        p = job(**settings, operations=(op,)).plan()
+        with p.job.post("lathe", machine=lathe(p)) as run:
+            run.wait()
+        for z in (-14.75, -27.5):
+            self.assertLess(p.stock["cells"][int((z + 60) / 0.25)]["outer"]["upper_mm"], 15)
+        with self.assertRaisesRegex(camlib.SimulationError, "designed chamfer or round"):
+            job(**settings, operations=(replace(op, z_to_mm=-26.5),)).plan()
+
     def test_threading_posts_synchronized_moves(self):
         thread = tool("thread60", camlib.ThreadInsert(60, 3), nose_radius_mm=0.1, width_mm=16, length_mm=60)
         plan = job(
