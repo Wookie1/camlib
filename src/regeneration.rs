@@ -734,6 +734,8 @@ fn uncached<C: CancelSignal>(
             "operations require an unstarted writable run with manifest-bound operations".into(),
         );
     }
+    // The part within the stock (#546), before any move.
+    crate::part_in_stock::check(producer.manifest(), cancel)?;
     let manifest = producer.manifest().clone();
     let send = |bytes: &[u8]| meter.send(bytes);
     let mut active: Option<&str> = None;
@@ -960,6 +962,8 @@ fn cached<C: CancelSignal>(
     }) {
         return Err("regeneration dependency references an unknown operation".into());
     }
+    // The part within the stock (#546), before any move or cache lookup.
+    crate::part_in_stock::check(producer.manifest(), cancel)?;
     let store = Store::new(options)?;
     // A missing advisory input hint may conservatively miss an older cache.
     // It cannot authorize replay; present hints still use full kernel identity.

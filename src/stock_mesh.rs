@@ -547,7 +547,13 @@ pub fn height_field_mesh(
 
 /// The coordinate of grid line `i` along axis `k`: the stock's own cell
 /// spacing, with the last line exactly on the box.
-fn cell_edge(spec: &StockSpec, n: [usize; 2], step: [f64; 2], k: usize, i: usize) -> f64 {
+pub(crate) fn cell_edge(
+    spec: &StockSpec,
+    n: [usize; 2],
+    step: [f64; 2],
+    k: usize,
+    i: usize,
+) -> f64 {
     if i == n[k] {
         spec.max_mm[k]
     } else {
@@ -558,7 +564,7 @@ fn cell_edge(spec: &StockSpec, n: [usize; 2], step: [f64; 2], k: usize, i: usize
 /// A triangle clipped to an axis-aligned rectangle `[x0, x1, y0, y1]` (its
 /// projection; heights interpolated along edges). Points on a clipping line
 /// take its exact coordinate.
-fn clip(triangle: [Vec3; 3], rect: [f64; 4]) -> Vec<Vec3> {
+pub(crate) fn clip(triangle: [Vec3; 3], rect: [f64; 4]) -> Vec<Vec3> {
     let mut polygon = triangle.to_vec();
     for (s, &value) in rect.iter().enumerate() {
         let axis = s / 2;

@@ -280,5 +280,51 @@ class MeshStockTest(unittest.TestCase):
         self.assertTrue(math.isfinite(mesh.volume_mm3))
 
 
+class PartWithinStockTest(unittest.TestCase):
+    """#546: a setup whose protected part does not lie within its stock is
+    refused before any move, with where and by how much."""
+
+    def run_job(self, part_min, part_max):
+        from camlib.jobs import Job, Setup
+        from camlib.material import SurfaceTarget
+        from camlib.surface import SurfaceMesh
+        from camlib.verification import MaterialCheck, StreamChecks
+
+        t = tool()
+        part = SurfaceTarget("part", "1", SurfaceMesh(box_triangles(part_min, part_max)), 0)
+        setup = Setup(
+            "s",
+            StockSpec.from_mesh(StockMesh.from_triangles(stepped_blank()), 0.5),
+            (t,),
+            (rest_pocket(t),),
+            (0, 0, 8),
+            verification=StreamChecks(material=(MaterialCheck(part),)),
+        )
+        with Job("j", "1", (setup,)).regenerate() as job:
+            return sum(1 for _ in job)
+
+    def test_a_part_within_the_stock_runs(self):
+        # Below both steps of the blank (Z3 and Z6) and the pocket's floor.
+        self.assertGreater(self.run_job((0, 0, 0), (24, 16, 2)), 0)
+
+    def test_a_part_past_the_stocks_side_is_refused(self):
+        from camlib.simulation import SimulationError
+
+        with self.assertRaises(SimulationError) as raised:
+            self.run_job((0, 2, 0), (24, 18, 2))
+        text = str(raised.exception)
+        self.assertIn("part 'part' does not lie within the stock", text)
+        self.assertIn("2 mm past its +Y side", text)
+        self.assertIn("placed(...)", text)
+
+    def test_a_part_above_the_stocks_lower_step_is_refused(self):
+        from camlib.simulation import SimulationError
+
+        # The blank is 3 mm high for X < 12: a 5 mm part does not fit there.
+        with self.assertRaises(SimulationError) as raised:
+            self.run_job((0, 0, 0), (24, 16, 5))
+        self.assertIn("where the stock has no material above Z 3", str(raised.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

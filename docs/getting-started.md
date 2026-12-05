@@ -323,6 +323,14 @@ material beside walls. It is conservative stock for a later setup, not a
 measured part. Read back on the same grid (rough, heat treat, finish), it gives
 the same stock again.
 
+Turn the part with the same rotation and offset. A setup whose part (its
+`MaterialCheck` target) does not lie within its stock is refused before any
+move is planned (#546): the message says where the part leaves the stock and
+by how much (`the part is 5 mm past its +Y side`, or the stock's hole or
+cavity where the part is solid), so a part frame that does not match the
+stock's turn, or a work zero on the wrong corner, is caught before it machines
+material that is not there.
+
 ## Arcs and output precision
 
 The default machine writes 3 decimals in mm (4 in inch), like FANUC/Haas-class

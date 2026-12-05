@@ -85,6 +85,7 @@ pub mod motion;
 pub mod nesting;
 pub mod operation;
 pub mod ordering;
+mod part_in_stock;
 pub mod planar;
 #[cfg(feature = "profile-planning")]
 pub mod planning_profile;

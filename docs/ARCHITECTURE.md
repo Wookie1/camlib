@@ -246,6 +246,21 @@ curves for posted output. Touching an already cut flat floor is allowed; XY path
 errors remain part of the containment proof. Missing proof or exhausted proof
 work refuses the move, independent of optional verification settings.
 
+A milling or thermal run whose verification protects a part (a surface
+`MaterialCheck` target) starts only when that part lies within its starting
+stock (`src/part_in_stock.rs`, #546), as turning's `within_stock` does for a
+lathe (#482). It catches a later setup whose part frame does not match the
+frame the carried stock was turned into. Only what is certain is refused: a
+point of the part's surface mesh lying more than the gouge tolerance plus
+the mesh's surface error inside a region where the stock certainly has no
+material: outside its box, above a whole-cell stock's upper bounds, or, for
+a mesh stock, in a stretch of a cell's column that no stock facet crosses
+inside the cell and that lies outside the closed mesh (read from a vertical
+ray at the cell centre with exact orientation tests and simulation of
+simplicity). A void inside the stock wholly enclosed by the part, with none
+of the part's surface in it, is not seen; a carried height-field stock has
+none (its columns reach its box's faces).
+
 ## Verification
 
 - **Per move** (`src/stream_verification.rs`, records of kind 8): scene bodies
