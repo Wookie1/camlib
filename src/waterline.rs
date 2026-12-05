@@ -13,6 +13,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+mod fiber;
 mod support;
 type Vertex = [u32; 2];
 type GridEdge = [Vertex; 2];
@@ -192,6 +193,44 @@ fn trace(edges: &[GridEdge], cancel: &impl CancelSignal) -> Result<Vec<Vec<Verte
     }
     Ok(loops)
 }
+/// How far from the part a straight chord at a level may be: the distance
+/// to one prism is convex, so its value at the chord's ends bounds the
+/// chord. The prism nearest the chord's midpoint is tried first; where the
+/// chord runs over several facets (two triangles of one flat wall), each
+/// half is bounded by the prism nearest its own midpoint, down to
+/// `CHORD_SPLITS` halvings. `None` when that does not prove `limit`.
+pub(crate) fn chord_bound(
+    surface: &PreparedSurface,
+    pa: Vec3,
+    pb: Vec3,
+    radius: f64,
+    limit: f64,
+    work: &mut SurfaceWork,
+    cancel: &impl CancelSignal,
+) -> Result<Option<f64>, String> {
+    let mut pending = vec![(pa, pb, 0u32)];
+    let mut worst = 0f64;
+    while let Some((a, b, depth)) = pending.pop() {
+        let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2., (a[2] + b[2]) / 2.];
+        let witness = surface
+            .level_distance(mid, radius, work, cancel)?
+            .ok_or("waterline shortcut lost its source support")?
+            .witness;
+        let upper = surface
+            .witness_distance(a, witness, work)
+            .max(surface.witness_distance(b, witness, work));
+        if upper <= limit {
+            worst = worst.max(upper);
+        } else if depth < CHORD_SPLITS {
+            pending.push((a, mid, depth + 1));
+            pending.push((mid, b, depth + 1));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(worst))
+}
+const CHORD_SPLITS: u32 = 3;
 fn simplify_ring(
     surface: &PreparedSurface,
     points: &[Point],
@@ -219,21 +258,22 @@ fn simplify_ring(
         }
         let pa = point(a);
         let pb = point(b);
-        let mid = [(pa[0] + pb[0]) / 2., (pa[1] + pb[1]) / 2., o.center_z_mm];
-        let witness = surface
-            .level_distance(mid, o.radius_mm, work, cancel)?
-            .ok_or("waterline shortcut lost its source support")?
-            .witness;
-        let upper = surface
-            .witness_distance(pa, witness, work)
-            .max(surface.witness_distance(pb, witness, work));
-        if upper > o.radius_mm + o.normal_error_mm - 16. * o.tolerance_mm {
-            continue;
-        }
         // The filled ear must be clear. A chord alone could discard an island.
         if !surface.triangle_clear([pa, point(i), pb], o.protected_radius_mm, work, cancel)? {
             continue;
         }
+        let Some(upper) = chord_bound(
+            surface,
+            pa,
+            pb,
+            o.radius_mm,
+            o.radius_mm + o.normal_error_mm - 16. * o.tolerance_mm,
+            work,
+            cancel,
+        )?
+        else {
+            continue;
+        };
         excess = excess.max((upper - o.radius_mm).max(0.));
         alive[i] = false;
         remaining -= 1;
@@ -316,6 +356,8 @@ pub fn prepare_contours(
 ) -> Result<WaterlineContours, String> {
     prepare_contours_with(surface, o, 1, cancel)
 }
+/// Edge of the coarse boundary cells the fiber contours start from (#46).
+const FIBER_CELL_MM: f64 = 0.5;
 enum Cell {
     Skip,
     Occupy,
@@ -441,7 +483,17 @@ pub fn prepare_contours_with(
     };
     let mut scan = SurfaceWork::default();
     let mut occupied = vec![];
+    let mut boundary: Vec<(u32, u32, u32)> = vec![];
     let mut cells = 0;
+    // Fiber cell size: the largest power of two of finest cells within
+    // FIBER_CELL_MM (at least 2; 1 is the plain grid).
+    let coarse = {
+        let mut c = 1u32;
+        while c < grid && (2 * c) as f64 * cell <= FIBER_CELL_MM {
+            c *= 2;
+        }
+        c
+    };
     // Serial top of the tree (all of it with one worker).
     let target = if workers > 1 {
         16 * workers
@@ -461,6 +513,7 @@ pub fn prepare_contours_with(
         match classify(x, y, size, &mut scan, &|| cancel.is_cancelled())? {
             Cell::Skip => {}
             Cell::Occupy => occupied.push((x, y, size)),
+            Cell::Split if size <= coarse => boundary.push((x, y, size)),
             Cell::Split => queue.extend(children(x, y, size)),
         }
     }
@@ -471,7 +524,7 @@ pub fn prepare_contours_with(
         cancel,
         |i, signal| {
             let mut scan = SurfaceWork::default();
-            let (mut occupied, mut cells) = (vec![], 0usize);
+            let (mut occupied, mut cells, mut boundary) = (vec![], 0usize, vec![]);
             let mut stack = vec![frontier[i]];
             while let Some((x, y, size)) = stack.pop() {
                 if signal.is_cancelled() {
@@ -481,18 +534,86 @@ pub fn prepare_contours_with(
                 match classify(x, y, size, &mut scan, signal)? {
                     Cell::Skip => {}
                     Cell::Occupy => occupied.push((x, y, size)),
+                    Cell::Split if size <= coarse => boundary.push((x, y, size)),
                     Cell::Split => stack.extend(children(x, y, size)),
                 }
             }
-            Ok((occupied, cells, scan))
+            Ok((occupied, cells, scan, boundary))
         },
         |_| Ok(()),
     )?;
-    for (more, count, work) in subtrees {
+    for (more, count, work, edge) in subtrees {
         occupied.extend(more);
         cells += count;
         scan = sum(scan, work);
+        boundary.extend(edge);
     }
+    // Fiber contours (#46): boundary cells of the coarse size get exact
+    // crossings on their edges; a level that cannot be proven at a size is
+    // tried again on cells half the size, down to the finest cells (the
+    // grid boundary below).
+    boundary.sort_unstable();
+    let fiber = fiber::Fiber {
+        surface,
+        origin,
+        cell,
+        z: o.center_z_mm,
+        radius: o.radius_mm,
+        protected: o.protected_radius_mm,
+        error: o.normal_error_mm,
+        tolerance: o.tolerance_mm,
+    };
+    let mut size = boundary.first().map_or(1, |b| b.2);
+    while size > 1 {
+        if boundary.iter().any(|b| b.2 != size) {
+            return Err("waterline fiber cells differ in size".into());
+        }
+        let keys: Vec<(u32, u32)> = boundary.iter().map(|b| (b.0, b.1)).collect();
+        match fiber.solve(&keys, size, workers, cancel)? {
+            Ok((solved, work)) => {
+                scan = sum(scan, work);
+                let report = LevelReport {
+                    method: ContourMethod::QuadTree,
+                    support_queries: 0,
+                    support_vertices: 0,
+                    certificate_tests: 0,
+                    certificate_nodes: 0,
+                    boolean_operations: 0,
+                    support_error_mm: 0.,
+                    boolean_error_mm: 0.,
+                    tip_z_mm: 0.,
+                    grid_cells: cells,
+                    finest_cell_mm: size as f64 * cell,
+                    raw_edges: solved.points,
+                    cut_edges: 0,
+                    loops: 0,
+                    removed_vertices: 0,
+                    max_normal_excess_mm: solved.excess,
+                    work: scan,
+                };
+                return finish_contours(surface, solved.loops, o, report, cancel);
+            }
+            Err(fiber::Refine::Fatal(e)) => return Err(e),
+            Err(fiber::Refine::Cell) => {}
+        }
+        // Half the size: classify the children of every boundary cell.
+        let mut next = vec![];
+        for (x, y, s) in std::mem::take(&mut boundary) {
+            for (cx, cy, cs) in children(x, y, s) {
+                cancelled(cancel)?;
+                cells += 1;
+                match classify(cx, cy, cs, &mut scan, &|| cancel.is_cancelled())? {
+                    Cell::Skip => {}
+                    Cell::Occupy => occupied.push((cx, cy, cs)),
+                    Cell::Split => next.push((cx, cy, cs)),
+                }
+            }
+        }
+        next.sort_unstable();
+        boundary = next;
+        size /= 2;
+    }
+    occupied.extend(boundary);
     let mut horizontal = BTreeMap::new();
     let mut vertical = BTreeMap::new();
     for (x, y, size) in occupied {

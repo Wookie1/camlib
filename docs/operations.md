@@ -2470,6 +2470,29 @@ The report's `reach_proof` says when this check is in force. `contour_error_mm` 
 approximation as a *normal* (3D) distance to the surface. Z levels are computed
 in parallel. `contour_method="quad_tree"` (default) scales to dense meshes;
 `"support"` builds exact per-facet polygons and suits small or convex meshes.
+
+The quad tree stops at boundary cells about 0.5 mm across (fiber contours,
+#46). On each edge of such a cell where the ball's centre passes from
+inside the level's offset to outside it - a fiber at the level - the
+crossing is found by bracketing the distance to the part to the tolerance,
+half the contour error outside the offset. The crossings are joined across
+each cell as in marching squares (a cell with four uses its centre to pair
+them), and a chord gets exact contour points added until each segment is
+proven within `contour_error_mm` of the part (one facet's distance is
+convex; a segment over several facets is halved, each half proven on its
+own, up to eight pieces) and clear of it at the protected radius. Every
+cell is then proven whole: what lies inside its chords is within the
+contour error of the part, and what lies beyond them, past a copy moved out
+by the contour error, is clear of it at the full offset, so no island or
+hole is left out unless it lies within the contour error of a chord. A
+level with any cell that cannot be proven is redone on cells half the size,
+down to the grid's finest cells, which are traced as before. Convex corners
+then move out to 0.85 of the contour error where both their chords stay
+proven, before simplification. The report's `finest_cell_mm` is the cell
+size the level was finished at. On the `waterline` and `waterline-dense`
+benchmarks this plans the contours 3.6 to 3.8 times faster with the same
+cycle time to within about 1%; on a 51,000-triangle dome a level takes
+about an eighth of the time, with about a third of the contour points.
 On a 51,200-triangle dome, contours agreed with OpenCamLib's waterline and kept
 0.003 to 0.010 mm normal clearance to the true surface.
 

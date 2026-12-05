@@ -166,6 +166,84 @@ fn conservative_contours_match_rectangular_and_circular_level_oracles() {
         );
     }
 }
+// Fiber contours (#46): boundary cells of about 0.5 mm get exact crossings
+// on their edges instead of being split down to cells of a few micrometres.
+#[test]
+fn fiber_contours_classify_few_cells_and_keep_the_rectangle_oracle() {
+    let cancel = AtomicBool::new(false);
+    let mesh = SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        surface_error_mm: 0.,
+        source: serde_json::Value::Null,
+        triangles: vec![
+            [[8., 6., 8.], [16., 6., 8.], [16., 10., 8.]],
+            [[8., 6., 8.], [16., 10., 8.], [8., 10., 8.]],
+        ]
+        .into(),
+    };
+    let surface = mesh.prepare(0., 1e-5, &cancel).unwrap();
+    for h in [7., 9.] {
+        let o = options(h, true);
+        let result = prepare_contours(&surface, o, &cancel).unwrap();
+        // The grid's finest cells are about 7 micrometres here: refining a
+        // 33 mm outline to them classifies well over 40,000 cells.
+        assert!(
+            result.report.grid_cells < 4000,
+            "{} cells at level {h}",
+            result.report.grid_cells
+        );
+        assert!(result.report.finest_cell_mm > 0.25);
+        assert_eq!(result.loops.len(), 1);
+        for ring in &result.loops {
+            for (a, b) in ring
+                .iter()
+                .zip(ring.iter().cycle().skip(1))
+                .take(ring.len())
+            {
+                let (low, high) = rectangular_distance_range(*a, *b, h);
+                assert!(low >= o.protected_radius_mm - 1e-8, "gouge {a:?}->{b:?}");
+                assert!(
+                    high <= o.radius_mm + o.normal_error_mm + 1e-8,
+                    "normal error {a:?}->{b:?}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn islands_inside_one_fiber_cell_are_each_found() {
+    // Two pins 0.35 mm apart, in one coarse cell (0.44 mm here): each is a
+    // loop about 0.13 mm across at this level, and the crossings sit half
+    // the contour error out, about 0.3 mm across. Both are found, as two
+    // loops: the cells between them are refined until each is proven.
+    let cancel = AtomicBool::new(false);
+    let pin = |x: f64, y: f64| [[x, y, 8.], [x + 0.001, y, 8.], [x, y + 0.001, 8.]];
+    let (p, q) = ([12.05, 8.2], [12.40, 8.2]);
+    let mesh = SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        surface_error_mm: 0.,
+        source: serde_json::Value::Null,
+        triangles: vec![pin(p[0], p[1]), pin(q[0], q[1])].into(),
+    };
+    let surface = mesh.prepare(0., 1e-5, &cancel).unwrap();
+    // Unsimplified, as for the single small peak above: each island lies
+    // wholly within the safety margin, so simplification may cut its loop
+    // to a triangle that no longer covers the pin.
+    let o = options(10.004, false);
+    let contour = prepare_contours(&surface, o, &cancel).unwrap();
+    assert_eq!(contour.loops.len(), 2, "{:?}", contour.loops);
+    for c in [p, q] {
+        assert!(
+            contour
+                .loops
+                .iter()
+                .any(|r| contains(r, [c[0] + 0.0002, c[1] + 0.0002])),
+            "pin at {c:?} lost"
+        );
+    }
+}
 fn triangular_peak() -> SurfaceMesh {
     SurfaceMesh {
         version: 1,
@@ -1239,11 +1317,12 @@ fn blocked_loop_starts_move_to_a_clear_entry() {
     assert_eq!(plan.report().moved_entries, 0);
     assert!(plan.report().helical_entries >= 1);
     // The loop still cuts its full contour: the cut lengths per level
-    // measured at 2017dcc (the contour depends only on the part).
+    // measured with fiber contours (#46; the contour depends only on the
+    // part).
     for (z, len) in [
-        (6_000_000, 28.968869111),
-        (4_000_000, 40.629012855),
-        (2_500_000, 40.629012855),
+        (6_000_000, 29.020038238),
+        (4_000_000, 40.633156392),
+        (2_500_000, 40.633156392),
     ] {
         let cut = replay.cut_length_by_level.get(&z).copied().unwrap_or(0.);
         assert!(
@@ -1406,11 +1485,11 @@ fn unblocked_loops_keep_their_start() {
     assert!(replay.stream_error.is_none(), "{:?}", replay.stream_error);
     assert_eq!(plan.report().moved_entries, 0);
     assert_eq!(plan.report().helical_entries, 0);
-    assert_eq!(replay.motions, 246);
+    assert_eq!(replay.motions, 295);
     let first = replay.first_entry.expect("an entry plunge");
     assert!(
-        (first[0] - 19.015079355936262).abs() <= 1e-9
-            && (first[1] - 5.168476859157234).abs() <= 1e-9
+        (first[0] - 19.013924121855823).abs() <= 1e-9
+            && (first[1] - 5.170407684719327).abs() <= 1e-9
             && (first[2] - 8.).abs() <= 1e-9,
         "first entry {first:?}"
     );
@@ -1987,8 +2066,10 @@ fn levels_link_with_a_ramp_that_the_next_level_recuts() {
                 None => ((za - zb) / 3f64.to_radians().tan()).min(lap_length),
                 Some(_) => (za - zb) / angle.tan(),
             };
+            // Never shorter (steeper) than the angle; the split moves up
+            // onto a loop vertex within 0.005 mm (SNAP_MM), never further.
             assert!(
-                (length - expected).abs() <= 1e-6,
+                length >= expected - 1e-6 && length <= expected + 0.005 + 1e-6,
                 "ramp {length} mm, expected {expected} ({entry:?})"
             );
             // No retract between the levels.
