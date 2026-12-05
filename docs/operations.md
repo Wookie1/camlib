@@ -3589,6 +3589,16 @@ roughing setup its allowance.
   the bar passes every rapid's checks (otherwise from over the bar, as
   before), and its pecks count from that stock: none is fed in air above a
   diameter an earlier operation turned (#468).
+  For a reduced parting feed near the axis, supply both `center_radius_mm`
+  (workpiece radius at the cutting edge) and `center_feed_mm_rev`. The latter
+  must be below the main parting feed. The tool retracts along its kerf after
+  the plunge and supports the existing chip-breaking pecks.
+  `back_chamfer=True` uses the blade's part-facing nose to cut the straight
+  chamfer at the back of the declared profile before separation. Its path
+  includes the installed nose radius and is checked against the part, stock,
+  blade reach and chuck.
+  [Sandvik Coromant, parting off](https://www.sandvik.coromant.com/en-us/knowledge/parting-and-grooving/parting-off).
+
 - `TurnThread(z_start_mm, z_end_mm, major_radius_mm, pitch_mm, depth_mm,
   passes=6, infeed_angle_deg=29.5, spring_passes=1)`: single-point threading
   with a `ThreadInsert` tool, spindle-synchronized passes of constant chip

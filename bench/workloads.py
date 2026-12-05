@@ -765,7 +765,7 @@ def _lathe_face_finish():
     return _lathe(operations=(face, *stages[1:]))()
 
 
-def _lathe_groove():
+def _lathe_groove(*, chamfer_part=False):
     import camlib
     from test_turning import cnmg, tool
 
@@ -781,6 +781,10 @@ def _lathe_groove():
         (15, -28, 0),
         (15, -40, 0),
     )
+    settings = {}
+    if chamfer_part:
+        profile = (*profile[:-1], (15, -39, 0), (14, -40, 0))
+        settings = dict(back_chamfer=True, center_radius_mm=2, center_feed_mm_rev=0.02)
     return _lathe(
         profile=profile,
         tools=(camlib.TurnToolSetting(cnmg(), 1, 1), camlib.TurnToolSetting(groove, 2, 2)),
@@ -788,7 +792,7 @@ def _lathe_groove():
             camlib.TurnFace("face", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
             camlib.TurnRough("rough", "cnmg", feed_mm_rev=0.25, rpm=1000),
             camlib.TurnGroove("groove", "groove2", -25, -28, 12, peck_mm=1, feed_mm_rev=0.05, rpm=800),
-            camlib.TurnPartOff("part", "groove2", -40, feed_mm_rev=0.05, rpm=800),
+            camlib.TurnPartOff("part", "groove2", -40, feed_mm_rev=0.05, rpm=800, **settings),
         ),
     )()
 
@@ -1373,6 +1377,18 @@ WORKLOADS = (
             "part": ("TurnPartOff", 53),
         },
         _lathe_groove,
+    ),
+    Workload(
+        "lathe-part-chamfer",
+        "lathe",
+        "Stepped shaft with a 1 mm back chamfer and a reduced parting feed near the axis",
+        {
+            "face": ("TurnFace", 49),
+            "rough": ("TurnRough", 50),
+            "groove": ("TurnGroove", 52),
+            "part": ("TurnPartOff", 53),
+        },
+        lambda: _lathe_groove(chamfer_part=True),
     ),
     Workload(
         "lathe-thread",

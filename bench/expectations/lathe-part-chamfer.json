@@ -1,0 +1,70 @@
+{
+  "name": "lathe-part-chamfer",
+  "operations": {
+    "face": {
+      "air_cut_mm": 4.0,
+      "cut_mm": 49.6,
+      "cycle_seconds_exact_stop": 20.759,
+      "cycle_seconds_tangent": 20.759,
+      "link_mm": 0.0,
+      "moves": 8,
+      "plunges": 0,
+      "rapid_mm": 52.8,
+      "removed_mm3": 2513.274,
+      "retracts": 2
+    },
+    "groove": {
+      "air_cut_mm": 3.0,
+      "cut_mm": 16.6,
+      "cycle_seconds_exact_stop": 26.41,
+      "cycle_seconds_tangent": 26.41,
+      "link_mm": 0.0,
+      "moves": 21,
+      "plunges": 8,
+      "rapid_mm": 86.4,
+      "removed_mm3": 841.476,
+      "retracts": 1
+    },
+    "part": {
+      "air_cut_mm": 0.0,
+      "cut_mm": 22.638,
+      "cycle_seconds_exact_stop": 40.377,
+      "cycle_seconds_tangent": 40.377,
+      "link_mm": 0.0,
+      "moves": 8,
+      "plunges": 3,
+      "rapid_mm": 106.141,
+      "removed_mm3": 1380.106,
+      "retracts": 1
+    },
+    "rough": {
+      "air_cut_mm": 4.243,
+      "cut_mm": 228.943,
+      "cycle_seconds_exact_stop": 59.363,
+      "cycle_seconds_tangent": 59.363,
+      "link_mm": 0.0,
+      "moves": 28,
+      "plunges": 0,
+      "rapid_mm": 295.9,
+      "removed_mm3": 33227.163,
+      "retracts": 14
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 146.908,
+    "cycle_seconds_tangent": 146.908,
+    "material": {
+      "leftover_mm3": [
+        821.565,
+        1380.8
+      ],
+      "overcut_mm3": [
+        0.0,
+        0.0
+      ]
+    },
+    "moves": 65,
+    "post_error": null,
+    "posted_blocks": 96
+  }
+}

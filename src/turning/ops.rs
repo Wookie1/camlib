@@ -413,6 +413,13 @@ pub enum TurnOperation {
         z_mm: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peck_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        center_radius_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        center_feed_mm_rev: Option<f64>,
+        /// Follow the straight chamfer declared at this part's back face.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        back_chamfer: bool,
         feed_mm_rev: f64,
         rpm: f64,
         /// Constant surface speed (G96, m/min) instead of a fixed rpm; `rpm`
@@ -5918,6 +5925,9 @@ impl<'a> TurnSession<'a> {
             TurnOperation::PartOff {
                 z_mm,
                 peck_mm,
+                center_radius_mm,
+                center_feed_mm_rev,
+                back_chamfer,
                 feed_mm_rev,
                 ..
             } => {
@@ -5944,19 +5954,107 @@ impl<'a> TurnSession<'a> {
                     BladeWalls::Outside,
                     &[(span, -rn)],
                 )?;
-                approach(&mut *planner, &mut report, [u, safe_r])?;
-                // The feed starts at the stock in hand under the blade
-                // (#468), not at the bar.
-                let from = down_to_stock(
-                    &mut *planner,
-                    &geom,
-                    &id,
-                    u,
-                    [safe_r, 0.],
-                    [u - rn, u + geom.blade.abs() + rn],
-                    [rn, job.clearance_mm],
-                    &mut report,
-                )?;
+                let reduced = match (center_radius_mm, center_feed_mm_rev) {
+                    (None, None) => None,
+                    (Some(r), Some(f))
+                        if r.is_finite()
+                            && *r > 0.
+                            && f.is_finite()
+                            && *f > 0.
+                            && *f < *feed_mm_rev =>
+                    {
+                        Some((r + rn, *f))
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{id}: declare a positive center_radius_mm with center_feed_mm_rev below the main feed"
+                        ));
+                    }
+                };
+                let chamfer = if *back_chamfer {
+                    // The +Z corner's nose centre follows the declared slope at
+                    // one nose radius. Extend the line to the centre position
+                    // for part-off, where the blade's +Z side is on the back face.
+                    if job.part.points.iter().any(|p| p[1] < z_mm - tol) {
+                        return Err(format!(
+                            "{id}: back_chamfer needs z_mm at the back of the declared part"
+                        ));
+                    }
+                    let edge = job.part.segments()?.into_iter().find_map(|seg| match seg {
+                        Seg::Line { a, b } if (b[0]-z_mm).abs() <= tol && a[0] > b[0] && a[1] > b[1] => Some((a,b)),
+                        _ => None,
+                    }).ok_or_else(|| format!("{id}: back_chamfer needs a straight chamfer ending at the declared back face z_mm"))?;
+                    let (a, b) = edge;
+                    let (dz, dr) = (a[0] - b[0], a[1] - b[1]);
+                    let length = (dz * dz + dr * dr).sqrt();
+                    let end_z = u + geom.blade.max(0.);
+                    let front = [a[0] - rn * dr / length, a[1] + rn * dz / length];
+                    let end_r = front[1] + (end_z - front[0]) * dr / dz;
+                    if end_r <= rn || end_r >= safe_r {
+                        return Err(format!(
+                            "{id}: the compensated back chamfer does not fit between the axis and the approach radius"
+                        ));
+                    }
+                    Some(([front[0] - geom.blade.max(0.), front[1]], end_r))
+                } else {
+                    None
+                };
+                let mut from = if let Some((front, end_r)) = chamfer {
+                    hold_blade_depth(
+                        &planner.stock,
+                        &id,
+                        &setting.tool,
+                        BladeWalls::Outside,
+                        &[(
+                            [
+                                span[0].min(front[0] + geom.blade.min(0.) - rn),
+                                span[1].max(front[0] + geom.blade.max(0.) + rn),
+                            ],
+                            end_r - rn,
+                        )],
+                    )?;
+                    approach(&mut *planner, &mut report, [front[0], safe_r])?;
+                    planner.emit(&geom, &id, front, MoveKind::Plunge, feed, &mut report)?;
+                    planner.emit(&geom, &id, [u, end_r], MoveKind::Cut, feed, &mut report)?;
+                    [end_r, end_r]
+                } else {
+                    approach(&mut *planner, &mut report, [u, safe_r])?;
+                    // The feed starts at the stock in hand under the blade
+                    // (#468), not at the bar.
+                    down_to_stock(
+                        &mut *planner,
+                        &geom,
+                        &id,
+                        u,
+                        [safe_r, 0.],
+                        span,
+                        [rn, job.clearance_mm],
+                        &mut report,
+                    )?
+                };
+                let final_feed = if let Some((change_r, f)) = reduced {
+                    if from[0] > change_r {
+                        plunge(
+                            &mut *planner,
+                            &geom,
+                            &id,
+                            u,
+                            from,
+                            change_r,
+                            *peck_mm,
+                            feed,
+                            &mut report,
+                        )?;
+                        from = [change_r, change_r];
+                    }
+                    if job.feed_per_rev && feed_rev != Some(f) {
+                        planner.events.push(Event::FeedPerRev { mm_rev: f });
+                        feed_rev = Some(f);
+                    }
+                    Some(f)
+                } else {
+                    feed
+                };
                 plunge(
                     &mut *planner,
                     &geom,
@@ -5965,7 +6063,7 @@ impl<'a> TurnSession<'a> {
                     from,
                     0.,
                     *peck_mm,
-                    feed,
+                    final_feed,
                     &mut report,
                 )?;
                 planner.emit(&geom, &id, [u, safe_r], MoveKind::Rapid, None, &mut report)?;
@@ -7542,6 +7640,9 @@ mod tests {
             tool: "groove3".into(),
             z_mm: -40.,
             peck_mm: None,
+            center_radius_mm: None,
+            center_feed_mm_rev: None,
+            back_chamfer: false,
             feed_mm_rev: 0.05,
             rpm: 800.,
             surface_speed_m_min: None,
@@ -7682,6 +7783,41 @@ mod tests {
             "{}",
             plan_err(&over)
         );
+    }
+
+    #[test]
+    fn part_off_uses_the_declared_feed_inside_the_center_radius() {
+        let mut j = groove_job();
+        j.feed_per_rev = true;
+        let TurnOperation::PartOff {
+            center_radius_mm,
+            center_feed_mm_rev,
+            ..
+        } = j.operations.last_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        *center_radius_mm = Some(2.);
+        *center_feed_mm_rev = Some(0.02);
+        let result = plan(&j).unwrap();
+        let mut pitch = 0.;
+        let mut cuts = vec![];
+        for e in result.events {
+            match e {
+                Event::FeedPerRev { mm_rev } => pitch = mm_rev,
+                Event::Motion { motion }
+                    if motion.operation == "part_off" && motion.kind == MoveKind::Plunge =>
+                {
+                    cuts.push((motion.curve.start(), motion.curve.end(), pitch))
+                }
+                _ => (),
+            }
+        }
+        assert!(cuts.len() >= 2);
+        let last = cuts.last().unwrap();
+        assert_eq!(last.2, 0.02);
+        assert!(cuts[cuts.len() - 2].2 > last.2);
+        assert!((last.0[0] - last.1[0] - 2.2).abs() < 1e-9);
     }
 
     #[test]
@@ -7976,6 +8112,9 @@ mod tests {
             tool: "full_r".into(),
             z_mm: -50.,
             peck_mm: None,
+            center_radius_mm: None,
+            center_feed_mm_rev: None,
+            back_chamfer: false,
             feed_mm_rev: 0.04,
             rpm: 800.,
             surface_speed_m_min: None,
@@ -8210,6 +8349,9 @@ mod tests {
             tool: "groove3".into(),
             z_mm: -40.,
             peck_mm: None,
+            center_radius_mm: None,
+            center_feed_mm_rev: None,
+            back_chamfer: false,
             feed_mm_rev: 0.05,
             rpm: 800.,
             surface_speed_m_min: None,

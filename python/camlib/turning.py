@@ -1258,8 +1258,14 @@ class TurnPartOff:
     rpm: float = field(kw_only=True)
     surface_speed_m_min: float | None = None
 
+    center_radius_mm: float | None = field(default=None, kw_only=True)
+    center_feed_mm_rev: float | None = field(default=None, kw_only=True)
+    back_chamfer: bool = field(default=False, kw_only=True)
+
     def to_dict(self):
         data = _op("part_off", self.__dict__)
+        if self.back_chamfer is False:
+            data.pop("back_chamfer")
         if self.peck_mm is None:
             data.pop("peck_mm", None)
         return data

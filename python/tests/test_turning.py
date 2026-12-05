@@ -531,6 +531,45 @@ class TurningTest(unittest.TestCase):
         self.assertIn(21.6, xs)
         self.assertNotIn(10.8, xs)
 
+    def test_part_off_traces_the_declared_chamfer_and_reduces_feed_at_center(self):
+        from camlib.motion import FeedPerRev, Motion
+
+        blade = tool("blade", camlib.GrooveInsert(2, 24), nose_radius_mm=0.2, width_mm=2, length_mm=60)
+        profile = ((0, 0, 0), (15, 0, 0), (15, -39, 0), (14, -40, 0))
+        part = camlib.TurnPartOff(
+            "part",
+            "blade",
+            -40,
+            feed_mm_rev=0.06,
+            rpm=800,
+            center_radius_mm=2,
+            center_feed_mm_rev=0.02,
+            back_chamfer=True,
+        )
+
+        def planned(op, shape=profile):
+            return job(
+                profile=shape, tools=(camlib.TurnToolSetting(blade, 1, 1),), operations=(op,), feed_per_rev=True
+            ).plan()
+
+        plan = planned(part)
+        pitch = None
+        cuts = []
+        for e in plan.program.events:
+            if isinstance(e, FeedPerRev):
+                pitch = e.mm_rev
+            if isinstance(e, Motion) and e.kind in ("plunge", "cut"):
+                cuts.append((e, pitch))
+        self.assertTrue(any(e.kind == "cut" and e.curve.end[2] < e.curve.start[2] for e, _ in cuts))
+        self.assertEqual([pitch for _, pitch in cuts][-2:], [0.06, 0.02])
+        dialect = GCodeDialect().with_commands(lathe_radius_mode="G8", feed_per_rev="G95")
+        with plan.job.post("lathe", machine=lathe(plan, dialect)) as run:
+            run.wait()
+        with self.assertRaisesRegex(camlib.SimulationError, "back_chamfer"):
+            planned(part, ((0, 0, 0), (15, 0, 0), (15, -40, 0)))
+        with self.assertRaisesRegex(camlib.SimulationError, "center_feed_mm_rev"):
+            planned(replace(part, center_feed_mm_rev=0.08))
+
     def test_groove_and_part_off(self):
         groove = tool("groove2", camlib.GrooveInsert(2, 22), nose_radius_mm=0.2, width_mm=2, length_mm=60)
         profile = (
