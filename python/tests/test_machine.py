@@ -113,6 +113,37 @@ class MachineTest(unittest.TestCase):
             released = run.export(accept={'violation'})
             self.assertEqual(released['accepted'], ('violation',))
 
+    def test_a_fixture_declared_on_the_stock_must_meet_it(self):
+        # #547: a jaw declared to clamp the stock (an allowed contact with
+        # @stock) that the setup's stock does not reach holds nothing.
+        p, m = fixture()
+        options = run_options(p, m)
+        declared = options['machine'].crash_model
+
+        def check(jaw):
+            body = MachineBody('jaw', 'fixture', 'workpiece', (Box(*jaw),), {})
+            crash = replace(
+                declared,
+                bodies=(*declared.bodies, body),
+                allowed_contacts=(*declared.allowed_contacts, AllowedContact(('jaw', '@stock'), 'the jaw clamps')),
+            )
+            with PostedRun(p, **dict(options, machine=replace(options['machine'], crash_model=crash))) as run:
+                return run.check_machine()
+
+        # On the stock's +X face (the stock is X100..110 Z0..10).
+        r = check(((110, 100, 0), (115, 110, 5)))
+        self.assertEqual(r['status'], 'clear', r)
+        # 2 mm off it: refused, naming the jaw and what to change.
+        r = check(((112, 100, 0), (117, 110, 5)))
+        self.assertEqual(r['status'], 'violation', r)
+        grip = [f for f in r['findings'] if f['kind'] == 'fixture_grip']
+        self.assertEqual(len(grip), 1, r)
+        self.assertEqual(grip[0]['bodies'], ['jaw', '@stock'])
+        self.assertIn("jaw is declared to touch the stock ('the jaw clamps')", grip[0]['detail'])
+        self.assertIn('meets no stock: 0 mm²', grip[0]['detail'])
+        self.assertIn('there is no stock beside it at all', grip[0]['detail'])
+        self.assertIn('grip another pair of faces', grip[0]['detail'])
+
     def test_a_refusal_counts_and_names_moves_and_routes(self):
         def finding(motion_id, route=None):
             return dict(

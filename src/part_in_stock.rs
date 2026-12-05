@@ -41,8 +41,41 @@ use crate::{
 };
 use robust::{Coord, orient2d};
 
+/// The stock a milling or thermal run starts from, with its grid; `None`
+/// for turning and tri-dexel runs.
+pub(crate) fn starting_stock(manifest: &StreamManifest) -> Option<(&StockSpec, Emptiness<'_>)> {
+    match (&manifest.stock, &manifest.initial_stock) {
+        (RunStockSpec::Height(spec), None) => Some((spec, Emptiness::Box)),
+        (RunStockSpec::Height(spec), Some(initial)) => {
+            Some((spec, Emptiness::Cells(&initial.bounds)))
+        }
+        (RunStockSpec::Mesh(spec), _) => Some((spec.grid(), Emptiness::Mesh(spec.mesh()))),
+        _ => None,
+    }
+}
+
+/// Each cell's stretches of column (open z ranges) where the stock
+/// certainly has no material across the whole cell; `None` for a box stock,
+/// which is material all through its box. Outside the box there is none.
+pub(crate) fn stretches(
+    spec: &StockSpec,
+    stock: &Emptiness<'_>,
+    cancel: &impl CancelSignal,
+) -> Result<Option<Vec<Vec<[f64; 2]>>>, String> {
+    Ok(match stock {
+        Emptiness::Box => None,
+        Emptiness::Cells(cells) => Some(
+            cells
+                .iter()
+                .map(|c| vec![[c.upper_mm, f64::INFINITY]])
+                .collect(),
+        ),
+        Emptiness::Mesh(mesh) => Some(mesh_emptiness(mesh, spec, cancel)?),
+    })
+}
+
 /// The stock the run starts from, as far as certain emptiness goes.
-enum Emptiness<'a> {
+pub(crate) enum Emptiness<'a> {
     /// The whole box is material.
     Box,
     /// Columns from the bottom: empty above each cell's upper bound.
@@ -67,11 +100,8 @@ pub(crate) fn check(manifest: &StreamManifest, cancel: &impl CancelSignal) -> Re
     let Some(config) = &manifest.verification else {
         return Ok(());
     };
-    let (spec, stock) = match (&manifest.stock, &manifest.initial_stock) {
-        (RunStockSpec::Height(spec), None) => (spec, Emptiness::Box),
-        (RunStockSpec::Height(spec), Some(initial)) => (spec, Emptiness::Cells(&initial.bounds)),
-        (RunStockSpec::Mesh(spec), _) => (spec.grid(), Emptiness::Mesh(spec.mesh())),
-        _ => return Ok(()),
+    let Some((spec, stock)) = starting_stock(manifest) else {
+        return Ok(());
     };
     let targets: Vec<_> = config
         .material
@@ -85,16 +115,7 @@ pub(crate) fn check(manifest: &StreamManifest, cancel: &impl CancelSignal) -> Re
         return Ok(());
     }
     // Outside the box is checked for every stock; inside it, these stretches.
-    let empty = match stock {
-        Emptiness::Box => None,
-        Emptiness::Cells(cells) => Some(
-            cells
-                .iter()
-                .map(|c| vec![[c.upper_mm, f64::INFINITY]])
-                .collect::<Vec<_>>(),
-        ),
-        Emptiness::Mesh(mesh) => Some(mesh_emptiness(mesh, spec, cancel)?),
-    };
+    let empty = stretches(spec, &stock, cancel)?;
     for (check, target) in targets {
         let triangles = &target.surface.triangles;
         let margin = check.options.gouge_tolerance() + target.surface.surface_error_mm;

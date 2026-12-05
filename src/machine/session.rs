@@ -268,6 +268,9 @@ impl Session {
             tool_shapes.insert(t.id.clone(), shapes);
         }
         manifest.verification = None;
+        // Declared stock contacts against the stock the setup starts from
+        // (#547): a fixture that meets no stock holds nothing.
+        let ungripped = crate::fixture_grip::check(&model, &manifest, cancel)?;
         let floor_guard_mm = manifest.sweep.tolerance_mm;
         // This replay consumes checked events, not the manifest's planner operations.
         let mut replay = StreamProducer::new(manifest)?;
@@ -327,6 +330,19 @@ impl Session {
                         .into(),
                 );
             }
+        }
+        for grip in ungripped {
+            s.finding(
+                Status::Violation,
+                "fixture_grip",
+                [grip.body, "@stock".into()],
+                0.,
+                grip.detail,
+                &Attribution {
+                    route: Some("initial_pose".into()),
+                    ..Default::default()
+                },
+            )?;
         }
         let path = Path::absolute(s.axes, s.axes, false);
         s.check_path(
