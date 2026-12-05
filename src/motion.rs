@@ -36,6 +36,10 @@ impl Plane {
     }
 }
 
+/// The shortest line a motion may hold (mm): below it a line has no
+/// direction to normalise by.
+pub const MIN_LINE_MM: f64 = 1e-9;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Curve {
@@ -130,7 +134,7 @@ impl Curve {
                 let length = (dx * dx + dy * dy + dz * dz).sqrt();
                 // Numeric safety: a shorter line has no direction to
                 // normalise by.
-                if length < 1e-9 {
+                if length < MIN_LINE_MM {
                     return Err("line must have nonzero length >=1e-9 mm".into());
                 }
                 (0., 0., length)

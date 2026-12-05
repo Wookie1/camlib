@@ -979,6 +979,21 @@ impl ProfileMotion {
                         Phase::Descend
                     };
                     end[2] = self.position[2];
+                    // The point the tool lifted from and the next entry can
+                    // be one point computed twice: a level's loop starting
+                    // at the cusp where two grown outlines meet (a slot
+                    // narrower than the cutter, #550) is found again, a
+                    // rounding apart, for the next level. A travel shorter
+                    // than a line can be (`MIN_LINE_MM`: below it a line has
+                    // no direction) is no travel: the tool stays where it
+                    // is, and the descent and entry that follow start from
+                    // there, so the motion stays continuous and nothing that
+                    // reaches the machine changes.
+                    if (end[0] - self.position[0]).hypot(end[1] - self.position[1])
+                        < crate::motion::MIN_LINE_MM
+                    {
+                        end = self.position;
+                    }
                     (
                         Curve::Line {
                             start: self.position,
@@ -1671,5 +1686,107 @@ mod tab_position_tests {
         .unwrap();
         assert_eq!(c[0].len(), 2);
         assert!(c[0][0] < c[0][1] && c[1].len() == 1);
+    }
+}
+
+#[cfg(test)]
+mod travel_tests {
+    use super::*;
+    use crate::motion::{Coolant, MoveKind};
+    use crate::stock::{Stock, StockSpec, SweepOptions};
+    use crate::tool::{Cutter, CutterShape, HolderSection, ToolAssembly};
+
+    #[test]
+    fn a_travel_to_a_point_found_again_a_rounding_apart_is_no_move() {
+        // #550: a level's loop starts at the cusp where the grown outlines on
+        // either side of a slot narrower than the cutter meet; the next level
+        // finds that cusp again 7e-15 mm away. The travel at clearance
+        // between them was a line shorter than any line can be, and the run
+        // stopped with "line must have nonzero length". Here the tool stands
+        // at clearance a rounding off the loop's start.
+        let ring: Vec<Stroke> = [[2., 2.], [18., 2.], [18., 18.], [2., 18.]]
+            .iter()
+            .zip([[18., 2.], [18., 18.], [2., 18.], [2., 2.]])
+            .map(|(a, b)| Stroke::line(*a, b))
+            .collect();
+        let start = ring[0].a;
+        let initial = [start[0], start[1] + 7e-15, 15.];
+        assert_ne!(initial[1], start[1]);
+        let spec = StockSpec {
+            version: 1,
+            units: "mm".into(),
+            min_mm: [0.; 3],
+            max_mm: [20., 20., 10.],
+            cell_size_mm: 0.5,
+            max_cells: 1 << 20,
+        };
+        let settings = ProfileSettings {
+            id: "wl".into(),
+            tool: "em4".into(),
+            heights: crate::heights::Heights {
+                clearance: 15.,
+                retract: 15.,
+                feed: 15.,
+            },
+            feed: 600.,
+            plunge: 150.,
+            tolerance: 1e-5,
+            lead_in: 0.,
+            lead_out: 0.,
+            spindle: 12000.,
+            work_offset: 1,
+            tool_number: 1,
+            length_register: 1,
+            coolant: Coolant::Flood,
+        };
+        let tool = ToolAssembly {
+            id: "em4".into(),
+            cutter: Cutter {
+                id: "em4-cutter".into(),
+                name: "em4".into(),
+                shape: CutterShape::Flat,
+                diameter_mm: 4.,
+                cutting_length_mm: 20.,
+                overall_length_mm: 50.,
+                shank_diameter_mm: 4.,
+                flutes: 3,
+                center_cutting: true,
+                material: "carbide".into(),
+                neck: None,
+            },
+            stickout_mm: 30.,
+            gauge_length_mm: 60.,
+            holders: vec![HolderSection {
+                z_min_mm: 30.,
+                z_max_mm: 60.,
+                radius_min_mm: 10.,
+                radius_max_mm: 10.,
+            }],
+        }
+        .prepare()
+        .unwrap();
+        let mut profile = ProfileMotion::new(
+            settings,
+            &spec,
+            initial,
+            vec![ring],
+            ProfileDepths::Fixed { z: 5. },
+            1,
+            1,
+        );
+        let mut stock = Stock::new(spec).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (mut position, mut cuts) = (initial, 0);
+        while let Some(m) = profile.next(&stock, &cancel).unwrap() {
+            // Continuous from where the tool stands, the first move too.
+            assert_eq!(m.curve.start(), position, "{m:?}");
+            position = m.curve.end();
+            cuts += usize::from(m.kind == MoveKind::Cut);
+            let delta = stock
+                .preview_sweep(&tool, &m, 1., SweepOptions::default(), &cancel)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        assert_eq!(cuts, 4);
     }
 }
