@@ -89,6 +89,67 @@ impl ReachRefusal {
     }
 }
 
+/// The parameters `[t0, t1]` (within `0..=1`) of the part of the segment
+/// `a`-`b` inside the closed box `lo`..`hi`, if any (Liang-Barsky).
+pub(crate) fn clip_segment(
+    a: [f64; 2],
+    b: [f64; 2],
+    lo: [f64; 2],
+    hi: [f64; 2],
+) -> Option<[f64; 2]> {
+    let (mut t0, mut t1) = (0f64, 1f64);
+    for k in 0..2 {
+        let d = b[k] - a[k];
+        if d == 0. {
+            if a[k] < lo[k] || a[k] > hi[k] {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((lo[k] - a[k]) / d, (hi[k] - a[k]) / d);
+        t0 = t0.max(u.min(v));
+        t1 = t1.min(u.max(v));
+    }
+    (t0 <= t1).then_some([t0, t1])
+}
+
+/// The distance from the segment `a`-`b` to the closed box `lo`..`hi`:
+/// zero where they meet, else attained at an end of the segment or a corner
+/// of the box (two disjoint convex sets, one a segment).
+pub(crate) fn segment_rectangle_distance(
+    a: [f64; 2],
+    b: [f64; 2],
+    lo: [f64; 2],
+    hi: [f64; 2],
+) -> f64 {
+    if clip_segment(a, b, lo, hi).is_some() {
+        return 0.;
+    }
+    let to_box = |p: [f64; 2]| {
+        ((lo[0] - p[0]).max(p[0] - hi[0]).max(0.)).hypot((lo[1] - p[1]).max(p[1] - hi[1]).max(0.))
+    };
+    let to_segment = |p: [f64; 2]| {
+        let e = [b[0] - a[0], b[1] - a[1]];
+        let l = e[0] * e[0] + e[1] * e[1];
+        let t = if l > 0. {
+            (((p[0] - a[0]) * e[0] + (p[1] - a[1]) * e[1]) / l).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (p[0] - a[0] - t * e[0]).hypot(p[1] - a[1] - t * e[1])
+    };
+    [
+        [lo[0], lo[1]],
+        [hi[0], lo[1]],
+        [hi[0], hi[1]],
+        [lo[0], hi[1]],
+    ]
+    .into_iter()
+    .map(to_segment)
+    .chain([to_box(a), to_box(b)])
+    .fold(f64::INFINITY, f64::min)
+}
+
 /// A tool part above the flutes (neck, shank or a holder section).
 #[derive(Clone, Copy)]
 struct Section {
@@ -215,30 +276,105 @@ impl MoveDepth {
         let y0 = index(bounds.min[1] - pad, 1, ny, dy);
         let x1 = (index(bounds.max[0] + pad, 0, nx, dx) + 1).min(nx);
         let y1 = (index(bounds.max[1] + pad, 1, ny, dy) + 1).min(ny);
-        let mut blocked: Vec<Option<f64>> = vec![None; self.sections.len()];
+        // A straight move's XY segment and its tip heights at either end:
+        // its distance to a cell is taken to the cell's rectangle, not to
+        // the disk round it, and a cell is judged at the lowest tip along
+        // the stretch of the move that comes within reach of it rather than
+        // at the move's lowest tip (#554). Both are exact bounds (the
+        // material a cell bounds lies in its closed rectangle, and a line's
+        // tip height is linear along it); arcs and helices keep the disk
+        // and the move's lowest tip.
+        let line = match motion.curve {
+            crate::motion::Curve::Line { start, end } => Some((start, end)),
+            _ => None,
+        };
+        // Per section: the highest committed upper bound in its reach, the
+        // tip height it was judged at, and the cell holding it.
+        let mut blocked: Vec<Option<(f64, f64, [usize; 2])>> = vec![None; self.sections.len()];
         for y in y0..y1 {
             if cancel.is_cancelled() {
                 return Err(format!("{}: reach check cancelled", self.operation));
             }
             for x in x0..x1 {
                 let upper = stock.cells()[y * nx + x].upper_mm;
-                let above = upper - tip;
-                if upper <= spec.min_mm[2] || above <= lowest - guard {
+                if upper <= spec.min_mm[2] || upper - tip <= lowest - guard {
                     continue;
                 }
-                let c = [
-                    spec.min_mm[0] + (x as f64 + 0.5) * dx,
-                    spec.min_mm[1] + (y as f64 + 0.5) * dy,
+                let lo = [
+                    spec.min_mm[0] + x as f64 * dx,
+                    spec.min_mm[1] + y as f64 * dy,
                 ];
-                let near = distance(c) - half - guard;
+                let hi = [lo[0] + dx, lo[1] + dy];
+                let (near, low) = match line {
+                    Some((a, b)) => {
+                        // The stretch of the move within the section's
+                        // largest radius (and the guards) of the cell's
+                        // rectangle lies within the rectangle grown by
+                        // that much: its lowest tip is at an end of it.
+                        let grow = reach + 2. * guard;
+                        let Some([t0, t1]) = clip_segment(
+                            [a[0], a[1]],
+                            [b[0], b[1]],
+                            [lo[0] - grow, lo[1] - grow],
+                            [hi[0] + grow, hi[1] + grow],
+                        ) else {
+                            continue;
+                        };
+                        let z = |t: f64| a[2] + t * (b[2] - a[2]);
+                        (
+                            segment_rectangle_distance([a[0], a[1]], [b[0], b[1]], lo, hi) - guard,
+                            z(t0).min(z(t1)).max(tip),
+                        )
+                    }
+                    None => {
+                        let c = [(lo[0] + hi[0]) / 2., (lo[1] + hi[1]) / 2.];
+                        (distance(c) - half - guard, tip)
+                    }
+                };
+                let above = upper - low;
                 for (k, s) in self.sections.iter().enumerate() {
-                    if above > s.bottom - guard && near < s.radius_to(above) + guard {
-                        blocked[k] = Some(blocked[k].map_or(upper, |h: f64| h.max(upper)));
+                    if above > s.bottom - guard
+                        && near < s.radius_to(above) + guard
+                        && blocked[k].is_none_or(|(h, l, _)| above > h - l)
+                    {
+                        blocked[k] = Some((upper, low, [x, y]));
                     }
                 }
             }
         }
-        let Some((s, top)) = self
+        // Whole cells cannot tell where in a cell the material stands: a
+        // cell the cut boundary crosses keeps its upper bound, so a section
+        // passing beside a wall cut above (or the stock's own outline) meets
+        // it within a cell's diagonal. Before refusing, the cutter sweeps
+        // already committed may prove the section's whole sweep clear: the
+        // same proof the roughing planner, the stock sweep's cutting-length
+        // check and the stock-contact verification use (#160, #200, #554;
+        // `engagement::cover`). It is exact geometry with only the paths'
+        // own errors, never a tolerance added to admit the move. Lines and
+        // XY arcs and helices only: their lowest tip is at an end, which
+        // the proof takes as the section's bottom.
+        let provable = match motion.curve {
+            crate::motion::Curve::Line { .. } => true,
+            crate::motion::Curve::Arc { plane, .. } | crate::motion::Curve::Helix { plane, .. } => {
+                plane == crate::motion::Plane::Xy
+            }
+        };
+        let mut work = u64::MAX;
+        for (s, b) in self.sections.iter().zip(blocked.iter_mut()) {
+            if b.is_some()
+                && provable
+                && stock.history_clearance(
+                    motion,
+                    s.radius.at(s.bottom).max(s.radius.at(s.top)),
+                    s.bottom,
+                    &mut work,
+                    cancel,
+                )?
+            {
+                *b = None;
+            }
+        }
+        let Some((s, (top, tip, [x, y]))) = self
             .sections
             .iter()
             .zip(&blocked)
@@ -256,18 +392,26 @@ impl MoveDepth {
             top_z_mm: top,
             z_mm: tip,
         };
-        let at = motion.curve.end();
+        let (from, to) = (motion.curve.start(), motion.curve.end());
+        let cell = |i: usize, k: usize, w: f64| spec.min_mm[k] + i as f64 * w;
         let part = s.name();
         Err(refusal.error(format_args!(
-            "{}: the pass at X{:.3} Y{:.3} Z{:.3} cuts deeper than the cutting length {}: the tool {} {part} (from {} mm above the tip) would meet remaining stock up to Z{top:.3}, {:.3} mm above the tip; remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} stands higher or is slimmer",
+            "{}: the pass from X{:.3} Y{:.3} Z{:.3} to X{:.3} Y{:.3} Z{:.3} cuts deeper than the cutting length {}: the tool {} {part} (from {} mm above the tip) would meet remaining stock up to Z{top:.3}, {:.3} mm above the tip, within X{:.3}..{:.3} Y{:.3}..{:.3} (the stock cell holding it; that material may be the part itself); remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} stands higher or is slimmer",
             self.operation,
-            at[0],
-            at[1],
-            tip,
+            from[0],
+            from[1],
+            from[2],
+            to[0],
+            to[1],
+            to[2],
             self.cutting_length,
             self.tool,
             s.bottom,
-            top - tip
+            top - tip,
+            cell(x, 0, dx),
+            cell(x + 1, 0, dx),
+            cell(y, 1, dy),
+            cell(y + 1, 1, dy),
         )))
     }
 }
@@ -275,6 +419,203 @@ impl MoveDepth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::motion::{Curve, Motion, MoveKind};
+    use crate::stock::{HeightBounds, Stock, StockSnapshot, StockSpec, SweepOptions};
+    use crate::tool::{Cutter, CutterShape, HolderSection, ToolAssembly};
+
+    /// A flat end mill of `radius` with `flutes` of cutting length, its
+    /// shank as wide as the cutter, and a holder of `holder` radius from
+    /// `stickout` above the tip.
+    fn tool(id: &str, radius: f64, flutes: f64, stickout: f64, holder: f64) -> ToolAssembly {
+        ToolAssembly {
+            id: id.into(),
+            cutter: Cutter {
+                id: format!("{id}-cutter"),
+                name: id.into(),
+                shape: CutterShape::Flat,
+                diameter_mm: 2. * radius,
+                cutting_length_mm: flutes,
+                overall_length_mm: stickout + 20.,
+                shank_diameter_mm: 2. * radius,
+                flutes: 3,
+                center_cutting: true,
+                material: "carbide".into(),
+                neck: None,
+            },
+            stickout_mm: stickout,
+            gauge_length_mm: stickout + 60.,
+            holders: vec![HolderSection {
+                z_min_mm: stickout,
+                z_max_mm: stickout + 60.,
+                radius_min_mm: holder,
+                radius_max_mm: holder,
+            }],
+        }
+    }
+    /// A stock `size` (mm, from the origin) in cells of `cell`, each cell's
+    /// committed top given by `top` at its centre.
+    fn stock(size: [f64; 3], cell: f64, top: impl Fn([f64; 2]) -> f64) -> Stock {
+        let spec = StockSpec {
+            version: 1,
+            units: "mm".into(),
+            min_mm: [0.; 3],
+            max_mm: size,
+            cell_size_mm: cell,
+            max_cells: 1 << 22,
+        };
+        let mut snapshot: StockSnapshot = Stock::new(spec).unwrap().snapshot();
+        let nx = (size[0] / cell).round() as usize;
+        for (i, h) in snapshot.cells.iter_mut().enumerate() {
+            let z = top([
+                (i % nx) as f64 * cell + cell / 2.,
+                (i / nx) as f64 * cell + cell / 2.,
+            ]);
+            *h = HeightBounds {
+                lower_mm: z,
+                upper_mm: z,
+            };
+        }
+        Stock::from_snapshot(snapshot).unwrap()
+    }
+    fn cut(tool: &str, start: [f64; 3], end: [f64; 3]) -> Motion {
+        Motion {
+            id: 1,
+            operation: "finish".into(),
+            tool: tool.into(),
+            kind: MoveKind::Cut,
+            feed_mm_min: Some(600.),
+            curve: Curve::Line { start, end },
+        }
+    }
+
+    #[test]
+    fn a_shank_beside_the_stocks_outline_is_judged_by_the_cells_rectangle() {
+        // #554 (d30): a contour round the outside of an uncut 80 x 80 x 30
+        // block, 0.016 mm off its corner, tip 12 mm (the cutting length)
+        // below its top. The shank, as wide as the cutter, stands exactly
+        // on the top's plane beside the block: it meets nothing. The disk
+        // round the corner cell reached 0.35 mm past the block.
+        let block = stock([80., 80., 30.], 0.5, |_| 30.);
+        let t = tool("ball6s", 3., 12., 40., 17.5);
+        let depth = MoveDepth::new("wl", &t, 1e-5).unwrap();
+        let pass = cut("ball6s", [80.405, -4.495, 18.], [80.195, -3.010, 18.]);
+        depth.check(&pass, &block, &|| false).unwrap();
+        // The stock sweep's own cutting-length check asks the same of the
+        // flutes, by the same bound.
+        let prepared = t.prepare().unwrap();
+        let sweep =
+            |m: &Motion| block.preview_sweep(&prepared, m, 1., SweepOptions::default(), &|| false);
+        sweep(&pass).unwrap();
+        // 0.01 mm into the block's outline: refused, naming the corner cell.
+        let into = cut("ball6s", [80.405, -4.495, 18.], [80.195, -2.990, 18.]);
+        let reach = sweep(&into).unwrap_err();
+        assert!(reach.contains("cutting length cannot span"), "{reach}");
+        let error = depth.check(&into, &block, &|| false).unwrap_err();
+        assert!(
+            error.contains(
+                "shank (from 12 mm above the tip) would meet remaining stock up to Z30.000"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains("within X79.500..80.000 Y0.000..0.500"),
+            "{error}"
+        );
+        assert_eq!(
+            ReachRefusal::parse(&error).unwrap().limit,
+            ReachLimit::Shank
+        );
+    }
+
+    #[test]
+    fn a_rising_pass_is_judged_at_its_tip_where_it_passes_each_cell() {
+        // #554 (d03): a flat 10 mm end mill climbs a 30-degree ramp beside
+        // the stock, from Z10.04 to Z44.65. Roughing left a step to the
+        // stock top (Z45) beside the high end only. The shank there stands
+        // 30 mm above a tip near Z41; judged at the pass's lowest tip
+        // (Z10.04) it was refused.
+        let ramp = |p: [f64; 2]| {
+            if p[0] > 63. {
+                45.
+            } else {
+                (10. + (p[0] - 10.).max(0.) * 30f64.to_radians().tan() + 0.5).min(45.)
+            }
+        };
+        let t = tool("em10", 5., 30., 45., 17.5);
+        let depth = MoveDepth::new("finish", &t, 1e-5).unwrap();
+        let pass = cut("em10", [9.844, -5., 10.044], [69.844, -5., 44.646]);
+        let high = stock([80., 60., 45.], 1., ramp);
+        depth.check(&pass, &high, &|| false).unwrap();
+        let prepared = t.prepare().unwrap();
+        let sweep = |m: &Motion, s: &Stock| {
+            s.preview_sweep(&prepared, m, 1., SweepOptions::default(), &|| false)
+        };
+        sweep(&pass, &high).unwrap();
+        // The same step beside the low end, where the shank stands at
+        // Z40.04: refused, judged at the tip there.
+        let low = stock(
+            [80., 60., 45.],
+            1.,
+            |p| if p[0] < 13. { 45. } else { ramp(p) },
+        );
+        let reach = sweep(&pass, &low).unwrap_err();
+        assert!(reach.contains("cutting length cannot span"), "{reach}");
+        let error = depth.check(&pass, &low, &|| false).unwrap_err();
+        let refusal = ReachRefusal::parse(&error).unwrap();
+        assert_eq!(refusal.limit, ReachLimit::Shank);
+        assert_eq!(refusal.top_z_mm, 45.);
+        assert!((refusal.z_mm - 10.044).abs() < 1e-9, "{refusal:?}");
+    }
+
+    #[test]
+    fn a_holder_beside_a_wall_cut_by_earlier_sweeps_is_proven_by_them() {
+        // #554 (d28): earlier flat passes (6 mm cutter at Z5, lines along Y
+        // every 2 mm up to X30) cut the stock to a wall at X33, which stands
+        // to the stock top Z40. A finishing pass along Y at Z5 whose holder
+        // (R10 from 12 mm above the tip) reaches X32.8 passes 0.2 mm from
+        // the wall. The cells the cut's edge crosses keep the top, so whole
+        // cells refused it; the committed sweeps prove it clear.
+        // A fresh stock: one rebuilt from a snapshot carries no proof by
+        // committed sweeps.
+        let mut block = Stock::new(StockSpec {
+            version: 1,
+            units: "mm".into(),
+            min_mm: [0.; 3],
+            max_mm: [60., 40., 40.],
+            cell_size_mm: 1.,
+            max_cells: 1 << 22,
+        })
+        .unwrap();
+        let rougher = tool("rougher", 3., 50., 60., 17.5).prepare().unwrap();
+        let mut x = -5.;
+        let mut id = 1;
+        while x <= 30. {
+            let mut m = cut("rougher", [x, -5., 5.], [x, 45., 5.]);
+            m.id = id;
+            m.operation = "rough".into();
+            let delta = block
+                .preview_sweep(&rougher, &m, 1., SweepOptions::default(), &|| false)
+                .unwrap();
+            block.apply_delta(&delta).unwrap();
+            x += 2.5;
+            id += 1;
+        }
+        let t = tool("em6", 3., 6., 12., 10.);
+        let depth = MoveDepth::new("finish", &t, 1e-5).unwrap();
+        let beside = cut("em6", [22.8, 2., 5.], [22.8, 38., 5.]);
+        depth.check(&beside, &block, &|| false).unwrap();
+        // 0.2 mm into the wall: refused at the wall, by the holder.
+        let into = cut("em6", [23.2, 2., 5.], [23.2, 38., 5.]);
+        let error = depth.check(&into, &block, &|| false).unwrap_err();
+        let refusal = ReachRefusal::parse(&error).unwrap();
+        assert_eq!(refusal.limit, ReachLimit::Holder);
+        assert_eq!(refusal.top_z_mm, 40.);
+        assert!(
+            error.contains("within X33.000..34.000") || error.contains("within X32.000..33.000"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn refusal_round_trips_through_wrapped_error_text() {

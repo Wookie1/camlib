@@ -309,7 +309,11 @@ facing, chamfer, waterline, trace, parallel finishing and roughing layers
 refuse their cutting-length depth this way, and pockets their neck, shank and
 holder sections. Parallel finishing and waterline, when the remaining stock
 stands taller than the flutes, refuse a feed move whose neck, shank or holder
-section would meet that stock the same way (`z_mm` is the move's lowest tip). In Rust, `camlib::reach::ReachRefusal::parse` reads it from
+section would meet that stock the same way (`z_mm` is the tip height the
+obstruction was judged at: the move's lowest tip, or for a straight move the
+lowest tip along the stretch of it within reach of the obstruction; the
+message gives the obstruction's stock cell, which may hold the part itself:
+the stock model does not tell remaining stock from the part). In Rust, `camlib::reach::ReachRefusal::parse` reads it from
 the error text.
 
 ### Ramp entry: `RampEntry`
@@ -1842,11 +1846,25 @@ part taller than the flutes, after roughing), each feed move is checked
 instead: the neck, shank and holder sections stay above the committed stock
 under them, so only a pass that really cuts deeper than the flutes is refused
 with a typed reach refusal naming the section, the obstruction's top and the
-tip Z (the message also names where). The check is conservative to whole
-stock cells: a cell counts when it stands above a section's bottom (at the
-move's lowest tip) and any point of it may lie within the section's radius of
-the tool axis anywhere on the move. `steep_and_shallow` can then take the
-part's lowest point as its floor. Waterline is admitted the same way.
+tip Z (the message names the move's start and end and the stock cell that
+stands in the way). The check is conservative to whole stock cells: a cell
+counts when it stands above a section's bottom and any point of it may lie
+within the section's radius of the tool axis anywhere on the move. For a
+straight move the distance is taken to the cell's own rectangle and the tip
+height is the lowest along the stretch of the move that comes within reach
+of that cell (both exact bounds); for an arc or helix it is the distance to
+the cell's centre less its half diagonal, at the move's lowest tip. A cell
+the edge of an earlier cut crosses keeps its full upper bound, so before
+refusing, the move is also tried against the cutter sweeps already committed
+(the proof described under [3D roughing](#3d-roughing-roughing-restroughing)): a
+section whose whole sweep lies inside what earlier flat passes cut at or
+below its bottom, or outside the stock, meets nothing. That is how a holder
+passing a few tenths of a millimetre from a roughed wall, or a shank beside
+the stock's outline, is admitted, and a pass that does meet the wall is
+still refused, naming the cell. The stock sweep's own cutting-length check
+judges straight moves by the same rectangle and tip bounds. `steep_and_shallow`
+can then take the part's lowest point as its floor. Waterline is admitted the
+same way.
 
 Pass entries: a row (or a pattern pass, or a re-entry after a gap) is entered
 by a vertical plunge only where the live stock under the cutter's lower face

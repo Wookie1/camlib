@@ -1867,7 +1867,18 @@ impl Stock {
             // Whole-cell upper bounds enclose committed material everywhere in
             // the affected rectangle. A previous operation may have removed
             // the original stock top; never infer that from tip samples/history.
-            let reachable = bounds.min[2] + tool.cutter().definition().cutting_length_mm - guard;
+            let cutting = tool.cutter().definition().cutting_length_mm;
+            let reachable = bounds.min[2] + cutting - guard;
+            // A straight move is judged against each cell's rectangle, at
+            // the lowest tip along the stretch of it that comes within the
+            // cutter's reach of the cell (#554; as `reach::MoveDepth`):
+            // both exact bounds, so a cell partly beside a pass along the
+            // stock's outline, or beside the high end of a rising pass, is
+            // not taken as met at the move's lowest tip.
+            let line = match motion.curve {
+                Curve::Line { start, end } => Some((start, end)),
+                _ => None,
+            };
             'reach: for j in rect.y0..=rect.y1 {
                 cancelled(cancel)?;
                 for i in rect.x0..=rect.x1 {
@@ -1881,17 +1892,45 @@ impl Stock {
                         );
                     }
                     let upper = self.cells[j * self.nx + i].upper_mm;
-                    if upper > reachable
-                        && !whole.as_ref().is_some_and(|a| {
-                            beyond(
-                                a,
-                                self.cell_center(j * self.nx + i),
-                                cell_radius,
-                                analytic_error,
-                                touch,
-                            )
-                        })
-                    {
+                    let met = upper > reachable
+                        && match line {
+                            Some((a, b)) => {
+                                let lo = [
+                                    self.spec.min_mm[0] + i as f64 * self.step[0],
+                                    self.spec.min_mm[1] + j as f64 * self.step[1],
+                                ];
+                                let hi = [lo[0] + self.step[0], lo[1] + self.step[1]];
+                                let grow = touch + 2. * analytic_error;
+                                crate::reach::clip_segment(
+                                    [a[0], a[1]],
+                                    [b[0], b[1]],
+                                    [lo[0] - grow, lo[1] - grow],
+                                    [hi[0] + grow, hi[1] + grow],
+                                )
+                                .is_some_and(|[t0, t1]| {
+                                    let z = |t: f64| a[2] + t * (b[2] - a[2]);
+                                    let low = z(t0).min(z(t1)).max(bounds.min[2]);
+                                    upper > low + cutting - guard
+                                        && crate::reach::segment_rectangle_distance(
+                                            [a[0], a[1]],
+                                            [b[0], b[1]],
+                                            lo,
+                                            hi,
+                                        ) - analytic_error
+                                            <= touch
+                                })
+                            }
+                            None => !whole.as_ref().is_some_and(|a| {
+                                beyond(
+                                    a,
+                                    self.cell_center(j * self.nx + i),
+                                    cell_radius,
+                                    analytic_error,
+                                    touch,
+                                )
+                            }),
+                        };
+                    if met {
                         // A neck may pass beside material between the cutting
                         // length and the shoulder; decided per cell below.
                         match &undercut {
