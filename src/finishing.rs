@@ -1073,6 +1073,8 @@ impl ParallelPlan {
         } else {
             None
         };
+        // The clipped mesh's error includes what clipping at the floor
+        // added (`SurfaceMesh::above_floor`): every offset below uses it.
         let mesh = clipped.as_ref().unwrap_or(&op.surface);
         let surface = mesh.prepare(op.floor_z_mm, op.tolerance_mm, cancel)?;
         if surface.max_z() > spec.max_mm[2] + coordinate_guard {
@@ -1085,8 +1087,7 @@ impl ParallelPlan {
         // Scan the rounded rectangle expanded by the actual ball radius so
         // sloped edge contacts can lie outside the model's XY footprint.
         let span = spec.max_mm[cross] - spec.min_mm[cross] + 2. * radius;
-        let inflated =
-            radius + op.stock_to_leave_mm + op.surface.surface_error_mm + op.safety_margin_mm;
+        let inflated = radius + op.stock_to_leave_mm + mesh.surface_error_mm + op.safety_margin_mm;
         let raster_coordinates = if op.slope_aware_stepover {
             if !op.pattern.is_raster() || !matches!(cutter.shape, CutterShape::Ball) {
                 return Err("slope-aware stepover requires a ball-end parallel raster".into());
@@ -1138,7 +1139,7 @@ impl ParallelPlan {
             // The offset cutter (grown by the offset in every direction)
             // has its radius and corner grown, and its tip lowered, by it.
             let offset = inflated - radius;
-            let guard_offset = op.surface.surface_error_mm + 2. * guard;
+            let guard_offset = mesh.surface_error_mm + 2. * guard;
             let grow = |c: f64, by: f64| if c == 0. { 0. } else { c + by };
             Some(FlatContact {
                 scratch: std::cell::RefCell::new((vec![0; index.len()], 0)),
@@ -1289,7 +1290,7 @@ impl ParallelPlan {
                 Some(RestMap::new(
                     &target,
                     stock.unwrap(),
-                    op.stock_to_leave_mm + op.surface.surface_error_mm,
+                    op.stock_to_leave_mm + mesh.surface_error_mm,
                     threshold,
                     cancel,
                 )?)
@@ -1426,7 +1427,7 @@ impl ParallelPlan {
             path_error_mm: op.path_error_mm,
             safety_margin_mm: op.safety_margin_mm,
             stock_to_leave_mm: op.stock_to_leave_mm,
-            surface_error_mm: op.surface.surface_error_mm,
+            surface_error_mm: mesh.surface_error_mm,
             max_certified_path_excess_mm: matches!(cutter.shape, CutterShape::Ball).then_some(0.),
             max_sampled_path_excess_mm: (!matches!(cutter.shape, CutterShape::Ball)).then_some(0.),
             flat_reference_scallop_mm: radius

@@ -1794,6 +1794,18 @@ no-gouge height; `stock_to_leave_mm` leaves material. In a direct comparison
 with OpenCamLib's drop-cutter on the same mesh, camlib's tip stayed between
 +0.0046 and +0.0099 mm above the exact no-gouge height.
 
+`floor_z_mm` is the lowest Z the finish follows: facets below it are clipped
+there, and a flat plane at that height stands for everything below. It may be
+the height of a flat face of the part (a dome's base, a pocket's floor).
+Tessellators put the vertices of such a face a rounding either side of its
+height; where a facet's vertex lies just below the floor, clipping gives two
+points on the floor a rounding apart. Those points (both on the floor, at
+most `tolerance_mm` apart) are merged, and their distance is added to the
+mesh's `surface_error_mm`, which every offset from the surface includes and
+the report gives. A clipped piece that would still be below the
+`tolerance_mm` resolution is refused, naming the floor and asking to move it
+off that height or to supply a mesh that meets it cleanly.
+
 Set `fit_arcs=True` on eligible ball-end curved finishing operations such
 as `Spiral` to fit constant-depth XY cutting runs. The planner bounds the
 distance from the entire line run to each arc in both directions and

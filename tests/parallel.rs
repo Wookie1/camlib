@@ -66,6 +66,85 @@ fn floor_clipping_preserves_analytic_ramp_contact_and_rejects_unresolved_facets(
     let narrow = mesh(vec![[[0., 0., 1.], [1., 0., 0.], [0., 1., 0.]]]);
     assert!(narrow.above_floor(1. - 1e-8, 1e-5, &cancel).is_err());
 }
+#[test]
+fn floor_on_a_face_whose_vertices_round_just_below_it_merges_the_clipped_points() {
+    // #548: a tessellator puts a dome's foot vertices a rounding below the
+    // flat face it stands on (Z9.999999999999968 for a face at Z10). A floor
+    // at that face clips each facet with one such vertex into two points on
+    // the floor 2e-14 mm apart, and the fan between them had no resolvable
+    // area: the floor was refused. The two points are now merged, and the
+    // distance is added to the surface error.
+    let cancel = AtomicBool::new(false);
+    let below = 10. - 3.2e-14;
+    assert!(below < 10.);
+    let source = mesh(vec![
+        [[0., 0., 14.], [10., 0., 14.], [5., 8., below]],
+        [[0., 0., 14.], [5., -8., below], [10., 0., 14.]],
+    ]);
+    let clipped = source.above_floor(10., 1e-5, &cancel).unwrap();
+    let added = clipped.surface_error_mm - source.surface_error_mm;
+    assert!(added > 0. && added < 1e-12, "{added}");
+    assert!(clipped.triangles.iter().flatten().all(|p| p[2] >= 10.));
+    // Independently: every point of the source facets above the floor lies
+    // within the added error of a kept facet.
+    for t in source.triangles.iter() {
+        for i in 0..=40 {
+            for j in 0..=(40 - i) {
+                let (u, v) = (i as f64 / 40., j as f64 / 40.);
+                let p: [f64; 3] =
+                    std::array::from_fn(|k| t[0][k] + u * (t[1][k] - t[0][k]) + v * (t[2][k] - t[0][k]));
+                if p[2] < 10. {
+                    continue;
+                }
+                let d = clipped
+                    .triangles
+                    .iter()
+                    .map(|&q| segment_triangle_sq(p, p, q).sqrt())
+                    .fold(f64::INFINITY, f64::min);
+                assert!(d <= added + 1e-12, "{p:?} is {d} from the clipped mesh");
+            }
+        }
+    }
+    clipped.prepare(10., 1e-5, &cancel).unwrap();
+    // Points a resolution apart only where both lie on the floor: a piece
+    // that merging would leave with no area is still refused, naming the
+    // floor.
+    let narrow = mesh(vec![[[0., 0., 1.], [1., 0., 0.], [0., 1., 0.]]]);
+    let error = narrow.above_floor(1. - 1e-8, 1e-5, &cancel).unwrap_err();
+    assert!(error.starts_with("floor_z_mm 0.99999999"), "{error}");
+    assert!(error.contains("move floor_z_mm off that height"), "{error}");
+}
+
+#[test]
+fn parallel_finishes_down_to_a_floor_its_facets_round_below() {
+    // #548 through the operation: the roof fixture's eaves lowered by a
+    // rounding below Z4, finished with floor_z_mm on them. Planned, and
+    // nothing of the roof is cut away.
+    let m = fixture();
+    let mut op = operation(&m);
+    let below = 4. - 3.2e-14;
+    op.surface = mesh(
+        op.surface
+            .triangles
+            .iter()
+            .map(|t| t.map(|p| if p[2] == 4. { [p[0], p[1], below] } else { p }))
+            .collect(),
+    );
+    op.floor_z_mm = 4.;
+    let (motions, _, rows) = run_rows(&m, op);
+    assert!(rows > 0);
+    let roof = |x: f64| 4. + x.min(24. - x) / 3.;
+    for x in (0..=96).map(|i| i as f64 / 4.) {
+        for y in [0.5, 8., 15.5] {
+            let actual = motions
+                .iter()
+                .map(|(c, _)| swept_height(&c.curve, [x, y]))
+                .fold(10f64, f64::min);
+            assert!(actual >= roof(x) - 1e-7, "gouge at X{x} Y{y}: {actual}");
+        }
+    }
+}
+
 // Independent exact lower ball envelope along an arbitrary 3D line. This tests
 // actual removal at a point; stock lower bounds alone can straddle the target.
 fn swept_height(curve: &Curve, xy: [f64; 2]) -> f64 {

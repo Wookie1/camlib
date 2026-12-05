@@ -543,6 +543,13 @@ pub struct PreparedSurface {
     floor: f64,
     convex_solid: std::sync::OnceLock<bool>,
 }
+/// Why clipping at `floor` is refused: a facet piece no merge resolves.
+fn sub_resolution(floor: f64, tolerance: f64, at: Vec3) -> String {
+    format!(
+        "floor_z_mm {floor}: clipping the surface mesh at it leaves a facet piece below the tolerance_mm {tolerance} resolution near X{:.4} Y{:.4} Z{:.4}; move floor_z_mm off that height by more than tolerance_mm, or supply a mesh whose facets meet that height at a vertex or cross it clearly",
+        at[0], at[1], at[2]
+    )
+}
 impl SurfaceMesh {
     pub(crate) fn validate_input(&self, floor: f64, tolerance: f64) -> Result<(), String> {
         if self.version != 1 {
@@ -599,6 +606,20 @@ impl SurfaceMesh {
     /// plane dominates every discarded point at/below it, so ball contact and
     /// continuous clearance describe the union of retained prisms and that base.
     /// Never silently discard a positive-area sub-resolution facet.
+    ///
+    /// A floor at the height of a flat face of the part meets facets whose
+    /// vertices lie on that face to within rounding (a tessellator puts
+    /// them a few 1e-14 mm either side, #548). Such a vertex just below the
+    /// floor clips into two points on the floor a rounding apart, and the
+    /// fan between them is a facet of no resolvable area. Two consecutive
+    /// points of a clipped facet that both lie on the floor and are at most
+    /// `tolerance` apart are therefore merged: the piece of facet given up
+    /// (the triangle they make with the next point) lies within their
+    /// distance of what is kept. The largest such distance is added to the
+    /// mesh's `surface_error_mm`, which every offset from the surface
+    /// includes, so the result still bounds the given surface. A clipped
+    /// piece that merging would leave with no area, or one still below the
+    /// resolution after it, is refused, naming the floor.
     pub fn above_floor(
         &self,
         floor: f64,
@@ -607,6 +628,7 @@ impl SurfaceMesh {
     ) -> Result<Self, String> {
         self.validate_input(floor, tolerance)?;
         let mut triangles = Vec::new();
+        let mut merged = 0f64;
         for &triangle in self.triangles.iter() {
             if cancel.is_cancelled() {
                 return Err("surface floor clipping cancelled".into());
@@ -646,18 +668,59 @@ impl SurfaceMesh {
             if polygon.len() > 1 && polygon.first() == polygon.last() {
                 polygon.pop();
             }
-            for i in 1..polygon.len().saturating_sub(1) {
-                let p = [polygon[0], polygon[i], polygon[i + 1]];
-                // Points on the exact base are already represented by it.
-                if p.iter().all(|p| p[2] == floor) {
-                    continue;
+            // The fan of the clipped piece; points on the exact base are
+            // already represented by it. `Err`: a fan triangle is below
+            // the resolution.
+            let fan = |polygon: &[Vec3]| {
+                let mut out = vec![];
+                for i in 1..polygon.len().saturating_sub(1) {
+                    let p = [polygon[0], polygon[i], polygon[i + 1]];
+                    if p.iter().all(|p| p[2] == floor) {
+                        continue;
+                    }
+                    let area = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                    if dot(area, area).sqrt() <= tolerance * tolerance {
+                        return Err(p[0]);
+                    }
+                    out.push(p);
                 }
-                let area = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-                if dot(area, area).sqrt() <= tolerance * tolerance {
-                    return Err("surface floor clipping produced a sub-resolution facet".into());
+                Ok(out)
+            };
+            let pieces = match fan(&polygon) {
+                Ok(pieces) => pieces,
+                Err(at) => {
+                    // Merge consecutive (cyclically) points on the floor at
+                    // most `tolerance` apart, keeping the first of each pair.
+                    let mut gave_up = 0f64;
+                    let mut i = 0;
+                    while polygon.len() > 1 && i < polygon.len() {
+                        let (p, q) = (polygon[i], polygon[(i + 1) % polygon.len()]);
+                        let gap = dot(sub(q, p), sub(q, p)).sqrt();
+                        if p[2] == floor && q[2] == floor && gap <= tolerance {
+                            gave_up = gave_up.max(gap);
+                            polygon.remove((i + 1) % polygon.len());
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    // A piece that merging would leave with no area is
+                    // itself below the resolution.
+                    if polygon.len() < 3 {
+                        return Err(sub_resolution(floor, tolerance, at));
+                    }
+                    let pieces =
+                        fan(&polygon).map_err(|at| sub_resolution(floor, tolerance, at))?;
+                    merged = merged.max(gave_up);
+                    pieces
                 }
-                triangles.push(p);
-            }
+            };
+            triangles.extend(pieces);
+        }
+        if merged > 0. && self.surface_error_mm + merged > 0.1 {
+            return Err(format!(
+                "floor_z_mm {floor}: clipping the surface mesh at it adds {merged} mm to its surface_error_mm {}, beyond the 0.1 mm limit",
+                self.surface_error_mm
+            ));
         }
         if triangles.is_empty() {
             return Err("surface has no area above the machining bottom".into());
@@ -666,7 +729,7 @@ impl SurfaceMesh {
             version: self.version,
             units: self.units.clone(),
             triangles: triangles.into(),
-            surface_error_mm: self.surface_error_mm,
+            surface_error_mm: self.surface_error_mm + merged,
             source: self.source.clone(),
         })
     }
