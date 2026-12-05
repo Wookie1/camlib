@@ -798,7 +798,7 @@ def _lathe_thread():
     )()
 
 
-def _lathe_bore():
+def _lathe_bore(*, variable_pecks=False):
     import camlib
     from test_turning import tool
 
@@ -813,13 +813,18 @@ def _lathe_bore():
         offset_mm=1,
         side="inner",
     )
+    pecks = (
+        dict(peck_schedule=camlib.PeckSchedule(16, 2, 8), chip_break_lift_mm=0.5, through_tool_flood=True)
+        if variable_pecks
+        else dict(peck_mm=10)
+    )
     return _lathe(
         stock=camlib.TurnStockSpec(-60, 0, 20),
         profile=((0, 0, 0), (18, 0, 0), (18, -40, 0)),
         bore=((11, 0, 0), (11, -25, 0), (8, -25, 0), (0, -25 - cone, 0)),
         tools=(camlib.TurnToolSetting(drill, 1, 1), camlib.TurnToolSetting(bar, 2, 2)),
         operations=(
-            camlib.TurnDrill("drill", "drill16", -25 - cone, peck_mm=10, feed_mm_rev=0.12, rpm=900),
+            camlib.TurnDrill("drill", "drill16", -25 - cone, feed_mm_rev=0.12, rpm=900, **pecks),
             camlib.TurnBoreRough("bore_rough", "bar", -24, feed_mm_rev=0.15, rpm=1000),
             camlib.TurnBoreFinish("bore_finish", "bar", -24, feed_mm_rev=0.08, rpm=1200),
         ),
@@ -1369,6 +1374,13 @@ WORKLOADS = (
         "Drill on the axis, rough and finish bore",
         {"drill": ("TurnDrill", 55), "bore_rough": ("TurnBore", 56), "bore_finish": ("TurnBore", 56)},
         _lathe_bore,
+    ),
+    Workload(
+        "lathe-bore-variable-pecks",
+        "lathe",
+        "Same bore with decreasing pecks and a through-tool chip-breaking lift",
+        {"drill": ("TurnDrill", 55), "bore_rough": ("TurnBore", 56), "bore_finish": ("TurnBore", 56)},
+        lambda: _lathe_bore(variable_pecks=True),
     ),
     Workload(
         "lathe-face-groove",

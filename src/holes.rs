@@ -41,12 +41,12 @@ pub struct PeckSchedule {
     pub max_pecks: usize,
 }
 impl PeckSchedule {
-    fn depths(
+    pub(crate) fn depths(
         &self,
         top: f64,
         target: f64,
         tolerance: f64,
-        cancel: &impl CancelSignal,
+        cancel: &dyn CancelSignal,
     ) -> Result<Vec<f64>, String> {
         if ![self.first_mm, self.decrement_mm, self.minimum_mm]
             .iter()

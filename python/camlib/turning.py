@@ -19,6 +19,7 @@ import json
 import math
 
 from ._buffers import native
+from .operations import PeckSchedule
 
 
 def _bounds(value, what):
@@ -1343,10 +1344,36 @@ class TurnDrill:
     rpm: float = field(kw_only=True)
     surface_speed_m_min: float | None = None
 
+    peck_schedule: "PeckSchedule | None" = field(default=None, kw_only=True)
+    chip_break_lift_mm: float | None = field(default=None, kw_only=True)
+
+    through_tool_flood: bool = field(default=False, kw_only=True)
+    spot: dict | None = field(default=None, kw_only=True)
+
+    @classmethod
+    def conical_spot(cls, id, tool, face_z_mm, diameter_mm, *, feed_mm_rev, rpm):
+        """Spot to a diameter at a stated face with the installed conical drill."""
+        insert = tool.insert
+        if not isinstance(insert, DrillInsert) or not 0 < diameter_mm <= insert.diameter_mm:
+            raise ValueError("a conical spot needs a DrillInsert and a positive diameter within its cutting diameter")
+        if not 0 < insert.point_angle_deg < 180 or not math.isfinite(face_z_mm):
+            raise ValueError("a conical spot needs a finite face and a drill point angle between 0 and 180 degrees")
+        depth = face_z_mm - diameter_mm / (2 * math.tan(math.radians(insert.point_angle_deg / 2)))
+        return cls(
+            id,
+            tool.id,
+            depth,
+            feed_mm_rev=feed_mm_rev,
+            rpm=rpm,
+            spot=dict(face_z_mm=face_z_mm, diameter_mm=diameter_mm),
+        )
+
     def to_dict(self):
         data = _op("drill", self.__dict__)
-        if self.peck_mm is None:
-            data.pop("peck_mm", None)
+        if self.peck_schedule is not None:
+            data["peck_schedule"] = self.peck_schedule.to_dict()
+        if self.through_tool_flood is False:
+            data.pop("through_tool_flood")
         return data
 
 

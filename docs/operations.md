@@ -3601,6 +3601,20 @@ roughing setup its allowance.
   depth; the first peck counts from the face in hand on the axis, #468).
   The point and body stay inside the `bore`, the holder clear of the
   stock; the stock's hole (inner bounds, cone at the bottom) is updated.
+  Use `peck_schedule=PeckSchedule(first_mm, decrement_mm, minimum_mm)` for
+  progressively shorter pecks with a declared minimum. Both modes normally
+  withdraw to clearance between pecks. If the setup's ordinary flood-on command
+  supplies coolant through the drill, declare `through_tool_flood=True` and
+  `chip_break_lift_mm` to withdraw by that distance between cuts. The final
+  retract always clears the hole. Select these depths for the installed drill,
+  material and coolant delivery. Each peck is written as checked motion.
+  See the [Haas lathe G83 cycle](https://www.haascnc.com/service/codes-settings.type=gcode.machine=lathe.value=G83.html)
+  and [Haas high-speed peck guidance](https://www.haascnc.com/reference-container/haas-tooling-references/PLP/High-Speed_Peck_Drilling_banner/High-Speed_Peck_Drilling.html).
+  `TurnDrill.conical_spot(id, tool, face_z_mm, diameter_mm, feed_mm_rev=..., rpm=...)`
+  sets the tip depth from the included point angle. The planner checks that
+  depth and diameter against the drill installed in the job. This geometry
+  applies to a single cone, including a spot drill. A pilot plus countersink
+  requires a tool model that represents both cutting surfaces.
 - `TurnBoreRough(z_end_mm, depth_of_cut_mm=1.5, allowance_mm=0.2,
   retract_mm=0.5)`: inside roughing with a boring tool: axial passes opening
   the hole already there (stock bore or drilled) by at most the depth of

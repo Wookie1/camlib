@@ -326,6 +326,13 @@ impl TurnToolChange {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrillSpot {
+    pub face_z_mm: f64,
+    pub diameter_mm: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TurnOperation {
     /// Face the stock's end down to `z_mm` in passes of `stepdown_mm`, the
@@ -501,6 +508,18 @@ pub enum TurnOperation {
         depth_z_mm: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peck_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peck_schedule: Option<crate::holes::PeckSchedule>,
+        /// A short lift after each intermediate peck (G73-style). Otherwise
+        /// retract to the setup clearance to evacuate the chips.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chip_break_lift_mm: Option<f64>,
+        /// The setup's normal coolant supply goes through this drill.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        through_tool_flood: bool,
+        /// Desired entry diameter at the specified face of a conical spot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot: Option<DrillSpot>,
         feed_mm_rev: f64,
         rpm: f64,
         /// Constant surface speed (G96, m/min) instead of a fixed rpm; `rpm`
@@ -5622,6 +5641,10 @@ impl<'a> TurnSession<'a> {
             TurnOperation::Drill {
                 depth_z_mm,
                 peck_mm,
+                peck_schedule,
+                chip_break_lift_mm,
+                through_tool_flood,
+                spot,
                 feed_mm_rev,
                 ..
             } => {
@@ -5634,57 +5657,74 @@ impl<'a> TurnSession<'a> {
                         "{id}: drilling needs a drill tool and a depth below the stock's end"
                     ));
                 }
-                // On the axis, from in front of the stock, out the same way.
-                approach(&mut *planner, &mut report, [z_start, 0.])?;
-                match peck_mm {
-                    Some(step) if *step > 0. => {
-                        let mut z = z_start;
-                        // The face in hand on the axis (#468), not the
-                        // bar's end before it was faced.
-                        let face = standing_face(&planner.stock, [0., 1e-9])
-                            .map_or(job.stock.z_max_mm, |face| face.min(job.stock.z_max_mm));
-                        while z > depth_z_mm + tol {
-                            let to = (z.min(face) - step).max(*depth_z_mm);
-                            planner.emit(
-                                &geom,
-                                &id,
-                                [to, 0.],
-                                MoveKind::Plunge,
-                                feed,
-                                &mut report,
-                            )?;
-                            planner.emit(
-                                &geom,
-                                &id,
-                                [z_start, 0.],
-                                MoveKind::Rapid,
-                                None,
-                                &mut report,
-                            )?;
-                            if to > depth_z_mm + tol {
-                                // Back in to just above the last depth.
-                                planner.emit(
-                                    &geom,
-                                    &id,
-                                    [to + job.clearance_mm.min(*step) / 2., 0.],
-                                    MoveKind::Rapid,
-                                    None,
-                                    &mut report,
-                                )?;
-                            }
-                            z = to;
-                        }
+                if let Some(spot) = spot {
+                    let (radius, cone_length) = geom.drill.unwrap();
+                    if !spot.face_z_mm.is_finite()
+                        || !spot.diameter_mm.is_finite()
+                        || spot.diameter_mm <= 0.
+                        || spot.diameter_mm > 2. * radius
+                        || (spot.face_z_mm
+                            - cone_length * (spot.diameter_mm / (2. * radius))
+                            - depth_z_mm)
+                            .abs()
+                            > tol
+                    {
+                        return Err(format!(
+                            "{id}: drill spot depth must match its face, diameter and the installed drill point angle"
+                        ));
                     }
-                    Some(_) => return Err(format!("{id}: peck_mm must be positive")),
-                    None => {
-                        planner.emit(
-                            &geom,
-                            &id,
-                            [*depth_z_mm, 0.],
-                            MoveKind::Plunge,
-                            feed,
-                            &mut report,
-                        )?;
+                }
+                if chip_break_lift_mm.is_some() && !through_tool_flood {
+                    return Err(format!(
+                        "{id}: short chip-breaking lifts require through_tool_flood on this drill setup; use full retracts for external coolant"
+                    ));
+                }
+                if peck_mm.is_some() && peck_schedule.is_some() {
+                    return Err(format!("{id}: give peck_mm or peck_schedule, not both"));
+                }
+                if peck_mm.is_some_and(|v| !v.is_finite() || v <= 0.) {
+                    return Err(format!("{id}: peck_mm must be finite and positive"));
+                }
+                if chip_break_lift_mm.is_some_and(|v| !v.is_finite() || v <= 0.)
+                    || (chip_break_lift_mm.is_some()
+                        && peck_mm.is_none()
+                        && peck_schedule.is_none())
+                {
+                    return Err(format!(
+                        "{id}: chip_break_lift_mm needs a positive finite lift and a peck schedule or peck_mm"
+                    ));
+                }
+                // Start counting new material at the face in hand (#468).
+                let face = standing_face(&planner.stock, [0., 1e-9])
+                    .map_or(job.stock.z_max_mm, |face| face.min(job.stock.z_max_mm));
+                let depths = if let Some(schedule) = peck_schedule {
+                    Some(
+                        schedule
+                            .depths(face, *depth_z_mm, tol, planner.cancel)
+                            .map_err(|message| format!("{id}: {message}"))?,
+                    )
+                } else {
+                    None
+                };
+                approach(&mut *planner, &mut report, [z_start, 0.])?;
+                let mut last = face;
+                let mut index = 0;
+                loop {
+                    let to = if let Some(depths) = &depths {
+                        depths.get(index).copied().unwrap_or(*depth_z_mm)
+                    } else if let Some(step) = peck_mm {
+                        let next = (last - step).max(*depth_z_mm);
+                        if next == last && last > *depth_z_mm {
+                            return Err(format!(
+                                "{id}: peck_mm cannot make representable depth progress"
+                            ));
+                        }
+                        next
+                    } else {
+                        *depth_z_mm
+                    };
+                    planner.emit(&geom, &id, [to, 0.], MoveKind::Plunge, feed, &mut report)?;
+                    if to == *depth_z_mm {
                         planner.emit(
                             &geom,
                             &id,
@@ -5693,7 +5733,36 @@ impl<'a> TurnSession<'a> {
                             None,
                             &mut report,
                         )?;
+                        break;
                     }
+                    let pullback =
+                        chip_break_lift_mm.map_or(z_start, |lift| (to + lift).min(z_start));
+                    if pullback <= to {
+                        return Err(format!(
+                            "{id}: chip_break_lift_mm cannot make representable retract progress"
+                        ));
+                    }
+                    planner.emit(
+                        &geom,
+                        &id,
+                        [pullback, 0.],
+                        MoveKind::Rapid,
+                        None,
+                        &mut report,
+                    )?;
+                    if chip_break_lift_mm.is_none() {
+                        let reentry = to + job.clearance_mm.min(last - to) / 2.;
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [reentry, 0.],
+                            MoveKind::Rapid,
+                            None,
+                            &mut report,
+                        )?;
+                    }
+                    last = to;
+                    index += 1;
                 }
                 report.passes += 1;
             }
@@ -8230,6 +8299,10 @@ mod tests {
             tool: "drill10".into(),
             depth_z_mm: -20. - cone,
             peck_mm: Some(6.),
+            peck_schedule: None,
+            chip_break_lift_mm: None,
+            through_tool_flood: false,
+            spot: None,
             feed_mm_rev: 0.12,
             rpm: 900.,
             surface_speed_m_min: None,
@@ -8246,6 +8319,46 @@ mod tests {
             if z1 <= -20. - cone {
                 assert_eq!(c.inner.upper_mm, 0., "{z0}");
             }
+        }
+        let mut scheduled = j.clone();
+        let TurnOperation::Drill {
+            peck_mm,
+            peck_schedule,
+            chip_break_lift_mm,
+            through_tool_flood,
+            ..
+        } = scheduled.operations.last_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        *peck_mm = None;
+        *peck_schedule = Some(crate::holes::PeckSchedule {
+            first_mm: 9.,
+            decrement_mm: 2.,
+            minimum_mm: 4.,
+            max_pecks: 4,
+        });
+        *chip_break_lift_mm = Some(0.5);
+        *through_tool_flood = true;
+        let result = super::plan(&scheduled, &|| false).unwrap();
+        let plunges: Vec<_> = result
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motion { motion }
+                    if motion.operation == "drill" && motion.kind == MoveKind::Plunge =>
+                {
+                    Some((motion.curve.start()[2], motion.curve.end()[2]))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            plunges.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![-9., -16., -21., -20. - cone]
+        );
+        for pecks in plunges.windows(2) {
+            assert!((pecks[0].1 + 0.5 - pecks[1].0).abs() < 1e-9);
         }
         // Deeper than the bore: the point would cut the part.
         let mut deep = j.clone();
@@ -8298,6 +8411,10 @@ mod tests {
                 tool: "drill10".into(),
                 depth_z_mm: -20.,
                 peck_mm: Some(6.),
+                peck_schedule: None,
+                chip_break_lift_mm: None,
+                through_tool_flood: false,
+                spot: None,
                 feed_mm_rev: 0.12,
                 rpm: 900.,
                 surface_speed_m_min: None,
