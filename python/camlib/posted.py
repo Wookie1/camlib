@@ -99,6 +99,19 @@ def check_tool_change_pose(machine, config):
             raise ValueError("gauge_travel_mm is a milling spindle's gauge-line travel; a lathe declares tip_travel_mm")
         _check_lathe_tool_change(machine, config)
         return
+    for op in config['operations']:
+        bound = op.get('clearance_wear_mm')
+        if op.get('kind') == 'contour' and bound is not None:
+            if not any(
+                (t.tool, t.number, t.length_register) == (op['tool'], op['tool_number'], op['length_register'])
+                and t.diameter_register is not None
+                and t.max_register_wear_mm is not None
+                and 0 <= t.max_register_wear_mm <= bound
+                for t in machine.tools
+            ):
+                raise ValueError(
+                    f"{op['id']}: the tool's D register needs a declared max_register_wear_mm no larger than clearance_wear_mm ({bound})"
+                )
     mode = machine.tool_change_position_mode
     change = config.get('tool_change')
     gauges = {t['id']: t['gauge_length_mm'] for t in config['tools']}

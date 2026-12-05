@@ -134,6 +134,24 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         return Err("the post job needs a version 1 setup manifest with its operations".into());
     }
     check_tool_change_pose(&machine, &manifest)?;
+    for op in &manifest.operations {
+        if let crate::pocket::Operation::Contour(contour) = op
+            && let Some(bound) = contour.clearance_wear_mm
+            && !machine.tools.iter().any(|t| {
+                t.tool == contour.tool
+                    && t.number == contour.tool_number
+                    && t.length_register == contour.length_register
+                    && t.diameter_register.is_some()
+                    && t.max_register_wear_mm
+                        .is_some_and(|actual| actual.is_finite() && actual >= 0. && actual <= bound)
+            })
+        {
+            return Err(format!(
+                "{}: the tool's D register needs a declared max_register_wear_mm no larger than clearance_wear_mm ({bound})",
+                contour.id
+            ));
+        }
+    }
     let header = Program {
         version: 1,
         id: input.program_id,

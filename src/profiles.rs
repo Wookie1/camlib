@@ -55,6 +55,8 @@ pub(crate) enum ProfileDepths {
 enum Phase {
     Lift,
     Approach,
+    SwitchOn,
+    SwitchOff,
     Entry,
     LeadIn,
     Cut,
@@ -87,6 +89,8 @@ pub(crate) struct ProfileMotion {
     /// Cutter compensation side per loop (empty: none), and events due.
     pub sides: Vec<crate::motion::CompensationSide>,
     events: Vec<crate::motion::Event>,
+    /// Wear bound and non-cutting tool sections (radius, lowest Z above tip).
+    clearance_wear: Option<(f64, Vec<(f64, f64)>)>,
     /// Holding tabs, and the current loop's cut moves (ring, pass, moves).
     pub tabs: Option<TabPlan>,
     cut: Option<(usize, usize, Vec<CutMove>)>,
@@ -484,6 +488,27 @@ pub(crate) fn lead_point(edges: &[Stroke], z: f64, length: f64, end: bool) -> cr
     p[1] += sign * length * t[1];
     p
 }
+/// The remote end of a lead. Its straight section follows the tangent at
+/// the far end of any arc, including when extended for a clearance switch.
+pub(crate) fn lead_far_point(
+    edges: &[Stroke],
+    z: f64,
+    length: f64,
+    arc: Option<ArcLead>,
+    scrap_left: bool,
+    out: bool,
+) -> crate::motion::Vec3 {
+    if arc.is_none() {
+        return lead_point(edges, z, length, out);
+    }
+    let moves = lead_curves(edges, z, length, arc, scrap_left, out);
+    if out {
+        moves.last().unwrap().end()
+    } else {
+        moves[0].start()
+    }
+}
+
 /// An arc lead (#510): a tangent arc of `radius_mm` sweeping `sweep_deg`
 /// (more than 0, at most 180) between the loop and the lead's straight part
 /// (`lead_in_mm` / `lead_out_mm`, tangent to the arc's far end; 0 for the
@@ -689,6 +714,7 @@ impl ProfileMotion {
             cuts: 0,
             closed_loops: 0,
             sides: vec![],
+            clearance_wear: None,
             events: vec![],
             tabs: None,
             cut: None,
@@ -774,8 +800,45 @@ impl ProfileMotion {
         }
         Ok(())
     }
+    fn wear_staging_point(&self, ring: usize, z: f64, out: bool) -> crate::motion::Vec3 {
+        let length = if out {
+            self.settings.lead_out
+        } else {
+            self.settings.lead_in
+        };
+        lead_far_point(
+            &self.loops[ring],
+            z,
+            2. * length,
+            self.arc_leads[usize::from(out)],
+            self.scrap_left[ring],
+            out,
+        )
+    }
+    fn staged_wear(
+        &self,
+        ring: usize,
+        position: crate::motion::Vec3,
+    ) -> Option<crate::motion::Event> {
+        let (wear, _) = self.clearance_wear.as_ref()?;
+        let staging = self.wear_staging_point(ring, self.settings.heights.clearance, false);
+        (position == staging).then(|| crate::motion::Event::CutterCompensation {
+            side: self.sides[ring],
+            plane: crate::motion::Plane::Xy,
+            max_wear_mm: Some(*wear),
+            amount_mm: None,
+        })
+    }
+    pub fn enable_clearance_wear(&mut self, wear: f64, sections: Vec<(f64, f64)>) {
+        self.clearance_wear = Some((wear, sections));
+        if self.staged_wear(0, self.initial).is_some() {
+            self.phase = Phase::SwitchOn;
+        }
+    }
     pub fn prefix_events(&self) -> Vec<crate::motion::Event> {
-        self.settings.prefix_events(self.initial)
+        let mut events = self.settings.prefix_events(self.initial);
+        events.extend(self.staged_wear(0, self.initial));
+        events
     }
     pub fn suffix_events(&self) -> Vec<crate::motion::Event> {
         self.settings.suffix_events()
@@ -906,6 +969,15 @@ impl ProfileMotion {
                     // Travel at the current rapid height (clearance before the
                     // first pass, the retract height between passes).
                     let mut end = self.entry_point(z, s.lead_in);
+                    let next = if self.clearance_wear.is_some() {
+                        // Start the switch on an unbroken tangent. If the
+                        // spindle is already at the staging point, start the
+                        // event there; the switch itself is always nonzero.
+                        end = self.wear_staging_point(self.ring, z, false);
+                        Phase::SwitchOn
+                    } else {
+                        Phase::Descend
+                    };
                     end[2] = self.position[2];
                     (
                         Curve::Line {
@@ -913,9 +985,25 @@ impl ProfileMotion {
                             end,
                         },
                         MoveKind::Rapid,
-                        Phase::Descend,
+                        next,
                     )
                 }
+                Phase::SwitchOn => (
+                    Curve::Line {
+                        start: self.position,
+                        end: self.entry_point(s.heights.clearance, s.lead_in),
+                    },
+                    MoveKind::Rapid,
+                    Phase::Descend,
+                ),
+                Phase::SwitchOff => (
+                    Curve::Line {
+                        start: self.position,
+                        end: self.wear_staging_point(self.ring, s.heights.clearance, true),
+                    },
+                    MoveKind::Rapid,
+                    Phase::Approach,
+                ),
                 Phase::Descend => (
                     Curve::Line {
                         start: self.position,
@@ -1037,6 +1125,14 @@ impl ProfileMotion {
                     MoveKind::Lead,
                     Phase::Retract,
                 ),
+                Phase::Retract if self.clearance_wear.is_some() => (
+                    Curve::Line {
+                        start: self.position,
+                        end: [self.position[0], self.position[1], s.heights.clearance],
+                    },
+                    MoveKind::Retract,
+                    Phase::SwitchOff,
+                ),
                 Phase::Retract => {
                     // Fed only through the stock beside the tool, then the
                     // rest of the way as its own retract (#441).
@@ -1091,6 +1187,18 @@ impl ProfileMotion {
                     curve.end()
                 ));
             }
+            if let Some((wear, sections)) = &self.clearance_wear
+                && matches!(self.phase, Phase::Descend | Phase::Entry | Phase::Retract)
+            {
+                let mut low = curve.start();
+                low[2] = low[2].min(curve.end()[2]);
+                if !stock.bounds_below_tool(sections, low, *wear + s.tolerance, -s.tolerance) {
+                    return Err(format!(
+                        "{}: the tool body lacks stock clearance on the offset descent or retract; change the leads or clear the stock first",
+                        s.id
+                    ));
+                }
+            }
             let motion = if matches!(curve,Curve::Line {start,end}if start==end) {
                 None
             } else {
@@ -1129,22 +1237,26 @@ impl ProfileMotion {
                 // part, after its arc (`sides`, below).
                 if phase == Phase::LeadOut
                     && self.arc_leads[1].is_some()
+                    && self.clearance_wear.is_none()
                     && next == phase
                     && !self.sides.is_empty()
                 {
                     self.events.push(Event::CutterCompensation {
                         side: CompensationSide::Off,
+                        max_wear_mm: None,
                         plane: crate::motion::Plane::Xy,
                         amount_mm: None,
                     });
                 }
             }
-            if phase == Phase::Entry
+            if ((phase == Phase::Entry && self.clearance_wear.is_none())
+                || (phase == Phase::Approach && self.clearance_wear.is_some()))
                 && let Some(side) = self.sides.get(self.ring)
             {
                 self.events.push(Event::CutterCompensation {
                     side: *side,
                     plane: crate::motion::Plane::Xy,
+                    max_wear_mm: self.clearance_wear.as_ref().map(|(wear, _)| *wear),
                     amount_mm: None,
                 });
             }
@@ -1157,16 +1269,28 @@ impl ProfileMotion {
                     self.closed_loops += 1;
                     // With an arc lead-out, after its arc (FANUC: start-up
                     // and cancel only in G00/G01, see contour.rs).
-                    if !self.sides.is_empty() && self.arc_leads[1].is_none() {
+                    if !self.sides.is_empty()
+                        && self.clearance_wear.is_none()
+                        && self.arc_leads[1].is_none()
+                    {
                         self.events.push(Event::CutterCompensation {
                             side: CompensationSide::Off,
                             plane: crate::motion::Plane::Xy,
+                            max_wear_mm: None,
                             amount_mm: None,
                         });
                     }
                 }
             }
-            if phase == Phase::Rise {
+            if phase == Phase::Retract && self.clearance_wear.is_some() {
+                self.events.push(Event::CutterCompensation {
+                    side: CompensationSide::Off,
+                    plane: crate::motion::Plane::Xy,
+                    max_wear_mm: None,
+                    amount_mm: None,
+                });
+            }
+            if matches!(phase, Phase::Rise | Phase::SwitchOff) {
                 self.ring += 1;
                 if self.ring == self.loops.len() {
                     self.ring = 0;
@@ -1175,6 +1299,12 @@ impl ProfileMotion {
                 if self.pass == self.passes {
                     self.phase = Phase::Done;
                 }
+            }
+            if self.phase == Phase::Approach
+                && let Some(event) = self.staged_wear(self.ring, self.position)
+            {
+                self.events.push(event);
+                self.phase = Phase::SwitchOn;
             }
             if motion.is_some() {
                 return Ok(motion);

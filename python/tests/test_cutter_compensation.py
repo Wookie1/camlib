@@ -3,6 +3,7 @@ over the lead-in and G40 before the lead-out, decoded and checked."""
 
 from camlib.postprocessor import GCodeDialect
 
+from dataclasses import replace
 import unittest
 
 import camlib
@@ -100,6 +101,112 @@ class CutterCompensationTest(unittest.TestCase):
                 self.assertTrue(
                     nc[i + 1].startswith("G1 ") and nc[i + 1].split()[3] == nc[i - 1].split()[3], nc[i - 1 : i + 2]
                 )
+
+    def test_lnc_switches_at_clearance_on_every_pass(self):
+        from test_lnc_mill_post import lnc, LNCMillPost, LNCMillDecoder
+
+        j = job(clearance_wear_mm=0.02, floor_z_mm=6, retract_z_mm=13, feed_z_mm=12, radial_allowance_mm=0.05)
+        tool = replace(machine(j).tools[0], max_register_wear_mm=0.02)
+        m = lnc((tool,), max_sweep_rad=1.5707963267948966)
+        nc = posted_text(j, m, LNCMillPost, LNCMillDecoder, lowering=camlib.LoweringOptions(native_arcs=True))
+        z = j.setups[0].initial_position_mm[2]
+        sides = []
+        for line in nc:
+            words = line.split()
+            if not words or words[0] not in ("G1", "G2", "G3"):
+                continue
+            new_z = next((float(w[1:]) for w in words if w.startswith("Z")), z)
+            if side := next((w for w in words if w in ("G41", "G42", "G40")), None):
+                self.assertEqual((z, new_z), (14, 14), line)
+                self.assertTrue(any(w.startswith(("X", "Y")) for w in words), line)
+                sides.append(side)
+            z = new_z
+        self.assertEqual(sides, ["G41", "G40"] * 2, nc)
+
+        # Count physical non-XY blocks, including modal commands which
+        # produce no motion event in the independent decoder.
+        decoder = LNCMillDecoder(m, j.compile().setup("top").program_header())
+        for line in nc:
+            decoder.read_line(line, {"id": 1, "operation": "walls", "kind": "rapid"})
+            if "G41" in line.split():
+                break
+        for _ in range(8):
+            decoder.read_line("G90")
+        with self.assertRaisesRegex(ValueError, "eight consecutive blocks"):
+            decoder.read_line("G90")
+        with self.assertRaisesRegex(Exception, "max_register_wear_mm"):
+            posted_text(j, lnc((replace(tool, max_register_wear_mm=0.1),)), LNCMillPost, LNCMillDecoder)
+        # The programmed tip and its 0.02 mm normal offset fit in X.
+        # The controller's outside join can reach sqrt(2) times the wear.
+        tight = replace(m, tip_travel_mm=((-3, -3, 0), (33.079, 40, 20)))
+        with self.assertRaisesRegex(Exception, "travel"):
+            posted_text(j, tight, LNCMillPost, LNCMillDecoder, lowering=camlib.LoweringOptions(native_arcs=True))
+        unsupported = replace(machine(j), tools=(tool,))
+        with self.assertRaisesRegex(Exception, "compensated_axial_blocks"):
+            posted_text(j, unsupported)
+
+    def test_vertical_wear_column_must_clear_the_retained_wall(self):
+        j = job(clearance_wear_mm=0.08, radial_allowance_mm=0.05)
+        with self.assertRaisesRegex(Exception, "lacks clearance from the part"), j.regenerate() as run:
+            list(run)
+
+    def test_displaced_descent_clears_material_declared_to_stand(self):
+        def walls(edge_y):
+            wall = PlanarRegion(
+                "neighbour",
+                (Component(Boundary.polygon(((12.8, 3.7), (13.2, 3.7), (13.2, edge_y), (12.8, edge_y)))),),
+                1e-4,
+            )
+            return job(clearance_wear_mm=0.02, radial_allowance_mm=0.05, protect=wall)
+
+        with walls(3.8).regenerate() as run:
+            list(run)
+        with (
+            self.assertRaisesRegex(Exception, "descent or retract.*protected material"),
+            walls(3.937).regenerate() as run,
+        ):
+            list(run)
+
+    def test_displaced_cut_stays_clear_of_a_neighboring_wall_between_leads(self):
+        # Midway along the straight lower wall, at least 6 mm from either
+        # lead. The normal offset alone reaches the second wall position.
+        def cut(edge_y):
+            wall = PlanarRegion(
+                "neighbour",
+                (Component(Boundary.polygon(((19.8, 3.7), (20.2, 3.7), (20.2, edge_y), (19.8, edge_y)))),),
+                1e-4,
+            )
+            with job(clearance_wear_mm=0.02, radial_allowance_mm=0.05, protect=wall).regenerate() as run:
+                list(run)
+
+        cut(3.8)
+        with self.assertRaisesRegex(Exception, "protected material"):
+            cut(3.937)
+
+    def test_fixture_beside_the_offset_plunge(self):
+        from camlib.verification import Prism, Scene, StreamChecks
+
+        # At the lead start the programmed cutter reaches Y3.945. The
+        # fixture ends at Y3.937, inside the possible reach of 0.02 mm wear.
+        footprint = PlanarRegion(
+            "clamp", (Component(Boundary.polygon(((12.8, 3.7), (13.2, 3.7), (13.2, 3.937), (12.8, 3.937)))),), 1e-4
+        )
+        scene = Scene("set", "1", (Prism("clamp", footprint, 9.1, 9.9),))
+
+        def checks(wear):
+            j = job(clearance_wear_mm=wear, radial_allowance_mm=0.05)
+            setup = replace(j.setups[0], verification=StreamChecks(scene=scene))
+            with replace(j, setups=(setup,)).regenerate() as run:
+                return [
+                    u.update.check["report"]["status"]
+                    for u in run
+                    if getattr(u.update, "kind", None) == "motion" and hasattr(u.update, "check")
+                ]
+
+        nominal = checks(None)
+        self.assertTrue(nominal)
+        self.assertEqual(set(nominal), {"clear"})
+        self.assertIn("uncertain", checks(0.02))
 
     def test_conventional_milling_is_right(self):
         j = job(cutting_sense="conventional")

@@ -1161,6 +1161,7 @@ impl Decoder {
             return Ok(vec![Event::CutterCompensation {
                 side: CompensationSide::Off,
                 plane: self.compensation_plane(),
+                max_wear_mm: None,
                 amount_mm: None,
             }]);
         }
@@ -1192,6 +1193,11 @@ impl Decoder {
         Ok(vec![Event::CutterCompensation {
             side: self.compensation,
             plane: self.compensation_plane(),
+            max_wear_mm: self
+                .active
+                .as_ref()
+                .filter(|_| self.compensation_plane() == Plane::Xy && d.compensation_register)
+                .and_then(|t| t.max_register_wear_mm),
             amount_mm: None,
         }])
     }

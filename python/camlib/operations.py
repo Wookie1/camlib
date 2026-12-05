@@ -1452,6 +1452,7 @@ class Contour:
     # with G41/G42 (on over the lead-in, off over the lead-out) so the
     # controller adds the tool's wear register; needs both leads.
     compensation: str = "computer"
+    clearance_wear_mm: float | None = field(default=None, kw_only=True)
     # 'climb' (default) or 'conventional' milling with a clockwise spindle.
     cutting_sense: str = "climb"
     # Holding tabs (camlib.Tabs) on through-cuts; None: no tabs.
@@ -1491,7 +1492,7 @@ class Contour:
             arc = result.pop(key)
             if arc is not None:
                 result[key] = arc.to_dict() if hasattr(arc, "to_dict") else dict(arc)
-        for key in ('retract_z_mm', 'feed_z_mm'):
+        for key in ('retract_z_mm', 'feed_z_mm', 'clearance_wear_mm'):
             if result[key] is None:
                 result.pop(key)
         if result['compensation'] == 'computer':

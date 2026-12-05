@@ -63,6 +63,7 @@ fn caps() -> Capabilities {
         max_tool_number: 99,
         max_length_register: 99,
         max_work_offset: 9,
+        compensated_axial_blocks: None,
         tool_changes: true,
         flood: true,
         mist: false,

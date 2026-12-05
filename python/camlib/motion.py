@@ -333,6 +333,7 @@ class CutterCompensation:
     # The plane it works in: "xy" (mills) or "xz" (lathes, G18).
     plane: str = "xy"
     amount_mm: float | None = None
+    max_wear_mm: float | None = None
 
     def to_dict(self):
         data = {"kind": "cutter_compensation", "side": self.side}
@@ -340,6 +341,8 @@ class CutterCompensation:
             data["plane"] = self.plane
         if self.amount_mm is not None:
             data["amount_mm"] = self.amount_mm
+        if self.max_wear_mm is not None:
+            data["max_wear_mm"] = self.max_wear_mm
         return data
 
 

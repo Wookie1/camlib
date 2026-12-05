@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 import math
 import re
 
+from camlib.motion import Arc, Helix, Motion
 from camlib.post import Machine, GCodeDialect, GCodePost, NativeGCodeDecoder, post_events
 
 # The manual's M table (p.3) lists only M00, M01, M02, M30, M98 and M99.
@@ -96,6 +97,9 @@ def _dialect(
         chip_break_lift_mm=chip_break_return_mm,
         oriented_edge_deg=fine_bore_edge_deg,
         compensation_with_move=True,
+        # Milling Programming Manual pp.27–37, Radius Compensation:
+        # at most eight consecutive non-XY blocks under established G41/G42.
+        compensated_axial_blocks=8,
     )
 
 
@@ -293,6 +297,7 @@ class LNCMillDecoder(NativeGCodeDecoder):
     def __init__(self, machine, program):
         super().__init__(machine, program)
         self.end_seen = False
+        self.blocks_without_xy = 0
         # M29 S read; the next block must be the G84/G74 it selects.
         self.rigid_armed = False
         # A G84/G74 rigid cycle is open: M28 must come before its G80.
@@ -311,6 +316,24 @@ class LNCMillDecoder(NativeGCodeDecoder):
             raise ValueError('unsupported LNC comment or block syntax')
         if not body:
             return []
+        was_compensated = self.compensation != 'off'
+        events = self._read_block(body, context)
+        if was_compensated and self.compensation != 'off':
+            xy_motion = any(
+                isinstance(e, Motion)
+                and (
+                    e.curve.start[:2] != e.curve.end[:2] or isinstance(e.curve, (Arc, Helix)) and e.curve.plane == 'xy'
+                )
+                for e in events
+            )
+            self.blocks_without_xy = 0 if xy_motion else self.blocks_without_xy + 1
+            if self.blocks_without_xy > self.machine.dialect.compensated_axial_blocks:
+                raise ValueError("LNC cutter compensation exceeds eight consecutive blocks without XY motion")
+        else:
+            self.blocks_without_xy = 0
+        return events
+
+    def _read_block(self, body, context):
         compact = re.sub(r'\s+', '', body)
         pieces = _WORD.findall(compact)
         if ''.join(a + b for a, b in pieces) != compact:

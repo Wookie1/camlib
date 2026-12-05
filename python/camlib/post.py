@@ -32,6 +32,7 @@ class ToolSetting:
     # Required by Machine(tool_change_position_mode="preserve_carriage") (the
     # T word only applies the new offset, no axis moves); not read otherwise.
     carriage_to_tip_mm: tuple | None = None
+    max_register_wear_mm: float | None = None
 
     @classmethod
     def for_tool(
@@ -43,6 +44,7 @@ class ToolSetting:
         position_after_mm=None,
         diameter_register=None,
         carriage_to_tip_mm=None,
+        max_register_wear_mm=None,
     ):
         return cls(
             tool.id,
@@ -52,6 +54,7 @@ class ToolSetting:
             position_after_mm,
             diameter_register,
             carriage_to_tip_mm,
+            max_register_wear_mm,
         )
 
 

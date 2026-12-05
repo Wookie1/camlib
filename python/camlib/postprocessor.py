@@ -385,6 +385,9 @@ class GCodeDialect:
     # compensation on or off (FANUC 0i §14.4 start-up/cancel, Haas), not on a
     # line of their own (LinuxCNC, Centroid).
     compensation_with_move: bool = False
+    # Opt in only for documented XY wear joins whose excursion from the
+    # programmed strokes is at most sqrt(2) times the radial register.
+    compensated_axial_blocks: int | None = field(default=None, kw_only=True)
     # Lathes: G41/G42 carry no register word (the T word's offset holds the
     # nose radius and tip direction).
     compensation_register: bool = True
@@ -489,6 +492,10 @@ class GCodeDialect:
             not re.fullmatch('[A-Z]', self.tap_pitch_word) or self.tap_pitch_word in (*letters, 'G', 'M', 'N', 'R')
         ):
             raise ValueError('tap_pitch_word must be a free uppercase letter')
+        if self.compensated_axial_blocks is not None and (
+            type(self.compensated_axial_blocks) is not int or not 1 <= self.compensated_axial_blocks <= 255
+        ):
+            raise ValueError('compensated_axial_blocks must be the documented limit from 1 to 255')
         if self.compensation_amount_word is not None and (
             not re.fullmatch('[A-Z]', self.compensation_amount_word)
             or self.compensation_amount_word in (*letters, 'G', 'M', 'N', self.compensation_word)
@@ -793,6 +800,17 @@ class Machine:
             t if t.carriage_to_tip_mm is None else replace(t, carriage_to_tip_mm=tuple(t.carriage_to_tip_mm))
             for t in tools
         )
+        if any(
+            t.max_register_wear_mm is not None
+            and (
+                t.diameter_register is None
+                or type(t.max_register_wear_mm) not in (float, int)
+                or not math.isfinite(t.max_register_wear_mm)
+                or t.max_register_wear_mm < 0.0
+            )
+            for t in tools
+        ):
+            raise ValueError('max_register_wear_mm needs a D register and a finite nonnegative radial wear')
         object.__setattr__(self, 'tools', tools)
         for name in ('frame', 'work_to_machine'):
             value = getattr(self, name)
@@ -1035,6 +1053,8 @@ class Machine:
         if not self.schedule_post_feeds:
             data.pop('schedule_post_feeds')
         for tool in data['tools']:
+            if tool['max_register_wear_mm'] is None:
+                tool.pop('max_register_wear_mm')
             if tool['carriage_to_tip_mm'] is None:
                 tool.pop('carriage_to_tip_mm')
         if data['dialect']['dwell_max_s'] is None:
@@ -1047,6 +1067,8 @@ class Machine:
             data.pop('tool_xy_offsets_mm', None)
         if data['dialect']['compensation_amount_word'] is None:
             data['dialect'].pop('compensation_amount_word')
+        if data['dialect']['compensated_axial_blocks'] is None:
+            data['dialect'].pop('compensated_axial_blocks')
         return data
 
     def schedule(self, program, *, adjust_feeds=True, cancel=None):
@@ -1087,6 +1109,11 @@ class Machine:
             max_tool_number=self.max_tool_number,
             max_length_register=self.max_length_register,
             max_work_offset=len(self.dialect.work_offsets),
+            **(
+                {'compensated_axial_blocks': self.dialect.compensated_axial_blocks}
+                if self.dialect.compensated_axial_blocks is not None
+                else {}
+            ),
             tool_changes=self.tool_changes,
             flood=self.flood,
             mist=self.mist,
@@ -3069,7 +3096,9 @@ class GCodeDecoder(_TransactionCopy):
             ):
                 raise ValueError('cutter compensation D register differs from the active tool\'s declared register')
         self.compensation = 'left' if effect == 'radius_left' else 'right'
-        return [CutterCompensation(self.compensation, self._compensation_plane())]
+        plane = self._compensation_plane()
+        bound = self.active.max_register_wear_mm if plane == "xy" and d.compensation_register else None
+        return [CutterCompensation(self.compensation, plane, max_wear_mm=bound)]
 
     def _compensation_plane(self):
         # G18 on a lathe: XZ; otherwise the mill's XY.

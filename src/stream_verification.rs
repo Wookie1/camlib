@@ -851,6 +851,7 @@ impl Tracker {
 }
 
 pub(crate) struct Runtime {
+    wear_by_operation: HashMap<String, f64>,
     scene: Option<verification::PreparedScene>,
     targets: Vec<material::PreparedMaterial>,
     /// Per surface target: every motion proven against it (#72).
@@ -905,6 +906,16 @@ impl Runtime {
             })
             .collect::<Result<_, String>>()?;
         let mut runtime = Self {
+            wear_by_operation: manifest
+                .operations
+                .iter()
+                .filter_map(|op| match op {
+                    Operation::Contour(c) => c
+                        .clearance_wear_mm
+                        .map(|w| (c.id.clone(), crate::motion::wear_corner_reach(w))),
+                    _ => None,
+                })
+                .collect(),
             scene: binding
                 .config
                 .scene
@@ -1026,7 +1037,17 @@ impl Runtime {
             .scene
             .as_ref()
             .map(|scene| {
-                scene.verify_motion_digested(tool, motion, tool_sha256, &motion_sha256, cancel)
+                scene.verify_motion_digested(
+                    tool,
+                    motion,
+                    tool_sha256,
+                    &motion_sha256,
+                    self.wear_by_operation
+                        .get(&motion.operation)
+                        .copied()
+                        .unwrap_or(0.),
+                    cancel,
+                )
             })
             .transpose()?
             .map(Box::new);

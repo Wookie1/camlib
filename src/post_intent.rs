@@ -129,6 +129,28 @@ pub struct IntentChecker {
     gauge_lengths: std::collections::HashMap<String, f64>,
 }
 
+/// The program may certify a wider range than the installed register needs.
+/// This bound is setup metadata; G41/G42 select the physical D register.
+fn agrees_with_wear(expected: &Event, actual: &Event) -> bool {
+    match (expected, actual) {
+        (
+            Event::CutterCompensation {
+                side: a,
+                plane: p,
+                amount_mm: None,
+                max_wear_mm: x,
+            },
+            Event::CutterCompensation {
+                side: b,
+                plane: q,
+                amount_mm: None,
+                max_wear_mm: y,
+            },
+        ) => a == b && p == q && x.is_none_or(|limit| y.is_some_and(|v| v >= 0. && v <= limit)),
+        _ => expected == actual,
+    }
+}
+
 /// Transport bound on the blocks one source event writes: 8, or for a
 /// probing cycle, which writes all its moves and their checks, 512 (a cycle
 /// has at most a few dozen moves of at most four blocks each).
@@ -698,7 +720,7 @@ impl IntentChecker {
     /// A decoded move against the machine's travel, in closed form: its
     /// declared ends and, for an arc or helix, where each machine coordinate
     /// is stationary, in any work frame.
-    fn check_curve(&self, curve: &Curve, tool: &str) -> Result<(), String> {
+    fn check_curve(&self, curve: &Curve, tool: &str, wear: Option<f64>) -> Result<(), String> {
         let Some(travel) = self.tip_travel(Some(tool))? else {
             return Ok(());
         };
@@ -706,9 +728,15 @@ impl IntentChecker {
         // A decoded arc is inside only by its endpoint gap: the controller's
         // path between a start and an end radius that disagree is not known
         // closer than that (`travel::ArcGap::Executed`).
-        match crate::travel::curve_outside(
-            &self.settings.work_to_machine,
+        let frame = &self.settings.work_to_machine;
+        let bounds = crate::travel::Calibration::lateral(
+            frame,
+            crate::motion::wear_corner_reach(wear.unwrap_or(0.)),
+        );
+        match crate::travel::curve_calibrated(
+            frame,
             &travel,
+            &bounds,
             &path,
             crate::travel::ArcGap::Executed,
         )? {
@@ -888,7 +916,7 @@ impl IntentChecker {
         if let Some(change) = self.deferred_compensation.take() {
             if !matches!(expected, Event::Motion { .. })
                 || actual.len() != 2
-                || actual[0] != change
+                || !agrees_with_wear(&change, &actual[0])
                 || !matches!(actual[1], Event::Motion { .. })
             {
                 return Err(format!(
@@ -939,6 +967,7 @@ impl IntentChecker {
         {
             return Err(format!("event {index}: post wrote no block"));
         }
+        let previous_wear = self.decoded.wear_bound;
         let previous_tool = self.decoded.active_tool().map(str::to_owned);
         let previous_position = self.decoded.summary.final_position_mm;
         self.decoded.consume(actual)?;
@@ -1030,7 +1059,7 @@ impl IntentChecker {
                         index
                     ));
                 }
-                self.check_curve(&b.curve, &b.tool)?;
+                self.check_curve(&b.curve, &b.tool, self.decoded.wear_bound.or(previous_wear))?;
                 (Some(b.clone()), Some(bound))
             }
             (
@@ -1154,12 +1183,14 @@ impl IntentChecker {
                     side: a,
                     plane: pa,
                     amount_mm: Some(x),
+                    ..
                 },
                 [
                     Event::CutterCompensation {
                         side: b,
                         plane: pb,
                         amount_mm: Some(y),
+                        ..
                     },
                 ],
             ) if a == b && pa == pb && (x - y).abs() <= self.settings.tolerance_mm => (None, None),
@@ -1190,6 +1221,9 @@ impl IntentChecker {
             (Event::Dwell { seconds: a }, [Event::Dwell { seconds: b }])
                 if *b >= a - 0.0005 && *b <= a + 0.01 =>
             {
+                (None, None)
+            }
+            (Event::CutterCompensation { .. }, [single]) if agrees_with_wear(expected, single) => {
                 (None, None)
             }
             (_, [single])

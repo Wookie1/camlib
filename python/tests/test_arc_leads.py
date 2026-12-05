@@ -127,6 +127,43 @@ class ArcLeadTest(unittest.TestCase):
             following = words(body[i + 1]).get("G", [])
             self.assertIn(1.0, following, body[i : i + 2])
 
+    def test_clearance_switches_extend_the_straight_tangents_of_the_arc_leads(self):
+        from dataclasses import replace
+        from test_lnc_mill_post import lnc, LNCMillPost, LNCMillDecoder
+
+        arc = camlib.ArcLead(4, 90)
+        j = job(
+            lead_in_arc=arc, lead_out_arc=arc, compensation="wear", clearance_wear_mm=0.02, radial_allowance_mm=0.05
+        )
+        tool = replace(machine(j).tools[0], max_register_wear_mm=0.02)
+        table = lnc((tool,), max_sweep_rad=math.pi / 2)
+        nc = posted_text(j, table, LNCMillPost, LNCMillDecoder, lowering=camlib.LoweringOptions(native_arcs=True))
+        # At clearance, the on/off move must extend the straight portion
+        # of the rounded lead below it in the same XY direction.
+        xy_moves = []
+        at = [0.0, 0.0, 14.0]
+        for line in nc:
+            w = words(line)
+            end = [w.get(k, [at[n]])[0] for n, k in enumerate("XYZ")]
+            if at[:2] != end[:2]:
+                xy_moves.append((at, end, w.get("G", [])))
+            at = end
+        switched = 0
+        for i, (start, end, gs) in enumerate(xy_moves):
+            if any(g in (41, 42) for g in gs):
+                lead_start, lead_end, _ = xy_moves[i + 1]
+            elif 40 in gs:
+                lead_start, lead_end, _ = xy_moves[i - 1]
+            else:
+                continue
+            self.assertEqual((start[2], end[2]), (14.0, 14.0))
+            self.assertLess(lead_end[2], 10.0)
+            for axis in (0, 1):
+                self.assertAlmostEqual(end[axis] - start[axis], lead_end[axis] - lead_start[axis], delta=0.002)
+            self.assertAlmostEqual(math.dist(start[:2], end[:2]), 2.0, delta=0.002)
+            switched += 1
+        self.assertEqual(switched, 4)
+
     def test_an_arc_alone_with_wear_compensation_is_refused(self):
         j = job(
             lead_in_arc=camlib.ArcLead(4, 90), lead_out_arc=camlib.ArcLead(4, 90), lead_in_mm=0, compensation="wear"

@@ -134,6 +134,40 @@ fn contour_rectangle_retains_corner_arcs_and_continuously_admits_tangent_leads()
     }
 }
 #[test]
+fn clearance_wear_switches_bracket_the_plunge_and_retract() {
+    let mut op = operation();
+    op.boundaries = Boundaries::Outer;
+    op.compensation = Compensation::Wear;
+    op.lead_in_mm = 4.;
+    op.lead_out_mm = 4.;
+    op.clearance_wear_mm = Some(0.02);
+    op.radial_allowance_mm = 0.05;
+    let z = op.clearance_z_mm;
+    let mut p = plan(op).unwrap();
+    let mut stock = Stock::new(fixture().stock.height().unwrap().clone()).unwrap();
+    let mut pending = false;
+    let mut switches = 0;
+    while let Some(m) = p
+        .next_motion_with_stock(&stock, &AtomicBool::new(false))
+        .unwrap()
+    {
+        if pending {
+            let (a, b) = (m.curve.start(), m.curve.end());
+            assert_eq!((a[2], b[2]), (z, z));
+            assert_ne!(a[..2], b[..2]);
+            switches += 1;
+        }
+        commit(&mut stock, &m);
+        pending = p
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, Event::CutterCompensation { .. }));
+    }
+    assert_eq!(switches, 2 * p.report().depth_passes);
+    assert!(!pending);
+}
+
+#[test]
 fn contour_allowances_partial_depth_and_direction_are_explicit() {
     let mut op = operation();
     op.radial_allowance_mm = 0.2;

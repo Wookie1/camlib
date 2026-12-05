@@ -797,6 +797,8 @@ pub enum Event {
         plane: Plane,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         amount_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_wear_mm: Option<f64>,
     },
     /// The next `covers` motions are one probing cycle (`crate::probe`):
     /// protected positioning, guarded measuring moves to the expected
@@ -825,6 +827,16 @@ pub enum CompensationSide {
     Off,
     Left,
     Right,
+}
+
+/// Lateral envelope for bounded XY wear. LNC M8000 programming manual,
+/// pp. 32–35: inner joins trim the two offsets; on an outer join each
+/// tangent extends at most one register radius beyond its normal offset
+/// (the acute-angle construction clips both extensions there). The normal
+/// and tangent are orthogonal, so even the corners stay within sqrt(2) D
+/// of the programmed path. A straight through lead uses only D.
+pub(crate) fn wear_corner_reach(register_mm: f64) -> f64 {
+    std::f64::consts::SQRT_2 * register_mm
 }
 
 /// Canned drilling cycle types.
@@ -923,6 +935,11 @@ pub struct Capabilities {
     pub max_tool_number: u32,
     pub max_length_register: u32,
     pub max_work_offset: u8,
+    /// Documented number of consecutive Z-only blocks under established
+    /// XY cutter compensation with joins bounded by `wear_corner_reach`.
+    /// Unspecified controllers allow none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compensated_axial_blocks: Option<u8>,
     pub tool_changes: bool,
     pub flood: bool,
     pub mist: bool,
@@ -1082,6 +1099,8 @@ pub struct ProgramValidator {
     /// the straight XY move that turns it on or off.
     compensation: CompensationSide,
     compensation_move: bool,
+    compensated_axial_run: u8,
+    pub(crate) wear_bound: Option<f64>,
     /// The plane compensation works in: XY (mills), or XZ (lathes, G18),
     /// set by the straight move that turns it on.
     compensation_plane: Option<Plane>,
@@ -1153,6 +1172,8 @@ impl ProgramValidator {
             covered: 0,
             compensation: CompensationSide::Off,
             compensation_move: false,
+            compensated_axial_run: 0,
+            wear_bound: None,
             compensation_plane: None,
             oriented: None,
             beams: program
@@ -1215,6 +1236,8 @@ impl ProgramValidator {
         let mut covered = self.covered;
         let mut compensation = self.compensation;
         let mut compensation_move = self.compensation_move;
+        let mut wear_bound = self.wear_bound;
+        let mut axial_run = self.compensated_axial_run;
         let mut compensation_plane = self.compensation_plane;
         let mut oriented = self.oriented;
         let mut beam_on = self.beam_on;
@@ -1598,7 +1621,23 @@ impl ProgramValidator {
                     side,
                     plane,
                     amount_mm,
+                    max_wear_mm,
                 } => {
+                    if let Some(wear) = max_wear_mm
+                        && (*plane != Plane::Xy
+                            || *side == CompensationSide::Off
+                            || amount_mm.is_some()
+                            || !wear.is_finite()
+                            || *wear < 0.
+                            || beam_tool(&active_tool))
+                    {
+                        return Err(error(
+                            "max_wear_mm bounds the radial D register on an XY milling wear start",
+                        ));
+                    }
+                    if *side != CompensationSide::Off {
+                        wear_bound = *max_wear_mm;
+                    }
                     if *plane == Plane::Yz {
                         return Err(error("cutter compensation works in XY or XZ"));
                     }
@@ -1833,13 +1872,44 @@ impl ProgramValidator {
                             Plane::Xy => line || in_plane_curve,
                             _ => line || in_plane_curve && start[1] == end[1],
                         };
-                        if !in_plane || (compensation_move && !(line && flat)) {
+                        if compensation_move
+                            && let Some(bound) = wear_bound
+                            && (end[0] - start[0]).hypot(end[1] - start[1]) <= bound
+                        {
+                            return Err(m_error(
+                                "the compensation switch move must be longer than the largest radial wear",
+                            ));
+                        }
+                        let axial = wear_bound.is_some()
+                            && plane == Plane::Xy
+                            && !compensation_move
+                            && !in_plane
+                            && matches!(m.curve, Curve::Line { .. })
+                            && start[2] != end[2]
+                            && !beam_tool(&active_tool);
+                        if axial {
+                            // A controller-independent program can represent the
+                            // move. Both source and decoded programs are checked
+                            // against the actual controller when posted.
+                            let limit = capabilities
+                                .map_or(u8::MAX, |c| c.compensated_axial_blocks.unwrap_or(0));
+                            if axial_run >= limit {
+                                return Err(m_error(
+                                    "straight Z under cutter compensation exceeds this controller's declared compensated_axial_blocks; use a supported controller or switch compensation on the leads",
+                                ));
+                            }
+                            axial_run += 1;
+                        } else {
+                            axial_run = 0;
+                        }
+                        if (!in_plane && !axial) || (compensation_move && !(line && flat)) {
                             return Err(m_error(
                                 "with cutter compensation on, every move travels in its plane (XY, or XZ on a lathe; no straight Z moves on a mill); it turns on and off over a straight move in that plane",
                             ));
                         }
                         if compensation == CompensationSide::Off {
                             compensation_plane = None;
+                            wear_bound = None;
                         }
                         compensation_move = false;
                     }
@@ -2064,6 +2134,8 @@ impl ProgramValidator {
         self.covered = covered;
         self.compensation = compensation;
         self.compensation_move = compensation_move;
+        self.compensated_axial_run = axial_run;
+        self.wear_bound = wear_bound;
         self.compensation_plane = compensation_plane;
         self.oriented = oriented;
         self.beam_on = beam_on;

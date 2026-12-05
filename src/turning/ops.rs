@@ -5876,6 +5876,7 @@ impl<'a> TurnSession<'a> {
                         planner.events.push(Event::CutterCompensation {
                             side: CompensationSide::Left,
                             plane: crate::motion::Plane::Xz,
+                            max_wear_mm: None,
                             amount_mm: None,
                         });
                     }
@@ -5901,6 +5902,7 @@ impl<'a> TurnSession<'a> {
                         planner.events.push(Event::CutterCompensation {
                             side: CompensationSide::Off,
                             plane: crate::motion::Plane::Xz,
+                            max_wear_mm: None,
                             amount_mm: None,
                         });
                     }
@@ -6580,6 +6582,7 @@ impl<'a> TurnSession<'a> {
                     planner.events.push(Event::CutterCompensation {
                         side: CompensationSide::Right,
                         plane: crate::motion::Plane::Xz,
+                        max_wear_mm: None,
                         amount_mm: None,
                     });
                 }
@@ -6606,6 +6609,7 @@ impl<'a> TurnSession<'a> {
                     planner.events.push(Event::CutterCompensation {
                         side: CompensationSide::Off,
                         plane: crate::motion::Plane::Xz,
+                        max_wear_mm: None,
                         amount_mm: None,
                     });
                 }
@@ -10311,6 +10315,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             Event::CutterCompensation {
                 side: CompensationSide::Left,
                 plane: crate::motion::Plane::Xz,
+                max_wear_mm: None,
                 amount_mm: None,
             }
         )));

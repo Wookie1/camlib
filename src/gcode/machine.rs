@@ -48,6 +48,8 @@ pub struct Dialect {
     pub tap_pitch_word: Option<String>,
     pub compensation_word: String,
     pub compensation_with_move: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compensated_axial_blocks: Option<u8>,
     pub compensation_register: bool,
     /// The word of a whole compensation amount (`ThermalCut(compensation=
     /// "control")`, WinCNC `G41 O#`). The default post refuses such a
@@ -108,6 +110,8 @@ pub struct ToolSetting {
     pub position_after_mm: Option<Vec3>,
     #[serde(deserialize_with = "present")]
     pub diameter_register: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_register_wear_mm: Option<f64>,
     /// A lathe tool's controlled point from the carriage reference, work
     /// (x radius, z). Required by `tool_change_position_mode =
     /// "preserve_carriage"`; the other modes do not read it.
@@ -681,6 +685,18 @@ impl Machine {
     /// The checks of `Machine.__post_init__` (and the dialect's).
     pub fn validate(&self) -> Result<(), String> {
         self.dialect.validate()?;
+        if self.dialect.compensated_axial_blocks == Some(0) {
+            return Err("compensated_axial_blocks must be a positive documented limit".into());
+        }
+        if self.tools.iter().any(|t| {
+            t.max_register_wear_mm
+                .is_some_and(|v| !v.is_finite() || v < 0. || t.diameter_register.is_none())
+        }) {
+            return Err(
+                "max_register_wear_mm needs a D register and a finite nonnegative radial wear"
+                    .into(),
+            );
+        }
         if let Some(controller) = &self.controller {
             controller.validate(self)?;
         }
@@ -929,6 +945,7 @@ impl Machine {
             max_tool_number: self.max_tool_number,
             max_length_register: self.max_length_register,
             max_work_offset: self.dialect.work_offsets.len() as u8,
+            compensated_axial_blocks: self.dialect.compensated_axial_blocks,
             tool_changes: self.tool_changes,
             flood: self.flood,
             mist: self.mist,

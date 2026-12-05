@@ -983,9 +983,28 @@ so the operator can trim size at the machine: `G41` (climb) or `G42`
 the largest wear. The D register must hold only the wear (the difference from
 the programmed diameter), never the full radius. Declare it per tool with
 `ToolSetting(..., diameter_register=...)`; `GCodePost` and the controller
-examples write it (GRBL has no cutter compensation and refuses it). While it
-is on, every move travels in XY (ramps may change Z); straight Z moves are
-refused.
+examples write it (GRBL has no cutter compensation and refuses it). By default
+every compensated move travels in XY (ramps may also change Z).
+
+For controls that support straight Z travel with compensation active, set
+`Contour(..., compensation="wear", clearance_wear_mm=0.02)` to switch on and
+off at clearance height on every depth pass. The D register must contain only
+the radial correction. Declare the largest absolute correction the machine
+will use with `ToolSetting(..., diameter_register=7, max_register_wear_mm=0.02)`.
+It may be smaller than the operation's bound. Both tangent leads must be
+longer than that bound. The planner checks room for the displaced cutter at
+the descent and retract, the tool body against stock, and the enlarged tool
+against machining limits. A control must declare how many consecutive axial
+blocks it supports under compensation. The supported corner construction
+trims inside offsets and limits outside tangent extensions to one register
+radius. Scene, limit and posted travel checks allow the resulting corner
+excursion of up to √2 times the radial wear. This envelope also applies to
+neighboring material declared in `protect`. The posted program is decoded against
+that limit and the declared machine travel. The stock preview follows the
+programmed contour. The physical wall size depends on the D table and the
+controller's corner compensation. A full kinematic machine check still
+reports uncertainty under controller compensation (see [Machine crash
+checks](machine.md)).
 
 `tabs=Tabs(width_mm, height_mm, count=4)` (or `spacing_mm=...`) leaves holding
 tabs on a through-cut part: on passes below the tab top (`floor_z_mm +
