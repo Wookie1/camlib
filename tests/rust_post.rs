@@ -195,6 +195,28 @@ fn the_decoder_reads_only_declared_words() {
 }
 
 #[test]
+fn a_work_offset_other_than_the_machine_setups_names_both_and_the_fix() {
+    // #549: the program selects G55, the machine setup is on work offset 1.
+    let machine = Machine::from_json(fixture()["machine"].clone()).unwrap();
+    assert_eq!(machine.work_offset, 1);
+    let mut decoder = Decoder::new(&machine, [0., 0., 8.], Default::default()).unwrap();
+    let prelude: Vec<String> = [
+        "G21", "G90", "G91.1", "G17", "G94", "G97", "G40", "G49", "G80", "G92.1", "G61.1", "M5",
+        "M9",
+    ]
+    .map(String::from)
+    .into();
+    decoder.read(&prelude, None).unwrap();
+    let error = decoder.read(&["G55".to_string()], None).unwrap_err();
+    assert!(
+        error.contains(
+            "NC work offset differs from machine setup: the program selects work offset 2 (G55), the machine setup it is posted for is on work offset 1 (G54); declare the machine setup on work offset 2 (its Machine work_offset), or put the operations on work offset 1 (their work_offset)"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
 fn only_a_table_machine_needs_measured_tip_positions() {
     // #177: a tool table states the tip after each change only where the
     // machine is declared by it ("table"); a z_home machine derives each tip
