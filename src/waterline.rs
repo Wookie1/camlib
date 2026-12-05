@@ -425,6 +425,21 @@ pub fn prepare_contours_with(
     if (0..2).any(|k| origin[k].abs() > 1e6 || (origin[k] + span).abs() > 1e6) {
         return Err("waterline grid coordinate overtravel".into());
     }
+    let fiber = fiber::Fiber {
+        surface,
+        origin,
+        cell,
+        z: o.center_z_mm,
+        radius: o.radius_mm,
+        protected: o.protected_radius_mm,
+        error: o.normal_error_mm,
+        tolerance: o.tolerance_mm,
+    };
+    // A cell is skipped only when it is clear of the fiber level (half the
+    // contour error beyond the inflated radius), which the fiber contours
+    // trace: a chord's continuation can lie in a cell clear at the radius.
+    // A finest cell is still occupied only within the radius, as before.
+    let reach = fiber.level();
     let classify = |x: u32,
                     y: u32,
                     size: u32,
@@ -440,7 +455,9 @@ pub fn prepare_contours_with(
         let contact = surface.level_distance(p, o.radius_mm, scan, &stop)?;
         let distance = contact.map_or(f64::INFINITY, |d| d.distance_mm);
         let diagonal = size as f64 * cell / 2f64.sqrt();
-        if distance > o.radius_mm + diagonal + guard {
+        if distance > reach + diagonal + guard
+            || (size == 1 && distance > o.radius_mm + diagonal + guard)
+        {
             return Ok(Cell::Skip);
         }
         // Near a horizontal plateau, a Lipschitz ball alone would refine its
@@ -553,25 +570,16 @@ pub fn prepare_contours_with(
     // tried again on cells half the size, down to the finest cells (the
     // grid boundary below).
     boundary.sort_unstable();
-    let fiber = fiber::Fiber {
-        surface,
-        origin,
-        cell,
-        z: o.center_z_mm,
-        radius: o.radius_mm,
-        protected: o.protected_radius_mm,
-        error: o.normal_error_mm,
-        tolerance: o.tolerance_mm,
-    };
     let mut size = boundary.first().map_or(1, |b| b.2);
     while size > 1 {
         if boundary.iter().any(|b| b.2 != size) {
             return Err("waterline fiber cells differ in size".into());
         }
         let keys: Vec<(u32, u32)> = boundary.iter().map(|b| (b.0, b.1)).collect();
-        match fiber.solve(&keys, size, workers, cancel)? {
-            Ok((solved, work)) => {
-                scan = sum(scan, work);
+        let (result, attempt) = fiber.solve(&keys, size, workers, cancel)?;
+        match result {
+            Ok(solved) => {
+                scan = sum(scan, attempt);
                 let report = LevelReport {
                     method: ContourMethod::QuadTree,
                     support_queries: 0,
@@ -596,6 +604,8 @@ pub fn prepare_contours_with(
             Err(fiber::Refine::Fatal(e)) => return Err(e),
             Err(fiber::Refine::Cell) => {}
         }
+        // The attempt's work counts, whether or not it was proven.
+        scan = sum(scan, attempt);
         // Half the size: classify the children of every boundary cell.
         let mut next = vec![];
         for (x, y, s) in std::mem::take(&mut boundary) {

@@ -244,6 +244,75 @@ fn islands_inside_one_fiber_cell_are_each_found() {
         );
     }
 }
+// Plain 2D distance from `p` to a filled triangle (a prism standing on the
+// floor, cut at a level below its top), independent of the planner.
+fn triangle_distance(t: [[f64; 2]; 3], p: [f64; 2]) -> f64 {
+    let side = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let s = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
+    if s.iter().all(|&v| v >= 0.) || s.iter().all(|&v| v <= 0.) {
+        return 0.;
+    }
+    (0..3)
+        .map(|i| {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let u = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]))
+                .clamp(0., 1.);
+            (p[0] - a[0] - u * d[0]).hypot(p[1] - a[1] - u * d[1])
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+fn wall_triangle(dx: f64) -> ([[f64; 2]; 3], SurfaceMesh) {
+    let t = [[8. + dx, 6.], [16. + dx, 6.], [8. + dx, 14.]];
+    let mesh = SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        surface_error_mm: 0.,
+        source: serde_json::Value::Null,
+        triangles: vec![t.map(|p| [p[0], p[1], 8.])].into(),
+    };
+    (t, mesh)
+}
+#[test]
+fn fiber_contours_continue_through_cells_clear_at_the_radius() {
+    // Shifted so that a coarse cell beside a wall is clear at the inflated
+    // radius but not at the fiber level (half the contour error further
+    // out): the loop runs on through it, still traced on coarse cells.
+    let cancel = AtomicBool::new(false);
+    let (t, mesh) = wall_triangle(0.072);
+    let surface = mesh.prepare(0., 1e-5, &cancel).unwrap();
+    let o = options(7., false);
+    let contour = prepare_contours(&surface, o, &cancel).unwrap();
+    assert_eq!(contour.loops.len(), 1);
+    assert!(contour.report.finest_cell_mm > 0.25, "{:?}", contour.report);
+    for p in &contour.loops[0] {
+        let d = triangle_distance(t, *p);
+        assert!(d >= o.protected_radius_mm && d <= o.radius_mm + o.normal_error_mm, "{p:?} {d}");
+    }
+}
+#[test]
+fn reported_normal_excess_covers_every_emitted_point() {
+    // Unsimplified, so the loop is the fiber trace itself: the reported
+    // excess bounds how far out of the inflated radius each point is,
+    // measured here against the triangle directly.
+    let cancel = AtomicBool::new(false);
+    for dx in [0., 0.072] {
+        let (t, mesh) = wall_triangle(dx);
+        let surface = mesh.prepare(0., 1e-5, &cancel).unwrap();
+        let o = options(7., false);
+        let contour = prepare_contours(&surface, o, &cancel).unwrap();
+        let worst = contour.loops[0]
+            .iter()
+            .map(|p| triangle_distance(t, *p) - o.radius_mm)
+            .fold(0f64, f64::max);
+        assert!(worst > 0.005, "{dx}: {worst}");
+        assert!(
+            contour.report.max_normal_excess_mm >= worst - 1e-9,
+            "{dx}: reported {} measured {worst}",
+            contour.report.max_normal_excess_mm
+        );
+    }
+}
 fn triangular_peak() -> SurfaceMesh {
     SurfaceMesh {
         version: 1,

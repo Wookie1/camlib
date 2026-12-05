@@ -86,7 +86,7 @@ impl Fiber<'_> {
     /// outside the inflated radius, so a chord between two crossings may
     /// sag towards the part by up to half the error plus the safety margin
     /// (as the quad tree's cell corners, which lie between the two).
-    fn level(&self) -> f64 {
+    pub(super) fn level(&self) -> f64 {
         self.radius + self.error / 2.
     }
     fn inside(&self, d: f64) -> bool {
@@ -156,7 +156,7 @@ impl Fiber<'_> {
         size: u32,
         workers: usize,
         cancel: &impl CancelSignal,
-    ) -> Result<Result<(Solved, SurfaceWork), Refine>, String> {
+    ) -> Result<(Result<Solved, Refine>, SurfaceWork), String> {
         let mut work = SurfaceWork::default();
         // Corner distances, each computed once.
         let mut corner_keys: Vec<[u32; 2]> = cells
@@ -258,23 +258,31 @@ impl Fiber<'_> {
         )?;
         let mut pieces = vec![];
         let mut excess = 0f64;
+        let mut proven = true;
         for (r, w) in results {
+            // Every chunk's work counts, proven or not.
             work = sum(work, w);
-            let Some(r) = r else {
-                return Ok(Err(Refine::Cell));
-            };
-            for (cell_pieces, e) in r {
-                excess = excess.max(e);
-                pieces.extend(cell_pieces);
+            match r {
+                Some(r) => {
+                    for (cell_pieces, e) in r {
+                        excess = excess.max(e);
+                        pieces.extend(cell_pieces);
+                    }
+                }
+                None => proven = false,
             }
+        }
+        if !proven {
+            return Ok((Err(Refine::Cell), work));
         }
         // Join the chords into loops at their shared crossings.
         let mut by_start: HashMap<EdgeKey, usize> = HashMap::with_capacity(pieces.len());
         for (i, p) in pieces.iter().enumerate() {
             if by_start.insert(p.0, i).is_some() {
-                return Ok(Err(Refine::Fatal(
-                    "waterline fiber chords share a start".into(),
-                )));
+                return Ok((
+                    Err(Refine::Fatal("waterline fiber chords share a start".into())),
+                    work,
+                ));
             }
         }
         let mut seen = vec![false; pieces.len()];
@@ -289,14 +297,20 @@ impl Fiber<'_> {
             loop {
                 cancelled(cancel)?;
                 if seen[i] {
-                    return Ok(Err(Refine::Fatal("waterline fiber chord repeated".into())));
+                    return Ok((
+                        Err(Refine::Fatal("waterline fiber chord repeated".into())),
+                        work,
+                    ));
                 }
                 seen[i] = true;
                 let piece = &pieces[i];
                 // Each chord's last point is the next chord's first.
                 ring.extend_from_slice(&piece.2[..piece.2.len() - 1]);
+                // Every crossing lies on two boundary cells' edges, so a
+                // loop closes; if one does not, the level is not proven at
+                // this size and is tried on smaller cells.
                 let Some(&next) = by_start.get(&piece.1) else {
-                    return Ok(Err(Refine::Fatal("waterline fiber loop is open".into())));
+                    return Ok((Err(Refine::Cell), work));
                 };
                 if next == first {
                     break;
@@ -308,7 +322,7 @@ impl Fiber<'_> {
                 ring.pop();
             }
             if ring.len() < 3 {
-                return Ok(Err(Refine::Cell));
+                return Ok((Err(Refine::Cell), work));
             }
             // Start at the lowest point (then leftmost), and list the loops
             // by their starts, as the grid boundary's trace does: where a
@@ -322,19 +336,19 @@ impl Fiber<'_> {
                 })
                 .unwrap();
             ring.rotate_left(start);
-            self.push_out(&mut ring, &mut work, cancel)?;
+            excess = excess.max(self.push_out(&mut ring, &mut work, cancel)?);
             points += ring.len();
             loops.push(ring);
         }
         loops.sort_by(|a, b| (a[0][1], a[0][0]).partial_cmp(&(b[0][1], b[0][0])).unwrap());
-        Ok(Ok((
-            Solved {
+        Ok((
+            Ok(Solved {
                 loops,
                 excess,
                 points,
-            },
+            }),
             work,
-        )))
+        ))
     }
 
     /// One cell: `None` when it cannot be proven at this size. Each piece is
@@ -605,9 +619,10 @@ impl Fiber<'_> {
         ring: &mut [Point],
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
-    ) -> Result<(), String> {
+    ) -> Result<f64, String> {
         let n = ring.len();
         let target = self.radius + PUSH_OUT * self.error;
+        let mut excess = 0f64;
         for i in 0..n {
             cancelled(cancel)?;
             let (a, v, b) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
@@ -643,8 +658,9 @@ impl Fiber<'_> {
                 }
             }
             let q = lo;
-            let ok = |p: Point, work: &mut SurfaceWork| -> Result<bool, String> {
-                Ok(chord_bound(
+            // The chord's bound when it is proven, else None.
+            let ok = |p: Point, work: &mut SurfaceWork| -> Result<Option<f64>, String> {
+                let Some(upper) = chord_bound(
                     self.surface,
                     self.p3(p),
                     self.p3(q),
@@ -653,20 +669,21 @@ impl Fiber<'_> {
                     work,
                     cancel,
                 )?
-                .is_some()
-                    && self.surface.segment_clear(
-                        self.p3(p),
-                        self.p3(q),
-                        self.protected,
-                        work,
-                        cancel,
-                    )?)
+                else {
+                    return Ok(None);
+                };
+                Ok(self
+                    .surface
+                    .segment_clear(self.p3(p), self.p3(q), self.protected, work, cancel)?
+                    .then_some(upper))
             };
-            if ok(a, work)? && ok(b, work)? {
-                ring[i] = q;
-            }
+            let Some(ua) = ok(a, work)? else { continue };
+            let Some(ub) = ok(b, work)? else { continue };
+            ring[i] = q;
+            // The moved corner's chords are part of the returned path.
+            excess = excess.max(ua - self.radius).max(ub - self.radius);
         }
-        Ok(())
+        Ok(excess)
     }
 
     /// Every point of the filled triangle is within the bound of the part:
@@ -873,4 +890,42 @@ fn ear_clip(poly: &[Point]) -> Option<Vec<[Point; 3]>> {
     }
     out.push([poly[idx[0]], poly[idx[1]], poly[idx[2]]]);
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    #[test]
+    fn an_unproven_attempt_returns_its_work() {
+        // Two pins inside one cell whose corners are all outside: no
+        // crossings, and the cell is not clear, so the level must be tried
+        // on smaller cells. The corner queries and the failed proof are
+        // work done, and are returned with the refusal (#46).
+        let cancel = AtomicBool::new(false);
+        let pin = |x: f64, y: f64| [[x, y, 8.], [x + 0.001, y, 8.], [x, y + 0.001, 8.]];
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            surface_error_mm: 0.,
+            source: serde_json::Value::Null,
+            triangles: vec![pin(12.05, 8.2), pin(12.40, 8.2)].into(),
+        };
+        let surface = mesh.prepare(0., 1e-5, &cancel).unwrap();
+        let fiber = Fiber {
+            surface: &surface,
+            origin: [9.7, 5.9],
+            cell: 0.01,
+            z: 10.004,
+            radius: 2.005,
+            protected: 2.00016,
+            error: 0.01,
+            tolerance: 1e-5,
+        };
+        // One 0.64 mm cell from (11.98, 7.9) holds both pins, clear of its
+        // corners by more than the level.
+        let (result, work) = fiber.solve(&[(228, 200)], 64, 1, &cancel).unwrap();
+        assert!(matches!(result, Err(Refine::Cell)));
+        assert!(work.distance_tests >= 4, "{work:?}");
+    }
 }
