@@ -941,8 +941,38 @@ ends (out). Where the wall curves towards the cutter there (a round bore, a
 rounded pocket corner, a notch) a straight lead leaves it at once and would cut
 the part: the operation is then refused before any motion, naming the loop and
 the lead, where it would cut, and the longest straight lead that fits there (to
-the micrometre), or that none does and the lead should be 0. Arc leads,
-tangent to the wall, are not available yet (#510). `cutting_sense` is `"climb"`
+the micrometre), or that none does and the lead should be 0.
+
+An arc lead (#510) fits where a straight one cannot:
+`lead_in_arc=ArcLead(radius_mm, sweep_deg=90)` (and `lead_out_arc`) puts a
+tangent arc of that radius and sweep (more than 0, at most 180 degrees)
+between the loop and the straight lead, on the side away from the part; the
+straight part (`lead_in_mm` / `lead_out_mm`, 0 for none) is tangent to the
+arc's far end. The lead-in runs the straight part, then the arc onto the
+wall; the lead-out the arc, then the straight part. Inside a round bore an
+arc of a radius smaller than the tool centre's circle lies within it, where a
+straight lead leaves it at once. These are the arc leads of established CAM
+(Autodesk Fusion, "2D Contour reference", Linking tab: "Horizontal Lead-In
+Radius", "Lead-In Sweep Angle" and the "Linear Lead-In Distance" tangent to
+the arc). The arcs are cut as arcs (G2/G3 where the machine has arcs) and
+checked like the rest of the path; an arc that would cut the part is refused
+before any motion, naming the loop and the lead and either the largest radius
+of that sweep that fits or, where the arc fits and its straight part does
+not, the longest straight part. `Chamfer` takes the same `lead_in_arc` and
+`lead_out_arc`. With `compensation="wear"` the controller turns compensation
+on with the lead-in's straight part and off with the lead-out's, after its
+arc: compensation is started and cancelled only in a straight move (FANUC
+alarm PS0034, "NO CIRC ALLOWED IN ST-UP/EXT BLK": start-up or cancel in
+G02/G03), so arc leads need both straight parts there.
+
+The offset can start a loop at a corner of the tool path (a pocket corner
+exactly the cutter's radius, a notch the cutter bridges), where no lead of
+any shape fits. Where the leads at a loop's own start would cut the part,
+the loop starts in the middle of one of its edges instead, the longest
+first, where both leads are proven clear by the same check (as a machinist
+enters a wall mid-edge); the path is the same and the move is reported in
+`diagnostics`. Only a loop with no such edge is refused as above.
+`cutting_sense` is `"climb"`
 (default) or `"conventional"` for a clockwise spindle; `reverse` overrides it
 with an explicit loop direction.
 

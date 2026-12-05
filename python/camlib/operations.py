@@ -1061,6 +1061,10 @@ class Chamfer:
     feed_z_mm: float | None = None
     # 'climb' (default) or 'conventional' milling with a clockwise spindle.
     cutting_sense: str = "climb"
+    # ArcLead(radius_mm, sweep_deg), as Contour's: a tangent arc between the
+    # loop and the straight lead, on the side away from the part.
+    lead_in_arc: object | None = None
+    lead_out_arc: object | None = None
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
@@ -1070,6 +1074,10 @@ class Chamfer:
             region=self.region.to_dict() if hasattr(self.region, "to_dict") else self.region,
             reverse=_profile_reverse(self.reverse, result.pop("cutting_sense")),
         )
+        for key in ("lead_in_arc", "lead_out_arc"):
+            arc = result.pop(key)
+            if arc is not None:
+                result[key] = arc.to_dict() if hasattr(arc, "to_dict") else dict(arc)
         for key in ('retract_z_mm', 'feed_z_mm'):
             if result[key] is None:
                 result.pop(key)
@@ -1335,6 +1343,21 @@ class Bore:
 
 
 @dataclass(frozen=True)
+class ArcLead:
+    """An arc lead for ``Contour`` (#510): a tangent arc of ``radius_mm``
+    sweeping ``sweep_deg`` (more than 0, at most 180) between the loop and
+    the straight lead (``lead_in_mm`` / ``lead_out_mm``, tangent to the arc's
+    far end; 0 for the arc alone), on the side away from the part. It fits a
+    round bore, a rounded corner or a notch where a straight lead cannot."""
+
+    radius_mm: float
+    sweep_deg: float = 90
+
+    def to_dict(self):
+        return dict(radius_mm=self.radius_mm, sweep_deg=self.sweep_deg)
+
+
+@dataclass(frozen=True)
 class Tabs:
     """Holding tabs left on a contour so a through-cut part stays attached.
 
@@ -1441,6 +1464,11 @@ class Contour:
     # floor), as a PlanarRegion standing over the stock's height. A path
     # whose cutter would reach into it is refused before any move.
     protect: object | None = None
+    # ArcLead(radius_mm, sweep_deg): a tangent arc between the loop and the
+    # straight lead, on the side away from the part (fits round bores and
+    # rounded corners). None: the straight tangent lead alone.
+    lead_in_arc: object | None = None
+    lead_out_arc: object | None = None
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
@@ -1459,6 +1487,10 @@ class Contour:
         protect = result.pop("protect")
         if protect is not None:
             result["protect"] = protect.to_dict() if hasattr(protect, "to_dict") else protect
+        for key in ("lead_in_arc", "lead_out_arc"):
+            arc = result.pop(key)
+            if arc is not None:
+                result[key] = arc.to_dict() if hasattr(arc, "to_dict") else dict(arc)
         for key in ('retract_z_mm', 'feed_z_mm'):
             if result[key] is None:
                 result.pop(key)

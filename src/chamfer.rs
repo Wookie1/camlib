@@ -45,6 +45,12 @@ pub struct ChamferOperation {
     /// Containment and avoid areas (clamps, fixtures, features to leave alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::limits::Limits>,
+    /// Arc leads (#510), as `Contour`'s: a tangent arc between the loop and
+    /// the straight lead, on the side away from the part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_in_arc: Option<crate::profiles::ArcLead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_out_arc: Option<crate::profiles::ArcLead>,
 }
 #[derive(Debug, Serialize)]
 pub struct ChamferReport {
@@ -591,6 +597,22 @@ impl ChamferPlan {
         let mut nodes = 0;
         let mut tests = 0;
         let mut entries = Vec::new();
+        for (arc, field) in [
+            (op.lead_in_arc, "lead_in_arc"),
+            (op.lead_out_arc, "lead_out_arc"),
+        ] {
+            if let Some(arc) = arc {
+                arc.validate(field)
+                    .map_err(|e| format!("chamfer {}: {e}", op.id))?;
+            }
+        }
+        // The side away from the part, per loop (#510): where an arc lead
+        // curves.
+        let scrap_left = prepared
+            .loops
+            .iter()
+            .map(|r| profiles::part_left(&r.strokes, r.hole.is_some(), op.tolerance_mm).map(|l| !l))
+            .collect::<Result<Vec<_>, String>>()?;
         // The neighbor parts, checked part by part (each loop skips its own).
         let neighbors = verification::ComponentScenes::new(
             "neighbor-parts",
@@ -627,19 +649,17 @@ impl ChamferPlan {
                 resolution,
             )?;
             let first = ring.strokes[0].curve(tip).start();
-            let finish = ring.strokes.last().unwrap().curve(tip).end();
-            let entry = profiles::lead_point(&ring.strokes, tip, op.lead_in_mm, false);
-            entries.push(entry);
-            let curves = ring.strokes.iter().map(|s| s.curve(tip)).chain([
-                Curve::Line {
-                    start: entry,
-                    end: first,
-                },
-                Curve::Line {
-                    start: finish,
-                    end: profiles::lead_point(&ring.strokes, tip, op.lead_out_mm, true),
-                },
-            ]);
+            let lead = |length: f64, arc, out: bool| {
+                profiles::lead_curves(&ring.strokes, tip, length, arc, scrap_left[index], out)
+            };
+            let lead_in = lead(op.lead_in_mm, op.lead_in_arc, false);
+            entries.push(lead_in.first().map_or(first, |c| c.start()));
+            let curves = ring
+                .strokes
+                .iter()
+                .map(|s| s.curve(tip))
+                .chain(lead_in)
+                .chain(lead(op.lead_out_mm, op.lead_out_arc, true));
             for curve in curves {
                 if matches!(curve,Curve::Line {start,end}if start==end) {
                     continue;
@@ -776,6 +796,8 @@ impl ChamferPlan {
                 op.tolerance_mm,
             )?);
         }
+        motion.arc_leads = [op.lead_in_arc, op.lead_out_arc];
+        motion.scrap_left = scrap_left;
         Ok(Self {
             op,
             motion,

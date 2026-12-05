@@ -45,6 +45,7 @@ _EXPORTS = {
             "Roughing",
             "RestRoughing",
             "Contour",
+            "ArcLead",
             "Tabs",
             "VCarve",
             "Chamfer",

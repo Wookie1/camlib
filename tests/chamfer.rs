@@ -1,5 +1,5 @@
 use camlib::{
-    chamfer::*, contour::Boundaries, motion::*, operation::OperationPlan, planar::PlanarRegion,
+    chamfer::*, contour::{ArcLead, Boundaries}, motion::*, operation::OperationPlan, planar::PlanarRegion,
     pocket::Operation, stock::*, stream::StreamManifest, tool::CutterShape,
 };
 use std::{
@@ -763,4 +763,29 @@ fn a_restored_chamfer_stock_cannot_reuse_another_walls_clearance() {
     let restored = Stock::from_snapshot(clear.snapshot()).unwrap();
     let first = plan.next_motion_with_stock(&restored, &|| false).unwrap().unwrap();
     assert_eq!(first.id, 1);
+}
+
+#[test]
+fn a_chamfer_takes_arc_leads_on_the_side_away_from_the_part() {
+    // #510: the arc leads Contour takes, on a chamfer: the plate's outline
+    // at Z16, its cone axis 0.755 mm outside it. A 1 mm straight part and a
+    // quarter arc of radius 2 each way, the arcs curving away from the
+    // plate, so no fed point of the axis comes nearer it than the path.
+    let mut op = chamfer_at_16((0., 0., 100., 60.), None);
+    let arc = Some(ArcLead {
+        radius_mm: 2.,
+        sweep_deg: 90.,
+    });
+    (op.lead_in_mm, op.lead_out_mm, op.lead_in_arc, op.lead_out_arc) = (1., 1., arc, arc);
+    let moves = plan_on(&op, &stepped(100., 60., 16., &[])).unwrap();
+    let leads: Vec<&Motion> = moves.iter().filter(|m| m.kind == MoveKind::Lead).collect();
+    assert!(leads.iter().filter(|m| matches!(m.curve, Curve::Arc { .. })).count() >= 2);
+    for w in moves.windows(2) {
+        assert_eq!(w[0].curve.end(), w[1].curve.start());
+    }
+    // The leads (short: the sampling margin is small) never nearer the
+    // plate than the path's 0.755 mm.
+    let leads: Vec<Motion> = leads.into_iter().cloned().collect();
+    let least = nearest_to_box(&leads, (0., 0., 100., 60.));
+    assert!(least >= 0.755 - 1e-3, "{least}");
 }

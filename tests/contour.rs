@@ -748,3 +748,98 @@ fn a_contour_clear_of_its_protected_walls_is_planned_and_stays_out_of_them() {
     }
     assert!(least >= 2., "{least}");
 }
+
+#[test]
+fn an_arc_lead_curves_with_a_round_bore_where_a_straight_one_cannot() {
+    // #510: the 8 mm bore (radius 4) with the 4 mm cutter, its centre on a
+    // circle of radius 1.995 (the 0.005 mm margin). No straight lead of 1 mm
+    // fits; an arc of radius 1 tangent to that circle on the side away from
+    // the wall lies inside it, and so does the straight part tangent to the
+    // arc's far end.
+    let mut op = operation();
+    op.boundaries = Boundaries::Holes;
+    op.lead_in_mm = 1.;
+    op.lead_out_mm = 1.;
+    op.lead_in_arc = Some(ArcLead {
+        radius_mm: 1.,
+        sweep_deg: 90.,
+    });
+    op.lead_out_arc = op.lead_in_arc;
+    let (moves, _, _) = run(plan(op.clone()).unwrap());
+    let leads: Vec<&Motion> = moves.iter().filter(|m| m.kind == MoveKind::Lead).collect();
+    // Per pass: line and arc in, arc and line out.
+    assert!(leads.iter().any(|m| matches!(m.curve, Curve::Arc { .. })));
+    assert_eq!(leads.len() % 4, 0);
+    // Independently of the planner: every fed point within the path's
+    // circle (sampled, with the chord's sagitta as margin).
+    for m in moves.iter().filter(|m| !m.kind.is_rapid()) {
+        let curve = m.curve.prepare(1e-6).unwrap();
+        for k in 0..=512 {
+            let p = curve.position(k as f64 / 512.).unwrap();
+            let r = (p[0] - 20.).hypot(p[1] - 20.);
+            assert!(r <= 1.995 + 1e-6, "{m:?} at {p:?}: {r}");
+        }
+    }
+    // Each lead joins the loop tangentially, with no corner.
+    for w in moves.windows(2) {
+        assert_eq!(w[0].curve.end(), w[1].curve.start());
+    }
+    // An arc larger than the path's circle leaves it: refused, naming the
+    // radius that fits.
+    op.lead_in_arc = Some(ArcLead {
+        radius_mm: 3.,
+        sweep_deg: 90.,
+    });
+    op.lead_in_mm = 0.;
+    let error = plan(op).unwrap_err_string();
+    assert!(
+        error.starts_with("contour profile, loop 0: the lead-in, an arc of radius 3 mm through 90 degrees tangent to the path where it starts, would cut into the part"),
+        "{error}"
+    );
+    assert!(error.contains("fits here: set lead_in_arc's radius_mm to"), "{error}");
+}
+
+#[test]
+fn leads_that_cannot_fit_at_a_corner_start_move_to_the_middle_of_an_edge() {
+    // #510: a square pocket wall (X10..30, Y10..30) contoured with the 4 mm
+    // cutter: its centre runs a square 2.005 mm in from the wall, with
+    // sharp corners. A lead tangent to the path at a corner runs back into
+    // the next wall at once, straight or arc. The loop then starts in the
+    // middle of an edge, where both leads are clear (reported).
+    let mut op = operation();
+    op.boundaries = Boundaries::Holes;
+    op.region.components[0].outer = Boundary {
+        vertices: vec![[0., 0., 0.], [40., 0., 0.], [40., 40., 0.], [0., 40., 0.]],
+    };
+    op.region.components[0].holes = vec![Boundary {
+        vertices: vec![[10., 10., 0.], [10., 30., 0.], [30., 30., 0.], [30., 10., 0.]],
+    }];
+    op.lead_in_mm = 1.;
+    op.lead_out_mm = 1.;
+    op.lead_in_arc = Some(ArcLead {
+        radius_mm: 3.,
+        sweep_deg: 90.,
+    });
+    op.lead_out_arc = op.lead_in_arc;
+    let p = plan(op).unwrap();
+    assert!(
+        p.report()
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("loop 0: the leads at the loop's own start would cut the part; it starts in the middle of an edge instead")),
+        "{:?}",
+        p.report().diagnostics
+    );
+    let (moves, _, _) = run(p);
+    // Independently of the planner: every fed point inside the path's
+    // square, so the cutter keeps its radius from the walls.
+    let (lo, hi) = (12.005 - 1e-6, 27.995 + 1e-6);
+    for m in moves.iter().filter(|m| !m.kind.is_rapid()) {
+        let curve = m.curve.prepare(1e-6).unwrap();
+        for k in 0..=256 {
+            let q = curve.position(k as f64 / 256.).unwrap();
+            assert!((lo..=hi).contains(&q[0]) && (lo..=hi).contains(&q[1]), "{m:?} at {q:?}");
+        }
+    }
+    assert!(moves.iter().any(|m| m.kind == MoveKind::Lead && matches!(m.curve, Curve::Arc { .. })));
+}

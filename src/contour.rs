@@ -1,5 +1,7 @@
 //! Closed retained-part profiles. Full continuous source admission precedes
 //! emission; cutting a contour band is not a claim that all stock was cleared.
+/// Arc leads (#510), shared with `Chamfer`.
+pub use crate::profiles::ArcLead;
 use crate::{
     motion::{CompensationSide, Coolant, Curve, Event, Motion, MoveKind, Vec3},
     planar::{ConstructionOptions, PlanarRegion},
@@ -77,6 +79,14 @@ pub struct ContourOperation {
     /// stock beside the band is the contour's to cut).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protect: Option<PlanarRegion>,
+    /// Arc leads (#510): a tangent arc between the loop and the straight
+    /// lead (`lead_in_mm` / `lead_out_mm`, 0 for the arc alone), on the side
+    /// away from the part, so a lead fits a round bore, a rounded corner or
+    /// a notch where a straight one cannot. None: the straight tangent lead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_in_arc: Option<crate::profiles::ArcLead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_out_arc: Option<crate::profiles::ArcLead>,
 }
 /// Holding tabs: `count` per loop (or one per `spacing_mm` of loop length),
 /// or one at each of `positions_mm`; `width_mm` wide along the part edge,
@@ -156,7 +166,7 @@ pub struct ContourPlan {
     motion: crate::profiles::ProfileMotion,
     report: ContourReport,
 }
-use crate::profiles::{ProfileDepths, ProfileMotion, ProfileSettings, lead_point};
+use crate::profiles::{ProfileDepths, ProfileMotion, ProfileSettings};
 impl ContourPlan {
     pub fn prepare(
         op: ContourOperation,
@@ -300,7 +310,14 @@ impl ContourPlan {
                 (
                     op.compensation == Compensation::Computer
                         || (op.lead_in_mm > guard && op.lead_out_mm > guard),
-                    "wear compensation turns G41/G42 on over the lead-in and off over the lead-out: set lead_in_mm and lead_out_mm (longer than the largest wear)".into(),
+                    if op.lead_in_arc.is_some() || op.lead_out_arc.is_some() {
+                        // FANUC: compensation is started and cancelled only in
+                        // a G00/G01 block (alarm PS0034, "NO CIRC ALLOWED IN
+                        // ST-UP/EXT BLK"): over the lead's straight part.
+                        "wear compensation turns G41/G42 on over the lead-in's straight part and off over the lead-out's (the controller starts and cancels compensation only on a straight move, not on an arc): with arc leads set lead_in_mm and lead_out_mm too (longer than the largest wear), the straight parts tangent to the arcs".into()
+                    } else {
+                        "wear compensation turns G41/G42 on over the lead-in and off over the lead-out: set lead_in_mm and lead_out_mm (longer than the largest wear)".into()
+                    },
                 ),
                 (
                     (1..=9).contains(&op.work_offset),
@@ -312,6 +329,15 @@ impl ContourPlan {
                 ),
             ],
         )?;
+        for (arc, field) in [
+            (op.lead_in_arc, "lead_in_arc"),
+            (op.lead_out_arc, "lead_out_arc"),
+        ] {
+            if let Some(arc) = arc {
+                arc.validate(field)
+                    .map_err(|e| format!("contour {}: {e}", op.id))?;
+            }
+        }
         let ramp = match &op.entry {
             None => None,
             Some(crate::entry::PocketEntry::Ramp(ramp)) => {
@@ -378,12 +404,21 @@ impl ContourPlan {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        // The side away from the part (#510): where an arc lead curves.
+        let scrap_left = prepared
+            .loops
+            .iter()
+            .map(|p| {
+                crate::profiles::part_left(&p.strokes, p.hole.is_some(), op.tolerance_mm)
+                    .map(|left| !left)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let owners = prepared
             .loops
             .iter()
             .map(|p| (p.component, p.hole))
             .collect::<Vec<_>>();
-        let loops = prepared
+        let mut loops = prepared
             .loops
             .into_iter()
             .map(|p| p.strokes)
@@ -481,28 +516,98 @@ impl ContourPlan {
             }
             Ok(None)
         };
-        for (index, ring) in loops.iter().enumerate() {
-            let start = ring[0].curve(target).start();
-            let finish = ring.last().unwrap().curve(target).end();
-            // A lead is a straight line tangent to the path where it starts
-            // (in) or ends (out), of the given length.
-            let lead = |length: f64, out: bool| {
-                if out {
-                    Curve::Line {
-                        start: finish,
-                        end: lead_point(ring, target, length, true),
-                    }
-                } else {
-                    Curve::Line {
-                        start: lead_point(ring, target, length, false),
-                        end: start,
+        // Where the leads at a loop's own start would cut the part (the
+        // offset can start a loop at a corner of the path, where no lead
+        // fits: a corner exactly the cutter's radius, a notch the cutter
+        // bridges), the loop starts in the middle of one of its edges
+        // instead, the longest first, where both leads are proven clear by
+        // the same admission, as a machinist enters a wall mid-edge (#510;
+        // ThermalCut moves its leads so, #485). The path is the same; the
+        // move is reported. A loop with no such edge keeps its start and is
+        // refused below, naming the lead and what fits.
+        let mut moved: Vec<String> = vec![];
+        let with_leads = op.lead_in_mm > 0.
+            || op.lead_out_mm > 0.
+            || op.lead_in_arc.is_some()
+            || op.lead_out_arc.is_some();
+        for index in (0..loops.len()).filter(|_| with_leads) {
+            let lead_moves = |ring: &[crate::pocket::Stroke]| {
+                let mut moves = crate::profiles::lead_curves(
+                    ring,
+                    target,
+                    op.lead_in_mm,
+                    op.lead_in_arc,
+                    scrap_left[index],
+                    false,
+                );
+                moves.extend(crate::profiles::lead_curves(
+                    ring,
+                    target,
+                    op.lead_out_mm,
+                    op.lead_out_arc,
+                    scrap_left[index],
+                    true,
+                ));
+                moves
+            };
+            let mut clear = true;
+            for c in lead_moves(&loops[index]) {
+                if verify(c)?.is_some() {
+                    clear = false;
+                    break;
+                }
+            }
+            if clear {
+                continue;
+            }
+            let ring = &loops[index];
+            let mut order: Vec<usize> = (0..ring.len()).collect();
+            order.sort_by(|&i, &j| {
+                crate::profiles::stroke_length(&ring[j])
+                    .total_cmp(&crate::profiles::stroke_length(&ring[i]))
+                    .then(i.cmp(&j))
+            });
+            let mut found = None;
+            for &k in order.iter().take(16) {
+                let started = crate::profiles::started_mid_stroke(ring, k);
+                let mut clear = true;
+                for c in lead_moves(&started) {
+                    if verify(c)?.is_some() {
+                        clear = false;
+                        break;
                     }
                 }
+                if clear {
+                    found = Some(started);
+                    break;
+                }
+            }
+            if let Some(started) = found {
+                let p = started[0].a;
+                moved.push(format!(
+                    "loop {index}: the leads at the loop's own start would cut the part; it starts in the middle of an edge instead, at X{:.3} Y{:.3}, where they are clear",
+                    p[0], p[1]
+                ));
+                loops[index] = started;
+            }
+        }
+        for (index, ring) in loops.iter().enumerate() {
+            // A lead is a straight line tangent to the path where it starts
+            // (in) or ends (out), of the given length, or an arc tangent to
+            // it there, then the straight line tangent to the arc (#510).
+            let lead = |length: f64, arc: Option<crate::profiles::ArcLead>, out: bool| {
+                crate::profiles::lead_curves(ring, target, length, arc, scrap_left[index], out)
             };
-            let curves = ring.iter().map(|s| (None, s.curve(target))).chain([
-                (Some(false), lead(op.lead_in_mm, false)),
-                (Some(true), lead(op.lead_out_mm, true)),
-            ]);
+            let mut curves: Vec<(Option<bool>, Curve)> =
+                ring.iter().map(|s| (None, s.curve(target))).collect();
+            for out in [false, true] {
+                let (length, arc) = if out {
+                    (op.lead_out_mm, op.lead_out_arc)
+                } else {
+                    (op.lead_in_mm, op.lead_in_arc)
+                };
+                curves.extend(lead(length, arc, out).into_iter().map(|c| (Some(out), c)));
+            }
             for (which, curve) in curves {
                 if matches!(curve,Curve::Line{start,end} if start==end) {
                     continue;
@@ -548,29 +653,21 @@ impl ContourPlan {
                         op.id
                     ));
                 };
-                let (name, field, length, place) = if out {
-                    ("lead-out", "lead_out_mm", op.lead_out_mm, "ends")
+                let (name, field, length, arc, place) = if out {
+                    (
+                        "lead-out",
+                        "lead_out_mm",
+                        op.lead_out_mm,
+                        op.lead_out_arc,
+                        "ends",
+                    )
                 } else {
-                    ("lead-in", "lead_in_mm", op.lead_in_mm, "starts")
-                };
-                // The longest straight lead that fits: a shorter lead is a
-                // part of a longer one, so the fitting lengths are an
-                // interval from 0, found by bisection to a micrometre.
-                let (mut fits, mut over) = (0., length);
-                while over - fits > 1e-3 {
-                    let mid = 0.5 * (fits + over);
-                    if verify(lead(mid, out))?.is_none() {
-                        fits = mid;
-                    } else {
-                        over = mid;
-                    }
-                }
-                let fits = (fits * 1000.).floor() / 1000.;
-                let fix = if fits > 0. {
-                    format!("at most {fits} mm of it fits here: shorten {field} to {fits}")
-                } else {
-                    format!(
-                        "no straight lead fits here: set {field} to 0 (the cut then starts on the wall)"
+                    (
+                        "lead-in",
+                        "lead_in_mm",
+                        op.lead_in_mm,
+                        op.lead_in_arc,
+                        "starts",
                     )
                 };
                 let verdict = match (protected, check.status == verification::Status::Violation) {
@@ -580,9 +677,86 @@ impl ContourPlan {
                         "cannot be proven clear of the protected material (protect)".to_string()
                     }
                 };
+                // Whether every move of a lead is clear.
+                let mut clear = |length: f64, arc: Option<crate::profiles::ArcLead>| {
+                    for c in lead(length, arc, out) {
+                        if verify(c)?.is_some() {
+                            return Ok::<_, String>(false);
+                        }
+                    }
+                    Ok(true)
+                };
+                // The longest that fits: a shorter lead is a part of a
+                // longer one, so the fitting lengths are an interval from 0,
+                // found by bisection to a micrometre. An arc that fits is
+                // shortened in its straight part; one that does not is
+                // tried smaller, at its sweep (each value named is one the
+                // admission passed).
+                let bisect = |over: f64, fits_at: &mut dyn FnMut(f64) -> Result<bool, String>| {
+                    let (mut fits, mut over) = (0., over);
+                    while over - fits > 1e-3 {
+                        let mid = 0.5 * (fits + over);
+                        if fits_at(mid)? {
+                            fits = mid;
+                        } else {
+                            over = mid;
+                        }
+                    }
+                    Ok::<_, String>((fits * 1000.).floor() / 1000.)
+                };
+                let Some(arc) = arc else {
+                    let fits = bisect(length, &mut |mid| clear(mid, None))?;
+                    let fix = if fits > 0. {
+                        format!("at most {fits} mm of it fits here: shorten {field} to {fits}")
+                    } else {
+                        format!(
+                            "no straight lead fits here: set {field} to 0 (the cut then starts on the wall)"
+                        )
+                    };
+                    return Err(format!(
+                        "contour {}, loop {index}: the {name}, a straight line of {length} mm tangent to the path where it {place}, {verdict}{at} (protected-part continuous admission). A straight lead leaves a wall that curves towards the cutter (a round bore, a rounded corner, a notch) at once: {fix}; or use a smaller cutter, or an arc lead ({name_arc}) that curves with the wall",
+                        op.id,
+                        name_arc = if out { "lead_out_arc" } else { "lead_in_arc" },
+                    ));
+                };
+                let arc_field = if out { "lead_out_arc" } else { "lead_in_arc" };
+                let fix = if clear(0., Some(arc))? {
+                    let fits = bisect(length, &mut |mid| clear(mid, Some(arc)))?;
+                    format!(
+                        "the arc fits, its straight part does not: at most {fits} mm of it fits here: shorten {field} to {fits}"
+                    )
+                } else {
+                    let fits = bisect(arc.radius_mm, &mut |mid| {
+                        clear(
+                            0.,
+                            Some(crate::profiles::ArcLead {
+                                radius_mm: mid,
+                                ..arc
+                            }),
+                        )
+                    })?;
+                    if fits > 0. {
+                        format!(
+                            "an arc of radius {fits} mm through {} degrees fits here: set {arc_field}'s radius_mm to {fits} (then check {field})",
+                            arc.sweep_deg
+                        )
+                    } else {
+                        format!(
+                            "no arc of {} degrees fits here: give {arc_field} a smaller sweep_deg",
+                            arc.sweep_deg
+                        )
+                    }
+                };
                 return Err(format!(
-                    "contour {}, loop {index}: the {name}, a straight line of {length} mm tangent to the path where it {place}, {verdict}{at} (protected-part continuous admission). A straight lead leaves a wall that curves towards the cutter (a round bore, a rounded corner, a notch) at once: {fix}; or use a smaller cutter",
-                    op.id
+                    "contour {}, loop {index}: the {name}, an arc of radius {} mm through {} degrees tangent to the path where it {place}{}, {verdict}{at} (protected-part continuous admission): {fix}; or use a smaller cutter",
+                    op.id,
+                    arc.radius_mm,
+                    arc.sweep_deg,
+                    if length > 0. {
+                        format!(" with a straight part of {length} mm tangent to the arc")
+                    } else {
+                        String::new()
+                    },
                 ));
             }
         }
@@ -604,7 +778,7 @@ impl ContourPlan {
             retained_analytic_arcs: arcs,
             machining_scope: "selected profile band; outside stock is not cleared",
             wall_completion: "not_certified; concave/unreachable residual stock needs independent material checks",
-            diagnostics: prepared.diagnostics,
+            diagnostics: prepared.diagnostics.into_iter().chain(moved).collect(),
         };
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,
@@ -704,6 +878,7 @@ impl ContourPlan {
             })
             .transpose()?;
         let motion_tolerance = op.tolerance_mm;
+        let (op_lead_in_arc, op_lead_out_arc) = (op.lead_in_arc, op.lead_out_arc);
         let settings = ProfileSettings {
             id: op.id,
             tool: op.tool,
@@ -729,6 +904,8 @@ impl ContourPlan {
         if compensation == Compensation::Wear {
             motion.sides = sides;
         }
+        motion.arc_leads = [op_lead_in_arc, op_lead_out_arc];
+        motion.scrap_left = scrap_left;
         motion.tabs = tabs;
         let ramped = ramp.is_some();
         if let Some(ramp) = ramp {

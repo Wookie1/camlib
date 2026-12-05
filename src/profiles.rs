@@ -111,6 +111,12 @@ pub(crate) struct ProfileMotion {
     pub entry_points: Vec<Option<[f64; 2]>>,
     /// How the run splits the lift after each loop (#441); None: whole.
     pub lift_split: Option<crate::lift::Lifts>,
+    /// Arc leads in and out (#510), with per loop whether the side away
+    /// from the part is left of travel. None: straight tangent leads.
+    pub arc_leads: [Option<ArcLead>; 2],
+    pub scrap_left: Vec<bool>,
+    /// Which move of the current lead is next.
+    lead_step: usize,
 }
 type CutMove = (crate::motion::Curve, crate::motion::MoveKind);
 /// Holding tabs on the tool-center loops: around each center (arc length),
@@ -478,6 +484,183 @@ pub(crate) fn lead_point(edges: &[Stroke], z: f64, length: f64, end: bool) -> cr
     p[1] += sign * length * t[1];
     p
 }
+/// An arc lead (#510): a tangent arc of `radius_mm` sweeping `sweep_deg`
+/// (more than 0, at most 180) between the loop and the lead's straight part
+/// (`lead_in_mm` / `lead_out_mm`, tangent to the arc's far end; 0 for the
+/// arc alone). It lies on the side of the path away from the part, so in a
+/// round bore or a rounded corner it curves with the wall instead of
+/// leaving it as a straight lead does: the arc lead-in and lead-out of
+/// established CAM (Autodesk Fusion, "2D Contour reference", Linking tab:
+/// "Horizontal Lead-In Radius", "Lead-In Sweep Angle" and the "Linear
+/// Lead-In Distance" tangent to the arc; the lead-out alike).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArcLead {
+    pub radius_mm: f64,
+    pub sweep_deg: f64,
+}
+impl ArcLead {
+    /// Refused by name: `field` is "lead_in_arc" or "lead_out_arc".
+    pub(crate) fn validate(&self, field: &str) -> Result<(), String> {
+        if !(self.radius_mm.is_finite()
+            && self.radius_mm > 0.
+            && self.sweep_deg.is_finite()
+            && self.sweep_deg > 0.
+            && self.sweep_deg <= 180.)
+        {
+            return Err(format!(
+                "{field}: an arc lead needs a positive radius_mm and a sweep_deg more than 0 and at most 180 (beyond a half turn it turns back towards the path), not radius {} and sweep {}",
+                self.radius_mm, self.sweep_deg
+            ));
+        }
+        Ok(())
+    }
+}
+/// The loop started in the middle of its stroke `k` (#510): that stroke's
+/// second half first, its first half last; the same path.
+pub(crate) fn started_mid_stroke(strokes: &[Stroke], k: usize) -> Vec<Stroke> {
+    let s = strokes[k];
+    let mid = stroke_point(&s, 0.5);
+    let half = s.arc.map(|(c, w)| (c, w / 2.));
+    let mut started = vec![Stroke {
+        a: mid,
+        b: s.b,
+        arc: half,
+    }];
+    started.extend_from_slice(&strokes[k + 1..]);
+    started.extend_from_slice(&strokes[..k]);
+    started.push(Stroke {
+        a: s.a,
+        b: mid,
+        arc: half,
+    });
+    started
+}
+/// cos and sin of `deg` degrees, exact at 90 and 180.
+fn turn(deg: f64) -> (f64, f64) {
+    if deg == 90. {
+        (0., 1.)
+    } else if deg == 180. {
+        (-1., 0.)
+    } else {
+        let a = deg.to_radians();
+        (a.cos(), a.sin())
+    }
+}
+/// Whether the part lies left of the loop's direction of travel: an outer
+/// loop running counter-clockwise or a hole's loop running clockwise
+/// (signed area, from each stroke's ends and middle).
+pub(crate) fn part_left(strokes: &[Stroke], hole: bool, tolerance: f64) -> Result<bool, String> {
+    let mut points = vec![];
+    for s in strokes {
+        let c = s.curve(0.);
+        points.push(c.start());
+        points.push(c.prepare(tolerance)?.position(0.5)?);
+    }
+    let mut area = 0.;
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        area += a[0] * b[1] - b[0] * a[1];
+    }
+    Ok((area > 0.) == !hole)
+}
+/// A lead's moves in the order cut (#510): a lead-in from its entry point
+/// onto the loop (its straight part, then its arc), a lead-out off it (its
+/// arc, then its straight part). Without an arc, the straight tangent lead
+/// of `length` alone (none when 0). `scrap_left`: the side away from the
+/// part is left of the direction of travel.
+pub(crate) fn lead_curves(
+    edges: &[Stroke],
+    z: f64,
+    length: f64,
+    arc: Option<ArcLead>,
+    scrap_left: bool,
+    end: bool,
+) -> Vec<crate::motion::Curve> {
+    use crate::motion::{Curve, Plane};
+    let Some(arc) = arc else {
+        let join = if end {
+            edges.last().unwrap().curve(z).end()
+        } else {
+            edges[0].curve(z).start()
+        };
+        let far = lead_point(edges, z, length, end);
+        if far == join {
+            return vec![];
+        }
+        return vec![if end {
+            Curve::Line {
+                start: join,
+                end: far,
+            }
+        } else {
+            Curve::Line {
+                start: far,
+                end: join,
+            }
+        }];
+    };
+    let stroke = if end {
+        *edges.last().unwrap()
+    } else {
+        edges[0]
+    };
+    let join = if end {
+        stroke.curve(z).end()
+    } else {
+        stroke.curve(z).start()
+    };
+    let t = stroke.tangent(end);
+    let n = if scrap_left {
+        [-t[1], t[0]]
+    } else {
+        [t[1], -t[0]]
+    };
+    let (c, s) = turn(arc.sweep_deg);
+    let r = arc.radius_mm;
+    let at = |p: [f64; 2]| [p[0], p[1], z];
+    let center = [join[0] + n[0] * r, join[1] + n[1] * r];
+    // Counter-clockwise when the centre (the scrap side) is on the left.
+    let sweep = if scrap_left { 1. } else { -1. } * arc.sweep_deg.to_radians();
+    let sign = if end { 1. } else { -1. };
+    // The arc's far end, and the straight part's direction away from it.
+    let far = [
+        center[0] - n[0] * r * c + sign * t[0] * r * s,
+        center[1] - n[1] * r * c + sign * t[1] * r * s,
+    ];
+    let dir = [sign * t[0] * c + n[0] * s, sign * t[1] * c + n[1] * s];
+    let line_end = [far[0] + dir[0] * length, far[1] + dir[1] * length];
+    let mut moves = vec![];
+    if end {
+        moves.push(Curve::Arc {
+            start: join,
+            end: at(far),
+            center: at(center),
+            plane: Plane::Xy,
+            sweep_rad: sweep,
+        });
+        if length > 0. {
+            moves.push(Curve::Line {
+                start: at(far),
+                end: at(line_end),
+            });
+        }
+    } else {
+        if length > 0. {
+            moves.push(Curve::Line {
+                start: at(line_end),
+                end: at(far),
+            });
+        }
+        moves.push(Curve::Arc {
+            start: at(far),
+            end: join,
+            center: at(center),
+            plane: Plane::Xy,
+            sweep_rad: sweep,
+        });
+    }
+    moves
+}
 impl ProfileMotion {
     pub fn new(
         settings: ProfileSettings,
@@ -515,6 +698,9 @@ impl ProfileMotion {
             ramp_feed: 0.,
             entry_points: vec![],
             lift_split: None,
+            arc_leads: [None, None],
+            scrap_left: vec![],
+            lead_step: 0,
         }
     }
     /// The stretches of a loop at depth z the limits block, as arc-length
@@ -641,8 +827,21 @@ impl ProfileMotion {
     fn entry_point(&self, z: f64, lead_in: f64) -> crate::motion::Vec3 {
         match self.entry_points.get(self.ring).copied().flatten() {
             Some(p) => [p[0], p[1], z],
+            None if self.arc_leads[0].is_some() => self.lead_moves(z, false)[0].start(),
             None => lead_point(&self.loops[self.ring], z, lead_in, false),
         }
+    }
+    /// The current loop's arc lead moves (#510) at height z.
+    fn lead_moves(&self, z: f64, out: bool) -> Vec<crate::motion::Curve> {
+        let s = &self.settings;
+        lead_curves(
+            &self.loops[self.ring],
+            z,
+            if out { s.lead_out } else { s.lead_in },
+            self.arc_leads[usize::from(out)],
+            self.scrap_left.get(self.ring).copied().unwrap_or(true),
+            out,
+        )
     }
     pub fn next(
         &mut self,
@@ -733,6 +932,23 @@ impl ProfileMotion {
                     MoveKind::Plunge,
                     Phase::LeadIn,
                 ),
+                Phase::LeadIn
+                    if self.arc_leads[0].is_some()
+                        && self
+                            .entry_points
+                            .get(self.ring)
+                            .copied()
+                            .flatten()
+                            .is_none() =>
+                {
+                    let moves = self.lead_moves(entry_z, false);
+                    let last = self.lead_step + 1 >= moves.len();
+                    (
+                        moves[self.lead_step.min(moves.len() - 1)].clone(),
+                        MoveKind::Lead,
+                        if last { Phase::Cut } else { Phase::LeadIn },
+                    )
+                }
                 Phase::LeadIn => (
                     Curve::Line {
                         start: self.position,
@@ -803,6 +1019,15 @@ impl ProfileMotion {
                     }
                     let (curve, kind) = self.cut.as_ref().unwrap().2[self.edge].clone();
                     (curve, kind, Phase::Cut)
+                }
+                Phase::LeadOut if self.arc_leads[1].is_some() => {
+                    let moves = self.lead_moves(z, true);
+                    let last = self.lead_step + 1 >= moves.len();
+                    (
+                        moves[self.lead_step.min(moves.len() - 1)].clone(),
+                        MoveKind::Lead,
+                        if last { Phase::Retract } else { Phase::LeadOut },
+                    )
                 }
                 Phase::LeadOut => (
                     Curve::Line {
@@ -897,6 +1122,23 @@ impl ProfileMotion {
             };
             let phase = self.phase;
             self.phase = next;
+            // Through an arc lead's moves one by one (#510).
+            if matches!(phase, Phase::LeadIn | Phase::LeadOut) {
+                self.lead_step = if next == phase { self.lead_step + 1 } else { 0 };
+                // Cutter compensation goes off with the lead-out's straight
+                // part, after its arc (`sides`, below).
+                if phase == Phase::LeadOut
+                    && self.arc_leads[1].is_some()
+                    && next == phase
+                    && !self.sides.is_empty()
+                {
+                    self.events.push(Event::CutterCompensation {
+                        side: CompensationSide::Off,
+                        plane: crate::motion::Plane::Xy,
+                        amount_mm: None,
+                    });
+                }
+            }
             if phase == Phase::Entry
                 && let Some(side) = self.sides.get(self.ring)
             {
@@ -913,7 +1155,9 @@ impl ProfileMotion {
                     self.edge = 0;
                     self.phase = Phase::LeadOut;
                     self.closed_loops += 1;
-                    if !self.sides.is_empty() {
+                    // With an arc lead-out, after its arc (FANUC: start-up
+                    // and cancel only in G00/G01, see contour.rs).
+                    if !self.sides.is_empty() && self.arc_leads[1].is_none() {
                         self.events.push(Event::CutterCompensation {
                             side: CompensationSide::Off,
                             plane: crate::motion::Plane::Xy,
