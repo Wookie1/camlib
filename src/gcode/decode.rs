@@ -42,6 +42,24 @@ enum Effect {
     WorkOffset(u32),
 }
 
+/// The refusal when the program selects another work offset than the
+/// machine setup it is checked against (#549): both numbers, the codes the
+/// controller dialect gives them, and what to change.
+fn work_offset_mismatch(machine: &Machine, nc: u32) -> String {
+    let code = |n: u32| {
+        (n as usize)
+            .checked_sub(1)
+            .and_then(|i| machine.dialect.work_offsets.get(i))
+            .map_or_else(|| "no code in the dialect".to_string(), String::clone)
+    };
+    let setup = machine.work_offset;
+    format!(
+        "NC work offset differs from machine setup: the program selects work offset {nc} ({}), the machine setup it is posted for is on work offset {setup} ({}); declare the machine setup on work offset {nc} (its Machine work_offset), or put the operations on work offset {setup} (their work_offset)",
+        code(nc),
+        code(setup)
+    )
+}
+
 #[derive(Clone, Debug)]
 enum CycleItem {
     /// A probing cycle's move, read back from its blocks.
@@ -696,7 +714,7 @@ impl Decoder {
             let name = match effect {
                 Effect::WorkOffset(number) => {
                     if *number != self.machine.work_offset {
-                        return Err("NC work offset differs from machine setup".into());
+                        return Err(work_offset_mismatch(&self.machine, *number));
                     }
                     self.offset = Some(*number);
                     output.push(Event::WorkOffset {

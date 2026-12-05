@@ -697,6 +697,25 @@ class GCodeDialect:
         return replace(self, commands=tuple(commands))
 
 
+def _work_offset_mismatch(machine, number):
+    """The refusal when the program selects another work offset than the
+    machine setup it is checked against (#549): both numbers, the codes the
+    controller dialect gives them, and what to change. Worded as the native
+    decoder's (src/gcode/decode.rs, work_offset_mismatch)."""
+
+    def code(n):
+        codes = machine.dialect.work_offsets
+        return codes[n - 1] if 1 <= n <= len(codes) else 'no code in the dialect'
+
+    setup = machine.work_offset
+    return (
+        f'NC work offset differs from machine setup: the program selects work offset {number} ({code(number)}), '
+        f'the machine setup it is posted for is on work offset {setup} ({code(setup)}); declare the machine '
+        f'setup on work offset {number} (its Machine work_offset), or put the operations on work offset {setup} '
+        '(their work_offset)'
+    )
+
+
 @dataclass(frozen=True)
 class Machine:
     """A real machine, as its owner declares it. The engine assumes nothing:
@@ -2841,7 +2860,7 @@ class GCodeDecoder(_TransactionCopy):
             elif isinstance(effect, tuple):
                 number = effect[1]
                 if number != self.machine.work_offset:
-                    raise ValueError('NC work offset differs from machine setup')
+                    raise ValueError(_work_offset_mismatch(self.machine, number))
                 self.offset = number
                 output.append(WorkOffset(number))
             elif effect == 'tool_change':

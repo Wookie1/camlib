@@ -65,6 +65,26 @@ def fixture():
 
 
 class PostTest(unittest.TestCase):
+    def test_work_offset_mismatch_names_both_offsets_and_what_to_change(self):
+        # #549: operations on work offset 2, the machine setup on 1. Both the
+        # Python decoder and the native one refuse, naming both offsets, the
+        # dialect's codes for them, and both places to change.
+        p, m = fixture()
+        p = replace(p, events=(WorkOffset(2), *p.events[1:]))
+        expected = (
+            'NC work offset differs from machine setup: the program selects work offset 2 (G55), the machine '
+            'setup it is posted for is on work offset 1 (G54); declare the machine setup on work offset 2 (its '
+            'Machine work_offset), or put the operations on work offset 1 (their work_offset)'
+        )
+        with self.assertRaises(ValueError) as raised:
+            list(post_program(p, machine=m))
+        self.assertIn(expected, str(raised.exception))
+        engine = PostEngine(m, GCodePost, decoder=NativeGCodeDecoder)
+        with self.assertRaises(ValueError) as raised:
+            engine.begin(p)
+            list(engine.consume_events(p.events))
+        self.assertIn(expected, str(raised.exception))
+
     def test_lifecycle_checked_mapping_and_actual_decoded_motion(self):
         p, m = fixture()
         chunks = list(post_program(p, machine=m))
