@@ -1313,6 +1313,118 @@ def grooved_barrel():
 
 
 class LeftForAnotherToolTest(unittest.TestCase):
+    def test_tilted_finisher_posts_a_clear_crossing_of_a_solid_relief(self):
+        # In each case the uncut relief has the same radius as its front land.
+        # The stepped blank also has a larger shoulder at the back wall.
+        for code, approach, thickness, land, floor, back, front_z, back_z in (
+            ("CNMG120408", 95, 4.76, 15, 12, 15, -20, -23),
+            ("DNMG150608", 93, 6.35, 15, 12, 15, -20, -23),
+            ("CNMG120408", 95, 4.76, 6.35, 5, 9, -19, -22),
+        ):
+            with self.subTest(insert=code, land=land):
+                insert = camlib.TurningInsert.iso_code(code, approach_angle_deg=approach)
+                cutter = tool(
+                    "fin",
+                    insert,
+                    nose_radius_mm=0.8,
+                    width_mm=25,
+                    length_mm=60,
+                    insert_thickness_mm=thickness,
+                    insert_clearance_deg=0,
+                    seat=camlib.TurningSeat(-6, -6),
+                )
+                profile = (
+                    (0, 0, 0),
+                    (land, 0, 0),
+                    (land, front_z, 0),
+                    (floor, front_z, 0),
+                    (floor, back_z, 0),
+                    (back, back_z, 0),
+                    (back, -40, 0),
+                )
+                sections = (camlib.TurnStockSection((-60, back_z), back), camlib.TurnStockSection((back_z, 0), land))
+
+                def finish(stock):
+                    return job(
+                        profile=profile,
+                        stock=stock,
+                        tools=(camlib.TurnToolSetting(cutter, 1, 1),),
+                        operations=(camlib.TurnFinish("finish", "fin", feed_mm_rev=0.1, rpm=1100),),
+                    ).plan()
+
+                plan = finish(camlib.TurnStockSpec(-60, 0, back, sections=sections))
+                self.assertEqual(plan.reports[0]["left_for_another_tool_z_mm"], [[back_z, front_z]])
+                self.assertEqual(plan.reports[0]["solid_reliefs_crossed_z_mm"], [[back_z, front_z]])
+                nc = plan.job.post_nc(
+                    "lathe",
+                    machine=lathe(plan),
+                    accept={"unchecked_machine"},
+                    lowering=camlib.LoweringOptions(native_arcs=True),
+                )
+                self.assertEqual(nc.material["gouge"]["assessment"], "within_tolerance")
+                # Read the actual radius-mode NC coordinates independently.
+                # The nose centre is (+rn,+rn) from this right-hand imaginary tip.
+                self.assertIn("G8", nc.text.splitlines())
+                r, z = plan.program.initial_position_mm[0], plan.program.initial_position_mm[2]
+                bridges = []
+                for line in nc.text.splitlines():
+                    words = line.split()
+                    if words[0] not in ("G0", "G1", "G2", "G3"):
+                        continue
+                    axes = {w[0]: float(w[1:]) for w in words[1:] if w[0] in "XZ"}
+                    end_r, end_z = axes.get("X", r), axes.get("Z", z)
+                    if end_z < (front_z + back_z) / 2 - 0.8 < z:
+                        self.assertEqual((words[0], r, end_r), ("G1", land, land))
+                        bridges.append((r, min(z, end_z)))
+                    r, z = end_r, end_z
+                self.assertEqual(len(bridges), 1)
+                tip_r, tip_z = bridges[0]
+
+                # Independent continuous 3D bound. These ISO rhombi are convex,
+                # with parallel sides through their thickness. A linear functional
+                # of the tilted prism reaches its minimum on a face. On that face
+                # its supporting point is on the round nose when the inward normal
+                # is within the nose arc. Check that condition in both directions.
+                # No mesh or motion samples enter this test.
+                phi = math.radians(approach - 90)
+                tilt = math.radians(-6)
+                rake = math.atan(math.tan(tilt) * math.cos(tilt))
+                nose = insert.outline.segments[1]
+
+                def minimum(e, q):
+                    along = e * math.cos(tilt)
+                    across = q * math.cos(rake) - e * math.sin(tilt) * math.sin(rake)
+                    vertical = e * math.sin(tilt) * math.cos(rake) + q * math.sin(rake)
+                    x = along * math.cos(phi) - across * math.sin(phi)
+                    z = along * math.sin(phi) + across * math.cos(phi)
+                    normal = math.degrees(math.atan2(-z, -x))
+                    self.assertLessEqual((normal - nose.start_deg) % 360, nose.end_deg - nose.start_deg)
+                    return -nose.radius_mm * math.hypot(x, z) + min(0, -thickness * vertical)
+
+                # True spindle radius sqrt(X²+Y²) is at least X. For the
+                # shoulder the whole insert must also stay in front of the
+                # larger cylinder, even at the back end of the axial move.
+                self.assertGreater(tip_r + 0.8 + minimum(math.cos(phi), -math.sin(phi)), land)
+                if back > land:
+                    self.assertGreater(tip_z + 0.8 + minimum(math.sin(phi), math.cos(phi)), back_z)
+                    self.assertTrue(any(line.startswith(f"G1 X{back} Z") for line in nc.text.splitlines()))
+                    # Also post the rough blank with 0.3 mm on the shoulder
+                    # and full shoulder OD across the relief. This case really
+                    # removes stock, so check the decoded cut against the part.
+                    sections = (
+                        camlib.TurnStockSection((-60, front_z), back + 0.3),
+                        camlib.TurnStockSection((front_z, 0), land),
+                    )
+                    rough = finish(camlib.TurnStockSpec(-60, 0, back + 0.3, sections=sections))
+                    released = rough.job.post_nc(
+                        "lathe",
+                        machine=lathe(rough),
+                        accept={"unchecked_machine"},
+                        lowering=camlib.LoweringOptions(native_arcs=True),
+                    )
+                    self.assertEqual(released.material["gouge"]["assessment"], "within_tolerance")
+                    self.assertEqual(rough.reports[0]["solid_reliefs_crossed_z_mm"], [[back_z, front_z]])
+
     def test_a_groove_the_insert_cannot_follow_is_left_for_another_tool(self):
         # A CCMT 09T304 on a 95 degree (SCLCR) holder trails its nose at 5
         # degrees: it cannot follow the groove down. The finish bridges it

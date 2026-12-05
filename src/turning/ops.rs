@@ -775,6 +775,10 @@ pub struct TurnReport {
     /// failure. Ascending; ranges that meet are joined.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_for_another_tool_z_mm: Vec<[f64; 2]>,
+    /// Closed reliefs crossed at land radius because stock still stands above
+    /// their protected profile and the tilted finisher leaves them to another tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_reliefs_crossed_z_mm: Vec<[f64; 2]>,
     /// The z ranges of a thread's length (`z_end_mm`..`z_start_mm`) its
     /// deepest pass does not meet the stock in hand (#492): no thread is cut
     /// there (a relief groove it runs out into, a diameter turned below its
@@ -3128,7 +3132,16 @@ fn ray_meets(p: [f64; 2], d: [f64; 2], seg: &Seg, after: f64) -> Option<(f64, [f
 /// profile, reported as the rest. Where no angle above the axis holds (a
 /// bridge too short for its rounding, or a limit smaller than the turn),
 /// the bridge runs parallel to the axis, which is posted exactly so.
-fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2], rounding: f64) -> Vec<Stretch> {
+fn bridge_falls(path: &[Stretch], limit: f64, window: [f64; 2], rounding: f64) -> Vec<Stretch> {
+    bridge_falls_where(path, limit, window, rounding, |_, _, _| true)
+}
+fn bridge_falls_where(
+    path: &[Stretch],
+    limit: f64,
+    [lo, hi]: [f64; 2],
+    rounding: f64,
+    mut accept: impl FnMut([f64; 2], [f64; 2], bool) -> bool,
+) -> Vec<Stretch> {
     let n = path.len();
     let mut out = vec![];
     let mut i = 0;
@@ -3214,6 +3227,10 @@ fn bridge_falls(path: &[Stretch], limit: f64, [lo, hi]: [f64; 2], rounding: f64)
             if !settled && angle != 0. {
                 (hit, end) = ray(0.);
             }
+        }
+        if !accept(p, end, hit.is_some()) {
+            rest = next(&mut out, &mut i);
+            continue;
         }
         out.extend(
             piece_of(&here.seg, (0., here.seg.start()), (s, p)).map(|seg| Stretch {
@@ -3374,6 +3391,83 @@ fn finish_reach(
         path: both.into_iter().map(|s| s.seg).collect(),
         left: chucking::joined(left),
     }
+}
+
+/// A finishing tool can cross a closed, still solid relief axially when the
+/// profile in that interval is already assigned to another tool. The tilted
+/// flank can arrive in standing stock before the nominal trailing edge on a
+/// descending bridge. Join the two lands at the first actual intersection
+/// with the nose-centre path. Keep the full shoulder beyond that point.
+fn cross_stock_over_reliefs(
+    reach: &mut Reach,
+    planner: &Planner,
+    window: [f64; 2],
+    allowance: f64,
+) -> Result<Vec<[f64; 2]>, String> {
+    if reach.left.is_empty() {
+        return Ok(vec![]);
+    }
+    let segs = planner.job.part.segments()?;
+    let tol = planner.job.tolerance_mm;
+    let stock = &planner.stock;
+    let mut solid = vec![];
+    for &[lo, hi] in &reach.left {
+        if planner.cancel.is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        // Require a complete interior bin with definite stock above the
+        // designed groove. A bin shared with its wall proves nothing.
+        let first = ((lo - stock.spec().z_min_mm) / stock.spec().cell_mm)
+            .floor()
+            .max(0.) as usize;
+        let last = ((hi - stock.spec().z_min_mm) / stock.spec().cell_mm)
+            .ceil()
+            .max(0.) as usize;
+        for i in first..last.min(stock.cells().len()) {
+            if i.is_multiple_of(256) && planner.cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
+            let [a, b] = stock.bin(i);
+            let cell = stock.cells()[i];
+            if a > lo
+                && b < hi
+                && cell.outer.lower_mm > cell.inner.upper_mm
+                && planner
+                    .part
+                    .radius_range(a, b)
+                    .is_some_and(|r| cell.outer.lower_mm > r[1] + allowance + tol)
+            {
+                solid.push([lo, hi]);
+                break;
+            }
+        }
+    }
+    if solid.is_empty() {
+        return Ok(vec![]);
+    }
+    let stretches: Vec<_> = reach
+        .path
+        .iter()
+        .map(|&seg| Stretch { seg, bridge: false })
+        .collect();
+    let mut crossed = vec![];
+    reach.path = bridge_falls_where(&stretches, 0., window, 0., |a, b, closed| {
+        if !closed || a == b {
+            return false;
+        }
+        let (za, zb) = (nearest_z(&segs, a), nearest_z(&segs, b));
+        let inside = solid
+            .iter()
+            .any(|&[lo, hi]| za.max(zb) <= hi + 1e-9 && za.min(zb) >= lo - 1e-9);
+        if inside {
+            crossed.push([za.min(zb), za.max(zb)]);
+        }
+        inside
+    })
+    .into_iter()
+    .map(|s| s.seg)
+    .collect();
+    Ok(chucking::joined(crossed))
 }
 
 /// How steeply a boring tool's nose centre can follow a bore toward the
@@ -4299,6 +4393,7 @@ impl<'a> TurnSession<'a> {
                 .and_then(|m| m.max_hull_error_mm),
             left_for_another_setup_z_mm: vec![],
             left_for_another_tool_z_mm: vec![],
+            solid_reliefs_crossed_z_mm: vec![],
             thread_uncut_z_mm: vec![],
             exit_back_off: None,
         };
@@ -5918,13 +6013,24 @@ impl<'a> TurnSession<'a> {
                 let path = if geom.inner || geom.axial || geom.drill.is_some() {
                     path
                 } else {
-                    let reach = finish_reach(
+                    let z_window = [window.lo, window.hi.unwrap_or(f64::INFINITY)];
+                    let mut reach = finish_reach(
                         path,
                         rn + allowance_mm,
                         [follow_limit(&geom, true), follow_limit(&geom, false)],
-                        [window.lo, window.hi.unwrap_or(f64::INFINITY)],
+                        z_window,
                         tol,
                     );
+                    if setting
+                        .tool
+                        .body
+                        .as_ref()
+                        .and_then(|b| b.insert.as_ref())
+                        .is_some_and(|s| s.rake_deg != 0. || s.inclination_deg != 0.)
+                    {
+                        report.solid_reliefs_crossed_z_mm =
+                            cross_stock_over_reliefs(&mut reach, planner, z_window, *allowance_mm)?;
+                    }
                     report.left_for_another_tool_z_mm = chucking::joined(
                         reach
                             .left
@@ -6388,6 +6494,7 @@ impl TurnReplay {
                     max_model_hull_error_mm: None,
                     left_for_another_setup_z_mm: vec![],
                     left_for_another_tool_z_mm: vec![],
+                    solid_reliefs_crossed_z_mm: vec![],
                     thread_uncut_z_mm: vec![],
                     exit_back_off: None,
                 };
@@ -6447,6 +6554,7 @@ impl TurnReplay {
                     .and_then(|m| m.max_hull_error_mm),
                 left_for_another_setup_z_mm: vec![],
                 left_for_another_tool_z_mm: vec![],
+                solid_reliefs_crossed_z_mm: vec![],
                 thread_uncut_z_mm: vec![],
                 exit_back_off: None,
             };
@@ -11189,6 +11297,55 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         }
         let c = stock.cells()[((z - spec.z_min_mm) / spec.cell_mm) as usize];
         radius < c.outer.lower_mm - margin && radius > c.inner.upper_mm + margin
+    }
+
+    #[test]
+    fn closed_relief_crossing_depends_on_stock_in_the_groove() {
+        use crate::turning::stock::TurnStockSection;
+        let mut j = job();
+        j.stock.outer_radius_mm = 15.;
+        j.stock.z_max_mm = 0.;
+        j.part.points = vec![
+            [0., 0., 0.],
+            [15., 0., 0.],
+            [15., -20., 0.],
+            [12., -20., 0.],
+            [12., -23., 0.],
+            [15., -23., 0.],
+            [15., -40., 0.],
+        ];
+        let window = [-40., 0.];
+        for precut in [false, true] {
+            if precut {
+                j.stock.sections = [([-60., -23.], 15.), ([-23., -20.], 12.), ([-20., 0.], 15.)]
+                    .map(|(z_mm, radius)| TurnStockSection {
+                        z_mm,
+                        outer_mm: [radius; 2],
+                        inner_mm: [0.; 2],
+                    })
+                    .to_vec();
+            }
+            let session = TurnSession::new(&j, &|| false).unwrap();
+            let mut reach = finish_reach(
+                j.part.reach(0.8).unwrap().path,
+                0.8,
+                [5_f64.to_radians(), std::f64::consts::FRAC_PI_2],
+                window,
+                j.tolerance_mm,
+            );
+            let original = reach.path.clone();
+            let crossed =
+                cross_stock_over_reliefs(&mut reach, &session.planner, window, 0.).unwrap();
+            if precut {
+                assert!(crossed.is_empty());
+                assert_eq!(reach.path, original);
+            } else {
+                assert_eq!(crossed, [[-23., -20.]]);
+                assert!(reach.path.iter().any(|s| matches!(s, Seg::Line { a, b }
+                    if a[0] > -21. && b[0] < -22. && (a[1] - 15.8).abs() < 1e-10 && a[1] == b[1])));
+                assert_ne!(reach.path, original);
+            }
+        }
     }
 
     /// Roughing a plain r 15 shaft from faced r 20 stock, the passes running

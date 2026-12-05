@@ -3736,6 +3736,13 @@ roughing setup its allowance.
   under the bridges in `left_for_another_tool_z_mm` (ascending, joined),
   for a sharper insert or a grooving tool; another chucking would not
   reach them either, so they are not in `left_for_another_setup_z_mm`.
+  For an outside insert on a tilted seat, a closed relief that still holds
+  stock above its target can be crossed at the land radius. The finisher
+  resumes the profile at its first intersection with that axial line,
+  including the wall of a following shoulder. The report names those
+  intervals in `solid_reliefs_crossed_z_mm`. An already-cleared groove
+  keeps the original angled path. Both paths undergo the same insert,
+  holder, stock and chuck checks.
   A path the insert follows wholly is planned exactly as before.
   Arcs of that path are planned as arcs and posted as one G2/G3
   block each (G18): the profile's own arcs, offset by the nose radius (a
