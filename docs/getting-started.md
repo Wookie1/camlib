@@ -274,7 +274,10 @@ lowest_tip_z_mm` above the tip, clears that move's obstruction.
 
 Plans that are valid but probably wrong raise a `camlib.simulation.CamWarning`
 (for example an operation that produced no cutting motion because its region
-is already cleared, or removed no stock because it lies outside the stock). A
+is already cleared, or removed no stock because it lies outside the stock;
+"removed no stock" is said only when no cut changed the stock's bounds, so a
+cut into material the stock model holds only as possible, such as a carried
+stock over a cavity, never gets it). A
 pocket whose cutter fits nowhere in its region is refused, not warned about.
 `warnings.simplefilter("error", CamWarning)` turns them into errors.
 

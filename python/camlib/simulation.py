@@ -2047,6 +2047,12 @@ class Simulation:
         reading the process's output."""
         return getattr(self.state, "_buffered_motions", 0) > 0
 
+    def _remaining_bounds(self):
+        """The stock's remaining material, (certain, possible): both totals
+        stay equal only while no cell's bounds come down."""
+        volume = self.state.volume()
+        return volume["remaining_lower_mm3"], volume["remaining_upper_mm3"]
+
     def _motion_checks(self):
         config = self.state._manifest.get("verification", {})
         return self._verification is not None and (
@@ -2257,7 +2263,8 @@ class Simulation:
                     ):
                         raise ProtocolError("operation begin order/report mismatch")
                     active = data["operation"]
-                    active_cuts, active_taps, removed_before = 0, 0, self.state.volume()["removed_upper_mm3"]
+                    active_cuts, active_taps = 0, 0
+                    remaining_before = self._remaining_bounds()
                     tool = definitions[completed_operations]["tool"]
                     if tool != active_tool:
                         # The declared tool-change pose (recomputed here); the
@@ -2290,9 +2297,21 @@ class Simulation:
                             CamWarning,
                             stacklevel=2,
                         )
-                    elif active_taps < active_cuts and self.state.volume()["removed_upper_mm3"] <= removed_before:
+                    elif active_taps < active_cuts and self._remaining_bounds() == remaining_before:
                         # A tap is modeled by its drill diameter: it removes
                         # no stock in the model by design.
+                        #
+                        # "Removed no stock" is claimed only when neither
+                        # bound of any cell moved: stock bounds only ever
+                        # come down, so equal totals mean no cut reached
+                        # material that may be there (#555). A cut that
+                        # lowers only a cell's upper bound (over a cavity of
+                        # a carried mesh stock, whose lower bound is the
+                        # grid's bottom; or a cell an earlier cut already
+                        # opened) cuts where material may be, so it is not
+                        # proven to be in air, though the most that may
+                        # have been removed (removed_upper_mm3, read from
+                        # the lower bounds) stays the same.
                         warnings.warn(
                             f"operation {active!r} removed no stock: every cut was in air "
                             "(region outside the stock or already cleared)",
