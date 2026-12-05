@@ -11541,13 +11541,15 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             .unwrap();
             tool.validate().unwrap();
             let error = validate_tool(&tool).unwrap_err();
-            assert!(
-                error.contains("nonconvex") && error.contains("not supported"),
-                "{error}"
-            );
+            assert!(error.contains("whole insert outline"), "{error}");
             let mut rejected = j;
             rejected.tools[1].tool = tool;
-            assert!(plan(&rejected).err().unwrap().contains("nonconvex"));
+            assert!(
+                plan(&rejected)
+                    .err()
+                    .unwrap()
+                    .contains("whole insert outline")
+            );
         }
 
         #[test]

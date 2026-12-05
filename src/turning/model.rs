@@ -339,6 +339,74 @@ fn distance_to_hull(p: P2, polygon: &[P2]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// Certify containment in the union of convex polygons expanded by Euclidean
+/// disks of the available radius. A triangle is covered if a single expanded
+/// polygon contains its vertices (convexity). Subdivide across internal seams.
+/// An uncovered vertex disproves containment; an unresolved cell refuses it.
+fn projection_covered(source: &[Vec<P2>], target: &[Vec<P2>], allowance: f64) -> bool {
+    if allowance < 0. || source.is_empty() || target.is_empty() {
+        return false;
+    }
+    let mut budget = 2_000_000usize;
+    for poly in source {
+        // A convex polygon is the union of the triangles joining its centre
+        // to each edge. Narrow circular sectors then stay narrow rather than
+        // crossing every sector of a round model. A parallel projection may
+        // itself be just a point or a segment.
+        let centre =
+            std::array::from_fn(|k| poly.iter().map(|p| p[k]).sum::<f64>() / poly.len() as f64);
+        let mut triangles = Vec::new();
+        match poly.as_slice() {
+            [p] => triangles.push([*p, *p, *p]),
+            [p, q] => triangles.push([*p, *q, *q]),
+            [p, q, r] => triangles.push([*p, *q, *r]),
+            _ => triangles
+                .extend((0..poly.len()).map(|k| [centre, poly[k], poly[(k + 1) % poly.len()]])),
+        }
+        for triangle in triangles {
+            let mut pending = vec![(triangle, 0)];
+            while let Some((cell, depth)) = pending.pop() {
+                let mut covered = [false; 3];
+                let mut common = false;
+                for witness in target {
+                    if budget == 0 {
+                        return false;
+                    }
+                    budget -= 1;
+                    let inside = cell.map(|p| distance_to_hull(p, witness) <= allowance);
+                    if inside.iter().all(|&yes| yes) {
+                        common = true;
+                        break;
+                    }
+                    for k in 0..3 {
+                        covered[k] |= inside[k];
+                    }
+                }
+                if common {
+                    continue;
+                }
+                if covered.contains(&false) {
+                    return false;
+                }
+                let length2 = |i: usize| {
+                    let (a, b) = (cell[i], cell[(i + 1) % 3]);
+                    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+                };
+                let i = (0..3)
+                    .max_by(|&i, &j| length2(i).total_cmp(&length2(j)))
+                    .unwrap();
+                let [a, b, c] = [cell[i], cell[(i + 1) % 3], cell[(i + 2) % 3]];
+                let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                if depth == 64 || mid == a || mid == b {
+                    return false;
+                }
+                pending.extend([([a, mid, c], depth + 1), ([mid, b, c], depth + 1)]);
+            }
+        }
+    }
+    true
+}
+
 /// Whether `p` is certainly within `reach` of a convex counterclockwise
 /// polygon (of the lines of the triangle of its fan from vertex 0 that `p`
 /// falls in: a sufficient test, in O(log n); a point it does not accept may
@@ -416,7 +484,7 @@ fn edge_covered(a: V3, b: V3, reach: f64, candidates: impl Fn(V3) -> Vec<[V3; 2]
             return false;
         }
         let mid = std::array::from_fn(|k| a[k] + 0.5 * (b[k] - a[k]));
-        if mid == a || mid == b {
+        if depth == 64 || mid == a || mid == b {
             return false;
         }
         stack.extend([(a, mid, depth + 1), (mid, b, depth + 1)]);
@@ -769,15 +837,6 @@ impl ModelBody {
                 "{tool}: a drill on the axis has no insert corner to compare a model with; give its model's body with the reason its placement is right"
             ));
         }
-        // The whole-insert comparison below bounds convex envelopes. A
-        // union of convex pieces may have a notch that its hull fills;
-        // an oversized model filling that notch would otherwise pass.
-        // Nonconvex agreement needs a separate continuous proof (#331).
-        if insert_body.len() != 1 {
-            return Err(format!(
-                "{tool}: the supplied insert cross-check cannot certify a nonconvex or multi-piece declared insert; its convex hull can hide material in notches. A convex declaration is supported only when it matches the real insert; nonconvex model comparison is not supported"
-            ));
-        }
         let region = *region;
         if region < 2. * nose_radius_mm {
             return Err(format!(
@@ -1077,17 +1136,6 @@ impl ModelBody {
                 d[0]
             ));
         }
-        // The projected convex envelopes, not only the reference corner.
-        // For convex hulls the Hausdorff distance is bounded by the largest
-        // vertex-to-opposite-hull distance in both directions. Include the
-        // model's declared mesh error; do not infer or fit another insert.
-        let projected = hull2(triangles.iter().flatten().map(|p| face(*p)).collect());
-        let mismatch = projected
-            .iter()
-            .map(|p| distance_to_hull(*p, &outline))
-            .chain(outline.iter().map(|p| distance_to_hull(*p, &projected)))
-            .fold(0., f64::max)
-            + insert.surface_error_mm;
         let extent = declared
             .iter()
             .map(|p| dot(*p, *p).sqrt())
@@ -1097,10 +1145,39 @@ impl ModelBody {
         // This is an error bound, never a fitted alignment.
         let allowed = *position_tolerance_mm
             + 2. * extent * (edge_angle_tolerance_deg.to_radians() / 2.).sin();
-        if mismatch > allowed {
-            return Err(format!(
-                "{tool}: its model's whole insert outline differs by up to {mismatch:.4} mm (mesh error included), beyond the declared corner position/edge angle bounds ({allowed:.4} mm at the full insert's extent); check every corner and edge, or supply the matching insert model (camlib does not fit it)"
-            ));
+        // Each convex piece contributes its actual projection. Taking the hull
+        // of all pieces at once would fill notches and internal openings.
+        let pieces: Vec<_> = insert_body
+            .iter()
+            .map(|piece| {
+                hull2(
+                    piece
+                        .iter()
+                        .filter(|p| dot(**p, normal) >= -flat)
+                        .map(|p| face(*p))
+                        .collect(),
+                )
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        let facets: Vec<_> = triangles
+            .iter()
+            .map(|t| hull2(t.iter().map(|p| face(*p)).collect()))
+            .collect();
+        // Leave room for projection, segment distances and up to 64 rounded
+        // bisections. The guard consumes the tolerance; it never enlarges it.
+        let scale = facets
+            .iter()
+            .flatten()
+            .flatten()
+            .fold(extent, |r, x| r.max(x.abs()));
+        let allowance = allowed - insert.surface_error_mm - 512. * f64::EPSILON * scale;
+        for (source, target) in [(&facets, &pieces), (&pieces, &facets)] {
+            if !projection_covered(source, target, allowance) {
+                return Err(format!(
+                    "{tool}: its model's whole insert outline cannot be certified within {allowed:.4} mm of the declaration in both directions (including mesh error); check every corner, notch and edge, or supply the matching insert model"
+                ));
+            }
         }
         missing.map_or(Ok(()), Err)
     }
@@ -1536,6 +1613,21 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+
+    #[test]
+    fn projected_opening_is_checked_between_the_vertices() {
+        let rect = |x0, y0, x1, y1| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let frame = vec![
+            rect(0., 0., 4., 1.),
+            rect(0., 3., 4., 4.),
+            rect(0., 1., 1., 3.),
+            rect(3., 1., 4., 3.),
+        ];
+        let solid = vec![rect(0., 0., 4., 4.)];
+        assert!(projection_covered(&frame, &solid, 0.01));
+        assert!(!projection_covered(&solid, &frame, 0.01));
+        assert!(projection_covered(&frame, &frame, 0.01));
+    }
 
     #[test]
     fn seam_coverage_proves_intervals_instead_of_five_samples() {

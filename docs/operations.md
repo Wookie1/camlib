@@ -4247,12 +4247,12 @@ tool.validate()   # the meshes, the placement and the insert cross-check
   compared: `without_insert_reason=` (`TurningModelWithoutInsert(reason=)`)
   states where its placement comes from, and the check is then the
   caller's.
-  The projected **convex envelopes of the whole insert** are also compared
-  in both directions, including the mesh error. This check currently requires
-  a single convex declared insert body. Nonconvex or multi-piece declared
-  inserts refuse: a convex hull can hide extra model material in a notch.
-  Full nonconvex comparison is tracked in #331. An envelope comparison does
-  not prove that internal reliefs or holes in a model match the declaration.
+  The engine compares the projection of the model's triangles with the
+  declared insert pieces in both directions. It checks whole triangles across
+  piece boundaries, including the sides of notches and projected openings.
+  It refuses a discrepancy outside the allowance or a comparison it cannot
+  certify. Relief hidden behind the projected surface still needs the separate
+  assembly collision check.
   Its allowance propagates the same
   declared position and edge-angle bounds to the full insert's extent
   (`position_tolerance_mm + 2 R sin(edge_angle_tolerance_deg / 2)`). Nothing

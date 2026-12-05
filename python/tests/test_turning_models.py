@@ -105,6 +105,10 @@ def groover(body, insert_check, error=0.0, *, insert=None):
     model = camlib.TurningToolModel(
         body=mesh(body, error), placement=PLACEMENT, axial_resolution_mm=0.5, insert_check=insert_check
     )
+    return tool_with_groove_model(model, insert)
+
+
+def tool_with_groove_model(model, insert):
     return camlib.TurningTool(
         "groove2",
         insert=camlib.GrooveInsert(2, 22) if insert is None else insert,
@@ -162,11 +166,61 @@ class ModelHolderTest(unittest.TestCase):
         insert = camlib.InsertOutline(
             outline, corner=2, cutting=(1, 2, 3, 4, 5), programming_point_mm=(-0.2, -0.2), edge_deg=90
         )
+        # A real closed solid with the same notch. Keep the independently
+        # drawn nose and the measured chord error used for the solid blade.
+        import cadquery as cq
+
+        def arc(center_z, start, end):
+            return [
+                (0.2 * math.cos(math.radians(a)), center_z + 0.2 * math.sin(math.radians(a)))
+                for a in (start + (end - start) * k / 24 for k in range(25))
+            ]
+
+        polygon = [
+            (22, 1.8),
+            (22, -0.2),
+            *arc(0, 270, 180),
+            *arc(1.6, 180, 90),
+            (10, 1.8),
+            (10, 0.8),
+            (12, 0.8),
+            (12, 1.8),
+        ]
+        solid = cq.Workplane("XZ").polyline(polygon).close().extrude(3).val()
+        points, faces = solid.tessellate(0.0002)
+        triangles = [tuple(points[i].toTuple() for i in face) for face in faces]
+        matching = replace(blade_check(), insert=mesh(triangles, 2e-4))
+        groover(CARRIER, matching, insert=insert).validate()
+        # Rotate the supplied model and its placement together. The comparison
+        # must project the placed triangles, including the notch, on the face.
+        c, s = math.cos(0.3), math.sin(0.3)
+
+        def rotate(p):
+            x, y, z = p
+            return (x, c * y - s * z, s * y + c * z)
+
+        def rotated(surface):
+            return replace(surface, triangles=[tuple(rotate(v) for v in t) for t in surface.triangles])
+
+        model = camlib.TurningToolModel(
+            body=rotated(mesh(CARRIER)),
+            placement=camlib.TurningModelPlacement(
+                nose_center_mm=rotate(PLACEMENT.nose_center_mm),
+                x_axis=rotate(PLACEMENT.x_axis),
+                z_axis=rotate(PLACEMENT.z_axis),
+            ),
+            axial_resolution_mm=0.5,
+            insert_check=replace(matching, insert=rotated(matching.insert)),
+        )
+        tool_with_groove_model(model, insert).validate()
+        # The same notch is missing material when a solid blade is declared.
+        with self.assertRaisesRegex(ValueError, "whole insert outline"):
+            groover(CARRIER, matching).validate()
         groover(CARRIER, blade_check()).validate()
         notched = groover(CARRIER, blade_check(), insert=insert)
-        with self.assertRaisesRegex(ValueError, "nonconvex.*not supported"):
+        with self.assertRaisesRegex(ValueError, "whole insert outline"):
             notched.validate()
-        with self.assertRaisesRegex(camlib.SimulationError, "nonconvex.*not supported"):
+        with self.assertRaisesRegex(camlib.SimulationError, "whole insert outline"):
             grooving(notched).plan()
 
     def test_a_body_containing_the_insert_is_refused_before_any_move(self):
