@@ -455,6 +455,9 @@ class ToolChangeInPlace:
     is the old tip moved along Z by the old gauge length minus the new one (a
     longer tool reaches further down, and is checked there against stock and
     fixtures). The first tool starts at the setup's initial position.
+    On a sheet cutting carriage, ``xy_offsets_mm`` gives the measured XY
+    position of each tip from a common reference, in work axes. Selecting
+    another tip changes its position by the new offset minus the old one.
     Declare it only for a machine that behaves so (for LinuxCNC: an M6 with
     no configured tool-change move); posts must declare the same
     (``Machine(tool_change_position_mode="preserve_spindle")``).
@@ -472,6 +475,8 @@ class ToolChangeInPlace:
 
     retract_gauge_z_mm: float | None = None
 
+    xy_offsets_mm: dict | None = None
+
     def __post_init__(self):
         z = self.retract_gauge_z_mm
         # +-1e6 mm: the engine's coordinate range (numeric safety, see _point).
@@ -482,6 +487,8 @@ class ToolChangeInPlace:
 
     def to_dict(self):
         data = {"in_place": True}
+        if self.xy_offsets_mm is not None:
+            data["xy_offsets_mm"] = {tool: list(xy) for tool, xy in self.xy_offsets_mm.items()}
         if self.retract_gauge_z_mm is not None:
             data["retract_gauge_z_mm"] = float(self.retract_gauge_z_mm)
         return data
@@ -1135,7 +1142,12 @@ class StockState:
             (
                 m["version"] != 1
                 or change["in_place"] is not True
-                or set(change) - {"in_place", "retract_gauge_z_mm"}
+                or set(change) - {"in_place", "retract_gauge_z_mm", "xy_offsets_mm"}
+                or "xy_offsets_mm" in change
+                and (
+                    set(change["xy_offsets_mm"]) != set(self._gauges)
+                    or any(len(xy) != 2 or not all(map(_finite_number, xy)) for xy in change["xy_offsets_mm"].values())
+                )
                 # The producer plans the stated retract as an ordinary move
                 # (#374); a consumer only needs the change itself.
                 or not _finite_number(change.get("retract_gauge_z_mm", 0.0))
@@ -1196,7 +1208,12 @@ class StockState:
             previous = self._last_tool if previous is None else previous
             if previous is None:
                 return position
-            return (position[0], position[1], position[2] + (self._gauges[previous] - self._gauges[tool]))
+            x, y, z = position
+            if offsets := change.get("xy_offsets_mm"):
+                old, new = offsets[previous], offsets[tool]
+                x += new[0] - old[0]
+                y += new[1] - old[1]
+            return (x, y, z + (self._gauges[previous] - self._gauges[tool]))
         if "tips_mm" in change:
             if tool not in change["tips_mm"]:
                 raise ProtocolError(f"the tool-change table declares no position after a change to tool {tool}")
@@ -1435,6 +1452,7 @@ class StockState:
                 None
                 if self._tool_change is None or "in_place" not in self._tool_change
                 else (self._gauges, not self._last_tool_known),
+                (self._tool_change or {}).get("xy_offsets_mm"),
             )
         except (ValueError, TypeError) as error:
             raise ProtocolError(str(error)) from error

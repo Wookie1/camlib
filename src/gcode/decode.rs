@@ -819,7 +819,10 @@ impl Decoder {
                             None => false,
                         };
                         output.push(if marking {
-                            Event::BeamMark { power_percent }
+                            Event::BeamMark {
+                                power_percent,
+                                scribe_offset_mm: None,
+                            }
                         } else {
                             Event::Beam { power_percent }
                         });
@@ -1794,6 +1797,12 @@ impl Decoder {
                         old.gauge_length_mm,
                         active.gauge_length_mm,
                     );
+                    self.position = crate::stream::offset_tip(
+                        self.position,
+                        &self.machine.tool_xy_offsets_mm,
+                        &old.tool,
+                        &active.tool,
+                    )?;
                 }
             }
             // The same T word on a machine that states only a bound for

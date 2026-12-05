@@ -738,6 +738,7 @@ class Machine:
     # ToolSetting.carriage_to_tip_mm minus the old one's; or, with
     # tool_change_tip_within_mm, to somewhere within that bound).
     tool_change_position_mode: str = field(kw_only=True)
+    tool_xy_offsets_mm: dict | None = field(default=None, kw_only=True)
     tool_change_home_z_mm: float | None = None
     # The machine's rapid traverse rate: nominal time of G0 moves in playback.
     rapid_mm_min: float = field(kw_only=True)
@@ -864,6 +865,22 @@ class Machine:
                     "negative (how far any tool's tip can be from any other's on the tool post)"
                 )
             object.__setattr__(self, 'tool_change_tip_within_mm', (float(bound[0]), float(bound[1])))
+        if self.tool_xy_offsets_mm is not None:
+            offsets = self.tool_xy_offsets_mm
+            if (
+                self.tool_change_position_mode != 'preserve_spindle'
+                or not isinstance(offsets, dict)
+                or set(offsets) != {t.tool for t in self.tools}
+                or any(
+                    not isinstance(p, (tuple, list))
+                    or len(p) != 2
+                    or any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e6 for v in p)
+                    for p in offsets.values()
+                )
+            ):
+                raise ValueError(
+                    "tool_xy_offsets_mm needs the physical XY offset of every tool on the stationary carriage"
+                )
         if self.tool_change_position_mode == 'preserve_spindle':
             # The tip moves along the spindle axis by the difference of the
             # gauge lengths: the tool axis must be work Z, and the tool must
@@ -1026,6 +1043,8 @@ class Machine:
             data['dialect'].pop('beam_mark')
         if not data['dialect']['arc_word_mismatch_mm']:
             data['dialect'].pop('arc_word_mismatch_mm')
+        if data.get('tool_xy_offsets_mm') is None:
+            data.pop('tool_xy_offsets_mm', None)
         if data['dialect']['compensation_amount_word'] is None:
             data['dialect'].pop('compensation_amount_word')
         return data
@@ -1890,6 +1909,8 @@ class GCodePost(PostProcessor):
         """Marking beam on, as the dialect declares the machine marks
         (beam_mark): the beam word at the marking power, after the
         controller's marking process code where it has one."""
+        if event.scribe_offset_mm is not None:
+            raise ValueError("this post does not declare a separate scribe tool")
         d = self.machine.dialect
         if d.beam_s_max is None:
             raise ValueError('this dialect declares no beam (beam_s_max): it cannot post plasma or laser cutting')
@@ -3704,6 +3725,10 @@ class GCodeDecoder(_TransactionCopy):
             # by the gauge-length difference. The first tool starts at the
             # program's declared position.
             x, y, z = self.position
+            if self.machine.tool_xy_offsets_mm:
+                offsets = self.machine.tool_xy_offsets_mm
+                x += offsets[self.active.tool][0] - offsets[old.tool][0]
+                y += offsets[self.active.tool][1] - offsets[old.tool][1]
             self.position = (x, y, z + (old.gauge_length_mm - self.active.gauge_length_mm))
         regroup = False
         if (
@@ -4148,7 +4173,12 @@ class PostEngine:
             decoded_initial_position_mm=decoder.position,
             lowering=asdict(lowering) if lowering is not None else None,
         )
-        for key in ('max_normal_accel_mm_s2', 'max_axis_feed_mm_min', 'gauge_travel_mm', 'tool_change_tip_within_mm'):
+        for key in (
+            'max_normal_accel_mm_s2',
+            'max_axis_feed_mm_min',
+            'gauge_travel_mm',
+            'tool_change_tip_within_mm',
+        ):
             if getattr(m, key) is not None:
                 settings[key] = getattr(m, key)
         if getattr(m, 'compensation_unwritten', False):

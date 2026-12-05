@@ -143,7 +143,10 @@ def check_tool_change_pose(machine, config):
             "or plan with the machine's tool-change pose"
         )
     if mode == 'preserve_spindle':
-        # Checked above: the setup plans its changes in place too.
+        mounted = {tool: tuple(xy) for tool, xy in change.get("xy_offsets_mm", {}).items()}
+        machine_offsets = {tool: tuple(xy) for tool, xy in (machine.tool_xy_offsets_mm or {}).items()}
+        if mounted != machine_offsets:
+            raise ValueError("the setup's mounted XY tip offsets differ from the machine tool_xy_offsets_mm")
         return
     if mode == 'preserve_tip':
         if change is not None:
@@ -524,7 +527,7 @@ class PostedRun(RecordedRun):
             # the replay stock run accepts exactly the shifted tip.
             from .simulation import ToolChangeInPlace
 
-            options['tool_change'] = ToolChangeInPlace()
+            options['tool_change'] = ToolChangeInPlace(xy_offsets_mm=machine.tool_xy_offsets_mm)
         elif machine.tool_change_position_mode == 'table' and 'turning' not in options:
             # Each decoded tool change puts the tool at its table pose: the
             # replay stock run accepts exactly those poses.

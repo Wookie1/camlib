@@ -233,7 +233,7 @@ fn decode_committed_chunk<'py>(
 /// Items: (1, raw, motion, end, changed count, changes offset) or
 /// (8, raw, completed, progress JSON, check JSON).
 #[pyfunction]
-#[pyo3(signature = (buffer, offset, run_id, revision, digest, control_wire, tolerance, cells, completed, position, last_id, tools, expect=None, control=None, verification=None, last_motion=None, limit=4096, tool_change=None, last_tool=None, tool_change_tips=None, tool_change_in_place=None))]
+#[pyo3(signature = (buffer, offset, run_id, revision, digest, control_wire, tolerance, cells, completed, position, last_id, tools, expect=None, control=None, verification=None, last_motion=None, limit=4096, tool_change=None, last_tool=None, tool_change_tips=None, tool_change_in_place=None, mounted_xy=None))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn accept_motion_frames<'py>(
     py: Python<'py>,
@@ -266,6 +266,7 @@ fn accept_motion_frames<'py>(
     // A tool change in place instead: (gauge length per tool, the spindle
     // tool is unknown: restored from a checkpoint that does not record it).
     tool_change_in_place: Option<(std::collections::HashMap<String, f64>, bool)>,
+    mounted_xy: Option<std::collections::BTreeMap<String, [f64; 2]>>,
 ) -> PyResult<(usize, Vec<Bound<'py, pyo3::types::PyTuple>>, Option<String>)> {
     let mut items = vec![];
     let mut motions = 0;
@@ -394,16 +395,21 @@ fn accept_motion_frames<'py>(
                         let Some(new) = gauges.get(&tool) else {
                             return false;
                         };
-                        let from = |old: &f64| {
-                            let p = camlib::stream::in_place_tip(
-                                [position.0, position.1, position.2],
-                                *old,
-                                *new,
-                            );
-                            start == (p[0], p[1], p[2])
-                        };
                         match &last_tool {
-                            Some(last) => gauges.get(last).is_some_and(from),
+                            Some(last) => gauges.get(last).is_some_and(|old| {
+                                let tip = camlib::stream::in_place_tip(
+                                    [position.0, position.1, position.2],
+                                    *old,
+                                    *new,
+                                );
+                                let tip = match &mounted_xy {
+                                    Some(offsets) => {
+                                        camlib::stream::offset_tip(tip, offsets, last, &tool).ok()
+                                    }
+                                    None => Some(tip),
+                                };
+                                tip == Some([start.0, start.1, start.2])
+                            }),
                             // No tool has moved: the run's first tool
                             // starts where the run does.
                             None => false,

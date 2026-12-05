@@ -57,7 +57,7 @@ def tool_table(numbers):
 _START = "camlib program starts here"
 
 
-def interpret(program, tools=(), start=None):
+def interpret(program, tools=(), start=None, *, ini=None, table=None):
     """Canonical commands LinuxCNC's interpreter executes for `program`:
     a list of (name, [arguments as text]). Raises AssertionError with the
     interpreter's message if it rejects a block.
@@ -74,9 +74,13 @@ def interpret(program, tools=(), start=None):
     with TemporaryDirectory(prefix="camlib-rs274-") as folder:
         folder = Path(folder)
         (folder / "program.ngc").write_text(program)
-        (folder / "tool.tbl").write_text(tool_table(tools))
+        (folder / "tool.tbl").write_text(tool_table(tools) if table is None else table)
+        options = []
+        if ini is not None:
+            (folder / "machine.ini").write_text(ini)
+            options = ["-i", "machine.ini"]
         result = subprocess.run(
-            ["rs274", "-g", "-t", "tool.tbl", "program.ngc", "canon.txt"],
+            ["rs274", "-g", *options, "-t", "tool.tbl", "program.ngc", "canon.txt"],
             cwd=folder,
             capture_output=True,
             text=True,

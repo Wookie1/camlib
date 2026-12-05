@@ -3177,9 +3177,15 @@ torch-to-workpiece height": Hypertherm Powermax45 SYNC Operator Manual,
   and cutting materials). Centroid CNC12 plasma and WinCNC plasma refuse:
   no marking method is declared for them.
 
-Not modeled: the marked line's depth or appearance, a separate scribe or
-marker tool with its own offsets (QtPlasmaC tool 1), spotting (a timed torch
-pulse) and powder marking.
+A separate mechanical scribe uses its own tool assembly and the measured
+`scribe_offset_mm=(dx, dy)` from the torch to its tip. Declare those same
+offsets in the setup's `ToolChangeInPlace.xy_offsets_mm` and in the machine.
+The scribe checks the full mark width inside the part and leaves sheet stock
+intact. QtPlasmaC selects and retracts the scribe using its second tool.
+[QtPlasmaC setup and controller words](qtplasmac-post.md#mechanical-scribe).
+
+Mark depth, appearance, torch spotting and powder deposition are outside the
+sheet stock model.
 
 ## Turning (lathe): a lathe `Setup`
 

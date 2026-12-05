@@ -70,6 +70,8 @@ pub struct ThermalMarkOperation {
     /// Marking power (laser power, percent; a plasma torch marks at the
     /// current its controller's marking process sets).
     pub power_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scribe_offset_mm: Option<[f64; 2]>,
     /// The width of the marked line on this material, declared by the
     /// caller: that width must stay inside the part.
     pub mark_width_mm: f64,
@@ -89,6 +91,8 @@ pub struct ThermalMarkOperation {
 #[derive(Debug, Serialize)]
 pub struct ThermalMarkReport {
     pub strategy: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scribe_offset_mm: Option<[f64; 2]>,
     pub geometric_residual_status: ResidualStatus,
     pub mark_width_mm: f64,
     pub paths: usize,
@@ -323,6 +327,17 @@ impl ThermalMarkPlan {
         let regions: Vec<PreparedRegion> = (0..parts)
             .map(|index| part_region(&definition, index, options))
             .collect::<Result<_, _>>()?;
+        if let Some(offset) = op.scribe_offset_mm
+            && (op.power_percent != 100.
+                || op.allow_off_part
+                || program
+                || !offset.iter().all(|v| v.is_finite() && v.abs() <= 1e6))
+        {
+            return Err(format!(
+                "thermal mark {}: the scribe needs its physical XY offset, fixed controller height, the on/off setting of 100 percent and marks inside the declared parts",
+                op.id
+            ));
+        }
         let need = op.mark_width_mm / 2. + op.edge_clearance_mm;
         let mut steps = VecDeque::new();
         let mut pos = initial;
@@ -401,6 +416,7 @@ impl ThermalMarkPlan {
             push_move(&mut steps, [start[0], start[1], z_mark], &mut pos);
             steps.push_back(Step::Event(Event::BeamMark {
                 power_percent: op.power_percent,
+                scribe_offset_mm: op.scribe_offset_mm,
             }));
             for stroke in &strokes {
                 let curve = stroke.curve(z_mark);
@@ -493,6 +509,7 @@ impl ThermalMarkPlan {
             .sum();
         let report = ThermalMarkReport {
             strategy: "thermal_mark",
+            scribe_offset_mm: op.scribe_offset_mm,
             geometric_residual_status: ResidualStatus::Pending,
             mark_width_mm: op.mark_width_mm,
             paths: op.paths.len(),

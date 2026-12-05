@@ -653,7 +653,10 @@ impl DefaultPost {
                 "this dialect declares no start in open material (an edge or gap start needs a controller code that fires without a touch-off or a pierce height); plan without edge_starts or post with a post whose machine declares one"
                     .into(),
             ),
-            Event::BeamMark { power_percent } => {
+            Event::BeamMark { power_percent, scribe_offset_mm } => {
+                if scribe_offset_mm.is_some() {
+                    return Err("this post does not declare a separate scribe tool".into());
+                }
                 if matches!(self.machine.controller, Some(Controller::Carvera(_))) {
                     return Err(
                         "Carvera reference supports milling only; beam control is not declared"

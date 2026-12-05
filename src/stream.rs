@@ -282,6 +282,9 @@ pub struct GaugePose {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InPlacePose {
+    /// Physical XY tip offsets from the carriage reference, in work axes.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub xy_offsets_mm: std::collections::BTreeMap<String, [f64; 2]>,
     pub in_place: bool,
     /// The stated retract before every tool change of an operation run
     /// (#374): the old tool goes straight up at rapid until the spindle
@@ -296,6 +299,7 @@ impl InPlacePose {
     pub fn stay() -> Self {
         Self {
             in_place: true,
+            xy_offsets_mm: Default::default(),
             retract_gauge_z_mm: None,
         }
     }
@@ -319,6 +323,29 @@ pub fn in_place_tip(position: Vec3, old_gauge_mm: f64, new_gauge_mm: f64) -> Vec
         position[2] + (old_gauge_mm - new_gauge_mm),
     ]
 }
+
+/// At fixed carriage, selecting a laterally displaced tip changes the work XY
+/// by new minus old physical offset. The first position names the first tip.
+pub fn offset_tip(
+    mut pos: Vec3,
+    offsets: &std::collections::BTreeMap<String, [f64; 2]>,
+    previous: &str,
+    tool: &str,
+) -> Result<Vec3, String> {
+    if !offsets.is_empty() {
+        let get = |name: &str| {
+            offsets
+                .get(name)
+                .ok_or_else(|| format!("missing mounted XY offset for tool {name}"))
+        };
+        let (old, new) = (get(previous)?, get(tool)?);
+        for k in 0..2 {
+            pos[k] += new[k] - old[k];
+        }
+    }
+    Ok(pos)
+}
+
 impl StreamManifest {
     /// With `rapid_retracts`, a plan's straight-up retract becomes a rapid
     /// only when two things hold:
@@ -438,7 +465,7 @@ impl StreamManifest {
                     )
                 })
             }
-            ToolChangePose::InPlace(_) => {
+            ToolChangePose::InPlace(pose) => {
                 // The run's first tool starts at the declared initial
                 // position; no earlier tool defines a gauge line.
                 let Some(previous) = previous else {
@@ -449,11 +476,8 @@ impl StreamManifest {
                     .iter()
                     .find(|t| t.id == previous)
                     .ok_or("tool change from an undeclared tool")?;
-                Ok(Some(in_place_tip(
-                    position,
-                    old.gauge_length_mm,
-                    t.gauge_length_mm,
-                )))
+                let tip = in_place_tip(position, old.gauge_length_mm, t.gauge_length_mm);
+                Ok(Some(offset_tip(tip, &pose.xy_offsets_mm, previous, tool)?))
             }
         }
     }
@@ -592,7 +616,17 @@ impl StreamManifest {
                             })
                     }
                     ToolChangePose::InPlace(p) => {
-                        !p.in_place || p.retract_gauge_z_mm.is_some_and(|z| !finite(&z))
+                        (!p.xy_offsets_mm.is_empty()
+                            && (self
+                                .tools
+                                .iter()
+                                .any(|t| !p.xy_offsets_mm.contains_key(&t.id))
+                                || p.xy_offsets_mm.iter().any(|(name, xy)| {
+                                    !self.tools.iter().any(|t| &t.id == name)
+                                        || !xy.iter().all(finite)
+                                })))
+                            || !p.in_place
+                            || p.retract_gauge_z_mm.is_some_and(|z| !finite(&z))
                     }
                 })
         {
@@ -637,7 +671,46 @@ impl StreamManifest {
         }
         let mut operations = HashSet::new();
         let mut work_offset = None;
+        let mounted_xy = match &self.tool_change {
+            Some(ToolChangePose::InPlace(pose)) if !pose.xy_offsets_mm.is_empty() => {
+                Some(&pose.xy_offsets_mm)
+            }
+            _ => None,
+        };
+        let scribes: HashSet<_> = self
+            .operations
+            .iter()
+            .filter_map(|op| match op {
+                Operation::ThermalMark(mark) if mark.scribe_offset_mm.is_some() => Some(op.tool()),
+                _ => None,
+            })
+            .collect();
         for op in &self.operations {
+            if scribes.contains(op.tool())
+                && !matches!(op, Operation::ThermalMark(mark) if mark.scribe_offset_mm.is_some())
+            {
+                return Err(format!(
+                    "{}: a mechanical scribe cannot cut or mark with a beam; select the torch",
+                    op.id()
+                ));
+            }
+            if let Operation::ThermalMark(mark) = op
+                && let Some(offset) = mark.scribe_offset_mm
+                && mounted_xy.and_then(|xy| xy.get(op.tool())) != Some(&offset)
+            {
+                return Err(format!(
+                    "{}: the scribe offset must match its tool in ToolChangeInPlace.xy_offsets_mm",
+                    op.id()
+                ));
+            }
+            if mounted_xy.is_some()
+                && !matches!(op, Operation::ThermalCut(_) | Operation::ThermalMark(_))
+            {
+                return Err(
+                    "mounted XY offsets are supported for a sheet cutting and marking carriage"
+                        .into(),
+                );
+            }
             if work_offset.is_some_and(|old| old != op.work_offset()) {
                 return Err("one work frame/offset per operation run".into());
             }

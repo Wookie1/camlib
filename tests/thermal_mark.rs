@@ -299,11 +299,11 @@ fn part_numbers_are_marked_then_cut_and_the_sheet_stays_whole_under_them() {
     assert_eq!(
         beams[..6],
         [
-            &Event::BeamMark { power_percent: 15. },
+            &Event::BeamMark { power_percent: 15., scribe_offset_mm: None },
             &Event::Beam { power_percent: 0. },
-            &Event::BeamMark { power_percent: 15. },
+            &Event::BeamMark { power_percent: 15., scribe_offset_mm: None },
             &Event::Beam { power_percent: 0. },
-            &Event::BeamMark { power_percent: 15. },
+            &Event::BeamMark { power_percent: 15., scribe_offset_mm: None },
             &Event::Beam { power_percent: 0. },
         ]
     );
@@ -332,6 +332,32 @@ fn part_numbers_are_marked_then_cut_and_the_sheet_stays_whole_under_them() {
     // The cut itself went through (the kerf beside the plate's left edge).
     let kerf = cell(&run.stock, [20. - KERF / 2., 60.]);
     assert_eq!((kerf.lower_mm, kerf.upper_mm), (0., 0.));
+}
+
+#[test]
+fn mechanical_scribe_preserves_stock_and_requires_contained_marks() {
+    let options = serde_json::json!({"scribe_offset_mm":[23.5,-8.25], "power_percent":100.,
+        "height_mode":"fixed", "travel_height_mm":null});
+    let mut run = Run::new();
+    let plan = run.mark(mark(options.clone())).unwrap();
+    assert_eq!(plan.report().scribe_offset_mm, Some([23.5, -8.25]));
+    assert_eq!(plan.report().containment, "proven");
+    assert!(run.events.iter().any(|e| matches!(
+        e,
+        Event::BeamMark {
+            scribe_offset_mm: Some([23.5, -8.25]),
+            ..
+        }
+    )));
+    assert_eq!(run.stock.cells(), Stock::new(spec()).unwrap().cells());
+    let mut off = mark(options);
+    off.allow_off_part = true;
+    assert!(
+        run.mark(off)
+            .err()
+            .unwrap()
+            .contains("inside the declared parts")
+    );
 }
 
 #[test]
@@ -555,7 +581,7 @@ fn the_typed_program_keeps_marking_and_cutting_apart() {
         events.extend(tail);
         validate(&events)
     };
-    let on = Event::BeamMark { power_percent: 20. };
+    let on = Event::BeamMark { power_percent: 20., scribe_offset_mm: None };
     let cutting = Event::Beam { power_percent: 100. };
     let off = Event::Beam { power_percent: 0. };
     // Mark, off, cut: valid.
@@ -595,7 +621,7 @@ fn the_typed_program_keeps_marking_and_cutting_apart() {
             "turn the beam off before firing it in the marking process",
         ),
         (
-            vec![Event::BeamMark { power_percent: 0. }],
+            vec![Event::BeamMark { power_percent: 0., scribe_offset_mm: None }],
             "marking beam power must be above 0",
         ),
         // A mark stays at one height.

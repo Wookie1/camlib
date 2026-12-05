@@ -1124,11 +1124,18 @@ impl IntentChecker {
             // A marking beam decodes as a marking beam (its process words,
             // or on a machine that marks by power alone its attribution),
             // its power within the same resolution.
-            (Event::BeamMark { power_percent: a }, [Event::BeamMark { power_percent: b }])
-                if (a - b).abs() <= 0.5 =>
-            {
-                (None, None)
-            }
+            (
+                Event::BeamMark {
+                    power_percent: a,
+                    scribe_offset_mm: first,
+                },
+                [
+                    Event::BeamMark {
+                        power_percent: b,
+                        scribe_offset_mm: second,
+                    },
+                ],
+            ) if first == second && (a - b).abs() <= 0.5 => (None, None),
             // A start in open material decodes as one: a controller that
             // touched off or pierced there would not be running the plan.
             (Event::BeamStart { power_percent: a }, [Event::BeamStart { power_percent: b }])

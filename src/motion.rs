@@ -762,6 +762,9 @@ pub enum Event {
     /// process before every cut that follows a mark.
     BeamMark {
         power_percent: f64,
+        /// Physical scribe tip minus torch tip at the same carriage position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scribe_offset_mm: Option<[f64; 2]>,
     },
     /// Spindle on at constant surface speed (lathe G96): at radius r = |x|
     /// it turns 1000 x `m_min` / (2 pi r) rpm, never above `max_rpm` (G50 or
@@ -1482,7 +1485,18 @@ impl ProgramValidator {
                     beam_on = true;
                     beam_marking = false;
                 }
-                Event::BeamMark { power_percent } => {
+                Event::BeamMark {
+                    power_percent,
+                    scribe_offset_mm,
+                } => {
+                    if let Some(offset) = scribe_offset_mm
+                        && (*power_percent != 100.
+                            || !offset.iter().all(|v| v.is_finite() && v.abs() <= 1e6))
+                    {
+                        return Err(error(
+                            "a scribe needs a finite declared XY offset and an on/off marking process",
+                        ));
+                    }
                     // A percentage, as for `Beam`.
                     if !power_percent.is_finite() || *power_percent <= 0. || *power_percent > 100. {
                         return Err(error(

@@ -166,6 +166,8 @@ pub struct Machine {
     pub mist: bool,
     pub revision: String,
     pub tool_change_position_mode: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_xy_offsets_mm: std::collections::BTreeMap<String, [f64; 2]>,
     #[serde(deserialize_with = "present")]
     pub tool_change_home_z_mm: Option<f64>,
     pub rapid_mm_min: f64,
@@ -739,6 +741,19 @@ impl Machine {
                     _ => {}
                 }
             }
+        }
+        if !self.tool_xy_offsets_mm.is_empty()
+            && (self.tool_change_position_mode != "preserve_spindle"
+                || self
+                    .tools
+                    .iter()
+                    .any(|t| !self.tool_xy_offsets_mm.contains_key(&t.tool))
+                || self.tool_xy_offsets_mm.iter().any(|(id, xy)| {
+                    !self.tools.iter().any(|t| &t.tool == id)
+                        || !xy.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
+                }))
+        {
+            return Err("tool_xy_offsets_mm needs a finite physical XY offset for each tool mounted on the stationary spindle or carriage".into());
         }
         if let Some(bound) = self.tool_change_tip_within_mm {
             if self.tool_change_position_mode != "preserve_carriage" {

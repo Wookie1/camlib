@@ -423,6 +423,32 @@ class LinuxCNCInterpreterTest(unittest.TestCase):
         # pierce delay written in the program; small holes at reduced feed.
         self.assertGreater(self.run_qtplasmac(declared={"dwell_max_s": 0.5}), 60)
 
+    def test_scribe_offset_is_applied_for_marks_and_cleared_for_torch_cuts(self):
+        import test_thermal_mark as marks
+
+        linuxcnc.require()
+        q = example("qtplasmac_post")
+        job, machine = marks.scribed_job_and_machine((10, -5))
+        lines = marks.post(job, machine, post=q.QtPlasmaCPost, decoder=q.QtPlasmaCDecoder)
+        # Put the first tool (the scribe) at its declared start of (0, 0, 40).
+        # QtPlasmaC measures the jog from the torch mark to the scribe, so its
+        # table entry is the negative of the physical mounting displacement.
+        commands = linuxcnc.interpret(
+            "\n".join(lines) + "\n",
+            start=(-10, 5, 40),
+            ini="[TRAJ]\nSPINDLES = 3\nCOORDINATES = X Y Z\nLINEAR_UNITS = mm\n",
+            table="T1 P1 X-10 Y5 Z0 D0\n",
+        )
+        offsets = {}
+        active_offset = None
+        for name, args in commands:
+            if name == "USE_TOOL_LENGTH_OFFSET":
+                active_offset = tuple(map(float, args[0].split()))
+            elif name == "START_SPINDLE_CLOCKWISE":
+                offsets.setdefault(int(args[0]), []).append(active_offset)
+        self.assertEqual(offsets[1], [(-10, 5, 0)] * 3)
+        self.assertEqual(offsets[0], [(0, 0, 0)] * 6)
+
     def test_a_qtplasmac_program_that_marks_then_cuts(self):
         # Part numbers marked, then the parts cut, with a marking and a
         # cutting material declared. QtPlasmaC changes material with M190,

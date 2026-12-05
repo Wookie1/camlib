@@ -2605,8 +2605,12 @@ class ThermalMark:
     tool_number: int = field(kw_only=True)
     length_register: int = field(kw_only=True)
 
+    scribe_offset_mm: tuple[float, float] | None = field(default=None, kw_only=True)
+
     def __post_init__(self):
         object.__setattr__(self, "paths", tuple(self.paths))
+        if self.scribe_offset_mm is not None:
+            object.__setattr__(self, "scribe_offset_mm", tuple(self.scribe_offset_mm))
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
@@ -2618,6 +2622,8 @@ class ThermalMark:
         )
         if result["travel_height_mm"] is None:
             result.pop("travel_height_mm")
+        if self.scribe_offset_mm is None:
+            result.pop("scribe_offset_mm", None)
         return result
 
 

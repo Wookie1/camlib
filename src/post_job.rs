@@ -618,6 +618,13 @@ fn operation_events(updates: Vec<Update>, initial: Vec3, segmented: bool) -> Vec
 fn check_tool_change_pose(machine: &Machine, manifest: &StreamManifest) -> Result<(), String> {
     let mode = machine.tool_change_position_mode.as_str();
     let change = manifest.tool_change.as_ref();
+    if let Some(ToolChangePose::InPlace(pose)) = change
+        && pose.xy_offsets_mm != machine.tool_xy_offsets_mm
+    {
+        return Err(
+            "the setup's mounted XY tip offsets differ from the machine tool_xy_offsets_mm".into(),
+        );
+    }
     let gauges: BTreeMap<&str, f64> = manifest
         .tools
         .iter()
@@ -795,7 +802,10 @@ fn replay_tool_change(
             }
             Some(ToolChangePose::Table(TablePose { tips_mm: tips }))
         }
-        "preserve_spindle" => Some(ToolChangePose::InPlace(InPlacePose::stay())),
+        "preserve_spindle" => Some(ToolChangePose::InPlace(InPlacePose {
+            xy_offsets_mm: machine.tool_xy_offsets_mm.clone(),
+            ..InPlacePose::stay()
+        })),
         _ => None,
     })
 }

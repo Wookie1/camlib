@@ -533,6 +533,7 @@ fn in_place_manifest(retract: Option<f64>) -> StreamManifest {
     p.tool = "long".into();
     m.operations.push(second);
     m.tool_change = Some(ToolChangePose::InPlace(InPlacePose {
+        xy_offsets_mm: Default::default(),
         in_place: true,
         retract_gauge_z_mm: retract,
     }));

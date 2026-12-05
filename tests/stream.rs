@@ -2365,6 +2365,7 @@ fn a_tool_change_in_place_refuses_what_it_cannot_place() {
     );
     let mut off = m.clone();
     off.tool_change = Some(ToolChangePose::InPlace(InPlacePose {
+        xy_offsets_mm: Default::default(),
         in_place: false,
         retract_gauge_z_mm: None,
     }));
@@ -2533,6 +2534,7 @@ fn a_restored_consumer_measures_a_change_in_place_from_exactly_the_spindle_tool(
 fn a_retract_before_a_change_in_place_is_declared_for_planned_milling_runs_only() {
     let mut m = in_place_manifest();
     let stated = ToolChangePose::InPlace(InPlacePose {
+        xy_offsets_mm: Default::default(),
         in_place: true,
         retract_gauge_z_mm: Some(150.),
     });
@@ -2557,6 +2559,7 @@ fn a_retract_before_a_change_in_place_is_declared_for_planned_milling_runs_only(
     assert!(error.contains("retract_gauge_z_mm"), "{error}");
     for bad in [f64::NAN, f64::INFINITY, 1e7] {
         m.tool_change = Some(ToolChangePose::InPlace(InPlacePose {
+            xy_offsets_mm: Default::default(),
             in_place: true,
             retract_gauge_z_mm: Some(bad),
         }));

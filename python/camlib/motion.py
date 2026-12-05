@@ -165,9 +165,13 @@ class BeamMark:
     ``Beam(0)`` turns it off, and a cut needs the cutting beam fired again."""
 
     power_percent: float
+    scribe_offset_mm: tuple[float, float] | None = None
 
     def to_dict(self):
-        return {"kind": "beam_mark", "power_percent": self.power_percent}
+        data = {"kind": "beam_mark", "power_percent": self.power_percent}
+        if self.scribe_offset_mm is not None:
+            data["scribe_offset_mm"] = list(self.scribe_offset_mm)
+        return data
 
 
 @dataclass(frozen=True)
