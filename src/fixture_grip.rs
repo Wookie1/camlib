@@ -163,8 +163,7 @@ pub(crate) fn check(
         out.push(NoGrip {
             body: id.to_string(),
             detail: format!(
-                "{id} is declared to touch the stock ('{reason}'), but as the setup starts it meets no stock: 0 mm² of it is within {} mm of the stock. It spans X {}..{} Y {}..{} Z {}..{}, and {there}. The part would not be held there: grip another pair of faces, set the stock lower in the jaws (or the clamp where there is stock), or cut that feature in a later setup",
-                mm(tol),
+                "{id} is declared to touch the stock ('{reason}'), but as the setup starts it meets no stock: 0 mm² of it is within {tol} mm of the stock (the machine check's tolerance). It spans X {}..{} Y {}..{} Z {}..{}, and {there}. The part would not be held there: grip another pair of faces, set the stock lower in the jaws (or the clamp where there is stock), or cut that feature in a later setup",
                 mm(lo[0]),
                 mm(hi[0]),
                 mm(lo[1]),

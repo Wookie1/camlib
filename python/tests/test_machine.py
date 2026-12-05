@@ -141,6 +141,7 @@ class MachineTest(unittest.TestCase):
         self.assertEqual(grip[0]['bodies'], ['jaw', '@stock'])
         self.assertIn("jaw is declared to touch the stock ('the jaw clamps')", grip[0]['detail'])
         self.assertIn('meets no stock: 0 mm²', grip[0]['detail'])
+        self.assertIn('within 0.00001 mm of the stock', grip[0]['detail'])
         self.assertIn('there is no stock beside it at all', grip[0]['detail'])
         self.assertIn('grip another pair of faces', grip[0]['detail'])
 
