@@ -61,6 +61,36 @@ def collect(job, cache):
 
 
 class JobTest(unittest.TestCase):
+    def test_material_mesh_revision_depends_on_geometry_and_premises(self):
+        import cadquery as cq
+        from camlib.cadquery import export_surface_mesh
+        from camlib.material import SurfaceTarget
+
+        job = example().build_job()
+        shape = cq.Workplane("XY").box(4, 4, 2)
+
+        def checked(mesh, **values):
+            target = SurfaceTarget("plate", "1", mesh, 0, **values)
+            setup = replace(job.setups[0], verification=StreamChecks(material=(MaterialCheck(target),)))
+            return replace(job, setups=(setup,)).compile()
+
+        first = export_surface_mesh(shape)
+        second = export_surface_mesh(shape)
+        # Control the two reported times even on a low-resolution clock.
+        first = replace(first, source={**first.source, "extraction_ms": 1.0})
+        second = replace(second, source={**second.source, "extraction_ms": 10.0})
+        revision = checked(first).revision
+        repeat = checked(second)
+        self.assertEqual(revision, repeat.revision)
+        self.assertEqual(
+            repeat.setups[0].config["verification"]["material"][0]["target"]["surface"]["source"]["extraction_ms"], 10.0
+        )
+        self.assertNotEqual(revision, checked(export_surface_mesh(cq.Workplane("XY").box(5, 4, 2))).revision)
+        self.assertNotEqual(revision, checked(replace(first, surface_error_mm=0.01)).revision)
+        self.assertNotEqual(revision, checked(first, source_enclosure="inscribed").revision)
+        updated_source = replace(first, source={**first.source, "revision": "revised"})
+        self.assertNotEqual(revision, checked(updated_source).revision)
+
     def test_real_cadquery_revision_cad_change_independence_and_fresh_stock_identity(self):
         with TemporaryDirectory() as directory:
             cache = RegenerationCache(directory)

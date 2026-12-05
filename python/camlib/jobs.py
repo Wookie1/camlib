@@ -38,23 +38,29 @@ def _identifier(value):
     return value
 
 
-def _semantic_operation(operation):
+def _geometry_inputs(value, *, keep_source):
     # Mesh coordinate/index arrays are numbers by schema (the engine rejects
     # anything else): nothing to strip, so they are not walked number by number.
     arrays = ("triangles", "vertices", "indices")
 
     def strip(value):
         if isinstance(value, dict):
-            return {
-                k: (v if k in arrays else strip(v))
-                for k, v in value.items()
-                if not (k == "source" and ("components" in value or "triangles" in value or "vertices" in value))
-            }
+            geometry = any(k in value for k in ("components", "triangles", "vertices"))
+            result = {}
+            for k, v in value.items():
+                if k == "source" and geometry:
+                    if not keep_source:
+                        continue
+                    if isinstance(v, dict):
+                        # Extraction duration is a measurement, not a source premise.
+                        v = {name: data for name, data in v.items() if name != "extraction_ms"}
+                result[k] = v if k in arrays else strip(v)
+            return result
         if isinstance(value, list):
             return [strip(v) for v in value]
         return value
 
-    return strip(operation)
+    return strip(value)
 
 
 @dataclass(frozen=True)
@@ -427,7 +433,7 @@ class Job:
                             definition[field]['source'] = {'authored_source': definition[field]['source']}
                         definition[field]['source']['job_sources'] = source_provenance
                 key_inputs = dict(
-                    operation=_semantic_operation(definition),
+                    operation=_geometry_inputs(definition, keep_source=False),
                     tool=toolmap[definition['tool']],
                     stock=stock,
                     frame=frame,
@@ -478,7 +484,9 @@ class Job:
                 config['rapid_retracts'] = setup.rapid_retracts
             # Snapshot all authored values before spawning a native process. Native
             # run identity binds CAD revisions even when semantic cache keys agree.
-            semantic_config = dict(config, operations=[_semantic_operation(op) for op in definitions])
+            semantic_config = dict(config, operations=[_geometry_inputs(op, keep_source=False) for op in definitions])
+            if config.get("verification") is not None:
+                semantic_config["verification"] = _geometry_inputs(config["verification"], keep_source=True)
             if lathe:
                 # The turning setup (part, chuck, operations) binds the revision.
                 semantic_config.pop('operations')

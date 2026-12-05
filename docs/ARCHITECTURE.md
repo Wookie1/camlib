@@ -24,8 +24,10 @@ while the Rust side does the planning and the checking.
    given with `StockSpec.from_mesh`; `TurnStockSpec` for a lathe), tools, operations in order and a start position. A lathe setup also
    has `turning=TurningSetup(...)` (the part profile, chuck and tolerances).
 2. **Compile.** `Job.compile()` validates the job and turns each setup into a
-   manifest (JSON). The job revision binds a digest of the whole content, so any
-   change to inputs is a new revision.
+   manifest (JSON). The job revision binds the geometry, source revisions and
+   verification settings. A material target retains its CAD extraction time for
+   diagnostics. Rebuilding identical geometry with a different extraction time
+   preserves the job revision.
 3. **Run.** `camlib.simulation.Simulation(**setup.simulation_options())` starts
    `cam-sim-stream`, sends the manifest, and reads frames back.
    - Milling and thermal: `regeneration::run` (`src/regeneration.rs`) plans
