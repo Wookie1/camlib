@@ -2348,6 +2348,17 @@ cutter radius, `stock_to_leave_mm`, `safety_margin_mm` and the shadow's stated
 error (its `boundary_error_mm`: the mesh's `surface_error_mm` plus at most
 about 80 × `tolerance_mm`, under 0.001 mm at the default tolerance); the
 report's `shadow_error_mm` is the largest such error over the levels cut.
+A shadow joined from many facets has notches far below the tolerance along
+its outline (a round top's ring holds hundreds of reflex vertices within a
+micron of its hull), and growing such a ring exactly can leave a boundary
+that backtracks. Before it is grown, its outer ring is therefore replaced by
+its convex hull wherever the hull lies within 0.002 mm of it (as `Flat` does):
+the hull contains the shadow, so the contour only moves away from the part,
+by at most that bound (it can leave that much more stock beside a nearly
+round outline; it is not an error toward the part, so `shadow_error_mm` does
+not include it). If a level's region
+still cannot be built, the operation is refused naming that level's Z and
+what to change, never with the kernel's vertex list.
 
 `simplify` (default on) removes contour points that are not needed within
 `contour_error_mm`; `reverse` cuts the contours the other way;

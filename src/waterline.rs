@@ -3545,6 +3545,48 @@ impl WaterlinePlan {
     }
 }
 
+/// The region within `reach` of a shadow (`shadow` grown by `reach`), and
+/// how far outward (away from the part) the hull envelope moved its
+/// boundary, if it was used.
+///
+/// A shadow joined from many facets carries notches far below the tolerance
+/// along its outline (a cone's top: 404 reflex vertices within 0.0005 mm of
+/// its convex hull, edges down to 6e-6 mm), and growing such a ring can
+/// leave a boundary that backtracks (#551). As Flat does before growing a
+/// shadow, the outer ring is replaced by its hull where that lies within the
+/// planar envelope budget (`PreparedRegion::protective_outer_envelope`):
+/// the hull contains the shadow, so the grown region only grows (the tool is
+/// kept farther from the part, never nearer), by at most the bound the
+/// envelope states. That bound is not an error toward the part, so it is
+/// not added to the shadow's error (as in Flat); it can only leave that
+/// much more stock beside a nearly round outline.
+pub(crate) fn grow_shadow(
+    shadow: &crate::planar::PlanarRegion,
+    reach: f64,
+    options: crate::planar::ConstructionOptions,
+) -> Result<(crate::planar::PreparedRegion, f64), String> {
+    let prepared = shadow.prepare(options)?;
+    let envelope = prepared.protective_outer_envelope();
+    let source = envelope.as_ref().unwrap_or(&prepared);
+    let outward = source.definition().boundary_error_mm - prepared.definition().boundary_error_mm;
+    Ok((source.offset_prepared(-reach)?.into_parts().1, outward))
+}
+
+/// A planar construction of level `z` that failed (its kernel message holds
+/// the failing boundary's vertices, which say nothing to the person
+/// programming the job): the level, the step that failed, the kernel's
+/// first clause, and what to change.
+fn construction(z: f64, tip: f64, step: &str, error: &str) -> String {
+    let reason = error
+        .split(['(', ';', ':'])
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(error)
+        .trim();
+    format!(
+        "waterline level at Z{z:.4}: {step} at Z{tip:.4} produced an invalid region ({reason}); the level cannot be planned exactly, so the operation is refused. Change stepdown_mm (or top_z_mm/bottom_z_mm) so no level falls there, or supply a coarser or cleaner surface mesh"
+    )
+}
+
 /// Tool-center loops of a flat or bull-nose end mill at tip height `z`, and
 /// the largest stated error of the shadows they were offset from.
 ///
@@ -3596,17 +3638,18 @@ pub(crate) fn flat_level_loops(
         if shadow.components.is_empty() {
             return Ok(());
         }
-        error = error.max(shadow.boundary_error_mm);
         let reach = reach + (shadow.boundary_error_mm - source_error).max(0.);
-        let grown = shadow
-            .prepare(options)
-            .map_err(|e| format!("waterline flat-cutter shadow at Z{tip}: {e}"))?
-            .offset_prepared(-reach)?
-            .into_parts()
-            .1;
+        error = error.max(shadow.boundary_error_mm);
+        let (grown, _) = grow_shadow(&shadow, reach, options)
+            .map_err(|e| construction(z, tip, "growing the part's shadow", &e))?;
         region = Some(match region.take() {
             None => grown,
-            Some(r) => r.boolean_prepared(&grown, Boolean::Union)?.into_parts().1,
+            Some(r) => {
+                r.boolean_prepared(&grown, Boolean::Union)
+                    .map_err(|e| construction(z, tip, "joining the corner bands' regions", &e))?
+                    .into_parts()
+                    .1
+            }
         });
         Ok(())
     };
@@ -4011,6 +4054,74 @@ mod entry_tests {
         assert!(
             met <= plan.op.tolerance_mm,
             "the lead from {p:?} onto the moved start {start:?} meets {met} mm of stock"
+        );
+    }
+}
+
+#[cfg(test)]
+mod grow_tests {
+    use super::*;
+    use crate::planar::{ConstructionOptions, PlanarRegion};
+
+    /// The shadow of a 45-degree cone's top (R5 at Z35, centre X40 Y40)
+    /// from a CadQuery mesh at 0.005 mm, as `shadow_for_cutter` gave it for
+    /// the bull-nose cutter's last corner band at the Z34 level (#551).
+    fn cone_top() -> PlanarRegion {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/planar/cone-top-shadow.json");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+    const REACH: f64 = 5.01067679461706;
+
+    #[test]
+    fn a_faceted_round_shadow_grows_into_a_valid_region_never_nearer() {
+        let shadow = cone_top();
+        let options = ConstructionOptions { tolerance_mm: 1e-5 };
+        let prepared = shadow.prepare(options).unwrap();
+        // The ring as given cannot be grown by the planar kernel: its result
+        // backtracks (this is the refusal of #551).
+        let raw = prepared.offset_prepared(-REACH).err().unwrap();
+        assert!(raw.contains("failed topology validation"), "{raw}");
+        let (grown, bound) = grow_shadow(&shadow, REACH, options).unwrap();
+        assert!(bound > 0. && bound <= 0.002, "{bound}");
+        // Independently of the construction: every vertex of the grown
+        // boundary stands at least the reach outside the shadow as given
+        // (never nearer: conservative), and no more than the envelope's
+        // bound beyond it, within the stated errors.
+        let stated = grown.definition().boundary_error_mm;
+        let mut vertices = 0;
+        for c in &grown.definition().components {
+            for b in std::iter::once(&c.outer).chain(&c.holes) {
+                for v in &b.vertices {
+                    let outside = -prepared
+                        .query([v[0], v[1]])
+                        .unwrap()
+                        .signed_clearance_mm
+                        .unwrap();
+                    assert!(
+                        outside >= REACH - stated && outside <= REACH + bound + stated,
+                        "vertex {v:?} is {outside} mm outside the shadow"
+                    );
+                    vertices += 1;
+                }
+            }
+        }
+        assert!(vertices > 3);
+    }
+
+    #[test]
+    fn a_failed_level_construction_names_the_level_not_its_vertices() {
+        let message = construction(
+            34.,
+            35.00989,
+            "growing the part's shadow",
+            "constructed region failed topology validation: component 0, boundary 0: boundary self-intersects; vertices 1887; local neighbors [[6.8, -7.3, 0.003]]",
+        );
+        assert!(message.starts_with("waterline level at Z34.0000: growing the part's shadow at Z35.0099 produced an invalid region (constructed region failed topology validation)"), "{message}");
+        assert!(message.contains("Change stepdown_mm"), "{message}");
+        assert!(
+            !message.contains("neighbors") && !message.contains("-7.3"),
+            "{message}"
         );
     }
 }
