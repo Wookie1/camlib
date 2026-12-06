@@ -32,7 +32,7 @@ mod control;
 mod corners;
 mod lead_placement;
 mod leads;
-mod reach;
+pub(crate) mod reach;
 mod sheet;
 mod skeleton;
 mod tip_up;

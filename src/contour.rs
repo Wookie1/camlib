@@ -165,6 +165,159 @@ pub struct ContourReport {
     pub machining_scope: &'static str,
     pub wall_completion: &'static str,
     pub diagnostics: Vec<String>,
+    /// Stretches of a selected boundary the cutter cannot follow (#545): a
+    /// notch, slot or inside corner narrower than the cutter, whose mouth
+    /// the path crosses instead of entering. The material there stands
+    /// over every pass. Beyond the rounding every inside corner keeps (the
+    /// cutter's own radius), nothing else on a loop keeps more than
+    /// `boundary_tolerance_mm` plus half the sample spacing. Empty when the
+    /// path follows every loop.
+    pub unreached_material: Vec<ContourUnreached>,
+}
+/// One stretch of a loop the cutter cannot follow, and the material it
+/// leaves standing there (#545).
+#[derive(Debug, Serialize)]
+pub struct ContourUnreached {
+    /// The loop (as in the report's other loop numbers), and which boundary
+    /// of the region it is: the part, and the hole (None: its outline).
+    pub loop_index: usize,
+    pub part: usize,
+    pub hole: Option<usize>,
+    /// A box holding the stretch of the boundary left (XY, mm).
+    pub min_mm: [f64; 2],
+    pub max_mm: [f64; 2],
+    /// The point of the boundary furthest from the cutter's reach, and how
+    /// far (sampled).
+    pub at_mm: [f64; 2],
+    pub left_mm: f64,
+    /// At most this far, anywhere on the stretch: how deep the material
+    /// left reaches into the feature from where the cutter's side passes.
+    pub left_bound_mm: f64,
+    /// The stretch's length along the boundary and the distance between its
+    /// two ends (the feature's opening).
+    pub length_mm: f64,
+    pub opening_mm: f64,
+    /// The plan area of the material left round the stretch (outside the
+    /// part, within the cutter's radius plus allowance of it, and beyond
+    /// the cutter's reach), as bounds: at least the first, at most the
+    /// second.
+    pub area_mm2: [f64; 2],
+    /// How wide the material left is (twice the largest distance of a
+    /// point of it from the part), as bounds: at least, at most.
+    pub width_mm: [f64; 2],
+    /// The heights it stands over: the contour's target Z to the stock top.
+    pub z_mm: [f64; 2],
+    /// The same in words, with what to change.
+    pub message: String,
+}
+/// The stretches of each loop's boundary its path does not reach (#545),
+/// measured on the boundary itself against the path, as `ThermalCut`
+/// measures its kerf (#487, `thermal/reach.rs`). The path's rounding of
+/// inside corners (its own radius) is expected and not listed.
+#[allow(clippy::too_many_arguments)]
+fn unreached_material(
+    op: &ContourOperation,
+    source: &crate::planar::PreparedRegion,
+    loops: &[Vec<crate::pocket::Stroke>],
+    owners: &[(usize, Option<usize>)],
+    clearance: f64,
+    diameter: f64,
+    z: [f64; 2],
+    cancel: &impl CancelSignal,
+) -> Result<Vec<ContourUnreached>, String> {
+    use crate::thermal::reach;
+    // Sampled no more than 1/64 of the cutter apart along the boundary (at
+    // every vertex too); what sampling can miss is at most half of that.
+    let step = (diameter / 64.).max(op.boundary_tolerance_mm);
+    let mut out = vec![];
+    for (index, (path, &(part, hole))) in loops.iter().zip(owners).enumerate() {
+        if cancel.is_cancelled() {
+            return Err("contour planning cancelled".into());
+        }
+        let component = &source.definition().components[part];
+        let boundary = crate::pocket::Stroke::from_boundary(match hole {
+            Some(h) => &component.holes[h],
+            None => &component.outer,
+        });
+        for u in reach::unreached_all(
+            &boundary,
+            hole.is_some(),
+            path,
+            clearance,
+            op.boundary_tolerance_mm,
+            step,
+        ) {
+            // The material reaches at most `left_bound_mm` from the
+            // boundary stretch into the feature.
+            let grow = u.left_bound_mm.max(0.);
+            let left = reach::left_area(
+                path,
+                clearance,
+                [u.min[0] - grow, u.min[1] - grow],
+                [u.max[0] + grow, u.max[1] + grow],
+                100_000,
+                op.tolerance_mm,
+                Some(boundary.as_slice()),
+                |q| {
+                    source
+                        .query(q)
+                        .ok()
+                        .and_then(|r| r.signed_clearance_mm.map(|s| (s, r.uncertainty_mm)))
+                },
+            );
+            let what = match hole {
+                Some(h) => format!("part {part} hole {h}"),
+                None => format!("part {part} outline"),
+            };
+            // A cutter enters the opening with its allowance and margins
+            // on both sides.
+            let fits = u.opening_mm - 2. * (clearance - diameter / 2.);
+            let fix = if fits > 0. {
+                format!(
+                    "to cut it, use a cutter smaller than {fits:.3} mm (the opening less the radial allowance and margins on both sides) in a separate operation for it, or widen it in the drawing"
+                )
+            } else {
+                "to cut it, widen it in the drawing or lower the radial allowance, then cut it with a smaller cutter in a separate operation".to_string()
+            };
+            let message = format!(
+                "contour {}: loop {index} ({what}): the {diameter} mm cutter cannot follow {:.3} mm of the boundary within X{:.3}..{:.3} Y{:.3}..{:.3}: a notch, slot or inside corner narrower than the cutter (its opening is {:.3} mm), whose mouth the path crosses instead of entering. Material is left standing there from Z{:.3} to Z{:.3}, up to {:.3} mm thick beyond the radial allowance and margins the contour leaves elsewhere ({:.3} mm at X{:.3} Y{:.3}), {:.3} to {:.3} mm wide, {:.1} to {:.1} mm² in plan; {fix}",
+                op.id,
+                u.length_mm,
+                u.min[0],
+                u.max[0],
+                u.min[1],
+                u.max[1],
+                u.opening_mm,
+                z[0],
+                z[1],
+                u.left_bound_mm,
+                u.left_mm,
+                u.at[0],
+                u.at[1],
+                left.width_mm[0],
+                left.width_mm[1],
+                left.area_mm2[0],
+                left.area_mm2[1],
+            );
+            out.push(ContourUnreached {
+                loop_index: index,
+                part,
+                hole,
+                min_mm: u.min,
+                max_mm: u.max,
+                at_mm: u.at,
+                left_mm: u.left_mm,
+                left_bound_mm: u.left_bound_mm,
+                length_mm: u.length_mm,
+                opening_mm: u.opening_mm,
+                area_mm2: left.area_mm2,
+                width_mm: left.width_mm,
+                z_mm: z,
+                message,
+            });
+        }
+    }
+    Ok(out)
 }
 pub struct ContourPlan {
     motion: crate::profiles::ProfileMotion,
@@ -438,6 +591,16 @@ impl ContourPlan {
             .into_iter()
             .map(|p| p.strokes)
             .collect::<Vec<_>>();
+        let unreached = unreached_material(
+            &op,
+            &source,
+            &loops,
+            &owners,
+            clearance,
+            cutter.diameter_mm,
+            [target, spec.max_mm[2]],
+            cancel,
+        )?;
         if let Some(ramp) = &ramp {
             // Refused before any motion.
             for (index, ring) in loops.iter().enumerate() {
@@ -850,6 +1013,7 @@ impl ContourPlan {
             machining_scope: "selected profile band; outside stock is not cleared",
             wall_completion: "not_certified; concave/unreachable residual stock needs independent material checks",
             diagnostics: prepared.diagnostics.into_iter().chain(moved).collect(),
+            unreached_material: unreached,
         };
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,

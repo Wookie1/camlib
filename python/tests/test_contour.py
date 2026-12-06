@@ -199,3 +199,49 @@ class ContourTest(unittest.TestCase):
             self.assertEqual(controls, [("face", "begin"), ("face", "end"), ("profile", "begin"), ("profile", "end")])
             self.assertGreater(sim.state.volume()["removed_lower_mm3"], before + 1000)
             self.assertTrue(sim.state.finished)
+
+    def test_a_notch_narrower_than_the_cutter_is_named_in_the_report_and_warned(self):
+        # #545: a 3 mm notch under the 4 mm cutter is bridged; the report and
+        # a CamWarning say where it is and how much is left. The annulus,
+        # which the path follows everywhere, warns of nothing.
+        import warnings
+
+        from camlib.planar import Boundary, Component, PlanarRegion
+        from camlib.simulation import CamWarning
+
+        notched = PlanarRegion(
+            "notched",
+            (
+                Component(
+                    Boundary.polygon(
+                        ((10, 10), (18.5, 10), (18.5, 15), (21.5, 15), (21.5, 10), (30, 10), (30, 30), (10, 30))
+                    ),
+                    (),
+                ),
+            ),
+        )
+        config = example().contour_job()
+        op = config["operations"][0]
+        for operation, expected in ((replace(op, boundaries="outer", region=notched), 1), (op, 0)):
+            config["operations"] = (operation,)
+            report = None
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with Simulation(**config) as sim:
+                    for update in sim.run_operations():
+                        if isinstance(update, OperationUpdate) and update.stage == "end":
+                            report = update.report
+                    self.assertTrue(sim.state.finished)
+            left = report["unreached_material"]
+            self.assertEqual(len(left), expected)
+            messages = [str(w.message) for w in caught if issubclass(w.category, CamWarning)]
+            self.assertEqual([m for m in messages if "cannot follow" in m], [u["message"] for u in left])
+            if expected:
+                u = left[0]
+                self.assertEqual((u["loop_index"], u["part"], u["hole"]), (0, 0, None))
+                self.assertAlmostEqual(
+                    u["left_mm"], math.hypot(1.5, 15 - (10 - math.sqrt(2.005**2 - 1.5**2))) - 2.005, places=3
+                )
+                self.assertEqual(u["z_mm"], [2.0, 10.0])
+                self.assertLessEqual(u["area_mm2"][0], u["area_mm2"][1])
+                self.assertIn("a notch, slot or inside corner narrower than the cutter", u["message"])

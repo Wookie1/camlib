@@ -2329,6 +2329,11 @@ class Simulation:
                             CamWarning,
                             stacklevel=2,
                         )
+                    for left in data["report"].get("unreached_material") or ():
+                        # Material the operation's cutter cannot reach and
+                        # leaves standing (#545): a notch or slot narrower
+                        # than the cutter, named with where and how much.
+                        warnings.warn(str(left["message"]), CamWarning, stacklevel=2)
                     active, completed_operations = None, completed_operations + 1
                 elif data["stage"] == "events":
                     # Mid-operation events (a dwell at the bottom of a hole),

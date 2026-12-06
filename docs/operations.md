@@ -940,6 +940,22 @@ inside of holes (`"holes"`) or both (`"all"`). Optional tangent leads
 (`lead_in_mm`, `lead_out_mm`) and allowances. It cuts a band one tool wide
 next to the wall, not all the stock outside it.
 
+Where the cutter cannot follow a loop (#545), a notch, slot or inside
+corner narrower than the cutter, the path crosses its mouth and the material
+in it stands over every pass. Each such stretch is listed in the report's
+`unreached_material` and warned (`CamWarning`): the loop and which boundary
+it is, a box holding the stretch, its length and opening, how far the
+material reaches beyond the radial allowance (sampled, and a bound: at most
+the largest sample plus half the sample spacing, which is the cutter
+diameter / 64 or `boundary_tolerance_mm`, whichever is larger), its plan
+area as bounds (at least, at most: counted on a grid whose cells each hold
+the test with its half diagonal), the Z range, and what to change: a cutter
+smaller than the opening less the allowance and margins, in a separate
+operation. It is measured on the boundary itself against the path, as
+`ThermalCut` measures its kerf (#487). The rounding every inside corner
+keeps (the cutter's own radius) is expected and not listed, and a loop the
+path follows everywhere lists nothing.
+
 A lead is a straight line tangent to the path where the loop starts (in) or
 ends (out). Where the wall curves towards the cutter there (a round bore, a
 rounded pocket corner, a notch) a straight lead leaves it at once and would cut

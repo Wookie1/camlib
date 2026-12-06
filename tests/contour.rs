@@ -877,3 +877,150 @@ fn leads_that_cannot_fit_at_a_corner_start_move_to_the_middle_of_an_edge() {
     }
     assert!(moves.iter().any(|m| m.kind == MoveKind::Lead && matches!(m.curve, Curve::Arc { .. })));
 }
+
+/// A 20 x 20 outline with a notch 3 mm wide and 5 mm deep cut into its
+/// Y10 edge, narrower than the 4 mm cutter.
+fn notched_outline() -> ContourOperation {
+    let mut op = operation();
+    op.boundaries = Boundaries::Outer;
+    op.region.components = vec![Component {
+        outer: Boundary {
+            vertices: vec![
+                [10., 10., 0.],
+                [18.5, 10., 0.],
+                [18.5, 15., 0.],
+                [21.5, 15., 0.],
+                [21.5, 10., 0.],
+                [30., 10., 0.],
+                [30., 30., 0.],
+                [10., 30., 0.],
+            ],
+        },
+        holes: vec![],
+    }];
+    op
+}
+
+#[test]
+fn a_notch_narrower_than_the_cutter_is_reported_with_where_and_how_much_is_left() {
+    // #545: the path crosses the notch's mouth (it rounds the mouth's two
+    // corners at the 2.005 mm clearance), so the notch stands over every
+    // pass. With and without leads the report names it.
+    let c = 2.005;
+    for lead in [0., 1.] {
+        let mut op = notched_outline();
+        op.lead_in_mm = lead;
+        op.lead_out_mm = lead;
+        let p = plan(op).unwrap();
+        let left = &p.report().unreached_material;
+        assert_eq!(left.len(), 1, "{left:?}");
+        let u = &left[0];
+        assert_eq!((u.loop_index, u.part, u.hole), (0, 0, None));
+        // Worked by hand: the arcs round (18.5, 10) and (21.5, 10) at the
+        // clearance and meet at X20, Y10 - sqrt(c^2 - 1.5^2); the floor's
+        // two corners (both sampled) are the farthest from there.
+        let meet = 10. - (c * c - 1.5f64 * 1.5).sqrt();
+        let deepest = 1.5f64.hypot(15. - meet) - c;
+        assert!((u.left_mm - deepest).abs() < 1e-3, "{u:?}");
+        assert!(
+            ((u.at_mm[0] - 18.5).abs() < 1e-9 || (u.at_mm[0] - 21.5).abs() < 1e-9)
+                && (u.at_mm[1] - 15.).abs() < 1e-9,
+            "{u:?}"
+        );
+        assert!(u.left_bound_mm >= deepest && u.left_bound_mm <= deepest + 0.04);
+        // The stretch box holds the notch's walls and floor, and little more.
+        assert!(u.min_mm[0] <= 18.5 && u.min_mm[0] > 18.3, "{u:?}");
+        assert!(u.max_mm[0] >= 21.5 && u.max_mm[0] < 21.7, "{u:?}");
+        assert!(u.min_mm[1] <= 10.1 && u.max_mm[1] >= 15. && u.max_mm[1] < 15.1, "{u:?}");
+        assert!((u.opening_mm - 3.).abs() < 0.2, "{u:?}");
+        assert_eq!(u.z_mm, [2., 10.]);
+        // The notch is 3 mm wide: the material left in it is too.
+        assert!(
+            u.width_mm[0] <= 3. && 3. <= u.width_mm[1] && u.width_mm[1] - u.width_mm[0] < 0.2,
+            "{u:?}"
+        );
+        assert!(
+            u.message.contains("loop 0 (part 0 outline): the 4 mm cutter cannot follow")
+                && u.message.contains("from Z2.000 to Z10.000"),
+            "{}",
+            u.message
+        );
+        let bounds = u.area_mm2;
+        // The area, independently of the planner: points of the notch
+        // further than the clearance from every fed move of the first
+        // pass, sampled every 0.005 mm or less along the moves.
+        let (moves, _, _) = run(p);
+        let mut path = vec![];
+        for m in moves
+            .iter()
+            .filter(|m| !m.kind.is_rapid() && m.curve.start()[2] == 8. && m.curve.end()[2] == 8.)
+        {
+            let curve = m.curve.prepare(1e-6).unwrap();
+            let n = (curve.length_mm() / 0.005).ceil().max(1.) as usize;
+            for k in 0..=n {
+                let q = curve.position(k as f64 / n as f64).unwrap();
+                if (15.5..24.5).contains(&q[0]) && q[1] < 17. {
+                    path.push([q[0], q[1]]);
+                }
+            }
+        }
+        assert!(!path.is_empty());
+        let h = 0.02;
+        let mut count = 0;
+        for i in 0..150 {
+            for j in 0..250 {
+                let (x, y) = (18.5 + (i as f64 + 0.5) * h, 10. + (j as f64 + 0.5) * h);
+                let d = path
+                    .iter()
+                    .map(|q| (q[0] - x).hypot(q[1] - y))
+                    .fold(f64::INFINITY, f64::min);
+                if d > c {
+                    count += 1;
+                }
+            }
+        }
+        let area = count as f64 * h * h;
+        // Grid and sampling error: the residual's edge (about 16 mm) times
+        // a cell, and the 0.0025 mm sampling of the path.
+        let slack = 16. * h + 16. * 0.0025;
+        assert!(
+            bounds[0] <= area + slack && area - slack <= bounds[1],
+            "{bounds:?} vs {area}"
+        );
+        assert!(bounds[1] - bounds[0] < 2., "{bounds:?}");
+        assert!(area > 9. && area < 15., "{area}");
+    }
+}
+
+#[test]
+fn a_contour_that_follows_its_whole_loop_reports_nothing_left() {
+    // #545: the annulus (outline and hole), a plain rectangle and an L with
+    // a sharp inside corner (the cutter's own rounding there is expected).
+    let p = plan(operation()).unwrap();
+    assert!(p.report().unreached_material.is_empty());
+    let mut op = operation();
+    op.boundaries = Boundaries::Outer;
+    op.region.components = vec![Component {
+        outer: Boundary {
+            vertices: vec![
+                [10., 10., 0.],
+                [30., 10., 0.],
+                [30., 20., 0.],
+                [20., 20., 0.],
+                [20., 30., 0.],
+                [10., 30., 0.],
+            ],
+        },
+        holes: vec![],
+    }];
+    let p = plan(op.clone()).unwrap();
+    assert!(p.report().unreached_material.is_empty(), "{:?}", p.report().unreached_material);
+    // A notch wider than the cutter is followed.
+    let mut wide = notched_outline();
+    wide.region.components[0].outer.vertices[1][0] = 17.;
+    wide.region.components[0].outer.vertices[2][0] = 17.;
+    wide.region.components[0].outer.vertices[3][0] = 23.;
+    wide.region.components[0].outer.vertices[4][0] = 23.;
+    let p = plan(wide).unwrap();
+    assert!(p.report().unreached_material.is_empty(), "{:?}", p.report().unreached_material);
+}
