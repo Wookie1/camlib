@@ -2611,8 +2611,24 @@ impl ThermalCutPlan {
                     ));
                     lout = l;
                 } else if hole_fit && op.compensation == Compensation::Computer {
+                    // The practice is both halves: no lead-out, and an
+                    // overburn on the hole's radius past the lead-in's kerf
+                    // (#544). The overburn is the caller's `overcut_mm`,
+                    // never added here: the report says which was cut.
+                    let overburn = if op.overcut_mm > 0. {
+                        format!(
+                            "overburn: overcut_mm {} cuts on round the hole past the loop's start",
+                            op.overcut_mm
+                        )
+                    } else {
+                        format!(
+                            "no overburn was cut (overcut_mm {}): the practice also overburns on the hole's radius, 0.100 in past the lead-in kerf (here overcut_mm {:.3}: 2.540 mm and half the {kerf} mm kerf); set overcut_mm to cut one",
+                            op.overcut_mm,
+                            2.54 + kerf / 2.
+                        )
+                    };
                     diagnostics.push(format!(
-                        "part {} hole {:?}: cut without a lead-out: the lead-out fitted to the hole ({shape}) would not end on uncut plate: {found} (Hypertherm: no lead-out in holes)",
+                        "part {} hole {:?}: cut without a lead-out: the lead-out fitted to the hole ({shape}) would not end on uncut plate: {found} (Hypertherm FAQ \"How can I cut better holes?\": no lead-out in holes); {overburn}",
                         lp.part, lp.hole
                     ));
                     lout = Lead {

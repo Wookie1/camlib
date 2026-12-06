@@ -410,6 +410,65 @@ fn a_lead_out_fitted_to_a_small_hole_that_cannot_end_on_plate_is_left_out() {
     assert!(error.contains("program no lead-out (lead_out=Lead(0, 0))"), "{error}");
 }
 
+/// The length of a loop's cut moves (lines and XY arcs).
+fn cut_length(l: &Loop) -> f64 {
+    l.cut
+        .iter()
+        .map(|c| match c {
+            Curve::Line { start, end } => dist([start[0], start[1]], [end[0], end[1]]),
+            Curve::Arc {
+                start,
+                center,
+                sweep_rad,
+                ..
+            } => dist([start[0], start[1]], [center[0], center[1]]) * sweep_rad.abs(),
+            Curve::Helix { .. } => unreachable!(),
+        })
+        .sum()
+}
+
+#[test]
+fn a_hole_cut_without_a_lead_out_reports_whether_it_overburns() {
+    // #544: the practice the planner follows when it leaves a hole's
+    // lead-out out (Hypertherm FAQ "How can I cut better holes?") is no
+    // lead-out *and* an overburn "0.100 in past the lead-in kerf, staying on
+    // the hole radius". The overburn is the caller's overcut_mm, never added
+    // by the planner: the report says whether one was cut, and where none
+    // was, names overcut_mm and the source's figure for this kerf (2.54 mm
+    // and half the 1.4 mm kerf: 3.240 mm past the loop's start).
+    let parts = plate_with_holes(&[1.5, 2.]);
+    let cancel = AtomicBool::new(false);
+    let mut closed = None;
+    for (overcut, says) in [
+        (0., "no overburn was cut (overcut_mm 0): the practice also overburns on the hole's radius, 0.100 in past the lead-in kerf (here overcut_mm 3.240"),
+        (-0.3, "no overburn was cut (overcut_mm -0.3)"),
+        (3.24, "overburn: overcut_mm 3.24 cuts on round the hole past the loop's start"),
+    ] {
+        let op = operation(json!({"parts": parts.clone(), "pierce_clearance_mm": 0.5, "overcut_mm": overcut}));
+        let plan = ThermalCutPlan::prepare(op.clone(), &torch(), &spec(), [0., 0., 40.], 1, &cancel).unwrap();
+        let without: Vec<_> = plan
+            .report()
+            .diagnostics
+            .iter()
+            .filter(|d| d.contains("cut without a lead-out"))
+            .collect();
+        assert!(!without.is_empty(), "{overcut}: {:?}", plan.report().diagnostics);
+        for d in &without {
+            assert!(d.contains(says), "{overcut}: {d}");
+            assert!(d.contains("Hypertherm FAQ \"How can I cut better holes?\""), "{overcut}: {d}");
+        }
+        // Measured from the moves: the loop cut without a lead-out runs on
+        // past where it closes by the overcut (stops short of it, negative),
+        // against the same hole cut with overcut 0.
+        let cut = loops(&run(op).unwrap());
+        let bare: Vec<_> = cut.iter().filter(|l| l.lead_out.is_empty()).collect();
+        assert_eq!(bare.len(), without.len());
+        let first = cut_length(bare[0]);
+        let round = *closed.get_or_insert(first);
+        assert!((first - round - overcut).abs() < 1e-6, "{overcut}: cut {first}, closed loop {round}");
+    }
+}
+
 #[test]
 fn lead_outs_of_every_shape_that_end_on_uncut_plate_are_released() {
     // Measured from the planned moves alone: the lead-out's last kerf width

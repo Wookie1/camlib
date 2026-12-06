@@ -2783,7 +2783,13 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
     proven clear) until it does; where none does, the hole is cut without
     one (Hypertherm FAQ "How can I cut better holes?": "Don't program a
     lead-out; instead, use an overburn technique ... staying on the hole
-    radius"). Both are reported in `diagnostics`. With cutter compensation,
+    radius"). Both are reported in `diagnostics`. The overburn is
+    `overcut_mm`, never added by the planner: the report of a hole cut
+    without a lead-out says whether it overburns, and where `overcut_mm` is
+    0 or less, that none was cut, with the FAQ's figure ("go 0.100″ past the
+    lead-in kerf, staying on the hole radius": `overcut_mm` 2.54 mm and half
+    the kerf, the lead-in's kerf ending half a kerf past the loop's start)
+    as the setting that adds one (#544). With cutter compensation,
     which goes off over the lead-out's straight part, a hole with no such
     lead-out is refused. A lead-out as declared
     (an outline, or a hole large enough for its leads) is refused, saying
