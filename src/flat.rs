@@ -271,6 +271,62 @@ fn golden_max(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, steps: usize) -> 
     }
     fa.max(fb).max(f1).max(f2)
 }
+/// Whether `golden_max(f, lo, hi, steps)` exceeds `above`: the same search,
+/// stopped at the first value above it (#553). The values it takes before
+/// that are the ones `golden_max` takes, so the answer is the same.
+fn golden_exceeds(
+    mut f: impl FnMut(f64) -> f64,
+    lo: f64,
+    hi: f64,
+    steps: usize,
+    above: f64,
+) -> bool {
+    let over = std::cell::Cell::new(false);
+    let mut probe = |x: f64| {
+        let v = f(x);
+        if v > above {
+            over.set(true);
+        }
+        v
+    };
+    let phi = (5f64.sqrt() - 1.) / 2.;
+    let (fa, fb) = (probe(lo), probe(hi));
+    if over.get() {
+        return true;
+    }
+    let (mut a, mut b) = (lo, hi);
+    let mut x1 = b - phi * (b - a);
+    let mut x2 = a + phi * (b - a);
+    let (mut f1, mut f2) = (probe(x1), probe(x2));
+    for _ in 0..steps {
+        if over.get() {
+            return true;
+        }
+        if f1 < f2 {
+            a = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = a + phi * (b - a);
+            f2 = probe(x2);
+        } else {
+            b = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = b - phi * (b - a);
+            f1 = probe(x1);
+        }
+    }
+    fa.max(fb).max(f1).max(f2) > above
+}
+/// How far below the chord (or the best contact) a triangle's upper bound
+/// must stay for it to be dismissed without the full search (#553): well
+/// above the floating-point error of the contact evaluations it stands for.
+const CHORD_GUARD: f64 = 1e-9;
+#[cfg(test)]
+thread_local! {
+    /// How many triangles `Index::bull_chord_clear` searched in full (#553).
+    static FULL_CHORD_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 /// Where a unimodal (convex) function is least on [lo, hi].
 fn golden_argmin(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, steps: usize) -> f64 {
     let phi = (5f64.sqrt() - 1.) / 2.;
@@ -974,6 +1030,21 @@ impl Index {
     /// jointly concave function), and the tip height is linear, so their
     /// difference has one maximum: found by golden-section search over the
     /// stretch where the triangle is within reach (also convex to locate).
+    ///
+    /// That search costs a few thousand contact evaluations per triangle,
+    /// and a fine mesh puts thousands of triangles within reach of a chord
+    /// (#553: 117 microseconds a triangle, 78% of a bull-nose Parallel's
+    /// planning). Before it, a triangle is dismissed only where an upper
+    /// bound of every contact the search can evaluate stays a guard below
+    /// the chord, so the search would find nothing above it either: the
+    /// answer is the same, only sooner (`chord_upper_bounds_never_change_a_
+    /// bull_chord_answer` checks it against the full search). The bounds:
+    /// a contact on the triangle is no higher than the triangle's highest
+    /// point within reach less the profile at the least horizontal distance
+    /// to it (the profile does not decrease outward); first with the
+    /// triangle's top and its XY box's distance from the chord, then with
+    /// its top and its distance over the reachable stretch, then pointwise
+    /// along that stretch (concave: `concave_max_upper`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bull_chord_clear(
         &self,
@@ -1017,6 +1088,21 @@ impl Index {
                     if t.max[2] + lift <= low {
                         continue;
                     }
+                    // Nor its top less the profile at its XY box's distance
+                    // from the chord (no nearer than the triangle itself).
+                    let boxed = {
+                        let gap = |k: usize| {
+                            (t.min[k] - a[k].max(b[k]))
+                                .max(a[k].min(b[k]) - t.max[k])
+                                .max(0.)
+                        };
+                        gap(0).hypot(gap(1))
+                    };
+                    if boxed > r
+                        || t.max[2] - bull_profile(boxed, r, rc) + lift + CHORD_GUARD <= low
+                    {
+                        continue;
+                    }
                     let dist = |s: f64| t.distance_xy(at(s));
                     // The closest approach (convex), then the reachable stretch.
                     let near = golden_argmin(dist, 0., 1., 50);
@@ -1039,11 +1125,51 @@ impl Index {
                         i
                     };
                     let (s0, s1) = (edge(near, 0.), edge(near, 1.));
+                    // Over that stretch: its top less the profile at the
+                    // least distance (within the final golden bracket of
+                    // `near`, the distance 1-Lipschitz in the position, as
+                    // `bull_chord_bound_clear` bounds it), against the lower
+                    // tip at the stretch's ends (the tip is linear).
+                    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+                    let least = (dist(near) - 1e-9 * (1. + length)).max(0.);
+                    if t.max[2] - bull_profile(least, r, rc) + lift + CHORD_GUARD
+                        <= tip(s0).min(tip(s1))
+                    {
+                        continue;
+                    }
+                    // Pointwise: the triangle's highest point within reach
+                    // of the axis (exact, `max_in_capsule`) less the profile
+                    // at its distance, a concave function of the position
+                    // (a maximum of a linear function over a set jointly
+                    // convex in the position, less a convex non-decreasing
+                    // function of a convex distance), less the linear tip.
+                    let mut reached = true;
+                    let bound = concave_max_upper(
+                        |u: f64| {
+                            let q = at(u);
+                            match t.max_in_capsule(q, q, r, 0.) {
+                                Some(z) => {
+                                    z - bull_profile(t.distance_xy(q).min(r), r, rc) + lift - tip(u)
+                                }
+                                None => {
+                                    reached = false;
+                                    f64::INFINITY
+                                }
+                            }
+                        },
+                        s0,
+                        s1,
+                    );
+                    if reached && bound + CHORD_GUARD <= 0. {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    FULL_CHORD_SEARCHES.with(|n| n.set(n.get() + 1));
                     let gap = |s: f64| {
                         t.bull_contact(at(s), r, rc)
                             .map_or(f64::NEG_INFINITY, |c| c + lift - tip(s))
                     };
-                    if golden_max(gap, s0, s1, 40) > 0. {
+                    if golden_exceeds(gap, s0, s1, 40, 0.) {
                         return false;
                     }
                 }
@@ -1364,6 +1490,17 @@ impl Index {
                     seen[i as usize] = *stamp;
                     let t = &self.tris[i as usize];
                     if t.max[2] <= best {
+                        continue;
+                    }
+                    // Its contacts are no higher than its top less the
+                    // profile at its XY box's distance (#553): a triangle
+                    // whose bound stays a guard below the best cannot raise
+                    // it.
+                    let boxed = {
+                        let gap = |k: usize| (t.min[k] - p[k]).max(p[k] - t.max[k]).max(0.);
+                        gap(0).hypot(gap(1))
+                    };
+                    if boxed > r || t.max[2] - bull_profile(boxed, r, rc) + CHORD_GUARD <= best {
                         continue;
                     }
                     if let Some(z) = t.bull_contact_above(p, r, rc, best) {
@@ -5251,6 +5388,199 @@ mod tests {
         let top = wall.max_in_capsule([4., 5.], [4., 5.], 1.2, 1e-12).unwrap();
         assert!((top - 4.).abs() < 1e-9, "{top}");
         assert!(wall.max_in_capsule([0., 5.], [1., 5.], 1., 1e-12).is_none());
+    }
+
+    /// A spherical cap (radius 40, top at z 10) over 40 x 40 mm as a fine
+    /// mesh: `n` x `n` squares of two facets, vertices on the sphere.
+    fn dome_mesh(n: usize) -> crate::surface::SurfaceMesh {
+        let z = |x: f64, y: f64| -30. + (1600. - (x - 20.).powi(2) - (y - 20.).powi(2)).sqrt();
+        let p = |i: usize, j: usize| {
+            let (x, y) = (40. * i as f64 / n as f64, 40. * j as f64 / n as f64);
+            [x, y, z(x, y)]
+        };
+        let mut triangles = vec![];
+        for i in 0..n {
+            for j in 0..n {
+                triangles.push([p(i, j), p(i + 1, j), p(i + 1, j + 1)]);
+                triangles.push([p(i, j), p(i + 1, j + 1), p(i, j + 1)]);
+            }
+        }
+        crate::surface::SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: triangles.into(),
+            surface_error_mm: 0.,
+            source: serde_json::Value::Null,
+        }
+    }
+
+    /// `Index::bull_chord_clear` as it was before #553: every triangle
+    /// binned near the chord searched in full.
+    #[allow(clippy::too_many_arguments)]
+    fn bull_chord_clear_unpruned(
+        index: &Index,
+        a: Vec3,
+        b: Vec3,
+        r: f64,
+        rc: f64,
+        lift: f64,
+    ) -> bool {
+        if a[2].min(b[2]) < index.floor + lift {
+            return false;
+        }
+        let low = a[2].min(b[2]);
+        let at = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+        let tip = |t: f64| a[2] + t * (b[2] - a[2]);
+        index.tris.iter().all(|t| {
+            if t.max[2] + lift <= low {
+                return true;
+            }
+            let dist = |s: f64| t.distance_xy(at(s));
+            let near = golden_argmin(dist, 0., 1., 50);
+            if dist(near) > r {
+                return true;
+            }
+            let edge = |inside: f64, outside: f64| {
+                if dist(outside) <= r {
+                    return outside;
+                }
+                let (mut i, mut o) = (inside, outside);
+                for _ in 0..60 {
+                    let m = (i + o) / 2.;
+                    if dist(m) <= r { i = m } else { o = m }
+                }
+                i
+            };
+            let (s0, s1) = (edge(near, 0.), edge(near, 1.));
+            let gap = |s: f64| {
+                t.bull_contact(at(s), r, rc)
+                    .map_or(f64::NEG_INFINITY, |c| c + lift - tip(s))
+            };
+            golden_max(gap, s0, s1, 40) <= 0.
+        })
+    }
+
+    /// `Index::max_bull` as it was before #553.
+    fn max_bull_unpruned(index: &Index, p: [f64; 2], r: f64, rc: f64) -> f64 {
+        let mut best = index.floor;
+        for t in &index.tris {
+            if t.max[2] <= best {
+                continue;
+            }
+            if let Some(z) = t.bull_contact_above(p, r, rc, best) {
+                best = best.max(z);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn chord_upper_bounds_never_change_a_bull_chord_answer() {
+        // #553: `bull_chord_clear` dismisses a triangle without its full
+        // search only where the search could find nothing. On a fine dome,
+        // chords around the contact (tips at the contact plus or minus a
+        // little: clear and not), for bull, flat and ball ends: the same
+        // answer as searching every triangle, and `max_bull` the same bits.
+        let mesh = dome_mesh(80);
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let index = Index::new(&mesh, -10., 5., &never).unwrap();
+        let mut seen = vec![0; index.len()];
+        let mut stamp = 0;
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut clear, mut refused) = (0, 0);
+        for (r, rc) in [(5., 1.), (5., 0.), (3., 3.), (5., 2.5)] {
+            for _ in 0..60 {
+                let pa = [5. + 30. * rnd(), 5. + 30. * rnd()];
+                let pb = [pa[0] + 6. * (rnd() - 0.5), pa[1] + 6. * (rnd() - 0.5)];
+                let lift = 0.01 * rnd();
+                for p in [pa, pb] {
+                    let fast = index.max_bull(p, r, rc, &mut seen, &mut stamp);
+                    assert_eq!(
+                        fast.to_bits(),
+                        max_bull_unpruned(&index, p, r, rc).to_bits(),
+                        "{p:?} {r} {rc}"
+                    );
+                }
+                let z = |p: [f64; 2], rnd: &mut dyn FnMut() -> f64| {
+                    max_bull_unpruned(&index, p, r, rc) + lift + 0.05 * (rnd() - 0.2)
+                };
+                let a = [pa[0], pa[1], z(pa, &mut rnd)];
+                let b = [pb[0], pb[1], z(pb, &mut rnd)];
+                let fast = index.bull_chord_clear(a, b, r, rc, lift, &mut seen, &mut stamp);
+                assert_eq!(
+                    fast,
+                    bull_chord_clear_unpruned(&index, a, b, r, rc, lift),
+                    "{a:?} {b:?} {r} {rc}"
+                );
+                if fast { clear += 1 } else { refused += 1 }
+            }
+        }
+        assert!(
+            clear > 40 && refused > 40,
+            "{clear} clear, {refused} refused"
+        );
+    }
+
+    #[test]
+    fn a_chord_on_a_fine_dome_searches_few_triangles_in_full() {
+        // #553: a bull nose's chord from contact to contact on a fine dome
+        // has many triangles within reach above its lower end; before, every
+        // one was searched in full (a few thousand contact evaluations each,
+        // most of a bull-nose Parallel's planning). Now the upper bounds
+        // leave about a quarter of them.
+        let mesh = dome_mesh(160);
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let index = Index::new(&mesh, -10., 5., &never).unwrap();
+        let mut seen = vec![0; index.len()];
+        let mut stamp = 0;
+        let (r, rc) = (5., 1.);
+        let mut reach = 0;
+        FULL_CHORD_SEARCHES.with(|n| n.set(0));
+        for k in 0..20 {
+            // Rows across the dome, top and slopes; 0.5 mm chords.
+            let y = 8. + 1.2 * k as f64;
+            for x in [10., 15., 20., 25., 29.5] {
+                let (pa, pb) = ([x, y], [x + 0.5, y]);
+                let a = [
+                    pa[0],
+                    pa[1],
+                    index.max_bull(pa, r, rc, &mut seen, &mut stamp) + 0.01,
+                ];
+                let b = [
+                    pb[0],
+                    pb[1],
+                    index.max_bull(pb, r, rc, &mut seen, &mut stamp) + 0.01,
+                ];
+                assert!(index.bull_chord_clear(a, b, r, rc, 0., &mut seen, &mut stamp));
+                // What the full search had to look at: triangles reaching
+                // above the chord's lower end within the cutter's reach.
+                let low = a[2].min(b[2]);
+                reach += index
+                    .tris
+                    .iter()
+                    .filter(|t| {
+                        t.max[2] > low
+                            && (0..=20).any(|i| {
+                                let s = i as f64 / 20.;
+                                t.distance_xy([pa[0] + s * (pb[0] - pa[0]), pa[1]]) <= r
+                            })
+                    })
+                    .count();
+            }
+        }
+        let searched = FULL_CHORD_SEARCHES.with(|n| n.get());
+        // Measured: 3,713 of 14,435.
+        assert!(reach > 5_000, "{reach}");
+        assert!(
+            searched * 3 < reach,
+            "{searched} of {reach} searched in full"
+        );
     }
 
     #[test]

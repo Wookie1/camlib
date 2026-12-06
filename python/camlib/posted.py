@@ -372,12 +372,14 @@ class OperationEvents:
         progress_interval_s=0.25,
     ):
         self.simulation = simulation
-        # Planning progress is asked for only when someone listens. It is
-        # handed to the callback and never becomes an event.
+        # Planning progress is handed to the callback and never becomes an
+        # event. The latest update and operation boundary are kept for the
+        # run's own words when a wait for it runs out of time (#553): the
+        # stream is the same with or without progress. None turns it off.
         self._on_progress = on_progress
-        self._updates = iter(
-            simulation.run_operations(progress_interval_s=None if on_progress is None else progress_interval_s)
-        )
+        self.planning = None
+        self.operation = None
+        self._updates = iter(simulation.run_operations(progress_interval_s=progress_interval_s))
         self._controls = collections.deque()
         self._on_verification = on_verification
         self._reuse_active_tool = reuse_active_tool
@@ -449,9 +451,12 @@ class OperationEvents:
                 self._controls = collections.deque(held)
                 continue
             if isinstance(update, ProgressUpdate):
-                self._on_progress(update)
+                self.planning = update
+                if self._on_progress is not None:
+                    self._on_progress(update)
                 continue
             if isinstance(update, OperationUpdate):
+                self.operation = dict(operation=update.operation, stage=update.stage)
                 if self._on_operation is not None:
                     self._on_operation(update)
                 events = list(update.events)
@@ -505,6 +510,16 @@ class PostedRun(RecordedRun):
     Use OperationEvents for native operations. No machine connection is made.
     """
 
+    def _planning_state(self):
+        """Where the planning behind the posted program stands: its source's
+        latest progress and operation boundary (``OperationEvents``), else the
+        replay's own."""
+        source = self.__dict__.get("_planning_source")
+        planning, operation = getattr(source, "planning", None), getattr(source, "operation", None)
+        if planning is None and operation is None:
+            return super()._planning_state()
+        return planning, operation
+
     def __init__(
         self,
         program,
@@ -550,6 +565,9 @@ class PostedRun(RecordedRun):
         owner = program.events if events is None else events
         self._events = iter(owner)
         self._event_owner = owner
+        # Kept after the source is closed and let go: what it last said of
+        # its planning (`_planning_state`).
+        self._planning_source = owner
         self._event_closed = False
         try:
             self._cancel_source = cancel_source if cancel_source is not None else getattr(owner, 'cancel', None)

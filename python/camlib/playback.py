@@ -788,10 +788,41 @@ class RecordedRun:
                     raise TimeoutError("motion prefix not yet available")
                 self._condition.wait(remaining)
 
+    def _still_producing(self, timeout):
+        """What a wait that ran out of time says (#553): which operation the
+        run is planning and how far it got, in the planner's own counts
+        (``planning_progress``), or the last operation it began; nothing is
+        estimated."""
+        words = [f"simulation is still producing after {timeout:g} s"]
+        progress, operation = self._planning_state()
+        with self._condition:
+            available = self._available
+        if progress is not None:
+            where = f"planning operation {progress.operation!r} ({progress.index + 1} of {progress.operations})"
+            if progress.basis == "passes":
+                where += f": {progress.done} of {progress.total} passes done"
+            elif progress.basis in ("layers", "area"):
+                where += f": {progress.done} of {progress.total} depth levels done"
+            if progress.basis == "area" and progress.area_left_mm2 is not None:
+                where += (
+                    f", {progress.area_left_mm2:.0f} of {progress.area_start_mm2:.0f} mm2 of the level's material left"
+                )
+            words.append(where)
+        elif operation is not None:
+            words.append(f"operation {operation['operation']!r} {operation['stage']}")
+        words.append(f"{available} moves made")
+        return "; ".join(words)
+
+    def _planning_state(self):
+        """The latest planning progress and operation boundary (or None)."""
+        with self._condition:
+            operation = None if self._operation_progress is None else dict(self._operation_progress)
+        return self.planning_progress(), operation
+
     def wait(self, timeout=30):
         self._thread.join(timeout)
         if self._thread.is_alive():
-            raise TimeoutError("simulation is still producing")
+            raise TimeoutError(self._still_producing(timeout))
         with self._condition:
             self._raise_if_stopped()
             if not self._finished:

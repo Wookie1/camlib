@@ -342,6 +342,50 @@ class PlanningProgressTest(unittest.TestCase):
             self.assertEqual(fractions, sorted(fractions))
         self.assertEqual((seen[-1].operation, seen[-1].fraction), ("pocket", 1))
 
+    def test_a_wait_that_runs_out_of_time_says_where_the_run_stands(self):
+        """#553: a wait that runs out of time names the operation being
+        planned and how far it got, in the planner's own counts, not just
+        that the run is still producing."""
+        job = job_example().build_job()
+        with job.record("top", rapid_mm_min=6000, run_id="timeout", progress_interval_s=0) as recording:
+            # A run that is still producing when the wait gives up.
+            try:
+                recording.wait(timeout=0)
+            except TimeoutError as error:
+                self.assertTrue(str(error).startswith("simulation is still producing after 0 s; "), error)
+                self.assertTrue(str(error).endswith(" moves made"), error)
+            recording.wait()
+            # The words as of the end of the run: the last operation's
+            # update (pocket, the second of two, every depth level done).
+            latest = recording.planning_progress()
+            self.assertEqual((latest.operation, latest.basis, latest.done), ("pocket", "layers", latest.total))
+            words = recording._still_producing(600)
+            self.assertEqual(
+                words,
+                f"simulation is still producing after 600 s; planning operation 'pocket' (2 of 2): "
+                f"{latest.total} of {latest.total} depth levels done; {recording.status()['available']} moves made",
+            )
+        # A posted run (the program decoded and replayed) says where the
+        # planning behind it stands, as the issue's run would have.
+        with job.post("top", machine=job_example().machine_for(job)) as posted:
+            posted.wait()
+            latest, operation = posted._planning_state()
+            self.assertEqual((latest.operation, latest.basis, latest.done), ("pocket", "layers", latest.total))
+            self.assertEqual(operation, dict(operation="pocket", stage="end"))
+            self.assertEqual(
+                posted._still_producing(600),
+                f"simulation is still producing after 600 s; planning operation 'pocket' (2 of 2): "
+                f"{latest.total} of {latest.total} depth levels done; {posted.status()['available']} moves made",
+            )
+        with job.record("top", rapid_mm_min=6000, run_id="timeout", progress_interval_s=None) as recording:
+            recording.wait()
+            # Without progress: the last operation the run began or ended.
+            self.assertEqual(
+                recording._still_producing(5),
+                f"simulation is still producing after 5 s; operation 'pocket' end; "
+                f"{recording.status()['available']} moves made",
+            )
+
     def test_a_job_run_yields_progress_only_when_asked(self):
         job = job_example().build_job()
         plain = [u.update for u in job.regenerate()]

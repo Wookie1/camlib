@@ -157,6 +157,17 @@ written to a recorded or saved run or a regeneration cache, and is not in
 `status()`. The motions, stock, checks, checkpoints and posted program are
 the same with or without it.
 
+A run's `wait(timeout)` that runs out of time (`TimeoutError`) says where
+the run stands (#553): `simulation is still producing after 600 s;
+planning operation 'finish' (2 of 2): 412 of 1601 passes done; 88214 moves
+made`, from the latest progress update (depth levels for roughing), or the
+last operation the run began or ended where it has none. A posted run
+(`job.post`) says it of the planning behind the program it replays, whose
+progress it now always asks for (every `progress_interval_s`, 0.25 s unless
+given; `None` turns it off); the program is the same either way. Nothing is
+estimated: with those counts the caller can tell whether to wait longer,
+or change the stepover, the stepdown or the tool.
+
 ## Accuracy and work budgets
 
 These rarely need changing; each failure names the budget it hit.
