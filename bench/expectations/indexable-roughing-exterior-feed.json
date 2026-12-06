@@ -2,14 +2,14 @@
   "name": "indexable-roughing-exterior-feed",
   "operations": {
     "rough": {
-      "air_cut_mm": 24106.967,
-      "cut_mm": 28887.869,
+      "air_cut_mm": 24106.969,
+      "cut_mm": 28887.872,
       "cycle_seconds_exact_stop": 4991.998,
       "cycle_seconds_tangent": 4991.328,
-      "link_mm": 11147.776,
+      "link_mm": 11147.778,
       "moves": 918,
       "plunges": 6,
-      "rapid_mm": 313.393,
+      "rapid_mm": 313.391,
       "removed_mm3": 828.912,
       "retracts": 6
     }

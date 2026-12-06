@@ -5099,3 +5099,126 @@ fn saved_engagement_front_programs_read_without_the_removed_orbit_fields() {
         .to_string();
     assert!(error.contains("disk_front"), "{error}");
 }
+
+/// A 60 x 60 block (top Z0) with a 24 x 24 cavity (X18-42, Y18-42) 35 mm
+/// deep, roughed from the block with a 10 mm end mill whose flutes are 30
+/// mm long and whose shank is as wide as the cutter (#562).
+fn deep_cavity(offset: bool) -> StreamManifest {
+    // The fixture's own JSON (its target given as vertices and indices).
+    let mut v: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/operations/roughing-layer-depth.json"
+    ))
+    .unwrap();
+    v["stock"]["min_mm"] = serde_json::json!([0, 0, -50]);
+    v["stock"]["max_mm"] = serde_json::json!([60, 60, 0]);
+    let tool = &mut v["tools"][0];
+    tool["cutter"]["diameter_mm"] = 10.into();
+    tool["cutter"]["shank_diameter_mm"] = 10.into();
+    tool["cutter"]["cutting_length_mm"] = 30.into();
+    tool["cutter"]["overall_length_mm"] = 75.into();
+    tool["stickout_mm"] = 45.into();
+    tool["gauge_length_mm"] = 85.into();
+    tool["holders"] = serde_json::json!([
+        {"radius_max_mm": 16, "radius_min_mm": 16, "z_max_mm": 85, "z_min_mm": 45}
+    ]);
+    let op = &mut v["operations"][0];
+    op["floor_z_mm"] = (-35.).into();
+    op["stepdown_mm"] = 5.into();
+    op["target"]["vertices"] = serde_json::json!([
+        [0, 0, 0], [60, 0, 0], [60, 60, 0], [0, 60, 0],
+        [18, 18, 0], [42, 18, 0], [42, 42, 0], [18, 42, 0],
+        [18, 18, -35], [42, 18, -35], [42, 42, -35], [18, 42, -35]
+    ]);
+    op["clearing"] = if offset {
+        serde_json::json!({"kind": "offset", "stepover_mm": 4, "coverage_margin_mm": 0.01})
+    } else {
+        serde_json::json!({"kind": "raster", "stepover_mm": 4, "routing": "economical"})
+    };
+    v["initial_position_mm"] = serde_json::json!([30, 30, 10]);
+    let m: StreamManifest = serde_json::from_value(v).unwrap();
+    m.validate().unwrap();
+    m
+}
+
+/// #562: each layer's helical entry was fitted tangent to the outermost
+/// pass of the layers above, so on the layers as deep as the flutes the
+/// shank's proof inside their cut had no margin and the layer was refused
+/// ("the tool em12 shank ... would meet remaining stock"). Fitted inside
+/// that pass, every layer runs to the floor, and independently of the
+/// planner and the proof the shank stays inside what earlier flat moves cut.
+#[test]
+fn deep_cavity_layers_enter_on_a_helix_inside_the_cut_above() {
+    let cancel = AtomicBool::new(false);
+    for offset in [true, false] {
+        let m = deep_cavity(offset);
+        let prepared = m.tools[0].prepare().unwrap();
+        let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+        stock.enable_contact_queries(&cancel).unwrap();
+        let mut plan = OperationPlan::prepare_with_stock(
+            m.operations[0].clone(),
+            &m.tools[0],
+            &stock,
+            m.initial_position_mm,
+            1,
+            &cancel,
+        )
+        .unwrap();
+        let mut cut: Vec<Curve> = vec![];
+        let (mut minimum_z, mut deep_helices) = (0_f64, 0);
+        while let Some(motion) = plan
+            .next_motion_with_stock(&stock, &cancel)
+            .unwrap_or_else(|e| panic!("offset {offset}: {e}"))
+        {
+            let (a, b) = (motion.curve.start(), motion.curve.end());
+            let z = a[2].min(b[2]);
+            minimum_z = minimum_z.min(z);
+            // The shank's bottom (30 mm above the tip) at or under the
+            // stock top: it must stay in what earlier flat moves cut.
+            if z + 30. <= 1e-9 && !motion.kind.is_rapid() {
+                let bottom = z + 30.;
+                deep_helices += usize::from(matches!(motion.curve, Curve::Helix { .. }));
+                for i in 0..=32 {
+                    let p = position(&motion.curve, i as f64 / 32.);
+                    for ring in 0..=4 {
+                        for j in 0..32 {
+                            let angle = TAU * j as f64 / 32.;
+                            let rho = 1.25 * ring as f64;
+                            let q = [p[0] + rho * angle.cos(), p[1] + rho * angle.sin()];
+                            assert!(
+                                q.iter().any(|v| !(0. ..=60.).contains(v))
+                                    || cut.iter().any(|c| c.start()[2] <= bottom
+                                        && path_distance(c, q) <= 5. + 1e-9),
+                                "offset {offset}: shank at {q:?} above Z{bottom} is in uncut stock: {:?}",
+                                motion.curve
+                            );
+                        }
+                    }
+                }
+                let report = camlib::stock_contact::check(
+                    &stock,
+                    &prepared,
+                    &motion,
+                    camlib::stock_contact::Options::default(),
+                    &cancel,
+                )
+                .unwrap();
+                assert_eq!(
+                    report.status,
+                    camlib::verification::Status::Clear,
+                    "{:?}: {:?}",
+                    motion.curve,
+                    report.findings.first().map(|f| &f.finding.detail)
+                );
+            }
+            let delta = stock
+                .preview_sweep(&prepared, &motion, 1., m.sweep, &cancel)
+                .unwrap_or_else(|e| panic!("offset {offset}: {:?}: {e}", motion.curve));
+            stock.apply_delta(&delta).unwrap();
+            if a[2] == b[2] {
+                cut.push(motion.curve);
+            }
+        }
+        assert!(minimum_z < -34.7, "offset {offset}: did not reach the floor: {minimum_z}");
+        assert!(deep_helices > 0, "offset {offset}: no helical entry deeper than the flutes");
+    }
+}

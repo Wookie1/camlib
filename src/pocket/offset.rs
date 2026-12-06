@@ -394,13 +394,14 @@ mod tests {
         let mut op = operation();
         op.boundary_clockwise = Some(clockwise);
         op.rest_tolerance_mm = rest.then_some(0.01);
-        let plan = PocketPlan::prepare_offset(
+        let plan = PocketPlan::prepare_layer(
             op,
             &m.tools[0],
             m.stock.height().unwrap(),
             m.initial_position_mm,
             1,
-            0.01,
+            Some(0.01),
+            0.,
             &|| false,
         )
         .unwrap();

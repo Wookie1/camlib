@@ -919,6 +919,18 @@ and the planner does not silently snap or change the requested path.
 Resolving such a job needs a proven path/assembly change, not acceptance of
 unproven clearance.
 
+Helical entries on deep layers (#562). A layer's helix is fitted on the
+boundary of the region its cutter and helix fit in, so its swept disk
+touches the outermost pass, the pass the layers above cut along the walls.
+On a layer whose tip is the cutting length or more below the stock top
+(within a 16-tolerance guard) the shank has to be proven inside that cut,
+and a helix tangent to it leaves the proof no margin. There the helix
+centres are taken `64 * tolerance_mm` further in, more than the two paths'
+errors (each at most a tolerance and a rounding guard), so the committed
+sweeps prove the shank; the proof is unchanged. Shallower layers keep the
+tangent fit. A deep-layer entry that truly meets stock above the flutes is
+still refused.
+
 The same proof decides the stock sweep's cutting-length check and the
 stock-contact verification of the shank, so a move the planner admits is not
 flagged afterwards. A move whose shank or holder would enter stock that no

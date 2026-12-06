@@ -1503,6 +1503,23 @@ impl RoughingPlan {
                         };
                     }
                     let cut_depth = layer_spec.max_mm[2] - z;
+                    // A layer whose tip is the cutting length or more
+                    // below the stock top (within the guard) has its shank
+                    // proven inside what the layers above cut, its bottom at
+                    // or under the stock top (`engagement::cover`, #228): its
+                    // helical entry is fitted 64 tolerances inside their
+                    // outermost pass instead of tangent to it (#562), more
+                    // than the two paths' errors (each at most a tolerance
+                    // and a rounding guard, `verification::path_error`), so
+                    // that proof has a margin to show. Shallower layers keep
+                    // today's fit.
+                    let deep_entry_margin = if material_spec.max_mm[2] - z + 16. * op.tolerance_mm
+                        >= tool.cutter.cutting_length_mm
+                    {
+                        64. * op.tolerance_mm
+                    } else {
+                        0.
+                    };
                     if cut_depth > tool.cutter.cutting_length_mm {
                         return Err(crate::reach::ReachRefusal::cutting_length(&op.id, &tool.id, layer_spec.max_mm[2], z, tool.cutter.cutting_length_mm).error(format_args!(
                         "roughing layer {i} at Z{z}: actual cut depth {cut_depth} mm exceeds cutting length {} mm; use a smaller stepdown or longer flutes",
@@ -1600,22 +1617,25 @@ impl RoughingPlan {
                             let mut plan = match op.clearing {
                                 RoughingClearing::Offset {
                                     coverage_margin_mm, ..
-                                } => LayerPlan::Pocket(Box::new(PocketPlan::prepare_offset(
+                                } => LayerPlan::Pocket(Box::new(PocketPlan::prepare_layer(
                                     pocket,
                                     tool,
                                     &layer_spec,
                                     initial,
                                     1,
-                                    coverage_margin_mm,
+                                    Some(coverage_margin_mm),
+                                    deep_entry_margin,
                                     &cancel,
                                 )?)),
                                 RoughingClearing::Raster { routing, .. } => {
-                                    let p = PocketPlan::prepare(
+                                    let p = PocketPlan::prepare_layer(
                                         pocket,
                                         tool,
                                         &layer_spec,
                                         initial,
                                         1,
+                                        None,
+                                        deep_entry_margin,
                                         &cancel,
                                     )?;
                                     LayerPlan::Pocket(Box::new(if let Some(policy) = routing {

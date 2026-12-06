@@ -1546,6 +1546,9 @@ pub struct PocketPlan {
     /// the same descent rather than beginning a new helical entry.
     entry_helix_end: Option<crate::motion::Vec3>,
     stock_top: Option<StockTop>,
+    /// How much further from the walls than the cutter and helix need a
+    /// helical entry is fitted (`prepare_layer`, #562); 0 otherwise.
+    entry_margin_mm: f64,
 }
 
 impl PocketPlan {
@@ -1615,6 +1618,7 @@ impl PocketPlan {
             initial,
             first_motion_id,
             GuideMode::Raster(guide_radius),
+            0.,
             cancel,
         )
     }
@@ -1638,16 +1642,26 @@ impl PocketPlan {
             initial,
             first_motion_id,
             GuideMode::Region,
+            0.,
             cancel,
         )
     }
-    pub(crate) fn prepare_offset(
+    /// A roughing layer's pocket (#562): offset passes (`coverage_margin_mm`
+    /// given) or raster passes, with helical entries fitted `entry_margin_mm`
+    /// further from the region's walls than the cutter and helix need. A
+    /// layer deeper than the flutes asks for it: there the shank, as wide as
+    /// the cutter, must be proven inside what the layers above cut, and a
+    /// helix fitted tangent to their outermost pass leaves that proof no
+    /// margin for the two paths' errors (`engagement::cover`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_layer(
         op: PocketOperation,
         assembly: &ToolAssembly,
         stock: &StockSpec,
         initial: Vec3,
         first_motion_id: u64,
-        coverage_margin_mm: f64,
+        coverage_margin_mm: Option<f64>,
+        entry_margin_mm: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         Self::prepare_core(
@@ -1656,10 +1670,15 @@ impl PocketPlan {
             stock,
             initial,
             first_motion_id,
-            GuideMode::Offset { coverage_margin_mm },
+            match coverage_margin_mm {
+                Some(coverage_margin_mm) => GuideMode::Offset { coverage_margin_mm },
+                None => GuideMode::Raster(None),
+            },
+            entry_margin_mm,
             cancel,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn prepare_core(
         op: PocketOperation,
         assembly: &ToolAssembly,
@@ -1667,6 +1686,7 @@ impl PocketPlan {
         initial: Vec3,
         first_motion_id: u64,
         mode: GuideMode,
+        entry_margin_mm: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         if cancel.is_cancelled() {
@@ -1972,6 +1992,7 @@ impl PocketPlan {
             stock_spec: stock.clone(),
             expected_stock_generation: None,
             stock_top: None,
+            entry_margin_mm: 0.,
         };
         // Independent proof of the constructed path: every planned cutter-centre
         // stroke must keep radius + allowance (+ source error and guards) from
@@ -2005,6 +2026,7 @@ impl PocketPlan {
                 .is_some_and(|e| e.helix().is_some())
             && !result.strokes.is_empty()
         {
+            result.entry_margin_mm = entry_margin_mm;
             let entries = result.prepare_entries(&result.strokes, cancel)?;
             result.report.entry_geometry_work = entries.work;
             result.report.entry_radii_mm = entries.locations.iter().map(|e| e.radius).collect();
@@ -2123,7 +2145,9 @@ impl PocketPlan {
             .source
             .cutter_region(
                 swept_radius,
-                self.operation.radial_allowance_mm + 16. * self.operation.tolerance_mm,
+                self.operation.radial_allowance_mm
+                    + 16. * self.operation.tolerance_mm
+                    + self.entry_margin_mm,
             )?
             .region;
         let mut candidates = Vec::new();
