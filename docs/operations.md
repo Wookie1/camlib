@@ -3771,7 +3771,7 @@ roughing setup its allowance.
   trails its nose, or closes in more steeply than it leads), the path is
   bridged as `TurnFinish` bridges an outside profile (#458): the nose
   leaves the wall along the steepest line the insert follows (less the turn
-  the posted words' rounding could give it, as `TurnFinish`'s, #526) and
+  the posted words' rounding could give it, as `TurnFinish`'s, #526; a straight stretch that itself opens out at exactly that angle is bridged too, #541) and
   comes back to the bore where that line meets it, never outside the path. The angles
   are the insert's own, with its body below the cutting face taken as the
   move checks take it in a bore (its radial image). The bore under a bridge
@@ -3817,7 +3817,15 @@ roughing setup its allowance.
   under the bridge, reported as the rest. Where no such angle above the
   axis exists (a bridge no longer than 2 √2 tolerance, or an insert that
   follows less than that turn), the bridge runs parallel to the axis: its
-  ends have the same radius, posted as the same word. That
+  ends have the same radius, posted as the same word. A straight stretch
+  of the path that itself falls (or climbs) at the insert's angle (below a
+  right angle) counts as too steep (#541): followed, its posted words could describe a descent
+  a hair steeper, which the replay refused for the insert's back just as
+  #526's bridge; it is bridged from its start, shallower than itself, and
+  the profile under it (a few micrometres of the stretch) is reported as
+  the rest. Measured for `TurnRough`'s bridges over a groove (#463, laid at
+  exactly the angle): the replay takes them, rounded so, and they are
+  planned as before. That
   takes the posted words to be within the setup's tolerance, as the
   posted program's replay does where it refuses a move for the control's
   resolution ("use more decimals"). The

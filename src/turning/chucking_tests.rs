@@ -1990,3 +1990,119 @@ fn a_groove_narrower_than_the_nose_does_not_stop_roughing_or_finishing() {
         }
     }
 }
+
+/// #541: the replay of `j`'s plan with each straight feed move of `op`
+/// near its tool's follow limit (falling or rising toward the chuck: its
+/// fall plus twice the turn rounding within the setup's tolerance can give
+/// a line its length, at least the limit) posted with its end moved by `moved` ([radius, z], within the
+/// tolerance) the way that makes it steeper, the next move starting there
+/// as the control's would. Returns how many such moves there are and, for
+/// each one the replay refuses, its id and the words.
+pub(super) fn at_limit_replays(
+    j: &TurningJob,
+    op: &str,
+    tool: &str,
+    moved: [f64; 2],
+) -> (usize, Vec<(u64, String)>) {
+    let planned = planned(j).unwrap();
+    let setting = j.tools.iter().find(|t| t.tool.id == tool).unwrap();
+    let geom = crate::turning::ops::tool_geometry(&setting.tool, j.controlled_point).unwrap();
+    let [fall, climb] = [
+        crate::turning::ops::follow_limit(&geom, true),
+        crate::turning::ops::follow_limit(&geom, false),
+    ];
+    let at_limit: Vec<u64> = planned
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Motion { motion }
+                if motion.operation == op && motion.kind != MoveKind::Rapid =>
+            {
+                let Curve::Line { start, end } = motion.curve else {
+                    return None;
+                };
+                let (dr, dz) = (end[0] - start[0], end[2] - start[2]);
+                let angle = dr.abs().atan2(-dz);
+                let limit = if dr < 0. { fall } else { climb };
+                // Within twice the turn its posted words may give it of
+                // the limit (a bridge planned for it lies a hair inside).
+                let turn = crate::turning::ops::posted_turn(dr.hypot(dz), j.tolerance_mm)
+                    .unwrap_or(std::f64::consts::FRAC_PI_2);
+                (dz < 0. && dr != 0. && angle + 2. * turn >= limit).then_some(motion.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut refused = vec![];
+    for &id in &at_limit {
+        let mut replay = TurnReplay::new(j.clone()).unwrap();
+        let mut carried: Option<[f64; 3]> = None;
+        for event in &planned.events {
+            let Event::Motion { motion } = event else {
+                continue;
+            };
+            let mut m = motion.clone();
+            if let Some(p) = carried.take() {
+                match &mut m.curve {
+                    Curve::Line { start, .. } | Curve::Arc { start, .. } => *start = p,
+                    Curve::Helix { .. } => unreachable!(),
+                }
+            }
+            if m.id == id {
+                let Curve::Line { start, end } = &mut m.curve else {
+                    unreachable!()
+                };
+                // Steeper: more radius, less z, for the same travel.
+                end[0] += moved[0] * (end[0] - start[0]).signum();
+                end[2] += moved[1];
+                carried = Some(*end);
+            }
+            if let Err(err) = replay.motion(&m) {
+                refused.push((id, format!("move {}: {err}", m.id)));
+                break;
+            }
+        }
+    }
+    (at_limit.len(), refused)
+}
+
+#[test]
+fn moves_at_the_follow_limit_over_a_groove_replay_with_rounded_words() {
+    // #541: roughing's dip bridges (#463) are laid at exactly the insert's
+    // follow limit. Each, posted with its end moved by up to half a word of
+    // 3 decimals the way that steepens it, is replayed: over #463's R1
+    // groove, and over a square groove 3 mm deep and 4 wide whose stock
+    // stays under the bridge. Measured: the replay takes them (the back
+    // check finds the trailing side over nothing it must not cut), so they
+    // are planned as before; kept as a test.
+    let r = |z: f64| 14. + 0.04 * z;
+    let square = vec![
+        [0., 0., 0.],
+        [14., 0., 0.],
+        [r(-33.), -33., 0.],
+        [r(-33.) - 3., -33., 0.],
+        [r(-33.) - 3., -37., 0.],
+        [r(-37.), -37., 0.],
+        [11., -75., 0.],
+    ];
+    for (name, profile) in [("round", grooved_barrel()), ("square", square)] {
+        let j = cone(
+            &profile,
+            rhombic_at("ccmt", 80., 95., 9.7, 0.4, 16.),
+            rough(),
+        );
+        for moved in [
+            [0.0005, 0.0005],
+            [0.0005, 0.],
+            [0., 0.0005],
+            [0.00025, 0.0005],
+        ] {
+            let (found, refused) = at_limit_replays(&j, "rough", "ccmt", moved);
+            assert!(found >= 1, "{name}: no move near the limit");
+            assert!(
+                refused.is_empty(),
+                "{name} groove, moved {moved:?}: {refused:?}"
+            );
+        }
+    }
+}

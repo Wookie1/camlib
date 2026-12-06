@@ -2731,7 +2731,7 @@ fn first_reach(points: &[[f64; 2]], v: f64, inner: bool) -> Option<f64> {
 /// insert's trailing edge: 180 degrees less the approach and included
 /// angles); rising, the one leading it. At most 90 degrees: a single-valued
 /// profile is never steeper.
-fn follow_limit(tool: &ToolGeom, down: bool) -> f64 {
+pub(crate) fn follow_limit(tool: &ToolGeom, down: bool) -> f64 {
     let points = tool
         .insert
         .iter()
@@ -3125,16 +3125,57 @@ fn piece_of(seg: &Seg, (s0, p0): (f64, [f64; 2]), (s1, p1): (f64, [f64; 2])) -> 
     (s1 > s0 && piece.length() > 1e-9).then_some(piece)
 }
 
+/// How close to the follow limit a straight stretch of a finishing path
+/// counts as at it (#541): the floating-point noise of a stretch drawn at
+/// that angle, far below any turn its posted words can give it.
+const AT_THE_LIMIT: f64 = 1e-6;
+
+/// How far the direction of a line `length` long may turn when each of its
+/// ends is posted within `rounding` on each axis (#526): its vector moves by
+/// at most 2 sqrt(2) rounding (with a hair more for the floating point).
+/// None: any direction (the line is no longer than that).
+pub(crate) fn posted_turn(length: f64, rounding: f64) -> Option<f64> {
+    let ratio = 2. * std::f64::consts::SQRT_2 * rounding * (1. + 1e-9) / length;
+    (ratio < 1.).then(|| ratio.asin())
+}
+
 /// Where a path whose travel is toward -z first falls more steeply than
-/// `limit`: the parameter and point, and whether the path is tangent to
-/// the falling line there (an arc bending down, which leaves that line
-/// and does not meet it again).
-fn steep_from(seg: &Seg, limit: f64) -> Option<(f64, [f64; 2], bool)> {
+/// `limit`: the parameter and point, whether the path is tangent to the
+/// falling line there (an arc bending down, which leaves that line and does
+/// not meet it again), and the steepest a bridge from there may fall
+/// without passing below the path: `limit`, or the line's own fall where it
+/// is the line itself that is (nearly) at the limit (#541).
+///
+/// A line falling at the limit (within `AT_THE_LIMIT`), where its posted
+/// words' rounding may turn it steeper (`posted_turn` for its length, the
+/// setup's tolerance `rounding` on each axis), counts as steeper (#541):
+/// followed, its posted words may describe a descent the insert's trailing
+/// side leads, and the posted program's replay refused what the plan
+/// released, as #526's bridge was. It is bridged instead, shallower than
+/// itself. A line no longer than 2 sqrt(2) rounding keeps the plain test.
+///
+/// Not where the limit is a right angle (an insert that follows any
+/// single-valued profile): a wall there is followed as before.
+///
+/// Only at the limit (#541 measured the stretch at it): a line shallower by
+/// less than its turn but more than that is followed as before; whether
+/// its posted words flip the back check is left to #577.
+fn steep_from(seg: &Seg, limit: f64, rounding: f64) -> Option<(f64, [f64; 2], bool, f64)> {
     use std::f64::consts::PI;
     let steep = |phi: f64| phi > limit + 1e-9;
     let phi0 = falling(seg.tangent(false));
     if steep(phi0) {
-        return Some((0., seg.start(), false));
+        return Some((0., seg.start(), false, limit));
+    }
+    if let Seg::Line { a, b } = *seg
+        && rounding > 0.
+        && phi0 > 0.
+        && phi0 >= limit - AT_THE_LIMIT
+        && limit < std::f64::consts::FRAC_PI_2
+        && posted_turn((b[0] - a[0]).hypot(b[1] - a[1]), rounding)
+            .is_some_and(|turn| phi0 + turn > limit)
+    {
+        return Some((0., a, false, phi0.min(limit)));
     }
     let Seg::Arc { a, c, sweep, .. } = *seg else {
         return None;
@@ -3155,11 +3196,16 @@ fn steep_from(seg: &Seg, limit: f64) -> Option<(f64, [f64; 2], bool)> {
         (s, false)
     };
     if s == 0. {
-        return Some((0., a, tangent));
+        return Some((0., a, tangent, limit));
     }
     let r = (a[0] - c[0]).hypot(a[1] - c[1]);
     let angle = (a[1] - c[1]).atan2(a[0] - c[0]) + sweep * s;
-    Some((s, [c[0] + r * angle.cos(), c[1] + r * angle.sin()], tangent))
+    Some((
+        s,
+        [c[0] + r * angle.cos(), c[1] + r * angle.sin()],
+        tangent,
+        limit,
+    ))
 }
 
 /// Where the ray from `p` along the unit direction `d` first meets `seg`
@@ -3261,7 +3307,7 @@ fn bridge_falls_where(
             *i += 1;
             path.get(*i).copied()
         };
-        let Some((s, p, tangent)) = steep_from(&here.seg, limit) else {
+        let Some((s, p, tangent, steepest)) = steep_from(&here.seg, limit, rounding) else {
             rest = next(&mut out, &mut i);
             continue;
         };
@@ -3297,12 +3343,8 @@ fn bridge_falls_where(
         // each end within `rounding` on each axis moves the bridge's vector
         // by at most 2 sqrt(2) rounding (with a hair more for the floating
         // point). None: no angle holds (the bridge is not longer than that).
-        let turn = |end: [f64; 2]| {
-            let length = (end[0] - p[0]).hypot(end[1] - p[1]);
-            let ratio = 2. * std::f64::consts::SQRT_2 * rounding * (1. + 1e-9) / length;
-            (ratio < 1.).then(|| ratio.asin())
-        };
-        let (mut hit, mut end) = ray(limit);
+        let turn = |end: [f64; 2]| posted_turn((end[0] - p[0]).hypot(end[1] - p[1]), rounding);
+        let (mut hit, mut end) = ray(steepest);
         if p[0] < lo || end[0] > hi {
             // Wholly outside where the path is followed.
             rest = next(&mut out, &mut i);
@@ -3318,7 +3360,7 @@ fn bridge_falls_where(
             // axis: both its ends have the same radius, which the posted
             // words state as the same word, so it is posted exactly
             // parallel, and no steeper than any limit.
-            let mut angle = limit;
+            let mut angle = steepest;
             let mut settled = false;
             for _ in 0..32 {
                 match turn(end) {
@@ -10527,6 +10569,62 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             err.contains("into the part") || err.contains("reaches the insert's back"),
             "{err}"
         );
+    }
+
+    /// The #526 job with its back taper falling at exactly the finishing
+    /// insert's follow limit (so it is followed, not bridged), down to a
+    /// 10 mm waist that runs on to the part-off.
+    fn taper_at_limit_job() -> TurningJob {
+        let mut j = back_taper_job();
+        let setting = j.tools.iter().find(|t| t.tool.id == "dnmg").unwrap();
+        let geom = tool_geometry(&setting.tool, j.controlled_point).unwrap();
+        let fall = follow_limit(&geom, true);
+        let foot = -12. - 8. / fall.tan();
+        j.part = serde_json::from_value(serde_json::json!({"points": [
+            [0, 0, 0], [18, 0, 0], [18, -12, 0], [10, foot, 0], [10, -45, 0]
+        ]}))
+        .unwrap();
+        j.operations
+            .retain(|o| !matches!(o, TurnOperation::Groove { .. }));
+        j
+    }
+
+    #[test]
+    fn a_taper_at_the_follow_limit_replays_with_rounded_words() {
+        // #541: a profile stretch falling at exactly the finishing insert's
+        // follow limit was followed, not bridged (only steeper is). Posted
+        // with its end moved half a word of 3 decimals down and toward +z,
+        // its replay refused it: "the depth of cut reaches the insert's
+        // back, beyond its cutting edges (0.9972 mm)", as #526's bridge.
+        // Now such a line, within the turn its posted words may give it of
+        // the limit, is bridged shallower than itself, as #526's bridges
+        // are: the replay takes every move near the limit, moved so, and
+        // the taper under the bridge (a few micrometres of it) is reported
+        // left for another tool.
+        let j = taper_at_limit_job();
+        let [r, foot, _] = j.part.points[3];
+        assert_eq!(r, 10.);
+        let planned = plan(&j).unwrap();
+        let finish = planned.reports.iter().find(|r| r.id == "finish").unwrap();
+        let left = finish.left_for_another_tool_z_mm.clone();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            (left[0][1] + 12.).abs() < 1e-6 && left[0][0] < foot,
+            "{left:?}"
+        );
+        for moved in [
+            [0.0005, 0.0005],
+            [0.0005, 0.],
+            [0., 0.0005],
+            [0.00025, 0.0005],
+        ] {
+            for (name, j) in [("taper", &j), ("#526", &back_taper_job())] {
+                let (found, refused) =
+                    crate::turning::chucking_tests::at_limit_replays(j, "finish", "dnmg", moved);
+                assert!(found >= 1, "{name}: no move near the limit");
+                assert!(refused.is_empty(), "{name}, moved {moved:?}: {refused:?}");
+            }
+        }
     }
 
     /// The shaft job turned with `insert` (nose radius `rn`) on camlib's
