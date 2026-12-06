@@ -2388,6 +2388,20 @@ not include it). If a level's region
 still cannot be built, the operation is refused naming that level's Z and
 what to change, never with the kernel's vertex list.
 
+A gap of the part narrower than the cutter (a slot, a notch: narrower than
+twice the offset) is closed by the grown shadow, so the level passes over it
+and leaves the material in it (#568). Every level measures, for each band
+of the cutter (one for a flat end mill, the corner's bands for a bull
+nose), the stretches of the shadow's outline farther from that band's own
+contour than its offset, beyond the rounding of inside corners every cutter
+keeps (the measure `Contour` uses, #545), and lists each gap once in the
+report's `unreached_material`, with a `CamWarning`: a box holding it, how
+wide the material in it is and its plan area (bounds, counted on a grid
+whose cells each hold the test with their half diagonal), how far it
+reaches beyond the clearance, and the levels it was found at. Stretches of
+one gap (its two walls, or it at other levels) come within the cutter's
+diameter of each other and are one entry. The toolpath does not change.
+
 `simplify` (default on) removes contour points that are not needed within
 `contour_error_mm`; `reverse` cuts the contours the other way;
 `safety_margin_mm` and `stock_to_leave_mm` work as for `Parallel`.

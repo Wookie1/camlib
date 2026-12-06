@@ -851,6 +851,32 @@ pub struct WaterlineReport {
     /// declared error, on top of the cutter radius, stock to leave and margin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow_error_mm: Option<f64>,
+    /// Flat and bull-nose end mills (#568): the gaps of the part narrower
+    /// than the cutter that the levels pass over (the grown shadow closes
+    /// over them), one entry per gap, with the levels it was found at. The
+    /// toolpath is unchanged; this says what it leaves. Empty when none.
+    pub unreached_material: Vec<WaterlineUnreached>,
+}
+/// A gap of the part a flat or bull-nose Waterline cannot enter (#568).
+#[derive(Debug, Serialize)]
+pub struct WaterlineUnreached {
+    /// A box holding the stretch of the part's outline at the gap (XY, mm),
+    /// grown over every level it was found at.
+    pub min_mm: [f64; 2],
+    pub max_mm: [f64; 2],
+    /// How wide the material in the gap is (twice the largest distance of
+    /// a point of it from the part), as bounds over the levels: at least,
+    /// at most.
+    pub width_mm: [f64; 2],
+    /// Its plan area at the level where it is largest, as bounds.
+    pub area_mm2: [f64; 2],
+    /// How far the material reaches beyond the cutter's clearance at most,
+    /// over the levels.
+    pub left_bound_mm: f64,
+    /// The level tip heights it was found at, highest first.
+    pub levels_z_mm: Vec<f64>,
+    /// The same in words, with what to change.
+    pub message: String,
 }
 pub struct WaterlinePlan {
     /// Flat or bull-nose end mill: its levels are offsets of the part's
@@ -2068,6 +2094,7 @@ impl WaterlinePlan {
             surface_completion: "not_certified; waterline bands do not clear shallow/unreachable regions; independent remaining-stock checks required",
             reach_proof: None,
             shadow_error_mm: None,
+            unreached_material: vec![],
         };
         Ok(Self {
             op,
@@ -2172,6 +2199,73 @@ impl WaterlinePlan {
     pub fn suffix_events(&self) -> Vec<crate::motion::Event> {
         self.op.settings().suffix_events()
     }
+    /// Adds a level's gaps to the report (#568): a gap whose box comes
+    /// within the cutter's diameter of one already listed is the same gap
+    /// (its other wall, or it at another level).
+    fn add_gaps(&mut self, z: f64, gaps: Vec<LevelGap>) {
+        let diameter = 2. * self.radius;
+        for g in gaps {
+            let meets = |u: &WaterlineUnreached| {
+                (0..2).all(|k| {
+                    g.min[k] <= u.max_mm[k] + diameter && u.min_mm[k] <= g.max[k] + diameter
+                })
+            };
+            let list = &mut self.report.unreached_material;
+            let at = match list.iter().position(meets) {
+                Some(i) => i,
+                None => {
+                    list.push(WaterlineUnreached {
+                        min_mm: g.min,
+                        max_mm: g.max,
+                        width_mm: g.width_mm,
+                        area_mm2: g.area_mm2,
+                        left_bound_mm: g.left_bound_mm,
+                        levels_z_mm: vec![],
+                        message: String::new(),
+                    });
+                    list.len() - 1
+                }
+            };
+            let u = &mut list[at];
+            for k in 0..2 {
+                u.min_mm[k] = u.min_mm[k].min(g.min[k]);
+                u.max_mm[k] = u.max_mm[k].max(g.max[k]);
+            }
+            // Each measure bounds the same gap: its certain cells lie in
+            // the gap (any of their lower bounds holds), and its upper
+            // bound covers only the material within its own reach of the
+            // part (the largest of them holds).
+            u.width_mm = [
+                u.width_mm[0].max(g.width_mm[0]),
+                u.width_mm[1].max(g.width_mm[1]),
+            ];
+            if g.area_mm2[1] > u.area_mm2[1] {
+                u.area_mm2 = g.area_mm2;
+            }
+            u.left_bound_mm = u.left_bound_mm.max(g.left_bound_mm);
+            if u.levels_z_mm.last() != Some(&z) {
+                u.levels_z_mm.push(z);
+            }
+            let levels = &u.levels_z_mm;
+            u.message = format!(
+                "waterline {}: a gap of the part {:.3} to {:.3} mm wide within X{:.3}..{:.3} Y{:.3}..{:.3}, narrower than the {diameter} mm cutter with its clearance, is passed over at {} level{} from Z{:.3} to Z{:.3}: the cutter cannot enter it, and the material in it (up to {:.3} mm beyond the clearance from the part, {:.1} to {:.1} mm² in plan at its largest) is left. Cut it with a cutter narrower than the gap in another operation, or leave it out of the part",
+                self.op.id,
+                u.width_mm[0],
+                u.width_mm[1],
+                u.min_mm[0],
+                u.max_mm[0],
+                u.min_mm[1],
+                u.max_mm[1],
+                levels.len(),
+                if levels.len() == 1 { "" } else { "s" },
+                levels[0],
+                levels[levels.len() - 1],
+                u.left_bound_mm,
+                u.area_mm2[0],
+                u.area_mm2[1],
+            );
+        }
+    }
     pub fn finish_report(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
         cancelled(cancel)?;
         if !self.drained {
@@ -2239,7 +2333,7 @@ impl WaterlinePlan {
             }
             if let Some(target) = &self.flat_target {
                 let z = self.schedule[self.slot].z;
-                let (mut loops, error) = flat_level_loops(
+                let (mut loops, error, gaps) = flat_level_loops(
                     target,
                     z,
                     self.inflated,
@@ -2248,6 +2342,7 @@ impl WaterlinePlan {
                     self.op.tolerance_mm,
                     cancel,
                 )?;
+                self.add_gaps(z, gaps);
                 self.report.shadow_error_mm =
                     Some(self.report.shadow_error_mm.unwrap_or(0.).max(error));
                 // Region boundaries run counter-clockwise outside and
@@ -3732,12 +3827,13 @@ pub(crate) fn flat_level_loops(
     allowance: f64,
     tolerance_mm: f64,
     cancel: &impl CancelSignal,
-) -> Result<(Vec<Vec<Stroke>>, f64), String> {
+) -> Result<FlatLevel, String> {
     use crate::planar::{Boolean, ConstructionOptions};
     let options = ConstructionOptions { tolerance_mm };
     let source_error = target.mesh().surface_error_mm;
     let mut region: Option<crate::planar::PreparedRegion> = None;
     let mut error = 0f64;
+    let mut gaps: Vec<LevelGap> = vec![];
     let mut add = |tip: f64, reach: f64| -> Result<(), String> {
         cancelled(cancel)?;
         let shadow = target
@@ -3749,8 +3845,16 @@ pub(crate) fn flat_level_loops(
         }
         let reach = reach + (shadow.boundary_error_mm - source_error).max(0.);
         error = error.max(shadow.boundary_error_mm);
-        let (grown, _) = grow_shadow(&shadow, reach, options)
+        let (grown, outward) = grow_shadow(&shadow, reach, options)
             .map_err(|e| construction(z, tip, "growing the part's shadow", &e))?;
+        gaps.extend(band_gaps(
+            &shadow,
+            &grown,
+            reach,
+            outward,
+            tolerance_mm,
+            cancel,
+        )?);
         region = Some(match region.take() {
             None => grown,
             Some(r) => {
@@ -3777,7 +3881,7 @@ pub(crate) fn flat_level_loops(
         add(z + corner, radius)?;
     }
     let Some(region) = region else {
-        return Ok((vec![], error));
+        return Ok((vec![], error, gaps));
     };
     let mut loops = vec![];
     for c in &region.definition().components {
@@ -3785,7 +3889,147 @@ pub(crate) fn flat_level_loops(
             loops.push(Stroke::from_boundary(b));
         }
     }
-    Ok((loops, error))
+    Ok((loops, error, gaps))
+}
+
+/// A flat or bull-nose level: its tool-centre loops, the largest stated
+/// error of the shadows they were offset from, and the gaps it passes over.
+pub(crate) type FlatLevel = (Vec<Vec<Stroke>>, f64, Vec<LevelGap>);
+
+/// A closed outline with every vertex dropped that lies within `error` of
+/// the outline kept (Douglas-Peucker on the ring split at its first vertex
+/// and the vertex farthest from it), so every point of either lies within
+/// `error` of the other. Outlines with arcs are returned whole.
+fn simplified(b: &crate::planar::Boundary, error: f64) -> crate::planar::Boundary {
+    let v = &b.vertices;
+    if v.len() < 4 || v.iter().any(|p| p[2] != 0.) || error <= 0. {
+        return b.clone();
+    }
+    let n = v.len();
+    let d2 = |a: usize, b: usize| (v[a][0] - v[b][0]).powi(2) + (v[a][1] - v[b][1]).powi(2);
+    let far = (1..n)
+        .max_by(|&a, &b| d2(0, a).total_cmp(&d2(0, b)))
+        .unwrap();
+    // Distance from p to the segment a-b.
+    let off = |p: usize, a: usize, b: usize| {
+        let (ax, ay) = (v[a][0], v[a][1]);
+        let (ex, ey) = (v[b][0] - ax, v[b][1] - ay);
+        let (wx, wy) = (v[p][0] - ax, v[p][1] - ay);
+        let l = ex * ex + ey * ey;
+        let t = if l > 0. {
+            ((wx * ex + wy * ey) / l).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (wx - t * ex).hypot(wy - t * ey)
+    };
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[far] = true;
+    // Spans (from, to) along the ring, `to` after `from`.
+    let mut spans = vec![(0, far), (far, n)];
+    while let Some((a, b)) = spans.pop() {
+        let (worst, at) = ((a + 1)..b)
+            .map(|i| (off(i % n, a % n, b % n), i))
+            .fold((0f64, a), |m, x| if x.0 > m.0 { x } else { m });
+        if worst > error {
+            keep[at % n] = true;
+            spans.push((a, at));
+            spans.push((at, b));
+        }
+    }
+    crate::planar::Boundary {
+        vertices: (0..n).filter(|&i| keep[i]).map(|i| v[i]).collect(),
+    }
+}
+
+/// A gap one band of a flat or bull-nose level passes over (#568).
+pub(crate) struct LevelGap {
+    min: [f64; 2],
+    max: [f64; 2],
+    width_mm: [f64; 2],
+    area_mm2: [f64; 2],
+    left_bound_mm: f64,
+}
+
+/// The gaps of a band's shadow its own grown region closes over (#568):
+/// the stretches of the shadow's outline farther than `reach` from the
+/// grown region's boundary (the tool centre's path at that band), beyond
+/// the rounding of inside corners every cutter keeps, measured on the
+/// outline itself against the path as `Contour` measures its loops (#545,
+/// `thermal/reach.rs`). The grown region is the shadow's (or its hull
+/// envelope's, `outward` farther out) offset by `reach`, so material
+/// beyond `outward` plus 64 tolerances is a gap; the width and area of the
+/// material in it are bounded on a grid (`reach::left_area`).
+fn band_gaps(
+    shadow: &crate::planar::PlanarRegion,
+    grown: &crate::planar::PreparedRegion,
+    reach: f64,
+    outward: f64,
+    tolerance_mm: f64,
+    cancel: &impl CancelSignal,
+) -> Result<Vec<LevelGap>, String> {
+    use crate::thermal::reach as measure;
+    let path: Vec<Stroke> = grown
+        .definition()
+        .components
+        .iter()
+        .flat_map(|c| std::iter::once(&c.outer).chain(&c.holes))
+        .flat_map(Stroke::from_boundary)
+        .collect();
+    if path.is_empty() {
+        return Ok(vec![]);
+    }
+    let prepared = shadow.prepare(crate::planar::ConstructionOptions { tolerance_mm })?;
+    let step = (reach / 32.).max(64. * tolerance_mm);
+    // The shadow's outline carries notches far below its stated error
+    // (edge-on facets boxed at 32 tolerances, facet joins), each a turn
+    // that breaks an inside corner into pieces no cutter rounding fits, so
+    // the corner would read as a gap. It is measured simplified by its
+    // stated error (every point of the outline within that of the
+    // simplified one, and back), which is added to the tolerance.
+    let simplify = shadow.boundary_error_mm;
+    let tolerance = outward + simplify + 64. * tolerance_mm;
+    let mut out = vec![];
+    for c in &shadow.components {
+        for (hole, b) in std::iter::once((false, &c.outer)).chain(c.holes.iter().map(|h| (true, h)))
+        {
+            cancelled(cancel)?;
+            for u in measure::unreached_all(
+                &Stroke::from_boundary(&simplified(b, simplify)),
+                hole,
+                &path,
+                reach,
+                tolerance,
+                step,
+            ) {
+                let grow = u.left_bound_mm.max(0.);
+                let left = measure::left_area(
+                    &path,
+                    reach,
+                    [u.min[0] - grow, u.min[1] - grow],
+                    [u.max[0] + grow, u.max[1] + grow],
+                    100_000,
+                    tolerance_mm,
+                    None,
+                    |q| {
+                        prepared
+                            .query(q)
+                            .ok()
+                            .and_then(|r| r.signed_clearance_mm.map(|s| (s, r.uncertainty_mm)))
+                    },
+                );
+                out.push(LevelGap {
+                    min: u.min,
+                    max: u.max,
+                    width_mm: left.width_mm,
+                    area_mm2: left.area_mm2,
+                    left_bound_mm: u.left_bound_mm,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

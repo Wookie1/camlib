@@ -428,3 +428,88 @@ fn flat_and_bull_levels_stay_beside_a_part_with_a_vertex_on_the_level() {
         }
     }
 }
+
+/// A 30 x 20 block (X5-35, Y5-25, top Z10): with a slot 3 mm wide
+/// (X18.5-21.5) and 4 deep along its whole length in Y (`Some(true)`),
+/// plain (`None`), or an L whose top is joined from two faces, with a sharp
+/// inside corner at X20 Y15 (`Some(false)`).
+fn slotted_block(slot: Option<bool>) -> SurfaceMesh {
+    let quad = |x0: f64, x1: f64, y0: f64, y1: f64, z: f64| {
+        let (a, b, c, d) = ([x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]);
+        [[a, b, c], [a, c, d]]
+    };
+    let triangles: Vec<[P3; 3]> = match slot {
+        Some(true) => [
+            quad(5., 18.5, 5., 25., 10.),
+            quad(18.5, 21.5, 5., 25., 6.),
+            quad(21.5, 35., 5., 25., 10.),
+        ]
+        .concat(),
+        Some(false) => [quad(5., 20., 5., 25., 10.), quad(20., 35., 5., 15., 10.)].concat(),
+        None => quad(5., 35., 5., 25., 10.).to_vec(),
+    };
+    SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        surface_error_mm: 0.,
+        source: serde_json::Value::Null,
+        triangles: triangles.into(),
+    }
+}
+
+/// #568: a flat or bull-nose level passes over a slot narrower than the 4 mm
+/// cutter (the grown shadow closes over it). The report names the slot,
+/// where it is, how wide and at which levels; the plain block, and an L
+/// whose inside corner the cutter rounds, report nothing.
+#[test]
+fn a_slot_narrower_than_the_cutter_is_reported_at_every_level_it_is_passed_over() {
+    let cancel = never();
+    for corner in [0., 0.5] {
+        for slot in [Some(true), None, Some(false)] {
+            let m = manifest(if corner > 0. {
+                serde_json::json!({"kind":"bull","corner_radius_mm":corner})
+            } else {
+                serde_json::json!({"kind":"flat"})
+            });
+            let Operation::Waterline(mut op) = m.operations[0].clone() else {
+                panic!("fixture")
+            };
+            op.surface = slotted_block(slot);
+            op.top_z_mm = 9.5;
+            op.bottom_z_mm = 7.;
+            op.stepdown_mm = 1.;
+            op.clearance_z_mm = 15.;
+            let spec = m.stock.height().unwrap();
+            let mut plan =
+                WaterlinePlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel)
+                    .unwrap();
+            let tool = m.tools[0].prepare().unwrap();
+            let mut stock = Stock::new(spec.clone()).unwrap();
+            while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+                let delta = stock
+                    .preview_sweep(&tool, &motion, 1., m.sweep, &cancel)
+                    .unwrap();
+                stock.apply_delta(&delta).unwrap();
+            }
+            plan.finish_report(&cancel).unwrap();
+            let left = &plan.report().unreached_material;
+            if slot != Some(true) {
+                assert!(left.is_empty(), "corner {corner}, {slot:?}: {left:?}");
+                continue;
+            }
+            assert_eq!(left.len(), 1, "corner {corner}: {left:?}");
+            let u = &left[0];
+            assert_eq!(u.levels_z_mm, vec![9.5, 8.5, 7.5, 7.], "corner {corner}: {u:?}");
+            // Independently of the planner: the slot is 3 mm wide, between
+            // X18.5 and X21.5, along the block's whole length.
+            assert!(
+                u.width_mm[0] <= 3. && 3. <= u.width_mm[1] && u.width_mm[1] - u.width_mm[0] < 0.3,
+                "corner {corner}: {u:?}"
+            );
+            assert!(u.min_mm[0] <= 18.6 && u.max_mm[0] >= 21.4, "corner {corner}: {u:?}");
+            assert!(u.min_mm[0] > 18. && u.max_mm[0] < 22., "corner {corner}: {u:?}");
+            assert!(u.min_mm[1] <= 5.1 && u.max_mm[1] >= 24.9, "corner {corner}: {u:?}");
+            assert!(u.message.contains("is passed over at 4 levels from Z9.500 to Z7.000"), "{}", u.message);
+        }
+    }
+}
