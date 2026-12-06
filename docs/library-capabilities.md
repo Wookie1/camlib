@@ -165,6 +165,21 @@ solid, and reports in the mesh's `source`:
 - Refusals name the face (`face 12 (BSPLINE, 48.300 mm2): ...`): a surface
   with no bound (a surface of revolution of a spline, an offset surface), a
   face no triangulation matches, or `max_facets` exceeded.
+- Memory (#556) is checked before it is spent, against what is available
+  (`CAMLIB_MEMORY_BUDGET_BYTES`, else the system's and the container's free
+  memory): the kernel's seed facets before they are read, then, from each
+  seed facet's own error bound, about how many facets the requested
+  `max_error_mm` needs (the next power of two above the bound over what the
+  face may spend: within 1.1x on the parts measured, quadrics over, splines
+  as low as 0.88x) and whether they fit, and while refining, each further
+  block beyond that estimate. A mesh that does not fit is refused with the
+  facet count, the memory and about the finest `max_error_mm` that fits,
+  instead of the process being killed part way. The kernel's own seed
+  triangulation (about 500 bytes a seed facet) is made before any of these
+  checks. Measured on 36 hemispherical bumps on an 80 x 80 mm plate at
+  `max_error_mm` 0.005 (922,260 facets, CPython 3.12, Linux): the export's
+  peak is 1,340 MB with 386 MB before it (it was 1,921 MB, the same facets),
+  so 0.002 mm (about 2.5 million facets) is refused in a 3 GB container.
 
 ## Stock simulation and checks
 

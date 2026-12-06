@@ -547,6 +547,133 @@ class _FaceMesh:
         self.owner[(m, b)] = self.owner[(b, c)] = self.owner[(c, m)] = other
         return k, other
 
+    def release(self):
+        """Drop the face's UV mesh once its facets are in the solid's result;
+        what the report reads (weld, clamped, reserve) is kept."""
+        self.uv = self.gid = self.triangles = self.depth = self.owner = self.trim = self.kept = None
+        self.adaptor = self.bounds = self.spline = self.local = None
+
+
+# What the export's peak memory rises by from the start of its refinement,
+# per facet of the result: measured on CPython 3.12 (x86-64 Linux, #556) with
+# 36 hemispherical bumps on an 80 x 80 mm plate at max_error_mm 0.005
+# (922,260 facets: 589 MB, 670 bytes a facet), rounded up. It covers the face
+# meshes, the solid's facet maps and the result; the caller's own copies of
+# the mesh are not in it.
+_BYTES_PER_FACET = 768
+# Reading the CAD kernel's seed triangulation into the face meshes, per seed
+# facet: measured as above at max_error_mm 0.002 (1,834,392 seed facets,
+# about 220 bytes each), rounded up.
+_BYTES_PER_SEED_FACET = 256
+# Facets made beyond the estimate are checked against the memory available
+# in blocks of an eighth of those made so far, and at least this many.
+_GUARD_FACETS = 1024
+
+
+def _seed_facets(faces):
+    """How many facets the CAD kernel's triangulation of `faces` has."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopLoc import TopLoc_Location
+
+    total = 0
+    for face in faces:
+        mesh = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
+        total += 0 if mesh is None else mesh.NbTriangles()
+    return total
+
+
+def _facet_estimate(meshes):
+    """About how many facets the refinement makes, and the seed facets'
+    error bounds over what their faces may spend (`_FacetRatios`): each seed
+    facet becomes the next power of two above its ratio (a facet bisected
+    twice halves its UV extents, and its bound with them)."""
+    ratios = _FacetRatios()
+    for mesh in meshes:
+        for k in range(len(mesh.triangles)):
+            ratios.add(mesh.error(k) / mesh.remaining)
+    return ratios.facets(1.0), ratios
+
+
+class _FacetRatios:
+    """Seed facets' error-bound ratios, binned by 1/64 of a power of two."""
+
+    def __init__(self):
+        self.bins = Counter()
+
+    def add(self, ratio):
+        self.bins[math.ceil(math.log2(ratio) * 64) if ratio > 1 else None] += 1
+
+    def facets(self, scale):
+        """Facets at `scale` times the allowance: the seed's facets (fewer
+        in proportion, from a coarser seed) or the power of two above each
+        ratio, whichever is more."""
+        total = 0.0
+        for b, n in self.bins.items():
+            split = 1 if b is None else 2 ** max(0, math.ceil(b / 64 - math.log2(scale)))
+            total += n * max(1 / scale, split)
+        return math.ceil(total)
+
+    def scale_fitting(self, facets):
+        """The least scale of the allowance at which no more than `facets`
+        facets are estimated (None: none up to 1e6)."""
+        low, high = 1.0, 1e6
+        if self.facets(high) > facets:
+            return None
+        for _ in range(60):
+            middle = (low * high) ** 0.5
+            if self.facets(middle) > facets:
+                low = middle
+            else:
+                high = middle
+        return high
+
+
+def _refuse_unless_memory_fits(facets, have, max_error_mm, fixed_error, more=False, seed=False, ratios=None):
+    """Refuse the export (ValueError) when `facets` facets need more memory
+    than is available now (`_resources.memory_budget`). `more`: the
+    refinement has `have` facets, more than it estimated, and the next block
+    must fit; `seed`: `facets` is the kernel's seed, still to be read."""
+    from ._resources import memory_budget
+
+    budget = memory_budget()
+    if seed:
+        need = (_BYTES_PER_FACET + _BYTES_PER_SEED_FACET) * facets
+    else:
+        need = _BYTES_PER_FACET * (facets - have if more else facets)
+    if budget is None or need <= budget:
+        return
+    gib = 2**30
+    if more:
+        raise ValueError(
+            f'CAD surface export at max_error_mm {max_error_mm:g} has made {have:,} facets, more than it '
+            f'estimated, and the next {facets - have:,} need about {need / gib:.2f} GiB of memory, but only '
+            f'{budget / gib:.2f} GiB is available; request a larger max_error_mm, or raise '
+            'CAMLIB_MEMORY_BUDGET_BYTES'
+        )
+    # The allowance scales with what max_error_mm leaves after the CAD
+    # tolerances and the numerical guard; without the seed's ratios (before
+    # it is read) facets are taken to fall in proportion to it.
+    scale = need / budget if ratios is None else ratios.scale_fitting(budget / _BYTES_PER_FACET)
+    fits = math.inf if scale is None else fixed_error + (max_error_mm - fixed_error) * scale
+    fits = math.ceil(fits * 1e4) / 1e4 if math.isfinite(fits) else fits
+    coarser = (
+        f'the finest error that fits is about max_error_mm {fits:g}'
+        if fits <= 0.1
+        else 'not even max_error_mm 0.1, the largest, fits: split the part'
+    )
+    if seed:
+        raise ValueError(
+            f"CAD surface export at max_error_mm {max_error_mm:g}: the CAD kernel's seed triangulation has "
+            f'{facets:,} facets, and reading and refining them needs at least {need / gib:.2f} GiB of memory, '
+            f'but only {budget / gib:.2f} GiB is available; {coarser}, or raise CAMLIB_MEMORY_BUDGET_BYTES'
+        )
+    raise ValueError(
+        f'CAD surface export at max_error_mm {max_error_mm:g} needs about {facets:,} facets (estimated from '
+        f"the {have:,} facets of the CAD kernel's seed triangulation and their error bounds) and about "
+        f'{need / gib:.2f} GiB of memory for them, but only {budget / gib:.2f} GiB is available; {coarser}, '
+        'or raise CAMLIB_MEMORY_BUDGET_BYTES'
+    )
+
 
 class _MesherMismatch(ValueError):
     """The kernel's triangulation of a face does not match the face's trims
@@ -1462,6 +1589,10 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             BRepMesh_IncrementalMesh(shape.wrapped, parameters)
         else:
             BRepMesh_IncrementalMesh(shape.wrapped, seed_deflection, False, 0.5, True)
+        # Every seed facet is read into Python and ends as at least one
+        # facet of the result: refused before reading when even that does
+        # not fit (#556).
+        _refuse_unless_memory_fits(_seed_facets(faces), 0, max_error_mm, fixed_error, seed=True)
         data, mismatch, problem = collect_faces()
         if mismatch:
             # At a tangent cusp the kernel's UV trim chords can cross regardless
@@ -1484,6 +1615,10 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             f'{problem}, at every triangulation tried (down to a deflection of {seed_deflection * step:.3g} mm, '
             'also with tightened tolerances); request a larger max_error_mm or repair the face'
         )
+    # The kernel's triangulation of this private copy has been read into
+    # `data` and is never read again: released before the refinement
+    # allocates its own facets (#556; about 350 bytes per seed facet).
+    BRepTools.Clean_s(shape.wrapped)
     # Conforming refinement of the whole solid (issue #241). The kernel's UV
     # mesh of a face is conforming, and the kernel discretises a CAD edge once
     # for all its faces. Bisecting each facet on its own, and evaluating a
@@ -1604,6 +1739,11 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             else:
                 mesh.weld = max(mesh.weld, math.dist(actual, points[mesh.gid[node]]))
 
+    # The seed's own rows are read no more but for each face's trim error
+    # and trim count: the rest (its UV nodes and facets, which the face
+    # meshes hold themselves) is released (#556).
+    data = [(None, None, None, None, row[4], row[5], None) for row in data]
+
     def check_weld(mesh):
         if mesh.weld > mesh.reserve:
             raise ValueError(
@@ -1614,6 +1754,17 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
 
     for mesh in meshes:
         check_weld(mesh)
+    # What the requested error asks for, before the refinement allocates it
+    # (#556): each seed facet's own error bound against what its face may
+    # spend. A bisection halves a facet's UV extent along one side, and two
+    # halve the bound, so a facet whose bound is n times the allowance
+    # becomes about n facets (the next power of two, an over-estimate). Where
+    # that much memory is not available, the export is refused here, saying
+    # what it needs, instead of being killed for memory part way.
+    estimate, ratios = _facet_estimate(meshes)
+    _refuse_unless_memory_fits(
+        estimate, sum(len(m.triangles) for m in meshes), max_error_mm, fixed_error, ratios=ratios
+    )
     pending = [(mesh, k) for mesh in meshes for k in range(len(mesh.triangles))]
     count = len(pending)
     steps = 0
@@ -1627,6 +1778,11 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
         steps += 1
         if steps % 1024 == 0:
             _check_cancel(cancel)
+            if count > estimate:
+                # More facets than estimated: each further block of them
+                # must still fit, or the export stops here, not the process.
+                block = max(_GUARD_FACETS, count // 8)
+                _refuse_unless_memory_fits(count + block, count, max_error_mm, fixed_error, more=True)
         mesh, k = pending.pop()
         if mesh.error(k) <= mesh.remaining:
             continue
@@ -1676,11 +1832,22 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             shared.setdefault((eid, min(tm, tb), max(tm, tb)), []).append((holder, m, b))
             pending.extend((holder, n) for n in holder.split(a, b, m, (holder, a, b) == asking))
             count += 1
+    # Refined: the maps only the refinement reads are released before the
+    # facets of the solid are assembled (#556).
+    for mesh in meshes:
+        mesh.owner = mesh.depth = mesh.trim = None
     # The facets of the solid, as triples of its vertices. `side` maps each
     # directed facet edge to its facet: adding a second facet with the same
     # directed edge is refused, so the result is checked, not assumed.
     facets = []
     side = {}
+    # A directed edge (a, b) is the key a * stride + b: an int, not a pair,
+    # for the three keys each facet adds (#556). No vertex is added from here
+    # on, so the stride holds.
+    stride = len(points)
+
+    def edge_key(a, b):
+        return a * stride + b
 
     def area2(a, b, c):
         ab = tuple(y - x for x, y in zip(points[a], points[b]))
@@ -1689,34 +1856,43 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
 
     def remove(k):
         a, b, c, _ = facets[k]
-        del side[(a, b)], side[(b, c)], side[(c, a)]
+        del side[edge_key(a, b)], side[edge_key(b, c)], side[edge_key(c, a)]
         facets[k] = None
 
     def add(a, b, c, face_index):
         """Add a facet; a facet and its mirror image enclose nothing and
         cancel. Returns the facet's index, or None when it cancelled."""
         for p, q, r in ((a, b, c), (b, c, a), (c, a, b)):
-            k = side.get((q, p))
-            if k is not None and r in facets[k][:3] and (r, q) in side and side[(r, q)] == k:
+            k = side.get(edge_key(q, p))
+            if k is not None and r in facets[k][:3] and side.get(edge_key(r, q)) == k:
                 remove(k)
                 return None
-        if (a, b) in side or (b, c) in side or (c, a) in side:
+        if edge_key(a, b) in side or edge_key(b, c) in side or edge_key(c, a) in side:
             raise ValueError(
                 f'CAD surface facets overlap along an edge at {points[a]} in face {face_index}: '
                 'the solid cannot be meshed watertight at the requested error'
             )
-        side[(a, b)] = side[(b, c)] = side[(c, a)] = len(facets)
+        side[edge_key(a, b)] = side[edge_key(b, c)] = side[edge_key(c, a)] = len(facets)
         facets.append((a, b, c, face_index))
         return len(facets) - 1
 
+    # Each face's largest interpolation bound, taken before the facets are
+    # assembled, so that the bounds' cache is released first (#556).
+    interiors = []
+    for mesh in meshes:
+        _check_cancel(cancel)
+        max_interior = 0.0
+        for k in range(len(mesh.triangles)):
+            max_interior = max(max_interior, mesh.error(k))
+        interiors.append(max_interior)
+        mesh.kept = None
     face_rows = []
     for index, (face, mesh, row) in enumerate(zip(faces, meshes, data)):
         _check_cancel(cancel)
         reversed_face = face.wrapped.Orientation() == TopAbs_REVERSED
         collapsed = 0
-        max_interior = 0.0
+        max_interior = interiors[index]
         for k, triangle in enumerate(mesh.triangles):
-            max_interior = max(max_interior, mesh.error(k))
             a, b, c = (mesh.gid[i] for i in triangle)
             if a == b or b == c or c == a:
                 # A facet on a pole (a degenerated edge is one point): it is
@@ -1756,7 +1932,7 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             collinear = max(collinear, math.dist(points[b], foot))
         else:
             collinear = max(collinear, math.dist(points[a], points[b]))
-        neighbour = side.get((a, c))
+        neighbour = side.get(edge_key(a, c))
         if neighbour is None:
             raise ValueError(
                 f'face {index} needs a facet below the numeric resolution (area {area2(a, b, c) / 2:g} mm2) '
@@ -1788,8 +1964,9 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
         if len(holders) == 1:
             holder, a, b = holders[0]
             free.add(frozenset((holder.gid[a], holder.gid[b])))
-    for a, b in side:
-        if (b, a) not in side and frozenset((a, b)) not in free:
+    for key in side:
+        a, b = divmod(key, stride)
+        if edge_key(b, a) not in side and frozenset((a, b)) not in free:
             raise ValueError(
                 f'CAD surface facets do not close along the edge {points[a]} - {points[b]}: '
                 'the solid cannot be meshed watertight at the requested error'
@@ -1817,6 +1994,12 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
             )
         )
     _check_cancel(cancel)
+    # Only the result is kept: everything else the export built is released
+    # before SurfaceMesh takes the facets (#556). The result's points are the
+    # solid's vertices themselves, shared by its facets.
+    facets = side = shared = keys = edges = free = None
+    for mesh in meshes:
+        mesh.release()
     return SurfaceMesh(
         result,
         max_error,

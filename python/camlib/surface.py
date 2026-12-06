@@ -27,6 +27,15 @@ class SurfaceMesh:
             raise ValueError("surface needs at least one triangle")
         frozen = []
         for triangle in triangles:
+            if (
+                type(triangle) is tuple
+                and len(triangle) == 3
+                and all(type(p) is tuple and len(p) == 3 for p in triangle)
+            ):
+                # Already frozen (as the CAD exporter makes them, its points
+                # shared between facets): kept as it is, not copied (#556).
+                frozen.append(triangle)
+                continue
             points = tuple(itertools.islice(iter(triangle), 4))
             if len(points) != 3:
                 raise ValueError("triangle needs exactly three points")
