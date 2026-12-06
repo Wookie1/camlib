@@ -2512,6 +2512,23 @@ planning time grow on drafted or curved parts; once the stepdown is fine
 enough that the wall scallop's gain is under the tolerance, no sub-levels are
 added and the cycle is unchanged.
 
+Foot levels (#552), ball end mills: a level whose ball comes within the
+contours' clearance (radius plus stock to leave, surface error and margin) of
+an upward flat face of the surface (a floor, a plateau) has the face in its
+region, so it runs round the face's outline and not round the walls standing
+on it. Each flat face in `top_z_mm` .. `bottom_z_mm` that has part above it
+therefore gets a main level with the ball on the face by that clearance plus
+the half diagonal of the contour grid's finest cell and two 16-tolerance
+guards (together under `contour_error_mm`), the least height at which every
+grid cell over the face is left out: it follows the walls' feet,
+the ball touching wall and face, and the sub-levels above it keep the
+scallop bound down to the face. A `bottom_z_mm` on a face (at or above it,
+below that height) is raised to it, since there the bottom level would only
+trace the face's outline. The report's `foot_levels` counts them and
+`last_level_z_mm` is the lowest level cut; a face is found as upward,
+exactly horizontal triangles (the same 1e-9 slope test as the sub-levels).
+Flat and bull-nose cutters are unchanged.
+
 Depth: when the remaining stock stands no higher above `bottom_z_mm` than the
 cutting length, every level is within the flutes. Where it stands higher (a
 part taller than the flutes, finished from roughed stock, e.g. a mesh stock

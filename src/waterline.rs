@@ -309,6 +309,17 @@ fn level_contact_angles(
         metallic::acos(low.clamp(-1., 1.)),
     ))
 }
+/// The quad tree's square (its side) and depth for a level's options: the
+/// finest cell is `span / 2^depth`, at most `(normal_error_mm - 2 guard) /
+/// sqrt(2)` wide.
+fn quad_grid(o: &ContourOptions) -> (f64, u32) {
+    let guard = 16. * o.tolerance_mm;
+    let span = (o.xy_max_mm[0] - o.xy_min_mm[0]).max(o.xy_max_mm[1] - o.xy_min_mm[1])
+        + 2. * (o.radius_mm + o.normal_error_mm + 4. * guard);
+    let target = (o.normal_error_mm - 2. * guard) / 2f64.sqrt();
+    let depth = (span / target).log2().ceil().max(0.) as u32;
+    (span, depth)
+}
 pub fn prepare_contours(
     surface: &PreparedSurface,
     o: ContourOptions,
@@ -365,10 +376,7 @@ pub fn prepare_contours_with(
     if o.method == ContourMethod::Support {
         return support::prepare(surface, o, cancel);
     }
-    let span = (o.xy_max_mm[0] - o.xy_min_mm[0]).max(o.xy_max_mm[1] - o.xy_min_mm[1])
-        + 2. * (o.radius_mm + o.normal_error_mm + 4. * guard);
-    let target = (o.normal_error_mm - 2. * guard) / 2f64.sqrt();
-    let depth = (span / target).log2().ceil().max(0.) as u32;
+    let (span, depth) = quad_grid(&o);
     if depth > 24 {
         // Grid coordinates are u32 and the finest cell must stay well above
         // f64 resolution: an invariant, not a work budget.
@@ -739,6 +747,12 @@ pub struct WaterlineReport {
     /// something. Skipped when none did.
     #[serde(skip_serializing_if = "is_zero")]
     pub scallop_levels: usize,
+    /// Ball end mills (#552): main levels added (or a bottom level raised)
+    /// at the foot of the walls standing on an upward flat face, the ball
+    /// on the face by the contours' clearance plus `contour_error_mm`.
+    /// Absent when none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub foot_levels: usize,
     /// Ball end mills: the scallop bound the in-between levels keep: the
     /// scallop of a vertical wall at this stepdown, `R -
     /// sqrt(R^2 - stepdown_mm^2/4)` (R the ball radius; the radius itself
@@ -883,6 +897,36 @@ pub struct WaterlinePlan {
     /// Ball end mills (#46): every level's pieces grouped into stacks, and
     /// the moves of the piece being cut. Built on the first motion.
     emission: Option<Emission>,
+}
+/// The heights of the surface's upward flat faces (#552): every
+/// upward-facing triangle exactly horizontal by the sub-level test's measure
+/// (the sine of its slope at most 1e-9), at its highest vertex; heights
+/// within `merge` of each other are one face, at the highest. Ascending.
+fn flat_heights(triangles: &[[[f64; 3]; 3]], merge: f64) -> Vec<f64> {
+    let mut heights: Vec<f64> = triangles
+        .iter()
+        .filter_map(|&[a, b, c]| {
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let len = n[0].hypot(n[1]).hypot(n[2]);
+            (len > 1e-12 && n[2] > 0. && n[0].hypot(n[1]) / len <= 1e-9)
+                .then(|| a[2].max(b[2]).max(c[2]))
+        })
+        .collect();
+    heights.sort_by(f64::total_cmp);
+    let mut out: Vec<f64> = vec![];
+    for h in heights {
+        match out.last_mut() {
+            Some(last) if h - *last <= merge => *last = h,
+            _ => out.push(h),
+        }
+    }
+    out
 }
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -1747,7 +1791,7 @@ impl WaterlinePlan {
         )?;
         let levels = ((op.top_z_mm - op.bottom_z_mm) / op.stepdown_mm).ceil() as usize + 1;
         // Main level tip heights, highest first: today's levels, unchanged.
-        let main_z: Vec<f64> = (0..levels)
+        let mut main_z: Vec<f64> = (0..levels)
             .map(|i| {
                 if i + 1 == levels {
                     op.bottom_z_mm
@@ -1756,6 +1800,70 @@ impl WaterlinePlan {
                 }
             })
             .collect();
+        // Foot levels (#552), ball end mills: a level whose ball would come
+        // within `inflated` of an upward flat face (a floor, a plateau) has
+        // that face in its contour region, so it runs round the face's
+        // outline and none of the walls standing on the face. The walls'
+        // feet then get no level of their own, and the band from the face
+        // up to the next level's contact is left with more than the
+        // scallop bound (0.42 mm on a 45-degree cone with a 6 mm ball,
+        // stepdown 1.5). Each flat face in range gets a level whose ball
+        // sits on it with the clearance the contours keep (stock to leave,
+        // surface error, margin) plus the finest grid cell's half diagonal
+        // and two guards, so the face is out of the level's region (below)
+        // and the level follows the
+        // walls' feet, the ball touching wall and face as a finishing
+        // waterline's lowest pass does. A requested bottom on the face (at
+        // or above it and below that height) is raised to it: there the
+        // bottom level would only trace the face's outline, the top edge
+        // of walls below `bottom_z_mm`. Every level stays planned and
+        // certified like any other.
+        let mut foot_levels = 0usize;
+        if matches!(cutter.shape, CutterShape::Ball) {
+            // A face is out of a level's region where every finest cell of
+            // the quad tree over it is skipped: its distance from the ball
+            // centre exceeds `inflated` by more than the cell's half
+            // diagonal and the guard (`prepare_contours_with`). The exact
+            // support method slices at `inflated` itself, inside that.
+            let options = ContourOptions {
+                method: op.contour_method,
+                center_z_mm: 0.,
+                radius_mm: inflated,
+                protected_radius_mm: protected,
+                normal_error_mm: op.contour_error_mm,
+                tolerance_mm: op.tolerance_mm,
+                xy_min_mm: [spec.min_mm[0], spec.min_mm[1]],
+                xy_max_mm: [spec.max_mm[0], spec.max_mm[1]],
+                simplify: op.simplify,
+            };
+            let (span, depth) = quad_grid(&options);
+            let half_diagonal = span / 2f64.powi(depth.min(24) as i32) / 2f64.sqrt();
+            let lift = inflated - radius + half_diagonal + 2. * guard;
+            // A face with nothing of the part higher has no wall on it.
+            let highest = op
+                .surface
+                .triangles
+                .iter()
+                .flatten()
+                .map(|p| p[2])
+                .fold(f64::NEG_INFINITY, f64::max);
+            for h in flat_heights(&op.surface.triangles, guard) {
+                let foot = h + lift;
+                let last = main_z.len() - 1;
+                if foot > op.top_z_mm || foot < main_z[last] - guard || highest <= foot {
+                    continue;
+                }
+                if main_z[last] >= h - guard && main_z[last] < foot {
+                    main_z[last] = foot;
+                    foot_levels += 1;
+                } else if !main_z.iter().any(|&z| (z - foot).abs() <= guard) {
+                    main_z.push(foot);
+                    foot_levels += 1;
+                }
+            }
+            main_z.sort_by(|a, b| b.total_cmp(a));
+        }
+        let levels = main_z.len();
         let mut schedule: Vec<LevelSlot> = (0..levels)
             .map(|i| LevelSlot {
                 z: main_z[i],
@@ -1925,6 +2033,7 @@ impl WaterlinePlan {
             levels_completed: 0,
             empty_levels: 0,
             scallop_levels: 0,
+            foot_levels,
             scallop_mm,
             scallop_from_deg,
             moved_entries: 0,

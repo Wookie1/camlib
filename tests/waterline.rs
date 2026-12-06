@@ -2626,3 +2626,127 @@ fn a_tiny_ramp_descent_streams_finite_moves() {
     assert!(plan.report().helical_entries >= 1, "entered on a ramp");
     assert_ramps_within(&moves, 3.);
 }
+
+// A level at the foot of the walls standing on a flat face (#552).
+
+/// A 45-degree cone (foot radius 6 at z 4, flat top of radius 1 at z 9)
+/// centred (12, 8) on a flat base at z 4 covering the 24 x 16 stock,
+/// triangulated on a 0.25 mm XY grid.
+fn cone_on_a_base() -> SurfaceMesh {
+    let z = |x: f64, y: f64| (10. - (x - 12.).hypot(y - 8.)).clamp(4., 9.);
+    let mut triangles = vec![];
+    for i in 0..96 {
+        for j in 0..64 {
+            let p = |a: usize, b: usize| {
+                let (x, y) = (a as f64 * 0.25, b as f64 * 0.25);
+                [x, y, z(x, y)]
+            };
+            triangles.push([p(i, j), p(i + 1, j), p(i + 1, j + 1)]);
+            triangles.push([p(i, j), p(i + 1, j + 1), p(i, j + 1)]);
+        }
+    }
+    mesh(triangles)
+}
+#[test]
+fn a_bottom_level_on_the_floor_finishes_the_walls_feet_within_the_scallop_bound() {
+    use camlib::{motion::MoveKind, stock::Stock, waterline::WaterlinePlan};
+    // bottom_z_mm at the base's height: the level there had the base in its
+    // region and ran round the stock's outline, leaving the cone's foot to
+    // the level above (0.8 mm here, measured below, against a claimed
+    // scallop of 0.16).
+    let m = fixture();
+    let cancel = AtomicBool::new(false);
+    let mut op = operation(&m);
+    op.surface = cone_on_a_base();
+    op.stepdown_mm = 1.5;
+    op.top_z_mm = 8.5;
+    op.bottom_z_mm = 4.;
+    let mut plan = WaterlinePlan::prepare(
+        op.clone(),
+        &m.tools[0],
+        m.stock.height().unwrap(),
+        m.initial_position_mm,
+        1,
+        &cancel,
+    )
+    .unwrap();
+    let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+    let tool = m.tools[0].prepare().unwrap();
+    // Ball-centre points of every cut, densified every 0.05 mm, and the
+    // lowest cut's tip height.
+    let mut centres: Vec<[f64; 3]> = vec![];
+    let mut lowest = f64::INFINITY;
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+        let d = stock
+            .preview_sweep(&tool, &motion, 1., m.sweep, &cancel)
+            .unwrap();
+        stock.apply_delta(&d).unwrap();
+        if motion.kind == MoveKind::Cut {
+            let (a, b) = (motion.curve.start(), motion.curve.end());
+            lowest = lowest.min(a[2]).min(b[2]);
+            let len = ((b[0] - a[0]).hypot(b[1] - a[1])).hypot(b[2] - a[2]);
+            let n = (len / 0.05).ceil().max(1.) as usize;
+            for k in 0..=n {
+                let t = k as f64 / n as f64;
+                let p: [f64; 3] = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+                centres.push([p[0], p[1], p[2] + 2.]);
+            }
+        }
+    }
+    plan.finish_report(&cancel).unwrap();
+    let report = plan.report();
+    // The foot level: the ball on the base by more than the contours'
+    // clearance (stock to leave, surface error, margin), and by no more
+    // than that and the contour error.
+    let clearance = op.stock_to_leave_mm + op.safety_margin_mm;
+    let foot = report.last_level_z_mm.unwrap();
+    assert_eq!(report.foot_levels, 1);
+    assert!(
+        foot > 4. + clearance && foot <= 4. + clearance + op.contour_error_mm,
+        "{foot}"
+    );
+    assert_eq!(lowest, foot);
+    let lift = foot - 4.;
+    // No cut runs round the base's outline: every cut centre is within the
+    // cone's foot radius plus the ball's reach of its axis.
+    for c in &centres {
+        assert!((c[0] - 12.).hypot(c[1] - 8.) < 6. + 2. + 0.1, "{c:?}");
+    }
+    // INDEPENDENT measure (no planner angles), as on the spherical cap:
+    // analytic cone points against the ball centres, everywhere the ball
+    // resting at or above the foot level touches the cone.
+    let scallop_mm = report.scallop_mm.unwrap();
+    let bound =
+        scallop_mm + op.contour_error_mm + op.safety_margin_mm + op.stock_to_leave_mm + 0.02;
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let mut worst = (f64::NEG_INFINITY, [0f64; 3]);
+    let mut checked = 0;
+    for zi in 0..400 {
+        let pz = 4. + zi as f64 * 0.0125;
+        // The ball touching the cone at pz has its tip at pz + R cos 45 - R.
+        let tip = pz + 2. * c - 2.;
+        if !(tip >= 4. + lift && tip <= 8.5 - 0.2) {
+            continue;
+        }
+        for az in 0..90 {
+            let a = (az as f64 * 4.).to_radians();
+            let r = 10. - pz;
+            let p = [12. + r * a.cos(), 8. + r * a.sin(), pz];
+            checked += 1;
+            let e = centres
+                .iter()
+                .map(|q| ((p[0] - q[0]).hypot(p[1] - q[1])).hypot(p[2] - q[2]) - 2.)
+                .fold(f64::INFINITY, f64::min);
+            if e > worst.0 {
+                worst = (e, p);
+            }
+        }
+    }
+    assert!(checked > 1000, "{checked}");
+    assert!(
+        worst.0 <= bound,
+        "scallop bound {bound} exceeded: {} at {:?}",
+        worst.0,
+        worst.1
+    );
+}
