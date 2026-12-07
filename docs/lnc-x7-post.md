@@ -98,8 +98,10 @@ on P), and only one spindle start may wait at the top.
 camlib applies the tool change, M6 and the length offset as one event before
 the spindle event. So the decoder applies the `S M03` written at the top (with
 the machine's declared spindle codes) at the wait that must directly follow
-the `G43` block, written as exactly `G04 P3000`. The moves in between are the
-unmodelled moves at machine Z0 and the descent to the table pose.
+the `G43` block, written as exactly `G04 P3000`. Once the spindle starts at
+machine Z0, the next three executable blocks must be the X/Y rapid over the
+declared tool position, the G43 descent to the approach height, and that wait.
+An intervening retract, optional stop, or premature wait refuses export.
 
 ## Pecking
 

@@ -423,17 +423,19 @@ class X7Post(LNCMillPost):
 
 
 _TOP_XY = re.compile(r'G0 X(-?[0-9.]+) Y(-?[0-9.]+)')
+_APPLY_LENGTH = re.compile(r'G0 G43 Z(-?[0-9]+\.[0-9]*) H([0-9]+)')
 _LONG_CODE = re.compile(r'\b([GM])0([0-9])\b(?!\.)')
 _HEADER = 'G90 G94 G17 G49 G40 G80'
 
 
 class X7Decoder(LNCMillDecoder):
-    version = 'x7-shop-2'
+    version = 'x7-shop-3'
 
     def __init__(self, machine, program):
         super().__init__(machine, program)
         self.at_top = False
         self.top_xy = None
+        self.early_spindle = None
         self.homed = False
         self.changed = False
         self.motion = None  # the motion code in effect for blocks that leave it out
@@ -469,6 +471,21 @@ class X7Decoder(LNCMillDecoder):
         if not body.startswith('('):
             # A comment at the end of a block (the tool name after M06).
             body = re.sub(r'\s*\([^()]*\)$', '', body)
+        if not self.end_seen and re.fullmatch(r'\([^()]*\)', body):
+            return []
+        top_xy = _TOP_XY.fullmatch(body)
+        apply_length = _APPLY_LENGTH.fullmatch(body)
+        if self.early_spindle is not None:
+            # The controller is already spinning. Only these three blocks,
+            # in order, reach the planned spindle event at the approach pose.
+            if self.length is not None:
+                if body != f'G4 P{SPINDLE_WAIT_MS}':
+                    raise ValueError('tool approach requires the spindle wait immediately after G43')
+            elif self.top_xy is None:
+                if not top_xy:
+                    raise ValueError('tool approach requires the X/Y rapid immediately after spindle start')
+            elif not apply_length:
+                raise ValueError('tool approach requires the G43 descent immediately after the X/Y rapid')
         if body == '%':
             if self.end_seen:
                 if getattr(self, 'closed', False):
@@ -477,8 +494,6 @@ class X7Decoder(LNCMillDecoder):
             return []
         if self.end_seen:
             raise ValueError('only % may follow M30')
-        if re.fullmatch(r'\([^()]*\)', body):
-            return []
         if '(' in body or ')' in body or ';' in body or '%' in body:
             raise ValueError('unsupported LNC comment or block syntax')
         if not re.fullmatch(r'O[0-9]{1,4}', body):
@@ -512,8 +527,7 @@ class X7Decoder(LNCMillDecoder):
             self.feed = None
             z = round(self.position[2] + self.active.gauge_length_mm, 3)
             return super().read_line(f'G1 G49 Z{z:.3f} F{LENGTH_BLOCK_FEED}.', context)
-        m = re.fullmatch(r'G0 G43 Z(-?[0-9]+\.[0-9]*) H([0-9]+)', body)
-        if m:
+        if apply_length:
             # The rapid down to the approach height that applies the tool
             # length. It must start over the tool table pose, at the top.
             if not self.changed or self.top_xy is None:
@@ -525,14 +539,15 @@ class X7Decoder(LNCMillDecoder):
             self.top_xy = None
             self.motion = None
             self.feed = None
-            return super().read_line(f'G1 G43 H{m.group(2)} Z{m.group(1)} F{LENGTH_BLOCK_FEED}.', context)
-        if _TOP_XY.fullmatch(body) and self.changed and self.at_top and self.length is None:
+            return super().read_line(
+                f'G1 G43 H{apply_length.group(2)} Z{apply_length.group(1)} F{LENGTH_BLOCK_FEED}.', context
+            )
+        if top_xy and self.changed and self.at_top and self.length is None:
             # The move over the new tool's start, at machine Z0 after M6. Any
             # other G00 X Y is an ordinary rapid for the motion decoder.
             if self.top_xy is not None:
                 raise ValueError('one X/Y move at machine Z0 after M6')
-            m = _TOP_XY.fullmatch(body)
-            self.top_xy = (float(m.group(1)), float(m.group(2)))
+            self.top_xy = (float(top_xy.group(1)), float(top_xy.group(2)))
             return []
         if body == 'G28 G91 X0. Y0.':
             if not self.at_top or self.length is not None:
@@ -551,16 +566,12 @@ class X7Decoder(LNCMillDecoder):
         if m and self.changed and self.at_top and self.length is None:
             # The spindle start right after M6, at the top: it takes effect
             # in the plan with the G04 wait that follows the G43 block.
-            if getattr(self, 'early_spindle', None):
-                raise ValueError('one spindle start at the top after M6')
             self.early_spindle = body
             return []
         m = re.fullmatch(r'G4 P([0-9]+)', body)
         if m and int(m.group(1)) != SPINDLE_WAIT_MS:
             raise ValueError(f'the spindle wait is G04 P{SPINDLE_WAIT_MS} (3 s, p.9)')
-        if getattr(self, 'early_spindle', None) and self.length is not None and not m:
-            raise ValueError('the spindle wait G04 P must follow the G43 block after a spindle start at the top')
-        if m and getattr(self, 'early_spindle', None):
+        if m and self.early_spindle is not None:
             early, self.early_spindle = self.early_spindle, None
             return super().read_line(early, context)
         if m:

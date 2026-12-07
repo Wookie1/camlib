@@ -9,13 +9,13 @@ import unittest
 
 import camlib
 from camlib.motion import WorkFrame
-from camlib.post import ToolSetting
+from camlib.post import LoweringOptions, ToolSetting
 from test_drill_cycles import tools
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'examples'))
 try:
-    from lnc_x7_post import X7Decoder, define_x7_machine, post_x7
+    from lnc_x7_post import X7Decoder, X7Post, define_x7_machine, post_x7
 finally:
     sys.path.pop(0)
 
@@ -217,6 +217,36 @@ class X7PostTest(unittest.TestCase):
                 self.assertNotEqual(broken, text)
                 with self.assertRaises(ValueError):
                     read(self.machine, self.job, broken)
+
+    def test_export_refuses_interrupted_tool_approach(self):
+        for after, extra in (
+            ('S6000 M03', 'M01'),
+            ('G00 X8. Y8.', 'G04 P3000'),
+            ('G00 G43 Z22. H1', 'G53 G00 Z0.'),
+        ):
+            with self.subTest(after=after, extra=extra), tempfile.TemporaryDirectory() as directory:
+
+                class InterruptedApproach(X7Post):
+                    tool_spindles = ((6000, 'cw'), (800, 'cw'))
+
+                    def emit(self, *words):
+                        super().emit(*words)
+                        if self._lines[-1] == after:
+                            super().emit(extra)
+
+                path = Path(directory) / 'X7.NC'
+                path.write_text('existing program\n')
+                with self.assertRaisesRegex(camlib.SimulationError, 'tool approach'):
+                    self.job.post_nc(
+                        'top',
+                        machine=self.machine,
+                        path=path,
+                        accept=ACCEPT,
+                        post=InterruptedApproach,
+                        decoder=X7Decoder,
+                        lowering=LoweringOptions(native_arcs=True),
+                    )
+                self.assertEqual(path.read_text(), 'existing program\n')
 
     def test_declared_spindle_codes(self):
         codes = dict(OEM, spindle_cw='M13', spindle_ccw='M14')
