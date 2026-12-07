@@ -204,6 +204,14 @@ class X7PostTest(unittest.TestCase):
             ('spindle wait P0', text.replace('G04 P3000', 'G04 P0', 1)),
             ('spindle wait shortened', text.replace('G04 P3000', 'G04 P1000', 1)),
             ('tool change away from machine Z0', text.replace('G53 G00 Z0.\nG49\n', 'G49\n', 1)),
+            # A second start at the top would hide the first from the checks.
+            ('second spindle start at the top', text.replace('S6000 M03\n', 'S99999 M04\nS6000 M03\n', 1)),
+            # The reference's word checks apply to the blocks read here too.
+            ('X/Y at the top without decimal points', text.replace(xy, xy.replace('.', ''), 1)),
+            ('G43 Z without a decimal point', text.replace(f'Z{APPROACH_Z:g}. H1', f'Z{APPROACH_Z:g} H1', 1)),
+            ('tool number with another M code', text.replace('T2 M06', 'T2 M08', 1)),
+            ('spindle wait with a decimal point', text.replace('G04 P3000', 'G04 P3000.', 1)),
+            ('block after M30', text.replace('M30\n', 'M30\nG00 Z30.\n', 1)),
         ):
             with self.subTest(name):
                 self.assertNotEqual(broken, text)

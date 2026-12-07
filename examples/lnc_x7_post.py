@@ -439,18 +439,53 @@ class X7Decoder(LNCMillDecoder):
         self.motion = None  # the motion code in effect for blocks that leave it out
         self.feed = None  # the F word in effect for feed moves that leave it out
 
+    @staticmethod
+    def _check_words(body):
+        """The reference decoder's word checks, for the blocks this decoder
+        reads itself: only whole LNC words, no duplicates, a decimal point and
+        at most 0.001 mm on dimensional words (p.18), whole milliseconds on P
+        (p.9), whole numbers on S, T, H and M."""
+        compact = re.sub(r'\s+', '', body)
+        pieces = lnc._WORD.findall(compact)
+        if ''.join(a + b for a, b in pieces) != compact:
+            raise ValueError('unsupported LNC words')
+        letters = [w for w, _ in pieces if w != 'G']
+        if len(set(letters)) != len(letters):
+            raise ValueError('duplicate LNC words')
+        for word, text in pieces:
+            if word in 'XYZIJKFRQ':
+                if '.' not in text or len(text.partition('.')[2]) > 3 or abs(float(text)) >= 1e5:
+                    raise ValueError('LNC dimensional words need a decimal point, at most 0.001 mm resolution')
+            elif word == 'P':
+                if '.' in text or not 1 <= float(text) <= 99999999:
+                    raise ValueError('P is whole milliseconds without a decimal point, 1..99999999 (p.9)')
+            elif word in 'STHM' and ('.' in text or text.startswith(('-', '+'))):
+                raise ValueError(f'{word} is a whole number without a sign or decimal point')
+
     def read_line(self, line, context=None):
+        if len(line) > 1024 or not line.isascii() or any(ord(c) < 32 and c != '\t' or ord(c) == 127 for c in line):
+            raise ValueError('invalid LNC physical block')
         body = _LONG_CODE.sub(r'\1\2', line.strip().upper())
         if not body.startswith('('):
             # A comment at the end of a block (the tool name after M06).
             body = re.sub(r'\s*\([^()]*\)$', '', body)
         if body == '%':
+            if self.end_seen:
+                if getattr(self, 'closed', False):
+                    raise ValueError('one % after M30')
+                self.closed = True
             return []
+        if self.end_seen:
+            raise ValueError('only % may follow M30')
+        if re.fullmatch(r'\([^()]*\)', body):
+            return []
+        if '(' in body or ')' in body or ';' in body or '%' in body:
+            raise ValueError('unsupported LNC comment or block syntax')
+        if not re.fullmatch(r'O[0-9]{1,4}', body):
+            self._check_words(body)
         if self.homed and body not in ('G90', 'M30'):
             raise ValueError('only G90 and M30 may follow G28')
         if re.fullmatch(r'O[0-9]{1,4}', body):
-            return []
-        if re.fullmatch(r'\([^()]*\)', body):
             return []
         if body == _HEADER:
             # The shop's one-block start modes, read one code at a time.
@@ -516,6 +551,8 @@ class X7Decoder(LNCMillDecoder):
         if m and self.changed and self.at_top and self.length is None:
             # The spindle start right after M6, at the top: it takes effect
             # in the plan with the G04 wait that follows the G43 block.
+            if getattr(self, 'early_spindle', None):
+                raise ValueError('one spindle start at the top after M6')
             self.early_spindle = body
             return []
         m = re.fullmatch(r'G4 P([0-9]+)', body)
@@ -532,6 +569,8 @@ class X7Decoder(LNCMillDecoder):
             return []
         m = re.fullmatch(r'(T[0-9]+) (M[0-9]+)', body)
         if m:
+            if m.group(2) != d.code('tool_change'):
+                raise ValueError(f'a tool number on a line is written with {d.code("tool_change")} only')
             if not self.at_top:
                 raise ValueError('change tools only at machine Z0 (after G53 G00 Z0.)')
             self.changed = True

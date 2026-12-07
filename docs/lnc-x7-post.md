@@ -91,7 +91,9 @@ second, final program is written to `path`. `accept` is passed to
 The decoder accepts the blocks at machine Z0 (`G53 G00 Z0.`, the X/Y move, `G28`)
 only there, with the spindle and coolant stopped where the reference requires
 it, and checks the X/Y move ends at the new tool's table pose. Any other
-`G00 X Y` is an ordinary rapid for the motion decoder.
+`G00 X Y` is an ordinary rapid for the motion decoder. The blocks this decoder reads itself get the reference decoder's word checks
+(decimal points and at most 0.001 mm on dimensional words, whole milliseconds
+on P), and only one spindle start may wait at the top.
 
 camlib applies the tool change, M6 and the length offset as one event before
 the spindle event. So the decoder applies the `S M03` written at the top (with
