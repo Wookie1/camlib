@@ -843,11 +843,11 @@ fn ear_clip(poly: &[Point]) -> Option<Vec<[Point; 3]>> {
     if poly.len() < 3 {
         return Some(out);
     }
-    let area: f64 = (0..poly.len())
-        .map(|i| {
-            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-            a[0] * b[1] - a[1] * b[0]
-        })
+    // Sum signed triangle areas about a polygon vertex. Products of world
+    // coordinates lose the area of small cells far from the origin.
+    let area: f64 = poly[1..]
+        .windows(2)
+        .map(|edge| cross2(poly[0], edge[0], edge[1]))
         .sum();
     if area <= 0. {
         return None;

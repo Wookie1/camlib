@@ -212,6 +212,42 @@ fn fiber_contours_classify_few_cells_and_keep_the_rectangle_oracle() {
     }
 }
 #[test]
+fn translated_fiber_cells_keep_their_resolution_and_clearance() {
+    let cancel = AtomicBool::new(false);
+    for offset in [0., 900_000.] {
+        let point = |x, y| [offset + x, offset + y, 8.];
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            surface_error_mm: 0.,
+            source: serde_json::Value::Null,
+            triangles: vec![
+                [point(8., 6.), point(16., 6.), point(16., 10.)],
+                [point(8., 6.), point(16., 10.), point(8., 10.)],
+            ].into(),
+        };
+        let mut o = options(7., true);
+        o.xy_min_mm = [offset, offset];
+        o.xy_max_mm = [offset + 24., offset + 16.];
+        o.tolerance_mm = 1e-6;
+        o.normal_error_mm = 0.001;
+        let surface = mesh.prepare(0., o.tolerance_mm, &cancel).unwrap();
+        let contour = prepare_contours(&surface, o, &cancel).unwrap();
+        // This rectangle can be certified at a tenth of a millimetre.
+        // A translation alone must not send it to the finest grid.
+        assert!(contour.report.finest_cell_mm >= 0.1, "offset {offset}: {:?}", contour.report);
+        assert_eq!(contour.loops.len(), 1);
+        let ring = &contour.loops[0];
+        let local = |p: [f64; 2]| [p[0] - offset, p[1] - offset];
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()) {
+            let (low, high) = rectangular_distance_range(local(*a), local(*b), o.center_z_mm);
+            assert!(low >= o.protected_radius_mm - 1e-8);
+            assert!(high <= o.radius_mm + contour.report.max_normal_excess_mm + 1e-8);
+        }
+        assert!(contour.report.max_normal_excess_mm <= o.normal_error_mm);
+    }
+}
+#[test]
 fn islands_inside_one_fiber_cell_are_each_found() {
     // Two pins 0.35 mm apart, in one coarse cell (0.44 mm here): each is a
     // loop about 0.13 mm across at this level, and the crossings sit half
