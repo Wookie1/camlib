@@ -9,7 +9,7 @@ docs/lnc-x7-post.md.
 - A tool list: one comment per tool with its number, diameter, corner radius,
   point angle, lowest Z and type. The lowest Z, the operation names and each
   tool's spindle start come from a first posting (post_x7 posts twice).
-- Start: G90 G94 G17 G49 G40 G80, G21, M05, M09. No G52 or G61 (x7_dialect).
+- Start: G90 G94 G17 G49 G40 G80, G21, G61 (exact stop), M05, M09. No G52 (x7_dialect).
 - Each tool: G53 G00 Z0 (machine Z0, p.50), G49, the operation name, M01 from
   the second tool on, "T M06 (tool name)", S M03 at the top, G00 X Y over the
   operation's start, G00 G43 Z H down to the approach height (p.38), then
@@ -33,7 +33,9 @@ offset as one event before the spindle event.
 
 import dataclasses
 import math
+from pathlib import Path
 import re
+import tempfile
 
 from camlib.postprocessor import Machine
 from camlib.post import LoweringOptions
@@ -57,10 +59,11 @@ def x7_dialect(
 ):
     """The LNC reference subset with G0 rapids.
 
-    G52 and G61 are not written at the start: G64 (continuous path) is the
-    control's startup mode (p.53) and a power-up/reset leaves no G52 local
-    system (p.48), so both are declared as fixed startup modes, as on the
-    shop's own programs."""
+    G52 is not written at the start: a power-up or reset leaves no G52 local
+    system (p.48), so it is a fixed startup mode, as on the shop's programs.
+    G61 (exact stop, p.53) is still written: under the default G64 the control
+    rounds corners by an amount the manual does not give, and camlib checks
+    every move as ending at its programmed point."""
     d = lnc._dialect(
         m_codes,
         arc_radius_tolerance_mm,
@@ -73,7 +76,7 @@ def x7_dialect(
     return dataclasses.replace(
         d,
         commands=d.with_commands(rapid='G0').commands,
-        fixed_modes=tuple(d.fixed_modes) + ('frame_reset', 'exact_stop'),
+        fixed_modes=tuple(d.fixed_modes) + ('frame_reset',),
     )
 
 
@@ -488,9 +491,11 @@ class X7Decoder(LNCMillDecoder):
             self.motion = None
             self.feed = None
             return super().read_line(f'G1 G43 H{m.group(2)} Z{m.group(1)} F{LENGTH_BLOCK_FEED}.', context)
-        if _TOP_XY.fullmatch(body):
-            if not self.at_top or not self.changed or self.length is not None:
-                raise ValueError('a level X/Y move without length offset only after M6 at machine Z0')
+        if _TOP_XY.fullmatch(body) and self.changed and self.at_top and self.length is None:
+            # The move over the new tool's start, at machine Z0 after M6. Any
+            # other G00 X Y is an ordinary rapid for the motion decoder.
+            if self.top_xy is not None:
+                raise ValueError('one X/Y move at machine Z0 after M6')
             m = _TOP_XY.fullmatch(body)
             self.top_xy = (float(m.group(1)), float(m.group(2)))
             return []
@@ -505,13 +510,17 @@ class X7Decoder(LNCMillDecoder):
             if self.rpm or self.coolant != 'off' or not self.at_top:
                 raise ValueError('M1 only at the top with spindle and coolant off')
             return []
-        m = re.fullmatch(r'S[0-9]+ M[34]', body)
+        d = self.machine.dialect
+        starts = '|'.join(re.escape(d.code(e)) for e in ('spindle_cw', 'spindle_ccw'))
+        m = re.fullmatch(rf'S[0-9]+ (?:{starts})', body)
         if m and self.changed and self.at_top and self.length is None:
             # The spindle start right after M6, at the top: it takes effect
             # in the plan with the G04 wait that follows the G43 block.
             self.early_spindle = body
             return []
         m = re.fullmatch(r'G4 P([0-9]+)', body)
+        if m and int(m.group(1)) != SPINDLE_WAIT_MS:
+            raise ValueError(f'the spindle wait is G04 P{SPINDLE_WAIT_MS} (3 s, p.9)')
         if getattr(self, 'early_spindle', None) and self.length is not None and not m:
             raise ValueError('the spindle wait G04 P must follow the G43 block after a spindle start at the top')
         if m and getattr(self, 'early_spindle', None):
@@ -574,24 +583,32 @@ def tool_zmin(nc_text):
     return zmin
 
 
-def post_x7(job, setup, *, machine, path, program_number=1001, accept=('unchecked_machine',)):
-    """Post twice: the first pass finds each tool's lowest Z for the header."""
+def post_x7(job, setup, *, machine, path, accept, program_number=1001):
+    """Post twice; only the second, final program is written to path.
+
+    The first pass, to a private temporary file, finds each tool's lowest Z
+    for the tool list, the operation each tool change starts and each tool's
+    spindle start. accept is passed to Job.post_nc unchanged: name every
+    finding you accept (for example {'unchecked_machine'}), or pass () to
+    accept none."""
     ops, spindles = [], []
     first = type(
         'X7PostFirst',
         (X7Post,),
         {'program_number': program_number, 'tool_zmin': {}, 'record_ops': ops, 'record_spindles': spindles},
     )
-    job.post_nc(
-        setup,
-        machine=machine,
-        path=path,
-        accept=set(accept),
-        post=first,
-        decoder=X7Decoder,
-        lowering=LoweringOptions(native_arcs=True),
-    )
-    zmin = tool_zmin(path.read_text())
+    with tempfile.TemporaryDirectory() as directory:
+        draft = Path(directory) / 'first-pass.nc'
+        job.post_nc(
+            setup,
+            machine=machine,
+            path=draft,
+            accept=set(accept),
+            post=first,
+            decoder=X7Decoder,
+            lowering=LoweringOptions(native_arcs=True),
+        )
+        zmin = tool_zmin(draft.read_text())
     final = type(
         'X7PostFinal',
         (X7Post,),

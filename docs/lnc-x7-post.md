@@ -22,6 +22,7 @@ O1001
 (T12 D=3.962 CR=0. - ZMIN=0.8 - TAP)
 G90 G94 G17 G49 G40 G80
 G21
+G61
 M05
 M09
 G54
@@ -49,7 +50,8 @@ M30
 | Block | Pages | Why |
 | --- | --- | --- |
 | `%`, `O1001` | 171 | Program number; the tool list follows as comments, with each tool's lowest Z |
-| `G90 G94 G17 G49 G40 G80`, `G21` | 1–3, 18 | Startup modes in one block. No `G52` or `G61`: G64 is the startup mode (p.53) and no G52 local system survives a reset (p.48), so both are fixed startup modes of this dialect |
+| `G90 G94 G17 G49 G40 G80`, `G21` | 1–3, 18 | Startup modes in one block. No `G52`: no G52 local system survives a reset (p.48), so it is a fixed startup mode of this dialect |
+| `G61` | 53 | Exact stop, as the reference post writes it. Under the default G64 the control rounds corners by an amount the manual does not give, and camlib checks every move as ending at its programmed point |
 | `G53 G00 Z0.` then `G49` | 50, 38 | Spindle to machine Z0 before each tool change and at the end. G53 also cancels the length offset; `G49` states it |
 | `M01` | 3 | Optional stop before every tool change after the first: the machine declares `optional_stop_enabled=True` |
 | `T M06 (name)` | | Tool change in one block, the tool's name as a comment |
@@ -76,15 +78,26 @@ M30
 - `M01` needs `optional_stop_enabled=True`; the rest is as for
   `lnc_mill_post.define_machine` (`m_codes`, parameter 50048, rigid tapping).
 
+## Posting
+
+`post_x7(job, setup, machine=..., path=..., accept=...)` posts twice. The first
+pass goes to a private temporary file and finds each tool's lowest Z, the
+operation each tool change starts and each tool's spindle start; only the
+second, final program is written to `path`. `accept` is passed to
+`Job.post_nc` unchanged and has no default: name the findings you accept.
+
 ## Decoding
 
 The decoder accepts the blocks at machine Z0 (`G53 G00 Z0.`, the X/Y move, `G28`)
 only there, with the spindle and coolant stopped where the reference requires
-it, and checks the X/Y move ends at the new tool's table pose. camlib applies
-the tool change, M6 and the length offset as one event before the spindle
-event, so the decoder applies the `S M03` written at the top at the `G04` wait
-that follows the `G43` block; the moves in between are the unmodelled moves at
-machine Z0 and the descent to the table pose.
+it, and checks the X/Y move ends at the new tool's table pose. Any other
+`G00 X Y` is an ordinary rapid for the motion decoder.
+
+camlib applies the tool change, M6 and the length offset as one event before
+the spindle event. So the decoder applies the `S M03` written at the top (with
+the machine's declared spindle codes) at the wait that must directly follow
+the `G43` block, written as exactly `G04 P3000`. The moves in between are the
+unmodelled moves at machine Z0 and the descent to the table pose.
 
 ## Pecking
 

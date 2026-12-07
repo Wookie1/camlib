@@ -10,7 +10,7 @@ import unittest
 import camlib
 from camlib.motion import WorkFrame
 from camlib.post import ToolSetting
-from test_drill_cycles import HOLES, tools
+from test_drill_cycles import tools
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'examples'))
@@ -33,6 +33,10 @@ SETTINGS = dict(
     max_tool_number=24,
 )
 APPROACH_Z = 22.0
+# The second hole is off the first one's X and Y: the move between them is a
+# level X/Y rapid inside the program.
+HOLES = ((8, 8), (20, 12))
+ACCEPT = {'unchecked_machine'}
 
 
 def job(tool_change=None):
@@ -126,7 +130,7 @@ class X7PostTest(unittest.TestCase):
         cls.job = job(camlib.ToolChangeTable.from_machine(cls.machine))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'X7.NC'
-            cls.program = post_x7(cls.job, 'top', machine=cls.machine, path=path)
+            cls.program = post_x7(cls.job, 'top', machine=cls.machine, path=path, accept=ACCEPT)
             cls.text = path.read_text()
         cls.lines = cls.text.splitlines()
 
@@ -142,8 +146,9 @@ class X7PostTest(unittest.TestCase):
             lines[2:4],
             ['(T1 D=5. CR=0. TAPER=118DEG - ZMIN=0.5 - DRILL)', '(T2 D=5.2 CR=0. - ZMIN=4. - FLAT END MILL)'],
         )
-        self.assertEqual(lines[4:6], ['G90 G94 G17 G49 G40 G80', 'G21'])
-        self.assertFalse(any(line.startswith(('G52', 'G61')) for line in lines))
+        # G61: corners exactly as checked (#20 review), no G52.
+        self.assertEqual(lines[4:7], ['G90 G94 G17 G49 G40 G80', 'G21', 'G61'])
+        self.assertFalse(any(line.startswith('G52') for line in lines))
         # Second tool: everything at machine Z0 before the spindle wait.
         i = lines.index('M01')
         self.assertEqual(
@@ -182,22 +187,70 @@ class X7PostTest(unittest.TestCase):
         self.assertGreater(len(pecks), 4)
         self.assertFalse(any(line.startswith(('G73', 'G83')) for line in self.lines))
 
+    def test_ordinary_xy_rapid_between_holes(self):
+        # After the first hole's feed retract, a level X/Y rapid inside the
+        # program: decoded as a motion, not as the move at machine Z0.
+        i = self.lines.index(f'G00 X{HOLES[1][0]:g}. Y{HOLES[1][1]:g}.')
+        self.assertEqual(self.lines[i - 1].split()[-1][0], 'F')
+        self.assertEqual(self.program.findings, ())
+
     def test_mutations_are_refused(self):
         text = self.text
         xy = next(line for line in self.lines if line.startswith('G00 X') and 'Z' not in line)
-        for broken in (
-            # No X/Y move at the top before G43.
-            text.replace(xy + '\n', '', 1),
-            # X/Y at the top somewhere other than the tool table pose.
-            text.replace(xy, 'G00 X1. Y1.', 1),
-            # The spindle wait missing: the spindle start never takes effect.
-            text.replace('G04 P3000\n', '', 1),
-            # Tool change away from machine Z0.
-            text.replace('G53 G00 Z0.\nG49\n', 'G49\n', 1),
+        for name, broken in (
+            ('no X/Y move at the top', text.replace(xy + '\n', '', 1)),
+            ('X/Y at the top off the table pose', text.replace(xy, 'G00 X1. Y1.', 1)),
+            ('spindle wait missing', text.replace('G04 P3000\n', '', 1)),
+            ('spindle wait P0', text.replace('G04 P3000', 'G04 P0', 1)),
+            ('spindle wait shortened', text.replace('G04 P3000', 'G04 P1000', 1)),
+            ('tool change away from machine Z0', text.replace('G53 G00 Z0.\nG49\n', 'G49\n', 1)),
         ):
-            with self.subTest(broken=broken[:0]):
+            with self.subTest(name):
+                self.assertNotEqual(broken, text)
                 with self.assertRaises(ValueError):
                     read(self.machine, self.job, broken)
+
+    def test_declared_spindle_codes(self):
+        codes = dict(OEM, spindle_cw='M13', spindle_ccw='M14')
+        m = machine(job(), m_codes=codes)
+        j = job(camlib.ToolChangeTable.from_machine(m))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'X7.NC'
+            program = post_x7(j, 'top', machine=m, path=path, accept=ACCEPT)
+            lines = path.read_text().splitlines()
+        self.assertEqual(program.findings, ())
+        self.assertIn('S800 M13', lines)
+        self.assertFalse(any(line.startswith('S') and line.endswith('M03') for line in lines))
+
+    def test_accept_is_explicit_and_only_the_final_program_is_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'X7.NC'
+            with self.assertRaises(TypeError):
+                post_x7(self.job, 'top', machine=self.machine, path=path)
+            # Nothing accepted: the unchecked machine is refused, and an
+            # existing program at the destination is left as it was.
+            path.write_text('OLD\n')
+            with self.assertRaises(Exception):
+                post_x7(self.job, 'top', machine=self.machine, path=path, accept=())
+            self.assertEqual(path.read_text(), 'OLD\n')
+
+            # The first pass goes elsewhere; only the final pass writes path,
+            # which may be given as a string.
+            written = []
+
+            class Recording:
+                def __init__(self, job):
+                    self.job = job
+
+                def post_nc(self, setup, **options):
+                    written.append(Path(options['path']))
+                    return self.job.post_nc(setup, **options)
+
+            post_x7(Recording(self.job), 'top', machine=self.machine, path=str(path), accept=ACCEPT)
+            self.assertEqual(len(written), 2)
+            self.assertNotEqual(written[0].parent, path.parent)
+            self.assertEqual(written[1], path)
+            self.assertEqual(path.read_text(), self.text)
 
     def test_configuration_refusals(self):
         for settings in (
