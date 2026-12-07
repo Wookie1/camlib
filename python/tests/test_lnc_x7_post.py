@@ -1,0 +1,217 @@
+"""LNC post in the X7 shop layout (examples/lnc_x7_post.py), #20 hardware runs."""
+
+from dataclasses import replace
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import camlib
+from camlib.motion import WorkFrame
+from camlib.post import ToolSetting
+from test_drill_cycles import HOLES, tools
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'examples'))
+try:
+    from lnc_x7_post import X7Decoder, define_x7_machine, post_x7
+finally:
+    sys.path.pop(0)
+
+OEM = dict(tool_change='M6', spindle_cw='M3', spindle_ccw='M4', spindle_off='M5', coolant_off='M9', flood='M8')
+SETTINGS = dict(
+    max_feed_mm_min=10000,
+    max_spindle_rpm=30000,
+    max_sweep_rad=math.pi,
+    tool_changes=True,
+    flood=True,
+    tool_change_position_mode='table',
+    rapid_mm_min=6000,
+    output_units='mm',
+    decimals=3,
+    max_tool_number=24,
+)
+APPROACH_Z = 22.0
+
+
+def job(tool_change=None):
+    """A drill (one plain hole, one chip-breaking pecked hole written as moves)
+    and a reamer (G85 cycle): two tool changes, explicit moves and a cycle."""
+    drill, _ = tools()
+    holder = (camlib.HolderSection(35, 60, 6, 6),)
+    reamer = camlib.ToolAssembly(
+        'ream52',
+        camlib.EndMill('r52', diameter=5.2, flute_length=20, overall_length=60, center_cutting=False),
+        35,
+        60,
+        holder,
+    )
+    common = dict(retract_feed_mm_min=6000, spindle_rpm=6000, coolant='flood', tool_number=1, length_register=1)
+    ops = (
+        camlib.Drilling('plain', drill, HOLES[:1], 0.5, 12, feed_mm_min=150, **common),
+        camlib.Drilling(
+            'pecked',
+            drill,
+            HOLES[1:],
+            0.5,
+            12,
+            peck_mm=2,
+            peck_mode='chip_break',
+            chip_break_lift_mm=1,
+            feed_mm_min=150,
+            **common,
+        ),
+        camlib.Reaming(
+            'ream',
+            reamer,
+            HOLES,
+            5,
+            4,
+            12,
+            retract_z_mm=11,
+            canned_cycle=True,
+            tool_number=2,
+            length_register=2,
+            feed_mm_min=100,
+            retract_feed_mm_min=100,
+            spindle_rpm=800,
+            coolant='flood',
+        ),
+    )
+    setup = camlib.Setup(
+        'top',
+        stock=camlib.StockSpec((0, 0, 0), (28, 16, 10), 0.1),
+        tools=(drill, reamer),
+        operations=tuple(camlib.OperationNode(op, sources=()) for op in ops),
+        initial_position_mm=(*HOLES[0], APPROACH_Z),
+        tool_change=tool_change,
+        verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+    )
+    return camlib.Job('x7', '1', (setup,))
+
+
+def machine(j, **settings):
+    header = j.compile().setup('top').program_header()
+    # Tip poses after M6 and G43: over each tool's first hole, at the approach height.
+    poses = ((*HOLES[0], APPROACH_Z), (*HOLES[0], APPROACH_Z))
+    table = tuple(
+        ToolSetting.for_tool(t, number=i, length_register=i, position_after_mm=pose)
+        for i, (t, pose) in enumerate(zip(header.tools, poses), 1)
+    )
+    values = dict(
+        m_codes=OEM,
+        arc_radius_tolerance_mm=0.002,
+        work_to_machine=WorkFrame(),
+        linear_xy_rapids=True,
+        dwell_max_s=1e5,
+        **SETTINGS,
+    )
+    values.update(settings)
+    return define_x7_machine('X7 test mill', table, **values)
+
+
+def read(m, j, text):
+    decoder = X7Decoder(m, j.compile().setup('top').program_header())
+    for line in text.splitlines():
+        # Canned cycle blocks carry their own moves: read without a move context.
+        cycle = line.startswith(('G73', 'G74', 'G76', 'G8'))
+        decoder.read_line(line, None if cycle else dict(id=1, operation='file', kind='cut'))
+
+
+class X7PostTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.machine = machine(job())
+        cls.job = job(camlib.ToolChangeTable.from_machine(cls.machine))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'X7.NC'
+            cls.program = post_x7(cls.job, 'top', machine=cls.machine, path=path)
+            cls.text = path.read_text()
+        cls.lines = cls.text.splitlines()
+
+    def test_checked_without_findings(self):
+        self.assertEqual(self.program.findings, ())
+        read(self.machine, self.job, self.text)
+
+    def test_program_layout(self):
+        lines = self.lines
+        self.assertEqual(lines[:2], ['%', 'O1001'])
+        self.assertEqual(lines[-6:], ['G53 G00 Z0.', 'G49', 'G28 G91 X0. Y0.', 'G90', 'M30', '%'])
+        self.assertEqual(
+            lines[2:4],
+            ['(T1 D=5. CR=0. TAPER=118DEG - ZMIN=0.5 - DRILL)', '(T2 D=5.2 CR=0. - ZMIN=4. - FLAT END MILL)'],
+        )
+        self.assertEqual(lines[4:6], ['G90 G94 G17 G49 G40 G80', 'G21'])
+        self.assertFalse(any(line.startswith(('G52', 'G61')) for line in lines))
+        # Second tool: everything at machine Z0 before the spindle wait.
+        i = lines.index('M01')
+        self.assertEqual(
+            lines[i - 3 : i + 7],
+            [
+                'G53 G00 Z0.',
+                'G49',
+                '(REAM)',
+                'M01',
+                'T2 M06 (R52)',
+                'S800 M03',
+                f'G00 X{HOLES[0][0]:g}. Y{HOLES[0][1]:g}.',
+                f'G00 G43 Z{APPROACH_Z:g}. H2',
+                'G04 P3000',
+                'M08',
+            ],
+        )
+        self.assertIn('G98', lines)
+        self.assertTrue(any(line.startswith('G85 ') for line in lines))
+
+    def test_rapids_are_level_or_vertical_and_words_modal(self):
+        current = None
+        for line in self.lines:
+            words = line.split()
+            if not words or line.startswith(('(', '%')) or 'G53' in words or 'G28' in words:
+                continue
+            if words[0] in ('G00', 'G01', 'G02', 'G03'):
+                current = words[0]
+            elif words[0].startswith(('G8', 'G7')):
+                current = None
+            axes = {w[0] for w in words if w[0] in 'XYZ'}
+            if current == 'G00' and 'G43' not in words:
+                self.assertFalse('Z' in axes and axes & {'X', 'Y'}, line)
+        # The pecks are written out: straight Z moves carrying only Z (and F).
+        pecks = [line for line in self.lines if line.startswith('Z')]
+        self.assertGreater(len(pecks), 4)
+        self.assertFalse(any(line.startswith(('G73', 'G83')) for line in self.lines))
+
+    def test_mutations_are_refused(self):
+        text = self.text
+        xy = next(line for line in self.lines if line.startswith('G00 X') and 'Z' not in line)
+        for broken in (
+            # No X/Y move at the top before G43.
+            text.replace(xy + '\n', '', 1),
+            # X/Y at the top somewhere other than the tool table pose.
+            text.replace(xy, 'G00 X1. Y1.', 1),
+            # The spindle wait missing: the spindle start never takes effect.
+            text.replace('G04 P3000\n', '', 1),
+            # Tool change away from machine Z0.
+            text.replace('G53 G00 Z0.\nG49\n', 'G49\n', 1),
+        ):
+            with self.subTest(broken=broken[:0]):
+                with self.assertRaises(ValueError):
+                    read(self.machine, self.job, broken)
+
+    def test_configuration_refusals(self):
+        for settings in (
+            dict(traverse_feed_mm_min=3000),
+            dict(optional_stop_enabled=False),
+            dict(linear_xy_rapids=False),
+        ):
+            with self.subTest(settings=settings):
+                with self.assertRaises((ValueError, TypeError)):
+                    machine(self.job, **settings)
+        m = self.machine
+        with self.assertRaisesRegex(ValueError, 'G0'):
+            replace(m, dialect=replace(m.dialect, commands=m.dialect.with_commands(rapid=None).commands))
+
+
+if __name__ == '__main__':
+    unittest.main()

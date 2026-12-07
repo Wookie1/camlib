@@ -1,0 +1,101 @@
+# LNC milling post, shop layout (SYIL X7)
+
+`examples/lnc_x7_post.py` builds on the [LNC milling reference](lnc-mill-post.md)
+(`examples/lnc_mill_post.py`) and writes programs in the layout of programs that
+run on a SYIL X7 with an LNC M5800 control (M5800_STD_03.08.18.00.00_S1), the
+machine of the #20 hardware runs. Page numbers are the printed pages of the
+A-LNC Milling Machine Series Programming Manual V01.02.000. Everything the
+reference post checks is still checked: the posted program is decoded again
+(`X7Decoder`) and compared with the plan, move by move.
+
+Hardware evidence on that machine (#20): G81/G82 drilling, M29/G84 rigid
+tapping and an island lap posted by the reference post passed in material, and
+a program from this post ran in the air with the work offset raised: a G81
+hole, a chip-breaking pecked hole written as moves and two rigid taps.
+
+## What it writes
+
+```
+%
+O1001
+(T8 D=3.962 CR=0. TAPER=118DEG - ZMIN=-3. - DRILL)
+(T12 D=3.962 CR=0. - ZMIN=0.8 - TAP)
+G90 G94 G17 G49 G40 G80
+G21
+M05
+M09
+G54
+G53 G00 Z0.
+(DRILL-G81)
+T8 M06 (DRILL3.962)
+S3000 M03
+G00 X-7. Y0.
+G00 G43 Z26.7 H8
+G04 P3000
+M08
+G00 Z16.7
+G98
+G81 X-7. Y0. Z-3. R16.7 F225.
+G80
+...
+G53 G00 Z0.
+G49
+G28 G91 X0. Y0.
+G90
+M30
+%
+```
+
+| Block | Pages | Why |
+| --- | --- | --- |
+| `%`, `O1001` | 171 | Program number; the tool list follows as comments, with each tool's lowest Z |
+| `G90 G94 G17 G49 G40 G80`, `G21` | 1–3, 18 | Startup modes in one block. No `G52` or `G61`: G64 is the startup mode (p.53) and no G52 local system survives a reset (p.48), so both are fixed startup modes of this dialect |
+| `G53 G00 Z0.` then `G49` | 50, 38 | Spindle to machine Z0 before each tool change and at the end. G53 also cancels the length offset; `G49` states it |
+| `M01` | 3 | Optional stop before every tool change after the first: the machine declares `optional_stop_enabled=True` |
+| `T M06 (name)` | | Tool change in one block, the tool's name as a comment |
+| `S M03` at the top | | The spindle starts before the tool leaves machine Z0 |
+| `G00 X Y`, `G00 G43 Z H` | 5, 38 | Over the operation's start at machine Z0, then down to the approach height with the length offset. The tool table pose states the tip there; the control applies its measured length (H), so the program needs neither exact tool lengths nor where G54 is |
+| `G04 P3000` | 9 | 3 s for the spindle to reach speed (P is whole milliseconds) |
+| `G00/G01/G02/G03` | 5, 7 | Motion code, X/Y/Z and F are left out when already in effect, so a vertical move carries only Z |
+| `G28 G91 X0. Y0.`, `G90` | 20 | X/Y to the machine reference with no midpoint, after Z is at machine Z0 |
+
+## Premises you declare
+
+- `linear_xy_rapids=True`. Page 5 says only that G00 runs each axis at its own
+  rate (parameters 60286–60317). This post writes level X/Y rapids as `G00 X Y`,
+  which camlib checks as a straight line, so declare it only for a control whose
+  G00 moves X and Y together in a straight line, as observed on the machine.
+  Rapids that would move X/Y and Z together are refused, so every other G00 is
+  straight up/down. Otherwise use `lnc_mill_post.py`, which writes traverses
+  as G01.
+- The tool table pose (`position_after_mm`) of each tool is where the tip is
+  after the `G43` block: over the start of the tool's first operation, at the
+  approach height. Everything above it (the X/Y move at machine Z0 and the
+  descent) is outside camlib's checks, as with the reference post's table
+  poses: declare an approach height above every fixture and clamp.
+- `M01` needs `optional_stop_enabled=True`; the rest is as for
+  `lnc_mill_post.define_machine` (`m_codes`, parameter 50048, rigid tapping).
+
+## Decoding
+
+The decoder accepts the blocks at machine Z0 (`G53 G00 Z0.`, the X/Y move, `G28`)
+only there, with the spindle and coolant stopped where the reference requires
+it, and checks the X/Y move ends at the new tool's table pose. camlib applies
+the tool change, M6 and the length offset as one event before the spindle
+event, so the decoder applies the `S M03` written at the top at the `G04` wait
+that follows the `G43` block; the moves in between are the unmodelled moves at
+machine Z0 and the descent to the table pose.
+
+## Pecking
+
+Parameter 160030 (G73 retract) and 160031 (G83 re-entry) read 0 on the X7, and
+the manual does not say what 0 does, so no return amount is declared and
+pecked holes are written as moves (`Drilling(peck_mm=...)` without
+`canned_cycle`): every peck and back-up appears in the program and is checked.
+
+## Not covered
+
+- One `M29` for a row of tapped holes: each hole is still `M29 S`, `G84`,
+  `M28`, `G80`, as the reference post writes it.
+- A dwell (`G04`) inside an operation: the reference dialect declares no dwell.
+- Cutter compensation was not run with this post.

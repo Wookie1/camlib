@@ -1,0 +1,608 @@
+"""LNC milling post in a shop layout, run on a SYIL X7 with an LNC M5800 control.
+
+Built on examples/lnc_mill_post.py (A-LNC Milling Machine Series Programming
+Manual V01.02.000; page numbers are the manual's printed pages), with the
+block layout of programs that run on that machine (#20 hardware runs). See
+docs/lnc-x7-post.md.
+
+- % and an O program number at the top, % at the end.
+- A tool list: one comment per tool with its number, diameter, corner radius,
+  point angle, lowest Z and type. The lowest Z, the operation names and each
+  tool's spindle start come from a first posting (post_x7 posts twice).
+- Start: G90 G94 G17 G49 G40 G80, G21, M05, M09. No G52 or G61 (x7_dialect).
+- Each tool: G53 G00 Z0 (machine Z0, p.50), G49, the operation name, M01 from
+  the second tool on, "T M06 (tool name)", S M03 at the top, G00 X Y over the
+  operation's start, G00 G43 Z H down to the approach height (p.38), then
+  G04 P3000 (3 s for the spindle to reach speed, p.9) and M08.
+- G00/G01/G02/G03 and two-digit M codes. A block leaves out the motion code,
+  X/Y/Z and F already in effect, so straight up/down moves carry only Z.
+- Rapids are only straight up/down or level X/Y: G00 moves each axis at its
+  own rate (p.5), so a combined X/Y and Z rapid is refused.
+- End: M05, M09, G53 G00 Z0, G49, G28 G91 X0 Y0 (X/Y to the machine reference
+  without a midpoint, p.20), G90, M30, %.
+
+X7Decoder reads the written program back for camlib's checks, which compare
+every move with the plan. The blocks at machine Z0 (G53, the X/Y move up
+there, G28) run with no length offset above the work, as the reference post's
+tool table premise already assumes: the decoder accepts them without modelling
+them, and checks that the X/Y move ends at the tool table pose. The spindle
+start written at the top takes effect in the decoded program at the G04 wait
+after the G43 block, because camlib applies the tool change, M6 and length
+offset as one event before the spindle event.
+"""
+
+import dataclasses
+import math
+import re
+
+from camlib.postprocessor import Machine
+from camlib.post import LoweringOptions
+
+import lnc_mill_post as lnc
+from lnc_mill_post import LNCMillDecoder, LNCMillPost, ReferenceMachine
+
+SPINDLE_WAIT_MS = 3000
+# Feed on the zero-length G43/G49 blocks (they move nothing).
+LENGTH_BLOCK_FEED = 3000
+
+
+def x7_dialect(
+    m_codes,
+    arc_radius_tolerance_mm,
+    peck_return_mm=None,
+    chip_break_return_mm=None,
+    fine_bore_edge_deg=None,
+    rigid_tapping_m29=False,
+    dwell_max_s=None,
+):
+    """The LNC reference subset with G0 rapids.
+
+    G52 and G61 are not written at the start: G64 (continuous path) is the
+    control's startup mode (p.53) and a power-up/reset leaves no G52 local
+    system (p.48), so both are declared as fixed startup modes, as on the
+    shop's own programs."""
+    d = lnc._dialect(
+        m_codes,
+        arc_radius_tolerance_mm,
+        peck_return_mm,
+        chip_break_return_mm,
+        fine_bore_edge_deg,
+        rigid_tapping_m29,
+        dwell_max_s,
+    )
+    return dataclasses.replace(
+        d,
+        commands=d.with_commands(rapid='G0').commands,
+        fixed_modes=tuple(d.fixed_modes) + ('frame_reset', 'exact_stop'),
+    )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class X7Machine(ReferenceMachine):
+    """The LNC reference machine with G0 rapids instead of G01 traverses."""
+
+    reference: str = 'A-LNC Milling Programming Manual V01.02.000 (4408230009); shop layout with G0 rapids'
+    # p.5 says only that G00 runs each axis at its own rate (parameters
+    # 60286-60317), not whether X and Y arrive together. A level X/Y G00 is
+    # checked as a straight line, so the machine must be one whose G00 moves
+    # X and Y together in a straight line: observe it on the machine and
+    # declare it. Straight up/down G00 moves are straight on any setting.
+    linear_xy_rapids: bool = False
+
+    def __post_init__(self):
+        # ReferenceMachine's checks, except that rapids are G0 here (no
+        # traverse feed) and the dialect is x7_dialect.
+        Machine.__post_init__(self)
+        object.__setattr__(self, 'g92_shift_mm', tuple(self.g92_shift_mm))
+        if self.output_units != 'mm' or self.decimals > 3:
+            raise ValueError('the LNC manual documents metric input at 0.001 mm (G21, p.18): mm, at most 3 decimals')
+        if self.startup_standard_modes is not True or self.g92_shift_mm != (0, 0, 0):
+            raise ValueError('declare standard startup (G49, G40, G15, G50, G50.1, G69, G67, G64) and a zero G92 shift')
+        if type(self.optional_stop_enabled) is not bool or type(self.rigid_tapping_m29) is not bool:
+            raise ValueError('declare the optional-stop switch and rigid tapping as booleans')
+        if self.optional_stop_enabled is not True:
+            raise ValueError('this post writes M01 between tools: declare optional_stop_enabled=True')
+        if self.linear_xy_rapids is not True:
+            raise ValueError(
+                'declare linear_xy_rapids=True only for a control whose G00 moves X and Y together in a straight '
+                'line (observed on the machine); otherwise use lnc_mill_post.py, which writes traverses as G01'
+            )
+        if self.traverse_feed_mm_min is not None or self.helices:
+            raise ValueError('this post writes rapids as G0 (no traverse feed) and lowers helices')
+        if self.arcs and self.max_sweep_rad > math.pi:
+            raise ValueError('LNC native arcs are limited to 180 degrees per block (max_sweep_rad <= pi)')
+        if self.tool_change_position_mode != 'table':
+            raise ValueError('declare physical post-M6 tip poses in the tool table')
+        if self.max_length_register > 400:
+            raise ValueError('H registers are 1..400 (p.38)')
+        if (
+            self.work_to_machine.x != (1, 0, 0)
+            or self.work_to_machine.y != (0, 1, 0)
+            or self.work_to_machine.z != (0, 0, 1)
+        ):
+            raise ValueError('stored work offset requires Cartesian translation')
+        expected = x7_dialect(
+            dict(self.oem_m_codes),
+            self.arc_radius_tolerance_mm,
+            self.peck_return_mm,
+            self.chip_break_return_mm,
+            self.fine_bore_edge_deg,
+            self.rigid_tapping_m29,
+            self.dialect.dwell_max_s,
+        )
+        if self.dialect != expected or self.mist:
+            raise ValueError('dialect differs from the LNC subset with G0 rapids (x7_dialect)')
+        for tool in self.tools:
+            for value in tool.position_after_mm:
+                if abs(round(value, self.decimals) - value) > 1e-9:
+                    raise ValueError('tool table poses must be representable at output precision')
+
+
+def define_x7_machine(
+    name,
+    tools,
+    *,
+    m_codes,
+    arc_radius_tolerance_mm,
+    work_to_machine,
+    linear_xy_rapids,
+    rigid_tapping_m29=False,
+    peck_return_mm=None,
+    chip_break_return_mm=None,
+    dwell_max_s=None,
+    **settings,
+):
+    """As lnc_mill_post.define_machine, with G0 rapids and M01 between tools.
+
+    The tool table poses state where the tip is after M6 and the G43 block:
+    over the operation's start, at the approach height. The control applies
+    the measured tool length from its own table (H), so the program needs
+    neither exact tool lengths nor where G54 is on the machine."""
+    dialect = x7_dialect(
+        m_codes, arc_radius_tolerance_mm, peck_return_mm, chip_break_return_mm, None, rigid_tapping_m29, dwell_max_s
+    )
+    return X7Machine(
+        name,
+        tools,
+        dialect=dialect,
+        arc_radius_tolerance_mm=arc_radius_tolerance_mm,
+        rigid_tapping_m29=rigid_tapping_m29,
+        planes=('xy', 'xz', 'yz'),
+        peck_return_mm=peck_return_mm,
+        chip_break_return_mm=chip_break_return_mm,
+        arcs=True,
+        helices=False,
+        mist=False,
+        max_length_register=400,
+        startup_standard_modes=True,
+        g92_shift_mm=(0, 0, 0),
+        oem_m_codes=tuple(sorted(m_codes.items())),
+        traverse_feed_mm_min=None,
+        work_to_machine=work_to_machine,
+        optional_stop_enabled=True,
+        linear_xy_rapids=linear_xy_rapids,
+        **settings,
+    )
+
+
+def _dotted(text):
+    return text if '.' in text else text + '.'
+
+
+def _describe(tool, number):
+    """(list text after D=, tool type, description) for the tool list and M6."""
+    c = tool.cutter
+    shape = dict(c.shape)
+    kind = shape.get('kind', '')
+    d = _dotted(number(c.diameter_mm))
+    cr = _dotted(number(shape.get('corner_radius_mm', 0) or 0))
+    extra = f' CR={cr}'
+    if kind == 'drill' and 'point_angle_rad' in shape:
+        extra += f' TAPER={round(math.degrees(shape["point_angle_rad"]))}DEG'
+    names = {'flat': 'FLAT END MILL', 'ball': 'BALL END MILL', 'bull': 'BULLNOSE END MILL', 'drill': 'DRILL'}
+    label = 'TAP' if c.name.lower().startswith('tap') else names.get(kind, kind.upper())
+    return d + extra, label, c.name.upper()
+
+
+# Two-digit G and M codes, as in the shop's programs (G00, M03).
+_SHORT_CODE = re.compile(r'\b([GM])([0-9])\b(?!\.)')
+_AXES = ('X', 'Y', 'Z')
+
+
+class X7Post(LNCMillPost):
+    version = 'x7-shop-2'
+    program_number = 1001
+    tool_zmin = {}  # tool number -> lowest Z written for it (filled by post_x7)
+    tool_ops = ()  # the operation each tool change starts, in order (filled by post_x7)
+    record_ops = None  # a list the first pass appends those operations to
+    tool_spindles = ()  # (rpm, direction) started after each tool change (filled by post_x7)
+    record_spindles = None  # a list the first pass appends those spindle starts to
+
+    # -- output style -------------------------------------------------------
+    def _reset_modal(self, *, axes=True):
+        self._last_motion = None
+        self._last_feed = None
+        if axes:
+            self._last_words = {}
+
+    def emit(self, *words):
+        line = ' '.join(str(w) for w in words if w is not None and w != '')
+        line = _SHORT_CODE.sub(lambda m: f'{m.group(1)}0{m.group(2)}', line)
+        if not hasattr(self, '_last_words'):
+            self._reset_modal()
+        line = self._modal_line(line)
+        return super().emit(line)
+
+    def _modal_line(self, line):
+        """Leave out words that repeat what is already in effect, as in the
+        shop's programs: the motion code, unchanged X/Y/Z on straight moves,
+        and an unchanged F. Blocks that are not plain G00-G03 moves keep all
+        their words and reset what is known."""
+        tokens = line.split()
+        if not tokens or line.startswith('('):
+            return line
+        gs = [t for t in tokens if t.startswith('G')]
+        motion = gs[0] if gs and gs[0] in ('G00', 'G01', 'G02', 'G03') else None
+        if motion is None or 'G43' in gs or 'G49' in gs or 'G53' in gs or 'G28' in gs:
+            if 'G80' in gs:
+                self._reset_modal(axes=False)
+            elif any(g in ('G81', 'G82', 'G83', 'G73', 'G74', 'G76', 'G84', 'G85', 'G86', 'G89') for g in gs):
+                # With G98 a canned cycle ends over its hole at the level it
+                # started from: X/Y from the block, Z as before it.
+                z = self._last_words.get('Z')
+                self._reset_modal()
+                self._last_words = {t[0]: t for t in tokens if t[0] in 'XY'}
+                if z is not None:
+                    self._last_words['Z'] = z
+            elif 'G43' in gs:
+                # Down to the approach height over the X/Y already written.
+                xy = {k: v for k, v in self._last_words.items() if k in 'XY'}
+                self._reset_modal()
+                self._last_words = {**xy, **{t[0]: t for t in tokens if t[0] == 'Z'}}
+            elif gs or tokens[0].startswith(('M', 'T')):
+                if any(g in ('G49', 'G53', 'G28') for g in gs):
+                    self._reset_modal()
+            return line
+        arc = motion in ('G02', 'G03')
+        out = []
+        if not (motion == self._last_motion and len(gs) == 1):
+            out.append(motion)
+        for t in tokens:
+            if t == motion:
+                continue
+            a = t[0]
+            if a in _AXES:
+                if not arc and self._last_words.get(a) == t:
+                    continue
+                self._last_words[a] = t
+            elif a == 'F':
+                if self._last_feed == t:
+                    continue
+                self._last_feed = t
+            out.append(t)
+        if not any(t[0] in _AXES for t in out):
+            # Nothing moves: keep the block whole rather than write a bare F.
+            out = tokens
+        self._last_motion = motion
+        return ' '.join(out)
+
+    # -- program ------------------------------------------------------------
+    def on_begin(self, program):
+        self._first_tool = True
+        self._operation = None
+        self._reset_modal()
+        self._changes = 0
+        self._awaiting_op = False
+        self._awaiting_spindle = False
+        self._early_spindle = None
+        self._tool_names = {}
+        self.emit('%')
+        self.emit(f'O{self.program_number:04d}')
+        for setting in sorted(self.machine.tools, key=lambda s: s.number):
+            tool = next((t for t in program.tools if t.id == setting.tool), None)
+            if tool is None:
+                continue
+            text, label, name = _describe(tool, self.number)
+            self._tool_names[setting.number] = name
+            z = self.tool_zmin.get(setting.number)
+            zmin = f' - ZMIN={_dotted(self.number(z))}' if z is not None else ''
+            self.emit(f'(T{setting.number} D={text}{zmin} - {label})')
+        start = len(self._lines)
+        super().on_begin(program)
+        written = self._lines[start:]
+        # The shop's header: one block for the modes, then G21. The spindle and
+        # coolant stops stay as their own blocks.
+        modes = [b for b in written if b in ('G90', 'G94', 'G17', 'G49', 'G40', 'G80')]
+        rest = [b for b in written if b not in modes and b != 'G21']
+        if 'G21' not in written or len(modes) != 6:
+            raise ValueError(f'unexpected LNC start blocks {written}')
+        self._lines[start:] = ['G90 G94 G17 G49 G40 G80', 'G21', *rest]
+
+    def _to_top(self):
+        # p.50: G53 G00 Z0 sends the spindle to machine Z0 (the top); then G49
+        # cancels the length offset, as in the shop's own programs.
+        self.emit('G53 G0 Z0.')
+        if self.active_tool is not None:
+            self.emit('G49')
+            self.active_tool = None
+
+    def on_spindle(self, event):
+        d = self.machine.dialect
+        if self._awaiting_spindle:
+            self._awaiting_spindle = False
+            if self.record_spindles is not None:
+                self.record_spindles.append((event.rpm, event.direction) if event.rpm else None)
+        early, self._early_spindle = self._early_spindle, None
+        if early is not None:
+            if early != (event.rpm, event.direction):
+                raise ValueError('the spindle start written at the tool change differs from the plan')
+            # Started at the top after M6: here only the 3 s wait.
+            self.emit('G4', f'P{SPINDLE_WAIT_MS}')
+            self._spindle_direction = event.direction
+        elif event.rpm == 0:
+            self.emit(d.code('spindle_off'))
+        else:
+            # S before M03, as in the shop's programs, then a 3 s wait for the
+            # spindle to reach speed (p.9: P is whole milliseconds).
+            self.emit(self.word(d.speed_word, event.rpm, dimensional=False), d.code('spindle_' + event.direction))
+            self.emit('G4', f'P{SPINDLE_WAIT_MS}')
+            self._spindle_direction = event.direction
+        self._spindle_on = event.rpm != 0
+        self._rpm = event.rpm
+
+    def on_tool_change(self, event):
+        self._to_top()
+        setting = next(
+            t for t in self.machine.tools if t.number == event.number and t.length_register == event.length_register
+        )
+        x, y, z = setting.position_after_mm
+        if self._changes < len(self.tool_ops):
+            # The operation's name before its tool change, as in the shop's
+            # programs (known from the first posting).
+            self._operation = self.tool_ops[self._changes]
+            self.emit('(' + str(self._operation).upper() + ')')
+        spindle = self.tool_spindles[self._changes] if self._changes < len(self.tool_spindles) else None
+        self._changes += 1
+        self._awaiting_op = True
+        self._awaiting_spindle = True
+        if not self._first_tool:
+            self.emit('M1')
+        self._first_tool = False
+        self.active_tool = setting
+        # The tool name rides on the M06 block: a hook writes at most 8 blocks.
+        name = self._tool_names.get(event.number)
+        self.emit('T' + str(event.number), self.machine.dialect.code('tool_change'), f'({name})' if name else None)
+        if spindle is not None:
+            # As in the shop's programs: the spindle starts at the top right
+            # after the change (known from the first posting); the 3 s wait
+            # follows at the approach height.
+            rpm, direction = spindle
+            d = self.machine.dialect
+            self.emit(self.word(d.speed_word, rpm, dimensional=False), d.code('spindle_' + direction))
+            self._early_spindle = spindle
+        # After the change, still at the top with no length offset: over to
+        # where the operation starts, then down to the approach height with
+        # G43 H (p.38). The control applies the measured tool length from its
+        # own table, so the program needs neither the tool length nor where
+        # G54 is on the machine.
+        self.emit('G0', *self.words(('X', 'Y'), (x, y)))
+        self.emit('G0 G43', *self.words(('Z',), (z,)), 'H' + str(event.length_register))
+
+    def on_motion(self, motion):
+        if self._awaiting_op:
+            self._awaiting_op = False
+            if self.record_ops is not None:
+                self.record_ops.append(motion.operation)
+        if motion.operation != self._operation:
+            self._operation = motion.operation
+            self.emit('(' + str(motion.operation).upper() + ')')
+        c = motion.curve
+        if motion.feed_mm_min is None and motion.kind in ('rapid', 'shift'):
+            level = c.start[2] == c.end[2]
+            vertical = c.start[0] == c.end[0] and c.start[1] == c.end[1]
+            if not (level or vertical):
+                raise ValueError(
+                    'G0 moves each axis at its own rate (p.5): a rapid must be level or straight up/down, '
+                    f'not {c.start} -> {c.end}'
+                )
+        return super().on_motion(motion)
+
+    def on_finish(self):
+        if getattr(self, '_spindle_on', True) is not False:
+            self.emit(self.machine.dialect.code('spindle_off'))
+        if getattr(self, '_coolant_mode', None) != 'off':
+            self.emit(self.machine.dialect.code('coolant_off'))
+        self._to_top()
+        self.emit('G28 G91 X0. Y0.')
+        self.emit('G90')
+        self.emit('M30')
+        self.emit('%')
+
+
+_TOP_XY = re.compile(r'G0 X(-?[0-9.]+) Y(-?[0-9.]+)')
+_LONG_CODE = re.compile(r'\b([GM])0([0-9])\b(?!\.)')
+_HEADER = 'G90 G94 G17 G49 G40 G80'
+
+
+class X7Decoder(LNCMillDecoder):
+    version = 'x7-shop-2'
+
+    def __init__(self, machine, program):
+        super().__init__(machine, program)
+        self.at_top = False
+        self.top_xy = None
+        self.homed = False
+        self.changed = False
+        self.motion = None  # the motion code in effect for blocks that leave it out
+        self.feed = None  # the F word in effect for feed moves that leave it out
+
+    def read_line(self, line, context=None):
+        body = _LONG_CODE.sub(r'\1\2', line.strip().upper())
+        if not body.startswith('('):
+            # A comment at the end of a block (the tool name after M06).
+            body = re.sub(r'\s*\([^()]*\)$', '', body)
+        if body == '%':
+            return []
+        if self.homed and body not in ('G90', 'M30'):
+            raise ValueError('only G90 and M30 may follow G28')
+        if re.fullmatch(r'O[0-9]{1,4}', body):
+            return []
+        if re.fullmatch(r'\([^()]*\)', body):
+            return []
+        if body == _HEADER:
+            # The shop's one-block start modes, read one code at a time.
+            out = []
+            for code in body.split():
+                out += super().read_line(code, context)
+            return out
+        if body == 'G53 G0 Z0.':
+            if self.rpm or self.coolant != 'off':
+                raise ValueError('G53 Z0 only with spindle and coolant off')
+            self.at_top = True
+            self.top_xy = None
+            self.changed = False
+            self.g49_due = self.length is not None
+            self.motion = None
+            self.feed = None
+            return []
+        if body == 'G49' and getattr(self, 'g49_due', False):
+            # At machine Z0 the length offset is dropped without a move: read
+            # as the reference's explicit cancel block, which keeps the
+            # physical spindle where it is.
+            self.g49_due = False
+            self.motion = None
+            self.feed = None
+            z = round(self.position[2] + self.active.gauge_length_mm, 3)
+            return super().read_line(f'G1 G49 Z{z:.3f} F{LENGTH_BLOCK_FEED}.', context)
+        m = re.fullmatch(r'G0 G43 Z(-?[0-9]+\.[0-9]*) H([0-9]+)', body)
+        if m:
+            # The rapid down to the approach height that applies the tool
+            # length. It must start over the tool table pose, at the top.
+            if not self.changed or self.top_xy is None:
+                raise ValueError('G43 comes after M6 and the X/Y move at machine Z0')
+            if any(abs(a - b) > 1e-9 for a, b in zip(self.active.position_after_mm[:2], self.top_xy)):
+                raise ValueError('the X/Y move at the top must end at the tool table pose of the new tool')
+            self.at_top = False
+            self.changed = False
+            self.top_xy = None
+            self.motion = None
+            self.feed = None
+            return super().read_line(f'G1 G43 H{m.group(2)} Z{m.group(1)} F{LENGTH_BLOCK_FEED}.', context)
+        if _TOP_XY.fullmatch(body):
+            if not self.at_top or not self.changed or self.length is not None:
+                raise ValueError('a level X/Y move without length offset only after M6 at machine Z0')
+            m = _TOP_XY.fullmatch(body)
+            self.top_xy = (float(m.group(1)), float(m.group(2)))
+            return []
+        if body == 'G28 G91 X0. Y0.':
+            if not self.at_top or self.length is not None:
+                raise ValueError('G28 X/Y only at machine Z0 with length offset off')
+            self.homed = True
+            return []
+        if body == 'G90' and self.homed:
+            return []
+        if body == 'M1':
+            if self.rpm or self.coolant != 'off' or not self.at_top:
+                raise ValueError('M1 only at the top with spindle and coolant off')
+            return []
+        m = re.fullmatch(r'S[0-9]+ M[34]', body)
+        if m and self.changed and self.at_top and self.length is None:
+            # The spindle start right after M6, at the top: it takes effect
+            # in the plan with the G04 wait that follows the G43 block.
+            self.early_spindle = body
+            return []
+        m = re.fullmatch(r'G4 P([0-9]+)', body)
+        if getattr(self, 'early_spindle', None) and self.length is not None and not m:
+            raise ValueError('the spindle wait G04 P must follow the G43 block after a spindle start at the top')
+        if m and getattr(self, 'early_spindle', None):
+            early, self.early_spindle = self.early_spindle, None
+            return super().read_line(early, context)
+        if m:
+            if not self.rpm:
+                raise ValueError('the spindle wait G4 P follows a spindle start')
+            return []
+        m = re.fullmatch(r'(T[0-9]+) (M[0-9]+)', body)
+        if m:
+            if not self.at_top:
+                raise ValueError('change tools only at machine Z0 (after G53 G00 Z0.)')
+            self.changed = True
+            return super().read_line(m.group(1), context) + super().read_line(m.group(2), context)
+        m = re.match(r'G([0-3])\b', body)
+        if m:
+            self.motion = 'G' + m.group(1)
+        elif re.match(r'[XYZ]', body):
+            # A move that leaves out its motion code: the last G00-G03.
+            if self.motion is None:
+                raise ValueError('a move without G00-G03 needs one in effect')
+            body = self.motion + ' ' + body
+        elif any(
+            g in ('73', '74', '76', '80', '81', '82', '83', '84', '85', '86', '89')
+            for g in re.findall(r'G([0-9]+)', body)
+        ):
+            # Canned cycles and their G80 end the G00-G03 and F in effect.
+            self.motion = None
+            self.feed = None
+        if re.match(r'G[123]\b', body):
+            f = re.search(r'\bF[0-9.]+', body)
+            if f:
+                self.feed = f.group(0)
+            else:
+                # A feed move that leaves out F: the last F written.
+                if self.feed is None:
+                    raise ValueError('a feed move without F needs one in effect')
+                body = body + ' ' + self.feed
+        if body[:2] in ('G0', 'G1', 'G2', 'G3'):
+            self.at_top = False
+        return super().read_line(body, context)
+
+
+def tool_zmin(nc_text):
+    """Lowest Z written for each tool (moves and canned-cycle bottoms)."""
+    zmin, tool = {}, None
+    for raw in nc_text.splitlines():
+        line = re.sub(r'\([^()]*\)', '', raw).strip().upper()
+        m = re.match(r'T([0-9]+)', line)
+        if m:
+            tool = int(m.group(1))
+            continue
+        if tool is None or any(g in line for g in ('G43', 'G49', 'G53', 'G28')):
+            continue
+        w = re.search(r'Z(-?[0-9.]+)', line)
+        if w:
+            z = float(w.group(1))
+            zmin[tool] = min(zmin.get(tool, z), z)
+    return zmin
+
+
+def post_x7(job, setup, *, machine, path, program_number=1001, accept=('unchecked_machine',)):
+    """Post twice: the first pass finds each tool's lowest Z for the header."""
+    ops, spindles = [], []
+    first = type(
+        'X7PostFirst',
+        (X7Post,),
+        {'program_number': program_number, 'tool_zmin': {}, 'record_ops': ops, 'record_spindles': spindles},
+    )
+    job.post_nc(
+        setup,
+        machine=machine,
+        path=path,
+        accept=set(accept),
+        post=first,
+        decoder=X7Decoder,
+        lowering=LoweringOptions(native_arcs=True),
+    )
+    zmin = tool_zmin(path.read_text())
+    final = type(
+        'X7PostFinal',
+        (X7Post,),
+        {'program_number': program_number, 'tool_zmin': zmin, 'tool_ops': tuple(ops), 'tool_spindles': tuple(spindles)},
+    )
+    return job.post_nc(
+        setup,
+        machine=machine,
+        path=path,
+        accept=set(accept),
+        post=final,
+        decoder=X7Decoder,
+        lowering=LoweringOptions(native_arcs=True),
+    )
