@@ -2480,6 +2480,12 @@ pub(crate) struct EngagementFrontPlan {
     /// (`with_wall_runs`).
     wall_runs: bool,
     walls_done: bool,
+    /// Bitmask of cells inside the wall skin left for the wall pass (#26, #281).
+    wall_skin: Vec<u64>,
+    /// True after a skipped wall pass restores deferred wall skin to clearing,
+    /// allowing `revive_thin_starts` to clear thin wall-skin remnants even when
+    /// no interior `allowed` material remains.
+    wall_skin_restored: bool,
     /// Reachable material area of this level (left, at its start) as of the
     /// last candidate refresh: planning progress (#198), read by nothing
     /// that plans.
@@ -2664,6 +2670,8 @@ impl EngagementFrontPlan {
             corner_cap_refused: false,
             wall_runs: false,
             walls_done: false,
+            wall_skin: vec![],
+            wall_skin_restored: false,
             area_mm2: None,
             ramp_slots: vec![],
             proof_memo: ProofMemo::default(),
@@ -3020,11 +3028,15 @@ impl EngagementFrontPlan {
                 None => Ok(vec![false; n]),
             }
         };
+        let outside_bits = pack(&outside);
         let too_near = cells2_where(g.c, need, |d| ((d as f32) as f64) < need);
-        let allowed: Vec<bool> = grown(&outside, too_near, cancel)?
-            .iter()
-            .map(|b| !b)
-            .collect();
+        let allowed: Vec<bool> = match too_near {
+            Some(d2) => {
+                let near = Near::new(&outside_bits, stride, whole.0, whole.1, d2, cancel)?;
+                (0..n).map(|k| !near.at(k % g.nx, k / g.nx)).collect()
+            }
+            None => vec![true; n],
+        };
         let reach_limit = self.r - 0.5 * g.c;
         let reachable = grown(&allowed, cells2_within(g.c, reach_limit, true), cancel)?;
         #[cfg(test)]
@@ -3043,6 +3055,34 @@ impl EngagementFrontPlan {
                 .collect();
             assert!(reachable == by_distance, "reachable cells");
         }
+        // The wall skin (#26, #281): cells the wall pass will leave for
+        // itself, grown from the outside centres. Computed before
+        // `self.memory.take()` so cancellation here cannot discard carried
+        // steering memory or set `stock_top_carried` without a layer.
+        // `allowed` already leaves `base_skin` (the steering grid clearance
+        // margin beyond the wall pass) uncut; only defer extra skin when
+        // `base_skin + skin + g.c` stays within 75% of `self.width` so the
+        // wall pass itself remains provable within the engagement limit.
+        let wall_skin = if (self.wall_pass || self.wall_runs) && !self.wall_loops().is_empty() {
+            let base_skin = 4. * self.op.tolerance_mm + (1.625 + FIT_FRACTION) * g.c;
+            let budget = (0.75 * self.width - base_skin - g.c).max(0.);
+            let skin = (0.4 * (self.width - STEER_MARGIN_CELLS * g.c).max(0.5 * self.width))
+                .min(2. * g.c)
+                .min(budget);
+            if skin >= g.c {
+                let d = (need - self.r + 0.5 * g.c) + skin;
+                match cells2_within(g.c, d, true) {
+                    Some(d2) => {
+                        Near::new(&outside_bits, stride, whole.0, whole.1, d2, cancel)?.grown
+                    }
+                    None => vec![],
+                }
+            } else {
+                vec![]
+            }
+        } else {
+            vec![]
+        };
         // Stock: whole-cell upper bounds, so no material is ever missed.
         let [snx, sny] = stock.dimensions();
         let step = stock.cell_widths_mm();
@@ -3081,6 +3121,8 @@ impl EngagementFrontPlan {
             ));
         }
         self.report.engagement_grid_mm = g.c;
+        self.wall_skin = wall_skin;
+        self.wall_skin_restored = false;
         self.layer = Some(Layer {
             g,
             stock_above,
@@ -3101,6 +3143,18 @@ impl EngagementFrontPlan {
             tile_entries: Default::default(),
         });
         self.layer.as_mut().unwrap().sync_bits();
+        if !self.wall_skin.is_empty() {
+            let layer = self.layer.as_ref().unwrap();
+            let has_interior = layer
+                .bits
+                .reach
+                .iter()
+                .zip(&self.wall_skin)
+                .any(|(&r, &s)| (r & !s) != 0);
+            if !has_interior {
+                self.wall_skin.clear();
+            }
+        }
         // What was known of another layer's links is void.
         *self.link_reach.borrow_mut() = None;
         Ok(())
@@ -3119,15 +3173,23 @@ impl EngagementFrontPlan {
         let layer = self.layer.as_mut().unwrap();
         let g = layer.g;
         let stride = layer.bits.stride;
-        let cells: usize = layer
-            .bits
-            .reach
-            .iter()
-            .map(|w| w.count_ones() as usize)
-            .sum();
+        let clearing_reach: std::borrow::Cow<'_, [u64]> = if self.wall_skin.is_empty() {
+            std::borrow::Cow::Borrowed(&layer.bits.reach)
+        } else {
+            std::borrow::Cow::Owned(
+                layer
+                    .bits
+                    .reach
+                    .iter()
+                    .zip(&self.wall_skin)
+                    .map(|(&r, &s)| r & !s)
+                    .collect(),
+            )
+        };
+        let cells: usize = clearing_reach.iter().map(|w| w.count_ones() as usize).sum();
         let left = cells as f64 * g.c * g.c;
         let candidates = if g.nx * g.ny > DENSE_CELLS {
-            front_tiles::candidates(layer, r, cancel)?
+            front_tiles::candidates(layer, &clearing_reach, r, cancel)?
         } else {
             let whole = ([0, g.nx - 1], [0, g.ny - 1]);
             // Material within r + c blocks a start; reachable material within
@@ -3140,7 +3202,7 @@ impl EngagementFrontPlan {
                         .transpose()
                 };
             let blocked = near(&layer.bits.any, r + g.c, cancel)?;
-            let beside = near(&layer.bits.reach, r + 3. * g.c, cancel)?;
+            let beside = near(&clearing_reach, r + 3. * g.c, cancel)?;
             let mut candidates = vec![];
             if let Some(beside) = &beside {
                 for j in 0..g.ny {
@@ -3169,7 +3231,7 @@ impl EngagementFrontPlan {
         };
         #[cfg(test)]
         {
-            let (area, scan) = Self::refresh_scan(layer, r);
+            let (area, scan) = Self::refresh_scan(layer, &self.wall_skin, r);
             assert_eq!((left.to_bits(), &candidates), (area.to_bits(), &scan));
         }
         layer.candidates = candidates;
@@ -3180,11 +3242,21 @@ impl EngagementFrontPlan {
     /// `refresh` by two distance transforms of the whole grid: the area
     /// left and the candidates.
     #[cfg(test)]
-    fn refresh_scan(layer: &Layer, r: f64) -> (f64, Vec<usize>) {
+    fn refresh_scan(layer: &Layer, wall_skin: &[u64], r: f64) -> (f64, Vec<usize>) {
         let g = layer.g;
         let n = g.nx * g.ny;
         let mat: Vec<bool> = (0..n).map(|k| layer.material(k)).collect();
-        let reach: Vec<bool> = (0..n).map(|k| mat[k] && layer.reachable[k]).collect();
+        let reach: Vec<bool> = (0..n)
+            .map(|k| {
+                mat[k]
+                    && layer.reachable[k]
+                    && !(!wall_skin.is_empty()
+                        && (wall_skin[(k / g.nx) * layer.bits.stride + (k % g.nx) / 64]
+                            >> (k % g.nx % 64))
+                            & 1
+                            != 0)
+            })
+            .collect();
         let left = reach.iter().filter(|&&b| b).count() as f64 * g.c * g.c;
         let dmat = edt(&g, &mat, &NeverCancelled).expect("uncancelled");
         let dk = edt(&g, &reach, &NeverCancelled).expect("uncancelled");
@@ -4313,6 +4385,19 @@ impl EngagementFrontPlan {
                         continue;
                     }
                     self.remnant = false;
+                    if !self.wall_skin.is_empty() {
+                        let layer = self.layer.as_ref().unwrap();
+                        let cells: usize = layer
+                            .bits
+                            .reach
+                            .iter()
+                            .zip(&self.wall_skin)
+                            .map(|(&rw, &sw)| (rw & !sw).count_ones() as usize)
+                            .sum();
+                        if (cells as f64) * layer.g.c * layer.g.c < min_area {
+                            return Ok(false);
+                        }
+                    }
                     return self.helix_pass(stock, cancel);
                 }
                 let left = self.refresh(cancel)?;
@@ -5015,7 +5100,6 @@ impl EngagementFrontPlan {
             };
             let mut order: Vec<usize> = (0..wall.len()).collect();
             order.sort_by(|a, b| span(&wall[*b]).total_cmp(&span(&wall[*a])).then(a.cmp(b)));
-            self.layer.as_mut().unwrap().journal.clear();
             let mark = self.checkpoint();
             let from = self.pending.len();
             let mut entry = None;
@@ -5371,7 +5455,6 @@ impl EngagementFrontPlan {
                     (before, strokes)
                 }
             };
-            self.layer.as_mut().unwrap().journal.clear();
             let mark = self.checkpoint();
             let from = self.pending.len();
             let mut entered = self
@@ -5460,23 +5543,37 @@ impl EngagementFrontPlan {
         if layer.thin.is_empty() {
             return Ok(false);
         }
-        let best = layer.most_open(need, cancel)?;
-        let Some((_, k)) = best else {
-            return Ok(false);
+        let q = if self.wall_skin_restored {
+            None
+        } else {
+            let Some((_, k)) = layer.most_open(need, cancel)? else {
+                return Ok(false);
+            };
+            Some(layer.g.center(k))
         };
-        let q = layer.g.center(k);
         let g = layer.g;
-        let mut revived = false;
-        let thin = std::mem::take(&mut layer.thin);
-        for (n, t) in thin.into_iter().enumerate() {
+        let mut to_revive = Vec::new();
+        let mut keep = Vec::new();
+        for (n, &t) in layer.thin.iter().enumerate() {
             if n.is_multiple_of(256) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
             }
-            if (t[0] - q[0]).hypot(t[1] - q[1]) > reach {
-                layer.thin.push(t);
+            if let Some(q) = q
+                && (t[0] - q[0]).hypot(t[1] - q[1]) > reach
+            {
+                keep.push(t);
                 continue;
             }
-            let Some((i, j)) = g.cell(t) else { continue };
+            if let Some(cell) = g.cell(t) {
+                to_revive.push(cell);
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err("engagement_front planning cancelled".into());
+        }
+        layer.thin = keep;
+        let revived = !to_revive.is_empty();
+        for (i, j) in to_revive {
             for jj in j.saturating_sub(3)..=(j + 3).min(g.ny - 1) {
                 for ii in i.saturating_sub(3)..=(i + 3).min(g.nx - 1) {
                     layer.dead[g.idx(ii, jj)] = false;
@@ -5484,7 +5581,6 @@ impl EngagementFrontPlan {
                 }
             }
             layer.candidates.push(g.idx(i, j));
-            revived = true;
         }
         Ok(revived)
     }
@@ -6303,11 +6399,34 @@ impl EngagementFrontPlan {
             }
             if !self.plan_pass(stock, cancel)? {
                 if (self.wall_pass || self.wall_runs) && !self.walls_done {
-                    self.walls_done = true;
-                    if self.wall_runs {
-                        self.plan_wall_runs(stock, cancel)?;
+                    self.layer.as_mut().unwrap().journal.clear();
+                    let wall_mark = self.checkpoint();
+                    let skipped_before = self.report.wall_passes_skipped;
+                    let result = if self.wall_runs {
+                        self.plan_wall_runs(stock, cancel)
                     } else {
-                        self.plan_walls(stock, cancel)?;
+                        self.plan_walls(stock, cancel)
+                    };
+                    if let Err(e) = result {
+                        self.rollback(&wall_mark);
+                        return Err(e);
+                    }
+                    self.walls_done = true;
+                    if self.report.wall_passes_skipped > skipped_before
+                        && !self.wall_skin.is_empty()
+                    {
+                        // A wall pass was skipped: restore the deferred wall skin to the
+                        // clearing search so reachable material beside that wall is not
+                        // left uncut.
+                        self.wall_skin.clear();
+                        self.wall_skin_restored = true;
+                        if let Some(layer) = self.layer.as_mut() {
+                            layer.candidates.clear();
+                            layer.dead.fill(false);
+                            layer.thin.clear();
+                            *layer.open.borrow_mut() = None;
+                            *layer.tile_entries.borrow_mut() = None;
+                        }
                     }
                     continue;
                 }
@@ -8721,10 +8840,10 @@ mod tests {
         layer.sync_bits();
         let radius = 0.68;
         let check = |layer: &Layer| {
-            let (_, oracle) = EngagementFrontPlan::refresh_scan(layer, radius);
+            let (_, oracle) = EngagementFrontPlan::refresh_scan(layer, &[], radius);
             assert!(!oracle.is_empty());
             assert_eq!(
-                front_tiles::candidates(layer, radius, &NeverCancelled).unwrap(),
+                front_tiles::candidates(layer, &layer.bits.reach, radius, &NeverCancelled).unwrap(),
                 oracle
             );
         };
@@ -8747,7 +8866,7 @@ mod tests {
         entries.reopen(&layer, winner.1);
         assert_eq!(entries.best(&layer, &NeverCancelled).unwrap(), Some(winner));
         check(&layer);
-        assert!(front_tiles::candidates(&layer, radius, &|| true).is_err());
+        assert!(front_tiles::candidates(&layer, &layer.bits.reach, radius, &|| true).is_err());
     }
 
     fn bounded_grid_plan(
@@ -8876,5 +8995,417 @@ mod tests {
         let error =
             crate::resources::with_memory_budget(1 << 20, || whole.grid_for(&stock)).unwrap_err();
         assert!(error.contains("CAMLIB_MEMORY_BUDGET_BYTES"), "{error}");
+    }
+
+    #[test]
+    fn wall_skin_excludes_masked_cells_from_refresh_and_tiled_candidates() {
+        let g = Grid {
+            x0: 0.,
+            y0: 0.,
+            c: 0.1,
+            nx: 120,
+            ny: 80,
+        };
+        let mut layer = layer_of(
+            g,
+            |k| {
+                let (i, j) = (k % g.nx, k / g.nx);
+                (40..60).contains(&i) && (20..60).contains(&j)
+            },
+            |_| true,
+        );
+        layer.sync_bits();
+        let stride = layer.bits.stride;
+        let mut wall_skin = vec![0u64; layer.bits.reach.len()];
+        for j in 0..g.ny {
+            for i in 0..g.nx {
+                if !(44..56).contains(&i) {
+                    wall_skin[j * stride + i / 64] |= 1u64 << (i % 64);
+                }
+            }
+        }
+        let clearing_reach: Vec<u64> = layer
+            .bits
+            .reach
+            .iter()
+            .zip(&wall_skin)
+            .map(|(&r, &s)| r & !s)
+            .collect();
+        let (full_area, full_starts) = EngagementFrontPlan::refresh_scan(&layer, &[], 0.5);
+        let (skin_area, skin_starts) = EngagementFrontPlan::refresh_scan(&layer, &wall_skin, 0.5);
+        assert!(skin_area < full_area);
+        assert!(skin_starts.len() < full_starts.len());
+        assert_eq!(
+            front_tiles::candidates(&layer, &clearing_reach, 0.5, &NeverCancelled).unwrap(),
+            skin_starts
+        );
+    }
+
+    #[test]
+    fn skipped_wall_pass_restores_deferred_wall_skin_to_clearing() {
+        // Under StockEdgeEntry(helix=None), a wall pass that cannot be proven
+        // is skipped. Any wall skin deferred during clearing must be restored
+        // to the clearing search so reachable material beside the skipped wall
+        // is not left uncut (#26).
+        let mut m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+        for y in [5.1f64, 9.5, 11., 12.5, 14., 15.5, 17., 20.9] {
+            let pre = Motion {
+                id: 0,
+                operation: "pre".into(),
+                tool: m.tools[0].id.clone(),
+                feed_mm_min: Some(100.),
+                kind: MoveKind::Cut,
+                curve: Curve::Line {
+                    start: [3.5, y, 8.],
+                    end: [22.5, y, 8.],
+                },
+            };
+            let delta = stock
+                .preview_sweep(&tool, &pre, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        let crate::pocket::Operation::AdaptivePocket(mut p) = m.operations.remove(0) else {
+            panic!("fixture");
+        };
+        p.pocket.entry =
+            Some(serde_json::from_value(serde_json::json!({ "kind": "stock_edge" })).unwrap());
+        let mut plan = EngagementFrontPlan::prepare(
+            p.pocket,
+            &m.tools[0],
+            stock.spec(),
+            m.initial_position_mm,
+            0.8,
+            true,
+            &NeverCancelled,
+        )
+        .unwrap()
+        .with_wall_runs(false);
+        // Build the layer with wall_pass active so wall_skin is populated, then
+        // defer the wall phase while clearing finishes and commits to stock.
+        plan.wall_pass = true;
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        assert!(!plan.wall_skin.is_empty(), "wall_skin must be active");
+        plan.walls_done = true;
+        while let Some(motion) = plan
+            .next_motion_with_stock(&stock, &NeverCancelled)
+            .unwrap()
+        {
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        let before = material_cells(&plan);
+        assert!(before > 0, "wall skin must still hold reachable material");
+        // Re-enable the wall phase and force only the wall-loop proof to fail
+        // and skip under StockEdgeEntry(helix=None), leaving resumed clearing
+        // to run real proofs against stock.
+        plan.walls_done = false;
+        plan.finished = false;
+        force(Some((UnresolvedReason::Work, UnresolvedReason::Work)));
+        FORCED_QUERIES.with(|l| l.set(1));
+        let first = plan
+            .next_motion_with_stock(&stock, &NeverCancelled)
+            .unwrap();
+        force(None);
+        assert!(
+            plan.report.wall_passes_skipped >= 1,
+            "wall pass must have been skipped"
+        );
+        assert!(
+            plan.wall_skin.is_empty(),
+            "deferred wall skin must be restored after a skipped wall pass"
+        );
+        assert!(
+            !plan.finished,
+            "planner must not declare the layer finished with deferred wall skin remaining \
+             (first_some={}, before={}, after={}, reach_bits={}, thin={}, skipped={}, wall_passes={})",
+            first.is_some(),
+            before,
+            material_cells(&plan),
+            plan.layer
+                .as_ref()
+                .unwrap()
+                .bits
+                .reach
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum::<usize>(),
+            plan.layer.as_ref().unwrap().thin.len(),
+            plan.report.wall_passes_skipped,
+            plan.report.wall_passes,
+        );
+        // Drive the resumed clearing search and verify it actually emits
+        // clearing motions that reduce the remaining reachable material.
+        let mut emitted = 0usize;
+        if let Some(motion) = first {
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+            emitted += 1;
+        }
+        while let Some(motion) = plan
+            .next_motion_with_stock(&stock, &NeverCancelled)
+            .unwrap()
+        {
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+            emitted += 1;
+            if emitted >= 200 {
+                break;
+            }
+        }
+        assert!(
+            emitted > 0,
+            "resumed clearing must emit motions for restored wall skin"
+        );
+        assert!(
+            material_cells(&plan) < before,
+            "reachable wall skin beside a skipped wall must be cleared ({} -> {})",
+            before,
+            material_cells(&plan)
+        );
+    }
+
+    #[test]
+    fn cancelling_wall_skin_preserves_carried_steering_memory() {
+        // Cancellation during `build_layer` (including the wall-skin dilation)
+        // must not consume `self.memory` or mark `stock_top_carried` true
+        // before the layer is installed (#26).
+        let (mut plan, stock) = bounded_grid_plan(25., None);
+        plan.wall_pass = true;
+        let g = plan.grid_for(&stock).unwrap();
+        let n = g.nx * g.ny;
+        let make_memory = || FrontMemory {
+            grid: g,
+            generation: stock.generation(),
+            cleared: HeightsGrid::filled(n, 9.0, false),
+        };
+        plan.give_memory(make_memory());
+        let mut saw_cancel = false;
+        for polls in 1..200 {
+            let signal = CancelAfter(AtomicUsize::new(polls));
+            match plan.build_layer(&stock, &signal) {
+                Err(_) => {
+                    saw_cancel = true;
+                    assert!(
+                        plan.memory.is_some(),
+                        "cancellation at poll {polls} discarded carried steering memory"
+                    );
+                    assert!(
+                        !plan.report.stock_top_carried,
+                        "cancellation at poll {polls} set stock_top_carried without a layer"
+                    );
+                    assert!(plan.layer.is_none());
+                }
+                Ok(()) => {
+                    assert!(plan.memory.is_none());
+                    assert!(plan.report.stock_top_carried);
+                    assert!(!plan.wall_skin.is_empty());
+                    break;
+                }
+            }
+        }
+        assert!(saw_cancel, "expected at least one cancellation point");
+    }
+
+    #[test]
+    fn cancelling_wall_phase_with_wall_skin_preserves_retry_and_clears_skin() {
+        // Cancellation during wall planning while `wall_skin` is active must
+        // roll back any queued wall motions and leave `walls_done == false` so
+        // retrying either runs the wall phase or restores `wall_skin` (#26).
+        let mut m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+        for y in [5.1f64, 9.5, 11., 12.5, 14., 15.5, 17., 20.9] {
+            let pre = Motion {
+                id: 0,
+                operation: "pre".into(),
+                tool: m.tools[0].id.clone(),
+                feed_mm_min: Some(100.),
+                kind: MoveKind::Cut,
+                curve: Curve::Line {
+                    start: [3.5, y, 8.],
+                    end: [22.5, y, 8.],
+                },
+            };
+            let delta = stock
+                .preview_sweep(&tool, &pre, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        let crate::pocket::Operation::AdaptivePocket(mut p) = m.operations.remove(0) else {
+            panic!("fixture");
+        };
+        p.pocket.entry =
+            Some(serde_json::from_value(serde_json::json!({ "kind": "stock_edge" })).unwrap());
+        let mut plan = EngagementFrontPlan::prepare(
+            p.pocket,
+            &m.tools[0],
+            stock.spec(),
+            m.initial_position_mm,
+            0.8,
+            true,
+            &NeverCancelled,
+        )
+        .unwrap()
+        .with_wall_runs(false);
+        plan.wall_pass = true;
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        assert!(!plan.wall_skin.is_empty(), "wall_skin must be active");
+        plan.walls_done = true;
+        while let Some(motion) = plan
+            .next_motion_with_stock(&stock, &NeverCancelled)
+            .unwrap()
+        {
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        let before = material_cells(&plan);
+        assert!(before > 0, "wall skin must still hold reachable material");
+        // Re-enable the wall phase and sweep cancellation polls across it.
+        plan.walls_done = false;
+        plan.finished = false;
+        let mut saw_cancel = false;
+        let mut first_motion = None;
+        for polls in 1..400 {
+            let signal = CancelAfter(AtomicUsize::new(polls));
+            match plan.next_motion_with_stock(&stock, &signal) {
+                Err(_) => {
+                    saw_cancel = true;
+                    assert!(
+                        !plan.walls_done,
+                        "cancellation at poll {polls} marked walls_done prematurely"
+                    );
+                    assert!(
+                        !plan.wall_skin.is_empty(),
+                        "cancellation at poll {polls} cleared wall_skin before retry"
+                    );
+                    assert!(
+                        plan.pending.is_empty(),
+                        "cancellation at poll {polls} left partial wall motions queued"
+                    );
+                    assert!(!plan.finished);
+                    assert_eq!(
+                        material_cells(&plan),
+                        before,
+                        "cancellation at poll {polls} leaked cleared marks"
+                    );
+                }
+                Ok(motion) => {
+                    first_motion = motion;
+                    break;
+                }
+            }
+        }
+        assert!(saw_cancel, "expected at least one cancellation point");
+        if first_motion.is_none() {
+            first_motion = plan
+                .next_motion_with_stock(&stock, &NeverCancelled)
+                .unwrap();
+        }
+        assert!(
+            first_motion.is_some(),
+            "resumed wall phase must emit motions"
+        );
+        let mut emitted = 0usize;
+        if let Some(motion) = first_motion {
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+            emitted += 1;
+        }
+        while let Some(motion) = plan
+            .next_motion_with_stock(&stock, &NeverCancelled)
+            .unwrap()
+        {
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+            emitted += 1;
+            if emitted >= 200 {
+                break;
+            }
+        }
+        assert!(plan.walls_done);
+        assert!(
+            material_cells(&plan) < before,
+            "resumed planning must clear deferred wall skin ({} -> {})",
+            before,
+            material_cells(&plan)
+        );
+    }
+
+    #[test]
+    fn cancelling_revive_thin_starts_preserves_restored_wall_remnants() {
+        // Cancellation inside `revive_thin_starts` must not drop unprocessed
+        // starts from `layer.thin` or partially mutate `layer.dead` /
+        // `layer.candidates`, so retrying revives every restored wall remnant
+        // (#26).
+        let (mut plan, stock) = bounded_grid_plan(25., None);
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        plan.wall_skin.clear();
+        plan.wall_skin_restored = true;
+        {
+            let layer = plan.layer.as_mut().unwrap();
+            layer.candidates.clear();
+            layer.thin.clear();
+            let g = layer.g;
+            // Populate > 256 thin starts with their cells marked dead so both
+            // the initial (n == 0) and mid-loop (n == 256) cancellation checks
+            // are exercised.
+            for j in 5..25 {
+                for i in 5..21 {
+                    let k = g.idx(i, j);
+                    layer.dead[k] = true;
+                    layer.thin.push(g.center(k));
+                }
+            }
+        }
+        let thin_before = plan.layer.as_ref().unwrap().thin.clone();
+        assert!(thin_before.len() > 256);
+        let dead_before = plan.layer.as_ref().unwrap().dead.clone();
+        // Cancel at n == 0 (0 permitted polls), n == 256 (1), and post-loop (2).
+        for polls in [0usize, 1, 2] {
+            let signal = CancelAfter(AtomicUsize::new(polls));
+            assert!(
+                plan.revive_thin_starts(&signal).is_err(),
+                "expected cancellation at poll {polls}"
+            );
+            let layer = plan.layer.as_ref().unwrap();
+            assert_eq!(
+                layer.thin, thin_before,
+                "cancellation at poll {polls} dropped unprocessed thin starts"
+            );
+            assert!(
+                layer.candidates.is_empty(),
+                "cancellation at poll {polls} mutated candidates"
+            );
+            assert_eq!(
+                layer.dead, dead_before,
+                "cancellation at poll {polls} mutated dead flags"
+            );
+        }
+        // Retry without cancellation: all thin starts must be revived.
+        assert!(plan.revive_thin_starts(&NeverCancelled).unwrap());
+        let layer = plan.layer.as_ref().unwrap();
+        assert!(layer.thin.is_empty());
+        assert_eq!(layer.candidates.len(), thin_before.len());
     }
 }

@@ -5,6 +5,7 @@ use super::{CancelSignal, Layer, Near, cells2_within};
 
 pub(super) fn candidates(
     layer: &Layer,
+    reach: &[u64],
     radius: f64,
     cancel: &impl CancelSignal,
 ) -> Result<Vec<usize>, String> {
@@ -44,12 +45,12 @@ pub(super) fn candidates(
             if !(j[0]..=j[1]).any(|row| {
                 let a = row * stride + i[0] / 64;
                 let b = row * stride + i[1] / 64;
-                layer.bits.reach[a..=b].iter().any(|&word| word != 0)
+                reach[a..=b].iter().any(|&word| word != 0)
             }) {
                 continue;
             }
             let clear_of = Near::new(&layer.bits.any, stride, i, j, blocked, cancel)?;
-            let close_to = Near::new(&layer.bits.reach, stride, i, j, beside, cancel)?;
+            let close_to = Near::new(reach, stride, i, j, beside, cancel)?;
             for row in y..bottom {
                 for w in words.clone() {
                     let t = (row - j[0]) * close_to.words + w - close_to.first_word;

@@ -2,36 +2,36 @@
   "name": "roughing-adaptive-large",
   "operations": {
     "rough": {
-      "air_cut_mm": 8978.583,
-      "cut_mm": 64819.665,
-      "cycle_seconds_exact_stop": 4876.012,
-      "cycle_seconds_tangent": 4873.7,
+      "air_cut_mm": 8478.36,
+      "cut_mm": 64177.078,
+      "cycle_seconds_exact_stop": 4806.175,
+      "cycle_seconds_tangent": 4803.88,
       "engagement": {
-        "cut_mm": 50013.094,
-        "entry_feed_mean_deg": 87.35,
-        "entry_feed_mm": 31.588,
+        "cut_mm": 50082.99,
+        "entry_feed_mean_deg": 85.24,
+        "entry_feed_mm": 31.877,
         "limit_deg": 60.0,
-        "link_mm": 6394.859,
+        "link_mm": 5866.083,
         "link_none_share": 0.9272,
         "max_deg": 60.0,
-        "mean_deg": 52.6,
-        "none_share": 0.004,
+        "mean_deg": 52.57,
+        "none_share": 0.0039,
         "over_share": 0.0,
-        "under_10_20_share": 0.0903,
-        "under_20_share": 0.0641,
-        "within_10_share": 0.8415
+        "under_10_20_share": 0.0808,
+        "under_20_share": 0.0657,
+        "within_10_share": 0.8496
       },
-      "link_mm": 6394.859,
-      "moves": 4168,
-      "plunges": 174,
-      "rapid_mm": 19944.363,
+      "link_mm": 5866.083,
+      "moves": 4089,
+      "plunges": 170,
+      "rapid_mm": 18471.942,
       "removed_mm3": 2418061.169,
-      "retracts": 348
+      "retracts": 340
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 4876.012,
-    "cycle_seconds_tangent": 4873.7,
+    "cycle_seconds_exact_stop": 4806.175,
+    "cycle_seconds_tangent": 4803.88,
     "material": {
       "leftover_mm3": [
         87492.271,
@@ -42,8 +42,8 @@
         17399.627
       ]
     },
-    "moves": 4168,
+    "moves": 4089,
     "post_error": null,
-    "posted_blocks": 4325
+    "posted_blocks": 4215
   }
 }
