@@ -1957,6 +1957,23 @@ climb milling and on the left conventional: `axis="x"` cuts conventional and
 cuts uphill or downhill; that depends on the surface, not on this option.)
 The report has `one_way: true` when it is set.
 
+`axial_stock_to_leave_mm` (#618) sets the floor stock apart from the walls'
+(`stock_to_leave_mm`, which otherwise sets both), as established CAM's axial
+and radial stock to leave.
+- **Ball:** the ball rests on the part offset by the radial stock, then stands
+  the difference higher, or lower. A wall keeps the radial stock, a floor the
+  axial, and a plane at angle θ keeps radial + (axial − radial)·cos θ.
+- **Proofs:** every clearance and accuracy proof runs on the path at the
+  radial stock, exactly as without the option. The path cut is that proven
+  path moved up or down by the difference. A centre moved by d is at most d
+  nearer the part, so a lowered path still keeps the axial stock.
+- **Flat and bull nose:** their radius and corner grow by the radial stock, and
+  their tip lifts by the axial.
+- Air omission and rest finishing measure heights with the axial stock.
+- Arc fitting is not used when the two differ. Its two-ball tube assumes a
+  single offset.
+- The report gives `axial_stock_to_leave_mm` when it differs.
+
 `contain_by` (#618) says what a containment (`Limits(contain=...)`) holds in,
 as established CAM offers it ("tool inside the boundary", "tool centre on the
 boundary", a contact-point boundary for finishing a selected area):
