@@ -58,6 +58,7 @@ fn stock() -> StockSpec {
 fn operation(r: PlanarRegion) -> PocketOperation {
     PocketOperation {
         wall_passes: None,
+        rows_by_area: false,
         max_stay_down_mm: None,
         link_feed_mm_min: None,
         limits: None,
@@ -1295,4 +1296,80 @@ fn pocket_links_proven_clear_take_the_link_feed_and_cut_nothing() {
     op.link_feed_mm_min = Some(3000.);
     let stockless = PocketPlan::prepare(op, &tool(), &stock(), [0., 0., 12.], 1, &cancel);
     assert!(stockless.err().unwrap().contains("proven against committed stock"));
+}
+
+// #25: `rows_by_area` cuts the rows beside an island in stay-down runs, not
+// with a lift over the island on every row. Checked from the motions and the region's own numbers: the same
+// row pieces at every depth (as undirected segments), fewer plunges, and every
+// link a stepover link that keeps the cutter off the island.
+#[test]
+fn rows_by_area_cuts_each_side_of_an_island_in_one_run() {
+    let run = |on: bool| {
+        let mut op = operation(region());
+        op.rows_by_area = on;
+        let mut p = plan(op);
+        let motions = drain(&mut p);
+        (motions, p.report().row_runs)
+    };
+    let (plain, plain_runs) = run(false);
+    let (ordered, runs) = run(true);
+    assert_eq!(plain_runs, None);
+    // One run: with this small island the stepover links (their legs round
+    // its corners) carry the tool from one side to the other at depth.
+    assert_eq!(runs, Some(1));
+    let cuts = |motions: &[Motion]| {
+        let mut found: Vec<[i64; 5]> = motions
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .filter_map(|m| match m.curve {
+                Curve::Line { start, end } => {
+                    let scaled = |p: Vec3| [(p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64];
+                    let (a, b) = (scaled(start), scaled(end));
+                    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                    Some([(start[2] * 1e6).round() as i64, a[0], a[1], b[0], b[1]])
+                }
+                _ => None,
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(cuts(&plain), cuts(&ordered));
+    let count = |motions: &[Motion], kind: MoveKind| motions.iter().filter(|m| m.kind == kind).count();
+    assert!(count(&ordered, MoveKind::Plunge) < count(&plain, MoveKind::Plunge));
+    assert!(count(&ordered, MoveKind::Retract) < count(&plain, MoveKind::Retract));
+    assert!(count(&ordered, MoveKind::Link) > count(&plain, MoveKind::Link));
+    // The cutter (radius 2) stays off the island (7..13 x 5..11): the distance
+    // from a point to the rectangle is convex along a link, so its least
+    // value is found by ternary search.
+    let off_island = |p: [f64; 2]| {
+        let dx = (7. - p[0]).max(p[0] - 13.).max(0.);
+        let dy = (5. - p[1]).max(p[1] - 11.).max(0.);
+        dx.hypot(dy)
+    };
+    for m in ordered.iter().filter(|m| m.kind == MoveKind::Link) {
+        let Curve::Line { start, end } = m.curve else {
+            panic!("a link that is not a line")
+        };
+        assert_eq!(start[2], end[2]);
+        let length = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+        assert!(length <= 4. * 1.5 + 1e-9, "a link longer than four stepovers: {length}");
+        let at = |t: f64| {
+            off_island([
+                start[0] + t * (end[0] - start[0]),
+                start[1] + t * (end[1] - start[1]),
+            ])
+        };
+        let (mut low, mut high) = (0f64, 1f64);
+        for _ in 0..80 {
+            let (a, b) = (low + (high - low) / 3., high - (high - low) / 3.);
+            if at(a) <= at(b) {
+                high = b;
+            } else {
+                low = a;
+            }
+        }
+        let nearest = at((low + high) / 2.).min(at(0.)).min(at(1.));
+        assert!(nearest >= 2. - 1e-4, "a link {nearest} mm from the island: {start:?} -> {end:?}");
+    }
 }
