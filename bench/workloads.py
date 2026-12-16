@@ -258,6 +258,19 @@ def _rest_pocket():
     return _options(module.build_rest_job())
 
 
+def _pocket_links(job, link_feed=None):
+    """A pocket job whose links at depth travel clear of stock (#645): a pocket open through
+    the stock ("open_slot"), or a closed pocket and its rest pocket ("closed_then_rest"),
+    plain or with link_feed_mm_min. The jobs are the independent regression's."""
+
+    def build():
+        import test_pocket_link_feed as source
+
+        return source.config(getattr(source, job), link_feed)
+
+    return build
+
+
 def _rest_target():
     """The faced block (top at Z 5) with the 10 x 8 pocket down to Z 3."""
     import cadquery as cq
@@ -1044,6 +1057,34 @@ WORKLOADS = (
         {"face": ("Facing", 24), "pocket": ("Pocket", 25), "rest": ("RestPocket", 25)},
         _rest_pocket,
         _rest_target,
+    ),
+    Workload(
+        "pocket-open",
+        "mill",
+        "Pocket open through both ends of the stock: its passes link past the stock",
+        {"open": ("Pocket", 25)},
+        _pocket_links("open_slot"),
+    ),
+    Workload(
+        "pocket-open-link-feed",
+        "mill",
+        "The same open pocket with links proven clear of stock at 3000 mm/min",
+        {"open": ("Pocket", 25)},
+        _pocket_links("open_slot", 3000),
+    ),
+    Workload(
+        "rest-pocket-walls",
+        "mill",
+        "Closed 6 mm pocket, then a 2 mm rest pocket travelling along the cleared walls",
+        {"rough": ("Pocket", 25), "rest": ("RestPocket", 25)},
+        _pocket_links("closed_then_rest"),
+    ),
+    Workload(
+        "rest-pocket-walls-link-feed",
+        "mill",
+        "The same pocket and rest pocket with links proven clear of stock at 3000 mm/min",
+        {"rough": ("Pocket", 25), "rest": ("RestPocket", 25)},
+        _pocket_links("closed_then_rest", 3000),
     ),
     Workload(
         "adaptive-pocket",
