@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 mod fiber;
 mod support;
+mod window;
 type Vertex = [u32; 2];
 type GridEdge = [Vertex; 2];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -891,6 +892,16 @@ impl WaterlineOperation {
         }
     }
 }
+/// The part of the surface a contained waterline's levels are contoured on
+/// (#669, `waterline/window.rs`): the containment's box grown by more than
+/// the ball's inflated radius and the contour error, and the facets of the
+/// surface cut to it out of the surface's own.
+#[derive(Clone, Debug, Serialize)]
+pub struct ContourWindow {
+    pub xy_mm: [f64; 4],
+    pub facets: usize,
+    pub surface_facets: usize,
+}
 #[derive(Serialize)]
 pub struct WaterlineReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -917,6 +928,13 @@ pub struct WaterlineReport {
     /// something. Skipped when none did.
     #[serde(skip_serializing_if = "is_zero")]
     pub scallop_levels: usize,
+    /// Flat and bull-nose end mills (#46): levels grown by half of
+    /// `contour_error_mm` with their runs of short strokes joined within
+    /// the other half, where that at least halved the level's strokes (a
+    /// curved wall's faceted shadow). The path there is within the contour
+    /// error outside the exact one. Skipped when none was.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub joined_levels: usize,
     /// Ball end mills (#552): main levels added (or a bottom level raised)
     /// at the foot of the walls standing on an upward flat face, the ball
     /// on the face by the contours' clearance plus `contour_error_mm`.
@@ -1029,6 +1047,10 @@ pub struct WaterlineReport {
     /// over them), one entry per gap, with the levels it was found at. The
     /// toolpath is unchanged; this says what it leaves. Empty when none.
     pub unreached_material: Vec<WaterlineUnreached>,
+    /// A ball end mill under a containment (#669): the levels are contoured
+    /// on the surface cut to this window, not on all of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contour_window: Option<ContourWindow>,
 }
 /// A gap of the part a flat or bull-nose Waterline cannot enter (#568).
 #[derive(Debug, Serialize)]
@@ -1056,9 +1078,14 @@ pub struct WaterlinePlan {
     /// shadow; the corner radius (grown by the offset) of a bull nose.
     flat_target: Option<PreparedRoughingTarget>,
     flat_corner: f64,
+    /// The flat levels' shadows, each built on the last (#46).
+    flat_shadows: crate::roughing::ShadowCache,
     op: WaterlineOperation,
     spec: StockSpec,
     surface: PreparedSurface,
+    /// The surface cut to a containment's window, for the levels' contours
+    /// only (#669); everything else is proven on `surface`.
+    contour_surface: Option<PreparedSurface>,
     radius: f64,
     inflated: f64,
     protected: f64,
@@ -1427,6 +1454,21 @@ fn nearest_on_loop(edges: &[Stroke], p: [f64; 2]) -> (f64, [f64; 2]) {
         acc += l;
     }
     (best.1, best.2)
+}
+/// The height after `i` of the `laps` equal shares a ramp of several laps
+/// descends from `from` to `to`: exactly `from` before the first and exactly
+/// `to` after the last. (`from - laps * step` can be a rounding off `to`:
+/// 37 laps from -1 to -3.4 end at -3.4000000000000004. The level's own lap
+/// then started 4e-16 mm from where the ramp ended, and the run was refused
+/// as a break in the motion.)
+fn lap_height(from: f64, to: f64, i: usize, laps: usize) -> f64 {
+    if i == 0 {
+        from
+    } else if i >= laps {
+        to
+    } else {
+        from - i as f64 * ((from - to) / laps as f64)
+    }
 }
 /// A ramp along a loop from its start, `length` long, descending linearly
 /// from `from` to `to` (#46); it ends exactly at `to`.
@@ -2262,6 +2304,30 @@ impl WaterlinePlan {
             (None, None)
         };
         let surface = op.surface.prepare(op.floor_z_mm, op.tolerance_mm, cancel)?;
+        // A ball end mill under a containment contours its levels on the
+        // surface cut to the containment's box, grown by more than anything
+        // a contour point inside the box is decided by: the inflated radius,
+        // the contour error and a fiber cell (#669, `window.rs`).
+        let contour_window = match (
+            &cutter.shape,
+            region_limits.as_ref().and_then(|l| l.contain_bounds()),
+        ) {
+            (CutterShape::Ball, Some([x0, y0, x1, y1])) => {
+                let grow = inflated
+                    + op.contour_error_mm
+                    + op.safety_margin_mm
+                    + FIBER_CELL_MM
+                    + 64. * op.tolerance_mm;
+                let xy_mm = [x0 - grow, y0 - grow, x1 + grow, y1 + grow];
+                window::cut(&op.surface, xy_mm, op.floor_z_mm, op.tolerance_mm)
+                    .map(|mesh| (xy_mm, mesh))
+            }
+            _ => None,
+        };
+        let contour_surface = contour_window
+            .as_ref()
+            .map(|(_, mesh)| mesh.prepare(op.floor_z_mm, op.tolerance_mm, cancel))
+            .transpose()?;
         let flat_target = matches!(cutter.shape, CutterShape::Flat | CutterShape::Bull { .. })
             .then(|| PreparedRoughingTarget::prepare(op.surface.clone(), op.tolerance_mm, cancel))
             .transpose()?;
@@ -2291,6 +2357,7 @@ impl WaterlinePlan {
             scallop_stepdown_mm: scallop.map(|(_, s)| s),
             outside_stock_loops: 0,
             scallop_levels: 0,
+            joined_levels: 0,
             foot_levels,
             scallop_mm,
             scallop_from_deg,
@@ -2330,11 +2397,17 @@ impl WaterlinePlan {
             reach_proof: None,
             shadow_error_mm: None,
             unreached_material: vec![],
+            contour_window: contour_window.as_ref().map(|(xy_mm, mesh)| ContourWindow {
+                xy_mm: *xy_mm,
+                facets: mesh.triangles.len(),
+                surface_facets: op.surface.triangles.len(),
+            }),
         };
         Ok(Self {
             op,
             spec: spec.clone(),
             surface,
+            contour_surface,
             radius,
             inflated,
             protected,
@@ -2357,6 +2430,7 @@ impl WaterlinePlan {
             region_limits,
             flat_target,
             flat_corner,
+            flat_shadows: Default::default(),
             ramp_entry,
             emission: None,
         })
@@ -2405,7 +2479,7 @@ impl WaterlinePlan {
                 (slot.z, self.contour_options(slot.z))
             })
             .collect();
-        let surface = &self.surface;
+        let surface = self.contour_surface.as_ref().unwrap_or(&self.surface);
         let values = crate::roughing::parallel::ordered(
             jobs.len(),
             workers,
@@ -2574,7 +2648,7 @@ impl WaterlinePlan {
             }
             if let Some(target) = &self.flat_target {
                 let z = self.schedule[self.slot].z;
-                let (mut loops, error, gaps) = flat_level_loops(
+                let (mut loops, error, gaps, joined_level) = flat_level_loops(
                     target,
                     z,
                     self.inflated,
@@ -2586,8 +2660,11 @@ impl WaterlinePlan {
                         .unwrap_or(self.op.stock_to_leave_mm)
                         + self.op.safety_margin_mm,
                     self.op.tolerance_mm,
+                    self.op.contour_error_mm,
+                    &mut self.flat_shadows,
                     cancel,
                 )?;
+                self.report.joined_levels += usize::from(joined_level);
                 self.add_gaps(z, gaps);
                 let before = loops.len();
                 loops.retain(|ring| {
@@ -3706,13 +3783,12 @@ impl WaterlinePlan {
             return Ok((ramp_curves(edges, from, to, s), s));
         }
         let laps = self.ramp_passes(length, total, from - to)?;
-        let step = (from - to) / laps as f64;
         let mut curves = vec![];
         for i in 0..laps {
             curves.extend(ramp_curves(
                 edges,
-                from - i as f64 * step,
-                from - (i + 1) as f64 * step,
+                lap_height(from, to, i, laps),
+                lap_height(from, to, i + 1, laps),
                 total,
             ));
         }
@@ -3740,13 +3816,12 @@ impl WaterlinePlan {
             return Ok(out_and_back(edges, from, to, ramp_split(edges, leg)));
         }
         let passes = self.ramp_passes(leg, total, from - to)?;
-        let step = (from - to) / passes as f64;
         let mut curves = vec![];
         for i in 0..passes {
             curves.extend(out_and_back(
                 edges,
-                from - i as f64 * step,
-                from - (i + 1) as f64 * step,
+                lap_height(from, to, i, passes),
+                lap_height(from, to, i + 1, passes),
                 total,
             ));
         }
@@ -4129,6 +4204,8 @@ pub(crate) fn flat_level_loops(
     corner: f64,
     allowance: f64,
     tolerance_mm: f64,
+    smooth: f64,
+    shadows: &mut crate::roughing::ShadowCache,
     cancel: &impl CancelSignal,
 ) -> Result<FlatLevel, String> {
     use crate::planar::{Boolean, ConstructionOptions};
@@ -4140,7 +4217,7 @@ pub(crate) fn flat_level_loops(
     let mut add = |tip: f64, reach: f64| -> Result<(), String> {
         cancelled(cancel)?;
         let shadow = target
-            .shadow_for_cutter(tip, allowance, reach, &mut 0, cancel)
+            .shadow_cached(shadows, tip, allowance, reach, &mut 0, cancel)
             .map_err(|e| format!("waterline flat-cutter shadow at Z{tip}: {e}"))?
             .region;
         if shadow.components.is_empty() {
@@ -4172,32 +4249,262 @@ pub(crate) fn flat_level_loops(
     if corner <= 0. {
         add(z, radius)?;
     } else {
-        // Bands thin near the tip (where the reach changes fastest).
+        // A band takes the part's outline at its lowest height and the
+        // corner's reach at its highest, so it stands off the part by what
+        // the reach grows over it and, on a sloping wall, by what the wall
+        // moves over it. The first is fastest near the tip, where the bands
+        // thin (cubically); the second is the same at every height, so no
+        // band is taller than twice the contour error either (#46: 24
+        // bands alone stood 0.1 to 0.2 mm off a 45 degree wall with a 1 mm
+        // corner). They are taken from the top down, so that each band's
+        // shadow is built on the one above it (`roughing::ShadowCache`);
+        // the level is their union either way.
         const BANDS: usize = 24;
         let reach =
             |u: f64| radius - corner + (corner * corner - (corner - u).powi(2)).max(0.).sqrt();
-        for k in 0..BANDS {
-            let u0 = corner * (k as f64 / BANDS as f64).powi(3);
-            let u1 = corner * ((k + 1) as f64 / BANDS as f64).powi(3);
-            add(z + u0, reach(u1))?;
-        }
+        let even = if smooth > 0. {
+            ((corner / (2. * smooth)).ceil() as usize).clamp(1, MAX_EVEN_BANDS)
+        } else {
+            1
+        };
+        let mut cuts: Vec<f64> = (0..=BANDS)
+            .map(|k| corner * (k as f64 / BANDS as f64).powi(3))
+            .chain((1..even).map(|k| corner * k as f64 / even as f64))
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        // Two cuts nearer than a thousandth of the corner make no band.
+        cuts.dedup_by(|b, a| *b - *a < corner * 1e-3);
         add(z + corner, radius)?;
+        for pair in cuts.windows(2).rev() {
+            add(z + pair[0], reach(pair[1]))?;
+        }
     }
     let Some(region) = region else {
-        return Ok((vec![], error, gaps));
+        return Ok((vec![], error, gaps, false));
     };
-    let mut loops = vec![];
-    for c in &region.definition().components {
-        for b in std::iter::once(&c.outer).chain(&c.holes) {
-            loops.push(Stroke::from_boundary(b));
+    let outlines = |region: &crate::planar::PreparedRegion| -> Vec<crate::planar::Boundary> {
+        region
+            .definition()
+            .components
+            .iter()
+            .flat_map(|c| std::iter::once(&c.outer).chain(&c.holes))
+            .cloned()
+            .collect()
+    };
+    let exact = outlines(&region);
+    let strokes =
+        |list: &[crate::planar::Boundary]| -> usize { list.iter().map(|b| b.vertices.len()).sum() };
+    // A curved wall's shadow is as faceted as the mesh, and its growth (a
+    // bull nose's 25 bands joined) gives a short line and a tiny arc per
+    // facet: thousands of strokes round one loop, each a move to plan,
+    // simulate, check and post (#46). Such a level is grown by half the
+    // contour error and its runs of short strokes joined within the rest of
+    // it (`joined`): every point of the path within the contour error
+    // outside the exact one, never inside it. A point of the region is half
+    // the error or more inside the grown region's boundary, and the joined
+    // outline stays under half the error from that boundary. A level this
+    // does not at least halve is cut on its exact loops, as before: nothing
+    // is moved for nothing.
+    let mut chosen = None;
+    if smooth > 0. && strokes(&exact) >= MIN_STROKES_TO_JOIN {
+        cancelled(cancel)?;
+        if let Ok(grown) = region.offset_prepared(-smooth / 2.) {
+            let grown = grown.into_parts().1;
+            let budget = smooth / 2.
+                - (grown.definition().boundary_error_mm - region.definition().boundary_error_mm)
+                    .max(0.)
+                - 64. * tolerance_mm;
+            if budget > 0. {
+                let candidate: Vec<_> =
+                    outlines(&grown).iter().map(|b| joined(b, budget)).collect();
+                if 2 * strokes(&candidate) <= strokes(&exact) {
+                    chosen = Some(candidate);
+                }
+            }
         }
     }
-    Ok((loops, error, gaps))
+    let joined_level = chosen.is_some();
+    let loops = chosen
+        .unwrap_or(exact)
+        .iter()
+        .map(Stroke::from_boundary)
+        .collect();
+    Ok((loops, error, gaps, joined_level))
 }
 
+/// The most even bands a bull-nose level's corner is cut into, whatever the
+/// contour error asks (#46): a level's time is its bands'.
+const MAX_EVEN_BANDS: usize = 200;
+
+/// The fewest strokes a level has before joining them is tried (#46): a
+/// prismatic level, a few lines and arcs, is never moved.
+const MIN_STROKES_TO_JOIN: usize = 64;
+
 /// A flat or bull-nose level: its tool-centre loops, the largest stated
-/// error of the shadows they were offset from, and the gaps it passes over.
-pub(crate) type FlatLevel = (Vec<Vec<Stroke>>, f64, Vec<LevelGap>);
+/// error of the shadows they were offset from, the gaps it passes over, and
+/// whether it was grown by half the contour error and its short strokes
+/// joined (#46).
+pub(crate) type FlatLevel = (Vec<Vec<Stroke>>, f64, Vec<LevelGap>, bool);
+
+/// A closed outline with its runs of short strokes replaced by fewer
+/// strokes (#46, #23), every point of either within `error` of the other.
+/// An arc whose sagitta is at most a quarter of the error becomes its chord.
+/// Each run of straight strokes between the arcs that remain is then taken
+/// in arcs where four or more of its vertices lie on one within three
+/// quarters of the error both ways (`finishing::arc_band`: the circle
+/// through a stretch's first, middle and last vertex, a steady turn, each
+/// chord's sagitta counted), the longest stretch first found from each
+/// vertex; what is left straight is thinned (Douglas-Peucker, its ends
+/// kept) within the same three quarters. Larger arcs are kept as they are:
+/// a prismatic corner stays one arc.
+fn joined(b: &crate::planar::Boundary, error: f64) -> crate::planar::Boundary {
+    let n = b.vertices.len();
+    if n < 4 || error <= 0. {
+        return b.clone();
+    }
+    let mut v = b.vertices.clone();
+    for i in 0..n {
+        if v[i][2] != 0. {
+            let next = v[(i + 1) % n];
+            let chord = (next[0] - v[i][0]).hypot(next[1] - v[i][1]);
+            // bulge = tan(sweep / 4) = 2 sagitta / chord.
+            if v[i][2].abs() * chord / 2. <= error / 4. {
+                v[i][2] = 0.;
+            }
+        }
+    }
+    // Arcs through the straight runs. A fitted arc is marked by its bulge
+    // on its first vertex, with the vertices it passes over dropped; the
+    // vertices of the arcs the outline had are left alone.
+    let had_arc: Vec<bool> = v.iter().map(|p| p[2] != 0.).collect();
+    let start = (0..n).find(|&i| had_arc[i]).unwrap_or(0);
+    let mut dropped = vec![false; n];
+    let mut fitted = vec![false; n];
+    let mut i = start;
+    while i < start + n {
+        if had_arc[i % n] {
+            i += 1;
+            continue;
+        }
+        // The straight strokes from vertex i: up to the next arc's start, or
+        // once round an outline that has none (never past where it began).
+        let mut end = i;
+        while end < start + n && !had_arc[end % n] {
+            end += 1;
+        }
+        let run: Vec<[f64; 2]> = (i..=end).map(|k| [v[k % n][0], v[k % n][1]]).collect();
+        let fits = |count: usize| crate::finishing::arc_band(&run[..count], 0.75 * error);
+        // The longest stretch from here that one arc takes: doubled while it
+        // fits, then narrowed between the last that did and the first that
+        // did not.
+        let (mut best, mut count) = (None, 4usize);
+        while count <= run.len() {
+            match fits(count) {
+                Some(arc) => best = Some((count, arc)),
+                None => break,
+            }
+            if count == run.len() {
+                break;
+            }
+            count = (2 * count).min(run.len());
+        }
+        if let Some((taken, _)) = best {
+            let (mut low, mut high) = (taken, count.min(run.len()));
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                match fits(middle) {
+                    Some(arc) => {
+                        best = Some((middle, arc));
+                        low = middle;
+                    }
+                    None => high = middle,
+                }
+            }
+        }
+        // A stretch a straight stroke takes within the same error is left to
+        // the thinning below: an arc is for what a line cannot follow.
+        let best = best.filter(|(_, (centre, sweep, _))| {
+            let radius = (run[0][0] - centre[0]).hypot(run[0][1] - centre[1]);
+            radius * (1. - (sweep / 2.).cos()) > 0.75 * error
+        });
+        match best {
+            Some((taken, (_, sweep, _))) => {
+                // bulge = tan(sweep / 4), counter-clockwise positive.
+                v[i % n][2] = (sweep / 4.).tan();
+                fitted[i % n] = true;
+                for k in i + 1..i + taken - 1 {
+                    dropped[k % n] = true;
+                }
+                i += taken - 1;
+            }
+            None => i += 1,
+        }
+    }
+    if fitted.iter().any(|f| *f) {
+        let kept: Vec<[f64; 3]> = (0..n).filter(|&k| !dropped[k]).map(|k| v[k]).collect();
+        // What is left straight between the arcs is thinned below.
+        return thinned(kept, error);
+    }
+    thinned(v, error)
+}
+
+/// `joined`'s last step: the runs of straight strokes between an outline's
+/// arcs thinned within three quarters of `error`, their ends kept.
+fn thinned(v: Vec<[f64; 3]>, error: f64) -> crate::planar::Boundary {
+    let n = v.len();
+    if n < 4 {
+        return crate::planar::Boundary { vertices: v };
+    }
+    let Some(first) = (0..n).find(|&i| v[i][2] != 0.) else {
+        return simplified(&crate::planar::Boundary { vertices: v }, 0.75 * error);
+    };
+    // Distance from vertex p to the segment a-b.
+    let off = |p: usize, a: usize, b: usize| {
+        let (ax, ay) = (v[a][0], v[a][1]);
+        let (ex, ey) = (v[b][0] - ax, v[b][1] - ay);
+        let (wx, wy) = (v[p][0] - ax, v[p][1] - ay);
+        let l = ex * ex + ey * ey;
+        let t = if l > 0. {
+            ((wx * ex + wy * ey) / l).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (wx - t * ex).hypot(wy - t * ey)
+    };
+    let mut keep = vec![false; n];
+    // From the first arc round the ring: an arc keeps both its ends, and the
+    // straight run from one arc's end to the next arc's start is thinned.
+    let mut i = first;
+    while i < first + n {
+        keep[i % n] = true;
+        if v[i % n][2] != 0. {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < first + n && v[end % n][2] == 0. {
+            end += 1;
+        }
+        // Straight strokes from vertex i to vertex end (an arc's start, or
+        // the first arc again).
+        keep[end % n] = true;
+        let mut spans = vec![(i, end)];
+        while let Some((a, z)) = spans.pop() {
+            let (worst, at) = ((a + 1)..z)
+                .map(|k| (off(k % n, a % n, z % n), k))
+                .fold((0f64, a), |m, x| if x.0 > m.0 { x } else { m });
+            if worst > 0.75 * error {
+                keep[at % n] = true;
+                spans.push((a, at));
+                spans.push((at, z));
+            }
+        }
+        i = end;
+    }
+    crate::planar::Boundary {
+        vertices: (0..n).filter(|&k| keep[k]).map(|k| v[k]).collect(),
+    }
+}
 
 /// A closed outline with every vertex dropped that lies within `error` of
 /// the outline kept (Douglas-Peucker on the ring split at its first vertex
@@ -4336,6 +4643,225 @@ fn band_gaps(
 }
 
 #[cfg(test)]
+mod joined_tests {
+    use super::*;
+    use crate::planar::Boundary;
+
+    /// The distance from `p` to the nearest point of the outline's chords
+    /// (its arcs here are flat enough to be read as chords, or absent).
+    fn to_outline(p: [f64; 2], b: &Boundary) -> f64 {
+        let v = &b.vertices;
+        (0..v.len())
+            .map(|i| {
+                let (a, c) = (v[i], v[(i + 1) % v.len()]);
+                let (ex, ey) = (c[0] - a[0], c[1] - a[1]);
+                let l = ex * ex + ey * ey;
+                let t = if l > 0. {
+                    (((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / l).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                (a[0] + t * ex - p[0]).hypot(a[1] + t * ey - p[1])
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// A circle of radius `r` as a faceted shadow grown: `n` short lines,
+    /// each followed by a tiny arc (bulge `bulge`) round the facet's corner.
+    fn faceted(r: f64, n: usize, bulge: f64) -> Boundary {
+        let mut vertices = vec![];
+        for k in 0..n {
+            let at = |f: f64| {
+                let a = std::f64::consts::TAU * (k as f64 + f) / n as f64;
+                (r * a.cos(), r * a.sin())
+            };
+            let ((x0, y0), (x1, y1)) = (at(0.), at(0.9));
+            vertices.push([x0, y0, 0.]);
+            vertices.push([x1, y1, bulge]);
+        }
+        Boundary { vertices }
+    }
+
+    /// Points along an outline: its vertices, and eight more along every
+    /// stroke (on the arc, for a stroke with a bulge).
+    fn along(b: &Boundary) -> Vec<[f64; 2]> {
+        let v = &b.vertices;
+        let mut points = vec![];
+        for i in 0..v.len() {
+            let (p, q) = (v[i], v[(i + 1) % v.len()]);
+            let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+            let chord = dx.hypot(dy);
+            for k in 0..8 {
+                let t = k as f64 / 8.;
+                if p[2] == 0. {
+                    points.push([p[0] + t * dx, p[1] + t * dy]);
+                    continue;
+                }
+                // bulge = tan(sweep / 4): the centre is on the chord's
+                // bisector, to the left for a counter-clockwise arc.
+                let sweep = 4. * p[2].atan();
+                let radius = chord / (2. * (sweep / 2.).sin().abs());
+                let to_centre = (radius * radius - chord * chord / 4.).max(0.).sqrt()
+                    * if sweep.abs() > std::f64::consts::PI {
+                        -1.
+                    } else {
+                        1.
+                    }
+                    * sweep.signum();
+                let centre = [
+                    (p[0] + q[0]) / 2. - dy / chord * to_centre,
+                    (p[1] + q[1]) / 2. + dx / chord * to_centre,
+                ];
+                let from = (p[1] - centre[1]).atan2(p[0] - centre[0]);
+                let angle = from + t * sweep;
+                points.push([
+                    centre[0] + radius * angle.cos(),
+                    centre[1] + radius * angle.sin(),
+                ]);
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn a_faceted_circle_is_joined_into_a_few_arcs() {
+        let (r, error) = (35., 0.005);
+        let exact = faceted(r, 1000, 0.001);
+        let joined = joined(&exact, error);
+        // An arc takes up to half a turn: the 2,000 strokes become a
+        // handful of arcs (#23), every stroke of the result one of them.
+        assert!(
+            (2..=8).contains(&joined.vertices.len()),
+            "{}",
+            joined.vertices.len()
+        );
+        let fitted = joined.vertices.iter().filter(|v| v[2] > 0.).count();
+        assert!(
+            fitted >= 2 && fitted + 1 >= joined.vertices.len(),
+            "{:?}",
+            joined.vertices
+        );
+        // Every vertex kept is one of the outline's, and each outline is
+        // within the error of the other: the arcs' points of the faceted
+        // outline's chords, and its vertices of the circle the arcs lie on.
+        for v in &joined.vertices {
+            assert!(exact.vertices.iter().any(|w| w[0] == v[0] && w[1] == v[1]));
+        }
+        let arcs = along(&joined);
+        for p in &arcs {
+            assert!(to_outline(*p, &exact) <= error, "{p:?}");
+            assert!((p[0].hypot(p[1]) - r).abs() <= error);
+        }
+        for v in &exact.vertices {
+            let nearest = arcs
+                .iter()
+                .map(|p| (p[0] - v[0]).hypot(p[1] - v[1]))
+                .fold(f64::INFINITY, f64::min);
+            // The arcs are sampled every sixteenth of a stroke at most
+            // 110 mm long: a sample within 7 mm along it, and the arc itself
+            // within the error across it.
+            assert!((v[0].hypot(v[1]) - r).abs() <= error && nearest < 8.);
+        }
+        // The same outline, the same result.
+        assert_eq!(joined, super::joined(&exact, error));
+    }
+
+    #[test]
+    fn straight_runs_that_are_no_arc_are_thinned_as_lines() {
+        // A slot's outline: two long straight sides in 200 collinear pieces
+        // each, its ends half circles drawn as 60 chords. The sides become
+        // one stroke each; the ends, arcs.
+        let mut vertices = vec![];
+        for k in 0..200 {
+            vertices.push([40. * k as f64 / 200., -5., 0.]);
+        }
+        for k in 0..60 {
+            let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * k as f64 / 60.;
+            vertices.push([40. + 5. * a.cos(), 5. * a.sin(), 0.]);
+        }
+        for k in 0..200 {
+            vertices.push([40. - 40. * k as f64 / 200., 5., 0.]);
+        }
+        for k in 0..60 {
+            let a = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * k as f64 / 60.;
+            vertices.push([5. * a.cos(), 5. * a.sin(), 0.]);
+        }
+        let exact = Boundary { vertices };
+        let joined = joined(&exact, 0.01);
+        assert!(joined.vertices.len() <= 12, "{:?}", joined.vertices);
+        let straight = joined.vertices.iter().filter(|v| v[2] == 0.).count();
+        assert!((2..=8).contains(&straight), "{:?}", joined.vertices);
+        // Each long side is one stroke: nothing is kept along it between
+        // its ends.
+        for y in [-5., 5.] {
+            let on: Vec<f64> = joined
+                .vertices
+                .iter()
+                .filter(|v| v[1] == y && v[0] > 0.5 && v[0] < 39.5)
+                .map(|v| v[0])
+                .collect();
+            assert!(on.is_empty(), "{on:?}");
+        }
+        for p in along(&joined) {
+            assert!(to_outline(p, &exact) <= 0.01, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_real_arc_is_kept_and_only_the_runs_between_arcs_are_thinned() {
+        // A 20 mm square with corners rounded at 5 mm (bulge tan(22.5 deg)),
+        // its bottom side broken into 200 collinear pieces and its top side
+        // into a shallow zigzag 0.001 mm high.
+        let quarter = (std::f64::consts::FRAC_PI_8).tan();
+        let mut vertices = vec![];
+        for k in 0..200 {
+            vertices.push([5. + 10. * k as f64 / 200., 0., 0.]);
+        }
+        vertices.push([15., 0., quarter]);
+        vertices.push([20., 5., 0.]);
+        vertices.push([20., 15., quarter]);
+        for k in 0..=100 {
+            let y = if k % 2 == 1 { 20.001 } else { 20. };
+            vertices.push([15. - 10. * k as f64 / 100., y, 0.]);
+        }
+        let last = vertices.len() - 1;
+        vertices[last][2] = quarter;
+        vertices.push([0., 15., 0.]);
+        vertices.push([0., 5., quarter]);
+        let exact = Boundary { vertices };
+        let joined = joined(&exact, 0.005);
+        // The four corner arcs, whole, and four straight sides.
+        let arcs: Vec<_> = joined.vertices.iter().filter(|v| v[2] != 0.).collect();
+        assert_eq!(arcs.len(), 4);
+        assert!(arcs.iter().all(|v| v[2] == quarter));
+        assert_eq!(joined.vertices.len(), 8, "{:?}", joined.vertices);
+        for corner in [
+            [15., 0.],
+            [20., 5.],
+            [20., 15.],
+            [15., 20.],
+            [5., 20.],
+            [0., 15.],
+            [0., 5.],
+            [5., 0.],
+        ] {
+            assert!(
+                joined
+                    .vertices
+                    .iter()
+                    .any(|v| v[0] == corner[0] && v[1] == corner[1]),
+                "{corner:?}"
+            );
+        }
+        // An outline with nothing short enough is returned as it is.
+        let square = Boundary {
+            vertices: vec![[0., 0., 0.], [9., 0., 0.], [9., 9., 0.], [0., 9., 0.]],
+        };
+        assert_eq!(super::joined(&square, 0.005), square);
+    }
+}
+
+#[cfg(test)]
 mod bridge_tests {
     use super::*;
     /// A 10 x 10 square contour and the runs kept of it, as arc-length spans.
@@ -4404,6 +4930,25 @@ mod entry_tests {
                 assert_eq!(w[0].b, w[1].a, "{edges:?}");
             }
             assert_eq!(edges[edges.len() - 1].b, edges[0].a, "{edges:?}");
+        }
+    }
+    #[test]
+    fn a_ramp_of_several_laps_starts_and_ends_exactly_on_its_heights() {
+        // #46: `from - laps * ((from - to) / laps)` is a rounding off `to`
+        // for some heights and lap counts: 37 laps from -1 to -3.4 (a 6 mm
+        // ball entering a 6.8 mm hole) end at -3.4000000000000004, and the
+        // level's lap then started off the ramp's end.
+        for (from, to, laps) in [(-1., -3.4, 37usize), (0., -3.4, 5), (2.54, -3.4, 2)] {
+            let plain = from - laps as f64 * ((from - to) / laps as f64);
+            assert_ne!(
+                plain, to,
+                "{from} {to} {laps}: the plain product misses here"
+            );
+            assert_eq!(lap_height(from, to, 0, laps), from);
+            assert_eq!(lap_height(from, to, laps, laps), to);
+            for i in 0..laps {
+                assert!(lap_height(from, to, i, laps) > lap_height(from, to, i + 1, laps));
+            }
         }
     }
     #[test]

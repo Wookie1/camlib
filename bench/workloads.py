@@ -848,6 +848,16 @@ def _waterline():
     return dict(config, stock=stock)
 
 
+def _waterline_bull_cone():
+    # A bull-nose end mill down a 45 degree cone, a level a millimetre (#46).
+    return _options(_support("cone_waterline").bull_waterline_job())
+
+
+def _waterline_contained():
+    # A bore finished under a containment on a 150 x 100 mm plate with a spherical recess (#669).
+    return _options(_support("plate_window").contained_waterline_job())
+
+
 # --- production-density variants (engine performance at realistic density) ---
 
 
@@ -929,6 +939,13 @@ def _lathe(**changes):
         return _options(t.job(**changes).job)
 
     return build
+
+
+def _lathe_near_net():
+    """The stepped shaft from a near-net blank (a casting or forging, #50): 2 mm of skin over its two diameters."""
+    from test_turning_near_net import near_net
+
+    return _options(near_net().job)
 
 
 def _lathe_face_finish():
@@ -1635,6 +1652,20 @@ WORKLOADS = (
         _solid("waterline", "target"),
     ),
     Workload(
+        "waterline-bull-cone",
+        "mill",
+        "Waterline finishing of a 45 degree cone with a bull-nose end mill",
+        {"walls": ("Waterline", 46)},
+        _waterline_bull_cone,
+    ),
+    Workload(
+        "waterline-contained-bore",
+        "mill",
+        "Waterline finishing of a bore on a large plate, under a containment",
+        {"bore": ("Waterline", 669)},
+        _waterline_contained,
+    ),
+    Workload(
         "steep-and-shallow",
         "mill",
         "Steep-and-shallow finishing of a roof",
@@ -1762,6 +1793,13 @@ WORKLOADS = (
         "Face, rough and finish a stepped shaft",
         {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
         _lathe(),
+    ),
+    Workload(
+        "lathe-shaft-near-net",
+        "lathe",
+        "Face, rough and finish the stepped shaft from a blank 2 mm over size",
+        {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
+        _lathe_near_net,
     ),
     Workload(
         "lathe-shaft-face-finish",

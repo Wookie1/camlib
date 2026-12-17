@@ -347,9 +347,12 @@ class OffsetCurveBoundsTest(unittest.TestCase):
         self.assertTrue(math.isfinite(speed) and speed > 0)
         self.assertIsNone(accel)
         reach = cad._trim_reach(ad1)
-        a, b = ad1.Value(0.0).Coord(), ad1.Value(end).Coord()
+        # The chord's ends from the curve itself: at its last parameter, 9e-13 past the knot, the adaptor of OCP 8
+        # gives the basis point there moved along the normal of the span before the knot, which puts the kink on
+        # the chord and leaves nothing to bound. Whatever the adaptor gives, `reach` counts the gap to it.
+        a, b = oc1.Value(0.0).Coord(), oc1.Value(end).Coord()
         bound = reach(0.0, end, a, b, (0.0, 0.0))
-        actual = cad._segment_distance(ad1.Value(1e-8).Coord(), a, b)
+        actual = cad._segment_distance(oc1.Value(1e-8).Coord(), a, b)
         self.assertGreater(actual, 0.01)
         self.assertGreaterEqual(bound, actual)
 

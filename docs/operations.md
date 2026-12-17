@@ -86,6 +86,19 @@ How each operation honours them:
 | Parallel and its patterns, waterline, flat areas | Pass stretches whose cutter is not proven inside the limits are left out; the rest is cut as separate runs. Parallel and its patterns take `contain_by` (below) |
 | Drilling, bore, reaming, tapping, thread milling, slots | A hole or slot whose footprint enters an avoid area or leaves the containment is refused, naming it |
 
+A ball-end waterline under a containment contours its levels on the part of
+the surface the containment can reach (#669): the surface cut to the
+containment's box, grown by more than the ball's inflated radius and the
+contour error, so a small feature on a large plate is not paid for by the
+plate's rim and its other features at every level. Inside the containment
+the level is the same one; its polyline can differ within `contour_error_mm`
+from the one the whole surface gives, because the cell size a level is
+proven at is chosen for the whole level. Every move is still proven against
+the whole surface and the limits. The operation's report says so:
+`contour_window` (`xy_mm`, and `facets` of `surface_facets`). A flat or
+bull-nose waterline, and a surface wholly inside the window, are contoured as
+before.
+
 Every rapid and link is checked against the avoid areas; one that passes
 through an area below its top is refused (raise the clearance or retract
 height). Each check is a proof: samples must clear by at least half their
@@ -2856,8 +2869,31 @@ Required: `surface`, `floor_z_mm`, `top_z_mm`, `bottom_z_mm`, `stepdown_mm`,
 `clearance_z_mm`. Ball end mill contours at constant Z, the complement of
 parallel finishing on steep walls. A flat end mill's contours are the exact
 offset of the part's outline above each level; a bull nose's are built the
-same way in thin bands over its corner height, never closer than allowed and
-at most a few hundredths of the corner radius farther out.
+same way in thin bands over its corner height, never closer than allowed.
+Each band is grown by the largest reach of the corner in it, a few hundredths
+of the corner radius more than its least; and it takes the part's outline at
+its own lowest height, so on a sloping wall it also stands off by what the
+wall moves over the band's height. The bands thin towards the tip, where the
+reach changes fastest, and none is taller than twice `contour_error_mm`
+(#46), so on a 45 degree wall that is 0.02 mm at the default (measured on a
+45 degree cone with a 1 mm corner: 0.06 mm in plan with the stated mesh and
+shadow errors of 0.02 mm each, the safety margin and the contour error; 0.1
+to 0.14 mm with 24 bands alone). A level's time is its bands': a smaller
+contour error costs more of it.
+
+A level round a curved wall follows the mesh's facets: a short line and a
+tiny arc for each, in every band, thousands of strokes a loop. Where joining
+them at least halves a level's strokes, the level is grown by half of
+`contour_error_mm` and its runs of short strokes are joined within the other
+half (#46): the tool is never closer to the part than on the exact loops, and
+at most the contour error farther. A stretch of four or more of their
+vertices that lies on one arc within that half, both ways, is cut as that arc
+(#23), up to half a turn; what no arc takes is cut in straight strokes. How
+far an arc reaches depends on the mesh: where the facets stand further off
+the wall's own circle than the error an arc may take, an arc spans a few
+facets. Arcs that are not tiny (a prismatic corner's) stay arcs, and a level
+of few strokes is cut on its exact loops, unmoved. The report's
+`joined_levels` counts the levels joined.
 
 Direction: `cutting_sense` is `"climb"` (the default) or `"conventional"`
 milling with a clockwise spindle, round bosses and inside cavities alike. It
@@ -4247,7 +4283,14 @@ roughing setup its allowance.
   The passes start from the stock in hand over the stretch, not from the
   bar it was cut from, and a pass that would leave the stock as it is (one
   stopped in front of the faced end, or over what an earlier operation
-  turned down) is not made (#468). Behind a rise no pass gets over, the
+  turned down) is not made (#468). Along a pass too (#50): where material
+  stands above a pass only further back, as on a stepped, cast or forged
+  blank (`TurnStockSpec(sections=...)`) or behind a front an earlier
+  operation turned down, the tool goes at rapid, at the pass's level, to
+  a clearance in front of that material and feeds from there, where every
+  check passes that rapid (else it feeds from where the passes start). So
+  a near-net blank is roughed without feeding through air: measured on the
+  stepped shaft from a blank 2 mm over size (`lathe-shaft-near-net`). Behind a rise no pass gets over, the
   report lists the stretches where the profile lies below the rise's top,
   each from the profile's corner where it falls to the one where it is
   back; a diameter running on at the top's own level is turned by the

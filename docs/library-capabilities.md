@@ -135,8 +135,29 @@ in question (Filip, Magedson and Markot, "Surface algorithms using bounds on
 derivatives", CAGD 3, 1986; the engine's `surface::spline_bounds`), and each
 trim chord is bounded by the control polygon of the trimming curve's own
 span. The mesh has about twice the facets of the kernel's own (unproven)
-triangulation at the same deflection. What the adapter does with a spline
-solid, and reports in the mesh's `source`:
+triangulation at the same deflection.
+
+Offset curves are exported too (#666): the edges `offset2D` leaves on a
+spline wire, as trimming curves and as the basis curves of extruded walls.
+An offset curve is its basis curve moved along its unit normal (in 3D, its
+tangent crossed with the curve's offset direction, over its length), so its
+derivatives are bounded from the basis curve's first three and the least
+length of that cross product, each from the control nets of its Bezier
+spans. The spans are taken from the B-spline's own poles and knots in exact
+rational arithmetic, and halved where the hull of the derivative does not
+keep off the origin. An extruded wall is bounded span by span of its basis
+curve, and a trim chord over its own span: by its second derivative there,
+or by the hull of the span's poles moved along the hull of its normals where
+that is nearer. The basis curve may be a line, a circle, an ellipse, or a
+B-spline or Bezier curve, polynomial or rational, in any plane; one that is
+only C1 at a knot gives an offset with a corner there, bounded by its first
+derivative. Refused by name: a basis curve that stops, has a cusp or a
+corner (no normal there), and one whose tangent comes parallel to the offset
+direction. A 30 x 20 mm spline pocket offset 2 mm takes 1.6 times the facets
+of the same pocket drawn on the spline itself (2,876 against 1,830 at
+0.005 mm).
+
+What the adapter does with a spline solid, and reports in the mesh's `source`:
 
 - A face that is only C0 along a knot line (a crease, or a quadric the CAD
   system wrote as a NURBS with full-multiplicity knots), or the extrusion of

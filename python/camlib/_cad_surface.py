@@ -410,6 +410,12 @@ def _trim_reach(curve):
     span is connected and joins the two ends, so every normal of the chord
     between the ends' feet meets it.
 
+    An offset curve has its own reach (`_offset_curve.offset_trim_reach`): its
+    second derivative over just that span of its basis curve's Bezier arcs,
+    or the hull of those arcs' poles moved along the hull of their normals
+    where that is nearer. Its bound over the whole curve is its tightest
+    bend's, and held every chord of the trim to that.
+
     Lines, circles and ellipses keep their closed-form sag."""
     from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_BezierCurve, GeomAbs_OffsetCurve
 
