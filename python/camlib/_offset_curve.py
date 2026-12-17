@@ -1,6 +1,7 @@
 """Internal helpers for offset-curve bounds computation (issue #666)."""
 
 from bisect import bisect_left, bisect_right
+from fractions import Fraction
 import math
 
 _MAX_SUBDIV_DEPTH = 20
@@ -115,14 +116,32 @@ class _OffsetExtrusionBounds:
         return (u, v)
 
 
-def _split_homogeneous(hp):
-    """de Casteljau midpoint split of [(wp_tuple, w), ...] -> (left, right)."""
+def _arc_to_exact_hp(arc):
+    """Extract exact rational homogeneous poles `[(wp_tuple, w), ...]` and `is_rational`."""
+    n = arc.NbPoles()
+    if n < 2:
+        raise ValueError("GeomAbs_OffsetCurve: arc must have at least two control points")
+    pts = [tuple(Fraction(c) for c in arc.Pole(i).Coord()) for i in range(1, n + 1)]
+    weights = [Fraction(arc.Weight(i)) for i in range(1, n + 1)]
+    if min(weights) <= 0:
+        raise ValueError("GeomAbs_OffsetCurve: all weights must be positive")
+    hp = [(tuple(w * c for c in p), w) for p, w in zip(pts, weights)]
+    return hp, bool(arc.IsRational())
+
+
+def _split_exact_hp(hp, u):
+    """Exact rational de Casteljau split of homogeneous poles at `u` (Fraction) -> (left, right)."""
+    one_minus_u = 1 - u
     left = [hp[0]]
     right = [hp[-1]]
     cur = list(hp)
+    dim = len(hp[0][0])
     for _ in range(len(hp) - 1):
         nxt = [
-            (tuple(0.5 * (p0[k] + p1[k]) for k in range(len(p0))), 0.5 * (w0 + w1))
+            (
+                tuple(one_minus_u * p0[k] + u * p1[k] for k in range(dim)),
+                one_minus_u * w0 + u * w1,
+            )
             for (p0, w0), (p1, w1) in zip(cur, cur[1:])
         ]
         left.append(nxt[0])
@@ -132,21 +151,68 @@ def _split_homogeneous(hp):
     return left, right
 
 
-def _bound_bezier_arc(arc, t0, t1, offset, dimension, direction):
-    pts = [tuple(arc.Pole(i).Coord()) for i in range(1, arc.NbPoles() + 1)]
-    weights = [arc.Weight(i) for i in range(1, arc.NbPoles() + 1)]
-    if len(pts) < 2:
-        raise ValueError("GeomAbs_OffsetCurve: arc must have at least two control points")
-    if min(weights) <= 0.0:
+def _segment_exact_hp(hp, a, b, lo, hi):
+    """Exact rational de Casteljau restriction of homogeneous Bezier poles on `[a, b]` to `[lo, hi]`."""
+    fa, fb, flo, fhi = Fraction(a), Fraction(b), Fraction(lo), Fraction(hi)
+    if flo == fa and fhi == fb:
+        return hp
+    cur = hp
+    span = fb - fa
+    if flo > fa:
+        _, cur = _split_exact_hp(cur, (flo - fa) / span)
+        span = fb - flo
+    if fhi < fb:
+        cur, _ = _split_exact_hp(cur, (fhi - flo) / span)
+    return cur
+
+
+def _exact_hp_shifted_float(hp_exact):
+    """Translate exact homogeneous poles to local origin `P0` in exact `Fraction` arithmetic,
+    then convert to float `(pts, weights)` with zero coordinate-offset cancellation."""
+    dim = len(hp_exact[0][0])
+    w0 = hp_exact[0][1]
+    origin = tuple(hp_exact[0][0][k] / w0 for k in range(dim))
+    pts = [tuple(float(wp[k] / w - origin[k]) for k in range(dim)) for wp, w in hp_exact]
+    weights = [float(w) for _, w in hp_exact]
+    return pts, weights
+
+
+def _bezier_bounds_exact_hp(hp_exact, span):
+    """Convex-hull bounds for rational Bezier first/second derivatives from exact homogeneous poles."""
+    if not math.isfinite(span) or span <= 0.0:
+        raise ValueError("GeomAbs_OffsetCurve: invalid parameter interval")
+    pts, weights = _exact_hp_shifted_float(hp_exact)
+    w_min = min(weights)
+    if w_min <= 0.0:
         raise ValueError("GeomAbs_OffsetCurve: all weights must be positive")
+    radius = max((_norm(p) for p in pts), default=0.0)
+    numerator = [tuple(w * c for c in p) for p, w in zip(pts, weights)]
+
+    def derivative(poles):
+        deg = len(poles) - 1
+        return [tuple(deg * (q[k] - p[k]) / span for k in range(len(p))) for p, q in zip(poles, poles[1:])]
+
+    n1 = derivative(numerator)
+    n2 = derivative(n1)
+    w1 = derivative([(w,) for w in weights])
+    w2 = derivative(w1)
+    n1max = max(map(_norm, n1), default=0.0)
+    n2max = max(map(_norm, n2), default=0.0)
+    w1max = max(map(_norm, w1), default=0.0)
+    w2max = max(map(_norm, w2), default=0.0)
+    speed = (n1max + w1max * radius) / w_min
+    accel = (n2max + w2max * radius + 2.0 * w1max * speed) / w_min
+    return speed, accel
+
+
+def _bound_bezier_hp(hp0, t0, t1, offset, dimension, direction):
     if not (math.isfinite(t1 - t0) and t1 > t0):
         raise ValueError("GeomAbs_OffsetCurve: invalid parameter interval")
-    hp0 = [(tuple(w * c for c in p), w) for p, w in zip(pts, weights)]
+    half = Fraction(1, 2)
 
     def _subdivide(hp, a, b, depth):
         span = b - a
-        local_pts = [tuple(c / w for c in wp) for wp, w in hp]
-        local_weights = [w for _, w in hp]
+        local_pts, local_weights = _exact_hp_shifted_float(hp)
         w_min = min(local_weights)
         w_max = max(local_weights)
         anchor = tuple(0.5 * (x + y) for x, y in zip(local_pts[0], local_pts[-1]))
@@ -204,15 +270,15 @@ def _bound_bezier_arc(arc, t0, t1, offset, dimension, direction):
                     "GeomAbs_OffsetCurve: cannot certify positive offset normal norm "
                     "(basis tangent vanishes or is parallel to offset direction)"
                 )
-            left, right = _split_homogeneous(hp)
+            left, right = _split_exact_hp(hp, half)
             mid = 0.5 * (a + b)
             return _subdivide(left, a, mid, depth + 1) + _subdivide(right, mid, b, depth + 1)
         if depth < _TIGHTEN_DEPTH and s_min < 0.75 * w0:
-            left, right = _split_homogeneous(hp)
+            left, right = _split_exact_hp(hp, half)
             mid = 0.5 * (a + b)
             return _subdivide(left, a, mid, depth + 1) + _subdivide(right, mid, b, depth + 1)
-        sp, ac = _offset_derivatives(m1, m2, w1, w2, s_min, abs(offset))
-        return [(a, b, sp, ac)]
+        sp, ac = _offset_derivatives(m1, m2, w1, w2, s_min * (1.0 - 1e-12), abs(offset))
+        return [(a, b, sp * (1.0 + 1e-12), ac * (1.0 + 1e-12))]
 
     return _subdivide(hp0, t0, t1, 0)
 
@@ -257,9 +323,9 @@ def _unwrap_basis(basis, dimension):
 
 
 def _bspline_canonical_arcs(basis, dimension):
-    """Convert a B-spline (unwrapping one canonical period if periodic) to Bezier arcs
-    without calling `Segment`, returning `(arcs, period, u0)` where each entry of `arcs`
-    is `(arc, k0, k1)`."""
+    """Convert a B-spline (unwrapping one canonical period if periodic) to exact rational
+    Bezier arcs without calling `Segment`, returning `(arcs, period, u0)` where each entry
+    of `arcs` is `(hp_exact, is_rational, k0, k1)`."""
     if basis.IsPeriodic():
         period = basis.Period()
         unwrapped = basis.Copy()
@@ -278,16 +344,14 @@ def _bspline_canonical_arcs(basis, dimension):
         raise ValueError("GeomAbs_OffsetCurve: B-spline conversion produced no arcs")
     knots = _real_array(1, count + 1)
     conv.Knots(knots)
-    arcs = [(conv.Arc(i), knots.Value(i), knots.Value(i + 1)) for i in range(1, count + 1)]
+    arcs = [(*_arc_to_exact_hp(conv.Arc(i)), knots.Value(i), knots.Value(i + 1)) for i in range(1, count + 1)]
     return arcs, period, knots.Value(1)
 
 
 def _clip_canonical_arcs(arcs, period, u0, first, last):
-    """Clip canonical Bezier arcs `(arc, k0, k1)` to `[first, last]`.
-    Returns `(sub_arc, arc_a, arc_b, clip_lo, clip_hi)` where `[arc_a, arc_b]` is
-    the true parameter domain of `sub_arc` (either `[clip_lo, clip_hi]` when
-    segmented, or the unclipped containing `[a, b]` when OCCT's `Segment` refuses
-    an ultra-narrow fraction), ensuring every positive-width overlap is covered."""
+    """Restrict canonical exact Bezier arcs `(hp, is_rational, k0, k1)` to `[first, last]`
+    using exact `Fraction` de Casteljau subdivision (no OCCT `Segment`, zero cancellation).
+    Returns `(hp_sub, is_rational, lo, hi)` covering every positive-width overlap."""
     selected = []
     if period is not None:
         m_lo = math.floor((first - u0) / period)
@@ -296,27 +360,13 @@ def _clip_canonical_arcs(arcs, period, u0, first, last):
     else:
         shifts = [0.0]
     for shift in shifts:
-        for arc, k0, k1 in arcs:
+        for hp, is_rational, k0, k1 in arcs:
             a, b = k0 + shift, k1 + shift
             lo, hi = max(first, a), min(last, b)
             if hi <= lo:
                 continue
-            if lo > a or hi < b:
-                u_lo = max(0.0, (lo - a) / (b - a))
-                u_hi = min(1.0, (hi - a) / (b - a))
-                if u_hi > u_lo:
-                    try:
-                        sub = arc.Copy()
-                        sub.Segment(u_lo, u_hi)
-                        selected.append((sub, lo, hi, lo, hi))
-                        continue
-                    except Exception:
-                        pass
-                # Ultra-narrow fraction below OCCT's Segment tolerance: keep the
-                # containing arc with its true domain [a, b] (conservative superset).
-                selected.append((arc, a, b, lo, hi))
-            else:
-                selected.append((arc, a, b, lo, hi))
+            sub_hp = _segment_exact_hp(hp, a, b, lo, hi)
+            selected.append((sub_hp, is_rational, lo, hi))
     if not selected:
         raise ValueError("GeomAbs_OffsetCurve: B-spline conversion produced no arcs")
     return selected
@@ -341,14 +391,29 @@ def offset_curve_bounds(adaptor, dimension):
     )
 
     if offset == 0.0:
-        from ._cad_surface import _bezier_bounds, _curve_bounds
+        from ._cad_surface import _curve_bounds
 
         if dimension == 3:
-            from OCP.Geom import Geom_BSplineCurve
+            from OCP.Geom import Geom_BezierCurve, Geom_BSplineCurve
             from OCP.GeomAdaptor import GeomAdaptor_Curve as BasisAdaptor
         else:
-            from OCP.Geom2d import Geom2d_BSplineCurve as Geom_BSplineCurve
+            from OCP.Geom2d import Geom2d_BezierCurve as Geom_BezierCurve, Geom2d_BSplineCurve as Geom_BSplineCurve
             from OCP.Geom2dAdaptor import Geom2dAdaptor_Curve as BasisAdaptor
+
+        if isinstance(basis, Geom_BezierCurve):
+            b0, b1 = basis.FirstParameter(), basis.LastParameter()
+            if first < b0 or last > b1:
+                raise ValueError(
+                    f"GeomAbs_OffsetCurve: parameter range [{first:g}, {last:g}] "
+                    f"extends outside basis Bezier domain [{b0:g}, {b1:g}]"
+                )
+        elif isinstance(basis, Geom_BSplineCurve) and not basis.IsPeriodic():
+            b0, b1 = basis.FirstParameter(), basis.LastParameter()
+            if first < b0 or last > b1:
+                raise ValueError(
+                    f"GeomAbs_OffsetCurve: parameter range [{first:g}, {last:g}] "
+                    f"extends outside basis B-spline domain [{b0:g}, {b1:g}]"
+                )
 
         if isinstance(basis, Geom_BSplineCurve) and basis.IsPeriodic():
             arcs, b_period, u0 = _bspline_canonical_arcs(basis, dimension)
@@ -357,7 +422,7 @@ def offset_curve_bounds(adaptor, dimension):
             c0_knots = []
             if period is not None:
                 c0_knots = [basis.Knot(i) for i in range(1, basis.NbKnots()) if basis.Multiplicity(i) >= deg]
-                spans = [(k0, k1, *_bezier_bounds(arc, k1 - k0)) for arc, k0, k1 in arcs]
+                spans = [(k0, k1, *_bezier_bounds_exact_hp(hp, k1 - k0)) for hp, _rat, k0, k1 in arcs]
                 return _OffsetCurveBounds(spans, c0_knots, (u0, u0 + b_period), b_period)
             for i in range(1, basis.NbKnots()):
                 if basis.Multiplicity(i) >= deg:
@@ -368,7 +433,7 @@ def offset_curve_bounds(adaptor, dimension):
                         k = k0 + m * b_period
                         if first < k < last:
                             c0_knots.append(k)
-            spans = [(lo, hi, *_bezier_bounds(arc, arc_b - arc_a)) for arc, arc_a, arc_b, lo, hi in clipped]
+            spans = [(lo, hi, *_bezier_bounds_exact_hp(hp, hi - lo)) for hp, _rat, lo, hi in clipped]
             return _OffsetCurveBounds(spans, c0_knots, (first, last), None)
 
         ba = BasisAdaptor(basis, first, last)
@@ -480,29 +545,26 @@ def offset_curve_bounds(adaptor, dimension):
 
     if isinstance(basis, Geom_BezierCurve if dimension == 3 else Geom2d_BezierCurve):
         b0, b1 = basis.FirstParameter(), basis.LastParameter()
-        if first > b0 or last < b1:
-            u0 = max(0.0, (first - b0) / (b1 - b0))
-            u1 = min(1.0, (last - b0) / (b1 - b0))
-            segmented = None
-            if u1 > u0:
-                try:
-                    arc = basis.Copy()
-                    arc.Segment(u0, u1)
-                    segmented = arc
-                except Exception:
-                    segmented = None
-            if segmented is not None:
-                spans = _bound_bezier_arc(segmented, first, last, offset, dimension, direction)
-            else:
-                arc_spans = _bound_bezier_arc(basis, b0, b1, offset, dimension, direction)
-                spans = [(first, last, max(s[2] for s in arc_spans), max(s[3] for s in arc_spans))]
-        else:
-            spans = _bound_bezier_arc(basis, first, last, offset, dimension, direction)
+        if first < b0 or last > b1:
+            raise ValueError(
+                f"GeomAbs_OffsetCurve: parameter range [{first:g}, {last:g}] "
+                f"extends outside basis Bezier domain [{b0:g}, {b1:g}]"
+            )
+        hp, _is_rational = _arc_to_exact_hp(basis)
+        sub_hp = _segment_exact_hp(hp, b0, b1, first, last)
+        spans = _bound_bezier_hp(sub_hp, first, last, offset, dimension, direction)
         return _OffsetCurveBounds(spans, (), (first, last), period)
 
     if isinstance(basis, Geom_BSplineCurve if dimension == 3 else Geom2d_BSplineCurve):
         deg = basis.Degree()
         c0_knots = []
+        if not basis.IsPeriodic():
+            b0, b1 = basis.FirstParameter(), basis.LastParameter()
+            if first < b0 or last > b1:
+                raise ValueError(
+                    f"GeomAbs_OffsetCurve: parameter range [{first:g}, {last:g}] "
+                    f"extends outside basis B-spline domain [{b0:g}, {b1:g}]"
+                )
         arcs, b_period, u0 = _bspline_canonical_arcs(basis, dimension)
         endpoint_tol = 4 * math.ulp(max(abs(first), abs(last)))
         if b_period is not None:
@@ -517,8 +579,8 @@ def offset_curve_bounds(adaptor, dimension):
                     if mult == deg - 1:
                         c0_knots.append(basis.Knot(i))
                 spans = []
-                for arc, k0, k1 in arcs:
-                    spans.extend(_bound_bezier_arc(arc, k0, k1, offset, dimension, direction))
+                for hp, _is_rational, k0, k1 in arcs:
+                    spans.extend(_bound_bezier_hp(hp, k0, k1, offset, dimension, direction))
                 return _OffsetCurveBounds(spans, c0_knots, (u0, u0 + b_period), b_period)
             period = None
             for i in range(1, basis.NbKnots()):
@@ -544,12 +606,8 @@ def offset_curve_bounds(adaptor, dimension):
                 if mult == deg - 1 and first < k < last:
                     c0_knots.append(k)
         spans = []
-        for arc, arc_a, arc_b, lo, hi in _clip_canonical_arcs(arcs, b_period, u0, first, last):
-            arc_spans = _bound_bezier_arc(arc, arc_a, arc_b, offset, dimension, direction)
-            if arc_a == lo and arc_b == hi:
-                spans.extend(arc_spans)
-            else:
-                spans.append((lo, hi, max(s[2] for s in arc_spans), max(s[3] for s in arc_spans)))
+        for sub_hp, _is_rational, lo, hi in _clip_canonical_arcs(arcs, b_period, u0, first, last):
+            spans.extend(_bound_bezier_hp(sub_hp, lo, hi, offset, dimension, direction))
         return _OffsetCurveBounds(spans, c0_knots, (first, last), period)
 
     raise ValueError(f"GeomAbs_OffsetCurve: unsupported basis curve {type(basis).__name__}")
@@ -563,18 +621,21 @@ def offset_extrusion_bounds(adaptor):
     return _OffsetExtrusionBounds(offset_curve_bounds(adaptor.BasisCurve(), 3), v0, v1)
 
 
-def _bezier_offset_hull(arc, span, offset, c0, ehat, nhat):
-    """Certified convex-hull data for a 2D non-rational offset Bezier arc over `span`.
-    Returns `(poles, u_hull, monotone_normal_dist)` where `monotone_normal_dist` is
-    certified when `C'(t) . ehat >= 0` on the arc (or `None` otherwise); returns
+def _bezier_offset_hull(hp_exact, is_rational, span, offset, c0, ehat, nhat):
+    """Certified convex-hull data for a 2D non-rational offset Bezier arc over `span`,
+    computed from exact `Fraction` poles to prevent floating-point cancellation.
+    Returns `(poles_exact, u_hull, monotone_normal_dist)` where `monotone_normal_dist` is
+    certified when `C'(t) . ehat > 0` on the arc (or `None` otherwise); returns
     `None` if rational, degenerate, or turning >= pi/2."""
-    if arc.IsRational() or not (math.isfinite(span) and span > 0.0):
+    if is_rational or not (math.isfinite(span) and span > 0.0):
         return None
-    poles = [arc.Pole(i).Coord() for i in range(1, arc.NbPoles() + 1)]
-    deg = len(poles) - 1
+    poles_f = [(wp[0] / w, wp[1] / w) for wp, w in hp_exact]
+    deg = len(poles_f) - 1
     if deg < 1:
         return None
-    b1 = [(deg * (q[0] - p[0]) / span, deg * (q[1] - p[1]) / span) for p, q in zip(poles, poles[1:])]
+    fspan = Fraction(span)
+    b1_f = [(deg * (q[0] - p[0]) / fspan, deg * (q[1] - p[1]) / fspan) for p, q in zip(poles_f, poles_f[1:])]
+    b1 = [(float(x), float(y)) for x, y in b1_f]
     hodo = [(y, -x) for x, y in b1]
     hodo_norms = [math.hypot(x, y) for x, y in hodo]
     max_hodo = max(hodo_norms, default=0.0)
@@ -594,7 +655,8 @@ def _bezier_offset_hull(arc, span, offset, c0, ehat, nhat):
             return None
         s_min = min(s_min, dot)
         angles.append(math.atan2(dx * y - dy * x, dot))
-    a_min, a_max = min(angles), max(angles)
+    a_min = min(angles) - 1e-12
+    a_max = max(angles) + 1e-12
     half = 0.5 * (a_max - a_min)
     if half >= 0.49 * math.pi:
         return None
@@ -611,17 +673,20 @@ def _bezier_offset_hull(arc, span, offset, c0, ehat, nhat):
         ex, ey = ehat
         nx, ny = nhat
         if deg >= 2:
-            b2 = [((deg - 1) * (q[0] - p[0]) / span, (deg - 1) * (q[1] - p[1]) / span) for p, q in zip(b1, b1[1:])]
-            w1 = max(math.hypot(x, y) for x, y in b2)
+            b2_f = [
+                ((deg - 1) * (q[0] - p[0]) / fspan, (deg - 1) * (q[1] - p[1]) / fspan) for p, q in zip(b1_f, b1_f[1:])
+            ]
+            w1 = max(math.hypot(float(x), float(y)) for x, y in b2_f)
         else:
             w1 = 0.0
         min_proj = min(x * ex + y * ey for x, y in b1)
-        if min_proj - abs(offset) * (w1 / s_min) >= 0.0:
-            c0_n = c0[0] * nx + c0[1] * ny
-            p_n = [px * nx + py * ny for px, py in poles]
+        if min_proj - abs(offset) * (w1 / s_min) * (1.0 + 1e-12) > 0.0:
+            fc0_x, fc0_y = Fraction(c0[0]), Fraction(c0[1])
+            p_n = [float(px - fc0_x) * nx + float(py - fc0_y) * ny for px, py in poles_f]
             u_n = [offset * (ux * nx + uy * ny) for ux, uy in u_hull]
-            monotone_dist = max(abs(min(p_n) + min(u_n) - c0_n), abs(max(p_n) + max(u_n) - c0_n))
-    return poles, u_hull, monotone_dist
+            scale = max(1.0, abs(offset), max((abs(v) for v in p_n), default=0.0))
+            monotone_dist = max(abs(min(p_n) + min(u_n)), abs(max(p_n) + max(u_n))) + 16.0 * math.ulp(scale)
+    return poles_f, u_hull, monotone_dist
 
 
 def offset_trim_reach(curve, segment_distance):
@@ -635,27 +700,25 @@ def offset_trim_reach(curve, segment_distance):
     arcs_of = None
     if isinstance(basis, Geom2d_BSplineCurve):
         canon_arcs, b_period, u0 = _bspline_canonical_arcs(basis, 2)
+        b_low = None if b_period is not None else basis.FirstParameter()
+        b_high = None if b_period is not None else basis.LastParameter()
 
         def arcs_of(t0, t1):
+            if b_low is not None and (t0 < b_low or t1 > b_high):
+                return None
             return [
-                (arc, arc_b - arc_a)
-                for arc, arc_a, arc_b, _lo, _hi in _clip_canonical_arcs(canon_arcs, b_period, u0, t0, t1)
+                (sub_hp, is_rational, hi - lo)
+                for sub_hp, is_rational, lo, hi in _clip_canonical_arcs(canon_arcs, b_period, u0, t0, t1)
             ]
 
     elif isinstance(basis, Geom2d_BezierCurve):
         low, high = basis.FirstParameter(), basis.LastParameter()
+        base_hp, base_rat = _arc_to_exact_hp(basis)
 
         def arcs_of(t0, t1):
-            u0 = max(0.0, (t0 - low) / (high - low))
-            u1 = min(1.0, (t1 - low) / (high - low))
-            if u1 > u0:
-                try:
-                    arc = basis.Copy()
-                    arc.Segment(u0, u1)
-                    return [(arc, t1 - t0)]
-                except Exception:
-                    pass
-            return [(basis, high - low)]
+            if t0 < low or t1 > high:
+                return None
+            return [(_segment_exact_hp(base_hp, low, high, t0, t1), base_rat, t1 - t0)]
 
     def reach(t0, t1, a, b, shift):
         c0 = curve.Value(t0).Coord()
@@ -669,21 +732,29 @@ def offset_trim_reach(curve, segment_distance):
         hull = None
         if arcs_of is not None and local_accel is not None:
             try:
-                cdx, cdy = c1[0] - c0[0], c1[1] - c0[1]
-                clen = math.hypot(cdx, cdy)
-                ehat = (cdx / clen, cdy / clen) if clen > 1e-12 else None
-                nhat = (-ehat[1], ehat[0]) if ehat is not None else None
-                items = [_bezier_offset_hull(arc, span, offset, c0, ehat, nhat) for arc, span in arcs_of(t0, t1)]
-                if items and all(item is not None for item in items):
-                    if all(item[2] is not None for item in items):
-                        hull = max(item[2] for item in items)
-                    else:
-                        hull = max(
-                            segment_distance((px + offset * ux + sx, py + offset * uy + sy), a, b)
-                            for poles, u_hull, _ in items
-                            for px, py in poles
-                            for ux, uy in u_hull
-                        )
+                arc_list = arcs_of(t0, t1)
+                if arc_list:
+                    cdx, cdy = c1[0] - c0[0], c1[1] - c0[1]
+                    clen = math.hypot(cdx, cdy)
+                    ehat = (cdx / clen, cdy / clen) if clen > 0.0 else None
+                    nhat = (-ehat[1], ehat[0]) if ehat is not None else None
+                    items = [_bezier_offset_hull(hp, rat, span, offset, c0, ehat, nhat) for hp, rat, span in arc_list]
+                    if items and all(item is not None for item in items):
+                        if all(item[2] is not None for item in items):
+                            hull = max(item[2] for item in items)
+                        else:
+                            fa_x, fa_y = Fraction(a[0]) - Fraction(sx), Fraction(a[1]) - Fraction(sy)
+                            seg_b = (b[0] - a[0], b[1] - a[1])
+                            hull = max(
+                                segment_distance(
+                                    (float(px - fa_x) + offset * ux, float(py - fa_y) + offset * uy),
+                                    (0.0, 0.0),
+                                    seg_b,
+                                )
+                                for poles_f, u_hull, _ in items
+                                for px, py in poles_f
+                                for ux, uy in u_hull
+                            ) + 16.0 * math.ulp(max(1.0, abs(offset), math.hypot(*seg_b)))
             except Exception:
                 hull = None
         return gap + (min(deriv, hull) if hull is not None else deriv)

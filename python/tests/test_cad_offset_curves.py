@@ -28,6 +28,7 @@ if cq is not None:
         Geom_TrimmedCurve,
     )
     from OCP.Geom2d import (
+        Geom2d_BezierCurve,
         Geom2d_BSplineCurve,
         Geom2d_Circle,
         Geom2d_Ellipse,
@@ -373,6 +374,37 @@ class OffsetCurveBoundsTest(unittest.TestCase):
         actual_mid = math.dist(pm, linear_mid)
         self.assertGreater(actual_mid, 0.004)
         self.assertGreaterEqual(err, actual_mid)
+
+    def test_narrow_span_translated_curvature_and_out_of_domain_basis_refusal(self):
+        # High-offset narrow span: exact rational subdivision must preserve curvature
+        # instead of cancelling against the large Y coordinate (1000.0).
+        sp = Geom2d_BSplineCurve(
+            _points2([(0.0, 1000.0), (1e-6, 1000.0), (2e-6, 1100.0)]),
+            _reals([0.0, 1.0]),
+            _ints([3, 3]),
+            2,
+        )
+        oc = Geom2d_OffsetCurve(sp, 1.0)
+        ad = Geom2dAdaptor_Curve(oc)
+        reach = cad._trim_reach(ad)
+        a, b = ad.Value(0.0).Coord(), ad.Value(1e-8).Coord()
+        bound = reach(0.0, 1e-8, a, b, (0.0, 0.0))
+        actual_mid = cad._segment_distance(ad.Value(0.5e-8).Coord(), a, b)
+        self.assertGreater(actual_mid, 0.07)
+        self.assertGreaterEqual(bound, actual_mid)
+
+        # Adaptor domains extending outside a non-periodic Bezier or B-spline basis
+        # domain must be refused rather than silently clamped.
+        bez = Geom2d_BezierCurve(_points2([(0.0, 0.0), (1.0, 0.0), (2.0, 1.0)]))
+        ad_ext_bez = Geom2dAdaptor_Curve(Geom2d_OffsetCurve(bez, 1.0), 0.0, 2.0)
+        with self.assertRaisesRegex(ValueError, r"GeomAbs_OffsetCurve.*outside basis"):
+            cad._curve_bounds(ad_ext_bez, 2)
+        ad_ext_bez_zero = Geom2dAdaptor_Curve(Geom2d_OffsetCurve(bez, 0.0), 0.0, 2.0)
+        with self.assertRaisesRegex(ValueError, r"GeomAbs_OffsetCurve.*outside basis"):
+            cad._curve_bounds(ad_ext_bez_zero, 2)
+        ad_ext_bs = Geom2dAdaptor_Curve(oc, 0.0, 2.0)
+        with self.assertRaisesRegex(ValueError, r"GeomAbs_OffsetCurve.*outside basis"):
+            cad._curve_bounds(ad_ext_bs, 2)
 
     def test_refusals_name_curve_type_and_cause(self):
         def expect_refusal(oc, pattern, first=None, last=None):
