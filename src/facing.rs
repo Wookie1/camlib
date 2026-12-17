@@ -33,12 +33,22 @@ pub struct FacingOperation {
     pub id: String,
     pub tool: String,
     pub floor_z_mm: f64,
+    /// Floor stock to leave (#618): the passes face down to this far above
+    /// `floor_z_mm`, for a finish pass afterwards, as `bottom_allowance_mm`
+    /// does on Pocket, Contour and Roughing. Default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_allowance_mm: Option<f64>,
     pub stepdown_mm: f64,
     pub stepover_mm: f64,
     pub clearance_z_mm: f64,
     pub feed_mm_min: f64,
     pub plunge_mm_min: f64,
     pub axis: TraverseAxis,
+    /// Pass angle (#618), degrees from +X, in place of `axis`: 0 and 180 are
+    /// `axis` x, 90 and 270 `axis` y, exactly. Any other angle runs the rows
+    /// along it (taken in 0..180), stepping toward the angle plus 90 degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_angle_deg: Option<f64>,
     /// Nominal rapid rate for comparing complete X and Y routes in `Auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_rapid_mm_min: Option<f64>,
@@ -62,6 +72,22 @@ pub struct FacingOperation {
     /// Containment and avoid areas (clamps, fixtures, features to leave alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::limits::Limits>,
+    /// The band every row's width of cut must lie in (#24), as fractions
+    /// (low, high) of the floor-cutting diameter. The rows are then laid
+    /// out for it: the fewest rows that each cut one equal width of the
+    /// stock, at most `stepover_mm` and the band's top, the first row
+    /// entering the stock at that width instead of at the diameter less
+    /// the edge overlap. A layout whose width is below the band is refused. The band is the
+    /// caller's. A maker's rule for a face mill: "The cutter diameter, DC,
+    /// should be 20-50% larger than the width of cut, ae" (a width of 67 to
+    /// 83% of the diameter), off centre for a thick chip at entry and a
+    /// thin one at exit (Sandvik Coromant, Cutter path and chip formation
+    /// in milling, "Cutter position":
+    /// sandvik.coromant.com/en-us/knowledge/milling/cutter-path-and-chip-formation).
+    /// None: rows `stepover_mm` apart from the first at the diameter less
+    /// the overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engagement_band: Option<[f64; 2]>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct FacingReport {
@@ -71,6 +97,9 @@ pub struct FacingReport {
     pub rows_per_pass: usize,
     pub row_pitch_mm: f64,
     pub target_z_mm: f64,
+    /// The floor stock left above `floor_z_mm` (`target_z_mm` includes it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_allowance_mm: Option<f64>,
     pub stock_xy_min_mm: [f64; 2],
     pub stock_xy_max_mm: [f64; 2],
     pub center_xy_min_mm: [f64; 2],
@@ -78,6 +107,9 @@ pub struct FacingReport {
     pub edge_overlap_mm: f64,
     pub entry_air_gap_mm: f64,
     pub axis: TraverseAxis,
+    /// The pass angle, when it runs along neither axis (#618).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_angle_deg: Option<f64>,
     /// Estimated seconds for X and Y, respectively, in opt-in mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_axis_seconds: Option<[Option<f64>; 2]>,
@@ -93,6 +125,13 @@ pub struct FacingReport {
     /// Facing round limits that reach the passes (#422): what was planned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub around_limits: Option<AroundLimitsReport>,
+    /// With `engagement_band`: the width of stock every row cuts, in mm and
+    /// as a fraction of the floor-cutting diameter. `row_pitch_mm` is then
+    /// that width; the last row alone steps the edge overlap further.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_engagement_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_engagement_fraction: Option<f64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -118,6 +157,11 @@ pub struct FacingPlan {
     axis: usize,
     low: f64,
     high: f64,
+    /// Rows at a pass angle along neither axis: each row's start and end, in
+    /// the direction it is cut (#618). None for rows along X or Y.
+    angled: Option<Vec<[[f64; 2]; 2]>>,
+    /// That pass angle in radians within (0, pi); None for rows along X or Y.
+    angle: Option<f64>,
     first_row: f64,
     last_row: f64,
     /// The radius the cutter cuts the floor to.
@@ -137,9 +181,137 @@ pub struct FacingPlan {
 }
 const PLANNING_CANCELLED: &str = "facing planning cancelled";
 
+/// The pass angle (#618) in radians within (0, pi), for rows along neither
+/// axis. A multiple of 90 degrees sets `axis` instead and clears the angle,
+/// so those facings plan exactly as before.
+fn pass_angle(op: &mut FacingOperation) -> Result<Option<f64>, String> {
+    let Some(degrees) = op.pass_angle_deg else {
+        return Ok(None);
+    };
+    if !degrees.is_finite() {
+        return Err(format!("facing pass_angle_deg {degrees} must be finite"));
+    }
+    let a = degrees.rem_euclid(180.);
+    let along = if a == 0. {
+        Some(TraverseAxis::X)
+    } else if a == 90. {
+        Some(TraverseAxis::Y)
+    } else {
+        None
+    };
+    if op.axis != TraverseAxis::X && Some(op.axis) != along {
+        return Err(format!(
+            "facing pass_angle_deg {degrees} and axis {:?} disagree: give the pass angle alone",
+            op.axis
+        ));
+    }
+    Ok(match along {
+        Some(axis) => {
+            op.axis = axis;
+            op.pass_angle_deg = None;
+            None
+        }
+        None => Some(a.to_radians()),
+    })
+}
+
+/// Each row's start and end at pass angle `a`, in cutting order and
+/// direction. A row spans its line's chord across the stock grown by
+/// `clear` (the cutter radius, the entry air gap and a guard), so it starts
+/// and ends with the whole cutter that far off the stock, as rows along an
+/// axis do. Zigzag rows meeting on one side both reach the furthest the
+/// grown stock reaches between them there, so the side link between them
+/// keeps that clearance too: the grown outline is convex, its reach along
+/// the rows is greatest at a row end or at its extreme corner.
+#[allow(clippy::too_many_arguments)]
+fn angled_rows(
+    op: &FacingOperation,
+    spec: &StockSpec,
+    a: f64,
+    clear: f64,
+    first_row: f64,
+    last_row: f64,
+    rows: usize,
+    pitch: f64,
+) -> Result<Vec<[[f64; 2]; 2]>, String> {
+    let (u, n) = ([a.cos(), a.sin()], [-a.sin(), a.cos()]);
+    let across = |row: usize| {
+        if row + 1 == rows {
+            last_row
+        } else {
+            first_row + row as f64 * pitch
+        }
+    };
+    let chords = (0..rows)
+        .map(|row| {
+            crate::finishing::rounded_chord(spec, clear, u, n, across(row))
+                .ok_or_else(|| format!("facing: row {row} at the pass angle misses the stock"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let corners = [
+        [spec.min_mm[0], spec.min_mm[1]],
+        [spec.max_mm[0], spec.min_mm[1]],
+        [spec.min_mm[0], spec.max_mm[1]],
+        [spec.max_mm[0], spec.max_mm[1]],
+    ];
+    let dot = |p: [f64; 2], d: [f64; 2]| p[0] * d[0] + p[1] * d[1];
+    let high = corners
+        .iter()
+        .copied()
+        .max_by(|p, q| dot(*p, u).total_cmp(&dot(*q, u)))
+        .unwrap();
+    let low = corners
+        .iter()
+        .copied()
+        .min_by(|p, q| dot(*p, u).total_cmp(&dot(*q, u)))
+        .unwrap();
+    // How far along the rows a link between rows `row` and `row + 1` stands,
+    // on the high (or low) side.
+    let shared = |row: usize, on_high: bool| {
+        let (c0, c1) = (across(row), across(row + 1));
+        let (corner, sign) = if on_high { (high, 1.) } else { (low, -1.) };
+        let c = dot(corner, n);
+        let pick = |t: (f64, f64)| if on_high { t.1 } else { t.0 };
+        let mut t = [pick(chords[row]), pick(chords[row + 1])];
+        if c0.min(c1) <= c && c <= c0.max(c1) {
+            t[0] = dot(corner, u) + sign * clear;
+        }
+        if on_high {
+            t[0].max(t[1])
+        } else {
+            t[0].min(t[1])
+        }
+    };
+    let zigzag = op.mode == FacingMode::Zigzag;
+    Ok((0..rows)
+        .map(|row| {
+            let reverse = op.reverse ^ (zigzag && row % 2 == 1);
+            // Unreversed rows run from their low end to their high end.
+            let (start_high, end_high) = (reverse, !reverse);
+            let start = if zigzag && row > 0 {
+                shared(row - 1, start_high)
+            } else if start_high {
+                chords[row].1
+            } else {
+                chords[row].0
+            };
+            let end = if zigzag && row + 1 < rows {
+                shared(row, end_high)
+            } else if end_high {
+                chords[row].1
+            } else {
+                chords[row].0
+            };
+            let c = across(row);
+            let at = |t: f64| [c * n[0] + t * u[0], c * n[1] + t * u[1]];
+            [at(start), at(end)]
+        })
+        .collect())
+}
+
 impl FacingPlan {
     pub fn prepare(
-        op: FacingOperation,
+        mut op: FacingOperation,
         assembly: &ToolAssembly,
         spec: &StockSpec,
         initial: Vec3,
@@ -149,6 +321,29 @@ impl FacingPlan {
         if cancel.is_cancelled() {
             return Err(PLANNING_CANCELLED.into());
         }
+        // Floor stock to leave: every pass, check and report below faces to
+        // the raised floor, so the passes stop that far above floor_z_mm.
+        let allowance = op.bottom_allowance_mm.take().filter(|a| *a != 0.);
+        if let Some(a) = allowance {
+            if !(a.is_finite() && a > 0.) {
+                return Err(format!(
+                    "facing bottom_allowance_mm {a} must be a positive finite number (0 or none leaves no floor stock)"
+                ));
+            }
+            if !(op.floor_z_mm.is_finite() && op.floor_z_mm + a < spec.max_mm[2]) {
+                return Err(format!(
+                    "facing bottom_allowance_mm {a} puts the faced floor at Z{} (floor_z_mm {} plus the allowance), not below the stock top Z{}: lower floor_z_mm or leave less",
+                    op.floor_z_mm + a,
+                    op.floor_z_mm,
+                    spec.max_mm[2]
+                ));
+            }
+            op.floor_z_mm += a;
+            let mut plan = Self::prepare(op, assembly, spec, initial, first_id, cancel)?;
+            plan.report.bottom_allowance_mm = Some(a);
+            return Ok(plan);
+        }
+        let angle = pass_angle(&mut op)?;
         if let Some(limits) = op.limits.clone().filter(|l| !l.is_empty()) {
             return Self::prepare_limited(op, limits, assembly, spec, initial, first_id, cancel);
         }
@@ -346,10 +541,73 @@ impl FacingPlan {
         let cross = 1 - axis;
         let low = spec.min_mm[axis] - r - op.entry_air_gap_mm - guard;
         let high = spec.max_mm[axis] + r + op.entry_air_gap_mm + guard;
-        let first_row = spec.min_mm[cross] + floor_r - overlap - guard;
-        let last_row = spec.max_mm[cross] - floor_r + overlap + guard;
-        let (first_row, last_row, rows, pitch) = if first_row >= last_row {
-            let midpoint = (spec.min_mm[cross] + spec.max_mm[cross]) / 2.;
+        // The stock's extent across the rows: along the other axis, or
+        // along the angle plus 90 degrees.
+        let corners = [
+            [spec.min_mm[0], spec.min_mm[1]],
+            [spec.max_mm[0], spec.min_mm[1]],
+            [spec.min_mm[0], spec.max_mm[1]],
+            [spec.max_mm[0], spec.max_mm[1]],
+        ];
+        let (across_low, across_high) = match angle {
+            None => (spec.min_mm[cross], spec.max_mm[cross]),
+            Some(a) => {
+                let n = [-a.sin(), a.cos()];
+                let c = corners.map(|k| k[0] * n[0] + k[1] * n[1]);
+                (
+                    c.iter().copied().fold(f64::INFINITY, f64::min),
+                    c.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                )
+            }
+        };
+        let first_row = across_low + floor_r - overlap - guard;
+        let last_row = across_high - floor_r + overlap + guard;
+        let mut engagement = None;
+        let (first_row, last_row, rows, pitch) = if let Some([band_low, band_high]) =
+            op.engagement_band
+        {
+            let diameter = 2. * floor_r;
+            if !(band_low > 0. && band_low <= band_high && band_high <= 1.) {
+                return Err(format!(
+                    "facing {}: engagement_band ({band_low}, {band_high}) must be fractions of the cutter diameter with 0 < low <= high <= 1",
+                    op.id
+                ));
+            }
+            if angle.is_some() {
+                return Err(format!(
+                    "facing {}: engagement_band needs rows along X or Y: rows at a pass angle cross the stock's corners at every width from nothing up; leave one of them out",
+                    op.id
+                ));
+            }
+            // Every row cuts the same width of the stock: row k's cutter
+            // reaches `across_low + k * width`, and the last row, placed as
+            // every facing's last row, runs the edge overlap past the far
+            // edge (its step from the row before is `width + overlap`,
+            // which the cutter must still span).
+            let width_of_stock = across_high - across_low;
+            let widest = op
+                .stepover_mm
+                .min(band_high * diameter)
+                .min(diameter - overlap - 2. * guard);
+            let rows = ((width_of_stock / widest) - 1e-9).ceil().max(1.) as usize;
+            let width = width_of_stock / rows as f64;
+            if width < band_low * diameter * (1. - 1e-9) {
+                return Err(format!(
+                    "facing {}: no row layout keeps every row's width of cut within the engagement band {band_low}..{band_high} of the {diameter} mm cutter ({:.3}..{:.3} mm): the {width_of_stock:.3} mm of stock takes {rows} equal row(s) of at most {widest:.3} mm (stepover_mm {}, edge_overlap_mm {overlap}), each cutting {width:.3} mm; widen the band, change stepover_mm, or face with a cutter of another diameter",
+                    op.id,
+                    band_low * diameter,
+                    band_high * diameter,
+                    op.stepover_mm
+                ));
+            }
+            engagement = Some(width);
+            if rows == 1 {
+                (last_row, last_row, 1, 0.)
+            } else {
+                (across_low + width - floor_r, last_row, rows, width)
+            }
+        } else if first_row >= last_row {
+            let midpoint = (across_low + across_high) / 2.;
             (midpoint, midpoint, 1, 0.)
         } else {
             let span = last_row - first_row;
@@ -377,6 +635,30 @@ impl FacingPlan {
         xymin[cross] = first_row;
         xymax[axis] = high;
         xymax[cross] = last_row;
+        let angled = match angle {
+            None => None,
+            Some(a) => {
+                let ends = angled_rows(
+                    &op,
+                    spec,
+                    a,
+                    r + op.entry_air_gap_mm + guard,
+                    first_row,
+                    last_row,
+                    rows,
+                    pitch,
+                )?;
+                xymin = [f64::INFINITY; 2];
+                xymax = [f64::NEG_INFINITY; 2];
+                for p in ends.iter().flatten() {
+                    for k in 0..2 {
+                        xymin[k] = xymin[k].min(p[k]);
+                        xymax[k] = xymax[k].max(p[k]);
+                    }
+                }
+                Some(ends)
+            }
+        };
         let report = FacingReport {
             strategy: "facing",
             geometric_residual_status: ResidualStatus::Pending,
@@ -384,6 +666,7 @@ impl FacingPlan {
             rows_per_pass: rows,
             row_pitch_mm: pitch,
             target_z_mm: op.floor_z_mm,
+            bottom_allowance_mm: None,
             stock_xy_min_mm: [spec.min_mm[0], spec.min_mm[1]],
             stock_xy_max_mm: [spec.max_mm[0], spec.max_mm[1]],
             center_xy_min_mm: xymin,
@@ -391,6 +674,7 @@ impl FacingPlan {
             edge_overlap_mm: overlap,
             entry_air_gap_mm: op.entry_air_gap_mm,
             axis: op.axis,
+            pass_angle_deg: angle.map(f64::to_degrees),
             auto_axis_seconds: None,
             auto_axis_refusals: None,
             mode: op.mode,
@@ -400,6 +684,8 @@ impl FacingPlan {
             nominal_uncovered_area_mm2: 0.,
             entry_policy: "vertical entries and zigzag links outside initial stock; one-way returns at clearance",
             around_limits: None,
+            row_engagement_mm: engagement,
+            row_engagement_fraction: engagement.map(|w| w / (2. * floor_r)),
         };
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,
@@ -417,6 +703,8 @@ impl FacingPlan {
             axis,
             low,
             high,
+            angled,
+            angle,
             first_row,
             last_row,
             floor_radius: floor_r,
@@ -444,8 +732,8 @@ impl FacingPlan {
     /// (`around`): stopped where the limits stop the cutter, linked at depth
     /// where a proven link exists, and finished by a pass along each limit's
     /// edge, every entry a vertical descent with the whole cutter
-    /// `entry_air_gap_mm` clear of the stock. Both explicit axes use zigzag
-    /// links. One-way facing can leave stretches without an entry and is
+    /// `entry_air_gap_mm` clear of the stock. Both explicit axes and any pass
+    /// angle (#631) use zigzag links. One-way facing can leave stretches without an entry and is
     /// refused by name where the limits reach the cut.
     fn prepare_limited(
         op: FacingOperation,
@@ -475,6 +763,12 @@ impl FacingPlan {
         }
         if op.axis == TraverseAxis::Auto || op.auto_rapid_mm_min.is_some() {
             return Err("automatic facing axis is unavailable with in-plane limits; choose an explicit axis without auto_rapid_mm_min".into());
+        }
+        if op.engagement_band.is_some() {
+            return Err(format!(
+                "facing {}: engagement_band is unavailable with limits that reach the passes: the rows are stopped at the limits and a pass follows each limit's edge at whatever width is left there; leave the band out",
+                op.id
+            ));
         }
         if op.mode == FacingMode::OneWay {
             return Err(format!(
@@ -541,6 +835,10 @@ impl FacingPlan {
         Ok(())
     }
     fn row_point(&self, row: usize, z: f64, end: bool) -> Vec3 {
+        if let Some(ends) = &self.angled {
+            let p = ends[row][end as usize];
+            return [p[0], p[1], z];
+        }
         let reverse = self.op.reverse ^ (self.op.mode == FacingMode::Zigzag && row % 2 == 1);
         let mut p = [0., 0., z];
         p[self.axis] = if reverse ^ end { self.high } else { self.low };

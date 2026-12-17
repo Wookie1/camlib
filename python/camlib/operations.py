@@ -27,7 +27,10 @@ class Waterline:
     contour_error_mm: float = 0.01
     safety_margin_mm: float = 0.005
     stock_to_leave_mm: float = 0
-    reverse: bool = False
+    # The engine's contour direction: True runs each contour so the part is on
+    # the right of the travel, climb milling with a clockwise spindle. None:
+    # from cutting_sense. A program that states it keeps it.
+    reverse: bool | None = None
     simplify: bool = True
     tolerance_mm: float = 1e-5
     feed_mm_min: float = field(kw_only=True)
@@ -59,20 +62,60 @@ class Waterline:
     # along a run, as the angle needs) and its feed (default the plunge feed).
     # None: 3 degrees at the cutting feed. Only RampEntry is accepted.
     entry: object | None = None
+    # Contours lying wholly outside the original stock by more than the cutter radius (a wall that is the stock's own
+    # face) finish nothing and are left out (None or True); False keeps every contour.
+    omit_empty_cuts: bool | None = None
+    # 'climb' (the default) or 'conventional' milling with a clockwise
+    # spindle, as Roughing, Pocket and Contour (#618). It sets reverse.
+    cutting_sense: str | None = field(default=None, kw_only=True)
+
+    # Scallop height (mm) to leave on vertical walls, in place of stepdown_mm (leave it 0): ball and bull-nose
+    # end mills (#618).
+    scallop_height_mm: float | None = field(default=None, kw_only=True)
+
+    # What a containment holds in (#618): 'cutter' (the default) or 'center' (the tool centre).
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors and shallow slopes (#639), when it differs from stock_to_leave_mm (then the walls').
+    # None: the same on both.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
+        sense = result.pop("cutting_sense")
+        _check_sense(sense)
+        if result["reverse"] is None:
+            result["reverse"] = sense != "conventional"
+        elif type(result["reverse"]) is not bool:
+            raise ValueError("reverse must be a bool or None")
+        elif sense is not None and result["reverse"] != (sense == "climb"):
+            raise ValueError(
+                f"reverse={result['reverse']} is {'climb' if result['reverse'] else 'conventional'} milling,"
+                f" not cutting_sense {sense!r}: state one"
+            )
         _entry_dict(result)
         result.update(
             kind="waterline",
             tool=getattr(self.tool, "id", self.tool),
             surface=self.surface.to_dict() if hasattr(self.surface, "to_dict") else self.surface,
         )
-        for key in ('retract_z_mm', 'feed_z_mm', 'rest_threshold_mm'):
+        _check_contain_by(result)
+        for key in (
+            'retract_z_mm',
+            'feed_z_mm',
+            'rest_threshold_mm',
+            'scallop_height_mm',
+            'contain_by',
+            'axial_stock_to_leave_mm',
+        ):
             if result.get(key, 0) is None:
                 result.pop(key)
         if not result['ramp']:
             result.pop('ramp')
+        if self.omit_empty_cuts is not None and type(self.omit_empty_cuts) is not bool:
+            raise ValueError('omit_empty_cuts must be a boolean or None (contours outside the stock are left out)')
+        if self.omit_empty_cuts is None:
+            result.pop('omit_empty_cuts')
         _drop_default_slopes(result)
         return result
 
@@ -126,16 +169,52 @@ class Parallel:
     # RampEntry(angle_deg, ...), a ramp down the row line. None: no stock
     # stands above the entries, and one that does is refused.
     entry: object | None = None
+    # 'climb' or 'conventional' milling with a clockwise spindle: needs
+    # one_way=True and axis 'x' or 'y', and sets reverse (#618).
+    cutting_sense: str | None = field(default=None, kw_only=True)
+
+    # Stretches where the cutter is proven above the original stock top cut nothing and are left out
+    # (None or True, #613); False keeps every pass whole.
+    omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Raster pass angle in degrees from +X (#618), in place of axis: 0/180 is axis 'x' and 90/270 axis 'y',
+    # exactly; any other angle runs the rows along it and steps them toward the angle plus 90 degrees.
+    pass_angle_deg: float | None = field(default=None, kw_only=True)
+
+    # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
+    # flat, for ball and bull-nose end mills (#618).
+    scallop_height_mm: float | None = field(default=None, kw_only=True)
+
+    # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
+    # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
+    # whole cutter out.
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors (mm, #618) when it differs from stock_to_leave_mm, which then is the walls' only.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
+        result["reverse"] = _rows_reverse(
+            result.pop("cutting_sense"), self.axis, self.one_way, self.reverse, "one_way=True", self.pass_angle_deg
+        )
+        if result["pass_angle_deg"] is None:
+            result.pop("pass_angle_deg")
         _entry_dict(result)
         result.update(
             kind="parallel",
             tool=getattr(self.tool, "id", self.tool),
             surface=self.surface.to_dict() if hasattr(self.surface, "to_dict") else self.surface,
         )
-        for key in ('retract_z_mm', 'feed_z_mm', 'rest_threshold_mm'):
+        _check_contain_by(result)
+        for key in (
+            'retract_z_mm',
+            'feed_z_mm',
+            'rest_threshold_mm',
+            'omit_empty_cuts',
+            'scallop_height_mm',
+            'contain_by',
+            'axial_stock_to_leave_mm',
+        ):
             if result.get(key, 0) is None:
                 result.pop(key)
         for key in ('one_way', 'slope_aware_stepover'):
@@ -168,13 +247,27 @@ def _pattern_dict(op, kind, pattern_fields):
         tool=getattr(op.tool, "id", op.tool),
         surface=op.surface.to_dict() if hasattr(op.surface, "to_dict") else op.surface,
     )
-    for key in ("retract_z_mm", "feed_z_mm", "rest_threshold_mm"):
+    _check_contain_by(result)
+    for key in (
+        "retract_z_mm",
+        "feed_z_mm",
+        "rest_threshold_mm",
+        "omit_empty_cuts",
+        "scallop_height_mm",
+        "contain_by",
+        "axial_stock_to_leave_mm",
+    ):
         if result.get(key, 0) is None:
             result.pop(key)
     _drop_default_slopes(result)
     if result.get('fit_arcs') is False:
         result.pop('fit_arcs')
     return result
+
+
+def _check_contain_by(result):
+    if result.get("contain_by") not in (None, "cutter", "center", "contact"):
+        raise ValueError(f"contain_by must be 'cutter', 'center' or 'contact', not {result['contain_by']!r}")
 
 
 def _drop_default_slopes(result):
@@ -297,10 +390,32 @@ class Scallop:
 
     intrinsic_spacing: bool = field(default=False, kw_only=True)
 
+    # Stretches where the cutter is proven above the original stock top cut nothing and are left out
+    # (None or True, #613); False keeps every pass whole.
+    omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+
+    # Climb (None or 'climb') or 'conventional' milling with a clockwise spindle: each pass keeps the stock still to
+    # cut, the side further from the boundary, on the cutter's right (climb) or left (#618).
+    cutting_sense: str | None = field(default=None, kw_only=True)
+    # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
+    # flat, for ball and bull-nose end mills (#618).
+    scallop_height_mm: float | None = field(default=None, kw_only=True)
+
+    # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
+    # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
+    # whole cutter out.
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors (mm, #618) when it differs from stock_to_leave_mm, which then is the walls' only.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
+        _check_sense(self.cutting_sense)
         kind = "scallop_intrinsic" if self.intrinsic_spacing else "scallop"
         result = _pattern_dict(self, kind, ("intrinsic_spacing",))
         result["pattern"].pop("intrinsic_spacing")
+        if result["cutting_sense"] is None:
+            result.pop("cutting_sense")
         return result
 
 
@@ -362,6 +477,22 @@ class Geodesic:
         _geodesic_seed(self.seed)
         if self.mode not in ("contact", "tool_centre"):
             raise ValueError('Geodesic mode must be "contact" or "tool_centre"')
+
+    # Stretches where the cutter is proven above the original stock top cut nothing and are left out
+    # (None or True, #613); False keeps every pass whole.
+    omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+
+    # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
+    # flat, for ball and bull-nose end mills (#618).
+    scallop_height_mm: float | None = field(default=None, kw_only=True)
+
+    # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
+    # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
+    # whole cutter out.
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors (mm, #618) when it differs from stock_to_leave_mm, which then is the walls' only.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
 
     def to_dict(self):
         result = _pattern_dict(self, "geodesic", ())
@@ -431,6 +562,18 @@ class Pencil:
     # Add one pass on either side, keeping only spans that reach committed rest stock.
     rest_stepover_mm: float | None = None
 
+    # Stretches where the cutter is proven above the original stock top cut nothing and are left out
+    # (None or True, #613); False keeps every pass whole.
+    omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+
+    # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
+    # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
+    # whole cutter out.
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors (mm, #618) when it differs from stock_to_leave_mm, which then is the walls' only.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         result = _pattern_dict(self, "pencil", ("min_angle_deg", "sample_mm", "rest_stepover_mm"))
         for name in ("sample_mm", "rest_stepover_mm"):
@@ -481,6 +624,22 @@ class Spiral:
 
     fit_arcs: bool = field(default=False, kw_only=True)
 
+    # Stretches where the cutter is proven above the original stock top cut nothing and are left out
+    # (None or True, #613); False keeps every pass whole.
+    omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+
+    # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
+    # flat, for ball and bull-nose end mills (#618).
+    scallop_height_mm: float | None = field(default=None, kw_only=True)
+
+    # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
+    # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
+    # whole cutter out.
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors (mm, #618) when it differs from stock_to_leave_mm, which then is the walls' only.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         return _pattern_dict(
             self, "spiral", ("center_mm", "inner_radius_mm", "outer_radius_mm", "outward", "clockwise")
@@ -524,6 +683,18 @@ class Radial:
     feed_z_mm: float | None = None
     # Entry where live stock stands above a pass: RampEntry(...), as in Parallel.
     entry: object | None = None
+
+    # Stretches where the cutter is proven above the original stock top cut nothing and are left out
+    # (None or True, #613); False keeps every pass whole.
+    omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+
+    # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
+    # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
+    # whole cutter out.
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors (mm, #618) when it differs from stock_to_leave_mm, which then is the walls' only.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
 
     def to_dict(self):
         return _pattern_dict(
@@ -570,6 +741,22 @@ class Morph:
 
     fit_arcs: bool = field(default=False, kw_only=True)
 
+    # Stretches where the cutter is proven above the original stock top cut nothing and are left out
+    # (None or True, #613); False keeps every pass whole.
+    omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+
+    # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
+    # flat, for ball and bull-nose end mills (#618).
+    scallop_height_mm: float | None = field(default=None, kw_only=True)
+
+    # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
+    # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
+    # whole cutter out.
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors (mm, #618) when it differs from stock_to_leave_mm, which then is the walls' only.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         return _pattern_dict(self, "morph", ("from_path", "to_path"))
 
@@ -610,6 +797,18 @@ class Project:
 
     fit_arcs: bool = field(default=False, kw_only=True)
 
+    # Stretches where the cutter is proven above the original stock top cut nothing and are left out
+    # (None or True, #613); False keeps every pass whole.
+    omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+
+    # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
+    # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
+    # whole cutter out.
+    contain_by: str | None = field(default=None, kw_only=True)
+
+    # Stock to leave on floors (mm, #618) when it differs from stock_to_leave_mm, which then is the walls' only.
+    axial_stock_to_leave_mm: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         return _pattern_dict(self, "project", ("paths",))
 
@@ -631,7 +830,12 @@ class Reaming:
     machine's oriented stop.
     The tool (a reamer or boring bar, modeled as a flat cutter of its
     diameter) does not cut at its center: the stock must show each pilot
-    hole of ``pilot_diameter_mm`` open below the depth first."""
+    hole of ``pilot_diameter_mm`` open below the depth first.
+    ``ordering=HoleOrdering(machine, max_work)`` (#31) makes the holes in a
+    bounded shorter order, as ``Drilling``'s does: from the machine's motion
+    policy, the last given center kept last. The report's ``ordering`` gives
+    the order and the travel time it saves. Unset, the holes are made in the
+    order given."""
 
     id: str
     tool: object
@@ -653,6 +857,7 @@ class Reaming:
     spindle_stop: bool = False
     canned_cycle: bool = False
     fine_bore: "FineBore | None" = None
+    ordering: "HoleOrdering | None" = field(default=None, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "centers_mm", _freeze_hole_centers(self.centers_mm))
@@ -662,7 +867,9 @@ class Reaming:
         result.update(kind="reaming", tool=getattr(self.tool, "id", self.tool))
         if self.fine_bore is not None:
             result["fine_bore"] = {"shift_mm": self.fine_bore.shift_mm, "edge_angle_deg": self.fine_bore.edge_angle_deg}
-        for key in ("retract_z_mm", "feed_z_mm", "dwell_s", "fine_bore"):
+        if self.ordering is not None:
+            result["ordering"] = self.ordering.to_dict()
+        for key in ("retract_z_mm", "feed_z_mm", "dwell_s", "fine_bore", "ordering"):
             if result[key] is None:
                 result.pop(key)
         for key in ("spindle_stop", "canned_cycle"):
@@ -720,6 +927,11 @@ class Tapping:
     retract_z_mm: float | None = None
     feed_z_mm: float | None = None
     hand: str = field(default="right", kw_only=True)
+    # Peck tapping (#32): each hole is tapped in steps this deep, counted from the stock top around it. Every peck
+    # is a whole synchronized stroke from the R plane and back, the next re-entering the thread and going one peck
+    # deeper. Posted only for a controller documented to start each synchronized tapping move at the spindle's
+    # index (LinuxCNC G33.1); any other post refuses it. None: one stroke to depth.
+    peck_mm: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "centers_mm", _freeze_hole_centers(self.centers_mm))
@@ -731,7 +943,7 @@ class Tapping:
         result.update(kind="tapping", tool=getattr(self.tool, "id", self.tool))
         if result["hand"] == "right":
             result.pop("hand")
-        for key in ("retract_z_mm", "feed_z_mm", "bottom_clearance_mm"):
+        for key in ("retract_z_mm", "feed_z_mm", "bottom_clearance_mm", "peck_mm"):
             if result[key] is None:
                 result.pop(key)
         return result
@@ -777,9 +989,23 @@ class ThreadMilling:
     coolant: str = field(kw_only=True)
     retract_z_mm: float | None = None
     feed_z_mm: float | None = None
+    # How radial_passes divide the thread's depth (#33): "equal" steps, or "constant_area": pass k of n to
+    # depth x sqrt(k / n), so every pass removes the same section of the thread (the report's pass_area_spread is
+    # then 1, against 2n - 1 for n equal steps).
+    radial_schedule: str = field(default="equal", kw_only=True)
+    # A full-profile (multi-tooth) thread mill (#33): one helical turn of one pitch cuts the whole thread, its
+    # teeth covering the length. The tool's tooth_height (its cutting length) must reach from bottom_z_mm to
+    # top_z_mm. False: a single-profile tool, one turn for every pitch.
+    full_profile: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "centers_mm", _freeze_hole_centers(self.centers_mm))
+        if self.radial_schedule not in ("equal", "constant_area"):
+            raise ValueError(
+                f"ThreadMilling radial_schedule must be 'equal' or 'constant_area', not {self.radial_schedule!r}"
+            )
+        if type(self.full_profile) is not bool:
+            raise ValueError("ThreadMilling full_profile must be a boolean")
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
@@ -787,6 +1013,10 @@ class ThreadMilling:
         for key in ("retract_z_mm", "feed_z_mm"):
             if result[key] is None:
                 result.pop(key)
+        if result["radial_schedule"] == "equal":
+            result.pop("radial_schedule")
+        if not result["full_profile"]:
+            result.pop("full_profile")
         return result
 
 
@@ -1084,6 +1314,59 @@ class Chamfer:
         return result
 
 
+def _check_sense(cutting_sense):
+    if cutting_sense is not None and cutting_sense not in ("climb", "conventional"):
+        raise ValueError("cutting_sense must be 'climb' or 'conventional'")
+
+
+def _rows_reverse(cutting_sense, axis, one_way, reverse, needs, pass_angle_deg=None):
+    """Row direction for a climb or conventional cut. Rows step toward the
+    high end of the other axis, so with one-way rows the uncut stock lies on
+    their +Y side along X (on the left from the low end: conventional with a
+    clockwise spindle) and on their +X side along Y (on the right: climb);
+    reverse swaps each (docs/operations.md, Parallel finishing). Rows at any
+    other pass angle step toward the angle plus 90 degrees, to their left:
+    conventional, as along X."""
+    _check_sense(cutting_sense)
+    if cutting_sense is None:
+        return reverse
+    if not one_way:
+        raise ValueError(f"cutting_sense needs {needs}: zigzag rows alternate, cutting both climb and conventional")
+    if pass_angle_deg is not None and isinstance(pass_angle_deg, (int, float)) and math.isfinite(pass_angle_deg):
+        angle = pass_angle_deg % 180
+        axis = "y" if angle == 90 else "x"
+    elif axis not in ("x", "y"):
+        raise ValueError(
+            f"cutting_sense needs axis 'x' or 'y' (not {axis!r}): the rows' side of the stock depends on it"
+        )
+    if type(reverse) is not bool:
+        raise ValueError("reverse must be a bool")
+    wanted = (cutting_sense == "climb") == (axis == "x")
+    if reverse and not wanted:
+        raise ValueError(
+            f"reverse=True along {axis} is {'climb' if axis == 'x' else 'conventional'} milling, not cutting_sense {cutting_sense!r}: state one"
+        )
+    return wanted
+
+
+def _pocket_clockwise(boundary_clockwise, cutting_sense):
+    """Pocket wall direction. The engine runs outer loops counter-clockwise and
+    islands clockwise, climb milling with a clockwise spindle;
+    boundary_clockwise=True reverses them (conventional)."""
+    _check_sense(cutting_sense)
+    if boundary_clockwise is not None and type(boundary_clockwise) is not bool:
+        raise ValueError("boundary_clockwise must be a bool or None")
+    if cutting_sense is None:
+        return boundary_clockwise
+    wanted = cutting_sense == "conventional"
+    if boundary_clockwise is not None and boundary_clockwise != wanted:
+        raise ValueError(
+            f"boundary_clockwise={boundary_clockwise} is {'conventional' if boundary_clockwise else 'climb'} milling,"
+            f" not cutting_sense {cutting_sense!r}: state one"
+        )
+    return True if wanted else boundary_clockwise
+
+
 def _profile_reverse(reverse, cutting_sense):
     """Engine profile direction. Outer boundaries run counter-clockwise and
     holes clockwise, which is conventional milling with a clockwise spindle:
@@ -1333,12 +1616,25 @@ class Bore:
     retract_z_mm: float | None = None
     feed_z_mm: float | None = None
 
+    # How the hole is opened (#30). "rings" (the default): at each layer a helical turn, a full circle, then for
+    # each wider ring a straight radial step into the wall and a full circle. "spiral": one continuous helix down
+    # (a full circle at the seed radius only at the floor), each layer widened on tangent semicircles, one
+    # stepover a turn with no straight step into the wall, then one full circle at the wall.
+    path_strategy: str = field(default="rings", kw_only=True)
+    # With "spiral": radial stock the widening leaves for one finishing circle, entered and left on tangent arcs;
+    # cut once at the floor when the cutting length covers the whole depth, else at every layer. None: none.
+    finish_allowance_mm: float | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
         result.update(kind="bore", tool=getattr(self.tool, "id", self.tool))
-        for key in ('retract_z_mm', 'feed_z_mm'):
+        for key in ('retract_z_mm', 'feed_z_mm', 'finish_allowance_mm'):
             if result[key] is None:
                 result.pop(key)
+        if self.path_strategy not in ("rings", "spiral"):
+            raise ValueError(f"Bore path_strategy must be 'rings' or 'spiral', not {self.path_strategy!r}")
+        if result["path_strategy"] == "rings":
+            result.pop("path_strategy")
         return result
 
 
@@ -1373,7 +1669,13 @@ class Tabs:
     is taken as the nearest point on it; a point farther away is refused, and
     so are tabs that overlap or sit where the tool enters and leaves the loop.
     A loop with no point gets NO tab: a hole's slug, or a part, without a tab
-    is cut free."""
+    is cut free.
+
+    ``on_straights=True`` (with ``count`` or ``spacing_mm``) moves each evenly
+    spaced tab the shortest way onto a straight stretch of its loop that holds
+    the whole tab and its ramps, so no tab sits on a corner (#28). A tab moves
+    only inside its own share of the loop; one with no such stretch stays at
+    its even position and the report's diagnostics name it."""
 
     width_mm: float
     height_mm: float
@@ -1382,11 +1684,16 @@ class Tabs:
     shape: str = "triangle"
     positions_mm: tuple | None = None
     position_tolerance_mm: float = 0.01
+    on_straights: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
+        if type(self.on_straights) is not bool:
+            raise ValueError("tabs on_straights must be a boolean")
         if self.positions_mm is not None:
             if self.count is not None or self.spacing_mm is not None:
                 raise ValueError("give tabs either positions_mm or count/spacing_mm, not both")
+            if self.on_straights:
+                raise ValueError("tabs on_straights moves evenly spaced tabs: give it or positions_mm, not both")
             points = tuple(tuple(float(n) for n in p) for p in self.positions_mm)
             if not points or any(len(p) != 2 for p in points):
                 raise ValueError("tab positions_mm must be a non-empty sequence of (x, y) points")
@@ -1407,7 +1714,23 @@ class Tabs:
             result["count"] = self.count
         else:
             result["spacing_mm"] = self.spacing_mm
+        if self.on_straights:
+            result["on_straights"] = True
         return result
+
+
+@dataclass(frozen=True)
+class WallPasses:
+    """Passes along a wall (#618): ``count`` passes ``stepover_mm`` apart, the outermost first and the last at the
+    radial allowance, at every depth."""
+
+    count: int
+    stepover_mm: float
+
+    def to_dict(self):
+        if type(self.count) is not int or self.count < 1:
+            raise ValueError("WallPasses count must be a positive integer")
+        return {"count": self.count, "stepover_mm": self.stepover_mm}
 
 
 @dataclass(frozen=True)
@@ -1471,6 +1794,10 @@ class Contour:
     lead_in_arc: object | None = None
     lead_out_arc: object | None = None
 
+    # Several passes along the wall at each depth (#618): WallPasses(count, stepover_mm), the outermost first and the
+    # last at the radial allowance. None: one pass.
+    wall_passes: object | None = field(default=None, kw_only=True)
+
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
         result.update(
@@ -1488,10 +1815,10 @@ class Contour:
         protect = result.pop("protect")
         if protect is not None:
             result["protect"] = protect.to_dict() if hasattr(protect, "to_dict") else protect
-        for key in ("lead_in_arc", "lead_out_arc"):
-            arc = result.pop(key)
-            if arc is not None:
-                result[key] = arc.to_dict() if hasattr(arc, "to_dict") else dict(arc)
+        for key in ("lead_in_arc", "lead_out_arc", "wall_passes"):
+            value = result.pop(key)
+            if value is not None:
+                result[key] = value.to_dict() if hasattr(value, "to_dict") else dict(value)
         for key in ('retract_z_mm', 'feed_z_mm', 'clearance_wear_mm'):
             if result[key] is None:
                 result.pop(key)
@@ -1535,13 +1862,37 @@ class Facing:
     feed_z_mm: float | None = None
 
     auto_rapid_mm_min: float | None = field(default=None, kw_only=True)
+    # 'climb' or 'conventional' milling with a clockwise spindle: needs
+    # mode='one_way' and axis 'x' or 'y', and sets reverse (#618).
+    cutting_sense: str | None = field(default=None, kw_only=True)
+    # Floor stock to leave (#618): the passes face down to this far above
+    # floor_z_mm, for a finish pass afterwards. None leaves none.
+    bottom_allowance_mm: float | None = field(default=None, kw_only=True)
+    # Pass angle in degrees from +X (#618), in place of axis: 0/180 is axis 'x' and 90/270 axis 'y', exactly;
+    # any other angle runs the rows along it and steps them toward the angle plus 90 degrees.
+    pass_angle_deg: float | None = field(default=None, kw_only=True)
+    # The band every row's width of cut must lie in (#24): (low, high) as fractions of the cutter's floor-cutting
+    # diameter, for example (0.6, 0.8). The rows are laid out for it (the fewest rows cutting one equal width, no wider than stepover_mm
+    # and the band's top; the first row enters at that width instead of the diameter less the edge overlap) and a
+    # layout below it is refused. The report gives row_engagement_mm and row_engagement_fraction.
+    # None: rows stepover_mm apart from the first at the diameter less the overlap.
+    engagement_band: tuple | None = field(default=None, kw_only=True)
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
+        sense = result.pop("cutting_sense")
+        result["reverse"] = _rows_reverse(
+            sense, self.axis, self.mode == "one_way", self.reverse, "mode='one_way'", self.pass_angle_deg
+        )
         result.update(kind="facing", tool=getattr(self.tool, "id", self.tool))
-        for key in ('retract_z_mm', 'feed_z_mm', 'auto_rapid_mm_min'):
+        for key in ('retract_z_mm', 'feed_z_mm', 'auto_rapid_mm_min', 'bottom_allowance_mm', 'pass_angle_deg'):
             if result[key] is None:
                 result.pop(key)
+        band = result.pop("engagement_band")
+        if band is not None:
+            if isinstance(band, (str, bytes)) or len(band) != 2:
+                raise ValueError("engagement_band must be (low, high) fractions of the cutter diameter")
+            result["engagement_band"] = [float(band[0]), float(band[1])]
         return result
 
 
@@ -1716,7 +2067,11 @@ class Roughing:
     tool_number: int = field(kw_only=True)
     length_register: int = field(kw_only=True)
     coolant: str = field(kw_only=True)
-    clockwise: bool = True
+    # The engine's direction of the passes along the part's walls, as loops:
+    # True runs outer loops clockwise and the part's outline counter-clockwise,
+    # which is conventional milling with a clockwise spindle. None: from
+    # cutting_sense. A program that states it keeps it.
+    clockwise: bool | None = None
     # RampEntry: with AdaptiveClearing (engagement_front) only.
     entry: StockEdgeEntry | HelicalEntry | RampEntry = StockEdgeEntry()
     clearing_tolerance_mm: float | None = None
@@ -1762,6 +2117,10 @@ class Roughing:
     # the one at feed_mm_min and the clearing's radial engagement; capped at
     # link_feed_mm_min.
     link_chip_thinning: bool = False
+    # 'climb' (the default) or 'conventional' milling with a clockwise
+    # spindle, along the part's walls, as Pocket and Contour. With
+    # AdaptiveClearing it is the clearing's cutting_sense (state it once).
+    cutting_sense: str | None = field(default=None, kw_only=True)
 
     @classmethod
     def from_solid(cls, id, tool, solid, *, source=None, **parameters):
@@ -1772,6 +2131,25 @@ class Roughing:
     def to_dict(self):
         result = {key: getattr(self, key) for key in self.__dataclass_fields__}
         result.update(kind="roughing", tool=getattr(self.tool, "id", self.tool))
+        sense = result.pop("cutting_sense")
+        _check_sense(sense)
+        clearing = self.clearing
+        if isinstance(clearing, AdaptiveClearing):
+            if sense is not None and clearing.cutting_sense not in (None, sense):
+                raise ValueError(
+                    f"cutting_sense {sense!r} and the AdaptiveClearing's {clearing.cutting_sense!r} disagree: state it once"
+                )
+            if sense is not None and clearing.cutting_sense is None:
+                result["clearing"] = replace(clearing, cutting_sense=sense)
+        if result["clockwise"] is None:
+            result["clockwise"] = sense == "conventional"
+        elif type(result["clockwise"]) is not bool:
+            raise ValueError("clockwise must be a bool or None")
+        elif sense is not None and result["clockwise"] != (sense == "conventional"):
+            raise ValueError(
+                f"clockwise={result['clockwise']} is {'conventional' if result['clockwise'] else 'climb'} milling,"
+                f" not cutting_sense {sense!r}: state one"
+            )
         if self.contour_tolerance_mm is None:
             result.pop('contour_tolerance_mm')
         if self.rest_tolerance_mm is None:
@@ -1821,6 +2199,20 @@ class RestRoughing(Roughing):
     rest_tolerance_mm: float = 0.01
 
 
+def _rows_by_area(result):
+    value = result.pop("rows_by_area")
+    if type(value) is not bool:
+        raise ValueError("rows_by_area must be a boolean")
+    if value:
+        result["rows_by_area"] = True
+
+
+def _wall_passes(result):
+    value = result.pop("wall_passes")
+    if value is not None:
+        result["wall_passes"] = value.to_dict() if hasattr(value, "to_dict") else dict(value)
+
+
 @dataclass(frozen=True)
 class Pocket:
     id: str
@@ -1853,6 +2245,25 @@ class Pocket:
     # cleared stock only). None: link at depth when that is faster than
     # retracting to feed_z_mm and plunging again; 0: always retract.
     max_stay_down_mm: float | None = None
+    # Feed for links at depth proven clear of stock (#645): a link wholly
+    # outside the stock box, or a horizontal line or arc whose cutter
+    # footprint the committed stock proves clear. Every other link keeps
+    # feed_mm_min. At least feed_mm_min, up to 1000000. None: every link at
+    # feed_mm_min.
+    link_feed_mm_min: float | None = field(default=None, kw_only=True)
+    # 'climb' (the default) or 'conventional' milling with a clockwise
+    # spindle, along the walls. It sets boundary_clockwise (True is
+    # conventional); state one of them.
+    cutting_sense: str | None = field(default=None, kw_only=True)
+    # Passes along the walls after each depth's clearing (#638): WallPasses(count, stepover_mm), the outermost first
+    # and the last at radial_allowance_mm. None: one wall pass.
+    wall_passes: WallPasses | None = field(default=None, kw_only=True)
+    # Cut the raster rows area by area (#25): after each row piece the tool
+    # steps to the nearest uncut piece a stepover link reaches, so the rows
+    # beside an island are cut in one stay-down run on each side instead of
+    # lifting over the island on every row. The same pieces are cut; the
+    # report's row_runs counts the runs. False: row by row across the pocket.
+    rows_by_area: bool = field(default=False, kw_only=True)
 
     def to_dict(self):
         # Avoid deep-copying arbitrary CAD source objects through asdict.
@@ -1862,17 +2273,20 @@ class Pocket:
             tool=getattr(self.tool, "id", self.tool),
             region=self.region.to_dict() if hasattr(self.region, "to_dict") else self.region,
         )
+        result["boundary_clockwise"] = _pocket_clockwise(self.boundary_clockwise, result.pop("cutting_sense"))
         if self.rest_tolerance_mm is None:
             result.pop('rest_tolerance_mm')
-        if self.boundary_clockwise is None:
+        if result["boundary_clockwise"] is None:
             result.pop('boundary_clockwise')
         if self.entry is None:
             result.pop('entry')
         else:
             result['entry'] = self.entry.to_dict() if hasattr(self.entry, 'to_dict') else self.entry
-        for key in ('retract_z_mm', 'feed_z_mm', 'max_stay_down_mm'):
+        for key in ('retract_z_mm', 'feed_z_mm', 'max_stay_down_mm', 'link_feed_mm_min'):
             if result[key] is None:
                 result.pop(key)
+        _wall_passes(result)
+        _rows_by_area(result)
         return result
 
 
@@ -1940,16 +2354,23 @@ class AdaptivePocket(Pocket):
     max_engagement_deg: float = 90
 
     path_strategy: str = "engagement_front"
-    cutting_sense: str | None = None
+    cutting_sense: str | None = field(default=None, kw_only=True)
     # See the class docstring; as on Roughing.
     rapid_descent_clearance_mm: float | None = None
     ramp_clearance_mm: float | None = None
-    link_feed_mm_min: float | None = None
+    # link_feed_mm_min is Pocket's (keyword-only); here it also feeds the
+    # links link_chip_thinning thins.
     link_chip_thinning: bool = False
     max_corner_engagement_deg: float | None = field(default=None, kw_only=True)
 
     def to_dict(self):
-        pocket = {field: getattr(self, field) for field in Pocket.__dataclass_fields__}
+        pocket = {
+            field: getattr(self, field)
+            for field in Pocket.__dataclass_fields__
+            if field not in ("cutting_sense", "link_feed_mm_min")
+        }
+        # The passes take cutting_sense; the walls' direction and the helix entries follow it (#618).
+        pocket["boundary_clockwise"] = _pocket_clockwise(self.boundary_clockwise, self.cutting_sense)
         pocket.update(
             tool=getattr(self.tool, "id", self.tool),
             region=self.region.to_dict() if hasattr(self.region, "to_dict") else self.region,
@@ -1962,6 +2383,9 @@ class AdaptivePocket(Pocket):
             pocket.pop("entry")
         else:
             pocket["entry"] = self.entry.to_dict() if hasattr(self.entry, 'to_dict') else self.entry
+        # Refused by the planner when given: an adaptive pocket clears its own way to the walls.
+        _wall_passes(pocket)
+        _rows_by_area(pocket)
         result = dict(
             pocket,
             kind="adaptive_pocket",
@@ -2658,6 +3082,12 @@ class Trace:
     With ``side_offset`` (a ``TraceSideOffset``) a flat end mill runs beside
     each open path instead, on the given side of the direction of travel:
     a contour along an open chain of edges (an open edge, a step).
+
+    With ``entry=RampEntry(angle_deg)`` every path must be closed, and each is
+    cut in one continuous descent around itself from ``top_z_mm`` to
+    ``depth_z_mm``: no lap steeper than the angle or deeper than
+    ``stepdown_mm``, then one flat lap at the depth (#36). An open path is
+    refused by name: trace it in its own ``Trace`` without the entry.
     """
 
     id: str
@@ -2678,6 +3108,7 @@ class Trace:
     retract_z_mm: float | None = None
     feed_z_mm: float | None = None
     side_offset: object | None = None
+    entry: object | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "paths", tuple(self.paths))
@@ -2689,11 +3120,13 @@ class Trace:
             tool=getattr(self.tool, "id", self.tool),
             paths=[path.to_dict() if hasattr(path, "to_dict") else path for path in self.paths],
         )
-        for key in ('retract_z_mm', 'feed_z_mm', 'side_offset'):
+        for key in ('retract_z_mm', 'feed_z_mm', 'side_offset', 'entry'):
             if result[key] is None:
                 result.pop(key)
         if hasattr(self.side_offset, "to_dict"):
             result["side_offset"] = self.side_offset.to_dict()
+        if hasattr(self.entry, "to_dict"):
+            result["entry"] = self.entry.to_dict()
         return result
 
 

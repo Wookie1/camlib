@@ -17,6 +17,131 @@ pub use patterns::{FinishPattern, GeodesicSeed};
 /// One XY polyline of a scan pattern.
 type Pass = Vec<[f64; 2]>;
 
+/// The spacing between passes that leaves a scallop (cusp) of height `h`
+/// (#618): two arcs of the cutter's round, radius `rc`, a spacing `s` apart
+/// on a flat meet `h = rc - sqrt(rc^2 - (s/2)^2)` above it, so
+/// `s = 2 sqrt(h (2 rc - h))`. Its first-order form `h ~ s^2 / (8 rc)` is the
+/// tool maker's (IMCO, "Adjustments for Ball Nose End Mills", Technical
+/// Resources p. 134). A ball's round is its radius. A bull nose's is its
+/// corner radius, which governs on slopes and walls: on a flat its flat
+/// bottom leaves less. Between waterline levels on a vertical wall the same
+/// spacing is the stepdown. Other cutters leave no round scallop.
+pub(crate) fn scallop_spacing(
+    what: &str,
+    shape: &CutterShape,
+    radius: f64,
+    h: f64,
+) -> Result<f64, String> {
+    let rc = match *shape {
+        CutterShape::Ball => radius,
+        CutterShape::Bull { corner_radius_mm } if corner_radius_mm > 0. => corner_radius_mm,
+        _ => {
+            return Err(format!(
+                "{what}: scallop_height_mm needs a ball or bull-nose end mill, whose round leaves the scallop; give the spacing instead"
+            ));
+        }
+    };
+    if !(h.is_finite() && h > 0. && h < rc) {
+        return Err(format!(
+            "{what}: scallop_height_mm {h} must be positive and less than the cutter's round radius {rc}"
+        ));
+    }
+    Ok(2. * (h * (2. * rc - h)).sqrt())
+}
+
+/// The pass angle (#618) in radians within (0, pi), for a raster whose rows
+/// run along neither axis. A multiple of 90 degrees sets `axis` instead (and
+/// clears the angle), so those rasters plan exactly as before.
+fn pass_angle<G>(op: &mut ParallelOperation<G>) -> Result<Option<f64>, String> {
+    let Some(degrees) = op.pass_angle_deg else {
+        return Ok(None);
+    };
+    if !degrees.is_finite() {
+        return Err(format!("pass_angle_deg {degrees} must be finite"));
+    }
+    if !op.pattern.is_raster() {
+        return Err(format!(
+            "pass_angle_deg applies to the raster pattern only; the {} pattern has its own direction",
+            op.pattern.name()
+        ));
+    }
+    let a = degrees.rem_euclid(180.);
+    let along = if a == 0. {
+        Some(TraverseAxis::X)
+    } else if a == 90. {
+        Some(TraverseAxis::Y)
+    } else {
+        None
+    };
+    if op.axis != TraverseAxis::X && Some(op.axis) != along {
+        return Err(format!(
+            "pass_angle_deg {degrees} and axis {:?} disagree: give the pass angle alone",
+            op.axis
+        ));
+    }
+    Ok(match along {
+        Some(axis) => {
+            op.axis = axis;
+            op.pass_angle_deg = None;
+            None
+        }
+        None => Some(a.to_radians()),
+    })
+}
+
+/// Where the line `c * normal + t * u` crosses the stock grown by `radius`
+/// (a rectangle with rounded corners): its `t` range, or None if it misses.
+/// The shape is convex, so the range is the hull of its pieces' ranges.
+pub(crate) fn rounded_chord(
+    spec: &StockSpec,
+    radius: f64,
+    u: [f64; 2],
+    normal: [f64; 2],
+    c: f64,
+) -> Option<(f64, f64)> {
+    let origin = [c * normal[0], c * normal[1]];
+    let (x0, y0, x1, y1) = (
+        spec.min_mm[0],
+        spec.min_mm[1],
+        spec.max_mm[0],
+        spec.max_mm[1],
+    );
+    // A box's range along the line (slab clipping).
+    let slab = |lo: [f64; 2], hi: [f64; 2]| {
+        let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+        for k in 0..2 {
+            if u[k].abs() < 1e-15 {
+                if origin[k] < lo[k] || origin[k] > hi[k] {
+                    return None;
+                }
+            } else {
+                let (a, b) = ((lo[k] - origin[k]) / u[k], (hi[k] - origin[k]) / u[k]);
+                t0 = t0.max(a.min(b));
+                t1 = t1.min(a.max(b));
+            }
+        }
+        (t0 <= t1).then_some((t0, t1))
+    };
+    // A corner disk's range: |origin + t u - k| <= radius (u is a unit vector).
+    let disk = |k: [f64; 2]| {
+        let d = [origin[0] - k[0], origin[1] - k[1]];
+        let b = d[0] * u[0] + d[1] * u[1];
+        let q = b * b - (d[0] * d[0] + d[1] * d[1] - radius * radius);
+        (q >= 0.).then(|| (-b - q.sqrt(), -b + q.sqrt()))
+    };
+    [
+        slab([x0 - radius, y0], [x1 + radius, y1]),
+        slab([x0, y0 - radius], [x1, y1 + radius]),
+        disk([x0, y0]),
+        disk([x1, y0]),
+        disk([x0, y1]),
+        disk([x1, y1]),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
 fn raster_coordinate(
     spec: &StockSpec,
     radius: f64,
@@ -35,7 +160,7 @@ fn raster_coordinate(
 #[allow(clippy::too_many_arguments)]
 fn slope_raster_coordinates(
     mesh: &SurfaceMesh,
-    cross: usize,
+    normal: [f64; 2],
     start: f64,
     end: f64,
     step: f64,
@@ -57,14 +182,15 @@ fn slope_raster_coordinates(
         if nz == 0. {
             continue; // A vertical facet spans no area in plan.
         }
-        let nc = if cross == 0 {
-            u[1] * v[2] - u[2] * v[1]
-        } else {
-            u[2] * v[0] - u[0] * v[2]
-        };
+        // The facet normal's component across the rows (along `normal`),
+        // and the facet's extent that way. Along an axis, `normal` is a unit
+        // axis and these are exactly that axis's component and coordinates.
+        let nc = (u[1] * v[2] - u[2] * v[1]) * normal[0] + (u[2] * v[0] - u[0] * v[2]) * normal[1];
+        let across = |p: Vec3| p[0] * normal[0] + p[1] * normal[1];
+        let (ca, cb, cc) = (across(a), across(b), across(c));
         spans.push((
-            a[cross].min(b[cross]).min(c[cross]),
-            a[cross].max(b[cross]).max(c[cross]),
+            ca.min(cb).min(cc),
+            ca.max(cb).max(cc),
             nz / metallic::hypot(nz, nc),
         ));
     }
@@ -132,7 +258,7 @@ mod spacing_tests {
         };
         let rows = slope_raster_coordinates(
             &mesh,
-            1,
+            [0., 1.],
             0.,
             1.,
             1.,
@@ -160,14 +286,16 @@ mod spacing_tests {
             surface_error_mm: 0.,
             source: serde_json::Value::Null,
         };
-        let rows = slope_raster_coordinates(&mesh, 1, 0., 20., 1., 1., 1e-5, &cancel).unwrap();
+        let rows =
+            slope_raster_coordinates(&mesh, [0., 1.], 0., 20., 1., 1., 1e-5, &cancel).unwrap();
         assert_eq!(&rows[..2], &[0., 1.]);
         assert_eq!(rows.last(), Some(&20.));
         let narrow = 1. / 2f64.sqrt();
         for pair in rows.windows(2).filter(|pair| pair[0] >= 8.) {
             assert!(pair[1] - pair[0] <= narrow + 1e-12, "{pair:?}");
         }
-        let along = slope_raster_coordinates(&mesh, 0, 0., 2., 1., 1., 1e-5, &cancel).unwrap();
+        let along =
+            slope_raster_coordinates(&mesh, [1., 0.], 0., 2., 1., 1., 1e-5, &cancel).unwrap();
         assert_eq!(along, vec![0., 1., 2.]);
     }
 }
@@ -257,6 +385,11 @@ pub struct ParallelOperation<G = SurfaceMesh> {
     /// project, which require 0.
     #[serde(default)]
     pub stepover_mm: f64,
+    /// The scallop (cusp) height to leave, in place of `stepover_mm` (#618):
+    /// the stepover is the spacing that leaves it on a flat (see
+    /// `scallop_spacing`). For the patterns that take a stepover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scallop_height_mm: Option<f64>,
     /// Fit constant-height XY arcs inside the existing path-error budget.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fit_arcs: bool,
@@ -264,6 +397,13 @@ pub struct ParallelOperation<G = SurfaceMesh> {
     /// Raster row direction.
     #[serde(default = "default_axis")]
     pub axis: TraverseAxis,
+    /// Raster pass angle (#618), degrees from +X; overrides `axis`. 0 and
+    /// 180 are `axis` x, 90 and 270 `axis` y, exactly. Any other angle runs
+    /// the rows along it (taken in 0..180) and steps them toward the angle
+    /// plus 90 degrees, so one-way rows cut conventional and reversed rows
+    /// climb (clockwise spindle). Raster only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_angle_deg: Option<f64>,
     /// Raster: start the first row from the high end. Others require false.
     #[serde(default)]
     pub reverse: bool,
@@ -297,7 +437,15 @@ pub struct ParallelOperation<G = SurfaceMesh> {
     /// reach. Needs the stock of the preceding operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest_threshold_mm: Option<f64>,
+    /// Stock to leave on walls (radial) and, unless
+    /// `axial_stock_to_leave_mm` is given, on floors too.
     pub stock_to_leave_mm: f64,
+    /// Stock to leave on floors (axial), when it differs from the walls'
+    /// (#618). The tool rests on the part offset by `stock_to_leave_mm` and
+    /// stands this much less that (or more) higher: a wall keeps the radial
+    /// stock, a floor the axial, a slope between them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axial_stock_to_leave_mm: Option<f64>,
     pub path_error_mm: f64,
     pub safety_margin_mm: f64,
     pub entry_air_gap_mm: f64,
@@ -320,6 +468,11 @@ pub struct ParallelOperation<G = SurfaceMesh> {
     /// Containment and avoid areas (clamps, fixtures, features to leave alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::limits::Limits>,
+    /// What the containment holds in (#618): the whole cutter (the default),
+    /// the tool centre, or the ball's contact point. Avoid areas always keep
+    /// the whole cutter out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contain_by: Option<ContainBy>,
     /// How a pass is entered where live stock stands above its entry: a
     /// ramp down the pass line (`RampEntry`: declared angle, feed and
     /// shortest reversal). None declares that no stock stands above the
@@ -327,7 +480,36 @@ pub struct ParallelOperation<G = SurfaceMesh> {
     /// `ParallelPlan::plunge_or_ramp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<crate::entry::PocketEntry>,
+    /// Stretches of a pass where the cutter is proven above the original
+    /// stock top are left out (None or true, #613), reported as
+    /// `empty_cut_mm`; false keeps every pass whole. See `air_runs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omit_empty_cuts: Option<bool>,
+    /// Scallop: climb (None or `climb`) or conventional milling with a
+    /// clockwise spindle, the stock still to cut on the cutter's right or
+    /// left (#618). Other patterns refuse it: the raster's direction is
+    /// `reverse` with `one_way`, the others have their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutting_sense: Option<crate::adaptive::CuttingSense>,
 }
+/// What a surface finishing pass's containment boundary holds in (#618),
+/// as established CAM offers it (Fusion's "Tool containment": tool inside the
+/// boundary, or the tool centre on it; a contact-point boundary for
+/// finishing a selected area of the part).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainBy {
+    /// The whole cutter stays inside (the limits' own rule).
+    #[default]
+    Cutter,
+    /// The tool centre stays inside; the cutter may reach past the boundary
+    /// by its radius.
+    Center,
+    /// The ball's contact point with the part stays inside: the boundary
+    /// selects the finished area of the surface. Ball end mills.
+    Contact,
+}
+
 fn default_axis() -> TraverseAxis {
     TraverseAxis::X
 }
@@ -457,6 +639,255 @@ pub(crate) fn slope_limits(what: &str, from: f64, to: f64) -> Result<Option<(f64
     )?;
     Ok((from > 0. || to < 90.).then(|| (from.to_radians(), to.to_radians())))
 }
+/// `air_runs`'s result: the passes kept, and the length and number of the
+/// stretches left out.
+pub(crate) struct AirRuns {
+    pub passes: Vec<Vec<[f64; 2]>>,
+    pub omitted_mm: f64,
+    pub stretches: usize,
+}
+
+/// The XY passes without their stretches that are proven to cut nothing
+/// (#613), with the length left out and the number of stretches.
+///
+/// A 3-axis cutter's tip is a point of the cutter, and the solid stands below
+/// the part's surface at every XY, so the tip can never be lower than the
+/// highest facet over its XY, less the mesh's `surface_error_mm`, plus the
+/// stock to leave (`raise_mm` is the two together). Where that is above
+/// `top_mm` (the original stock top plus a guard), the whole cutter is above
+/// every stock cell there, since stock only loses material. Each facet's height is
+/// linear along a pass segment, so the stretches where it rises above the top
+/// are exact intervals: no sampling. Facets seen edge-on are skipped; their
+/// top edges belong to their neighbours, and skipping them only keeps more.
+/// An air stretch shorter than `min_air_mm` is kept: cutting through it costs
+/// less than a retract, and keeping a move is always safe.
+pub(crate) fn air_runs(
+    passes: Vec<Vec<[f64; 2]>>,
+    mesh: &SurfaceMesh,
+    raise_mm: f64,
+    top_mm: f64,
+    min_air_mm: f64,
+    cancel: &impl CancelSignal,
+) -> Result<AirRuns, String> {
+    struct Facet {
+        v: [[f64; 2]; 3],
+        plane: [f64; 3],
+        lo: [f64; 2],
+        hi: [f64; 2],
+    }
+    let mut facets = Vec::new();
+    for t in mesh.triangles.iter() {
+        if t.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max) + raise_mm <= top_mm {
+            continue;
+        }
+        let (a, b, c) = (t[0], t[1], t[2]);
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        // z = p x + q y + r through the three vertices (Cramer's rule).
+        let p = ((b[2] - a[2]) * (c[1] - a[1]) - (c[2] - a[2]) * (b[1] - a[1])) / det;
+        let q = ((c[2] - a[2]) * (b[0] - a[0]) - (b[2] - a[2]) * (c[0] - a[0])) / det;
+        let r = a[2] - p * a[0] - q * a[1];
+        let mut v = [[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]];
+        if det < 0. {
+            v.swap(1, 2);
+        }
+        let lo = [
+            v.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+            v.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+        ];
+        let hi = [
+            v.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+            v.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
+        ];
+        facets.push(Facet {
+            v,
+            plane: [p, q, r],
+            lo,
+            hi,
+        });
+    }
+    if facets.is_empty() {
+        return Ok(AirRuns {
+            passes,
+            omitted_mm: 0.,
+            stretches: 0,
+        });
+    }
+    // A uniform grid over the facets' extent.
+    let lo = [
+        facets.iter().map(|f| f.lo[0]).fold(f64::INFINITY, f64::min),
+        facets.iter().map(|f| f.lo[1]).fold(f64::INFINITY, f64::min),
+    ];
+    let hi = [
+        facets
+            .iter()
+            .map(|f| f.hi[0])
+            .fold(f64::NEG_INFINITY, f64::max),
+        facets
+            .iter()
+            .map(|f| f.hi[1])
+            .fold(f64::NEG_INFINITY, f64::max),
+    ];
+    let n = ((facets.len() as f64).sqrt().ceil() as usize).clamp(1, 256);
+    let size = [
+        ((hi[0] - lo[0]) / n as f64).max(1e-9),
+        ((hi[1] - lo[1]) / n as f64).max(1e-9),
+    ];
+    let cell =
+        |x: f64, axis: usize| (((x - lo[axis]) / size[axis]).floor().max(0.) as usize).min(n - 1);
+    let mut grid: Vec<Vec<u32>> = vec![Vec::new(); n * n];
+    for (k, f) in facets.iter().enumerate() {
+        for j in cell(f.lo[1], 1)..=cell(f.hi[1], 1) {
+            for i in cell(f.lo[0], 0)..=cell(f.hi[0], 0) {
+                grid[j * n + i].push(k as u32);
+            }
+        }
+    }
+    let cross = |u: [f64; 2], w: [f64; 2]| u[0] * w[1] - u[1] * w[0];
+    let mut seen = vec![usize::MAX; facets.len()];
+    let mut visit = 0usize;
+    let mut out = Vec::new();
+    let (mut omitted, mut stretches) = (0f64, 0usize);
+    // Air stretches by arc length along the pass (#626): a pattern pass is
+    // many short chords, so a stretch is measured across segment ends
+    // before min_air_mm is applied to it.
+    let mut air: Vec<[f64; 2]> = Vec::new();
+    let mut segment: Vec<[f64; 2]> = Vec::new();
+    for pass in passes {
+        if cancel.is_cancelled() {
+            return Err("finishing air check cancelled".into());
+        }
+        air.clear();
+        let mut along = 0f64;
+        for w in pass.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let length = d[0].hypot(d[1]);
+            segment.clear();
+            if length > 0.
+                && a[0].max(b[0]) >= lo[0]
+                && a[0].min(b[0]) <= hi[0]
+                && a[1].max(b[1]) >= lo[1]
+                && a[1].min(b[1]) <= hi[1]
+            {
+                visit += 1;
+                for j in cell(a[1].min(b[1]), 1)..=cell(a[1].max(b[1]), 1) {
+                    for i in cell(a[0].min(b[0]), 0)..=cell(a[0].max(b[0]), 0) {
+                        for &k in &grid[j * n + i] {
+                            let k = k as usize;
+                            if seen[k] == visit {
+                                continue;
+                            }
+                            seen[k] = visit;
+                            let f = &facets[k];
+                            let (mut t0, mut t1) = (0f64, 1f64);
+                            // Inside the (counter-clockwise) facet: left of each edge.
+                            for e in 0..3 {
+                                let (p, q) = (f.v[e], f.v[(e + 1) % 3]);
+                                let edge = [q[0] - p[0], q[1] - p[1]];
+                                let f0 = cross(edge, [a[0] - p[0], a[1] - p[1]]);
+                                let slope = cross(edge, d);
+                                if slope == 0. {
+                                    if f0 < 0. {
+                                        t1 = -1.;
+                                    }
+                                } else if slope > 0. {
+                                    t0 = t0.max(-f0 / slope);
+                                } else {
+                                    t1 = t1.min(-f0 / slope);
+                                }
+                            }
+                            // Above the top: plane height + raise > top.
+                            let h0 = f.plane[0] * a[0] + f.plane[1] * a[1] + f.plane[2] + raise_mm
+                                - top_mm;
+                            let dh = f.plane[0] * d[0] + f.plane[1] * d[1];
+                            if dh == 0. {
+                                if h0 <= 0. {
+                                    t1 = -1.;
+                                }
+                            } else if dh > 0. {
+                                t0 = t0.max(-h0 / dh);
+                            } else {
+                                t1 = t1.min(-h0 / dh);
+                            }
+                            if t1 > t0 {
+                                segment.push([t0, t1]);
+                            }
+                        }
+                    }
+                }
+            }
+            air.extend(
+                segment
+                    .iter()
+                    .map(|&[t0, t1]| [along + t0 * length, along + t1 * length]),
+            );
+            along += length;
+        }
+        // Merge (stretches that meet, within a hair, are one), then keep
+        // air stretches of at least min_air_mm: cutting through a shorter
+        // one costs less than a retract, and keeping a move is always safe.
+        air.sort_by(|x, y| x[0].total_cmp(&y[0]));
+        let mut merged: Vec<[f64; 2]> = Vec::with_capacity(air.len());
+        for &[s, e] in air.iter() {
+            match merged.last_mut() {
+                Some(last) if s <= last[1] + 1e-9 => last[1] = last[1].max(e),
+                _ => merged.push([s, e]),
+            }
+        }
+        merged.retain(|[s, e]| e - s >= min_air_mm);
+        if merged.is_empty() {
+            out.push(pass);
+            continue;
+        }
+        // The pass outside the stretches, each piece cut as its own pass.
+        let mut cumulative = Vec::with_capacity(pass.len());
+        let mut total = 0f64;
+        cumulative.push(0.);
+        for w in pass.windows(2) {
+            total += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            cumulative.push(total);
+        }
+        let point = |l: f64| {
+            let i = cumulative
+                .partition_point(|&c| c <= l)
+                .clamp(1, pass.len() - 1);
+            let (c0, c1) = (cumulative[i - 1], cumulative[i]);
+            let t = if c1 > c0 {
+                ((l - c0) / (c1 - c0)).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let (a, b) = (pass[i - 1], pass[i]);
+            [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+        };
+        let mut start = 0f64;
+        for &[s, e] in merged.iter().chain(std::iter::once(&[total, total])) {
+            let s = s.min(total);
+            if s > start {
+                let mut run = vec![point(start)];
+                let inside = cumulative.partition_point(|&c| c <= start)
+                    ..cumulative.partition_point(|&c| c < s);
+                run.extend_from_slice(&pass[inside]);
+                run.push(point(s));
+                out.push(run);
+            }
+            if e > s {
+                omitted += e.min(total) - s;
+                stretches += 1;
+            }
+            start = start.max(e);
+        }
+    }
+    Ok(AirRuns {
+        passes: out,
+        omitted_mm: omitted,
+        stretches,
+    })
+}
+
 /// Split XY passes into the runs whose samples (at most `spacing` apart)
 /// satisfy `keep`; each run is cut as its own pass.
 pub(crate) fn filter_runs(
@@ -521,15 +952,20 @@ impl<G> ParallelOperation<G> {
     ) -> Result<ParallelOperation<H>, E> {
         Ok(ParallelOperation {
             limits: self.limits,
+            contain_by: self.contain_by,
             entry: self.entry,
+            omit_empty_cuts: self.omit_empty_cuts,
+            cutting_sense: self.cutting_sense,
             id: self.id,
             tool: self.tool,
             surface: f(self.surface)?,
             floor_z_mm: self.floor_z_mm,
             stepover_mm: self.stepover_mm,
+            scallop_height_mm: self.scallop_height_mm,
             fit_arcs: self.fit_arcs,
             clearance_z_mm: self.clearance_z_mm,
             axis: self.axis,
+            pass_angle_deg: self.pass_angle_deg,
             reverse: self.reverse,
             one_way: self.one_way,
             slope_aware_stepover: self.slope_aware_stepover,
@@ -538,6 +974,7 @@ impl<G> ParallelOperation<G> {
             slope_to_deg: self.slope_to_deg,
             rest_threshold_mm: self.rest_threshold_mm,
             stock_to_leave_mm: self.stock_to_leave_mm,
+            axial_stock_to_leave_mm: self.axial_stock_to_leave_mm,
             path_error_mm: self.path_error_mm,
             safety_margin_mm: self.safety_margin_mm,
             entry_air_gap_mm: self.entry_air_gap_mm,
@@ -567,6 +1004,17 @@ pub struct ParallelReport {
     pub triangles: usize,
     pub rows: usize,
     pub row_pitch_mm: f64,
+    /// The scallop height asked for, and the stepover it set (#618).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scallop_height_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scallop_stepover_mm: Option<f64>,
+    /// The raster's pass angle, when it is not along X or Y (#618).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_angle_deg: Option<f64>,
+    /// What the containment held in, when not the whole cutter (#618).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contain_by: Option<ContainBy>,
     #[serde(skip_serializing_if = "is_false")]
     pub slope_aware_stepover: bool,
     pub rows_completed: usize,
@@ -601,6 +1049,9 @@ pub struct ParallelReport {
     pub path_error_mm: f64,
     pub safety_margin_mm: f64,
     pub stock_to_leave_mm: f64,
+    /// The floor (axial) stock left, when it differs from the walls' (#618).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axial_stock_to_leave_mm: Option<f64>,
     pub surface_error_mm: f64,
     /// Ball end mill: the certified bound; None for a flat end mill.
     pub max_certified_path_excess_mm: Option<f64>,
@@ -614,6 +1065,15 @@ pub struct ParallelReport {
     /// Geodesic passes: the measured spacing and scallop (#12).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geodesic: Option<geodesic::GeodesicReport>,
+    /// Pass length left out because the cutter there is proven above the
+    /// original stock top (`omit_empty_cuts`, #613), and how many stretches.
+    #[serde(skip_serializing_if = "no_length")]
+    pub empty_cut_mm: f64,
+    #[serde(skip_serializing_if = "no_entries")]
+    pub empty_cut_stretches: usize,
+}
+fn no_length(x: &f64) -> bool {
+    *x == 0.
 }
 fn no_entries(n: &usize) -> bool {
     *n == 0
@@ -720,6 +1180,11 @@ pub struct ParallelPlan {
     radius: f64,
     inflated: f64,
     protected: f64,
+    /// How far the ball's centre stands above its rest on the part offset
+    /// by the radial stock: axial less radial stock to leave (#618). 0 when
+    /// they agree, and for flat and bull-nose cutters (their tip's lift is
+    /// the axial stock).
+    shift: f64,
     axis: usize,
     low: f64,
     high: f64,
@@ -847,7 +1312,7 @@ impl ParallelPlan {
     /// move against the committed stock (`move_depth`), not here.
     #[allow(clippy::too_many_arguments)]
     fn prepare_inner_depth(
-        op: ParallelOperation,
+        mut op: ParallelOperation,
         tool: &ToolAssembly,
         spec: &StockSpec,
         stock: Option<&Stock>,
@@ -859,11 +1324,41 @@ impl ParallelPlan {
         if cancel.is_cancelled() {
             return Err("parallel planning cancelled".into());
         }
+        let angle = pass_angle(&mut op)?;
         spec.grid()?;
         let prepared = tool.prepare()?;
         let cutter = prepared.cutter().definition();
         let radius = cutter.diameter_mm / 2.;
         let guard = 16. * op.tolerance_mm;
+        // Scallop height in place of a stepover (#618).
+        let scallop = match op.scallop_height_mm {
+            None => None,
+            Some(h) => {
+                if op.stepover_mm != 0. {
+                    return Err(format!(
+                        "parallel finishing: give scallop_height_mm or stepover_mm, not both (stepover_mm {}, scallop_height_mm {h})",
+                        op.stepover_mm
+                    ));
+                }
+                if !matches!(
+                    op.pattern,
+                    FinishPattern::Raster
+                        | FinishPattern::Spiral { .. }
+                        | FinishPattern::Scallop
+                        | FinishPattern::ScallopIntrinsic
+                        | FinishPattern::Geodesic { .. }
+                        | FinishPattern::Morph { .. }
+                ) {
+                    return Err(format!(
+                        "scallop_height_mm sets a stepover, which the {} pattern does not use",
+                        op.pattern.name()
+                    ));
+                }
+                let spacing = scallop_spacing("parallel finishing", &cutter.shape, radius, h)?;
+                op.stepover_mm = spacing;
+                Some((h, spacing))
+            }
+        };
         // Kernel coordinates at a coincident stock face can differ by a few
         // floating-point ulps. Entry reach already includes the larger guard;
         // this admission allowance does not change the protected target.
@@ -948,10 +1443,13 @@ impl ParallelPlan {
                     ),
                 ),
                 (
-                    (0. ..=radius).contains(&op.stock_to_leave_mm),
+                    (0. ..=radius).contains(&op.stock_to_leave_mm)
+                        && op
+                            .axial_stock_to_leave_mm
+                            .is_none_or(|a| (0. ..=radius).contains(&a)),
                     format!(
-                        "stock_to_leave_mm {} must be between 0 and the cutter radius {radius}",
-                        op.stock_to_leave_mm
+                        "stock_to_leave_mm {} and axial_stock_to_leave_mm {:?} must be between 0 and the cutter radius {radius}",
+                        op.stock_to_leave_mm, op.axial_stock_to_leave_mm
                     ),
                 ),
                 (
@@ -1007,6 +1505,22 @@ impl ParallelPlan {
                     ),
                 ),
                 (
+                    op.cutting_sense.is_none()
+                        || matches!(
+                            op.pattern,
+                            FinishPattern::Scallop | FinishPattern::ScallopIntrinsic
+                        ),
+                    format!(
+                        "cutting_sense applies to the scallop pattern only; the {} pattern's direction is {}",
+                        op.pattern.name(),
+                        if op.pattern.is_raster() {
+                            "reverse with one_way"
+                        } else {
+                            "its own"
+                        }
+                    ),
+                ),
+                (
                     op.entry_air_gap_mm >= guard,
                     format!("entry_air_gap_mm {} must be positive", op.entry_air_gap_mm),
                 ),
@@ -1014,7 +1528,7 @@ impl ParallelPlan {
                     op.clearance_z_mm
                         > spec.max_mm[2]
                             + op.surface.surface_error_mm
-                            + op.stock_to_leave_mm
+                            + op.stock_to_leave_mm.max(op.axial_stock_to_leave_mm.unwrap_or(0.))
                             + op.safety_margin_mm
                         && op.clearance_z_mm.abs() <= 1e6,
                     format!(
@@ -1088,19 +1602,49 @@ impl ParallelPlan {
         let (mut passes, spoke_pitch) = Self::passes(&op, spec, radius)?;
         let axis = if op.axis == TraverseAxis::X { 0 } else { 1 };
         let cross = 1 - axis;
+        // The direction the rows step in, and the rounded rectangle's extent
+        // along it: rows along an axis step along the other one.
+        let (normal, cross_low, cross_high) = match angle {
+            None => {
+                let mut n = [0.; 2];
+                n[cross] = 1.;
+                (n, spec.min_mm[cross] - radius, spec.max_mm[cross] + radius)
+            }
+            Some(a) => {
+                let n = [-a.sin(), a.cos()];
+                let corners = [
+                    [spec.min_mm[0], spec.min_mm[1]],
+                    [spec.max_mm[0], spec.min_mm[1]],
+                    [spec.min_mm[0], spec.max_mm[1]],
+                    [spec.max_mm[0], spec.max_mm[1]],
+                ];
+                let along = corners.map(|k| k[0] * n[0] + k[1] * n[1]);
+                (
+                    n,
+                    along.iter().copied().fold(f64::INFINITY, f64::min) - radius,
+                    along.iter().copied().fold(f64::NEG_INFINITY, f64::max) + radius,
+                )
+            }
+        };
         // Scan the rounded rectangle expanded by the actual ball radius so
         // sloped edge contacts can lie outside the model's XY footprint.
-        let span = spec.max_mm[cross] - spec.min_mm[cross] + 2. * radius;
+        let span = match angle {
+            None => spec.max_mm[cross] - spec.min_mm[cross] + 2. * radius,
+            Some(_) => cross_high - cross_low,
+        };
         let inflated = radius + op.stock_to_leave_mm + mesh.surface_error_mm + op.safety_margin_mm;
+        // Floors keep the axial stock (#618): the ball stands this much
+        // above its rest on the part offset by the radial stock.
+        let axial = op.axial_stock_to_leave_mm.unwrap_or(op.stock_to_leave_mm);
         let raster_coordinates = if op.slope_aware_stepover {
             if !op.pattern.is_raster() || !matches!(cutter.shape, CutterShape::Ball) {
                 return Err("slope-aware stepover requires a ball-end parallel raster".into());
             }
             slope_raster_coordinates(
                 mesh,
-                cross,
-                spec.min_mm[cross] - radius,
-                spec.max_mm[cross] + radius,
+                normal,
+                cross_low,
+                cross_high,
                 op.stepover_mm,
                 inflated,
                 guard,
@@ -1132,6 +1676,38 @@ impl ParallelPlan {
             | FinishPattern::ScallopIntrinsic
             | FinishPattern::Geodesic { .. } => (passes.len(), op.stepover_mm),
         };
+        if let Some(a) = angle {
+            // Rows at the pass angle: each line's chord across the rounded
+            // rectangle (the stock grown by the ball radius, as the axis
+            // rows' extent), cut as a pattern pass and entered as those are.
+            let u = [a.cos(), a.sin()];
+            for row in 0..rows {
+                let c = raster_coordinates
+                    .get(row)
+                    .copied()
+                    .unwrap_or(if row + 1 == rows {
+                        cross_high
+                    } else {
+                        cross_low + row as f64 * pitch
+                    });
+                let Some((t0, t1)) = rounded_chord(spec, radius, u, normal, c) else {
+                    continue;
+                };
+                // A row touching only a corner's rounding cuts nothing.
+                if t1 - t0 <= guard {
+                    continue;
+                }
+                let at = |t: f64| [c * normal[0] + t * u[0], c * normal[1] + t * u[1]];
+                passes.push(if op.row_reversed(passes.len()) {
+                    vec![at(t1), at(t0)]
+                } else {
+                    vec![at(t0), at(t1)]
+                });
+            }
+            if passes.is_empty() {
+                return Err("parallel finishing needs at least one row".into());
+            }
+        }
         let mut slope_work = SurfaceWork::default();
         let corner = match cutter.shape {
             CutterShape::Flat => Some(0.),
@@ -1143,6 +1719,9 @@ impl ParallelPlan {
             // The offset cutter (grown by the offset in every direction)
             // has its radius and corner grown, and its tip lowered, by it.
             let offset = inflated - radius;
+            // The tip's lift is the axial stock (#618); the radius and
+            // corner grow by the radial.
+            let lift = axial + mesh.surface_error_mm + op.safety_margin_mm;
             let guard_offset = mesh.surface_error_mm + 2. * guard;
             let grow = |c: f64, by: f64| if c == 0. { 0. } else { c + by };
             Some(FlatContact {
@@ -1150,7 +1729,7 @@ impl ParallelPlan {
                 index,
                 radius: inflated,
                 corner: grow(corner, offset),
-                lift: offset,
+                lift,
                 guard_radius: radius + guard_offset,
                 guard_corner: grow(corner, guard_offset),
                 guard_lift: guard_offset,
@@ -1174,6 +1753,7 @@ impl ParallelPlan {
                 op.stepover_mm,
                 inflated,
                 matches!(op.pattern, FinishPattern::ScallopIntrinsic),
+                op.cutting_sense == Some(crate::adaptive::CuttingSense::Conventional),
                 &mut slope_work,
                 cancel,
             )?;
@@ -1294,7 +1874,7 @@ impl ParallelPlan {
                 Some(RestMap::new(
                     &target,
                     stock.unwrap(),
-                    op.stock_to_leave_mm + mesh.surface_error_mm,
+                    axial + mesh.surface_error_mm,
                     threshold,
                     cancel,
                 )?)
@@ -1306,24 +1886,77 @@ impl ParallelPlan {
             .filter(|l| !l.is_empty())
             .map(|l| crate::limits::PreparedLimits::new(l, radius, op.tolerance_mm))
             .transpose()?;
-        let rows = if limits.is_some() || rest.is_some() || region_limits.is_some() {
-            if op.pattern.is_raster() {
-                passes = (0..rows)
-                    .map(|row| {
-                        let coordinate =
-                            raster_coordinates.get(row).copied().unwrap_or_else(|| {
-                                raster_coordinate(spec, radius, cross, rows, pitch, row)
-                            });
-                        Self::raster_row(&op, spec, radius, axis, coordinate, row)
-                    })
-                    .collect();
+        if let Some(by) = op.contain_by.filter(|b| *b != ContainBy::Cutter) {
+            if !region_limits.as_ref().is_some_and(|l| l.has_containment()) {
+                return Err(format!(
+                    "contain_by {by:?} says what a containment holds in, but this operation has none: give limits with contain=, or leave contain_by out"
+                ));
             }
+            if by == ContainBy::Contact && !matches!(cutter.shape, CutterShape::Ball) {
+                return Err("contain_by contact needs a ball end mill (its contact point is where it touches the part); use contain_by center".into());
+            }
+        }
+        // #613: stretches where the cutter is proven above the original
+        // stock top cut nothing. Only facets that can rise above it matter;
+        // with none (the usual finish to size) the passes are unchanged.
+        let air_top = spec.max_mm[2] + guard;
+        // The tip stands at least the axial stock above the part (#618).
+        let air_raise = axial - mesh.surface_error_mm;
+        let omit_air = op.omit_empty_cuts != Some(false)
+            && mesh.triangles.iter().any(|t| {
+                t.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max) + air_raise > air_top
+            });
+        let limited = limits.is_some() || rest.is_some() || region_limits.is_some();
+        let raster_passes = op.pattern.is_raster() && angle.is_none() && (limited || omit_air);
+        if raster_passes {
+            passes = (0..rows)
+                .map(|row| {
+                    let coordinate = raster_coordinates.get(row).copied().unwrap_or_else(|| {
+                        raster_coordinate(spec, radius, cross, rows, pitch, row)
+                    });
+                    Self::raster_row(&op, spec, radius, axis, coordinate, row)
+                })
+                .collect();
+        }
+        let (mut empty_cut_mm, mut empty_cut_stretches) = (0., 0);
+        if omit_air && !passes.is_empty() {
+            let air = air_runs(passes, mesh, air_raise, air_top, radius, cancel)?;
+            passes = air.passes;
+            (empty_cut_mm, empty_cut_stretches) = (air.omitted_mm, air.stretches);
+            if passes.is_empty() {
+                return Err(format!(
+                    "the {} pattern cuts nothing: every pass is above the stock top (stock_to_leave_mm {} over a part at the stock top); finish it with omit_empty_cuts=False, or leave less",
+                    op.pattern.name(),
+                    op.stock_to_leave_mm
+                ));
+            }
+        }
+        let rows = if limited {
             let spacing = if op.stepover_mm > 0. {
                 (op.stepover_mm / 2.).min(radius / 4.)
             } else {
                 radius / 4.
             };
             let guard_angle = 1e-9;
+            // The limits' margin at a sample: avoid areas for the whole
+            // cutter; the containment for the cutter, the tool centre or the
+            // contact point (`contain_by`).
+            let contain_by = op.contain_by.unwrap_or_default();
+            let contained = |l: &crate::limits::PreparedLimits,
+                             p: [f64; 2],
+                             contact: [f64; 2],
+                             tip: f64|
+             -> Result<f64, String> {
+                match contain_by {
+                    ContainBy::Cutter => l.margin(p, tip, true),
+                    ContainBy::Center => {
+                        Ok(l.avoid_margin(p, tip)?.min(l.contain_point_margin(p)?))
+                    }
+                    ContainBy::Contact => Ok(l
+                        .avoid_margin(p, tip)?
+                        .min(l.contain_point_margin(contact)?)),
+                }
+            };
             passes = filter_runs(passes, spacing, |p| {
                 if let Some(f) = &flat {
                     let tip = f.tip(p);
@@ -1333,7 +1966,7 @@ impl ParallelPlan {
                         return Ok(false);
                     }
                     return region_limits.as_ref().map_or(Ok(true), |l| {
-                        l.margin(p, tip - spacing, true).map(|m| m >= spacing / 2.)
+                        contained(l, p, p, tip - spacing).map(|m| m >= spacing / 2.)
                     });
                 }
                 let here = surface.contact(p, inflated, &mut slope_work, cancel)?;
@@ -1352,7 +1985,8 @@ impl ParallelPlan {
                 // spacing either way), is inside the limits; its tip may dip
                 // up to a spacing lower between samples.
                 if let Some(l) = &region_limits
-                    && l.margin(p, here.center_z - radius - spacing, true)? < spacing / 2.
+                    && contained(l, p, here.contact_xy(p), here.center_z - radius - spacing)?
+                        < spacing / 2.
                 {
                     return Ok(false);
                 }
@@ -1384,6 +2018,9 @@ impl ParallelPlan {
                 });
             }
             passes.len()
+        } else if raster_passes || !passes.is_empty() {
+            // The pattern's own passes, after any stretches left out above.
+            passes.len()
         } else {
             rows
         };
@@ -1393,6 +2030,16 @@ impl ParallelPlan {
                 op.pattern.name()
             ));
         }
+        let shift = if flat.is_some() {
+            0.
+        } else {
+            axial - op.stock_to_leave_mm
+        };
+        // Every clearance and accuracy proof runs on the path before the
+        // shift (`clear`, `path_excess`): the emitted path is that proven
+        // path translated by `shift`. A centre moved by d is at most d nearer
+        // the part, so lowered (less axial than radial stock) it still
+        // keeps the axial stock from it.
         let protected = inflated - op.safety_margin_mm + guard;
         let low = spec.min_mm[axis] - inflated - op.entry_air_gap_mm - guard;
         let high = spec.max_mm[axis] + inflated + op.entry_air_gap_mm + guard;
@@ -1415,6 +2062,10 @@ impl ParallelPlan {
             triangles: mesh.triangles.len(),
             rows,
             row_pitch_mm: pitch,
+            scallop_height_mm: scallop.map(|(h, _)| h),
+            scallop_stepover_mm: scallop.map(|(_, s)| s),
+            pass_angle_deg: angle.map(f64::to_degrees),
+            contain_by: op.contain_by.filter(|b| *b != ContainBy::Cutter),
             slope_aware_stepover: op.slope_aware_stepover,
             rows_completed: 0,
             cut_segments: 0,
@@ -1432,6 +2083,9 @@ impl ParallelPlan {
             path_error_mm: op.path_error_mm,
             safety_margin_mm: op.safety_margin_mm,
             stock_to_leave_mm: op.stock_to_leave_mm,
+            axial_stock_to_leave_mm: op
+                .axial_stock_to_leave_mm
+                .filter(|a| *a != op.stock_to_leave_mm),
             surface_error_mm: mesh.surface_error_mm,
             max_certified_path_excess_mm: matches!(cutter.shape, CutterShape::Ball).then_some(0.),
             max_sampled_path_excess_mm: (!matches!(cutter.shape, CutterShape::Ball)).then_some(0.),
@@ -1441,6 +2095,8 @@ impl ParallelPlan {
             clearance_proof: "continuous segment clearance against downward-extruded triangles and base with the declared cutter profile; shank/holder above initial stock",
             surface_completion: "not_certified; path excess is bounded, whole-target scallop/unreachable regions require independent stock checks",
             geodesic: geodesic_report,
+            empty_cut_mm,
+            empty_cut_stretches,
         };
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,
@@ -1463,6 +2119,7 @@ impl ParallelPlan {
             radius,
             inflated,
             protected,
+            shift,
             axis,
             low,
             high,
@@ -1819,7 +2476,8 @@ impl ParallelPlan {
             None => Ok(self
                 .surface
                 .contact(xy, self.inflated, work, cancel)?
-                .center_z),
+                .center_z
+                + self.shift),
         }
     }
     /// Proven: the move between reference points `a` and `b` does not gouge.
@@ -1837,9 +2495,15 @@ impl ParallelPlan {
                 }
                 Ok(f.clear(a, b))
             }
-            None => self
-                .surface
-                .segment_clear(a, b, self.protected, work, cancel),
+            // Proven on the path before its shift to the axial stock (#618),
+            // exactly as without one: the moved path is that one translated.
+            None => self.surface.segment_clear(
+                [a[0], a[1], a[2] - self.shift],
+                [b[0], b[1], b[2] - self.shift],
+                self.protected,
+                work,
+                cancel,
+            ),
         }
     }
     /// The reference height at the chord's middle, and the chord's excess
@@ -1857,7 +2521,7 @@ impl ParallelPlan {
         }
         let contact = self.surface.contact(xy, self.inflated, work, cancel)?;
         Ok((
-            contact.center_z,
+            contact.center_z + self.shift,
             self.path_excess(a, b, contact, work, cancel)?,
         ))
     }
@@ -1869,6 +2533,12 @@ impl ParallelPlan {
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<Option<f64>, String> {
+        // Measured against the offset part the ball rests on: the chord
+        // before its shift to the axial stock (#618).
+        let (a, b) = (
+            [a[0], a[1], a[2] - self.shift],
+            [b[0], b[1], b[2] - self.shift],
+        );
         let original = self.surface.excess_bound(a, b, contact, self.inflated);
         if original.is_some_and(|e| e <= self.op.path_error_mm) {
             return Ok(original);
@@ -1892,6 +2562,7 @@ impl ParallelPlan {
     fn fitted_cut(&mut self, cancel: &impl CancelSignal) -> Result<Option<Motion>, String> {
         if !self.op.fit_arcs
             || self.flat.is_some()
+            || self.shift != 0.
             || self.op.pattern.is_raster()
             || self.op.limits.is_some()
             || self.op.rest_threshold_mm.is_some()
@@ -2624,7 +3295,13 @@ impl ParallelPlan {
             self.tip_offset,
             |_, c, upper| {
                 let top = self.part.max_height(c, c, half, seen, stamp);
-                upper <= top + self.op.stock_to_leave_mm + self.op.tolerance_mm
+                upper
+                    <= top
+                        + self
+                            .op
+                            .stock_to_leave_mm
+                            .min(self.op.axial_stock_to_leave_mm.unwrap_or(f64::INFINITY))
+                        + self.op.tolerance_mm
             },
         )
     }
@@ -2945,7 +3622,7 @@ impl ParallelPlan {
 /// Two-way distance bound between the line run and arc. Each source chord
 /// differs from the chord of its radially projected ends by at most the
 /// larger endpoint shift. The intervening minor arc adds its sagitta.
-fn arc_band(xy: &[[f64; 2]], limit: f64) -> Option<([f64; 2], f64, f64)> {
+pub(crate) fn arc_band(xy: &[[f64; 2]], limit: f64) -> Option<([f64; 2], f64, f64)> {
     let (center, sweep) = crate::flat::fit_circle_run(xy, limit, metallic::hypot, metallic::atan2)?;
     if !(1e-8..=std::f64::consts::PI).contains(&sweep.abs()) {
         return None;
@@ -3076,4 +3753,57 @@ fn plunge_excess(
         }
     }
     (excess, admitted)
+}
+
+#[cfg(test)]
+mod air_tests {
+    use super::*;
+
+    /// A flat square facet pair over 0..10 at Z8 (the stock top), and a pass along y = 5 in 0.25 mm chords.
+    fn plate() -> SurfaceMesh {
+        let (a, b, c, d) = ([0., 0., 8.], [10., 0., 8.], [10., 10., 8.], [0., 10., 8.]);
+        SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: std::sync::Arc::new(vec![[a, b, c], [a, c, d]]),
+            surface_error_mm: 0.,
+            source: serde_json::json!({"model": "plate", "revision": "1"}),
+        }
+    }
+
+    fn chords(from: f64, to: f64) -> Vec<[f64; 2]> {
+        let n = ((to - from) / 0.25).round() as usize;
+        (0..=n)
+            .map(|k| [from + (to - from) * k as f64 / n as f64, 5.])
+            .collect()
+    }
+
+    /// #626: the stretch over the plate is 10 mm of 0.25 mm chords. It is left out whole, with the pass off the plate
+    /// on either side kept; a 2 mm stretch (shorter than min_air_mm 3) of the same chords is kept.
+    #[test]
+    fn air_is_measured_along_the_pass_not_per_chord() {
+        let cancel = || false;
+        let out = air_runs(vec![chords(-4., 14.)], &plate(), 0.3, 8., 3., &cancel).unwrap();
+        assert_eq!(out.stretches, 1);
+        assert!((out.omitted_mm - 10.).abs() < 1e-9, "{}", out.omitted_mm);
+        assert_eq!(out.passes.len(), 2);
+        let (first, second) = (&out.passes[0], &out.passes[1]);
+        assert_eq!(first[0], [-4., 5.]);
+        assert!((first.last().unwrap()[0] - 0.).abs() < 1e-9, "{first:?}");
+        assert!((second[0][0] - 10.).abs() < 1e-9, "{second:?}");
+        assert_eq!(*second.last().unwrap(), [14., 5.]);
+        // Every vertex kept is one of the pass's own, off the plate.
+        assert!(
+            first
+                .iter()
+                .chain(second)
+                .all(|p| p[0] <= 1e-9 || p[0] >= 10. - 1e-9)
+        );
+        let short = air_runs(vec![chords(8., 12.)], &plate(), 0.3, 8., 3., &cancel).unwrap();
+        assert_eq!(short.stretches, 0);
+        assert_eq!(short.passes, vec![chords(8., 12.)]);
+        // Not above the top (no stock to leave): nothing is air.
+        let flush = air_runs(vec![chords(-4., 14.)], &plate(), 0., 8., 3., &cancel).unwrap();
+        assert_eq!(flush.passes, vec![chords(-4., 14.)]);
+    }
 }

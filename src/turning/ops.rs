@@ -460,6 +460,22 @@ pub enum TurnOperation {
         /// is then the spindle limit (G50). Needs feed per revolution.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         surface_speed_m_min: Option<f64>,
+        /// The thread's starts (#54): its lead is `pitch_mm` times this, and
+        /// each start's passes begin one pitch further out along Z, which
+        /// turns the start of the cut by one start's share of a turn.
+        #[serde(default = "one_start", skip_serializing_if = "is_one_start")]
+        starts: u32,
+        /// Alternating flank infeed (#54): the passes step down the two
+        /// flanks in turn, by `infeed_angle_deg`, so both edges of the
+        /// insert wear alike; the last pass and the spring passes are on
+        /// the thread's center.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        alternate_flanks: bool,
+        /// A tapered thread (#54): the major radius at `z_end_mm`
+        /// (`major_radius_mm` is then the major radius at `z_start_mm`).
+        /// The passes run along the taper; `pitch_mm` stays along the axis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_major_radius_mm: Option<f64>,
     },
     /// Inside roughing of the part's bore with a boring tool: axial passes
     /// opening the existing hole by `depth_of_cut_mm`, each from the front
@@ -3143,11 +3159,6 @@ fn piece_of(seg: &Seg, (s0, p0): (f64, [f64; 2]), (s1, p1): (f64, [f64; 2])) -> 
     (s1 > s0 && piece.length() > 1e-9).then_some(piece)
 }
 
-/// How close to the follow limit a straight stretch of a finishing path
-/// counts as at it (#541): the floating-point noise of a stretch drawn at
-/// that angle, far below any turn its posted words can give it.
-const AT_THE_LIMIT: f64 = 1e-6;
-
 /// How far the direction of a line `length` long may turn when each of its
 /// ends is posted within `rounding` on each axis (#526): its vector moves by
 /// at most 2 sqrt(2) rounding (with a hair more for the floating point).
@@ -3164,20 +3175,19 @@ pub(crate) fn posted_turn(length: f64, rounding: f64) -> Option<f64> {
 /// without passing below the path: `limit`, or the line's own fall where it
 /// is the line itself that is (nearly) at the limit (#541).
 ///
-/// A line falling at the limit (within `AT_THE_LIMIT`), where its posted
-/// words' rounding may turn it steeper (`posted_turn` for its length, the
-/// setup's tolerance `rounding` on each axis), counts as steeper (#541):
-/// followed, its posted words may describe a descent the insert's trailing
-/// side leads, and the posted program's replay refused what the plan
-/// released, as #526's bridge was. It is bridged instead, shallower than
-/// itself. A line no longer than 2 sqrt(2) rounding keeps the plain test.
+/// A falling line that its posted words' rounding may turn steeper than the
+/// limit (its fall plus `posted_turn` for its length, the setup's tolerance
+/// `rounding` on each axis, beyond the limit) counts as steeper: followed,
+/// its posted words may describe a descent the insert's trailing side
+/// leads, and the posted program's replay refuses what the plan released,
+/// as #526's bridge was. #541 found it for a line at the limit; #577 for a
+/// 15 mm taper a tenth of its turn shallower ("the depth of cut reaches the
+/// insert's back"). It is bridged instead, shallower than itself (the
+/// bridge falls at the limit less its own turn). A line no longer than
+/// 2 sqrt(2) rounding keeps the plain test.
 ///
 /// Not where the limit is a right angle (an insert that follows any
 /// single-valued profile): a wall there is followed as before.
-///
-/// Only at the limit (#541 measured the stretch at it): a line shallower by
-/// less than its turn but more than that is followed as before; whether
-/// its posted words flip the back check is left to #577.
 fn steep_from(seg: &Seg, limit: f64, rounding: f64) -> Option<(f64, [f64; 2], bool, f64)> {
     use std::f64::consts::PI;
     let steep = |phi: f64| phi > limit + 1e-9;
@@ -3188,7 +3198,6 @@ fn steep_from(seg: &Seg, limit: f64, rounding: f64) -> Option<(f64, [f64; 2], bo
     if let Seg::Line { a, b } = *seg
         && rounding > 0.
         && phi0 > 0.
-        && phi0 >= limit - AT_THE_LIMIT
         && limit < std::f64::consts::FRAC_PI_2
         && posted_turn((b[0] - a[0]).hypot(b[1] - a[1]), rounding)
             .is_some_and(|turn| phi0 + turn > limit)
@@ -3893,6 +3902,21 @@ fn standing(stock: &TurnStock, [z0, z1]: [f64; 2], inside: bool) -> Option<f64> 
         radii.fold(f64::NEG_INFINITY, f64::max)
     };
     found.is_finite().then_some(found)
+}
+
+/// The stock in hand along an axial pass (#50): the frontmost z, between
+/// `z0` and `z1`, at which material may still stand above `radius`. None
+/// where none may: the pass meets nothing there.
+fn standing_ahead(stock: &TurnStock, [z0, z1]: [f64; 2], radius: f64) -> Option<f64> {
+    let face = (0..stock.cells().len())
+        .filter(|&i| {
+            let [a, b] = stock.bin(i);
+            let c = stock.cells()[i];
+            b > z0 && a < z1 && c.outer.upper_mm > c.inner.lower_mm && c.outer.upper_mm > radius
+        })
+        .map(|i| stock.bin(i)[1].min(z1))
+        .fold(f64::NEG_INFINITY, f64::max);
+    face.is_finite().then_some(face)
 }
 
 /// The stock in hand (#468): the frontmost z at which material may still
@@ -5010,6 +5034,22 @@ impl<'a> TurnSession<'a> {
                             }
                             return Err(error);
                         }
+                        // The feed starts at the stock in hand along the pass
+                        // too (#50): where material stands above the pass
+                        // only further back (a stepped, cast or forged
+                        // blank, or a front an earlier operation turned
+                        // down), the tool goes at rapid, at the pass's
+                        // level, to a clearance in front of it. Only where
+                        // every check passes that rapid; else the pass is
+                        // fed from where the passes start, as before.
+                        if let Some(face) =
+                            standing_ahead(&planner.stock, [stop, begin], v_pass - rn)
+                        {
+                            let start = face + job.clearance_mm + rn;
+                            if start < begin - 1e-6 && start > stop + tol {
+                                rapid_if_clear(planner, &geom, &id, [start, v_pass], report)?;
+                            }
+                        }
                         planner.emit(&geom, &id, [stop, v_pass], MoveKind::Cut, feed, report)?;
                         for &to in &behind.moves {
                             planner.emit(&geom, &id, to, MoveKind::Cut, feed, report)?;
@@ -5573,6 +5613,9 @@ impl<'a> TurnSession<'a> {
                 passes,
                 infeed_angle_deg,
                 spring_passes,
+                starts,
+                alternate_flanks,
+                end_major_radius_mm,
                 ..
             } => {
                 let numbers = [
@@ -5597,6 +5640,35 @@ impl<'a> TurnSession<'a> {
                         "{id}: threading needs a threading insert, z_end < z_start, a positive pitch, depth below the major radius, 1..200 passes and an infeed angle 0..45"
                     ));
                 }
+                if !(1..=64).contains(starts) {
+                    return Err(format!(
+                        "{id}: starts {starts} must be 1 to 64: the thread's starts (its lead is pitch_mm times them)"
+                    ));
+                }
+                if *alternate_flanks && *infeed_angle_deg == 0. {
+                    return Err(format!(
+                        "{id}: alternate_flanks steps the passes down the two flanks in turn, by infeed_angle_deg, which is 0 (a radial infeed, with no flank to alternate); give the infeed angle, at most the flank's, or leave alternate_flanks out"
+                    ));
+                }
+                // The taper: the major radius gained per mm toward z_end.
+                // Flatter than 45 degrees, where the thread's lead is along
+                // Z on every control (FANUC B-64604EN-1/01, 3.2, Fig. 3.2
+                // (c), p. 25: "a<=45 deg lead is LZ"); steeper is a scroll
+                // thread, which this operation does not cut.
+                let slope = match end_major_radius_mm {
+                    None => 0.,
+                    Some(end) => {
+                        let slope = (end - major_radius_mm) / (z_start_mm - z_end_mm);
+                        if !end.is_finite() || *depth_mm >= *end || slope.abs() >= 1. {
+                            return Err(format!(
+                                "{id}: end_major_radius_mm {end} is the tapered thread's major radius at z_end: above its depth {depth_mm}, and with a taper flatter than 45 degrees (it is {:.3} degrees from the axis)",
+                                slope.atan().to_degrees().abs()
+                            ));
+                        }
+                        slope
+                    }
+                };
+                let major_at = |z: f64| major_radius_mm + slope * (z_start_mm - z);
                 // The infeed within the thread's flank (#490): radial (0),
                 // along the flank (half the insert's profile angle) or
                 // between, as the modified flank infeed threading-insert
@@ -5668,13 +5740,46 @@ impl<'a> TurnSession<'a> {
                 // (outside the root, inside the major radius) against the
                 // stock in hand over its length, before any move. One that
                 // meets no stock is refused; the stretches it does not
-                // meet are reported.
-                let (meets, uncut, reach) = thread_meets_stock(
-                    &planner.stock,
-                    [*z_end_mm, *z_start_mm],
-                    if internal { *major_radius_mm } else { root },
-                    internal,
-                );
+                // meet are reported. A tapered thread is met length by
+                // length, each at the deepest its pass is there.
+                let (meets, uncut, reach) = {
+                    let pieces = if slope == 0. { 1 } else { THREAD_TAPER_PIECES };
+                    let width = (z_start_mm - z_end_mm) / pieces as f64;
+                    let (mut meets, mut uncut, mut reach) =
+                        (false, Vec::<[f64; 2]>::new(), None::<f64>);
+                    for i in 0..pieces {
+                        let (a, b) = (
+                            z_end_mm + width * i as f64,
+                            if i + 1 == pieces {
+                                *z_start_mm
+                            } else {
+                                z_end_mm + width * (i + 1) as f64
+                            },
+                        );
+                        let deepest = if internal {
+                            major_at(a).max(major_at(b))
+                        } else {
+                            major_at(a).min(major_at(b)) - depth_mm
+                        };
+                        let (m, u, r) =
+                            thread_meets_stock(&planner.stock, [a, b], deepest, internal);
+                        meets |= m;
+                        for piece in u {
+                            match uncut.last_mut() {
+                                Some(last) if (last[1] - piece[0]).abs() <= 1e-9 => {
+                                    last[1] = piece[1]
+                                }
+                                _ => uncut.push(piece),
+                            }
+                        }
+                        reach = match (reach, r) {
+                            (None, r) => r,
+                            (Some(x), None) => Some(x),
+                            (Some(x), Some(y)) => Some(if internal { x.min(y) } else { x.max(y) }),
+                        };
+                    }
+                    (meets, uncut, reach)
+                };
                 if !meets {
                     let stands = match (reach, internal) {
                         (None, _) => "no stock stands there".to_string(),
@@ -5697,8 +5802,13 @@ impl<'a> TurnSession<'a> {
                             "turn the diameter to the thread's major diameter first, or correct major_radius_mm",
                         )
                     };
+                    let tapered = if slope == 0. {
+                        ""
+                    } else {
+                        " at z_start (it is tapered)"
+                    };
                     return Err(format!(
-                        "{id}: the thread never touches the work: its major diameter is {:.3} and its deepest pass reaches diameter {:.3}, but over z {z_end_mm:.3}..{z_start_mm:.3} {stands}; {fix}",
+                        "{id}: the thread never touches the work: its major diameter is {:.3} and its deepest pass reaches diameter {:.3}{tapered}, but over z {z_end_mm:.3}..{z_start_mm:.3} {stands}; {fix}",
                         2. * major_radius_mm,
                         2. * deepest
                     ));
@@ -5714,61 +5824,97 @@ impl<'a> TurnSession<'a> {
                 )?;
                 planner.part = relieved_part;
                 planner.bore = relieved_bore;
-                let feed = Some(*pitch_mm);
-                let start = z_start_mm + 2. * pitch_mm + rn;
+                // The lead: one pitch a turn for each start (#54).
+                let lead = pitch_mm * *starts as f64;
+                let start = z_start_mm + 2. * lead + rn;
+                // The farthest out a pass begins: the last start's.
+                let far = start + pitch_mm * (*starts - 1) as f64;
                 // Outside: back out past the crests. Inside: in toward the
-                // axis past the crests (the minor radius).
-                let out = if internal {
-                    (major_radius_mm - depth_mm - rn - job.clearance_mm.min(*depth_mm)).max(rn)
-                } else {
-                    major_radius_mm + rn + job.clearance_mm
+                // axis past the crests (the minor radius). On a taper, past
+                // them wherever along the passes they stand farthest.
+                let (major_low, major_high) = {
+                    let (a, b) = (major_at(far), major_at(*z_end_mm));
+                    (a.min(b), a.max(b))
                 };
+                let out = if internal {
+                    (major_low - depth_mm - rn - job.clearance_mm.min(*depth_mm)).max(rn)
+                } else {
+                    major_high + rn + job.clearance_mm
+                };
+                let tan_infeed = infeed_angle_deg.to_radians().tan();
                 let total = *passes + *spring_passes;
-                for k in 1..=total {
-                    let depth = depth_mm * ((k.min(*passes)) as f64 / *passes as f64).sqrt();
-                    let shift = depth * infeed_angle_deg.to_radians().tan();
-                    let v = if internal {
-                        root + depth - rn
-                    } else {
-                        major_radius_mm - depth + rn
-                    };
-                    if k == 1 {
-                        approach(&mut *planner, &mut report, [start + shift, out])?;
-                    } else {
+                for s in 0..*starts {
+                    // A start's passes begin one pitch further out: with
+                    // the cut started at the same spindle angle, its groove
+                    // is one start's share of a turn round from the last.
+                    let begin = start + pitch_mm * s as f64;
+                    for k in 1..=total {
+                        let depth = depth_mm * ((k.min(*passes)) as f64 / *passes as f64).sqrt();
+                        let shift = if *alternate_flanks {
+                            // Down the two flanks in turn: a pass at depth
+                            // d may stand (D - d) tan(angle) either side of
+                            // the finished thread's center and stay inside
+                            // its form; the last is on the center.
+                            let side = if k % 2 == 1 { 1. } else { -1. };
+                            side * (depth_mm - depth) * tan_infeed
+                        } else {
+                            depth * tan_infeed
+                        };
+                        // The pass's radius at a height of the thread: on
+                        // the taper, the same depth below its major radius
+                        // there, at the heights the pass really runs
+                        // between (its infeed's shift along Z included), so
+                        // every pass is that depth below the taper itself.
+                        let v_at = |z: f64| {
+                            if internal {
+                                major_at(z) - depth_mm + depth - rn
+                            } else {
+                                major_at(z) - depth + rn
+                            }
+                        };
+                        let (v_begin, v_end) = (v_at(begin + shift), v_at(z_end_mm + shift));
+                        // The synchronized feed is along the move: the lead
+                        // along Z, over the move's own length per mm of Z.
+                        let along = ((begin - z_end_mm).powi(2) + (v_begin - v_end).powi(2)).sqrt()
+                            / (begin - z_end_mm);
+                        if k == 1 && s == 0 {
+                            approach(&mut *planner, &mut report, [begin + shift, out])?;
+                        } else {
+                            planner.emit(
+                                &geom,
+                                &id,
+                                [begin + shift, out],
+                                MoveKind::Rapid,
+                                None,
+                                &mut report,
+                            )?;
+                        }
                         planner.emit(
                             &geom,
                             &id,
-                            [start + shift, out],
+                            [begin + shift, v_begin],
                             MoveKind::Rapid,
                             None,
                             &mut report,
                         )?;
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [z_end_mm + shift, v_end],
+                            MoveKind::Thread,
+                            Some(lead * along),
+                            &mut report,
+                        )?;
+                        planner.emit(
+                            &geom,
+                            &id,
+                            [z_end_mm + shift, out],
+                            MoveKind::Rapid,
+                            None,
+                            &mut report,
+                        )?;
+                        report.passes += 1;
                     }
-                    planner.emit(
-                        &geom,
-                        &id,
-                        [start + shift, v],
-                        MoveKind::Rapid,
-                        None,
-                        &mut report,
-                    )?;
-                    planner.emit(
-                        &geom,
-                        &id,
-                        [z_end_mm + shift, v],
-                        MoveKind::Thread,
-                        feed,
-                        &mut report,
-                    )?;
-                    planner.emit(
-                        &geom,
-                        &id,
-                        [z_end_mm + shift, out],
-                        MoveKind::Rapid,
-                        None,
-                        &mut report,
-                    )?;
-                    report.passes += 1;
                 }
                 if internal {
                     // Out of the bore along the axis, inside the crests.
@@ -5776,7 +5922,7 @@ impl<'a> TurnSession<'a> {
                     planner.emit(
                         &geom,
                         &id,
-                        [start, pos[1]],
+                        [far, pos[1]],
                         MoveKind::Rapid,
                         None,
                         &mut report,
@@ -6849,6 +6995,7 @@ fn thread_relief(
         z_end_mm,
         major_radius_mm,
         depth_mm,
+        end_major_radius_mm,
         ..
     } = op
     else {
@@ -6861,20 +7008,66 @@ fn thread_relief(
         _ => 0.,
     };
     let runout = depth_mm * half.to_radians().tan() + tool.nose_radius_mm;
-    if internal {
-        let b = bore.ok_or_else(|| {
-            format!("{id}: an internal thread needs the part's bore (TurningJob.bore)")
-        })?;
-        Ok((
-            part.clone(),
-            Some(b.raised(z_end_mm - runout, *z_start_mm, *major_radius_mm)),
-        ))
-    } else {
-        Ok((
-            part.carved(z_end_mm - runout, *z_start_mm, major_radius_mm - depth_mm),
-            bore.cloned(),
-        ))
+    let b = match (internal, bore) {
+        (true, None) => {
+            return Err(format!(
+                "{id}: an internal thread needs the part's bore (TurningJob.bore)"
+            ));
+        }
+        (_, b) => b,
+    };
+    let Some(end) = end_major_radius_mm else {
+        return Ok(if internal {
+            (
+                part.clone(),
+                b.map(|b| b.raised(z_end_mm - runout, *z_start_mm, *major_radius_mm)),
+            )
+        } else {
+            (
+                part.carved(z_end_mm - runout, *z_start_mm, major_radius_mm - depth_mm),
+                bore.cloned(),
+            )
+        });
+    };
+    // A tapered thread (#54): the same relief in lengths along the taper,
+    // each to the deepest the thread is within it (the run-out past z_end
+    // on the taper carried on).
+    let slope = (end - major_radius_mm) / (z_start_mm - z_end_mm);
+    let major_at = |z: f64| major_radius_mm + slope * (z_start_mm - z);
+    let (low, width) = (
+        z_end_mm - runout,
+        (z_start_mm - z_end_mm + runout) / THREAD_TAPER_PIECES as f64,
+    );
+    let (mut part, mut bore) = (part.clone(), b.cloned());
+    for i in 0..THREAD_TAPER_PIECES {
+        let (z0, z1) = (
+            low + width * i as f64,
+            if i + 1 == THREAD_TAPER_PIECES {
+                *z_start_mm
+            } else {
+                low + width * (i + 1) as f64
+            },
+        );
+        if internal {
+            bore = bore.map(|b| b.raised(z0, z1, major_at(z0).max(major_at(z1))));
+        } else {
+            part = part.carved(z0, z1, major_at(z0).min(major_at(z1)) - depth_mm);
+        }
     }
+    Ok((part, bore))
+}
+
+/// The lengths a tapered thread's relief and stock contact are taken in
+/// (#54): each to the deepest the thread is within it, so at most the
+/// taper's rise over one length more than the thread itself.
+const THREAD_TAPER_PIECES: usize = 64;
+
+fn one_start() -> u32 {
+    1
+}
+
+fn is_one_start(starts: &u32) -> bool {
+    *starts == 1
 }
 
 /// How a replay's refusal of a `CarriageKeptWithin` tool change (#424)
@@ -8173,6 +8366,9 @@ mod tests {
             spring_passes: 1,
             rpm: 600.,
             surface_speed_m_min: None,
+            starts: 1,
+            alternate_flanks: false,
+            end_major_radius_mm: None,
         });
         j
     }
@@ -8739,8 +8935,119 @@ mod tests {
             spring_passes: 1,
             rpm: 600.,
             surface_speed_m_min: None,
+            starts: 1,
+            alternate_flanks: false,
+            end_major_radius_mm: None,
         });
         j
+    }
+
+    #[test]
+    fn a_thread_takes_starts_both_flanks_and_a_taper() {
+        // #54: each threading pass as [radius, z] at its start and end,
+        // with its synchronized feed.
+        type Pass = ([f64; 2], [f64; 2], f64);
+        let passes = |j: &TurningJob| -> Vec<Pass> {
+            plan(j)
+                .unwrap()
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Motion { motion } if motion.kind == MoveKind::Thread => {
+                        match &motion.curve {
+                            Curve::Line { start, end } => Some((
+                                [start[0], start[2]],
+                                [end[0], end[2]],
+                                motion.feed_mm_min.unwrap(),
+                            )),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let made = |infeed: f64, s: u32, a: bool, e: Option<f64>| {
+            let mut j = thread_job(infeed);
+            if let Some(TurnOperation::Thread {
+                starts,
+                alternate_flanks,
+                end_major_radius_mm,
+                ..
+            }) = j.operations.last_mut()
+            {
+                (*starts, *alternate_flanks, *end_major_radius_mm) = (s, a, e);
+            }
+            j
+        };
+        let one = passes(&thread_job(29.5));
+        assert_eq!(one.len(), 7);
+        // Two starts: each start's passes one pitch further out, to the
+        // same end and depth, at twice the lead.
+        let two = passes(&made(29.5, 2, false, None));
+        assert_eq!(two.len(), 14);
+        for (a, b) in two[..7].iter().zip(&two[7..]) {
+            assert!((b.0[1] - a.0[1] - 2.).abs() < 1e-9, "{a:?} {b:?}");
+            assert!((b.1[1] - a.1[1]).abs() < 1e-9 && (b.0[0] - a.0[0]).abs() < 1e-9);
+            assert!((a.2 - 2400.).abs() < 1e-9 && (b.2 - 2400.).abs() < 1e-9);
+        }
+        for (a, b) in one.iter().zip(&two) {
+            assert!((a.0[0] - b.0[0]).abs() < 1e-9 && (a.2 - 1200.).abs() < 1e-9);
+        }
+        // Both flanks in turn: every pass within the finished form on its
+        // side of the last pass, which is on the thread's center, and
+        // passes on both sides.
+        let both = passes(&made(29.5, 1, true, None));
+        assert_eq!(both.len(), 7);
+        let last = both[6].1;
+        assert!((last[1] + 38.).abs() < 1e-9, "{last:?}");
+        let (mut ahead, mut behind) = (false, false);
+        for p in &both {
+            let (still, off) = (p.1[0] - last[0], p.1[1] - last[1]);
+            assert!(
+                still >= -1e-9 && off.abs() <= still * 29.5f64.to_radians().tan() + 1e-9,
+                "{p:?} outside the form of {last:?}"
+            );
+            ahead |= off > 1e-6;
+            behind |= off < -1e-6;
+        }
+        assert!(ahead && behind, "{both:?}");
+        assert!(
+            plan_err(&made(0., 1, true, None)).contains("alternate_flanks"),
+            "radial infeed has no flank to alternate"
+        );
+        // A taper of nothing is the straight thread, pass for pass.
+        let level = passes(&made(29.5, 1, false, Some(15.)));
+        assert_eq!(level.len(), 7);
+        for (a, b) in one.iter().zip(&level) {
+            for k in 0..2 {
+                assert!((a.0[k] - b.0[k]).abs() < 1e-9 && (a.1[k] - b.1[k]).abs() < 1e-9);
+            }
+            assert!((a.2 - b.2).abs() < 1e-9);
+        }
+        // Narrowing 0.2 mm on the radius toward its end: every pass falls
+        // with the taper, its feed the pitch along Z over the move's length.
+        let slope = -0.2 / 18.;
+        let narrowing = passes(&made(29.5, 1, false, Some(14.8)));
+        assert_eq!(narrowing.len(), 7);
+        for p in &narrowing {
+            let rise = (p.1[0] - p.0[0]) / (p.0[1] - p.1[1]);
+            assert!((rise - slope).abs() < 1e-9, "{p:?}");
+            assert!(
+                (p.2 - 1200. * (1. + slope * slope).sqrt()).abs() < 1e-6,
+                "{p:?}"
+            );
+        }
+        // The last pass is the thread's depth below the taper where it
+        // ends (its infeed has shifted it along Z).
+        let deepest = narrowing[6].1;
+        let major = 15. + slope * (-20. - deepest[1]);
+        assert!((deepest[0] - (major - 1.227)).abs() < 1e-9, "{deepest:?}");
+        assert!(
+            plan_err(&made(29.5, 1, false, Some(40.))).contains("flatter than 45 degrees"),
+            "a scroll thread is refused"
+        );
+        assert!(plan_err(&made(29.5, 65, false, None)).contains("starts 65 must be 1 to 64"));
     }
 
     #[test]
@@ -8956,6 +9263,9 @@ mod tests {
             spring_passes: 1,
             rpm: 600.,
             surface_speed_m_min: None,
+            starts: 1,
+            alternate_flanks: false,
+            end_major_radius_mm: None,
         });
         let plan = plan(&j).unwrap();
         assert_eq!(plan.reports[3].passes, 7);
@@ -9030,6 +9340,9 @@ mod tests {
             spring_passes: 1,
             rpm: 600.,
             surface_speed_m_min: None,
+            starts: 1,
+            alternate_flanks: false,
+            end_major_radius_mm: None,
         });
         j
     }
@@ -9704,6 +10017,9 @@ test_tool("bar".into(), Insert::iso_turning(55., 95., 6., 0.4).unwrap(), 0.4, Tu
             spring_passes: 1,
             rpm: 500.,
             surface_speed_m_min: None,
+            starts: 1,
+            alternate_flanks: false,
+            end_major_radius_mm: None,
         }];
         let plan = plan(&j).unwrap();
         assert_eq!(plan.reports[0].passes, 7);
@@ -10641,6 +10957,126 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                     crate::turning::chucking_tests::at_limit_replays(j, "finish", "dnmg", moved);
                 assert!(found >= 1, "{name}: no move near the limit");
                 assert!(refused.is_empty(), "{name}, moved {moved:?}: {refused:?}");
+            }
+        }
+    }
+
+    /// The #526 job with `profile` ([radius, z] points after the 18 mm
+    /// shoulder at z -12) running down to a 10 mm waist and on to z -45.
+    fn under_limit_job(after_shoulder: &[[f64; 2]]) -> TurningJob {
+        let mut j = back_taper_job();
+        let mut points = vec![[0., 0., 0.], [18., 0., 0.], [18., -12., 0.]];
+        points.extend(after_shoulder.iter().map(|p| [p[0], p[1], 0.]));
+        points.push([10., -45., 0.]);
+        j.part = serde_json::from_value(serde_json::json!({ "points": points })).unwrap();
+        j.operations
+            .retain(|o| !matches!(o, TurnOperation::Groove { .. }));
+        j
+    }
+
+    #[test]
+    fn lines_just_shallower_than_the_follow_limit_replay_with_rounded_words() {
+        // #577: a line shallower than the insert's follow limit by less
+        // than the turn its posted words can give it (#541 bridged only
+        // those at the limit). Two kinds: a long taper, and a short piece at
+        // a corner (a large turn), each half and a tenth of its turn under
+        // the limit. Measured before: all were followed, and the 15 mm taper
+        // a tenth under, posted with its end rounded the steepening way, was
+        // refused by the replay ("the depth of cut reaches the insert's
+        // back"). Now each is bridged at the limit less the bridge's own
+        // turn: no finishing line is left that its rounding could tip past
+        // the limit, the few micrometres under the bridge are reported left
+        // for another tool, and every move near the limit replays.
+        let j = back_taper_job();
+        let setting = j.tools.iter().find(|t| t.tool.id == "dnmg").unwrap();
+        let geom = tool_geometry(&setting.tool, j.controlled_point).unwrap();
+        let fall = follow_limit(&geom, true);
+        let tol = j.tolerance_mm;
+        // The long taper: 8 mm of radius.
+        let long = |under: f64| {
+            let l = 8. / fall.sin();
+            let angle = fall - under * posted_turn(l, tol).unwrap();
+            vec![[10., -12. - 8. / angle.tan()]]
+        };
+        // The short piece: 0.02 mm long off the shoulder's edge, then a
+        // 30-degree taper down to the waist.
+        let short = |under: f64| {
+            let l = 0.02;
+            let angle = fall - under * posted_turn(l, tol).unwrap();
+            let p = [18. - l * angle.sin(), -12. - l * angle.cos()];
+            let thirty = 30f64.to_radians();
+            vec![p, [10., p[1] - (p[0] - 10.) / thirty.tan()]]
+        };
+        let cases = [0.5, 0.1].into_iter().flat_map(|under| {
+            [
+                (format!("long taper {under} of its turn under"), long(under)),
+                (
+                    format!("short corner piece {under} of its turn under"),
+                    short(under),
+                ),
+            ]
+        });
+        for (name, profile) in cases {
+            let j = under_limit_job(&profile);
+            let planned = plan(&j).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // Bridged: a little of the profile under the shoulder is left
+            // for another tool.
+            let finish = planned.reports.iter().find(|r| r.id == "finish").unwrap();
+            let left = &finish.left_for_another_tool_z_mm;
+            assert!(
+                !left.is_empty() && left.iter().all(|z| z[1] <= -12. + 1e-6),
+                "{name}: {left:?}"
+            );
+            // No falling finishing line its posted words could turn steeper
+            // than the limit.
+            let tippable: Vec<[f64; 6]> = planned
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Motion { motion }
+                        if motion.operation == "finish" && motion.kind != MoveKind::Rapid =>
+                    {
+                        let Curve::Line { start, end } = motion.curve else {
+                            return None;
+                        };
+                        let (dr, dz) = (end[0] - start[0], end[2] - start[2]);
+                        let angle = (-dr).atan2(-dz);
+                        let turn = posted_turn(dr.hypot(dz), tol)?;
+                        (dr < 0. && dz < 0. && angle + turn > fall + 1e-9)
+                            .then_some([start[0], start[2], end[0], end[2], angle, turn])
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(tippable.is_empty(), "{name}: {tippable:?}");
+            for moved in [
+                [0.0005, 0.0005],
+                [0.0005, 0.],
+                [0., 0.0005],
+                [0.00025, 0.0005],
+            ] {
+                let (found, refused) =
+                    crate::turning::chucking_tests::at_limit_replays(&j, "finish", "dnmg", moved);
+                // The long taper's bridge falls near the limit; the corner
+                // piece's is short and much shallower (its own turn is
+                // large), so nothing of it is near the limit.
+                let long = name.starts_with("long");
+                assert!(found >= 1 || !long, "{name}: no move near the limit");
+                assert!(refused.is_empty(), "{name}, moved {moved:?}: {refused:?}");
+            }
+            if name.starts_with("long") {
+                // The replay still refuses a descent steeper than the
+                // insert follows by more than any rounding.
+                let (_, refused) = crate::turning::chucking_tests::at_limit_replays(
+                    &j,
+                    "finish",
+                    "dnmg",
+                    [0., 0.2],
+                );
+                assert!(
+                    !refused.is_empty(),
+                    "{name}: a 0.2 mm steeper end was taken"
+                );
             }
         }
     }
@@ -12341,6 +12777,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 spring_passes: 1,
                 rpm: 600.,
                 surface_speed_m_min: None,
+                starts: 1,
+                alternate_flanks: false,
+                end_major_radius_mm: None,
             });
             let code = "CNMG120408";
             let (insert, rn) = Insert::iso_code(code, 95.).unwrap();

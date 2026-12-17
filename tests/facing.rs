@@ -532,12 +532,23 @@ fn to_box(p: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
 fn facing_round_clamps_cuts_up_to_them_links_at_depth_and_leaves_only_what_they_block() {
     for axis in [TraverseAxis::X, TraverseAxis::Y] {
         for reverse in [false, true] {
-            check_clamped_facing(axis, reverse);
+            check_clamped_facing(axis, reverse, None);
         }
     }
 }
 
-fn check_clamped_facing(axis: TraverseAxis, reverse: bool) {
+/// #631: the same clamps with rows at a pass angle along neither axis, one
+/// in each quadrant the rows can run in.
+#[test]
+fn facing_round_clamps_at_a_pass_angle_cuts_up_to_them_and_leaves_only_what_they_block() {
+    for degrees in [30., 120.] {
+        for reverse in [false, true] {
+            check_clamped_facing(TraverseAxis::X, reverse, Some(degrees));
+        }
+    }
+}
+
+fn check_clamped_facing(axis: TraverseAxis, reverse: bool, degrees: Option<f64>) {
     // Clamps on the stock's X- and X+ edges whose keep-out reaches the
     // passes (#422), and a low block on its Y- edge whose top lies between
     // the two depth passes (9 and 8): only the last pass goes round it.
@@ -553,6 +564,7 @@ fn check_clamped_facing(axis: TraverseAxis, reverse: bool) {
     let mut op = operation();
     op.axis = axis;
     op.reverse = reverse;
+    op.pass_angle_deg = degrees;
     op.limits = Some(areas(&boxes));
     let cancel = AtomicBool::new(false);
     let mut stock = Stock::new(spec.clone()).unwrap();
@@ -577,6 +589,12 @@ fn check_clamped_facing(axis: TraverseAxis, reverse: bool) {
     let mut position = m.initial_position_mm;
     let mut entries = 0;
     let along = usize::from(axis == TraverseAxis::Y);
+    // The direction the rows run in.
+    let u = match degrees {
+        Some(d) => [d.to_radians().cos(), d.to_radians().sin()],
+        None if along == 0 => [1., 0.],
+        None => [0., 1.],
+    };
     let mut first_rows = Vec::new();
     for motion in &moves {
         let (a, b) = (motion.curve.start(), motion.curve.end());
@@ -615,12 +633,20 @@ fn check_clamped_facing(axis: TraverseAxis, reverse: bool) {
         }
         // A cut brings the cutter over the stock (no pass in air).
         if motion.kind == MoveKind::Cut {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let length = d[0].hypot(d[1]);
             if matches!(motion.curve, Curve::Line { .. })
-                && a[1 - along] == b[1 - along]
-                && a[along] != b[along]
+                && length > 0.
+                && (d[0] * u[1] - d[1] * u[0]).abs() <= 1e-9 * length
                 && !first_rows.contains(&b[2])
             {
-                assert_eq!(b[along] < a[along], reverse, "{motion:?}");
+                // Along an axis the first row is a whole row, cut from the
+                // asked end. At an angle the first row crosses the stock's
+                // corner and may run into a clamp: it is then cut from its
+                // only end in air, whichever way that runs.
+                if degrees.is_none() {
+                    assert_eq!(d[0] * u[0] + d[1] * u[1] < 0., reverse, "{motion:?}");
+                }
                 first_rows.push(b[2]);
             }
             let over = points.iter().any(|p| {
@@ -636,7 +662,7 @@ fn check_clamped_facing(axis: TraverseAxis, reverse: bool) {
     assert_eq!(first_rows, [9., 8.]);
     // At most one entry for the rows and one for each area's edge per depth
     // pass (two areas at Z 9, three at Z 8): no entry per row.
-    if axis == TraverseAxis::X && !reverse {
+    if axis == TraverseAxis::X && !reverse && degrees.is_none() {
         assert!(entries <= (1 + 2) + (1 + 3), "{entries} entries: {report}");
     }
     assert_eq!(report["around_limits"]["entries"], entries);
@@ -649,10 +675,22 @@ fn check_clamped_facing(axis: TraverseAxis, reverse: bool) {
     let reach = camlib::limits::REGION_CLEARANCE + 1e-3 + half + error;
     for (i, h) in stock.cells().iter().enumerate() {
         assert!(h.lower_mm >= op.floor_z_mm - error - 1e-8, "gouged floor: {h:?}");
+        let c = stock.cell_center(i).unwrap();
+        // Nothing is removed under an area below its top: a cell whose
+        // whole square lies inside it (beyond the sweep's error) keeps its
+        // stock up to the area's top.
+        for &(lo, hi, top) in &boxes {
+            let inset = half + error;
+            if (0..2).all(|k| c[k] >= lo[k] + inset && c[k] <= hi[k] - inset) {
+                assert!(
+                    h.upper_mm >= top.min(spec.max_mm[2]) - error - 1e-8,
+                    "stock removed under the area at {c:?}: {h:?}"
+                );
+            }
+        }
         if h.upper_mm <= op.floor_z_mm + error + 1e-8 {
             continue;
         }
-        let c = stock.cell_center(i).unwrap();
         let near = boxes.iter().any(|&(lo, hi, _)| to_box(c, lo, hi) <= reach);
         assert!(near, "material left at {c:?} where nothing blocks the cutter: {h:?}");
         if to_box(c, boxes[2].0, boxes[2].1) <= reach {
@@ -664,24 +702,90 @@ fn check_clamped_facing(axis: TraverseAxis, reverse: bool) {
     assert_eq!(report["nominal_uncovered_area_mm2"], around["unreachable_area_mm2"]);
 }
 
-#[test]
-fn facing_round_a_containment_inside_the_stock_is_refused_not_plunged() {
-    // Every row stretch then stops inside the stock at both ends: no entry
-    // from air reaches them, and none is plunged into.
-    let m = fixture();
-    let mut op = operation();
+/// A containment region from four corners (counter-clockwise).
+fn containment(lo: [f64; 2], hi: [f64; 2]) -> camlib::limits::Limits {
     let mut limits = avoid([0., 0.], [0., 0.], 0.);
     limits.avoid.clear();
     limits.contain = Some(
         serde_json::from_value(serde_json::json!({
             "version": 1, "units": "mm", "name": "window", "boundary_error_mm": 0.,
             "components": [{"outer": {"vertices": [
-                [5., 3., 0.], [35., 3., 0.], [35., 21., 0.], [5., 21., 0.]]}, "holes": []}]}))
+                [lo[0], lo[1], 0.], [hi[0], lo[1], 0.], [hi[0], hi[1], 0.], [lo[0], hi[1], 0.]]},
+                "holes": []}]}))
         .unwrap(),
     );
-    op.limits = Some(limits);
-    let error = run_limited(op, &m).unwrap_err();
-    assert!(error.contains("no entry from outside the stock"), "{error}");
+    limits
+}
+
+/// #631: a containment that leaves the stock's X+ strip out, along X and at
+/// pass angles. Read from the moves and the swept stock: every cutter
+/// position keeps inside it, nothing outside it is cut, and everything the
+/// cutter can reach inside it is faced to the floor.
+#[test]
+fn facing_inside_a_containment_cuts_nothing_outside_it_at_any_pass_angle() {
+    let m = fixture();
+    let spec = m.stock.height().unwrap().clone();
+    let r = m.tools[0].cutter.diameter_mm / 2.;
+    let edge = 28.;
+    for degrees in [None, Some(30.), Some(120.)] {
+        let mut op = operation();
+        op.pass_angle_deg = degrees;
+        op.limits = Some(containment([-20., -20.], [edge, 44.]));
+        let cancel = AtomicBool::new(false);
+        let mut stock = Stock::new(spec.clone()).unwrap();
+        let mut plan = camlib::operation::OperationPlan::prepare_with_stock(
+            Operation::Facing(op.clone()),
+            &m.tools[0],
+            &stock,
+            m.initial_position_mm,
+            1,
+            &cancel,
+        )
+        .unwrap();
+        let mut error = 0f64;
+        while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+            error = error.max(commit(&mut stock, &motion, &m));
+            for p in samples(&motion.curve, 0.01) {
+                assert!(
+                    p[0] <= edge - r - camlib::limits::REGION_CLEARANCE + 1e-9,
+                    "{degrees:?}: the cutter leaves the containment at {p:?}: {motion:?}"
+                );
+            }
+        }
+        let report = serde_json::to_value(plan.report()).unwrap();
+        assert_eq!(report["strategy"], "facing_round_limits", "{report}");
+        let half = 0.5 * spec.cell_size_mm * 2f64.sqrt();
+        let reach = camlib::limits::REGION_CLEARANCE + 1e-3 + half + error;
+        for (i, h) in stock.cells().iter().enumerate() {
+            let c = stock.cell_center(i).unwrap();
+            assert!(h.lower_mm >= op.floor_z_mm - error - 1e-8, "gouged floor: {h:?}");
+            if c[0] > edge + half + error {
+                assert!(
+                    h.upper_mm >= spec.max_mm[2] - error - 1e-8,
+                    "{degrees:?}: cut outside the containment at {c:?}: {h:?}"
+                );
+            } else if c[0] < edge - reach {
+                assert!(
+                    h.upper_mm <= op.floor_z_mm + error + 1e-8,
+                    "{degrees:?}: material left inside the containment at {c:?}: {h:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn facing_round_a_containment_inside_the_stock_is_refused_not_plunged() {
+    // Every row stretch then stops inside the stock at both ends: no entry
+    // from air reaches them, and none is plunged into.
+    let m = fixture();
+    for degrees in [None, Some(30.)] {
+        let mut op = operation();
+        op.pass_angle_deg = degrees;
+        op.limits = Some(containment([5., 3.], [35., 21.]));
+        let error = run_limited(op, &m).unwrap_err();
+        assert!(error.contains("no entry from outside the stock"), "{degrees:?}: {error}");
+    }
 }
 
 
@@ -713,4 +817,209 @@ fn a_facing_floor_at_the_stock_top_says_there_is_nothing_to_face() {
         error.contains(&format!("floor_z_mm {} is below the stock bottom {bottom}; raise floor_z_mm", bottom - 1.)),
         "{error}"
     );
+}
+
+/// #618: floor stock to leave. Facing to 8 with 0.5 left is, move for move, facing to 8.5; the report says both. The
+/// stock it leaves is faced at 8.5, checked on the stock cells independently of the planner. An allowance that would
+/// put the faced floor at or above the stock top, or a negative one, is refused.
+#[test]
+fn bottom_allowance_faces_that_far_above_the_floor() {
+    let cancel = AtomicBool::new(false);
+    let m = fixture();
+    let mut op = operation();
+    op.floor_z_mm = 8.;
+    op.bottom_allowance_mm = Some(0.5);
+    let mut raised = operation();
+    raised.floor_z_mm = 8.5;
+    let mut left = plan(op.clone(), &m);
+    let mut same = plan(raised, &m);
+    assert_eq!(left.report().target_z_mm, 8.5);
+    assert_eq!(left.report().bottom_allowance_mm, Some(0.5));
+    assert_eq!(same.report().bottom_allowance_mm, None);
+    let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+    let mut error = 0f64;
+    let mut count = 0;
+    while let Some(motion) = left.next_motion_with_stock(&stock, &cancel).unwrap() {
+        let other = same.next_motion_with_stock(&stock, &cancel).unwrap().unwrap();
+        assert_eq!(motion.curve.start(), other.curve.start());
+        assert_eq!(motion.curve.end(), other.curve.end());
+        assert_eq!(motion.kind, other.kind);
+        error = error.max(commit(&mut stock, &motion, &m));
+        count += 1;
+    }
+    assert!(same.next_motion_with_stock(&stock, &cancel).unwrap().is_none());
+    assert!(count > 0);
+    // Inside the stock outline every cell is faced to 8.5: none higher, none cut lower.
+    let spec = m.stock.height().unwrap();
+    let (mut highest, mut lowest) = (f64::NEG_INFINITY, f64::INFINITY);
+    for cell in stock.cells() {
+        highest = highest.max(cell.upper_mm);
+        lowest = lowest.min(cell.lower_mm);
+    }
+    assert!(highest <= 8.5 + error + 1e-9, "a cell stands at {highest}, above the faced floor 8.5 (error {error})");
+    assert!(lowest >= 8.5 - error - 1e-9, "a cell is cut to {lowest}, below the faced floor 8.5 (error {error})");
+    assert!(spec.max_mm[2] > 8.5);
+    let refused = |allowance: f64| {
+        let mut op = operation();
+        op.floor_z_mm = 8.;
+        op.bottom_allowance_mm = Some(allowance);
+        FacingPlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).err().unwrap()
+    };
+    let high = refused(spec.max_mm[2] - 8.);
+    assert!(high.contains("not below the stock top"), "{high}");
+    let negative = refused(-0.1);
+    assert!(negative.contains("must be a positive finite number"), "{negative}");
+}
+
+/// The distance from `p` to the stock rectangle in XY (0 inside it).
+fn off_stock(spec: &StockSpec, p: [f64; 3]) -> f64 {
+    let dx = (spec.min_mm[0] - p[0]).max(p[0] - spec.max_mm[0]).max(0.);
+    let dy = (spec.min_mm[1] - p[1]).max(p[1] - spec.max_mm[1]).max(0.);
+    dx.hypot(dy)
+}
+
+/// #618: pass angle. 0, 180 and 90 plan exactly as axis x and y. At 30 degrees, zigzag and one-way, read from the
+/// motions alone: every row runs along the angle, every plunge and every side link keeps the whole cutter at least the
+/// entry air gap off the stock, and the stock is faced flat to the floor, read from the swept stock cells.
+#[test]
+fn pass_angle_rows_run_along_it_enter_off_the_stock_and_face_it_flat() {
+    let cancel = AtomicBool::new(false);
+    let m = fixture();
+    let spec = m.stock.height().unwrap().clone();
+    let motions = |op: FacingOperation| {
+        let mut p = plan(op, &m);
+        let mut stock = Stock::new(spec.clone()).unwrap();
+        let mut out = vec![];
+        let mut error = 0f64;
+        while let Some(motion) = p.next_motion_with_stock(&stock, &cancel).unwrap() {
+            error = error.max(commit(&mut stock, &motion, &m));
+            out.push(motion);
+        }
+        (out, stock, error, p.report().pass_angle_deg)
+    };
+    for (degrees, axis) in [(0., TraverseAxis::X), (180., TraverseAxis::X), (90., TraverseAxis::Y)] {
+        let mut angled = operation();
+        angled.pass_angle_deg = Some(degrees);
+        let mut plain = operation();
+        plain.axis = axis;
+        let (a, _, _, reported) = motions(angled);
+        let (b, _, _, _) = motions(plain);
+        assert_eq!(reported, None);
+        assert_eq!(a.len(), b.len());
+        for (p, q) in a.iter().zip(&b) {
+            assert_eq!((p.kind, p.curve.start(), p.curve.end()), (q.kind, q.curve.start(), q.curve.end()));
+        }
+    }
+    let a = 30f64.to_radians();
+    let n = [-a.sin(), a.cos()];
+    let r = m.tools[0].cutter.diameter_mm / 2.;
+    for mode in [FacingMode::Zigzag, FacingMode::OneWay] {
+        let mut op = operation();
+        op.pass_angle_deg = Some(30.);
+        op.mode = mode;
+        let clear = r + op.entry_air_gap_mm;
+        let floor = op.floor_z_mm;
+        let (moves, stock, error, reported) = motions(op);
+        assert!((reported.unwrap() - 30.).abs() < 1e-9);
+        let mut rows = 0;
+        for motion in &moves {
+            let (p, q) = (motion.curve.start(), motion.curve.end());
+            match motion.kind {
+                MoveKind::Cut => {
+                    rows += 1;
+                    let d = [q[0] - p[0], q[1] - p[1]];
+                    assert!((d[0] * n[0] + d[1] * n[1]).abs() < 1e-9, "a row leaves its line: {motion:?}");
+                    assert!(off_stock(&spec, p) >= clear - 1e-9 && off_stock(&spec, q) >= clear - 1e-9);
+                }
+                MoveKind::Plunge => assert!(off_stock(&spec, q) >= clear - 1e-9, "plunge beside the stock: {motion:?}"),
+                MoveKind::Link => {
+                    assert_eq!(mode, FacingMode::Zigzag);
+                    for k in 0..=200 {
+                        let t = k as f64 / 200.;
+                        let x = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2]];
+                        assert!(off_stock(&spec, x) >= clear - 1e-9, "a side link runs over the stock: {motion:?}");
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(rows > 2);
+        let (mut highest, mut lowest) = (f64::NEG_INFINITY, f64::INFINITY);
+        for cell in stock.cells() {
+            highest = highest.max(cell.upper_mm);
+            lowest = lowest.min(cell.lower_mm);
+        }
+        assert!(highest <= floor + error + 1e-9, "{mode:?}: a cell stands at {highest} over the floor {floor}");
+        assert!(lowest >= floor - error - 1e-9, "{mode:?}: a cell is cut to {lowest} under the floor {floor}");
+    }
+    let mut op = operation();
+    op.pass_angle_deg = Some(30.);
+    op.axis = TraverseAxis::Y;
+    let error = FacingPlan::prepare(op, &m.tools[0], &spec, m.initial_position_mm, 1, &cancel).err().unwrap();
+    assert!(error.contains("disagree"), "{error}");
+}
+
+// #24: with `engagement_band` every row cuts one equal width of the stock
+// inside the band, the last row still runs the edge overlap past the far
+// edge, and the swept stock is faced everywhere. Checked from the motions and
+// the stock's own numbers.
+#[test]
+fn engagement_band_rows_cut_one_equal_width_inside_the_band() {
+    let cancel = AtomicBool::new(false);
+    let m = fixture();
+    let spec = m.stock.height().unwrap().clone();
+    let diameter = m.tools[0].cutter.diameter_mm;
+    let (low, high) = (spec.min_mm[1], spec.max_mm[1]);
+    let mut op = operation();
+    op.axis = TraverseAxis::X;
+    op.engagement_band = Some([0.5, 0.7]);
+    let overlap = op.edge_overlap_mm.unwrap_or(0.1 * diameter);
+    let mut p = plan(op.clone(), &m);
+    let mut stock = Stock::new(spec.clone()).unwrap();
+    let mut rows: Vec<f64> = Vec::new();
+    let mut error = 0f64;
+    while let Some(motion) = p.next_motion_with_stock(&stock, &cancel).unwrap() {
+        if motion.kind == MoveKind::Cut {
+            let y = motion.curve.start()[1];
+            assert_eq!(y, motion.curve.end()[1]);
+            if !rows.contains(&y) {
+                rows.push(y);
+            }
+        }
+        error = error.max(commit(&mut stock, &motion, &m));
+    }
+    rows.sort_by(f64::total_cmp);
+    let width = (high - low) / rows.len() as f64;
+    assert!(width >= 0.5 * diameter - 1e-9 && width <= 0.7 * diameter + 1e-9);
+    assert!(width <= op.stepover_mm + 1e-9);
+    let mut reached = low;
+    for (k, y) in rows.iter().enumerate() {
+        // No strip is left between a row and what was reached before it.
+        assert!(y - diameter / 2. <= reached + 1e-9);
+        let far = (y + diameter / 2.).min(high);
+        assert!((far - reached - width).abs() < 1e-6, "row {k} cuts {}", far - reached);
+        reached = far;
+    }
+    let last = rows[rows.len() - 1] + diameter / 2.;
+    assert!((last - high - overlap).abs() < 1e-3);
+    let report = p.report();
+    assert_eq!(report.rows_per_pass, rows.len());
+    assert!((report.row_engagement_mm.unwrap() - width).abs() < 1e-9);
+    assert!((report.row_engagement_fraction.unwrap() - width / diameter).abs() < 1e-9);
+    // The whole top is at the floor.
+    for h in stock.cells() {
+        assert!(h.upper_mm <= op.floor_z_mm + error + 1e-8, "left above the floor: {h:?}");
+        assert!(h.lower_mm >= op.floor_z_mm - error - 1e-8, "gouged floor: {h:?}");
+    }
+
+    // Refused by name: a band the stepover cannot reach, and a band the wrong way round.
+    let mut high_band = op.clone();
+    high_band.engagement_band = Some([0.95, 1.]);
+    high_band.stepover_mm = 0.5 * diameter;
+    let refused = FacingPlan::prepare(high_band, &m.tools[0], &spec, m.initial_position_mm, 1, &cancel);
+    assert!(refused.err().unwrap().contains("no row layout keeps every row's width of cut"));
+    let mut reversed = op.clone();
+    reversed.engagement_band = Some([0.8, 0.6]);
+    let refused = FacingPlan::prepare(reversed, &m.tools[0], &spec, m.initial_position_mm, 1, &cancel);
+    assert!(refused.err().unwrap().contains("0 < low <= high <= 1"));
 }

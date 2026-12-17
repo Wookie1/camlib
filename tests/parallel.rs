@@ -1014,3 +1014,300 @@ fn one_way_keeps_its_direction_on_slope_limited_runs_and_is_refused_off_raster()
         "{error}"
     );
 }
+
+/// #618: pass angle. 0 and 180 plan exactly as axis x, 90 and -90 as axis y. At 30 degrees every cut runs along the
+/// angle, read from the motions alone: the rows step toward 120 degrees at most a stepover apart, zigzag rows alternate,
+/// one-way rows keep the first direction. The roof is finished within the cusp and nowhere gouged, read from the swept
+/// stock as in the axis test.
+#[test]
+fn pass_angle_rows_run_along_it_and_finish_the_roof() {
+    let m = fixture();
+    let motions_of = |op: ParallelOperation| run_rows(&m, op).0;
+    for (degrees, axis) in [
+        (0., TraverseAxis::X),
+        (180., TraverseAxis::X),
+        (90., TraverseAxis::Y),
+        (-90., TraverseAxis::Y),
+    ] {
+        let mut angled = operation(&m);
+        angled.pass_angle_deg = Some(degrees);
+        let mut plain = operation(&m);
+        plain.axis = axis;
+        let (a, b) = (motions_of(angled), motions_of(plain));
+        assert_eq!(a.len(), b.len(), "{degrees} degrees");
+        for ((p, _), (q, _)) in a.iter().zip(&b) {
+            assert_eq!((p.kind, p.curve.start(), p.curve.end()), (q.kind, q.curve.start(), q.curve.end()));
+        }
+    }
+    let a = 30f64.to_radians();
+    let (u, n) = ([a.cos(), a.sin()], [-a.sin(), a.cos()]);
+    for one_way in [false, true] {
+        let mut op = operation(&m);
+        op.pass_angle_deg = Some(30.);
+        op.one_way = one_way;
+        let stepover = op.stepover_mm;
+        let spec = m.stock.height().unwrap().clone();
+        let cancel = AtomicBool::new(false);
+        let plan = ParallelPlan::prepare(op.clone(), &m.tools[0], &spec, m.initial_position_mm, 1, &cancel).unwrap();
+        assert_eq!(plan.report().pass_angle_deg.map(|d| (d - 30.).abs() < 1e-9), Some(true));
+        let (motions, stock, rows) = run_rows(&m, op);
+        // Per row, in cutting order: where it lies across the rows, and which way its cuts run along the angle.
+        let mut seen: Vec<(f64, f64)> = vec![];
+        let mut curves = vec![];
+        for (motion, _) in &motions {
+            curves.push(motion.curve.clone());
+            if !matches!(motion.kind, MoveKind::Cut | MoveKind::Lead) {
+                continue;
+            }
+            let (p, q) = (motion.curve.start(), motion.curve.end());
+            let d = [q[0] - p[0], q[1] - p[1]];
+            if d[0].hypot(d[1]) < 1e-9 {
+                continue;
+            }
+            assert!((d[0] * n[0] + d[1] * n[1]).abs() < 1e-7, "a cut leaves its row: {motion:?}");
+            let c = p[0] * n[0] + p[1] * n[1];
+            let sign = (d[0] * u[0] + d[1] * u[1]).signum();
+            match seen.last() {
+                Some(&(c0, s)) if (c0 - c).abs() < 1e-6 => assert_eq!(s, sign, "a row turns back"),
+                _ => seen.push((c, sign)),
+            }
+        }
+        assert_eq!(seen.len(), rows);
+        assert!(rows > 3);
+        for w in seen.windows(2) {
+            assert!(w[1].0 > w[0].0, "rows step toward 120 degrees: {seen:?}");
+            assert!(w[1].0 - w[0].0 <= stepover + 1e-9, "rows {} apart, stepover {stepover}", w[1].0 - w[0].0);
+            assert_eq!(w[0].1 == w[1].1, one_way, "{seen:?}");
+        }
+        assert_eq!(seen[0].1, 1.);
+        // The roof (z = 4 + min(x, 24 - x) / 3), from the swept stock: no cell gouged, every cell inside the stock's
+        // grown outline finished within the cusp, as the axis test requires.
+        for (i, h) in stock.cells().iter().enumerate() {
+            let q = stock.cell_center(i).unwrap();
+            let dx = stock.cell_widths_mm()[0] / 2.;
+            let roof = |x: f64| 4. + x.min(24. - x) / 3.;
+            let low = roof(q[0] - dx).min(roof(q[0] + dx));
+            let high = if (q[0] - 12.).abs() <= dx { 8. } else { roof(q[0] - dx).max(roof(q[0] + dx)) };
+            let actual = curves.iter().map(|c| swept_height(c, q)).fold(10f64, f64::min);
+            assert!(actual >= roof(q[0]) - 1e-7, "gouge at {q:?}: {actual}");
+            assert!(h.upper_mm >= low, "stock interval proves gouge {q:?}");
+            assert!(h.upper_mm <= high + 0.15, "unfinished at 30 degrees {q:?}: {h:?}, target {high}");
+        }
+    }
+}
+
+#[test]
+fn pass_angle_is_refused_off_the_raster_and_against_axis_y() {
+    let m = fixture();
+    let cancel = AtomicBool::new(false);
+    let spec = m.stock.height().unwrap();
+    let refused = |op: ParallelOperation| {
+        ParallelPlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).err().unwrap()
+    };
+    let mut op = operation(&m);
+    op.pass_angle_deg = Some(30.);
+    op.axis = TraverseAxis::Y;
+    let error = refused(op);
+    assert!(error.contains("disagree"), "{error}");
+    let mut op = operation(&m);
+    op.pass_angle_deg = Some(f64::NAN);
+    assert!(refused(op).contains("must be finite"));
+    let mut op = operation(&m);
+    op.pass_angle_deg = Some(30.);
+    op.stepover_mm = 0.;
+    op.pattern = FinishPattern::Radial {
+        center_mm: [12., 12.],
+        angular_step_deg: 30.,
+        inner_radius_mm: 0.,
+        outer_radius_mm: None,
+        start_angle_deg: 0.,
+        alternate: false,
+    };
+    let error = refused(op);
+    assert!(error.contains("raster pattern only"), "{error}");
+    // Axis y with 90 degrees agrees.
+    let mut op = operation(&m);
+    op.pass_angle_deg = Some(90.);
+    op.axis = TraverseAxis::Y;
+    assert!(ParallelPlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).is_ok());
+}
+
+/// #618: scallop height in place of a stepover. A ball of radius R a spacing s apart on a flat leaves a cusp
+/// R - sqrt(R^2 - (s/2)^2): the stepover a scallop height sets gives back that height by this independent formula, and
+/// the motions are those of that stepover given directly. Refused: both given, a height of the ball radius or more, a
+/// pattern without a stepover, and a flat end mill (no round scallop).
+#[test]
+fn scallop_height_sets_the_stepover_that_leaves_it() {
+    let m = fixture();
+    let cancel = AtomicBool::new(false);
+    let spec = m.stock.height().unwrap();
+    let radius = m.tools[0].cutter.diameter_mm / 2.;
+    let h = 0.01;
+    let mut by_height = operation(&m);
+    by_height.stepover_mm = 0.;
+    by_height.scallop_height_mm = Some(h);
+    let plan = ParallelPlan::prepare(by_height.clone(), &m.tools[0], spec, m.initial_position_mm, 1, &cancel).unwrap();
+    let s = plan.report().scallop_stepover_mm.unwrap();
+    assert_eq!(plan.report().scallop_height_mm, Some(h));
+    let cusp = radius - (radius * radius - s * s / 4.).sqrt();
+    assert!((cusp - h).abs() < 1e-12, "stepover {s} leaves {cusp}, not {h}");
+    assert!(plan.report().row_pitch_mm <= s + 1e-12);
+    let mut direct = operation(&m);
+    direct.stepover_mm = s;
+    let (a, b) = (run_rows(&m, by_height.clone()).0, run_rows(&m, direct).0);
+    assert_eq!(a.len(), b.len());
+    for ((p, _), (q, _)) in a.iter().zip(&b) {
+        assert_eq!((p.kind, p.curve.start(), p.curve.end()), (q.kind, q.curve.start(), q.curve.end()));
+    }
+    let refused = |op: ParallelOperation, tools: &[camlib::tool::ToolAssembly]| {
+        ParallelPlan::prepare(op, &tools[0], spec, m.initial_position_mm, 1, &cancel).err().unwrap()
+    };
+    let mut both = by_height.clone();
+    both.stepover_mm = 0.5;
+    assert!(refused(both, &m.tools).contains("not both"));
+    let mut deep = by_height.clone();
+    deep.scallop_height_mm = Some(radius);
+    assert!(refused(deep, &m.tools).contains("less than the cutter's round radius"));
+    let mut radial = by_height.clone();
+    radial.pattern = FinishPattern::Radial {
+        center_mm: [12., 8.],
+        angular_step_deg: 30.,
+        inner_radius_mm: 0.,
+        outer_radius_mm: None,
+        start_angle_deg: 0.,
+        alternate: false,
+    };
+    assert!(refused(radial, &m.tools).contains("does not use"));
+    let mut flat = m.tools.clone();
+    flat[0].cutter.shape = camlib::tool::CutterShape::Flat;
+    assert!(refused(by_height, &flat).contains("ball or bull-nose"));
+}
+
+/// #618: what a containment holds in. The roof (ridge at x = 12, slopes 1:3) is contained to the band 8 <= x <= 16.
+/// From the cut moves alone: the whole 2 mm ball stays inside (centres within 10..14) by default; the tool centre
+/// within 8..16 with `center`; with `contact` the ball's contact point, found from the roof's own geometry (on a 1:3
+/// slope it lies R sin(atan(1/3)) uphill of the centre, at the ridge within that of it), stays inside, while the
+/// centres reach past the band. Refused: contain_by without a containment, and contact for a flat end mill.
+#[test]
+fn containment_holds_the_cutter_the_centre_or_the_contact_point() {
+    use camlib::{
+        finishing::ContainBy,
+        limits::Limits,
+        planar::{Boundary, Component, PlanarRegion},
+    };
+    let m = fixture();
+    let band = PlanarRegion {
+        version: 1,
+        units: "mm".into(),
+        name: "band".into(),
+        boundary_error_mm: 0.,
+        source: serde_json::Value::Null,
+        components: vec![Component {
+            outer: Boundary {
+                vertices: vec![[8., -5., 0.], [16., -5., 0.], [16., 21., 0.], [8., 21., 0.]],
+            },
+            holes: vec![],
+        }],
+    };
+    let radius = m.tools[0].cutter.diameter_mm / 2.;
+    let offset = radius * (1f64 / 3.).atan().sin();
+    let contact_x = |x: f64| {
+        if (x - 12.).abs() <= offset {
+            12.
+        } else if x < 12. {
+            x + offset
+        } else {
+            x - offset
+        }
+    };
+    // Runs inside the band start under the stock: entered by a declared ramp, at the plunge feed. The containment is
+    // read from the moves at the cutting feed.
+    let ramp: camlib::pocket::PocketEntry = serde_json::from_value(serde_json::json!({
+        "kind": "ramp",
+        "angle_rad": 10f64.to_radians(),
+        "min_length_mm": 1.0
+    }))
+    .unwrap();
+    let centres = |by: Option<ContainBy>| {
+        let mut op = operation(&m);
+        op.limits = Some(Limits { contain: Some(band.clone()), avoid: vec![] });
+        op.contain_by = by;
+        op.entry = Some(ramp.clone());
+        let feed = op.feed_mm_min;
+        let (motions, _, _) = run_rows(&m, op);
+        let xs: Vec<f64> = motions
+            .iter()
+            .filter(|(motion, _)| motion.kind == MoveKind::Cut && motion.feed_mm_min == Some(feed))
+            .flat_map(|(motion, _)| [motion.curve.start()[0], motion.curve.end()[0]])
+            .collect();
+        assert!(!xs.is_empty());
+        let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (xs, lo, hi)
+    };
+    let (_, lo, hi) = centres(None);
+    assert!(lo >= 10. - 1e-9 && hi <= 14. + 1e-9, "whole cutter: centres {lo}..{hi}");
+    let (_, lo, hi) = centres(Some(ContainBy::Center));
+    assert!(lo >= 8. - 1e-9 && hi <= 16. + 1e-9, "centre: {lo}..{hi}");
+    assert!(lo < 9. && hi > 15., "centre: the band is used to its edges, {lo}..{hi}");
+    let (xs, lo, hi) = centres(Some(ContainBy::Contact));
+    assert!(lo < 8. && hi > 16., "contact: centres reach past the band, {lo}..{hi}");
+    for x in xs {
+        let c = contact_x(x);
+        assert!((8. - 1e-6..=16. + 1e-6).contains(&c), "contact point at x {c} (centre {x}) outside the band");
+    }
+    let cancel = AtomicBool::new(false);
+    let spec = m.stock.height().unwrap();
+    let mut bare = operation(&m);
+    bare.contain_by = Some(ContainBy::Center);
+    let error = ParallelPlan::prepare(bare, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).err().unwrap();
+    assert!(error.contains("has none"), "{error}");
+    let mut flat = m.tools.clone();
+    flat[0].cutter.shape = camlib::tool::CutterShape::Flat;
+    let mut op = operation(&m);
+    op.limits = Some(Limits { contain: Some(band), avoid: vec![] });
+    op.contain_by = Some(ContainBy::Contact);
+    let error = ParallelPlan::prepare(op, &flat[0], spec, m.initial_position_mm, 1, &cancel).err().unwrap();
+    assert!(error.contains("ball end mill"), "{error}");
+}
+
+/// #618: floor (axial) stock apart from the walls'. The ball rests on the roof offset by the radial stock and stands
+/// the difference higher (or lower): read from the cut moves, a floor stock 0.3 more than the walls' gives the same
+/// cuts 0.3 higher, and 0.3 less gives them 0.3 lower. Lowered, the swept stock still stands at least the floor stock
+/// above the roof everywhere (a centre moved down by d is at most d nearer the part), read from the stock cells.
+#[test]
+fn axial_stock_raises_or_lowers_the_cuts_by_the_difference() {
+    let m = fixture();
+    let cuts = |radial: f64, axial: Option<f64>| {
+        let mut op = operation(&m);
+        op.stock_to_leave_mm = radial;
+        op.axial_stock_to_leave_mm = axial;
+        let (motions, stock, _) = run_rows(&m, op);
+        let cuts: Vec<([f64; 3], [f64; 3])> = motions
+            .iter()
+            .filter(|(motion, _)| motion.kind == MoveKind::Cut)
+            .map(|(motion, _)| (motion.curve.start(), motion.curve.end()))
+            .collect();
+        let curves: Vec<Curve> = motions.iter().map(|(motion, _)| motion.curve.clone()).collect();
+        (cuts, stock, curves)
+    };
+    for (radial, axial) in [(0.2, 0.5), (0.5, 0.2)] {
+        let (base, _, _) = cuts(radial, None);
+        let (moved, stock, curves) = cuts(radial, Some(axial));
+        assert_eq!(base.len(), moved.len(), "radial {radial}, axial {axial}");
+        let d = axial - radial;
+        for ((a0, a1), (b0, b1)) in base.iter().zip(&moved) {
+            for (p, q) in [(a0, b0), (a1, b1)] {
+                assert_eq!([p[0], p[1]], [q[0], q[1]]);
+                assert!((q[2] - p[2] - d).abs() < 1e-9, "{p:?} -> {q:?}, not {d} higher");
+            }
+        }
+        let floor = radial.min(axial);
+        for i in 0..stock.cells().len() {
+            let q = stock.cell_center(i).unwrap();
+            let roof = 4. + q[0].min(24. - q[0]) / 3.;
+            let actual = curves.iter().map(|c| swept_height(c, q)).fold(10f64, f64::min);
+            assert!(actual >= roof + floor - 1e-7, "{q:?}: swept to {actual}, roof {roof}, stock {floor}");
+        }
+    }
+}

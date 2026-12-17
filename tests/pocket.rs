@@ -57,7 +57,10 @@ fn stock() -> StockSpec {
 }
 fn operation(r: PlanarRegion) -> PocketOperation {
     PocketOperation {
+        wall_passes: None,
+        rows_by_area: false,
         max_stay_down_mm: None,
+        link_feed_mm_min: None,
         limits: None,
         id: "pocket-1".into(),
         tool: "t1".into(),
@@ -1108,4 +1111,265 @@ fn pocket_around_noisy_dense_island_never_enters_the_island() {
         }
     }
     assert!(cuts > 10);
+}
+
+/// #638: wall passes. One pass (or none) is today's toolpath. Three passes
+/// 0.5 mm apart with a 0.5 mm radial allowance reach the walls at three
+/// offsets, outermost first at every depth, read from the moves; the swept
+/// stock keeps the allowance on the walls, nothing beyond them is cut, and a
+/// pocket too narrow for the inset clearing is refused by name.
+#[test]
+fn wall_passes_reach_the_walls_at_each_offset_and_leave_the_allowance() {
+    let square = || PlanarRegion {
+        components: vec![Component {
+            outer: rectangle(0., 0., 20., 16.),
+            holes: vec![],
+        }],
+        ..region()
+    };
+    let mut op = operation(square());
+    op.radial_allowance_mm = 0.5;
+    let one_pass = drain(&mut plan(op.clone()));
+    let mut single = op.clone();
+    single.wall_passes = Some(camlib::contour::WallPasses {
+        count: 1,
+        stepover_mm: 0.5,
+    });
+    let mut p = plan(single);
+    assert_eq!(drain(&mut p), one_pass);
+    assert_eq!(p.report().wall_passes, None);
+
+    op.wall_passes = Some(camlib::contour::WallPasses {
+        count: 3,
+        stepover_mm: 0.5,
+    });
+    let mut p = plan(op.clone());
+    assert_eq!(p.report().wall_passes, Some(3));
+    let cancel = AtomicBool::new(false);
+    let prepared = tool().prepare().unwrap();
+    let mut material = Stock::new(stock()).unwrap();
+    let r = tool().cutter.diameter_mm / 2.;
+    // The left wall's cutter centres at each pass, outermost first.
+    let expected = [1.0, 0.5, 0.].map(|offset| r + op.radial_allowance_mm + offset);
+    let mut seen: Vec<(f64, f64)> = vec![];
+    while let Some(m) = p.next_motion_with_stock(&material, &cancel).unwrap() {
+        if m.kind == MoveKind::Cut
+            && let Curve::Line { start, end } = m.curve
+            && start[0] == end[0]
+            && (end[1] - start[1]).abs() > 1.
+            && start[0] < 10.
+        {
+            let z = start[2];
+            if !seen.iter().any(|&(x, at)| at == z && (x - start[0]).abs() < 1e-6) {
+                seen.push((start[0], z));
+            }
+        }
+        let d = material
+            .preview_sweep(&prepared, &m, 1., SweepOptions::default(), &cancel)
+            .unwrap();
+        material.apply_delta(&d).unwrap();
+    }
+    let depths: BTreeSet<_> = seen.iter().map(|&(_, z)| z.to_bits()).collect();
+    assert_eq!(depths.len(), p.report().depth_passes, "{seen:?}");
+    for z in depths {
+        let at: Vec<f64> = seen
+            .iter()
+            .filter(|s| s.1.to_bits() == z)
+            .map(|s| s.0)
+            .collect();
+        assert_eq!(at.len(), 3, "{seen:?}");
+        for (x, want) in at.iter().zip(expected) {
+            // The construction's 16-tolerance guard and nothing else.
+            assert!((x - want).abs() < 1e-3, "{at:?} vs {expected:?}");
+        }
+    }
+    // The swept stock, away from the pocket's corners (a round cutter leaves
+    // them): within the allowance of a wall the stock stands, beyond it the
+    // floor is cut, and outside the walls nothing is cut.
+    let half = 0.5 * stock().cell_size_mm * 2f64.sqrt() + 0.01;
+    let allowance = op.radial_allowance_mm;
+    for (i, h) in material.cells().iter().enumerate() {
+        let [x, y] = material.cell_center(i).unwrap();
+        let inside = x > 0. && x < 20. && y > 0. && y < 16.;
+        let to_wall = x.min(20. - x).min(y).min(16. - y);
+        let near_corner = (x.min(20. - x) < 3.) && (y.min(16. - y) < 3.);
+        if !inside && (x < -half || x > 20. + half || y < -half || y > 16. + half) {
+            assert_eq!(h.upper_mm, 10., "cut beyond the walls at {x},{y}: {h:?}");
+        } else if inside && !near_corner && to_wall < allowance - half {
+            assert_eq!(h.upper_mm, 10., "the allowance cut at {x},{y}: {h:?}");
+        } else if inside && !near_corner && to_wall > allowance + half {
+            assert!(h.upper_mm <= 3. + 0.011, "stock left at {x},{y}: {h:?}");
+        }
+    }
+
+    // Too narrow: centres 1.4 mm wide, a clearing inset 1.6 mm.
+    let mut narrow = operation(PlanarRegion {
+        components: vec![Component {
+            outer: rectangle(0., 0., 6., 16.),
+            holes: vec![],
+        }],
+        ..region()
+    });
+    narrow.radial_allowance_mm = 0.3;
+    narrow.wall_passes = Some(camlib::contour::WallPasses {
+        count: 3,
+        stepover_mm: 0.8,
+    });
+    let error = PocketPlan::prepare(narrow, &tool(), &stock(), [0., 0., 12.], 1, &cancel)
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("wall_passes leave no room to clear"),
+        "{error}"
+    );
+}
+
+/// Drains a stock-aware pocket, committing each motion's sweep: the motions and
+/// the stock cells each one changed (checked independently of the planner).
+fn stock_run(op: PocketOperation) -> (Vec<Motion>, Vec<usize>, serde_json::Value) {
+    let cancel = AtomicBool::new(false);
+    let mut material = Stock::new(stock()).unwrap();
+    let mut p =
+        PocketPlan::prepare_with_stock(op, &tool(), &material, [0., 0., 12.], 1, &cancel).unwrap();
+    let prepared = tool().prepare().unwrap();
+    let (mut motions, mut changed) = (vec![], vec![]);
+    while let Some(m) = p.next_motion_with_stock(&material, &cancel).unwrap() {
+        let delta = material
+            .preview_sweep(&prepared, &m, 1., SweepOptions::default(), &cancel)
+            .unwrap();
+        changed.push(delta.changes().len());
+        material.apply_delta(&delta).unwrap();
+        motions.push(m);
+    }
+    (motions, changed, serde_json::to_value(p.report()).unwrap())
+}
+
+#[test]
+fn pocket_links_proven_clear_take_the_link_feed_and_cut_nothing() {
+    // #645: with link_feed_mm_min, a link at depth whose footprint the
+    // committed stock proves clear feeds at the link feed; every other move is
+    // unchanged. Each fast link's own sweep changes no stock cell.
+    //
+    // The pocket runs through both ends of the stock, so the links between
+    // its passes lie past the stock's ends, the holder included. (In a closed
+    // pocket each link between passes cuts the step to the next pass, so
+    // there is nothing to prove: python/tests/test_pocket_link_feed.py.)
+    let mut open = region();
+    open.components = vec![Component {
+        outer: rectangle(-12., 4., 32., 12.),
+        holes: vec![],
+    }];
+    let mut op = operation(open);
+    op.floor_z_mm = 4.;
+    let (old, _, old_report) = stock_run(op.clone());
+    op.link_feed_mm_min = Some(3000.);
+    let (new, changed, report) = stock_run(op.clone());
+    assert_eq!(new.len(), old.len());
+    let mut fast = 0;
+    for ((a, b), cells) in old.iter().zip(&new).zip(&changed) {
+        let mut restored = b.clone();
+        restored.feed_mm_min = a.feed_mm_min;
+        assert_eq!(
+            serde_json::to_value(a).unwrap(),
+            serde_json::to_value(restored).unwrap()
+        );
+        if a.feed_mm_min == b.feed_mm_min {
+            continue;
+        }
+        assert_eq!(b.kind, MoveKind::Link);
+        assert_eq!(b.feed_mm_min, Some(3000.));
+        assert_eq!(b.curve.start()[2], b.curve.end()[2]);
+        assert_eq!(*cells, 0, "a link fed at the link feed cut stock");
+        fast += 1;
+    }
+    assert!(fast > 0, "no link was proven clear");
+    let counted = report["cleared_links"].as_u64().unwrap() + report["exterior_links"].as_u64().unwrap();
+    assert_eq!(counted, fast);
+    assert!(old_report.get("cleared_links").is_none());
+
+    // Refused, never ignored: below the feed, and without committed stock.
+    let cancel = AtomicBool::new(false);
+    let material = Stock::new(stock()).unwrap();
+    op.link_feed_mm_min = Some(300.);
+    let slow = PocketPlan::prepare_with_stock(op.clone(), &tool(), &material, [0., 0., 12.], 1, &cancel);
+    assert!(slow.err().unwrap().contains("at least feed_mm_min"));
+    op.link_feed_mm_min = Some(3000.);
+    let stockless = PocketPlan::prepare(op, &tool(), &stock(), [0., 0., 12.], 1, &cancel);
+    assert!(stockless.err().unwrap().contains("proven against committed stock"));
+}
+
+// #25: `rows_by_area` cuts the rows beside an island in stay-down runs, not
+// with a lift over the island on every row. Checked from the motions and the region's own numbers: the same
+// row pieces at every depth (as undirected segments), fewer plunges, and every
+// link a stepover link that keeps the cutter off the island.
+#[test]
+fn rows_by_area_cuts_each_side_of_an_island_in_one_run() {
+    let run = |on: bool| {
+        let mut op = operation(region());
+        op.rows_by_area = on;
+        let mut p = plan(op);
+        let motions = drain(&mut p);
+        (motions, p.report().row_runs)
+    };
+    let (plain, plain_runs) = run(false);
+    let (ordered, runs) = run(true);
+    assert_eq!(plain_runs, None);
+    // One run: with this small island the stepover links (their legs round
+    // its corners) carry the tool from one side to the other at depth.
+    assert_eq!(runs, Some(1));
+    let cuts = |motions: &[Motion]| {
+        let mut found: Vec<[i64; 5]> = motions
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .filter_map(|m| match m.curve {
+                Curve::Line { start, end } => {
+                    let scaled = |p: Vec3| [(p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64];
+                    let (a, b) = (scaled(start), scaled(end));
+                    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                    Some([(start[2] * 1e6).round() as i64, a[0], a[1], b[0], b[1]])
+                }
+                _ => None,
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(cuts(&plain), cuts(&ordered));
+    let count = |motions: &[Motion], kind: MoveKind| motions.iter().filter(|m| m.kind == kind).count();
+    assert!(count(&ordered, MoveKind::Plunge) < count(&plain, MoveKind::Plunge));
+    assert!(count(&ordered, MoveKind::Retract) < count(&plain, MoveKind::Retract));
+    assert!(count(&ordered, MoveKind::Link) > count(&plain, MoveKind::Link));
+    // The cutter (radius 2) stays off the island (7..13 x 5..11): the distance
+    // from a point to the rectangle is convex along a link, so its least
+    // value is found by ternary search.
+    let off_island = |p: [f64; 2]| {
+        let dx = (7. - p[0]).max(p[0] - 13.).max(0.);
+        let dy = (5. - p[1]).max(p[1] - 11.).max(0.);
+        dx.hypot(dy)
+    };
+    for m in ordered.iter().filter(|m| m.kind == MoveKind::Link) {
+        let Curve::Line { start, end } = m.curve else {
+            panic!("a link that is not a line")
+        };
+        assert_eq!(start[2], end[2]);
+        let length = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+        assert!(length <= 4. * 1.5 + 1e-9, "a link longer than four stepovers: {length}");
+        let at = |t: f64| {
+            off_island([
+                start[0] + t * (end[0] - start[0]),
+                start[1] + t * (end[1] - start[1]),
+            ])
+        };
+        let (mut low, mut high) = (0f64, 1f64);
+        for _ in 0..80 {
+            let (a, b) = (low + (high - low) / 3., high - (high - low) / 3.);
+            if at(a) <= at(b) {
+                high = b;
+            } else {
+                low = a;
+            }
+        }
+        let nearest = at((low + high) / 2.).min(at(0.)).min(at(1.));
+        assert!(nearest >= 2. - 1e-4, "a link {nearest} mm from the island: {start:?} -> {end:?}");
+    }
 }

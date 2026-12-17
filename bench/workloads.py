@@ -87,6 +87,29 @@ def _drilling_order(optimized):
     return build
 
 
+def _reaming_order(optimized):
+    """Six holes drilled and reamed (#31): the reaming in the order given, or in its bounded shorter order."""
+
+    def build():
+        from camlib import HoleOrdering, OperationNode
+        from camlib.dynamics import MotionPolicy
+        from test_reaming_order import fixture
+
+        given, _, machine, _ = fixture()
+        if not optimized:
+            return _options(given)
+        # The same declared scalar dynamics as bench/run.py's timing model.
+        machine = replace(machine, motion_policy=MotionPolicy(1000, 6000))
+        setup = given.setups[0]
+        drill, ream = setup.operations
+        ordered = replace(ream.operation, ordering=HoleOrdering(machine, 10_000))
+        return _options(
+            replace(given, setups=(replace(setup, operations=(drill, OperationNode(ordered, sources=()))),))
+        )
+
+    return build
+
+
 def _drilling_multistart(nearest):
     """Matched hard-pattern control: baseline 2-opt versus its extra seed."""
 
@@ -243,6 +266,16 @@ def _pocket():
     return _options(_support("pocket").cadquery_job())
 
 
+def _pocket_rows_by_area():
+    """The pocket job with its rows cut area by area (#25)."""
+    from dataclasses import replace
+
+    config = _pocket()
+    *before, op = config["operations"]
+    config["operations"] = (*before, replace(op, rows_by_area=True))
+    return config
+
+
 def _pocket_target():
     config = _pocket()
     op = config["operations"][-1]
@@ -256,6 +289,19 @@ def _rest_pocket():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return _options(module.build_rest_job())
+
+
+def _pocket_links(job, link_feed=None):
+    """A pocket job whose links at depth travel clear of stock (#645): a pocket open through
+    the stock ("open_slot"), or a closed pocket and its rest pocket ("closed_then_rest"),
+    plain or with link_feed_mm_min. The jobs are the independent regression's."""
+
+    def build():
+        import test_pocket_link_feed as source
+
+        return source.config(getattr(source, job), link_feed)
+
+    return build
 
 
 def _rest_target():
@@ -285,6 +331,19 @@ def _adaptive_corner_target():
 
 def _roughing(**kind):
     return lambda: _options(_support("roughing").roughing_job(**kind))
+
+
+def _roughing_step_up(stepdown_mm=None, **kind):
+    """The roughing job with step-up layers 0.5 mm apart in each stepdown (#27): its own 2 mm stepdowns, or one
+    deeper layer (``stepdown_mm``)."""
+
+    def build():
+        config = _roughing(**kind)()
+        deeper = {} if stepdown_mm is None else {"stepdown_mm": stepdown_mm}
+        config["operations"] = tuple(replace(op, stepup_mm=0.5, **deeper) for op in config["operations"])
+        return config
+
+    return build
 
 
 def _roughing_target():
@@ -389,11 +448,35 @@ def _contour():
     return _options(_support("contour").contour_job())
 
 
+def _contour_ramp():
+    """The contour job entering each loop down a ramp around it (#28): no plunge, and no entry repeated
+    at one point of the wall at every depth."""
+    import camlib
+
+    config = _contour()
+    (operation,) = config["operations"]
+    config["operations"] = (replace(operation, entry=camlib.RampEntry(angle_deg=3, feed_mm_min=600)),)
+    return config
+
+
 def _holes():
     return _options(_support("holes").hole_job())
 
 
-def _thread_milling():
+def _bored(build, name, **changes):
+    """A workload's job with other values on its Bore (#30)."""
+
+    def bored():
+        config = build()
+        config["operations"] = tuple(
+            replace(op, **changes) if getattr(op, "id", None) == name else op for op in config["operations"]
+        )
+        return config
+
+    return bored
+
+
+def _thread_milling(full_profile=False):
     import camlib
     import test_thread_milling as t
 
@@ -414,10 +497,16 @@ def _thread_milling():
         length_register=1,
         coolant="flood",
     )
+    if full_profile:
+        # The same thread with a full-profile mill: teeth over 5 mm, one turn of one pitch a pass (#33).
+        from camlib.tools import HolderSection, ThreadMill, ToolAssembly
+
+        cutter = ThreadMill("tm8f", diameter=8, tooth_height=5, neck_diameter=5, neck_length=10, overall_length=50)
+        tool = ToolAssembly("thread8f", cutter, 35, 60, (HolderSection(35, 60, 4, 4),))
     return dict(
         stock=camlib.StockSpec((0, 0, 0), (40, 24, 10), 0.1),
         tools=(mill, tool),
-        operations=(bore, t.thread(tool)),
+        operations=(bore, t.thread(tool, full_profile=full_profile)),
         revision="bench",
         initial_position_mm=(0, 0, 12),
     )
@@ -429,10 +518,57 @@ def _reaming():
     return _options(t.boring_job())
 
 
+def _reaming_with(**reaming):
+    """The reaming job with other Reaming values (#31): explicit moves from the clearance height, with the travel between the holes at it."""
+
+    def build():
+        import test_drill_cycles as t
+
+        return _options(t.boring_job(**reaming))
+
+    return build
+
+
 def _tapping():
     import test_tapping as t
 
     return _options(t.job(t.tapping))
+
+
+def _tapping_with(clearance=12, **overrides):
+    """The tapping job's two holes (#32) drilled and tapped under another clearance height, with other Tapping
+    values: travel between the holes at the clearance height or at the R plane, and peck tapping."""
+
+    def build():
+        import camlib
+        import test_tapping as t
+
+        drill, tap = t.tools()
+        ops = (
+            camlib.Drilling(
+                "drill",
+                drill,
+                t.HOLES,
+                0.5,
+                clearance,
+                tool_number=1,
+                length_register=1,
+                feed_mm_min=150,
+                retract_feed_mm_min=600,
+                spindle_rpm=6000,
+                coolant="flood",
+            ),
+            t.tapping(tap, clearance_z_mm=clearance, **overrides),
+        )
+        return dict(
+            stock=camlib.StockSpec((0, 0, 0), (28, 16, 10), 0.1),
+            tools=(drill, tap),
+            operations=ops,
+            revision="bench",
+            initial_position_mm=(0, 0, clearance),
+        )
+
+    return build
 
 
 def _slot():
@@ -447,6 +583,14 @@ def _chamfer():
     return _options(_support("chamfer").chamfer_job())
 
 
+def _chamfer_feed_height():
+    """The chamfer job with the chamfer's rapid descent to 0.5 mm above the stock (#35)."""
+    config = _chamfer()
+    *before, chamfer = config["operations"]
+    config["operations"] = (*before, replace(chamfer, feed_z_mm=10.5))
+    return config
+
+
 def _trace():
     import camlib
     import test_trace as t
@@ -459,6 +603,21 @@ def _trace():
         revision="bench",
         initial_position_mm=(0, 0, 8),
     )
+
+
+def _trace_ramp():
+    """The trace workload with its closed rectangle entered down a ramp around it (#36); the open hook,
+    which has no lap to descend around, is traced as before in its own operation."""
+    import camlib
+
+    config = _trace()
+    (operation,) = config["operations"]
+    rectangle, hook = operation.paths
+    config["operations"] = (
+        replace(operation, paths=(rectangle,), entry=camlib.RampEntry(angle_deg=3, feed_mm_min=600)),
+        replace(operation, id="engrave-open", paths=(hook,)),
+    )
+    return config
 
 
 def _vcarve():
@@ -689,6 +848,16 @@ def _waterline():
     return dict(config, stock=stock)
 
 
+def _waterline_bull_cone():
+    # A bull-nose end mill down a 45 degree cone, a level a millimetre (#46).
+    return _options(_support("cone_waterline").bull_waterline_job())
+
+
+def _waterline_contained():
+    # A bore finished under a containment on a 150 x 100 mm plate with a spherical recess (#669).
+    return _options(_support("plate_window").contained_waterline_job())
+
+
 # --- production-density variants (engine performance at realistic density) ---
 
 
@@ -717,6 +886,24 @@ def _plasma():
     import test_thermal as t
 
     return _options(t.job())
+
+
+def _plasma_nest(part_order):
+    """Eight plates on one sheet, listed in an order that crosses it again and again (#48): cut in that order,
+    nearest part next, or with the heat spread."""
+
+    def build():
+        import test_thermal_nest_order as t
+
+        return _options(t.nest_job(part_order() if callable(part_order) else part_order))
+
+    return build
+
+
+def _spread_heat():
+    import camlib
+
+    return camlib.SpreadHeat(min_distance_mm=80)
 
 
 def _plasma_common_line():
@@ -752,6 +939,13 @@ def _lathe(**changes):
         return _options(t.job(**changes).job)
 
     return build
+
+
+def _lathe_near_net():
+    """The stepped shaft from a near-net blank (a casting or forging, #50): 2 mm of skin over its two diameters."""
+    from test_turning_near_net import near_net
+
+    return _options(near_net().job)
 
 
 def _lathe_face_finish():
@@ -797,20 +991,39 @@ def _lathe_groove(*, chamfer_part=False):
     )()
 
 
-def _lathe_thread():
+def _lathe_thread(*, profile=None, **thread_options):
     import camlib
     from test_turning import cnmg, tool
 
     thread = tool("thread60", camlib.ThreadInsert(60, 3), nose_radius_mm=0.1, width_mm=16, length_mm=60)
+    values = {"z_start_mm": -20, "z_end_mm": -38, "major_radius_mm": 15, **thread_options}
     return _lathe(
+        **({} if profile is None else dict(profile=profile)),
         tools=(camlib.TurnToolSetting(cnmg(), 1, 1), camlib.TurnToolSetting(thread, 2, 2)),
         operations=(
             camlib.TurnFace("face", "cnmg", 0, feed_mm_rev=0.15, rpm=1000),
             camlib.TurnRough("rough", "cnmg", feed_mm_rev=0.25, rpm=1000),
             camlib.TurnFinish("finish", "cnmg", feed_mm_rev=0.1, rpm=1200),
-            camlib.TurnThread("thread", "thread60", -20, -38, 15, 2, 1.227, rpm=600),
+            camlib.TurnThread("thread", "thread60", pitch_mm=2, depth_mm=1.227, rpm=600, **values),
         ),
     )()
+
+
+def _lathe_thread_two_start():
+    """The M30 x 2 thread with two starts (#54): a 4 mm lead, each start's passes one pitch apart."""
+    return _lathe_thread(starts=2)
+
+
+def _lathe_thread_alternating():
+    """The M30 x 2 thread infed down both flanks in turn (#54)."""
+    return _lathe_thread(alternate_flanks=True)
+
+
+def _lathe_thread_taper():
+    """A tapered thread (#54): the shaft's larger diameter turned to a cone gaining 1 mm of radius in 16
+    (the 1 in 16 on the diameter of pipe tapers is half that), threaded along it at a 2 mm pitch."""
+    cone = ((0, 0, 0), (10, 0, 0), (10, -20, 0), (14, -20, 0), (15, -36, 0), (15, -40, 0))
+    return _lathe_thread(profile=cone, z_end_mm=-34, major_radius_mm=14, end_major_radius_mm=14 + 14 / 16)
 
 
 def _lathe_bore(*, variable_pecks=False):
@@ -1006,6 +1219,14 @@ WORKLOADS = (
     ),
     Workload("facing", "mill", "Face a 40 x 24 block 2 mm", {"face": ("Facing", 24)}, _facing, _solid("facing")),
     Workload(
+        "facing-engagement-band",
+        "mill",
+        "The same facing with every row's width of cut held to 60..80% of the cutter diameter",
+        {"face": ("Facing", 24)},
+        _dense(_facing, engagement_band=(0.6, 0.8)),
+        _solid("facing"),
+    ),
+    Workload(
         "facing-axis-x",
         "mill",
         "Face a 24 x 40 block along X",
@@ -1038,12 +1259,48 @@ WORKLOADS = (
         _pocket_target,
     ),
     Workload(
+        "pocket-rows-by-area",
+        "mill",
+        "The same pocket with its rows cut area by area: one stay-down run each side of the island",
+        {"clear-pocket": ("Pocket", 25)},
+        _pocket_rows_by_area,
+        _pocket_target,
+    ),
+    Workload(
         "rest-pocket",
         "mill",
         "Face, 4 mm pocket, 2 mm rest pocket",
         {"face": ("Facing", 24), "pocket": ("Pocket", 25), "rest": ("RestPocket", 25)},
         _rest_pocket,
         _rest_target,
+    ),
+    Workload(
+        "pocket-open",
+        "mill",
+        "Pocket open through both ends of the stock: its passes link past the stock",
+        {"open": ("Pocket", 25)},
+        _pocket_links("open_slot"),
+    ),
+    Workload(
+        "pocket-open-link-feed",
+        "mill",
+        "The same open pocket with links proven clear of stock at 3000 mm/min",
+        {"open": ("Pocket", 25)},
+        _pocket_links("open_slot", 3000),
+    ),
+    Workload(
+        "rest-pocket-walls",
+        "mill",
+        "Closed 6 mm pocket, then a 2 mm rest pocket travelling along the cleared walls",
+        {"rough": ("Pocket", 25), "rest": ("RestPocket", 25)},
+        _pocket_links("closed_then_rest"),
+    ),
+    Workload(
+        "rest-pocket-walls-link-feed",
+        "mill",
+        "The same pocket and rest pocket with links proven clear of stock at 3000 mm/min",
+        {"rough": ("Pocket", 25), "rest": ("RestPocket", 25)},
+        _pocket_links("closed_then_rest", 3000),
     ),
     Workload(
         "adaptive-pocket",
@@ -1078,6 +1335,22 @@ WORKLOADS = (
         _roughing_target,
     ),
     Workload(
+        "roughing-adaptive-step-up",
+        "mill",
+        "The same adaptive roughing with step-up layers 0.5 mm apart: the stair on the frustum a quarter as high",
+        {"rough": ("Roughing", 27)},
+        _roughing_step_up(adaptive=True),
+        _roughing_target,
+    ),
+    Workload(
+        "roughing-adaptive-deep-step-up",
+        "mill",
+        "The same adaptive roughing as one 8 mm layer with step-up layers 0.5 mm apart: the stair a quarter as high in half the time",
+        {"rough": ("Roughing", 27)},
+        _roughing_step_up(8, adaptive=True),
+        _roughing_target,
+    ),
+    Workload(
         "roughing-adaptive",
         "mill",
         "3D adaptive roughing around a frustum",
@@ -1102,6 +1375,14 @@ WORKLOADS = (
         _solid("contour"),
     ),
     Workload(
+        "contour-ramp",
+        "mill",
+        "The same walls entered down a 3 degree ramp around each loop",
+        {"profile": ("Contour", 28)},
+        _contour_ramp,
+        _solid("contour"),
+    ),
+    Workload(
         "holes",
         "mill",
         "Pilot drilling then helical bore milling",
@@ -1122,6 +1403,20 @@ WORKLOADS = (
         "Same six-hole pattern with bounded dynamics-aware 2-opt",
         {"holes": ("Drilling", 29)},
         _drilling_order(True),
+    ),
+    Workload(
+        "reaming-given-order",
+        "mill",
+        "Six holes drilled, then reamed in the order given",
+        {"drill": ("Drilling", 29), "bore": ("Reaming", 31)},
+        _reaming_order(False),
+    ),
+    Workload(
+        "reaming-ordered",
+        "mill",
+        "The same six holes reamed in their bounded shorter order",
+        {"drill": ("Drilling", 29), "bore": ("Reaming", 31)},
+        _reaming_order(True),
     ),
     Workload(
         "drilling-multistart-baseline",
@@ -1176,6 +1471,13 @@ WORKLOADS = (
         "reaming", "mill", "Drill then ream two holes", {"drill": ("Drilling", 29), "bore": ("Reaming", 31)}, _reaming
     ),
     Workload(
+        "reaming-clearance-travel",
+        "mill",
+        "The same two holes reamed from the clearance height, travelling between them at it (no R plane)",
+        {"drill": ("Drilling", 29), "bore": ("Reaming", 31)},
+        _reaming_with(canned_cycle=False, retract_z_mm=None),
+    ),
+    Workload(
         "tapping",
         "mill",
         "Drill then rigid-tap two holes",
@@ -1183,11 +1485,60 @@ WORKLOADS = (
         _tapping,
     ),
     Workload(
+        "tapping-clearance-travel",
+        "mill",
+        "The same two holes tapped under a 30 mm clearance height, travelling between them at it",
+        {"drill": ("Drilling", 29), "tap": ("Tapping", 32)},
+        _tapping_with(30),
+    ),
+    Workload(
+        "tapping-r-plane-travel",
+        "mill",
+        "The same, travelling between the holes at the R plane (checked against the stock)",
+        {"drill": ("Drilling", 29), "tap": ("Tapping", 32)},
+        _tapping_with(30, retract_z_mm=11),
+    ),
+    Workload(
+        "tapping-peck",
+        "mill",
+        "The two holes tapped in 2 mm pecks, each a whole stroke from the R plane",
+        {"drill": ("Drilling", 29), "tap": ("Tapping", 32)},
+        _tapping_with(peck_mm=2),
+    ),
+    Workload(
         "thread-milling",
         "mill",
         "Bore then thread-mill M14 x 1.5",
         {"bore": ("Bore", 30), "thread": ("ThreadMilling", 33)},
         _thread_milling,
+    ),
+    Workload(
+        "thread-milling-full-profile",
+        "mill",
+        "The same thread with a full-profile thread mill: one turn of one pitch a pass",
+        {"bore": ("Bore", 30), "thread": ("ThreadMilling", 33)},
+        lambda: _thread_milling(True),
+    ),
+    Workload(
+        "bore-spiral",
+        "mill",
+        "The thread-milling job's 12 mm bore on the spiral path (two rings a layer)",
+        {"bore": ("Bore", 30), "thread": ("ThreadMilling", 33)},
+        _bored(_thread_milling, "bore", path_strategy="spiral"),
+    ),
+    Workload(
+        "bore-spiral-finish",
+        "mill",
+        "The same bore on the spiral path with a 0.2 mm finishing circle",
+        {"bore": ("Bore", 30), "thread": ("ThreadMilling", 33)},
+        _bored(_thread_milling, "bore", path_strategy="spiral", finish_allowance_mm=0.2),
+    ),
+    Workload(
+        "holes-bore-spiral",
+        "mill",
+        "The holes job with its bores on the spiral path",
+        {"pilot": ("Drilling", 29), "finish-holes": ("Bore", 30)},
+        _bored(_holes, "finish-holes", path_strategy="spiral"),
     ),
     Workload(
         "trochoidal-slot",
@@ -1213,7 +1564,22 @@ WORKLOADS = (
         _chamfer,
         _solid("chamfer"),
     ),
+    Workload(
+        "chamfer-feed-height",
+        "mill",
+        "The same chamfer entered by rapid to 0.5 mm above the stock, then feed (feed_z_mm)",
+        {"rough-profile": ("Contour", 28), "top-bevel": ("Chamfer", 35)},
+        _chamfer_feed_height,
+        _solid("chamfer"),
+    ),
     Workload("trace", "mill", "Engrave a rectangle and a hook", {"engrave": ("Trace", 36)}, _trace),
+    Workload(
+        "trace-ramp",
+        "mill",
+        "The same engraving, the rectangle entered down a 3 degree ramp around it",
+        {"engrave": ("Trace", 36), "engrave-open": ("Trace", 36)},
+        _trace_ramp,
+    ),
     Workload("vcarve", "mill", "V-carve an L-shaped letter", {"carve": ("VCarve", 37)}, _vcarve),
     Workload("flat", "mill", "Flat areas of a stepped part", {"flats": ("Flat", 38)}, _flat, _stepped_target),
     Workload(
@@ -1286,6 +1652,20 @@ WORKLOADS = (
         _solid("waterline", "target"),
     ),
     Workload(
+        "waterline-bull-cone",
+        "mill",
+        "Waterline finishing of a 45 degree cone with a bull-nose end mill",
+        {"walls": ("Waterline", 46)},
+        _waterline_bull_cone,
+    ),
+    Workload(
+        "waterline-contained-bore",
+        "mill",
+        "Waterline finishing of a bore on a large plate, under a containment",
+        {"bore": ("Waterline", 669)},
+        _waterline_contained,
+    ),
+    Workload(
         "steep-and-shallow",
         "mill",
         "Steep-and-shallow finishing of a roof",
@@ -1316,6 +1696,15 @@ WORKLOADS = (
         "Pocket around a round island, 0.4 mm stepover, 0.25 mm stepdown",
         {"clear-pocket": ("Pocket", 25)},
         _dense(_pocket, stepover_mm=0.4, stepdown_mm=0.25),
+        _pocket_target,
+        tags=("dense",),
+    ),
+    Workload(
+        "pocket-dense-rows-by-area",
+        "mill",
+        "The dense pocket with its rows cut area by area",
+        {"clear-pocket": ("Pocket", 25)},
+        _dense(_pocket_rows_by_area, stepover_mm=0.4, stepdown_mm=0.25),
         _pocket_target,
         tags=("dense",),
     ),
@@ -1363,6 +1752,27 @@ WORKLOADS = (
         _plasma,
     ),
     Workload(
+        "plasma-nest-given",
+        "thermal",
+        "Eight nested plates cut in the order listed, which crosses the sheet again and again",
+        {"plasma": ("ThermalCut", 48)},
+        _plasma_nest("given"),
+    ),
+    Workload(
+        "plasma-nest-nearest",
+        "thermal",
+        "The same nest, the nearest part next (the default order)",
+        {"plasma": ("ThermalCut", 48)},
+        _plasma_nest("nearest"),
+    ),
+    Workload(
+        "plasma-nest-spread-heat",
+        "thermal",
+        "The same nest with the heat spread: the nearest part at least 80 mm from the last",
+        {"plasma": ("ThermalCut", 48)},
+        _plasma_nest(_spread_heat),
+    ),
+    Workload(
         "plasma-common-line",
         "thermal",
         "Plasma-cut a row of four flush rectangles with common lines",
@@ -1383,6 +1793,13 @@ WORKLOADS = (
         "Face, rough and finish a stepped shaft",
         {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
         _lathe(),
+    ),
+    Workload(
+        "lathe-shaft-near-net",
+        "lathe",
+        "Face, rough and finish the stepped shaft from a blank 2 mm over size",
+        {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
+        _lathe_near_net,
     ),
     Workload(
         "lathe-shaft-face-finish",
@@ -1426,6 +1843,42 @@ WORKLOADS = (
             "thread": ("TurnThread", 54),
         },
         _lathe_thread,
+    ),
+    Workload(
+        "lathe-thread-two-start",
+        "lathe",
+        "Turn and single-point thread M30 x 2 with two starts (lead 4 mm)",
+        {
+            "face": ("TurnFace", 49),
+            "rough": ("TurnRough", 50),
+            "finish": ("TurnFinish", 51),
+            "thread": ("TurnThread", 54),
+        },
+        _lathe_thread_two_start,
+    ),
+    Workload(
+        "lathe-thread-alternating",
+        "lathe",
+        "Turn and single-point thread M30 x 2, infeeding down both flanks in turn",
+        {
+            "face": ("TurnFace", 49),
+            "rough": ("TurnRough", 50),
+            "finish": ("TurnFinish", 51),
+            "thread": ("TurnThread", 54),
+        },
+        _lathe_thread_alternating,
+    ),
+    Workload(
+        "lathe-thread-taper",
+        "lathe",
+        "Turn a cone and single-point thread it along the taper, pitch 2 mm",
+        {
+            "face": ("TurnFace", 49),
+            "rough": ("TurnRough", 50),
+            "finish": ("TurnFinish", 51),
+            "thread": ("TurnThread", 54),
+        },
+        _lathe_thread_taper,
     ),
     Workload(
         "lathe-bore",

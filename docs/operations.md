@@ -26,7 +26,7 @@ machine, so they have no defaults: pass them as keyword arguments.
 | `retract_z_mm` | `clearance_z_mm` | Rapid travel height between passes (Pocket, RestPocket, AdaptivePocket, Roughing, Contour, Chamfer, Facing, TrochoidalSlot, Bore, Parallel, Spiral, Radial, Project, Waterline, Trace) |
 | `feed_z_mm` | `retract_z_mm` | Rapid descent stops here and plunge feed begins; leaving a pass, feed changes to rapid here |
 | `boundary_tolerance_mm` | 0.01 | Allowed construction error of offset boundaries (Contour, Chamfer, Bore, TrochoidalSlot) |
-| `reverse` | off | Run the passes the other way: Facing and Parallel start each pass from the opposite end, Waterline cuts its contours the other way, Contour/Chamfer (`None` = from `cutting_sense`) reverse the loop direction |
+| `reverse` | off | Run the passes the other way: Facing and Parallel start each pass from the opposite end, Waterline cuts its contours the other way (`None` = from `cutting_sense`), Contour/Chamfer (`None` = from `cutting_sense`) reverse the loop direction |
 | `one_way` | off | Parallel: cut every row in the same direction instead of alternating (see [Parallel finishing](#parallel-finishing-parallel)); Facing has `mode="one_way"` |
 
 Heights follow the usual CAM convention: an operation starts and ends at
@@ -83,8 +83,21 @@ How each operation honours them:
 | Pocket, adaptive, roughing | The region to clear becomes (region ∩ containment) − avoid areas, so the planner routes around them; a 0.02 mm clearance is kept from their edges |
 | Facing | Limits that cannot reach the facing are left out and the native facing runs, move for move: avoid areas whose top is at or below `floor_z_mm`, and any limits every native move is proven clear of (setup jaws beside the stock, say). Limits that reach it keep the facing's own rows and stop each where the limits stop the cutter, link them at depth where a proven link exists, and finish with one climb pass along each limit's edge; every entry is a plunge with the whole cutter `entry_air_gap_mm` clear of the stock (a stretch no such entry or link reaches is refused, never plunged into). See [Facing round limits](#facing-round-limits). Choose an explicit X or Y axis and zigzag mode. |
 | Contour, chamfer, trace | Blocked stretches of a loop are lifted over (to the highest avoid top, at least the retract height); blocked starts, leads and entries are refused, as is lifting with wear compensation |
-| Parallel and its patterns, waterline, flat areas | Pass stretches whose cutter is not proven inside the limits are left out; the rest is cut as separate runs |
+| Parallel and its patterns, waterline, flat areas | Pass stretches whose cutter is not proven inside the limits are left out; the rest is cut as separate runs. Parallel and its patterns take `contain_by` (below) |
 | Drilling, bore, reaming, tapping, thread milling, slots | A hole or slot whose footprint enters an avoid area or leaves the containment is refused, naming it |
+
+A ball-end waterline under a containment contours its levels on the part of
+the surface the containment can reach (#669): the surface cut to the
+containment's box, grown by more than the ball's inflated radius and the
+contour error, so a small feature on a large plate is not paid for by the
+plate's rim and its other features at every level. Inside the containment
+the level is the same one; its polyline can differ within `contour_error_mm`
+from the one the whole surface gives, because the cell size a level is
+proven at is chosen for the whole level. Every move is still proven against
+the whole surface and the limits. The operation's report says so:
+`contour_window` (`xy_mm`, and `facets` of `surface_facets`). A flat or
+bull-nose waterline, and a surface wholly inside the window, are contoured as
+before.
 
 Every rapid and link is checked against the avoid areas; one that passes
 through an area below its top is refused (raise the clearance or retract
@@ -97,10 +110,45 @@ Required: `floor_z_mm`, `stepdown_mm`, `stepover_mm`, `clearance_z_mm`.
 Faces the whole rectangular stock top down to `floor_z_mm`, entering from
 outside the stock. Options: `axis` (`"x"`/`"y"`), `mode` (`"zigzag"` or
 `"one_way"`), `entry_air_gap_mm` (1), `edge_overlap_mm` (default 10% of the
-tool diameter), `reverse`. Flat end mills and declared indexable face/high-feed
+tool diameter), `reverse`, `cutting_sense`. Rows step toward the high end of
+the other axis, so one-way rows have the stock still to cut always on one
+side: as with Parallel's one-way rows, along X they cut conventional and
+along Y climb (clockwise spindle), and `reverse=True` swaps each.
+`cutting_sense="climb"` or `"conventional"` sets `reverse` to match; it needs
+`mode="one_way"` (zigzag rows cut both ways) and an explicit axis, and is
+refused otherwise. Flat end mills and declared indexable face/high-feed
 mills. Indexable rows use the profile's floor-cutting width, and each stepdown
 must respect the assembly's maximum depth of cut. See
 [indexable geometry and limits](indexable-geometry.md).
+
+`bottom_allowance_mm` (#618) leaves floor stock for a finish pass afterwards,
+the same name and meaning as on Pocket, Contour and Roughing. The passes face
+down to `floor_z_mm` plus the allowance, which must stay below the stock top.
+Stepdowns, the cutting-length check and the limits all use that raised floor.
+The report's `target_z_mm` is the raised floor, and `bottom_allowance_mm`
+repeats the allowance. None or 0 leaves no floor stock.
+
+`pass_angle_deg` (#618) sets the rows' angle in degrees from +X, in place of
+`axis`. 0 and 180 are `axis="x"`, and 90 and 270 are `axis="y"`, planned exactly
+as those. Any other angle runs the rows along it, taken in 0..180, and steps
+them toward the angle plus 90 degrees, as Parallel's angled rows do. One-way
+rows then cut conventional and reversed rows climb, as along X.
+- Each row spans its line's chord across the stock grown by the cutter radius
+  plus `entry_air_gap_mm`, so it enters and leaves with the whole cutter that
+  far off the stock, as along an axis.
+- Two zigzag rows that meet on one side both run out to the furthest the
+  grown stock reaches between them. The side link between them then keeps
+  the same clearance.
+- The rows cover the stock's extent across them, with `edge_overlap_mm` at
+  both ends, as along an axis.
+- Limits that reach the passes are planned round at an angle as along an
+  axis (#631): the rows are laid out in a frame turned to the angle, stopped
+  where the limits stop the cutter, linked at depth where a link is proven,
+  and finished by a pass along each limit's edge. Each row's end away from
+  the limits is where it crosses the stock grown by the cutter radius, the
+  air gap and the guard with square corners, as the rows along an axis end.
+  `axis="auto"` with an angle is refused.
+- The report gives `pass_angle_deg`.
 
 `axis="auto"` compares the complete existing X and Y routes (including entry,
 retracts, overtravel and returns). Declare a positive `auto_rapid_mm_min` for
@@ -115,6 +163,32 @@ limits that reach the facing (see the limits table above), and refuses when eith
 scoring budget. An explicit axis remains available for larger routes. Only
 the selected route streams, through the same independent geometry and posting
 checks. Scoring cannot establish fixture or machine clearance.
+
+`engagement_band=(low, high)` (#24, unset by default) declares the band every
+row's width of cut must lie in, as fractions of the cutter's floor-cutting
+diameter, and lays the rows out for it.
+- Without it the rows are `stepover_mm` apart from a first row that cuts the
+  diameter less `edge_overlap_mm` (90% of the diameter by default), whatever
+  the stepover.
+- With it the stock's width across the rows is divided into the fewest rows
+  that each cut one equal width, at most `stepover_mm`, the band's top and
+  what the cutter still spans together with the edge overlap. The first row
+  enters at that width, with the rest of the cutter off the stock; the last
+  row, as always, runs `edge_overlap_mm` past the far edge.
+- A width below the band's bottom is refused, naming the rows, their width
+  and what limits it. Nothing is cut outside the band.
+- The report gives `row_engagement_mm` and `row_engagement_fraction`;
+  `row_pitch_mm` is then that width.
+- It needs rows along X or Y (with a pass angle the rows cross the stock's
+  corners at every width) and is refused with limits that reach the passes
+  (the rows are stopped there and a pass follows each limit's edge at
+  whatever width is left). `axis="auto"` works with it.
+- The band is the caller's: camlib assumes no cutter data. A maker's rule for
+  a face mill is a cutter diameter 20 to 50% larger than the width of cut
+  (a width of 67 to 83% of the diameter), off centre, for a thick chip at
+  entry and a thin one at exit ([Sandvik Coromant, Cutter path and chip
+  formation in milling](https://www.sandvik.coromant.com/en-us/knowledge/milling/cutter-path-and-chip-formation),
+  "Cutter position"). `engagement_band=(0.67, 0.83)` states that rule.
 
 The Rust planner refuses exhausted motion IDs before emitting another move or
 changing its position; IDs never wrap to zero during facing.
@@ -182,12 +256,29 @@ guide coverage cannot establish a flat floor. Adaptive clearing refuses
 these tools. Contour supports exterior air entry without tabs.
 
 - Allowances: `radial_allowance_mm`, `bottom_allowance_mm` leave stock on walls/floor.
+- Wall passes: `wall_passes=WallPasses(count, stepover_mm)` (#638), as on
+  Contour, cuts `count` passes along the walls at every depth after that
+  depth's clearing, `stepover_mm` apart, the outermost first and the last at
+  `radial_allowance_mm`, to take the wall in light, even cuts. The clearing
+  then stops `(count - 1) × stepover_mm` further from the walls. Each later
+  pass starts where it comes nearest the end of the one before. The step
+  between passes stays at depth only when it is short (at most four
+  `stepover_mm`) and proven to keep the cutter off the walls; otherwise the
+  tool leaves and enters again as between any other cuts. A pocket, or part
+  of one, too narrow for the inset clearing is refused by name. Every pass
+  keeps to the walls' check below. `count` is 1 to 64, and `stepover_mm` is
+  at most the cutter diameter. None, or one pass, gives the single wall pass.
+  The report gives `wall_passes` when there is more than one. `AdaptivePocket`
+  refuses them, because it clears its own way to the walls.
 - Direction: wall passes are climb milled with a clockwise spindle (pocket walls
-  counter-clockwise, islands clockwise); `boundary_clockwise=True` reverses
-  them. The interior raster runs both ways.
+  counter-clockwise, islands clockwise); `cutting_sense="conventional"` (or
+  the engine's `boundary_clockwise=True`) reverses them. The interior raster
+  runs both ways.
 - Entry: `entry=None` plunges straight down (center-cutting tool required);
   `HelicalEntry(angle_deg=3, radius_mm=None, ...)` ramps in on a helix, written
-  one full turn per G2/G3 block; `StockEdgeEntry()` enters from outside the
+  one full turn per G2/G3 block, turning as the walls are cut (counter-clockwise
+  for climb unless its own `clockwise` says otherwise; before #618 an unset
+  direction turned clockwise, conventional); `StockEdgeEntry()` enters from outside the
   stock where possible, helical otherwise; `RampEntry(angle_deg)` ramps in
   along the cutting path (see [Ramp entry](#ramp-entry-rampentry)), the entry
   for slots and narrow pockets a helix does not fit.
@@ -216,6 +307,50 @@ these tools. Contour supports exterior air entry without tabs.
   to `max_stay_down_mm` (0: always leave). A `feed_z_mm` just above the stock
   makes leaving cheap: in a corner rest pass after a 6 mm pocket it cut
   feed-rate links from 2178 mm to 58 mm.
+- `rows_by_area=True` (`Pocket`, off by default; #25) cuts the raster rows
+  area by area. By default each row is cut whole before the next, so a row
+  an island splits is finished with a lift over the island: one retract and
+  one plunge for every such row at every depth. With `rows_by_area`, after
+  each row piece the tool steps to the nearest uncut piece a stepover link
+  reaches, so the rows beside an island are cut in one stay-down run on each
+  side (the zigzag decomposition of M. Held, *On the Computational Geometry
+  of Pocket Machining*, LNCS 500, 1991). Where no piece is in reach, the
+  next run starts at the first uncut piece in row order.
+  - The row pieces cut, their heights and the wall passes are the same;
+    only the order and sense of the pieces change, and the stock removed is
+    identical.
+  - A link is the stepover link every pocket uses: at most four stepovers
+    between its ends and inside the region whole (the cutter, the radial
+    allowance and the construction guards, from the original boundary).
+    Beside a curved island the straight line between two row ends is a chord
+    of the wall's offset and would cut into the wall, so there the link goes
+    in legs along the axes: back along the row, across, and along the next
+    row, each leg checked the same way. A step no such link fits is a
+    retract, as before.
+  - The report gives `row_runs`, the stay-down runs at each depth.
+  - A `RestPocket` and an `AdaptivePocket` order their own passes and refuse
+    the option.
+  - Measured on the benchmark's pocket round a round island (`pocket`
+    against `pocket-rows-by-area`, same build): plunges 48 to 12, retracts
+    96 to 24, air cut 240.0 to 66.8 mm, rapid travel 897 to 348 mm, cycle
+    530.0 to 366.2 s; at a 0.4 mm stepover and 0.25 mm stepdown
+    (`pocket-dense`): plunges 1216 to 128, cycle 12328.7 to 7614.1 s. The
+    removed volume and the leftover bounds are the same in both.
+- `link_feed_mm_min` (`Pocket` and `RestPocket`, unset by default; #645):
+  a horizontal link at depth feeds at this rate where it is proven clear of
+  stock. That is either wholly outside the stock's box with the whole tool
+  assembly (as raster roughing's exterior links), or a line or XY arc whose
+  cutter footprint the committed stock's whole-cell bounds prove clear
+  (`Stock::may_remove_material`, with material no thicker than 16 tolerances,
+  at most 0.1 mm, counted as none). Every other link keeps its feed, and a
+  proof that runs out of work keeps it too. It needs committed stock, as a
+  job run has: a plan made without stock refuses it. It must be finite, at
+  least `feed_mm_min` and at most 1000000 mm/min. The report counts the
+  links as `exterior_links` and `cleared_links`, with `cleared_link_mm`.
+  Where it helps: a pocket open through the stock links its passes past the
+  stock's ends, and a rest pocket travels along walls the larger tool
+  cleared. In a closed pocket each link between passes cuts the step to the
+  next pass, so none is proven and those feeds do not change.
 
 Every planned tool-centre path is checked against the original region before
 any motion is emitted: if geometry construction ever went wrong, the operation
@@ -662,6 +797,15 @@ Required: `target` (a `SurfaceMesh` of the part, or use
 The target follows the [surface mesh input limits](#surface-mesh-inputs),
 including the inclusive 0.1 mm `surface_error_mm` maximum.
 
+Direction: `cutting_sense` is `"climb"` (the default) or `"conventional"`
+milling with a clockwise spindle along the part's walls, as in Pocket and
+Contour. Raster and offset clearing run the part's outline clockwise for
+climb (the engine's `clockwise=False`); with `AdaptiveClearing` it is the
+clearing's own `cutting_sense`, so state it once. `clockwise` is the engine's
+word for the same choice (`True` is conventional): a program that states it
+keeps it, and one that states both must agree. Before #618 a program that
+stated neither was conventional.
+
 Clears stock in Z layers while staying above the part surface plus
 `radial_allowance_mm`/`bottom_allowance_mm`. Each layer protects the part's
 projection above it (its "shadow"), simplified within `contour_tolerance_mm`
@@ -853,7 +997,14 @@ refused with its location: export the mesh with shared edge vertices
   radius) past the stock, that takes a holder and shank no wider than that
   band. The guide geometry, entry and cutting feeds, and fixture,
   machine, and posted checks are retained. The report counts promoted
-  `exterior_links`. For engagement-front clearing,
+  `exterior_links`. Inside the stock, the same `link_feed_mm_min` feeds a
+  horizontal link at depth (a line or XY arc) wherever the committed
+  stock's whole-cell upper bounds prove the cutter's footprint along the
+  whole link clear of stock (material within 16 tolerances, at most 0.1 mm,
+  above the link's depth counts as none, as for engagement-front links); a
+  link that may touch stock, or whose proof runs out of work, keeps
+  `feed_mm_min`. Reported per layer as `cleared_links` and
+  `cleared_link_mm` (#643). For engagement-front clearing,
   `link_feed_mm_min` (opt-in, on `Roughing`) feeds the stay-down links at
   that rate wherever the committed stock's whole-cell upper bounds prove the
   cutter's footprint clear of stock (checked in stretches of at most 2 mm);
@@ -878,12 +1029,29 @@ offset and engagement_front clearing. `RestRoughing` machines only what earlier 
 cleared. Further options:
 
 - Raster and offset clearing leave out passes whose whole sweep is proven to cut
-  only air (reported); `omit_empty_cuts=False` keeps every pass. Each layer's
-  clearing region is the stock's outline grown by just what a stock-edge entry
-  needs, 2 × (cutter radius + helix radius) plus the radial allowance (the helix
-  radius is the entry's `radius_mm`, or half the cutter radius when left
-  automatic; a ramp entry adds none): the outermost pass goes round the stock
-  fully outside it and no pass runs further out (#609). `engagement_front` plans
+  only air (reported); `omit_empty_cuts=False` keeps every pass. A pass is
+  proven empty when the cutter's plan-view distance from the original stock
+  rectangle exceeds its radius (exact for lines and arcs, so a ring rounding a
+  stock corner is left out, #612), or when the committed stock under its whole
+  sweep is clear. Each layer's clearing region is the stock outside the part's
+  shadow, plus a band beside the stock just as deep as a stock-edge entry needs,
+  2 × (cutter radius + helix radius) plus the radial allowance (the helix radius
+  is the entry's `radius_mm`, or half the cutter radius when left automatic; a
+  ramp entry adds none) (#609). The band runs beside a side of the stock only
+  along the stretches where the layer's material reaches that side (material
+  a wall of the part keeps from the side cannot be reached from beside it),
+  grown by the same depth along it. Where the part's wall is the stock's
+  own face nothing is beside it to cut, so no pass or link runs round it: a slot
+  open at both ends of the stock is entered at its ends, not reached round the
+  outside of the block (#612). From a stock-edge entry a layer goes
+  straight to its first pass when that is faster, at the entry feed, than
+  following its passes at the cutting feed, and the straight link keeps the
+  cutter clear of the part as the entry's own link does; otherwise it follows
+  its passes (#616). Material thinner than the
+  radial allowance (or the tolerance) between the part and the stock's face is
+  left for finishing like any other allowance, and a layer with no material
+  outside the part has no passes. With independently bounded pockets the region
+  stays the grown stock outline. `engagement_front` plans
   its passes from the committed stock and takes no such option
   (`omit_empty_cuts=True` is refused).
 - `require_part_at_first_depth=True` refuses a first layer above the top of the
@@ -897,7 +1065,19 @@ cleared. Further options:
   the full layer could not reach). The stair a full stepdown leaves on sloped
   and stepped walls shrinks to one step-up. Each step-up layer is reported
   with `step_up_of_z_mm`, the full layer it climbs from. Must be positive and
-  smaller than `stepdown_mm`.
+  smaller than `stepdown_mm`. Measured on the roughing test part (2 mm
+  stepdowns, a frustum with walls 69 and 76 degrees from the floor): the
+  greatest stair on the slopes goes from 2.13 mm to 0.63 mm with
+  `stepup_mm=0.5`, for 18% more cycle time with adaptive clearing
+  (`roughing-adaptive` against `roughing-adaptive-step-up`). The stair is
+  the step-up's whatever the stepdown, so the layers themselves can be deep
+  where the cutter and the cut allow it: the same part as one 8 mm adaptive
+  layer with the same step-ups keeps the 0.63 mm stair in half the cycle
+  time of the 2 mm layers without them (909 s against 1821 s,
+  `roughing-adaptive-deep-step-up` against `roughing-adaptive`), with less
+  planning time (4.2 s against 7.6 s). Whether a cutter takes its whole
+  depth at the adaptive width is the tool's cutting data, which is the
+  caller's.
 
 Total roughing depth may exceed the flute length: each deeper layer is
 prepared for its actual increment below the preceding layer, with a reserve
@@ -960,6 +1140,17 @@ Required: `region` (the part footprint to **keep**), `floor_z_mm`,
 inside of holes (`"holes"`) or both (`"all"`). Optional tangent leads
 (`lead_in_mm`, `lead_out_mm`) and allowances. It cuts a band one tool wide
 next to the wall, not all the stock outside it.
+
+`wall_passes=WallPasses(count, stepover_mm)` (#618) cuts `count` passes along
+the wall `stepover_mm` apart (at most the cutter diameter), as established
+CAM's "multiple passes". At every depth the outermost pass runs first and the
+last pass runs at the radial allowance, where a single pass would. Every pass
+is checked like the single pass: the part, `protect`, its leads and its
+start. The band cut is widened by `(count - 1) × stepover_mm`.
+`unreached_material` is measured on the last pass. Tabs with more than one
+pass are refused, because each pass would place its tabs along its own loop
+and an outer pass would cut through a tab's bridge. The report gives
+`wall_passes`.
 
 Where the cutter cannot follow a loop (#545), a notch, slot or inside
 corner narrower than the cutter, the path crosses its mouth and the material
@@ -1054,6 +1245,17 @@ part edge. `shape="triangle"` (default) ramps at 45 degrees; `"rectangle"` goes
 straight up and over (not allowed with wear compensation). Tabs are spread
 evenly along each loop, away from its start; the operation refuses tabs that
 do not fit.
+
+`Tabs(..., on_straights=True)` keeps evenly spaced tabs off corners (#28).
+Each tab moves the shortest way onto a straight stretch of its loop that holds
+the whole tab, its ramps and the tool either side, as CAM systems place tabs
+on straight edges (FreeCAD CAM, Tag dressup; Fusion 2D Contour tabs). A tab
+moves only inside its own share of the loop (the loop length over the tab
+count), so the order, the room between tabs and the room at the loop start
+are those the even spacing was checked for. A tab whose share has no straight
+stretch with room (a round part, a short edge) stays at its even position and
+the report's `diagnostics` name it. Unset, tabs are placed exactly as before.
+It cannot be combined with `positions_mm`.
 
 `Tabs(width_mm, height_mm, positions_mm=[(x, y), ...])` puts one tab at each
 given point instead, for example to keep tabs off a feature or to hold a part
@@ -1341,6 +1543,34 @@ Required: `centers_mm`, `diameter_mm`, `floor_z_mm`, `stepdown_mm`,
 `radial_stepover_mm` steps if the hole is much larger than the tool.
 `entry_feed_mm_min` (150) is the feed of the helical entry.
 
+`path_strategy` (#30) says how the hole is opened.
+- `"rings"` (the default): at each layer a helical turn down at the seed
+  radius, a full circle there, then for each wider ring a straight step out
+  into the wall and a full circle, and links through the centre to the next
+  layer.
+- `"spiral"`: one helix down, a turn a layer. The full circle at the seed
+  radius is cut only at the floor: on every other layer the next turn removes
+  the ramp a turn leaves. Each wider ring is entered on a half circle that
+  arrives tangent to the ring, so the width of cut grows from nothing to the
+  ring's and no move steps straight into the wall, and the tool goes back to
+  the seed radius on a half circle through what the layer has cleared. Every
+  cut is an arc; the rings, their radii and the stock removed are the same.
+- `finish_allowance_mm` (with `"spiral"`) leaves that much on the wall for one
+  finishing circle about the hole's centre, entered and left on tangent half
+  circles. It is cut once, at the floor, when the cutter's cutting length
+  covers the whole depth, and at every layer otherwise. The circle is a
+  single arc, so its roundness is the arc's own accuracy (`tolerance_mm`);
+  the report gives `finish_circles`.
+- Measured on the benchmark's 12 mm bores with a 4 mm end mill, two rings in
+  three layers (`thread-milling`'s bore against `bore-spiral`): feed path 185
+  to 158 mm, cycle 19.564 to 16.780 s, and 18.829 s with a 0.2 mm finishing
+  circle (`bore-spiral-finish`); two such holes (`holes` against
+  `holes-bore-spiral`): 39.176 to 33.608 s. A hole of one ring gains most:
+  an 8 mm hole with a 6 mm end mill in four layers, 75 to 50 mm of feed path.
+  The worst move meets less material: on a 20 mm hole with a 6 mm end mill
+  and a 2 mm stepover, 4.9 mm of width at one stepdown on a straight step
+  against 4.1 mm on the half circle that replaces it.
+
 ## Reaming and boring: `Reaming`
 
 Required: `centers_mm`, `pilot_diameter_mm`, `depth_z_mm`, `clearance_z_mm`.
@@ -1361,6 +1591,14 @@ error.
 cycle (the R plane is then also the height between holes, so `feed_z_mm` must
 equal `retract_z_mm`; it feeds out at `feed_mm_min`), written as one block per
 hole where the machine declares it and as explicit moves elsewhere.
+
+`ordering=HoleOrdering(machine, max_work)` (#31) makes the holes in a bounded
+shorter order, by the same routing as `Drilling`'s (see its section): from the
+machine's declared motion policy, within `max_work`, the last given center kept
+last. Every hole is reamed as before and checked as before; only the order and
+the travel between holes change. The report's `ordering` gives the order, the
+travel time of the given and the chosen order, and whether the work limit was
+reached. Unset, the holes are made in the order given.
 
 ### Fine boring
 
@@ -1415,6 +1653,31 @@ is tapped from the R plane (`feed_z_mm`, default the retract height) to
 - The tap is modeled by its drill diameter, so the stock keeps the thread
   flanks (conservative). Feed limits that would change the synchronized feed
   are refused.
+- `retract_z_mm` is the height of the rapid travel between holes (default
+  the clearance height). Set at the R plane it saves the climb and descent
+  at every hole, and is checked like the R plane against the stock between
+  the holes and the whole tool assembly. On the benchmark's two holes under
+  a 30 mm clearance height (`tapping-clearance-travel` against
+  `tapping-r-plane-travel`): rapid travel 100 to 62 mm, cycle 4.444 to
+  3.862 s.
+- `peck_mm` (#32, unset by default) taps each hole in steps that deep,
+  counted from the stock top around the hole, for a deep thread whose chips
+  must come out. Every peck is a whole synchronized stroke from the R plane
+  and back to it, so the chips leave with the tap; the next stroke re-enters
+  the thread already cut and goes one peck deeper, and the last goes to
+  `depth_z_mm`. The report gives `peck_mm` and `strokes`.
+  - The tap must re-enter its own thread, so the strokes are written only
+    for a controller documented to start every synchronized tapping move at
+    the same spindle position. LinuxCNC does: "Spindle-synchronized motions
+    wait for spindle index, so multiple passes line up"
+    ([G-code reference, G33.1 Rigid Tapping](https://linuxcnc.org/docs/html/gcode/g-code.html)).
+    The post writes one `G33.1` for each stroke, and the decoder reads each
+    back.
+  - A machine that taps with a canned cycle (`tap_cycle`, `G84`/`G74`)
+    refuses `peck_mm` by name: nothing it declares says a second cycle in
+    the same hole starts in phase with the first.
+  - It takes longer, as any peck does: 3.533 to 6.813 s on the benchmark's
+    two holes with 2 mm pecks (`tapping` against `tapping-peck`).
 
 ## Thread milling: `ThreadMilling`
 
@@ -1436,6 +1699,26 @@ diameter=, tooth_height=, neck_diameter=, neck_length=, overall_length=)`):
   boss.
 - `radial_passes` splits the thread depth into equal steps; `spring_passes`
   repeat the final pass.
+- `radial_schedule="constant_area"` (#33; `"equal"` is the default) takes
+  pass k of n to the depth times the square root of k / n instead. A V
+  thread's section grows with the square of its depth, so n equal steps
+  remove 1, 3, 5, ... parts of it and the last pass is the heaviest;
+  constant-area passes each remove the same section, as single-point
+  threading's passes do (`TurnThread`). The report's `pass_area_spread` is
+  the largest pass's section over the smallest's: 2n - 1 for equal steps, 1
+  for constant area. The turns and heights are the same; only the radii of
+  the passes before the last change.
+- `full_profile=True` (#33) is for a full-profile (multi-tooth) thread mill,
+  a `ThreadMill` whose `tooth_height` is the length its teeth cover. Its
+  teeth, one pitch apart, cut the whole thread in one helical turn that
+  climbs one pitch from `bottom_z_mm`, instead of one turn for every pitch
+  of the length. The cutting length must reach from `bottom_z_mm` to
+  `top_z_mm`, and the thread must be at least one pitch long; otherwise the
+  operation is refused with those numbers. The stock shows the teeth's
+  envelope (one cylinder over the cutting length), as it shows a single
+  tooth's. On the benchmark's M14 x 1.5 thread, 4.5 mm long in two passes
+  (`thread-milling` against `thread-milling-full-profile`): helical turns 6
+  to 2, cycle 28.139 to 15.443 s.
 
 Before the tool goes down, the current stock must show the descent column
 open down to the start depth (the hole drilled, or the space beside the
@@ -1620,6 +1903,24 @@ where the controller and precision allow. Nothing protects the part except the
 configured checks, since the path is the programmer's. Supports
 `retract_z_mm`/`feed_z_mm`.
 
+### Ramp down around closed paths: `entry=RampEntry(angle_deg)`
+
+By default every depth pass plunges straight down at the path's start, which
+leaves a mark there at each level and takes a retract and a rapid between
+passes. With `entry=RampEntry(angle_deg)` each closed path is cut in one
+continuous descent around itself instead, from `top_z_mm` to `depth_z_mm`: no
+lap steeper than the angle and none deeper than `stepdown_mm`, at the entry's
+feed (default `plunge_mm_min`), then one flat lap at the depth that cuts the
+sloped floor away. This is the ramp `Contour` uses on its loops (FreeCAD
+CAM's helix ramp on a closed path: whole laps, bound by the angle and by a
+pitch per turn). The angle has no default: declare what the tool and material
+take.
+
+Every path must be closed. An open path is refused by name (it has no lap to
+descend around): trace open paths in their own `Trace` without the entry. A
+helical or stock-edge entry is refused, as is a ramp together with limits that
+block part of a path.
+
 ### Cutter on one side of an open path: `side_offset`
 
 `side_offset=TraceSideOffset(side, radial_allowance_mm=0)` keeps a flat end
@@ -1728,6 +2029,33 @@ names the location and possible depth. Clear the obstruction or use a smaller
 cone. Finer stock bounds can resolve an uncertain result.
 Standalone planning with only a `StockSpec` cannot check a previously cut
 wall or boss. Use a streamed setup to check the remaining stock.
+
+**Inside corners (#35).** The tool axis runs on the boundary's offset. Round
+a convex corner of the part that is an arc, and the chamfer is whole. Inside a
+corner of the part the axis turns on the spot and the cone cannot follow the
+walls in, so the chamfer's top edge there is rounder than the walls' edges
+meeting. The report lists every such corner in `inside_corners`: the `loop`,
+`at_mm` (where the axis turns), `angle_deg` (the angle of the corner) and
+`unreached_mm`, and gives the greatest as `max_unreached_corner_mm` (0 for a
+part without inside corners).
+- `unreached_mm` is how far the edge the straight walls get lies beyond the
+  cone in the corner: the farthest point of that edge from the axis' corner,
+  less the cone's radius at the chamfer's top. It is computed exactly from
+  the boundary's lines and arcs, not from the stock.
+- For two straight walls meeting at `angle_deg` it is the axis offset
+  (`applied_axis_offset_mm`) times (1 / sin(angle / 2) − 1): 0.31 mm in a
+  square corner with a 0.5 mm tip flat and the default 0.5 mm tip clearance.
+  A smaller `tip_clearance_mm` or a sharper tip brings the axis nearer the
+  wall and the amount down in proportion.
+- An inside corner filleted with a radius the axis offset fits inside is not a
+  corner of the path and leaves nothing; a smaller fillet leaves its share
+  ((offset − radius) times the same factor for straight walls).
+
+`feed_z_mm` (the height where the rapid descent ends and the plunge feed
+begins; default the clearance height) matters most on a short operation like
+a chamfer. On the benchmark's annulus (`chamfer` against
+`chamfer-feed-height`, 0.5 mm above the stock): the chamfer's cycle goes
+from 11.197 to 10.217 s with the same material removed.
 
 ## Deburr: `Deburr`
 
@@ -1892,9 +2220,87 @@ direction) from `ZigZag`
 With one-way rows the uncut material is always on the same side of the tool.
 The spindle turns clockwise (M3), so material on the right of the travel is
 climb milling and on the left conventional: `axis="x"` cuts conventional and
-`axis="y"` climb, and `reverse=True` swaps each. (On a slope the ball also
+`axis="y"` climb, and `reverse=True` swaps each. `cutting_sense="climb"` or
+`"conventional"` sets `reverse` to match (it needs `one_way=True`, and a
+`reverse` that disagrees is refused). (On a slope the ball also
 cuts uphill or downhill; that depends on the surface, not on this option.)
 The report has `one_way: true` when it is set.
+
+`axial_stock_to_leave_mm` (#618) sets the floor stock apart from the walls'
+(`stock_to_leave_mm`, which otherwise sets both), as established CAM's axial
+and radial stock to leave.
+- **Ball:** the ball rests on the part offset by the radial stock, then stands
+  the difference higher, or lower. A wall keeps the radial stock, a floor the
+  axial, and a plane at angle θ keeps radial + (axial − radial)·cos θ.
+- **Proofs:** every clearance and accuracy proof runs on the path at the
+  radial stock, exactly as without the option. The path cut is that proven
+  path moved up or down by the difference. A centre moved by d is at most d
+  nearer the part, so a lowered path still keeps the axial stock.
+- **Flat and bull nose:** their radius and corner grow by the radial stock, and
+  their tip lifts by the axial.
+- Air omission and rest finishing measure heights with the axial stock.
+- Arc fitting is not used when the two differ. Its two-ball tube assumes a
+  single offset.
+- The report gives `axial_stock_to_leave_mm` when it differs.
+
+`contain_by` (#618) says what a containment (`Limits(contain=...)`) holds in,
+as established CAM offers it ("tool inside the boundary", "tool centre on the
+boundary", a contact-point boundary for finishing a selected area):
+- `"cutter"`, the default, keeps the whole cutter inside.
+- `"center"` keeps the tool centre inside, so the cutter may reach a radius
+  past the boundary. Each sample's centre clears the boundary by half the
+  sample spacing, so the whole stretch between samples is proven inside.
+- `"contact"` keeps a ball's contact point with the part inside, so the
+  boundary selects the finished area of the surface. The contact point is
+  decided at each sample, at most a quarter of the ball radius apart, and must
+  clear the boundary by half that spacing. Between samples it moves with the
+  surface, and on a sharp concave edge it can jump. It is a selection of where
+  to finish; the cut itself is lifted and certified against the part as
+  everywhere. Ball end mills only.
+
+Avoid areas always keep the whole cutter out. `contain_by` without a
+containment is refused. The report gives `contain_by` when it is not
+`"cutter"`.
+
+`scallop_height_mm` (#618) sets the stepover from the finish wanted, in place
+of `stepover_mm` (leave that 0), for every pattern that takes a stepover. Two
+arcs of the cutter's round, radius `rc`, a spacing `s` apart on a flat leave a
+cusp `h = rc - sqrt(rc^2 - (s/2)^2)`, so `s = 2 sqrt(h (2 rc - h))`. Its
+first-order form `h ~ s^2 / (8 rc)` is the tool maker's (IMCO, "Adjustments
+for Ball Nose End Mills"). A ball's round is its radius. A bull nose's is its
+corner radius, which governs on slopes; on a flat its flat bottom leaves less.
+Flat end mills leave no round scallop and are refused, as is a height of `rc`
+or more. On slopes a raster's cusp grows with the slope, and
+`slope_aware_stepover` keeps it. The report gives `scallop_height_mm` and the
+`scallop_stepover_mm` it set.
+
+`pass_angle_deg` (#618) sets the raster's pass angle in degrees from +X, in
+place of `axis`. 0 and 180 are `axis="x"`, and 90 and 270 are `axis="y"`,
+planned exactly as those. Any other angle runs the rows along it, taken in
+0..180, and steps them toward the angle plus 90 degrees, to the rows' left.
+One-way rows then cut conventional and reversed rows climb, as along X, and
+`cutting_sense` sets `reverse` to match. Each row is its line's chord across
+the stock grown by the ball radius, the same extent the axis rows have. A row
+that only touches a corner's rounding is left out. The rows are cut and entered
+as the other patterns' passes are, and `slope_aware_stepover` spaces them by
+the slope across them. The angle applies to the raster pattern only, and an
+`axis="y"` that disagrees with it is refused. The report gives
+`pass_angle_deg` for an angle along neither axis.
+
+Stretches of a pass that cut nothing are left out (`omit_empty_cuts`, on by
+default for Parallel and every pattern; `False` keeps every pass whole). A
+3-axis cutter's tip can never be lower than the part's highest facet over its
+XY, less the mesh's `surface_error_mm`, plus `stock_to_leave_mm`. Where that is
+above the original stock top, the whole cutter is above the stock there. A face
+that is the stock's own top finished with stock to leave is the usual case: the
+passes would run that far above it. Each facet's height is linear along a pass
+segment, so those stretches are exact intervals, not samples. A stretch is
+measured along the pass, across the ends of its segments, so a pattern pass made
+of short chords loses its air as a raster row does (#626). An air stretch
+shorter than the cutter radius is kept, since cutting through it costs less
+than a retract. The rest of each pass is cut as its own pass, entered and left
+as slope-limited passes are. The report gives `empty_cut_mm` and
+`empty_cut_stretches` when any are left out (#613).
 
 Set `slope_aware_stepover=True` to use the ball-end raster's `stepover_mm`
 as the flat-surface maximum. Each interval is reduced by the cosine of
@@ -2221,6 +2627,13 @@ distance is computed over the ball-center surface on a sample grid (8
 neighbours, so within about 8% of the true surface distance); each offset is
 cut as a pass with every chord lifted and checked like `Parallel`.
 
+Direction: the passes work inward, so the side of each pass further from the
+boundary is the stock still to cut. `cutting_sense` is `"climb"` (the default)
+or `"conventional"` with a clockwise spindle: that stock on the cutter's right
+or on its left, on every pass (round a dome, climb runs clockwise seen from
+above). Each pass is turned from the distance field on both sides of it; before
+#618 a pass ran whichever way its contour was traced.
+
 Set `intrinsic_spacing=True` to use the geodesic boundary distance on the
 triangulated ball-centre samples. In Rust, select `FinishPattern::ScallopIntrinsic`.
 The existing grid contour interpolation and cutter-path checks still apply.
@@ -2456,8 +2869,72 @@ Required: `surface`, `floor_z_mm`, `top_z_mm`, `bottom_z_mm`, `stepdown_mm`,
 `clearance_z_mm`. Ball end mill contours at constant Z, the complement of
 parallel finishing on steep walls. A flat end mill's contours are the exact
 offset of the part's outline above each level; a bull nose's are built the
-same way in thin bands over its corner height, never closer than allowed and
-at most a few hundredths of the corner radius farther out.
+same way in thin bands over its corner height, never closer than allowed.
+Each band is grown by the largest reach of the corner in it, a few hundredths
+of the corner radius more than its least; and it takes the part's outline at
+its own lowest height, so on a sloping wall it also stands off by what the
+wall moves over the band's height. The bands thin towards the tip, where the
+reach changes fastest, and none is taller than twice `contour_error_mm`
+(#46), so on a 45 degree wall that is 0.02 mm at the default (measured on a
+45 degree cone with a 1 mm corner: 0.06 mm in plan with the stated mesh and
+shadow errors of 0.02 mm each, the safety margin and the contour error; 0.1
+to 0.14 mm with 24 bands alone). A level's time is its bands': a smaller
+contour error costs more of it.
+
+A level round a curved wall follows the mesh's facets: a short line and a
+tiny arc for each, in every band, thousands of strokes a loop. Where joining
+them at least halves a level's strokes, the level is grown by half of
+`contour_error_mm` and its runs of short strokes are joined within the other
+half (#46): the tool is never closer to the part than on the exact loops, and
+at most the contour error farther. A stretch of four or more of their
+vertices that lies on one arc within that half, both ways, is cut as that arc
+(#23), up to half a turn; what no arc takes is cut in straight strokes. How
+far an arc reaches depends on the mesh: where the facets stand further off
+the wall's own circle than the error an arc may take, an arc spans a few
+facets. Arcs that are not tiny (a prismatic corner's) stay arcs, and a level
+of few strokes is cut on its exact loops, unmoved. The report's
+`joined_levels` counts the levels joined.
+
+Direction: `cutting_sense` is `"climb"` (the default) or `"conventional"`
+milling with a clockwise spindle, round bosses and inside cavities alike. It
+sets the engine's `reverse` (`True` runs every contour with the part on the
+right of the travel: climb); a program that states `reverse` keeps it, and one
+that states both must agree. Before #618 a program that stated neither was
+conventional.
+
+`contain_by` (#618) says what a containment holds in, for every cutting move
+of the level: contours, ramps and leads. `"cutter"`, the default, keeps the
+whole cutter inside; `"center"` keeps the tool centre inside, proven at the
+sample spacing as the cutter is. Parallel's `"contact"` is refused here, and so
+is `contain_by` with no containment. Avoid areas always keep the whole cutter
+out.
+
+`scallop_height_mm` (#618) sets the stepdown from the finish wanted on vertical
+walls, in place of `stepdown_mm` (leave that 0). Levels a spacing `s` apart
+leave a cusp `rc - sqrt(rc^2 - (s/2)^2)` on a vertical wall, with `rc` the
+ball's radius or the bull nose's corner radius: the same formula as Parallel's
+`scallop_height_mm`. Shallower slopes then get the in-between levels below.
+Flat end mills are refused. The report gives `scallop_height_mm` and the
+`scallop_stepdown_mm` it set.
+
+`axial_stock_to_leave_mm` (#639) sets the floor stock apart from the walls'
+(`stock_to_leave_mm` is then the walls'). Unset, it follows
+`stock_to_leave_mm` and the toolpath is unchanged. The tool is offset by the
+radial stock sideways and the axial stock downwards:
+
+- A ball's level at tip height z traces the contour of the part offset by the
+  radial stock at z − (axial − radial). Every part-clearance proof (contours,
+  entries, links, ramps, in-between levels) runs at that height, so the cut is
+  the proven path translated by the difference. A vertical wall keeps the
+  radial stock, a floor the axial, and a plane at angle θ from the floor
+  radial + (axial − radial)·cos θ. The level on a face (the foot level) moves
+  by the same difference. A centre moved by d is at most d nearer the part, so
+  with less axial than radial stock every cut still keeps the axial stock.
+- Flat and bull-nose levels grow the radius and corner by the radial stock and
+  lift the tip by the axial stock.
+- Both stocks must lie in 0..radius, and the clearance height must clear the
+  stock top by the larger. The report gives `axial_stock_to_leave_mm` when it
+  differs.
 
 That outline is the part's shadow at or above the level, the same conservative
 region 3D roughing protects its layers with and
@@ -2481,6 +2958,14 @@ round outline; it is not an error toward the part, so `shadow_error_mm` does
 not include it). If a level's region
 still cannot be built, the operation is refused naming that level's Z and
 what to change, never with the kernel's vertex list.
+
+A level's contour that lies wholly outside the original stock finishes
+nothing: it goes round a wall that is the stock's own face, or along the top
+edge of one. Every stroke of it must be further from the stock's rectangle
+(exact distance) than the cutter radius plus `tolerance_mm`; for a ball whose
+centre stands `dz` above the stock top, than `sqrt((r + tolerance_mm)^2 - dz^2)`
+(the ball then misses the stock box in 3D). It is left out and counted in the report's
+`outside_stock_loops` (#613); `omit_empty_cuts=False` keeps every contour.
 
 A gap of the part narrower than the cutter (a slot, a notch: narrower than
 twice the offset) is closed by the grown shadow, so the level passes over it
@@ -2680,7 +3165,13 @@ contour error of the part, and what lies beyond them, past a copy moved out
 by the contour error, is clear of it at the full offset, so no island or
 hole is left out unless it lies within the contour error of a chord. A
 level with any cell that cannot be proven is redone on cells half the size,
-down to the grid's finest cells, which are traced as before. Convex corners
+down to the grid's finest cells, which are traced as before. One case no
+halving helps: a contour that crosses a cell's edge at the cell's corner,
+since that corner is a corner of every cell it is halved into (a part set on
+the middle of its stock puts its levels there). Such a level is contoured on
+a grid moved by an irrational part of a cell, up to twice (#46), and the
+level's report says so (`grid_moves`); only if the moved grids meet a corner
+too is it halved. Convex corners
 then move out to 0.85 of the contour error where both their chords stay
 proven, before simplification. The report's `finest_cell_mm` is the cell
 size the level was finished at. On the `waterline` and `waterline-dense`
@@ -3798,7 +4289,14 @@ roughing setup its allowance.
   The passes start from the stock in hand over the stretch, not from the
   bar it was cut from, and a pass that would leave the stock as it is (one
   stopped in front of the faced end, or over what an earlier operation
-  turned down) is not made (#468). Behind a rise no pass gets over, the
+  turned down) is not made (#468). Along a pass too (#50): where material
+  stands above a pass only further back, as on a stepped, cast or forged
+  blank (`TurnStockSpec(sections=...)`) or behind a front an earlier
+  operation turned down, the tool goes at rapid, at the pass's level, to
+  a clearance in front of that material and feeds from there, where every
+  check passes that rapid (else it feeds from where the passes start). So
+  a near-net blank is roughed without feeding through air: measured on the
+  stepped shaft from a blank 2 mm over size (`lathe-shaft-near-net`). Behind a rise no pass gets over, the
   report lists the stretches where the profile lies below the rise's top,
   each from the profile's corner where it falls to the one where it is
   back; a diameter running on at the top's own level is turned by the
@@ -3873,6 +4371,31 @@ roughing setup its allowance.
   depth for that pitch (external 0.61343 P, ISO 965-1 and ASME B1.1;
   internal 0.54127 P, ISO 68-1), so a depth typed as a diameter or a pitch
   too coarse for the insert shows as such (#519).
+  `starts` (#54) cuts a multi-start thread: the lead is `pitch_mm` times
+  the starts, and each start's passes begin one pitch further out along Z.
+  A synchronized pass starts at the same spindle angle every time, so a
+  start one pitch (a share of the lead) further out cuts its groove that
+  share of a turn round from the last; `passes` and `spring_passes` are each
+  start's, and the approach is two leads long.
+  `alternate_flanks=True` (#54) steps the passes down the two flanks in
+  turn, by `infeed_angle_deg` (alternating flank infeed, for coarse pitches:
+  both edges of the insert wear alike; ISCAR's "Infeed Methods" lists it
+  with radial, flank and modified flank). A pass at depth `d` of a thread
+  `D` deep stands `(D - d) tan(infeed)` off the thread's center, on
+  alternate sides, which keeps it inside the finished form; the last pass
+  and the spring passes are on the center. With a radial infeed (0) there
+  is no flank to alternate, and it is refused.
+  `end_major_radius_mm` (#54) cuts a tapered thread: the major radius at
+  `z_end_mm`, with `major_radius_mm` the major radius at `z_start_mm`.
+  Every pass runs along the taper, `depth_mm` below it, and `pitch_mm`
+  stays along the axis (the synchronized feed is that pitch along the
+  move's own length). The taper is flatter than 45 degrees; steeper is a
+  scroll thread, which this operation does not cut. The checks are the
+  straight thread's, along the taper: the stock it must meet and the relief
+  it is allowed are taken in 64 lengths, each at the deepest the thread is
+  within it. Posting a tapered thread needs the dialect's
+  `thread_taper_lead` (see [posts](posts.md)): controls read a tapered
+  move's lead word differently, and camlib assumes none.
   The thread must start where the diameter starts (the passes run
   through everything before it), and its run-out (depth × tan of half the
   profile angle) must be free of shoulders. The stock keeps its crests (only
@@ -3924,6 +4447,18 @@ roughing setup its allowance.
   depth and diameter against the drill installed in the job. This geometry
   applies to a single cone, including a spot drill. A pilot plus countersink
   requires a tool model that represents both cutting surfaces.
+- **A boring bar's depth of cut** (#56): `BarDepthOfCut(((overhang_ratio,
+  depth_of_cut_mm), ...))` is the bar's own model, as its maker or the shop's
+  record gives it: up to each overhang, in bar diameters, the deepest cut it
+  takes (ratios rising, depths not). `TurnBoreRough.for_bar(id, tool,
+  z_end_mm, model, ...)` makes the roughing with its depth of cut held to
+  it: `tool` is the boring tool itself, and its overhang is its round
+  `TurningBar`'s length (`z_mm`) over its diameter. With no `depth_of_cut_mm`
+  it cuts as deep as the model allows there; a depth given is kept, and
+  refused with both numbers where it is deeper. A bar hanging out past the
+  model's last overhang has no depth declared and is refused. camlib assumes
+  no bar data: a long bar chatters at a depth a short one takes, and only
+  the bar's own table says where.
 - `TurnBoreRough(z_end_mm, depth_of_cut_mm=1.5, allowance_mm=0.2,
   retract_mm=0.5)`: inside roughing with a boring tool: axial passes opening
   the hole already there (stock bore or drilled) by at most the depth of
@@ -3956,6 +4491,22 @@ roughing setup its allowance.
   as before. The planner keeps the original bore path when the installed
   tool passes the move checks along it. The report includes only the portion of a relief reached
   before `z_end_mm`. Every move still passes the insert and holder checks.
+- **The finishing feed from the finish wanted** (#51, #56):
+  `TurnFinish.for_roughness(id, tool, peak_to_valley_um, rpm=...)` and
+  `TurnBoreFinish.for_roughness(id, tool, z_end_mm, peak_to_valley_um,
+  rpm=...)` make the operation with its feed worked out, and
+  `camlib.turning.finishing_feed_mm_rev(nose_radius_mm, peak_to_valley_um)`
+  gives the feed alone. `tool` is the `TurningTool` itself: its nose radius
+  sets the feed. A round nose of radius r fed f every revolution leaves a
+  row of arcs of that radius f apart, which meet in ridges
+  r − sqrt(r² − (f/2)²) above their lowest points: the surface's theoretical
+  peak-to-valley height, by geometry alone. The feed is that solved for f,
+  2 sqrt(h (2r − h)) (for a small h, the usual sqrt(8 r h)): the largest
+  feed whose ridges are no higher than asked. With a 0.8 mm nose, 3.2 µm
+  gives 0.143 mm/rev and 1.6 µm gives 0.101 mm/rev. `feed_limit_mm_rev` caps
+  it (an insert's chip breaker has its own range). Material, wear, vibration
+  and a wiper flat are not in the rule: a measured finish is the judge, and
+  this the starting feed.
 - `TurnFinish(allowance_mm)`: the profile from the front face, the nose
   center a nose radius (plus allowance) outside it: rounded at convex
   corners, trimmed at concave ones. Tangent offset segments share one

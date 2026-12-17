@@ -110,6 +110,12 @@ impl<G> Operation<G> {
     }
 }
 
+/// The rounding allowed when a caller's numerical reserve is taken off a
+/// depth (#611): a nanometre, far below any machine's resolution; none
+/// without a reserve, so a pocket as authored is compared exactly.
+pub(crate) fn reserve_slack(depth_reserve_mm: f64) -> f64 {
+    if depth_reserve_mm > 0. { 1e-9 } else { 0. }
+}
 impl Operation {
     pub fn id(&self) -> &str {
         match self {
@@ -264,9 +270,34 @@ pub struct PocketOperation {
     /// plunging again; 0: always retract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_stay_down_mm: Option<f64>,
+    /// Feed for links at depth proven clear of stock (#645): a link wholly
+    /// outside the stock box (#347), or a horizontal line or XY arc whose
+    /// cutter footprint the committed stock proves clear
+    /// (`Stock::may_remove_material`, #644). Every other link keeps
+    /// `feed_mm_min`. Needs committed stock. None: every link at the feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_feed_mm_min: Option<f64>,
     /// Containment and avoid areas (clamps, fixtures, features to leave alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::limits::Limits>,
+    /// Passes along the walls after each depth's clearing (#638), as
+    /// established CAM's finishing passes: `count` passes `stepover_mm`
+    /// apart, the outermost first and the last at the radial allowance. The
+    /// clearing then stops `count - 1` stepovers short of the last pass.
+    /// None or one pass: the single wall pass at the radial allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_passes: Option<crate::contour::WallPasses>,
+    /// Cut the raster rows area by area (#25): after each row piece the
+    /// tool steps to the nearest uncut piece its ordinary stepover link
+    /// reaches (the same length limit and the same whole-segment fit check
+    /// as every stepover link), so the rows beside an island are cut in one
+    /// stay-down run on each side instead of lifting over the island on
+    /// every row (the zigzag decomposition of M. Held, On the Computational
+    /// Geometry of Pocket Machining, LNCS 500, 1991). The pieces cut and
+    /// their heights are unchanged; only their order and sense change.
+    /// False: row by row across the whole pocket.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rows_by_area: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -286,15 +317,25 @@ impl PocketOperation {
     }
     /// Authoring/setup checks independent of whether material remains to cut.
     /// Physical depth/reach and region construction are checked by the planner.
+    ///
+    /// `depth_reserve_mm` is the part of `stepdown_mm` that is the caller's
+    /// numerical reserve, not depth of cut: 0 for a pocket as authored; a
+    /// roughing layer's top includes its stock proof's guard (#611). Its depth
+    /// is a difference of computed heights, so with a reserve the comparison
+    /// allows a nanometre for their rounding (`reserve_slack`). The per-move
+    /// engagement check against the stock stays exact either way.
     pub(crate) fn validate_authoring(
         &self,
         assembly: &ToolAssembly,
         cutter: &crate::tool::Cutter,
         initial: Vec3,
         radius: f64,
+        depth_reserve_mm: f64,
     ) -> Result<(), String> {
         if let Some(m) = cutter.shape.indexable() {
-            if self.stepdown_mm > m.max_depth_of_cut_mm {
+            if self.stepdown_mm - depth_reserve_mm
+                > m.max_depth_of_cut_mm + reserve_slack(depth_reserve_mm)
+            {
                 return Err(format!(
                     "pocket stepdown_mm exceeds max_depth_of_cut_mm {}; reduce stepdown",
                     m.max_depth_of_cut_mm
@@ -532,6 +573,13 @@ pub struct PocketReport {
     pub entry_navigation_moves: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exterior_links: Option<usize>,
+    /// Links at depth inside the stock fed at the link feed because the
+    /// committed stock proves the cutter's footprint along them clear (#643),
+    /// and their length. None unless a link feed is declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared_links: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared_link_mm: Option<f64>,
     #[serde(skip_serializing_if = "air_entry::none")]
     pub cleared_entry_descents: usize,
     /// Proofs that an entry's column or path is clear of stock which ran
@@ -566,6 +614,14 @@ pub struct PocketReport {
     pub rest_through_generation: Option<u64>,
     pub rest_merged_pieces: u64,
     pub rest_long_links: u64,
+    /// Passes along the walls at each depth, when more than one (#638).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_passes: Option<u32>,
+    /// With `rows_by_area`: the stay-down runs the raster rows of one depth
+    /// are cut in (each starts with an entry; the pieces of a run are joined
+    /// by stepover links).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_runs: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1533,6 +1589,8 @@ pub struct PocketPlan {
     rest_tool: Option<ToolAssembly>,
     air_entry_parts: Vec<(f64, f64)>,
     exterior_link: Option<(f64, f64)>, // authored feed and full assembly radius
+    /// The link feed for links at depth the committed stock proves clear (#643).
+    cleared_link: Option<f64>,
     /// Committed-clearance scene for air entries, extended incrementally from
     /// the stock's column history (see `ClearanceCursor`).
     entry_scene: EntrySceneCache,
@@ -1575,7 +1633,28 @@ impl PocketPlan {
         if let Some(b) = &bound {
             op.top_z_mm = b.planned_top();
         }
+        // The link feed is proven against this stock (#645), so the stockless
+        // `prepare` below must not see it: it refuses one.
+        let link_feed = op.link_feed_mm_min.take();
         let mut plan = Self::prepare(op, assembly, &envelope, initial, first_motion_id, cancel)?;
+        if let Some(feed) = link_feed {
+            if !feed.is_finite() || !(plan.operation.feed_mm_min..=1e6).contains(&feed) {
+                return Err(format!(
+                    "pocket {}: link_feed_mm_min must be finite and at least feed_mm_min, up to 1000000 mm/min",
+                    plan.operation.id
+                ));
+            }
+            // Exterior links clear the stock box with the whole assembly, as
+            // raster roughing's (#347); interior ones are proven per link.
+            let prepared = assembly.prepare()?;
+            let radius = crate::verification::parts(&prepared)?
+                .iter()
+                .map(|p| p.radius.max_over(p.min, p.max))
+                .fold(plan.radius, f64::max);
+            plan.operation.link_feed_mm_min = Some(feed);
+            plan.enable_exterior_links(feed, radius);
+            plan.enable_cleared_links(feed);
+        }
         if let Some(bound) = bound {
             plan.activate_layer(initial, first_motion_id, stock.spec())?;
             plan.report.stock_top = Some(bound.report.clone());
@@ -1587,6 +1666,15 @@ impl PocketPlan {
     pub(crate) fn enable_exterior_links(&mut self, feed: f64, radius: f64) {
         self.exterior_link = Some((feed, radius));
         self.report.exterior_links = Some(0);
+    }
+    /// Feed a horizontal link at depth at `feed` where the committed stock's
+    /// whole-cell upper bounds prove the cutter's footprint along it clear of
+    /// stock (`Stock::may_remove_material`, as `engagement_front` links do);
+    /// every other link keeps the cutting feed. Needs committed stock.
+    pub(crate) fn enable_cleared_links(&mut self, feed: f64) {
+        self.cleared_link = Some(feed);
+        self.report.cleared_links = Some(0);
+        self.report.cleared_link_mm = Some(0.);
     }
     pub(crate) fn enable_empty_cuts(&mut self) {
         self.report.empty_cuts = Some(Default::default());
@@ -1619,6 +1707,7 @@ impl PocketPlan {
             first_motion_id,
             GuideMode::Raster(guide_radius),
             0.,
+            0.,
             cancel,
         )
     }
@@ -1643,6 +1732,7 @@ impl PocketPlan {
             first_motion_id,
             GuideMode::Region,
             0.,
+            0.,
             cancel,
         )
     }
@@ -1662,6 +1752,7 @@ impl PocketPlan {
         first_motion_id: u64,
         coverage_margin_mm: Option<f64>,
         entry_margin_mm: f64,
+        depth_reserve_mm: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         Self::prepare_core(
@@ -1675,6 +1766,7 @@ impl PocketPlan {
                 None => GuideMode::Raster(None),
             },
             entry_margin_mm,
+            depth_reserve_mm,
             cancel,
         )
     }
@@ -1687,10 +1779,17 @@ impl PocketPlan {
         first_motion_id: u64,
         mode: GuideMode,
         entry_margin_mm: f64,
+        depth_reserve_mm: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         if cancel.is_cancelled() {
             return Err("pocket planning cancelled".into());
+        }
+        if op.link_feed_mm_min.is_some() {
+            return Err(format!(
+                "pocket {}: link_feed_mm_min is proven against committed stock; plan it with the stock (OperationPlan::prepare_with_stock, as a job run does)",
+                op.id
+            ));
         }
         // Limits restrict the region itself: the planner then routes around
         // avoid areas and stays inside the containment.
@@ -1710,11 +1809,12 @@ impl PocketPlan {
         if !radius.is_finite() || radius < actual_radius || radius > 2. * actual_radius {
             return Err("invalid adaptive guide radius".into());
         }
-        op.validate_authoring(assembly, cutter, initial, radius)?;
+        op.validate_authoring(assembly, cutter, initial, radius, depth_reserve_mm)?;
         let target = op.floor_z_mm + op.bottom_allowance_mm;
         let reach: [(bool, String); 5] = [
             (
-                op.stepdown_mm <= cutter.cutting_length_mm,
+                op.stepdown_mm - depth_reserve_mm
+                    <= cutter.cutting_length_mm + reserve_slack(depth_reserve_mm),
                 format!(
                     "stepdown_mm {} exceeds the cutting length {}",
                     op.stepdown_mm, cutter.cutting_length_mm
@@ -1785,19 +1885,104 @@ impl PocketPlan {
         if cancel.is_cancelled() {
             return Err("pocket planning cancelled".into());
         }
-        let mut boundaries = Vec::new();
-        for c in &center.definition().components {
-            for b in std::iter::once(&c.outer).chain(&c.holes) {
-                let mut segments = Stroke::from_boundary(b);
-                // Prepared filled regions normalize outer loops CCW and holes
-                // CW. Reverse both so material-side boundary finishing changes
-                // direction while the interior raster remains bidirectional.
-                if op.boundary_clockwise == Some(true) {
-                    segments = segments.into_iter().rev().map(Stroke::reversed).collect();
+        // Wall passes (#638): the offsets of the passes before the last, from
+        // the radial allowance, outermost first.
+        let wall_offsets: Vec<f64> = match op.wall_passes {
+            None => vec![],
+            Some(w) => {
+                if !(1..=64).contains(&w.count) {
+                    return Err(format!(
+                        "pocket {}: wall_passes count {} must be 1 to 64",
+                        op.id, w.count
+                    ));
                 }
-                boundaries.extend(segments);
+                if w.count > 1
+                    && !(w.stepover_mm.is_finite()
+                        && w.stepover_mm > 16. * op.tolerance_mm
+                        && w.stepover_mm <= cutter.diameter_mm)
+                {
+                    return Err(format!(
+                        "pocket {}: wall_passes stepover_mm {} must be positive and at most the cutter diameter {}",
+                        op.id, w.stepover_mm, cutter.diameter_mm
+                    ));
+                }
+                (1..w.count)
+                    .rev()
+                    .map(|k| k as f64 * w.stepover_mm)
+                    .collect()
+            }
+        };
+        if !wall_offsets.is_empty() && !matches!(mode, GuideMode::Raster(None)) {
+            return Err(format!(
+                "pocket {}: wall_passes are planned by Pocket and RestPocket; this operation clears its own way, so leave them out",
+                op.id
+            ));
+        }
+        // The cutter centres at each earlier pass, outermost first: the first
+        // is what the clearing fills.
+        let mut insets = Vec::with_capacity(wall_offsets.len());
+        for &offset in &wall_offsets {
+            let inset = source.cutter_region(
+                radius,
+                op.radial_allowance_mm + offset + 16. * op.tolerance_mm,
+            )?;
+            insets.push(inset.region.prepare(options)?);
+        }
+        if let Some(clearing) = insets.first() {
+            // Every part of the pocket keeps somewhere to clear: a part
+            // narrower than the inset would get only its wall passes.
+            for c in &center.definition().components {
+                if cancel.is_cancelled() {
+                    return Err("pocket planning cancelled".into());
+                }
+                let mut alone = center.definition().clone();
+                alone.components = vec![c.clone()];
+                let kept = alone
+                    .prepare(options)?
+                    .boolean_prepared(clearing, Boolean::Intersection)?;
+                if kept.region().summary().area_mm2 <= 0. {
+                    return Err(format!(
+                        "pocket {}: wall_passes leave no room to clear part of the pocket: {} passes {} mm apart keep the clearing {} mm further from the walls than the last pass, and the cutter fits nowhere there; use fewer passes or a smaller stepover",
+                        op.id,
+                        wall_offsets.len() + 1,
+                        op.wall_passes.map_or(0., |w| w.stepover_mm),
+                        wall_offsets[0]
+                    ));
+                }
             }
         }
+        // The loops of a region's cutter-centre boundary.
+        let loops = |region: &PreparedRegion| -> Vec<Vec<Stroke>> {
+            let mut out = Vec::new();
+            for c in &region.definition().components {
+                for b in std::iter::once(&c.outer).chain(&c.holes) {
+                    let mut segments = Stroke::from_boundary(b);
+                    // Prepared filled regions normalize outer loops CCW and
+                    // holes CW. Reverse both so material-side boundary
+                    // finishing changes direction while the interior raster
+                    // remains bidirectional.
+                    if op.boundary_clockwise == Some(true) {
+                        segments = segments.into_iter().rev().map(Stroke::reversed).collect();
+                    }
+                    if !segments.is_empty() {
+                        out.push(segments);
+                    }
+                }
+            }
+            out
+        };
+        let boundaries: Vec<Stroke> = loops(insets.first().unwrap_or(&center))
+            .into_iter()
+            .flatten()
+            .collect();
+        // The later wall passes, each loop started where it comes nearest
+        // the end of the cut before it, so the step between passes is short.
+        let finishing: Vec<Vec<Vec<Stroke>>> = insets
+            .iter()
+            .skip(1)
+            .chain((!insets.is_empty()).then_some(&center))
+            .map(loops)
+            .collect();
         let (strokes, raster_strokes, offset_report) =
             if let GuideMode::Offset { coverage_margin_mm } = mode {
                 let (strokes, report) =
@@ -1863,6 +2048,23 @@ impl PocketPlan {
                 }
                 let raster_strokes = strokes.len();
                 strokes.extend(boundaries);
+                for mut pending in finishing {
+                    while !pending.is_empty() {
+                        let from = strokes.last().map_or(pending[0][0].a, |s| s.b);
+                        let mut best = (f64::INFINITY, 0, 0);
+                        for (l, pieces) in pending.iter().enumerate() {
+                            for (v, piece) in pieces.iter().enumerate() {
+                                let d = norm(from, piece.a);
+                                if d < best.0 {
+                                    best = (d, l, v);
+                                }
+                            }
+                        }
+                        let mut pieces = pending.swap_remove(best.1);
+                        pieces.rotate_left(best.2);
+                        strokes.extend(pieces);
+                    }
+                }
                 (strokes, raster_strokes, None)
             };
         let mut diagnostics = construction.diagnostics;
@@ -1872,6 +2074,14 @@ impl PocketPlan {
             } else {
                 format!("boundary finish outer loops clockwise={clockwise}, holes opposite; interior raster remains bidirectional")
             });
+        }
+        if let Some(w) = op.wall_passes.filter(|w| w.count > 1) {
+            diagnostics.push(format!(
+                "wall passes: {} at each depth, {} mm apart, after the clearing, which stops {} mm short of the last",
+                w.count,
+                w.stepover_mm,
+                (w.count - 1) as f64 * w.stepover_mm
+            ));
         }
         if simplified_segments < original_segments {
             diagnostics.push(format!("collapsed exact collinear subdivisions: {original_segments} -> {simplified_segments} source segments; original manifest/source retained"));
@@ -1903,6 +2113,8 @@ impl PocketPlan {
             entry_turns: 0,
             entry_navigation_moves: 0,
             exterior_links: None,
+            cleared_links: None,
+            cleared_link_mm: None,
             cleared_entry_descents: 0,
             entry_proofs_unresolved: 0,
             entry_geometry_work: 0,
@@ -1918,6 +2130,8 @@ impl PocketPlan {
             rest_through_generation: None,
             rest_merged_pieces: 0,
             rest_long_links: 0,
+            wall_passes: op.wall_passes.map(|w| w.count).filter(|c| *c > 1),
+            row_runs: None,
             depth_passes: passes,
             target_z_mm: target,
             xy_strokes: strokes.len(),
@@ -1970,6 +2184,7 @@ impl PocketPlan {
             rest_stock_identity: None,
             rest_pending: None,
             exterior_link: None,
+            cleared_link: None,
             entry_helix_end: None,
             operation: op,
             source,
@@ -2012,6 +2227,16 @@ impl PocketPlan {
                     result.radius + result.operation.radial_allowance_mm
                 ));
             }
+        }
+        if result.operation.rows_by_area {
+            if !matches!(mode, GuideMode::Raster(_)) || result.operation.rest_tolerance_mm.is_some()
+            {
+                return Err(format!(
+                    "pocket {}: rows_by_area orders the raster rows of a Pocket; this operation orders its own passes, so leave it out",
+                    result.operation.id
+                ));
+            }
+            result.order_rows_by_area(cancel)?;
         }
         if guide_radius.is_none()
             // A Region plan belongs to a planner that certifies and enters
@@ -2303,7 +2528,11 @@ impl PocketPlan {
                         entry.radius,
                         entry_top,
                         z,
-                        self.operation.boundary_clockwise.unwrap_or(true),
+                        // The helix turns as the walls are cut (#618): unset,
+                        // they climb (outer loops counter-clockwise with a
+                        // clockwise spindle), and so does the helix, its
+                        // stock outside it on the right of its travel.
+                        self.operation.boundary_clockwise.unwrap_or(false),
                         opposite,
                     )?
                     .into_iter()
@@ -2313,14 +2542,41 @@ impl PocketPlan {
             let center = [c[0], c[1], z];
             entry_line(&mut result, bottom, center, MoveKind::Link, feed);
             let root = entries.root(component);
-            let root3 = [root[0], root[1], z];
-            entry_line(&mut result, center, root3, MoveKind::Link, feed);
-            result.extend(
-                entries
-                    .route(root, target, z, cancel)?
-                    .into_iter()
-                    .map(|c| (c, MoveKind::Link, feed)),
-            );
+            let route = entries.route(root, target, z, cancel)?;
+            // A stock-edge entry's route runs along the layer's own guides
+            // from its attachment. When the first pass starts nearer the
+            // entry than that route reaches it (the guides joining the rings
+            // can lie on the far side of the stock), go straight, when the
+            // straight link passes the same source clearance test as the
+            // entry's own link to its attachment (#616). Helical entries keep
+            // the route: their centre is inside the stock.
+            //
+            // Only when that is faster at worst: the straight link at the
+            // entry feed (it may touch stock, so nothing proves it empty)
+            // against the route at best, wholly at the faster of the entry
+            // and cutting feeds (proven-empty links feed at the latter).
+            let mut guided = norm(c, root);
+            for curve in &route {
+                guided += curve.prepare(self.operation.tolerance_mm)?.length_mm();
+            }
+            let entry_feed = feed.ok_or("missing entry feed")?;
+            let fastest = entry_feed.max(self.operation.feed_mm_min);
+            if entry.stock_edge
+                && norm(c, target) / entry_feed < guided / fastest
+                && self.link_geometry_fits_radius(c, target, self.radius)
+            {
+                entry_line(
+                    &mut result,
+                    center,
+                    [target[0], target[1], z],
+                    MoveKind::Link,
+                    feed,
+                );
+            } else {
+                let root3 = [root[0], root[1], z];
+                entry_line(&mut result, center, root3, MoveKind::Link, feed);
+                result.extend(route.into_iter().map(|c| (c, MoveKind::Link, feed)));
+            }
         }
         for (curve, _, _) in &result {
             if cancel.is_cancelled() {
@@ -2919,6 +3175,7 @@ impl PocketPlan {
         if self.operation.rest_tolerance_mm.is_some()
             || self.report.empty_cuts.is_some()
             || self.stock_top.is_some()
+            || self.cleared_link.is_some()
             || self
                 .operation
                 .entry
@@ -2941,6 +3198,7 @@ impl PocketPlan {
             || self.operation.entry.is_some()
             || self.report.empty_cuts.is_some()
             || self.stock_top.is_some()
+            || self.cleared_link.is_some()
         {
             if stock.spec() != &self.stock_spec
                 || stock.generation() == u64::MAX
@@ -3176,6 +3434,15 @@ impl PocketPlan {
                         || self.report.empty_cuts.is_some())
                     && self.link_geometry_fits(a, s.a);
                 let mut link = fit && short;
+                // `rows_by_area`: where the straight stepover link does not
+                // fit (a chord of a curved island's offset), its legs.
+                let legs = (!link
+                    && short
+                    && self.operation.rows_by_area
+                    && self.position[2] == z
+                    && self.position != start)
+                    .then(|| self.stepover_legs(a, s.a))
+                    .flatten();
                 // Automatic: a sufficient feed-only saving. Retracting to the
                 // feed height and plunging back takes at least this long
                 // (above the feed height the tool moves at rapid).
@@ -3226,6 +3493,14 @@ impl PocketPlan {
                 }
                 if link {
                     self.queue_line(self.position, start, MoveKind::Link);
+                } else if let Some(legs) = legs {
+                    let mut from = self.position;
+                    for corner in legs {
+                        let corner = [corner[0], corner[1], z];
+                        self.queue_line(from, corner, MoveKind::Link);
+                        from = corner;
+                    }
+                    self.queue_line(from, start, MoveKind::Link);
                 } else if self.entries.is_some() {
                     let mut moves = self.helical_moves(s.a, z, stock, cancel)?;
                     if let Some(proof) = &mut self.report.empty_cuts {
@@ -3345,6 +3620,44 @@ impl PocketPlan {
             }) {
                 motion.feed_mm_min = Some(feed);
                 *self.report.exterior_links.as_mut().unwrap() += 1;
+            }
+        }
+        if let Some(feed) = self.cleared_link
+            && kind == MoveKind::Link
+            && motion.curve.start()[2] == motion.curve.end()[2]
+            && matches!(
+                motion.curve,
+                Curve::Line { .. }
+                    | Curve::Arc {
+                        plane: crate::motion::Plane::Xy,
+                        ..
+                    }
+            )
+            && motion.feed_mm_min.is_some_and(|previous| feed > previous)
+        {
+            let stock = stock.ok_or("a pocket's link feed needs committed stock")?;
+            // The rate is part of the motion bound to the next stock commit,
+            // so it is proven at the rate the motion carries. Cells this layer
+            // cut keep an upper bound a path error above its depth: material
+            // no thicker than 16 tolerances (at most 0.1 mm) counts as none,
+            // as for engagement_front's links. A proof that runs out of work
+            // proves nothing and the link keeps the cutting feed.
+            let skin = (16. * self.operation.tolerance_mm).min(0.1);
+            let mut probe = motion.clone();
+            probe.feed_mm_min = Some(feed);
+            let mut work = 1usize << 20;
+            if !stock.may_remove_material(
+                &probe,
+                self.radius,
+                skin,
+                self.operation.tolerance_mm,
+                &mut work,
+                cancel,
+            )? {
+                let length = path.length_mm();
+                motion.feed_mm_min = Some(feed);
+                *self.report.cleared_links.as_mut().unwrap() += 1;
+                *self.report.cleared_link_mm.as_mut().unwrap() += length;
             }
         }
         let ramp = self

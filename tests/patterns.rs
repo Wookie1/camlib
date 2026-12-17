@@ -390,6 +390,91 @@ fn scallop_offsets_cover_the_dome_without_gouging() {
     assert!(stock.volume().removed_lower_mm3 > 8.);
 }
 
+/// Cutting length turning clockwise and counter-clockwise about the dome's
+/// axis (8, 8), seen from above: each cut's start-to-end chord against the
+/// axis. A chord nearly through the axis (a step between passes) counts as
+/// neither.
+fn turning_about_the_dome(motions: &[Motion]) -> (f64, f64) {
+    let (mut clockwise, mut counter) = (0., 0.);
+    for motion in motions.iter().filter(|m| m.kind == MoveKind::Cut) {
+        let (a, b) = (motion.curve.start(), motion.curve.end());
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let length = dx.hypot(dy);
+        let (rx, ry) = (a[0] - 8., a[1] - 8.);
+        let r = rx.hypot(ry);
+        if length == 0. || r == 0. {
+            continue;
+        }
+        let sine = (rx * dy - ry * dx) / (r * length);
+        if sine < -0.2 {
+            clockwise += length;
+        } else if sine > 0.2 {
+            counter += length;
+        }
+    }
+    (clockwise, counter)
+}
+
+#[test]
+fn scallop_passes_are_climb_by_default_and_conventional_when_asked() {
+    // The passes work inward round the dome: the stock still to cut is
+    // inside each pass, so climb (it on the cutter's right, clockwise
+    // spindle) runs clockwise and conventional counter-clockwise (#618).
+    // Before, each pass ran whichever way its contour was traced.
+    let m = fixture();
+    let mut op = operation(&m, FinishPattern::Scallop);
+    op.stepover_mm = 0.5;
+    let (climb, _, _) = run(&m, op.clone());
+    let (clockwise, counter) = turning_about_the_dome(&climb);
+    assert!(clockwise > 100. && counter < 0.01 * clockwise, "{clockwise} {counter}");
+    op.cutting_sense = Some(camlib::adaptive::CuttingSense::Climb);
+    let (stated, _, _) = run(&m, op.clone());
+    assert_eq!(turning_about_the_dome(&stated), (clockwise, counter));
+    op.cutting_sense = Some(camlib::adaptive::CuttingSense::Conventional);
+    let (conventional, _, _) = run(&m, op.clone());
+    let (cw, ccw) = turning_about_the_dome(&conventional);
+    assert!(ccw > 100. && cw < 0.01 * ccw, "{cw} {ccw}");
+    // The intrinsic field is turned the same way.
+    op.pattern = FinishPattern::ScallopIntrinsic;
+    op.cutting_sense = None;
+    let (intrinsic, _, _) = run(&m, op);
+    let (cw, ccw) = turning_about_the_dome(&intrinsic);
+    assert!(cw > 100. && ccw < 0.01 * cw, "{cw} {ccw}");
+}
+
+#[test]
+fn cutting_sense_is_refused_on_patterns_that_set_their_own_direction() {
+    let m = fixture();
+    for pattern in [
+        FinishPattern::Raster,
+        FinishPattern::Spiral {
+            center_mm: [8., 8.],
+            inner_radius_mm: 0.,
+            outer_radius_mm: None,
+            outward: false,
+            clockwise: false,
+        },
+    ] {
+        let mut op = operation(&m, pattern);
+        op.cutting_sense = Some(camlib::adaptive::CuttingSense::Climb);
+        let cancel = AtomicBool::new(false);
+        let error = ParallelPlan::prepare(
+            op,
+            &m.tools[0],
+            m.stock.height().unwrap(),
+            m.initial_position_mm,
+            1,
+            &cancel,
+        )
+        .err()
+        .expect("refused");
+        assert!(
+            error.contains("cutting_sense applies to the scallop pattern only"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn rest_finishing_cuts_only_where_the_stock_still_stands_above_the_target() {
     // First finish only the shallow cap of the dome (contact angle up to
@@ -451,4 +536,136 @@ fn rest_finishing_cuts_only_where_the_stock_still_stands_above_the_target() {
     .err()
     .unwrap();
     assert!(error.contains("rest finishing needs the stock"), "{error}");
+}
+
+/// A dish in the fixture's 16 x 16 x 8 stock: its flat rim is the stock top (Z8) all round a pocket whose walls slope
+/// from the 8 mm opening at Z8 to a 4 mm floor at Z4. Facets counter-clockwise seen from above.
+fn dish() -> camlib::surface::SurfaceMesh {
+    let quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| [[a, b, c], [a, c, d]];
+    let outer = [[0., 0., 8.], [16., 0., 8.], [16., 16., 8.], [0., 16., 8.]];
+    let top = [[4., 4., 8.], [12., 4., 8.], [12., 12., 8.], [4., 12., 8.]];
+    let floor = [[6., 6., 4.], [10., 6., 4.], [10., 10., 4.], [6., 10., 4.]];
+    let mut triangles = Vec::new();
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        triangles.extend(quad(outer[i], outer[j], top[j], top[i]));
+        triangles.extend(quad(top[i], top[j], floor[j], floor[i]));
+    }
+    triangles.extend(quad(floor[0], floor[1], floor[2], floor[3]));
+    camlib::surface::SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        triangles: std::sync::Arc::new(triangles),
+        surface_error_mm: 0.,
+        source: serde_json::json!({"model": "dish", "revision": "1"}),
+    }
+}
+
+/// Run a finishing plan on fresh stock of the given top; the motions, the report and the stock it leaves.
+fn run_on_block(m: &StreamManifest, op: ParallelOperation, top: f64) -> (Vec<Motion>, serde_json::Value, Stock) {
+    let cancel = AtomicBool::new(false);
+    let mut spec = m.stock.height().unwrap().clone();
+    spec.max_mm[2] = top;
+    let mut stock = Stock::new(spec).unwrap();
+    let mut plan = ParallelPlan::prepare(op, &m.tools[0], stock.spec(), m.initial_position_mm, 1, &cancel).unwrap();
+    let tool = m.tools[0].prepare().unwrap();
+    let mut motions = vec![];
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+        let d = stock.preview_sweep(&tool, &motion, 1., m.sweep, &cancel).unwrap();
+        stock.apply_delta(&d).unwrap();
+        motions.push(motion);
+    }
+    plan.finish_report(&cancel).unwrap();
+    (motions, serde_json::to_value(plan.report()).unwrap(), stock)
+}
+
+fn fed_mm(motions: &[Motion]) -> f64 {
+    motions.iter().filter(|m| m.kind == MoveKind::Cut).map(|m| {
+        let (a, b) = (m.curve.start(), m.curve.end());
+        ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt()
+    }).sum()
+}
+
+/// #613: parallel finishing a dish whose rim is the stock top, leaving 0.3 mm: the ball runs 0.3 mm above the stock
+/// over the rim, so those stretches are left out. Independently of the planner's proof, the stock left is the same,
+/// cell for cell, as with every pass kept: nothing left out removed material. With a 0.05 mm skin above the finished
+/// height every move is kept.
+#[test]
+fn passes_over_a_rim_that_is_the_stock_top_are_left_out_and_cut_nothing() {
+    let m = fixture();
+    let mut op = operation(&m, FinishPattern::Raster);
+    op.surface = dish();
+    op.stock_to_leave_mm = 0.3;
+    let (omitted, report, left) = run_on_block(&m, op.clone(), 8.);
+    let (kept, kept_report, kept_left) = run_on_block(&m, ParallelOperation { omit_empty_cuts: Some(false), ..op.clone() }, 8.);
+    assert!(kept_report.get("empty_cut_mm").is_none(), "{kept_report}");
+    let air = report["empty_cut_mm"].as_f64().unwrap();
+    // The rim is three quarters of the stock in plan. The rows are longer over the pocket's sloped walls, and their
+    // ends run a cutter radius past the stock, where no facet proves anything, so a little less of their length.
+    assert!(air > 0.4 * fed_mm(&kept), "{air} of {}", fed_mm(&kept));
+    assert!(fed_mm(&omitted) < 0.6 * fed_mm(&kept), "{} vs {}", fed_mm(&omitted), fed_mm(&kept));
+    // Material a left-out stretch removed would stand higher without it: the cells' upper bounds (the most material
+    // that may remain) agree within the path's own error. The lower bounds (how deep a sweep may have cut) are the
+    // sweeps' conservative envelopes, and a run that now starts at the rim's edge is lifted onto the slope beside it in
+    // other chords, so they may differ within the same error.
+    assert_eq!(left.cells().len(), kept_left.cells().len());
+    let band = op.path_error_mm + op.safety_margin_mm;
+    let (mut upper, mut lower) = (0f64, 0f64);
+    for (a, b) in left.cells().iter().zip(kept_left.cells()) {
+        upper = upper.max((a.upper_mm - b.upper_mm).abs());
+        lower = lower.max((a.lower_mm - b.lower_mm).abs());
+    }
+    eprintln!("stock bounds with and without the left-out stretches: upper differ by at most {upper}, lower by {lower}");
+    assert!(upper <= band, "upper bounds differ by {upper} (lower by {lower}), more than {band}");
+    // A 0.05 mm skin above the finished rim (Z8.3): the ball cuts it, so nothing is left out.
+    let (skin, skin_report, _) = run_on_block(&m, op.clone(), 8.35);
+    let (skin_kept, _, _) = run_on_block(&m, ParallelOperation { omit_empty_cuts: Some(false), ..op }, 8.35);
+    assert!(skin_report.get("empty_cut_mm").is_none(), "{skin_report}");
+    assert_eq!(skin.len(), skin_kept.len());
+}
+
+/// #626: a spiral is one pass of short chords, much shorter than the cutter radius. Over the dish's rim (the stock top,
+/// leaving 0.3 mm) its outer turns run above the stock, and those stretches are left out although no single chord is
+/// as long as the shortest stretch worth a retract. The stock left is the same as with every pass kept.
+#[test]
+fn spiral_turns_over_a_rim_that_is_the_stock_top_are_left_out() {
+    let m = fixture();
+    let mut op = operation(
+        &m,
+        FinishPattern::Spiral {
+            center_mm: [8., 8.],
+            inner_radius_mm: 0.,
+            outer_radius_mm: None,
+            outward: false,
+            clockwise: false,
+        },
+    );
+    op.surface = dish();
+    op.stock_to_leave_mm = 0.3;
+    let (omitted, report, left) = run_on_block(&m, op.clone(), 8.);
+    let (kept, kept_report, kept_left) = run_on_block(&m, ParallelOperation { omit_empty_cuts: Some(false), ..op.clone() }, 8.);
+    assert!(kept_report.get("empty_cut_mm").is_none(), "{kept_report}");
+    let longest = kept
+        .iter()
+        .filter(|m| m.kind == MoveKind::Cut)
+        .map(|m| {
+            let (a, b) = (m.curve.start(), m.curve.end());
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .fold(0., f64::max);
+    // The fixture's ball has radius 2, the shortest air stretch left out.
+    assert!(longest < 2., "longest spiral chord {longest} mm");
+    let air = report["empty_cut_mm"].as_f64().unwrap_or(0.);
+    // The rim is three quarters of the stock in plan; the spiral's outermost turns also reach past the stock.
+    assert!(air > 0.4 * fed_mm(&kept), "{air} of {}", fed_mm(&kept));
+    assert!(fed_mm(&omitted) < 0.6 * fed_mm(&kept), "{} vs {}", fed_mm(&omitted), fed_mm(&kept));
+    assert_eq!(left.cells().len(), kept_left.cells().len());
+    let band = op.path_error_mm + op.safety_margin_mm;
+    let upper = left
+        .cells()
+        .iter()
+        .zip(kept_left.cells())
+        .map(|(a, b)| (a.upper_mm - b.upper_mm).abs())
+        .fold(0., f64::max);
+    assert!(upper <= band, "upper bounds differ by {upper}, more than {band}");
 }

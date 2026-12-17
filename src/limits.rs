@@ -94,6 +94,9 @@ pub(crate) struct PreparedLimits {
     contain: Option<PreparedRegion>,
     avoid: Vec<(PreparedRegion, f64)>,
     radius: f64,
+    /// The radius the containment holds in: the cutter's, or 0 for the tool
+    /// centre (#618, `centred`). Avoid areas always use `radius`.
+    contain_radius: f64,
     tolerance: f64,
 }
 /// Smallest sample spacing when proving a move inside the limits.
@@ -117,8 +120,16 @@ impl PreparedLimits {
                 .map(|a| Ok((a.region.prepare(options)?, a.top_z_mm)))
                 .collect::<Result<_, String>>()?,
             radius,
+            contain_radius: radius,
             tolerance: tolerance_mm,
         })
+    }
+    /// As `new`, with the containment holding in the tool centre (#618):
+    /// the cutter may reach past its boundary by its radius.
+    pub(crate) fn centred(limits: &Limits, radius: f64, tolerance_mm: f64) -> Result<Self, String> {
+        let mut prepared = Self::new(limits, radius, tolerance_mm)?;
+        prepared.contain_radius = 0.;
+        Ok(prepared)
     }
     /// Signed margin of the cutter disk at `xy` with its tip at (or reaching
     /// down to) `tip_z`: positive when allowed by at least that much. The
@@ -128,7 +139,7 @@ impl PreparedLimits {
         if let Some(contain) = self.contain.as_ref().filter(|_| cutting) {
             let q = contain.query(xy)?;
             let signed = q.signed_clearance_mm.unwrap_or(f64::NEG_INFINITY);
-            margin = margin.min(signed - self.radius - q.uncertainty_mm - self.tolerance);
+            margin = margin.min(signed - self.contain_radius - q.uncertainty_mm - self.tolerance);
         }
         for (area, top) in &self.avoid {
             if tip_z >= *top {
@@ -140,6 +151,45 @@ impl PreparedLimits {
             margin = margin.min(-signed - self.radius - q.uncertainty_mm - self.tolerance);
         }
         Ok(margin)
+    }
+    /// The avoid areas' signed margin for the cutter disk at `xy` with its
+    /// tip at `tip_z`, as `margin` takes it, without the containment.
+    pub(crate) fn avoid_margin(&self, xy: Point, tip_z: f64) -> Result<f64, String> {
+        let mut margin = f64::INFINITY;
+        for (area, top) in &self.avoid {
+            if tip_z >= *top {
+                continue;
+            }
+            let q = area.query(xy)?;
+            let signed = q.signed_clearance_mm.unwrap_or(f64::INFINITY);
+            margin = margin.min(-signed - self.radius - q.uncertainty_mm - self.tolerance);
+        }
+        Ok(margin)
+    }
+    /// The containment's signed margin for the point `xy` itself (no cutter
+    /// radius): positive when it is inside by at least that much. Infinite
+    /// without a containment.
+    pub(crate) fn contain_point_margin(&self, xy: Point) -> Result<f64, String> {
+        let Some(contain) = &self.contain else {
+            return Ok(f64::INFINITY);
+        };
+        let q = contain.query(xy)?;
+        let signed = q.signed_clearance_mm.unwrap_or(f64::NEG_INFINITY);
+        Ok(signed - q.uncertainty_mm - self.tolerance)
+    }
+    pub(crate) fn has_containment(&self) -> bool {
+        self.contain.is_some()
+    }
+    /// The containment's XY box (`[x0, y0, x1, y1]`), grown by what its
+    /// boundary is known to: no point `margin` or `contain_point_margin`
+    /// calls inside lies outside it.
+    pub(crate) fn contain_bounds(&self) -> Option<[f64; 4]> {
+        let contain = self.contain.as_ref()?;
+        let summary = contain.summary();
+        let grow = summary.boundary_error_mm + summary.numerical_guard_mm + self.tolerance;
+        contain
+            .bounds()
+            .map(|[x0, y0, x1, y1]| [x0 - grow, y0 - grow, x1 + grow, y1 + grow])
     }
     pub(crate) fn allows(&self, xy: Point, tip_z: f64) -> Result<bool, String> {
         Ok(self.margin(xy, tip_z, true)? >= 0.)

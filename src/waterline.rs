@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 mod fiber;
 mod support;
+mod window;
 type Vertex = [u32; 2];
 type GridEdge = [Vertex; 2];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +55,11 @@ pub struct LevelReport {
     pub loops: usize,
     pub removed_vertices: usize,
     pub max_normal_excess_mm: f64,
+    /// How many times the grid was moved before the level was proven on
+    /// coarse cells (`prepare_contours_with`, #46): the contour crossed a
+    /// cell's edge at its corner on the grids before. Skipped when 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub grid_moves: usize,
     pub work: SurfaceWork,
 }
 pub struct WaterlineContours {
@@ -384,6 +390,47 @@ pub fn prepare_contours_with(
     workers: usize,
     cancel: &impl CancelSignal,
 ) -> Result<WaterlineContours, String> {
+    // A contour that crosses a cell's edge at the cell's corner cannot be
+    // proven in that cell, nor in any cell it is halved into: the corner is
+    // theirs too. Halving then runs down to the finest grid, some hundred
+    // thousand cells where a few thousand do (#46: 4 levels of 50 on a cone
+    // set on the grid's centre took two thirds of the planning). Such a
+    // level is contoured on a grid moved by an irrational part of a fiber
+    // cell instead: the contour is the same level set, proven on other
+    // cells. Only where the moved grids meet a corner too is it halved, as
+    // before.
+    for (k, part) in GRID_MOVES.iter().enumerate() {
+        let mut moved = o;
+        moved.xy_min_mm[0] -= part[0] * FIBER_CELL_MM;
+        moved.xy_min_mm[1] -= part[1] * FIBER_CELL_MM;
+        let last = k + 1 == GRID_MOVES.len();
+        if let Some(mut contours) = contours_on_grid(surface, moved, workers, !last, cancel)? {
+            contours.report.grid_moves = k;
+            return Ok(contours);
+        }
+    }
+    unreachable!("the last grid is halved to its finest cells")
+}
+
+/// How far the grid's low corner is moved, in fiber cells, for each try of
+/// `prepare_contours_with`: not at all, then by parts of the golden ratio
+/// (no two of the grids share a line).
+const GRID_MOVES: [[f64; 2]; 3] = [
+    [0., 0.],
+    [0.381_966_011_250_105, 0.276_393_202_250_021],
+    [0.723_606_797_749_979, 0.618_033_988_749_895],
+];
+
+/// `prepare_contours_with` on the grid `o` gives. `or_move`: return None,
+/// for the caller to move the grid, where the coarse cells cannot be proven
+/// because the contour passes through a cell corner.
+fn contours_on_grid(
+    surface: &PreparedSurface,
+    o: ContourOptions,
+    workers: usize,
+    or_move: bool,
+    cancel: &impl CancelSignal,
+) -> Result<Option<WaterlineContours>, String> {
     cancelled(cancel)?;
     let guard = 16. * o.tolerance_mm;
     if [
@@ -416,7 +463,7 @@ pub fn prepare_contours_with(
         cancel,
     )?;
     if o.method == ContourMethod::Support {
-        return support::prepare(surface, o, cancel);
+        return support::prepare(surface, o, cancel).map(Some);
     }
     let (span, depth) = quad_grid(&o);
     if depth > 24 {
@@ -442,6 +489,7 @@ pub fn prepare_contours_with(
         protected: o.protected_radius_mm,
         error: o.normal_error_mm,
         tolerance: o.tolerance_mm,
+        at_corner: std::sync::atomic::AtomicBool::new(false),
     };
     // A cell is skipped only when it is clear of the fiber level (half the
     // contour error beyond the inflated radius), which the fiber contours
@@ -605,12 +653,17 @@ pub fn prepare_contours_with(
                     loops: 0,
                     removed_vertices: 0,
                     max_normal_excess_mm: solved.excess,
+                    grid_moves: 0,
                     work: scan,
                 };
-                return finish_contours(surface, solved.loops, o, report, cancel);
+                return finish_contours(surface, solved.loops, o, report, cancel).map(Some);
             }
             Err(fiber::Refine::Fatal(e)) => return Err(e),
-            Err(fiber::Refine::Cell) => {}
+            Err(fiber::Refine::Cell) => {
+                if or_move && fiber.at_corner.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(None);
+                }
+            }
         }
         // The attempt's work counts, whether or not it was proven.
         scan = sum(scan, attempt);
@@ -680,9 +733,10 @@ pub fn prepare_contours_with(
         loops: 0,
         removed_vertices: 0,
         max_normal_excess_mm: max_excess,
+        grid_moves: 0,
         work: scan,
     };
-    finish_contours(surface, loops, o, report, cancel)
+    finish_contours(surface, loops, o, report, cancel).map(Some)
 }
 fn finish_contours(
     surface: &PreparedSurface,
@@ -746,10 +800,23 @@ pub struct WaterlineOperation<G = SurfaceMesh> {
     pub top_z_mm: f64,
     pub bottom_z_mm: f64,
     pub stepdown_mm: f64,
+    /// The scallop height to leave on vertical walls, in place of
+    /// `stepdown_mm` (#618): the stepdown is the spacing that leaves it
+    /// (`finishing::scallop_spacing`). Ball and bull-nose end mills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scallop_height_mm: Option<f64>,
     pub clearance_z_mm: f64,
     pub contour_error_mm: f64,
     pub safety_margin_mm: f64,
+    /// Stock to leave on walls (radial) and, unless
+    /// `axial_stock_to_leave_mm` is given, on floors too.
     pub stock_to_leave_mm: f64,
+    /// Stock to leave on floors (axial), when it differs from the walls'
+    /// (#639). A level at tip height z traces the contour of the part
+    /// offset by the radial stock at z less (axial − radial): a wall keeps
+    /// the radial stock, a floor or a shallow slope the axial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axial_stock_to_leave_mm: Option<f64>,
     pub reverse: bool,
     pub simplify: bool,
     pub tolerance_mm: f64,
@@ -781,6 +848,12 @@ pub struct WaterlineOperation<G = SurfaceMesh> {
     /// Containment and avoid areas (clamps, fixtures, features to leave alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::limits::Limits>,
+    /// What the containment holds in (#618): the whole cutter (the default)
+    /// or the tool centre, for every cutting move (contours, ramps, leads).
+    /// The contact point is Parallel's only. Avoid areas keep the whole
+    /// cutter out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contain_by: Option<crate::finishing::ContainBy>,
     /// Descend continuously along each level's contour from the level above
     /// (the lowest level is then cut once more flat). Ball end mills: every
     /// level of an island is already reached by a ramp along its own contour
@@ -796,6 +869,12 @@ pub struct WaterlineOperation<G = SurfaceMesh> {
     /// (kind "ramp"). None: 3 degrees at the declared plunge feed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<crate::entry::PocketEntry>,
+    /// Leave out each level's contours that lie wholly outside the original
+    /// stock by more than the cutter radius: a wall that is the stock's own
+    /// face, where the contour finishes nothing (#613). None or true: left
+    /// out (reported as `outside_stock_loops`); false: every contour kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omit_empty_cuts: Option<bool>,
 }
 impl<G> WaterlineOperation<G> {
     pub(crate) fn map_geometry<H, E>(
@@ -805,7 +884,9 @@ impl<G> WaterlineOperation<G> {
         Ok(WaterlineOperation {
             ramp: self.ramp,
             entry: self.entry,
+            omit_empty_cuts: self.omit_empty_cuts,
             limits: self.limits,
+            contain_by: self.contain_by,
             contour_method: self.contour_method,
             id: self.id,
             tool: self.tool,
@@ -814,10 +895,12 @@ impl<G> WaterlineOperation<G> {
             top_z_mm: self.top_z_mm,
             bottom_z_mm: self.bottom_z_mm,
             stepdown_mm: self.stepdown_mm,
+            scallop_height_mm: self.scallop_height_mm,
             clearance_z_mm: self.clearance_z_mm,
             contour_error_mm: self.contour_error_mm,
             safety_margin_mm: self.safety_margin_mm,
             stock_to_leave_mm: self.stock_to_leave_mm,
+            axial_stock_to_leave_mm: self.axial_stock_to_leave_mm,
             reverse: self.reverse,
             simplify: self.simplify,
             tolerance_mm: self.tolerance_mm,
@@ -862,6 +945,16 @@ impl WaterlineOperation {
         }
     }
 }
+/// The part of the surface a contained waterline's levels are contoured on
+/// (#669, `waterline/window.rs`): the containment's box grown by more than
+/// the ball's inflated radius and the contour error, and the facets of the
+/// surface cut to it out of the surface's own.
+#[derive(Clone, Debug, Serialize)]
+pub struct ContourWindow {
+    pub xy_mm: [f64; 4],
+    pub facets: usize,
+    pub surface_facets: usize,
+}
 #[derive(Serialize)]
 pub struct WaterlineReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -874,10 +967,27 @@ pub struct WaterlineReport {
     pub levels: usize,
     pub levels_completed: usize,
     pub empty_levels: usize,
+    /// The wall scallop height asked for, and the stepdown it set (#618).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scallop_height_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scallop_stepdown_mm: Option<f64>,
+    /// Contours left out because they lie wholly outside the original stock
+    /// by more than the cutter radius (`omit_empty_cuts`, #613). Absent when
+    /// none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub outside_stock_loops: usize,
     /// Ball end mills: in-between levels on shallow slopes (#46) that cut
     /// something. Skipped when none did.
     #[serde(skip_serializing_if = "is_zero")]
     pub scallop_levels: usize,
+    /// Flat and bull-nose end mills (#46): levels grown by half of
+    /// `contour_error_mm` with their runs of short strokes joined within
+    /// the other half, where that at least halved the level's strokes (a
+    /// curved wall's faceted shadow). The path there is within the contour
+    /// error outside the exact one. Skipped when none was.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub joined_levels: usize,
     /// Ball end mills (#552): main levels added (or a bottom level raised)
     /// at the foot of the walls standing on an upward flat face, the ball
     /// on the face by the contours' clearance plus `contour_error_mm`.
@@ -967,6 +1077,9 @@ pub struct WaterlineReport {
     pub safety_margin_mm: f64,
     pub surface_error_mm: f64,
     pub stock_to_leave_mm: f64,
+    /// The floor (axial) stock left, when it differs from the walls' (#639).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axial_stock_to_leave_mm: Option<f64>,
     pub work: SurfaceWork,
     pub level_reports: Vec<LevelReport>,
     pub contour_proof: &'static str,
@@ -987,6 +1100,10 @@ pub struct WaterlineReport {
     /// over them), one entry per gap, with the levels it was found at. The
     /// toolpath is unchanged; this says what it leaves. Empty when none.
     pub unreached_material: Vec<WaterlineUnreached>,
+    /// A ball end mill under a containment (#669): the levels are contoured
+    /// on the surface cut to this window, not on all of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contour_window: Option<ContourWindow>,
 }
 /// A gap of the part a flat or bull-nose Waterline cannot enter (#568).
 #[derive(Debug, Serialize)]
@@ -1014,12 +1131,25 @@ pub struct WaterlinePlan {
     /// shadow; the corner radius (grown by the offset) of a bull nose.
     flat_target: Option<PreparedRoughingTarget>,
     flat_corner: f64,
+    /// The flat levels' shadows, each built on the last (#46).
+    flat_shadows: crate::roughing::ShadowCache,
     op: WaterlineOperation,
     spec: StockSpec,
     surface: PreparedSurface,
+    /// The surface cut to a containment's window, for the levels' contours
+    /// only (#669); everything else is proven on `surface`.
+    contour_surface: Option<PreparedSurface>,
     radius: f64,
     inflated: f64,
     protected: f64,
+    /// Ball end mills: axial less radial stock to leave (#639). A level at
+    /// tip height z is the contour of the radial offset part at z - shift,
+    /// and every part-clearance proof runs there (`part_center`): the cut
+    /// is that proven path translated by `shift`. A centre moved by d is at
+    /// most d nearer the part, so lowered it still keeps the axial stock.
+    /// 0 for flat and bull-nose cutters (their tip's lift is the axial
+    /// stock).
+    shift: f64,
     initial: Vec3,
     position: Vec3,
     next_id: u64,
@@ -1377,6 +1507,21 @@ fn nearest_on_loop(edges: &[Stroke], p: [f64; 2]) -> (f64, [f64; 2]) {
         acc += l;
     }
     (best.1, best.2)
+}
+/// The height after `i` of the `laps` equal shares a ramp of several laps
+/// descends from `from` to `to`: exactly `from` before the first and exactly
+/// `to` after the last. (`from - laps * step` can be a rounding off `to`:
+/// 37 laps from -1 to -3.4 end at -3.4000000000000004. The level's own lap
+/// then started 4e-16 mm from where the ramp ended, and the run was refused
+/// as a break in the motion.)
+fn lap_height(from: f64, to: f64, i: usize, laps: usize) -> f64 {
+    if i == 0 {
+        from
+    } else if i >= laps {
+        to
+    } else {
+        from - i as f64 * ((from - to) / laps as f64)
+    }
 }
 /// A ramp along a loop from its start, `length` long, descending linearly
 /// from `from` to `to` (#46); it ends exactly at `to`.
@@ -1743,7 +1888,7 @@ impl WaterlinePlan {
     /// `per_move_depth`: the depth below the stock top is checked on every
     /// feed move against the committed stock (`move_depth`), not here.
     fn prepare_depth(
-        op: WaterlineOperation,
+        mut op: WaterlineOperation,
         tool: &ToolAssembly,
         spec: &StockSpec,
         initial: Vec3,
@@ -1757,9 +1902,34 @@ impl WaterlinePlan {
         let cutter = prepared.cutter().definition();
         let radius = cutter.diameter_mm / 2.;
         let guard = 16. * op.tolerance_mm;
+        // Scallop height on the walls in place of a stepdown (#618).
+        let scallop = match op.scallop_height_mm {
+            None => None,
+            Some(h) => {
+                if op.stepdown_mm != 0. {
+                    return Err(format!(
+                        "waterline: give scallop_height_mm or stepdown_mm, not both (stepdown_mm {}, scallop_height_mm {h})",
+                        op.stepdown_mm
+                    ));
+                }
+                let spacing =
+                    crate::finishing::scallop_spacing("waterline", &cutter.shape, radius, h)?;
+                op.stepdown_mm = spacing;
+                Some((h, spacing))
+            }
+        };
         let inflated =
             radius + op.stock_to_leave_mm + op.surface.surface_error_mm + op.safety_margin_mm;
         let protected = inflated - op.safety_margin_mm + guard;
+        // Floors keep the axial stock (#639): how much more (or less) than
+        // the walls'.
+        let axial = op.axial_stock_to_leave_mm.unwrap_or(op.stock_to_leave_mm);
+        let axial_raise = (axial - op.stock_to_leave_mm).max(0.);
+        let shift = if matches!(cutter.shape, CutterShape::Ball) {
+            axial - op.stock_to_leave_mm
+        } else {
+            0.
+        };
         let values = [
             op.floor_z_mm,
             op.top_z_mm,
@@ -1769,6 +1939,7 @@ impl WaterlinePlan {
             op.contour_error_mm,
             op.safety_margin_mm,
             op.stock_to_leave_mm,
+            axial,
             op.tolerance_mm,
             op.feed_mm_min,
             op.plunge_mm_min,
@@ -1782,11 +1953,28 @@ impl WaterlinePlan {
             .any(|p| (0..2).any(|k| p[k] < spec.min_mm[k] || p[k] > spec.max_mm[k]));
         let limits =
             crate::finishing::slope_limits("waterline", op.slope_from_deg, op.slope_to_deg)?;
+        // What the containment holds in (#618).
+        let centred = match op.contain_by.unwrap_or_default() {
+            crate::finishing::ContainBy::Cutter => false,
+            crate::finishing::ContainBy::Center => true,
+            crate::finishing::ContainBy::Contact => {
+                return Err("waterline: contain_by contact is Parallel's (and its patterns'); a waterline contour holds in the whole cutter or the tool centre (contain_by center)".into());
+            }
+        };
+        if centred && !op.limits.as_ref().is_some_and(|l| l.contain.is_some()) {
+            return Err("waterline: contain_by center says what a containment holds in, but this operation has none: give limits with contain=, or leave contain_by out".into());
+        }
         let region_limits = op
             .limits
             .as_ref()
             .filter(|l| !l.is_empty())
-            .map(|l| crate::limits::PreparedLimits::new(l, radius, op.tolerance_mm))
+            .map(|l| {
+                if centred {
+                    crate::limits::PreparedLimits::centred(l, radius, op.tolerance_mm)
+                } else {
+                    crate::limits::PreparedLimits::new(l, radius, op.tolerance_mm)
+                }
+            })
             .transpose()?;
         let ramp_entry = match &op.entry {
             // No declared entry: ramp at 3 degrees at the declared plunge feed (#46);
@@ -1863,10 +2051,13 @@ impl WaterlinePlan {
                     ),
                 ),
                 (
-                    (0. ..=radius).contains(&op.stock_to_leave_mm),
+                    (0. ..=radius).contains(&op.stock_to_leave_mm)
+                        && op
+                            .axial_stock_to_leave_mm
+                            .is_none_or(|a| (0. ..=radius).contains(&a)),
                     format!(
-                        "stock_to_leave_mm {} must be between 0 and the cutter radius {radius}",
-                        op.stock_to_leave_mm
+                        "stock_to_leave_mm {} and axial_stock_to_leave_mm {:?} must be between 0 and the cutter radius {radius}",
+                        op.stock_to_leave_mm, op.axial_stock_to_leave_mm
                     ),
                 ),
                 (
@@ -1890,7 +2081,8 @@ impl WaterlinePlan {
                 ),
                 (
                     op.top_z_mm < op.clearance_z_mm - guard
-                        && op.clearance_z_mm > spec.max_mm[2] + inflated - radius + guard
+                        && op.clearance_z_mm
+                            > spec.max_mm[2] + inflated - radius + axial_raise + guard
                         && op.clearance_z_mm.abs() <= 1e6,
                     format!(
                         "clearance_z_mm {} must be above top_z_mm {} and the stock top {} (plus stock to leave and margin)",
@@ -2005,7 +2197,8 @@ impl WaterlinePlan {
                 .map(|p| p[2])
                 .fold(f64::NEG_INFINITY, f64::max);
             for h in flat_heights(&op.surface.triangles, guard) {
-                let foot = h + lift;
+                // On the face the ball stands the axial stock above it.
+                let foot = h + lift + shift;
                 let last = main_z.len() - 1;
                 if foot > op.top_z_mm || foot < main_z[last] - guard || highest <= foot {
                     continue;
@@ -2164,6 +2357,30 @@ impl WaterlinePlan {
             (None, None)
         };
         let surface = op.surface.prepare(op.floor_z_mm, op.tolerance_mm, cancel)?;
+        // A ball end mill under a containment contours its levels on the
+        // surface cut to the containment's box, grown by more than anything
+        // a contour point inside the box is decided by: the inflated radius,
+        // the contour error and a fiber cell (#669, `window.rs`).
+        let contour_window = match (
+            &cutter.shape,
+            region_limits.as_ref().and_then(|l| l.contain_bounds()),
+        ) {
+            (CutterShape::Ball, Some([x0, y0, x1, y1])) => {
+                let grow = inflated
+                    + op.contour_error_mm
+                    + op.safety_margin_mm
+                    + FIBER_CELL_MM
+                    + 64. * op.tolerance_mm;
+                let xy_mm = [x0 - grow, y0 - grow, x1 + grow, y1 + grow];
+                window::cut(&op.surface, xy_mm, op.floor_z_mm, op.tolerance_mm)
+                    .map(|mesh| (xy_mm, mesh))
+            }
+            _ => None,
+        };
+        let contour_surface = contour_window
+            .as_ref()
+            .map(|(_, mesh)| mesh.prepare(op.floor_z_mm, op.tolerance_mm, cancel))
+            .transpose()?;
         let flat_target = matches!(cutter.shape, CutterShape::Flat | CutterShape::Bull { .. })
             .then(|| PreparedRoughingTarget::prepare(op.surface.clone(), op.tolerance_mm, cancel))
             .transpose()?;
@@ -2189,7 +2406,11 @@ impl WaterlinePlan {
             levels,
             levels_completed: 0,
             empty_levels: 0,
+            scallop_height_mm: scallop.map(|(h, _)| h),
+            scallop_stepdown_mm: scallop.map(|(_, s)| s),
+            outside_stock_loops: 0,
             scallop_levels: 0,
+            joined_levels: 0,
             foot_levels,
             scallop_mm,
             scallop_from_deg,
@@ -2212,6 +2433,9 @@ impl WaterlinePlan {
             safety_margin_mm: op.safety_margin_mm,
             surface_error_mm: op.surface.surface_error_mm,
             stock_to_leave_mm: op.stock_to_leave_mm,
+            axial_stock_to_leave_mm: op
+                .axial_stock_to_leave_mm
+                .filter(|a| *a != op.stock_to_leave_mm),
             work: SurfaceWork::default(),
             level_reports: vec![],
             contour_proof: match op.contour_method {
@@ -2226,14 +2450,21 @@ impl WaterlinePlan {
             reach_proof: None,
             shadow_error_mm: None,
             unreached_material: vec![],
+            contour_window: contour_window.as_ref().map(|(xy_mm, mesh)| ContourWindow {
+                xy_mm: *xy_mm,
+                facets: mesh.triangles.len(),
+                surface_facets: op.surface.triangles.len(),
+            }),
         };
         Ok(Self {
             op,
             spec: spec.clone(),
             surface,
+            contour_surface,
             radius,
             inflated,
             protected,
+            shift,
             initial,
             position: initial,
             next_id: first_id,
@@ -2252,14 +2483,20 @@ impl WaterlinePlan {
             region_limits,
             flat_target,
             flat_corner,
+            flat_shadows: Default::default(),
             ramp_entry,
             emission: None,
         })
     }
+    /// The ball centre a tip at `z` is proven at against the part: the
+    /// radial-offset part's contour at `z - shift` (#639).
+    fn part_center(&self, z: f64) -> f64 {
+        z + self.radius - self.shift
+    }
     fn contour_options(&self, z: f64) -> ContourOptions {
         ContourOptions {
             method: self.op.contour_method,
-            center_z_mm: z + self.radius,
+            center_z_mm: self.part_center(z),
             radius_mm: self.inflated,
             protected_radius_mm: self.protected,
             normal_error_mm: self.op.contour_error_mm,
@@ -2295,7 +2532,7 @@ impl WaterlinePlan {
                 (slot.z, self.contour_options(slot.z))
             })
             .collect();
-        let surface = &self.surface;
+        let surface = self.contour_surface.as_ref().unwrap_or(&self.surface);
         let values = crate::roughing::parallel::ordered(
             jobs.len(),
             workers,
@@ -2464,16 +2701,29 @@ impl WaterlinePlan {
             }
             if let Some(target) = &self.flat_target {
                 let z = self.schedule[self.slot].z;
-                let (mut loops, error, gaps) = flat_level_loops(
+                let (mut loops, error, gaps, joined_level) = flat_level_loops(
                     target,
                     z,
                     self.inflated,
                     self.flat_corner,
-                    self.op.stock_to_leave_mm + self.op.safety_margin_mm,
+                    // The tip's lift is the axial stock (#639); the radius
+                    // and corner grow by the radial.
+                    self.op
+                        .axial_stock_to_leave_mm
+                        .unwrap_or(self.op.stock_to_leave_mm)
+                        + self.op.safety_margin_mm,
                     self.op.tolerance_mm,
+                    self.op.contour_error_mm,
+                    &mut self.flat_shadows,
                     cancel,
                 )?;
+                self.report.joined_levels += usize::from(joined_level);
                 self.add_gaps(z, gaps);
+                let before = loops.len();
+                loops.retain(|ring| {
+                    !self.outside_stock(ring.iter().map(|s| (s.a, s.b, s.arc)), None)
+                });
+                self.report.outside_stock_loops += before - loops.len();
                 self.report.shadow_error_mm =
                     Some(self.report.shadow_error_mm.unwrap_or(0.).max(error));
                 // Region boundaries run counter-clockwise outside and
@@ -2503,17 +2753,62 @@ impl WaterlinePlan {
                 profile.ramp_from = ramp_from;
                 profile.lift_split = self.lift_split.clone();
                 if let Some(limits) = self.op.limits.as_ref().filter(|l| !l.is_empty()) {
-                    profile.limits = Some(crate::limits::PreparedLimits::new(
-                        limits,
-                        self.radius,
-                        self.op.tolerance_mm,
-                    )?);
+                    // The containment holds in the tool centre with
+                    // contain_by center (#618), as on the ball's contours.
+                    profile.limits = Some(
+                        if self.op.contain_by == Some(crate::finishing::ContainBy::Center) {
+                            crate::limits::PreparedLimits::centred(
+                                limits,
+                                self.radius,
+                                self.op.tolerance_mm,
+                            )?
+                        } else {
+                            crate::limits::PreparedLimits::new(
+                                limits,
+                                self.radius,
+                                self.op.tolerance_mm,
+                            )?
+                        },
+                    );
                 }
                 self.profile = Some(profile);
                 continue;
             }
             unreachable!("ball end mills are planned by next_ball_motion");
         }
+    }
+    /// Whether `omit_empty_cuts` leaves out a contour: every stroke of it is
+    /// further than the cutter radius plus the tolerance from the original
+    /// stock rectangle, so the cutter there finishes nothing (#613).
+    ///
+    /// `ball_tip_z`: a ball end mill's tip height on the contour. The ball
+    /// misses the stock box when its centre is further than its radius (plus
+    /// the tolerance) from it in 3D, so with its centre `dz` above the stock
+    /// top it needs only `sqrt((r + tol)^2 - dz^2)` in plan; any other cutter
+    /// (None) needs its whole radius.
+    fn outside_stock(
+        &self,
+        strokes: impl IntoIterator<Item = (crate::Point, crate::Point, Option<(crate::Point, f64)>)>,
+        ball_tip_z: Option<f64>,
+    ) -> bool {
+        if self.op.omit_empty_cuts == Some(false) {
+            return false;
+        }
+        let reach = self.radius + self.op.tolerance_mm;
+        let dz = ball_tip_z.map_or(0., |z| (z + self.radius - self.spec.max_mm[2]).max(0.));
+        if dz > reach {
+            // The whole ball is above the stock top.
+            return true;
+        }
+        let clearance = (reach * reach - dz * dz).sqrt();
+        let mut any = false;
+        for (a, b, arc) in strokes {
+            any = true;
+            if !crate::stock::stroke_clear_of_stock(&self.spec, a, b, arc, clearance) {
+                return false;
+            }
+        }
+        any
     }
     /// Ball end mills (#46): every level's contours as the pieces the level
     /// cuts - closed loops, or the runs the in-between levels, slope and
@@ -2542,6 +2837,13 @@ impl WaterlinePlan {
             let mut slope_work = SurfaceWork::default();
             let mut loops: Vec<(usize, Vec<Stroke>)> = vec![];
             for mut ring in contours.loops {
+                if self.outside_stock(
+                    (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()], None)),
+                    Some(z),
+                ) {
+                    self.report.outside_stock_loops += 1;
+                    continue;
+                }
                 if self.op.reverse {
                     ring.reverse();
                 }
@@ -2575,7 +2877,7 @@ impl WaterlinePlan {
                 // gap over the widest allowed spacing D, minus the 1e-9 tie
                 // (#46); the tie keeps an exactly vertical wall (sin = 1)
                 // from ever getting a level.
-                let center_z = z + self.radius;
+                let center_z = self.part_center(z);
                 let band = (self.inflated - self.protected).max(0.) + self.op.contour_error_mm;
                 let tolerance = self.op.tolerance_mm;
                 // `scallop`: also the in-between level's own rule; without
@@ -2762,7 +3064,7 @@ impl WaterlinePlan {
     ) -> Result<Entries, String> {
         let step = (self.radius / 2.).max(1.);
         let reach = SIDE_ENTRY_REACH_RADII * self.radius;
-        let center = z + self.radius;
+        let center = self.part_center(z);
         let mut work = SurfaceWork::default();
         let mut points = Vec::with_capacity(loops.len());
         let mut helix = Vec::with_capacity(loops.len());
@@ -3534,13 +3836,12 @@ impl WaterlinePlan {
             return Ok((ramp_curves(edges, from, to, s), s));
         }
         let laps = self.ramp_passes(length, total, from - to)?;
-        let step = (from - to) / laps as f64;
         let mut curves = vec![];
         for i in 0..laps {
             curves.extend(ramp_curves(
                 edges,
-                from - i as f64 * step,
-                from - (i + 1) as f64 * step,
+                lap_height(from, to, i, laps),
+                lap_height(from, to, i + 1, laps),
                 total,
             ));
         }
@@ -3568,13 +3869,12 @@ impl WaterlinePlan {
             return Ok(out_and_back(edges, from, to, ramp_split(edges, leg)));
         }
         let passes = self.ramp_passes(leg, total, from - to)?;
-        let step = (from - to) / passes as f64;
         let mut curves = vec![];
         for i in 0..passes {
             curves.extend(out_and_back(
                 edges,
-                from - i as f64 * step,
-                from - (i + 1) as f64 * step,
+                lap_height(from, to, i, passes),
+                lap_height(from, to, i + 1, passes),
                 total,
             ));
         }
@@ -3683,8 +3983,8 @@ impl WaterlinePlan {
         for c in curves {
             let (a, b) = (c.start(), c.end());
             if !self.surface.segment_clear(
-                [a[0], a[1], a[2] + self.radius],
-                [b[0], b[1], b[2] + self.radius],
+                [a[0], a[1], self.part_center(a[2])],
+                [b[0], b[1], self.part_center(b[2])],
                 self.protected,
                 work,
                 cancel,
@@ -3957,6 +4257,8 @@ pub(crate) fn flat_level_loops(
     corner: f64,
     allowance: f64,
     tolerance_mm: f64,
+    smooth: f64,
+    shadows: &mut crate::roughing::ShadowCache,
     cancel: &impl CancelSignal,
 ) -> Result<FlatLevel, String> {
     use crate::planar::{Boolean, ConstructionOptions};
@@ -3968,7 +4270,7 @@ pub(crate) fn flat_level_loops(
     let mut add = |tip: f64, reach: f64| -> Result<(), String> {
         cancelled(cancel)?;
         let shadow = target
-            .shadow_for_cutter(tip, allowance, reach, &mut 0, cancel)
+            .shadow_cached(shadows, tip, allowance, reach, &mut 0, cancel)
             .map_err(|e| format!("waterline flat-cutter shadow at Z{tip}: {e}"))?
             .region;
         if shadow.components.is_empty() {
@@ -4000,32 +4302,262 @@ pub(crate) fn flat_level_loops(
     if corner <= 0. {
         add(z, radius)?;
     } else {
-        // Bands thin near the tip (where the reach changes fastest).
+        // A band takes the part's outline at its lowest height and the
+        // corner's reach at its highest, so it stands off the part by what
+        // the reach grows over it and, on a sloping wall, by what the wall
+        // moves over it. The first is fastest near the tip, where the bands
+        // thin (cubically); the second is the same at every height, so no
+        // band is taller than twice the contour error either (#46: 24
+        // bands alone stood 0.1 to 0.2 mm off a 45 degree wall with a 1 mm
+        // corner). They are taken from the top down, so that each band's
+        // shadow is built on the one above it (`roughing::ShadowCache`);
+        // the level is their union either way.
         const BANDS: usize = 24;
         let reach =
             |u: f64| radius - corner + (corner * corner - (corner - u).powi(2)).max(0.).sqrt();
-        for k in 0..BANDS {
-            let u0 = corner * (k as f64 / BANDS as f64).powi(3);
-            let u1 = corner * ((k + 1) as f64 / BANDS as f64).powi(3);
-            add(z + u0, reach(u1))?;
-        }
+        let even = if smooth > 0. {
+            ((corner / (2. * smooth)).ceil() as usize).clamp(1, MAX_EVEN_BANDS)
+        } else {
+            1
+        };
+        let mut cuts: Vec<f64> = (0..=BANDS)
+            .map(|k| corner * (k as f64 / BANDS as f64).powi(3))
+            .chain((1..even).map(|k| corner * k as f64 / even as f64))
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        // Two cuts nearer than a thousandth of the corner make no band.
+        cuts.dedup_by(|b, a| *b - *a < corner * 1e-3);
         add(z + corner, radius)?;
+        for pair in cuts.windows(2).rev() {
+            add(z + pair[0], reach(pair[1]))?;
+        }
     }
     let Some(region) = region else {
-        return Ok((vec![], error, gaps));
+        return Ok((vec![], error, gaps, false));
     };
-    let mut loops = vec![];
-    for c in &region.definition().components {
-        for b in std::iter::once(&c.outer).chain(&c.holes) {
-            loops.push(Stroke::from_boundary(b));
+    let outlines = |region: &crate::planar::PreparedRegion| -> Vec<crate::planar::Boundary> {
+        region
+            .definition()
+            .components
+            .iter()
+            .flat_map(|c| std::iter::once(&c.outer).chain(&c.holes))
+            .cloned()
+            .collect()
+    };
+    let exact = outlines(&region);
+    let strokes =
+        |list: &[crate::planar::Boundary]| -> usize { list.iter().map(|b| b.vertices.len()).sum() };
+    // A curved wall's shadow is as faceted as the mesh, and its growth (a
+    // bull nose's 25 bands joined) gives a short line and a tiny arc per
+    // facet: thousands of strokes round one loop, each a move to plan,
+    // simulate, check and post (#46). Such a level is grown by half the
+    // contour error and its runs of short strokes joined within the rest of
+    // it (`joined`): every point of the path within the contour error
+    // outside the exact one, never inside it. A point of the region is half
+    // the error or more inside the grown region's boundary, and the joined
+    // outline stays under half the error from that boundary. A level this
+    // does not at least halve is cut on its exact loops, as before: nothing
+    // is moved for nothing.
+    let mut chosen = None;
+    if smooth > 0. && strokes(&exact) >= MIN_STROKES_TO_JOIN {
+        cancelled(cancel)?;
+        if let Ok(grown) = region.offset_prepared(-smooth / 2.) {
+            let grown = grown.into_parts().1;
+            let budget = smooth / 2.
+                - (grown.definition().boundary_error_mm - region.definition().boundary_error_mm)
+                    .max(0.)
+                - 64. * tolerance_mm;
+            if budget > 0. {
+                let candidate: Vec<_> =
+                    outlines(&grown).iter().map(|b| joined(b, budget)).collect();
+                if 2 * strokes(&candidate) <= strokes(&exact) {
+                    chosen = Some(candidate);
+                }
+            }
         }
     }
-    Ok((loops, error, gaps))
+    let joined_level = chosen.is_some();
+    let loops = chosen
+        .unwrap_or(exact)
+        .iter()
+        .map(Stroke::from_boundary)
+        .collect();
+    Ok((loops, error, gaps, joined_level))
 }
 
+/// The most even bands a bull-nose level's corner is cut into, whatever the
+/// contour error asks (#46): a level's time is its bands'.
+const MAX_EVEN_BANDS: usize = 200;
+
+/// The fewest strokes a level has before joining them is tried (#46): a
+/// prismatic level, a few lines and arcs, is never moved.
+const MIN_STROKES_TO_JOIN: usize = 64;
+
 /// A flat or bull-nose level: its tool-centre loops, the largest stated
-/// error of the shadows they were offset from, and the gaps it passes over.
-pub(crate) type FlatLevel = (Vec<Vec<Stroke>>, f64, Vec<LevelGap>);
+/// error of the shadows they were offset from, the gaps it passes over, and
+/// whether it was grown by half the contour error and its short strokes
+/// joined (#46).
+pub(crate) type FlatLevel = (Vec<Vec<Stroke>>, f64, Vec<LevelGap>, bool);
+
+/// A closed outline with its runs of short strokes replaced by fewer
+/// strokes (#46, #23), every point of either within `error` of the other.
+/// An arc whose sagitta is at most a quarter of the error becomes its chord.
+/// Each run of straight strokes between the arcs that remain is then taken
+/// in arcs where four or more of its vertices lie on one within three
+/// quarters of the error both ways (`finishing::arc_band`: the circle
+/// through a stretch's first, middle and last vertex, a steady turn, each
+/// chord's sagitta counted), the longest stretch first found from each
+/// vertex; what is left straight is thinned (Douglas-Peucker, its ends
+/// kept) within the same three quarters. Larger arcs are kept as they are:
+/// a prismatic corner stays one arc.
+fn joined(b: &crate::planar::Boundary, error: f64) -> crate::planar::Boundary {
+    let n = b.vertices.len();
+    if n < 4 || error <= 0. {
+        return b.clone();
+    }
+    let mut v = b.vertices.clone();
+    for i in 0..n {
+        if v[i][2] != 0. {
+            let next = v[(i + 1) % n];
+            let chord = (next[0] - v[i][0]).hypot(next[1] - v[i][1]);
+            // bulge = tan(sweep / 4) = 2 sagitta / chord.
+            if v[i][2].abs() * chord / 2. <= error / 4. {
+                v[i][2] = 0.;
+            }
+        }
+    }
+    // Arcs through the straight runs. A fitted arc is marked by its bulge
+    // on its first vertex, with the vertices it passes over dropped; the
+    // vertices of the arcs the outline had are left alone.
+    let had_arc: Vec<bool> = v.iter().map(|p| p[2] != 0.).collect();
+    let start = (0..n).find(|&i| had_arc[i]).unwrap_or(0);
+    let mut dropped = vec![false; n];
+    let mut fitted = vec![false; n];
+    let mut i = start;
+    while i < start + n {
+        if had_arc[i % n] {
+            i += 1;
+            continue;
+        }
+        // The straight strokes from vertex i: up to the next arc's start, or
+        // once round an outline that has none (never past where it began).
+        let mut end = i;
+        while end < start + n && !had_arc[end % n] {
+            end += 1;
+        }
+        let run: Vec<[f64; 2]> = (i..=end).map(|k| [v[k % n][0], v[k % n][1]]).collect();
+        let fits = |count: usize| crate::finishing::arc_band(&run[..count], 0.75 * error);
+        // The longest stretch from here that one arc takes: doubled while it
+        // fits, then narrowed between the last that did and the first that
+        // did not.
+        let (mut best, mut count) = (None, 4usize);
+        while count <= run.len() {
+            match fits(count) {
+                Some(arc) => best = Some((count, arc)),
+                None => break,
+            }
+            if count == run.len() {
+                break;
+            }
+            count = (2 * count).min(run.len());
+        }
+        if let Some((taken, _)) = best {
+            let (mut low, mut high) = (taken, count.min(run.len()));
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                match fits(middle) {
+                    Some(arc) => {
+                        best = Some((middle, arc));
+                        low = middle;
+                    }
+                    None => high = middle,
+                }
+            }
+        }
+        // A stretch a straight stroke takes within the same error is left to
+        // the thinning below: an arc is for what a line cannot follow.
+        let best = best.filter(|(_, (centre, sweep, _))| {
+            let radius = (run[0][0] - centre[0]).hypot(run[0][1] - centre[1]);
+            radius * (1. - (sweep / 2.).cos()) > 0.75 * error
+        });
+        match best {
+            Some((taken, (_, sweep, _))) => {
+                // bulge = tan(sweep / 4), counter-clockwise positive.
+                v[i % n][2] = (sweep / 4.).tan();
+                fitted[i % n] = true;
+                for k in i + 1..i + taken - 1 {
+                    dropped[k % n] = true;
+                }
+                i += taken - 1;
+            }
+            None => i += 1,
+        }
+    }
+    if fitted.iter().any(|f| *f) {
+        let kept: Vec<[f64; 3]> = (0..n).filter(|&k| !dropped[k]).map(|k| v[k]).collect();
+        // What is left straight between the arcs is thinned below.
+        return thinned(kept, error);
+    }
+    thinned(v, error)
+}
+
+/// `joined`'s last step: the runs of straight strokes between an outline's
+/// arcs thinned within three quarters of `error`, their ends kept.
+fn thinned(v: Vec<[f64; 3]>, error: f64) -> crate::planar::Boundary {
+    let n = v.len();
+    if n < 4 {
+        return crate::planar::Boundary { vertices: v };
+    }
+    let Some(first) = (0..n).find(|&i| v[i][2] != 0.) else {
+        return simplified(&crate::planar::Boundary { vertices: v }, 0.75 * error);
+    };
+    // Distance from vertex p to the segment a-b.
+    let off = |p: usize, a: usize, b: usize| {
+        let (ax, ay) = (v[a][0], v[a][1]);
+        let (ex, ey) = (v[b][0] - ax, v[b][1] - ay);
+        let (wx, wy) = (v[p][0] - ax, v[p][1] - ay);
+        let l = ex * ex + ey * ey;
+        let t = if l > 0. {
+            ((wx * ex + wy * ey) / l).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (wx - t * ex).hypot(wy - t * ey)
+    };
+    let mut keep = vec![false; n];
+    // From the first arc round the ring: an arc keeps both its ends, and the
+    // straight run from one arc's end to the next arc's start is thinned.
+    let mut i = first;
+    while i < first + n {
+        keep[i % n] = true;
+        if v[i % n][2] != 0. {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < first + n && v[end % n][2] == 0. {
+            end += 1;
+        }
+        // Straight strokes from vertex i to vertex end (an arc's start, or
+        // the first arc again).
+        keep[end % n] = true;
+        let mut spans = vec![(i, end)];
+        while let Some((a, z)) = spans.pop() {
+            let (worst, at) = ((a + 1)..z)
+                .map(|k| (off(k % n, a % n, z % n), k))
+                .fold((0f64, a), |m, x| if x.0 > m.0 { x } else { m });
+            if worst > 0.75 * error {
+                keep[at % n] = true;
+                spans.push((a, at));
+                spans.push((at, z));
+            }
+        }
+        i = end;
+    }
+    crate::planar::Boundary {
+        vertices: (0..n).filter(|&k| keep[k]).map(|k| v[k]).collect(),
+    }
+}
 
 /// A closed outline with every vertex dropped that lies within `error` of
 /// the outline kept (Douglas-Peucker on the ring split at its first vertex
@@ -4164,6 +4696,225 @@ fn band_gaps(
 }
 
 #[cfg(test)]
+mod joined_tests {
+    use super::*;
+    use crate::planar::Boundary;
+
+    /// The distance from `p` to the nearest point of the outline's chords
+    /// (its arcs here are flat enough to be read as chords, or absent).
+    fn to_outline(p: [f64; 2], b: &Boundary) -> f64 {
+        let v = &b.vertices;
+        (0..v.len())
+            .map(|i| {
+                let (a, c) = (v[i], v[(i + 1) % v.len()]);
+                let (ex, ey) = (c[0] - a[0], c[1] - a[1]);
+                let l = ex * ex + ey * ey;
+                let t = if l > 0. {
+                    (((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / l).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                (a[0] + t * ex - p[0]).hypot(a[1] + t * ey - p[1])
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// A circle of radius `r` as a faceted shadow grown: `n` short lines,
+    /// each followed by a tiny arc (bulge `bulge`) round the facet's corner.
+    fn faceted(r: f64, n: usize, bulge: f64) -> Boundary {
+        let mut vertices = vec![];
+        for k in 0..n {
+            let at = |f: f64| {
+                let a = std::f64::consts::TAU * (k as f64 + f) / n as f64;
+                (r * a.cos(), r * a.sin())
+            };
+            let ((x0, y0), (x1, y1)) = (at(0.), at(0.9));
+            vertices.push([x0, y0, 0.]);
+            vertices.push([x1, y1, bulge]);
+        }
+        Boundary { vertices }
+    }
+
+    /// Points along an outline: its vertices, and eight more along every
+    /// stroke (on the arc, for a stroke with a bulge).
+    fn along(b: &Boundary) -> Vec<[f64; 2]> {
+        let v = &b.vertices;
+        let mut points = vec![];
+        for i in 0..v.len() {
+            let (p, q) = (v[i], v[(i + 1) % v.len()]);
+            let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+            let chord = dx.hypot(dy);
+            for k in 0..8 {
+                let t = k as f64 / 8.;
+                if p[2] == 0. {
+                    points.push([p[0] + t * dx, p[1] + t * dy]);
+                    continue;
+                }
+                // bulge = tan(sweep / 4): the centre is on the chord's
+                // bisector, to the left for a counter-clockwise arc.
+                let sweep = 4. * p[2].atan();
+                let radius = chord / (2. * (sweep / 2.).sin().abs());
+                let to_centre = (radius * radius - chord * chord / 4.).max(0.).sqrt()
+                    * if sweep.abs() > std::f64::consts::PI {
+                        -1.
+                    } else {
+                        1.
+                    }
+                    * sweep.signum();
+                let centre = [
+                    (p[0] + q[0]) / 2. - dy / chord * to_centre,
+                    (p[1] + q[1]) / 2. + dx / chord * to_centre,
+                ];
+                let from = (p[1] - centre[1]).atan2(p[0] - centre[0]);
+                let angle = from + t * sweep;
+                points.push([
+                    centre[0] + radius * angle.cos(),
+                    centre[1] + radius * angle.sin(),
+                ]);
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn a_faceted_circle_is_joined_into_a_few_arcs() {
+        let (r, error) = (35., 0.005);
+        let exact = faceted(r, 1000, 0.001);
+        let joined = joined(&exact, error);
+        // An arc takes up to half a turn: the 2,000 strokes become a
+        // handful of arcs (#23), every stroke of the result one of them.
+        assert!(
+            (2..=8).contains(&joined.vertices.len()),
+            "{}",
+            joined.vertices.len()
+        );
+        let fitted = joined.vertices.iter().filter(|v| v[2] > 0.).count();
+        assert!(
+            fitted >= 2 && fitted + 1 >= joined.vertices.len(),
+            "{:?}",
+            joined.vertices
+        );
+        // Every vertex kept is one of the outline's, and each outline is
+        // within the error of the other: the arcs' points of the faceted
+        // outline's chords, and its vertices of the circle the arcs lie on.
+        for v in &joined.vertices {
+            assert!(exact.vertices.iter().any(|w| w[0] == v[0] && w[1] == v[1]));
+        }
+        let arcs = along(&joined);
+        for p in &arcs {
+            assert!(to_outline(*p, &exact) <= error, "{p:?}");
+            assert!((p[0].hypot(p[1]) - r).abs() <= error);
+        }
+        for v in &exact.vertices {
+            let nearest = arcs
+                .iter()
+                .map(|p| (p[0] - v[0]).hypot(p[1] - v[1]))
+                .fold(f64::INFINITY, f64::min);
+            // The arcs are sampled every sixteenth of a stroke at most
+            // 110 mm long: a sample within 7 mm along it, and the arc itself
+            // within the error across it.
+            assert!((v[0].hypot(v[1]) - r).abs() <= error && nearest < 8.);
+        }
+        // The same outline, the same result.
+        assert_eq!(joined, super::joined(&exact, error));
+    }
+
+    #[test]
+    fn straight_runs_that_are_no_arc_are_thinned_as_lines() {
+        // A slot's outline: two long straight sides in 200 collinear pieces
+        // each, its ends half circles drawn as 60 chords. The sides become
+        // one stroke each; the ends, arcs.
+        let mut vertices = vec![];
+        for k in 0..200 {
+            vertices.push([40. * k as f64 / 200., -5., 0.]);
+        }
+        for k in 0..60 {
+            let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * k as f64 / 60.;
+            vertices.push([40. + 5. * a.cos(), 5. * a.sin(), 0.]);
+        }
+        for k in 0..200 {
+            vertices.push([40. - 40. * k as f64 / 200., 5., 0.]);
+        }
+        for k in 0..60 {
+            let a = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * k as f64 / 60.;
+            vertices.push([5. * a.cos(), 5. * a.sin(), 0.]);
+        }
+        let exact = Boundary { vertices };
+        let joined = joined(&exact, 0.01);
+        assert!(joined.vertices.len() <= 12, "{:?}", joined.vertices);
+        let straight = joined.vertices.iter().filter(|v| v[2] == 0.).count();
+        assert!((2..=8).contains(&straight), "{:?}", joined.vertices);
+        // Each long side is one stroke: nothing is kept along it between
+        // its ends.
+        for y in [-5., 5.] {
+            let on: Vec<f64> = joined
+                .vertices
+                .iter()
+                .filter(|v| v[1] == y && v[0] > 0.5 && v[0] < 39.5)
+                .map(|v| v[0])
+                .collect();
+            assert!(on.is_empty(), "{on:?}");
+        }
+        for p in along(&joined) {
+            assert!(to_outline(p, &exact) <= 0.01, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_real_arc_is_kept_and_only_the_runs_between_arcs_are_thinned() {
+        // A 20 mm square with corners rounded at 5 mm (bulge tan(22.5 deg)),
+        // its bottom side broken into 200 collinear pieces and its top side
+        // into a shallow zigzag 0.001 mm high.
+        let quarter = (std::f64::consts::FRAC_PI_8).tan();
+        let mut vertices = vec![];
+        for k in 0..200 {
+            vertices.push([5. + 10. * k as f64 / 200., 0., 0.]);
+        }
+        vertices.push([15., 0., quarter]);
+        vertices.push([20., 5., 0.]);
+        vertices.push([20., 15., quarter]);
+        for k in 0..=100 {
+            let y = if k % 2 == 1 { 20.001 } else { 20. };
+            vertices.push([15. - 10. * k as f64 / 100., y, 0.]);
+        }
+        let last = vertices.len() - 1;
+        vertices[last][2] = quarter;
+        vertices.push([0., 15., 0.]);
+        vertices.push([0., 5., quarter]);
+        let exact = Boundary { vertices };
+        let joined = joined(&exact, 0.005);
+        // The four corner arcs, whole, and four straight sides.
+        let arcs: Vec<_> = joined.vertices.iter().filter(|v| v[2] != 0.).collect();
+        assert_eq!(arcs.len(), 4);
+        assert!(arcs.iter().all(|v| v[2] == quarter));
+        assert_eq!(joined.vertices.len(), 8, "{:?}", joined.vertices);
+        for corner in [
+            [15., 0.],
+            [20., 5.],
+            [20., 15.],
+            [15., 20.],
+            [5., 20.],
+            [0., 15.],
+            [0., 5.],
+            [5., 0.],
+        ] {
+            assert!(
+                joined
+                    .vertices
+                    .iter()
+                    .any(|v| v[0] == corner[0] && v[1] == corner[1]),
+                "{corner:?}"
+            );
+        }
+        // An outline with nothing short enough is returned as it is.
+        let square = Boundary {
+            vertices: vec![[0., 0., 0.], [9., 0., 0.], [9., 9., 0.], [0., 9., 0.]],
+        };
+        assert_eq!(super::joined(&square, 0.005), square);
+    }
+}
+
+#[cfg(test)]
 mod bridge_tests {
     use super::*;
     /// A 10 x 10 square contour and the runs kept of it, as arc-length spans.
@@ -4232,6 +4983,25 @@ mod entry_tests {
                 assert_eq!(w[0].b, w[1].a, "{edges:?}");
             }
             assert_eq!(edges[edges.len() - 1].b, edges[0].a, "{edges:?}");
+        }
+    }
+    #[test]
+    fn a_ramp_of_several_laps_starts_and_ends_exactly_on_its_heights() {
+        // #46: `from - laps * ((from - to) / laps)` is a rounding off `to`
+        // for some heights and lap counts: 37 laps from -1 to -3.4 (a 6 mm
+        // ball entering a 6.8 mm hole) end at -3.4000000000000004, and the
+        // level's lap then started off the ramp's end.
+        for (from, to, laps) in [(-1., -3.4, 37usize), (0., -3.4, 5), (2.54, -3.4, 2)] {
+            let plain = from - laps as f64 * ((from - to) / laps as f64);
+            assert_ne!(
+                plain, to,
+                "{from} {to} {laps}: the plain product misses here"
+            );
+            assert_eq!(lap_height(from, to, 0, laps), from);
+            assert_eq!(lap_height(from, to, laps, laps), to);
+            for i in 0..laps {
+                assert!(lap_height(from, to, i, laps) > lap_height(from, to, i + 1, laps));
+            }
         }
     }
     #[test]

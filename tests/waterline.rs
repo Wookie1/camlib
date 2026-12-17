@@ -2819,6 +2819,10 @@ fn a_tiny_ramp_descent_streams_finite_moves() {
 /// centred (12, 8) on a flat base at z 4 covering the 24 x 16 stock,
 /// triangulated on a 0.25 mm XY grid.
 fn cone_on_a_base() -> SurfaceMesh {
+    mesh(cone_triangles())
+}
+/// The cone on its base sampled on a 0.25 mm grid (`cone_on_a_base`).
+fn cone_triangles() -> Vec<[[f64; 3]; 3]> {
     let z = |x: f64, y: f64| (10. - (x - 12.).hypot(y - 8.)).clamp(4., 9.);
     let mut triangles = vec![];
     for i in 0..96 {
@@ -2831,7 +2835,7 @@ fn cone_on_a_base() -> SurfaceMesh {
             triangles.push([p(i, j), p(i + 1, j + 1), p(i, j + 1)]);
         }
     }
-    mesh(triangles)
+    triangles
 }
 #[test]
 fn a_bottom_level_on_the_floor_finishes_the_walls_feet_within_the_scallop_bound() {
@@ -2935,4 +2939,350 @@ fn a_bottom_level_on_the_floor_finishes_the_walls_feet_within_the_scallop_bound(
         worst.0,
         worst.1
     );
+}
+
+/// The block filling the fixture's stock (24 x 16, up to its top Z10) with a
+/// 12 x 8 pocket down to Z4: its outer walls are the stock's own faces.
+fn pocketed_block(m: &camlib::stream::StreamManifest) -> camlib::waterline::WaterlineOperation {
+    let quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| [[a, b, c], [a, c, d]];
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64, z: f64| {
+        quad([x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z])
+    };
+    let wall = |a: [f64; 2], b: [f64; 2], z0: f64, z1: f64| {
+        quad([a[0], a[1], z0], [b[0], b[1], z0], [b[0], b[1], z1], [a[0], a[1], z1])
+    };
+    let mut triangles = vec![];
+    for t in [
+        rect(0., 0., 24., 4., 10.),
+        rect(0., 12., 24., 16., 10.),
+        rect(0., 4., 6., 12., 10.),
+        rect(18., 4., 24., 12., 10.),
+        rect(6., 4., 18., 12., 4.),
+        wall([0., 0.], [24., 0.], 0., 10.),
+        wall([24., 0.], [24., 16.], 0., 10.),
+        wall([24., 16.], [0., 16.], 0., 10.),
+        wall([0., 16.], [0., 0.], 0., 10.),
+        wall([6., 4.], [6., 12.], 4., 10.),
+        wall([6., 12.], [18., 12.], 4., 10.),
+        wall([18., 12.], [18., 4.], 4., 10.),
+        wall([18., 4.], [6., 4.], 4., 10.),
+    ] {
+        triangles.extend(t);
+    }
+    let mut op = operation(m);
+    op.surface = SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        triangles: triangles.into(),
+        surface_error_mm: 0.001,
+        source: serde_json::Value::Null,
+    };
+    op.top_z_mm = 9.;
+    op.bottom_z_mm = 4.5;
+    op
+}
+
+#[test]
+fn contours_round_walls_that_are_the_stocks_own_faces_are_left_out() {
+    use camlib::{motion::MoveKind, stock::Stock, waterline::WaterlinePlan};
+    let m = fixture();
+    let cancel = AtomicBool::new(false);
+    let r = m.tools[0].cutter.diameter_mm / 2.;
+    for omit in [None, Some(true), Some(false)] {
+        let mut op = pocketed_block(&m);
+        op.omit_empty_cuts = omit;
+        let mut plan = WaterlinePlan::prepare(
+            op,
+            &m.tools[0],
+            m.stock.height().unwrap(),
+            m.initial_position_mm,
+            1,
+            &cancel,
+        )
+        .unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+        let (mut fed, mut outside) = (0, 0);
+        while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+            if motion.kind != MoveKind::Rapid && motion.kind != MoveKind::Retract {
+                fed += 1;
+                let (a, b) = (motion.curve.start(), motion.curve.end());
+                // Further from the stock than the ball radius: in air.
+                if [a, b].iter().any(|p| p[0] < -r || p[0] > 24. + r || p[1] < -r || p[1] > 16. + r) {
+                    outside += 1;
+                }
+            }
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &cancel)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        plan.finish_report(&cancel).unwrap();
+        assert!(fed > 0, "{omit:?}");
+        if omit == Some(false) {
+            assert!(outside > 0, "every contour kept: the loops round the block run outside it");
+            assert_eq!(plan.report().outside_stock_loops, 0);
+        } else {
+            assert_eq!(outside, 0, "{omit:?}: a fed move runs round the outside of the block");
+            assert!(plan.report().outside_stock_loops > 0, "{omit:?}");
+        }
+    }
+}
+
+/// #618: scallop height on the walls in place of a stepdown. The stepdown it sets leaves that height on a vertical wall
+/// by the independent circle formula, and the plan's levels are those of that stepdown given directly; both given is
+/// refused.
+#[test]
+fn scallop_height_sets_the_stepdown_that_leaves_it_on_walls() {
+    use camlib::{stock::Stock, waterline::WaterlinePlan};
+    let m = fixture();
+    let cancel = AtomicBool::new(false);
+    let spec = m.stock.height().unwrap();
+    let radius = m.tools[0].cutter.diameter_mm / 2.;
+    let h = 0.05;
+    let mut by_height = operation(&m);
+    by_height.stepdown_mm = 0.;
+    by_height.scallop_height_mm = Some(h);
+    let levels = |op: camlib::waterline::WaterlineOperation| {
+        let mut plan = WaterlinePlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let mut stock = Stock::new(spec.clone()).unwrap();
+        let mut cuts = vec![];
+        while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+            let delta = stock.preview_sweep(&tool, &motion, 1., m.sweep, &cancel).unwrap();
+            stock.apply_delta(&delta).unwrap();
+            cuts.push((motion.kind, motion.curve.start(), motion.curve.end()));
+        }
+        (cuts, plan.report().scallop_height_mm, plan.report().scallop_stepdown_mm)
+    };
+    let (by, reported, stepdown) = levels(by_height.clone());
+    assert_eq!(reported, Some(h));
+    let s = stepdown.unwrap();
+    let cusp = radius - (radius * radius - s * s / 4.).sqrt();
+    assert!((cusp - h).abs() < 1e-12, "stepdown {s} leaves {cusp}, not {h}");
+    let mut direct = operation(&m);
+    direct.stepdown_mm = s;
+    assert_eq!(by, levels(direct).0);
+    let mut both = by_height;
+    both.stepdown_mm = 0.5;
+    let error = WaterlinePlan::prepare(both, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).err().unwrap();
+    assert!(error.contains("not both"), "{error}");
+}
+
+/// #618: Waterline's containment holds in the whole cutter by default and the tool centre with `contain_by` center,
+/// read from the cut moves: the left half of the stock (x <= 12) keeps every 2 mm ball centre at x <= 10 by default,
+/// and at x <= 12 (reaching past 10) with the centre. Contact is refused (Parallel's), as is center with no containment.
+#[test]
+fn waterline_containment_holds_the_cutter_or_the_centre() {
+    use camlib::{
+        finishing::ContainBy,
+        limits::Limits,
+        motion::MoveKind,
+        planar::{Boundary, Component, PlanarRegion},
+        stock::Stock,
+        waterline::WaterlinePlan,
+    };
+    let m = fixture();
+    let cancel = AtomicBool::new(false);
+    let spec = m.stock.height().unwrap();
+    let half = PlanarRegion {
+        version: 1,
+        units: "mm".into(),
+        name: "left half".into(),
+        boundary_error_mm: 0.,
+        source: serde_json::Value::Null,
+        components: vec![Component {
+            outer: Boundary {
+                vertices: vec![[-10., -10., 0.], [12., -10., 0.], [12., 26., 0.], [-10., 26., 0.]],
+            },
+            holes: vec![],
+        }],
+    };
+    let reach = |by: Option<ContainBy>| {
+        let mut op = operation(&m);
+        op.limits = Some(Limits { contain: Some(half.clone()), avoid: vec![] });
+        op.contain_by = by;
+        let mut plan = WaterlinePlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let mut stock = Stock::new(spec.clone()).unwrap();
+        let mut furthest = f64::NEG_INFINITY;
+        while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+            if motion.kind == MoveKind::Cut {
+                furthest = furthest.max(motion.curve.start()[0]).max(motion.curve.end()[0]);
+            }
+            let delta = stock.preview_sweep(&tool, &motion, 1., m.sweep, &cancel).unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        furthest
+    };
+    let cutter = reach(None);
+    assert!(cutter <= 10. + 1e-9, "whole cutter: a centre at x {cutter}");
+    let centre = reach(Some(ContainBy::Center));
+    assert!(centre <= 12. + 1e-9 && centre > 10.5, "centre: furthest at x {centre}");
+    let refused = |op: camlib::waterline::WaterlineOperation| {
+        WaterlinePlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).err().unwrap()
+    };
+    let mut contact = operation(&m);
+    contact.limits = Some(Limits { contain: Some(half), avoid: vec![] });
+    contact.contain_by = Some(ContainBy::Contact);
+    assert!(refused(contact).contains("Parallel's"));
+    let mut bare = operation(&m);
+    bare.contain_by = Some(ContainBy::Center);
+    assert!(refused(bare).contains("has none"));
+}
+
+/// #639: a ball waterline on the cone on its base with the floor (axial)
+/// stock set apart from the walls' (radial). Returns the cut moves' ball
+/// centres (densified every 0.05 mm) and, from the report, the axial stock,
+/// the last level's height and the number of foot levels.
+type ConeRun = (Vec<[f64; 3]>, (Option<f64>, Option<f64>, usize));
+fn cone_run(radial: f64, axial: Option<f64>) -> ConeRun {
+    use camlib::{motion::MoveKind, stock::Stock, waterline::WaterlinePlan};
+    let m = fixture();
+    let cancel = AtomicBool::new(false);
+    let mut op = operation(&m);
+    op.surface = cone_on_a_base();
+    op.stepdown_mm = 1.5;
+    op.top_z_mm = 8.5;
+    op.bottom_z_mm = 4.;
+    op.stock_to_leave_mm = radial;
+    op.axial_stock_to_leave_mm = axial;
+    let mut plan = WaterlinePlan::prepare(
+        op,
+        &m.tools[0],
+        m.stock.height().unwrap(),
+        m.initial_position_mm,
+        1,
+        &cancel,
+    )
+    .unwrap();
+    let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+    let tool = m.tools[0].prepare().unwrap();
+    let mut centres = vec![];
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
+        let d = stock
+            .preview_sweep(&tool, &motion, 1., m.sweep, &cancel)
+            .unwrap();
+        stock.apply_delta(&d).unwrap();
+        if motion.kind == MoveKind::Cut {
+            let (a, b) = (motion.curve.start(), motion.curve.end());
+            let len = ((b[0] - a[0]).hypot(b[1] - a[1])).hypot(b[2] - a[2]);
+            let n = (len / 0.05).ceil().max(1.) as usize;
+            for k in 0..=n {
+                let t = k as f64 / n as f64;
+                let p: [f64; 3] = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+                centres.push([p[0], p[1], p[2] + 2.]);
+            }
+        }
+    }
+    plan.finish_report(&cancel).unwrap();
+    let report = plan.report();
+    (
+        centres,
+        (
+            report.axial_stock_to_leave_mm,
+            report.last_level_z_mm,
+            report.foot_levels,
+        ),
+    )
+}
+/// The furthest the cone's mesh departs from the analytic cone over the
+/// triangles wholly on its 45-degree wall, sampled across each triangle.
+fn mesh_departure_on_the_wall() -> f64 {
+    let rho = |p: [f64; 3]| (p[0] - 12.).hypot(p[1] - 8.);
+    let mut most = 0f64;
+    for t in cone_triangles() {
+        if !t.iter().all(|p| (1.25..5.75).contains(&rho(*p))) {
+            continue;
+        }
+        for i in 0..=8 {
+            for j in 0..=8 - i {
+                let (a, b) = (i as f64 / 8., j as f64 / 8.);
+                let p: [f64; 3] = std::array::from_fn(|k| {
+                    t[0][k] + a * (t[1][k] - t[0][k]) + b * (t[2][k] - t[0][k])
+                });
+                most = most.max(cone_distance(p));
+            }
+        }
+    }
+    most
+}
+/// INDEPENDENT of the planner: the distance from a point to the cone on its
+/// base, from its analytic profile (radius from the axis at X12 Y8 against
+/// height: the flat top Z9 out to 1, the 45-degree cone to radius 6 at Z4,
+/// then the base at Z4).
+fn cone_distance(p: [f64; 3]) -> f64 {
+    let rho = (p[0] - 12.).hypot(p[1] - 8.);
+    let segment = |a: [f64; 2], b: [f64; 2]| {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let t = (((rho - a[0]) * d[0] + (p[2] - a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]))
+            .clamp(0., 1.);
+        (rho - a[0] - t * d[0]).hypot(p[2] - a[1] - t * d[1])
+    };
+    segment([0., 9.], [1., 9.])
+        .min(segment([1., 9.], [6., 4.]))
+        .min(segment([6., 4.], [1000., 4.]))
+}
+#[test]
+fn axial_stock_sets_the_floor_level_and_every_cut_keeps_the_smaller_stock() {
+    let clearance = |stock: f64| stock + 0.005;
+    // Unset: the same toolpath as the single stock.
+    let (same, report) = cone_run(0.2, None);
+    let (stated, stated_report) = cone_run(0.2, Some(0.2));
+    assert_eq!(same, stated);
+    assert_eq!(report.0, None);
+    assert_eq!(stated_report.0, None);
+    for (radial, axial) in [(0., 0.4), (0.4, 0.)] {
+        let (centres, (stated, last, feet)) = cone_run(radial, Some(axial));
+        assert_eq!(stated, Some(axial));
+        // The foot level on the base stands the axial stock above it, by no
+        // more than the contour error besides.
+        let foot = last.unwrap();
+        assert_eq!(feet, 1);
+        assert!(
+            foot > 4. + clearance(axial) - 1e-9 && foot <= 4. + clearance(axial) + 0.01 + 1e-9,
+            "radial {radial} axial {axial}: foot {foot}"
+        );
+        // Every cut keeps at least the smaller stock off the part, read from
+        // the analytic cone.
+        let least = centres
+            .iter()
+            .map(|c| cone_distance(*c) - 2.)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            least >= radial.min(axial) - 1e-6,
+            "radial {radial} axial {axial}: least {least}"
+        );
+        // On the cone's 45-degree wall a level keeps the radial stock plus
+        // (axial - radial) cos 45 normal to it (the contour moved by the
+        // difference vertically): measured at the cuts whose nearest part
+        // point is on the wall.
+        let wall = radial + (axial - radial) * std::f64::consts::FRAC_1_SQRT_2;
+        // The planner keeps its stock from the mesh, whose flat triangles
+        // lie inside the round cone: the analytic distance can be short of
+        // it by as much as the mesh departs from the cone on the wall.
+        let sagitta = mesh_departure_on_the_wall();
+        let on_wall: Vec<f64> = centres
+            .iter()
+            .filter_map(|c| {
+                // The normal from the centre lands on the wall's middle (its
+                // foot along the profile from (1, 9) to (6, 4), as a
+                // fraction), and the wall is the nearest part of the cone:
+                // a foot level's centre over the wall's lower end is nearer
+                // the base, whose stock is the axial one.
+                let rho = (c[0] - 12.).hypot(c[1] - 8.);
+                let t = ((rho - 1.) - (c[2] - 9.)) / 10.;
+                let to_wall = (rho + c[2] - 10.) * std::f64::consts::FRAC_1_SQRT_2;
+                ((0.1..0.9).contains(&t) && cone_distance(*c) >= to_wall - 1e-12)
+                    .then_some(to_wall - 2.)
+            })
+            .collect();
+        assert!(on_wall.len() > 100, "{}", on_wall.len());
+        for d in on_wall {
+            assert!(
+                d >= wall - sagitta - 1e-6 && d <= wall + 0.02,
+                "radial {radial} axial {axial}: wall stock {d}, expected {wall}"
+            );
+        }
+    }
 }

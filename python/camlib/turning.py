@@ -1149,6 +1149,44 @@ class TurnToolChange:
         return data
 
 
+def finishing_feed_mm_rev(nose_radius_mm, peak_to_valley_um):
+    """The feed per revolution that leaves a turned surface's ridges ``peak_to_valley_um`` high (#51, #56).
+
+    A round nose of radius r fed f along the surface every revolution leaves a row of arcs of that radius, f
+    apart. They meet in ridges r - sqrt(r^2 - (f / 2)^2) above their lowest points: the theoretical
+    peak-to-valley height of the surface (its Rt), by geometry alone. Solved for the feed:
+    f = 2 sqrt(h (2 r - h)), which for a small h is the usual sqrt(8 r h). It is the largest feed that keeps
+    the ridges at or under h; material, wear, vibration and a wiper flat are not in it, so take a measured
+    finish as the judge and this as the starting feed.
+
+    ``peak_to_valley_um`` is in micrometres and must be positive and less than the nose radius (a ridge as high
+    as the radius is no finish)."""
+    r, h = float(nose_radius_mm), float(peak_to_valley_um) / 1000
+    if not (math.isfinite(r) and r > 0):
+        raise ValueError(f"nose_radius_mm {nose_radius_mm!r} must be positive")
+    if not (math.isfinite(h) and 0 < h < r):
+        raise ValueError(
+            f"peak_to_valley_um {peak_to_valley_um!r} must be positive and less than the nose radius ({r * 1000:g} um)"
+        )
+    return 2 * math.sqrt(h * (2 * r - h))
+
+
+def _for_roughness(cls, id, tool, peak_to_valley_um, positional, feed_limit_mm_rev, options):
+    radius = getattr(tool, "nose_radius_mm", None)
+    if radius is None or not hasattr(tool, "id"):
+        raise TypeError(
+            f"{cls.__name__}.for_roughness needs the TurningTool itself (its nose radius sets the feed), not {tool!r}"
+        )
+    if "feed_mm_rev" in options:
+        raise TypeError(f"{cls.__name__}.for_roughness works the feed out: give feed_limit_mm_rev to cap it")
+    feed = finishing_feed_mm_rev(radius, peak_to_valley_um)
+    if feed_limit_mm_rev is not None:
+        if not feed_limit_mm_rev > 0:
+            raise ValueError(f"feed_limit_mm_rev {feed_limit_mm_rev!r} must be positive")
+        feed = min(feed, feed_limit_mm_rev)
+    return cls(id, tool.id, *positional, feed_mm_rev=feed, **options)
+
+
 def _op(kind, data):
     # Unset options (None) are left out: the engine's defaults.
     return dict(kind=kind, **{k: v for k, v in data.items() if v is not None})
@@ -1302,7 +1340,26 @@ class TurnThread:
     axis. Posted as G33 K<lead> (LinuxCNC) or G32 F<lead> where the
     dialect declares ``thread_synchronized``. A thread whose deepest pass
     meets no stock in hand is refused; the stretches of its length it does
-    not cut are in its report's ``thread_uncut_z_mm``."""
+    not cut are in its report's ``thread_uncut_z_mm``.
+
+    ``starts`` (#54) makes a multi-start thread: its lead is ``pitch_mm``
+    times the starts, and each start's passes begin one pitch further out
+    along Z (the cut starts at the same spindle angle, so each groove is
+    one start's share of a turn round from the last). ``passes`` and
+    ``spring_passes`` are each start's.
+
+    ``alternate_flanks`` (#54) steps the passes down the two flanks in
+    turn, by ``infeed_angle_deg``, so both edges of the insert wear alike
+    (for coarse pitches); the last pass and the spring passes are on the
+    thread's center.
+
+    ``end_major_radius_mm`` (#54) makes a tapered thread: the major radius
+    at ``z_end_mm``, with ``major_radius_mm`` the major radius at
+    ``z_start_mm``. Every pass runs along the taper, ``depth_mm`` below it;
+    ``pitch_mm`` stays along the axis. The taper is flatter than 45 degrees.
+    A control reads a tapered move's lead word along the move or along its
+    long axis: the dialect says which (``thread_taper_lead``), and a
+    dialect that does not is refused a tapered thread."""
 
     id: str
     tool: str
@@ -1316,9 +1373,25 @@ class TurnThread:
     spring_passes: int = 1
     rpm: float = field(kw_only=True)
     surface_speed_m_min: float | None = None
+    starts: int = field(default=1, kw_only=True)
+    alternate_flanks: bool = field(default=False, kw_only=True)
+    end_major_radius_mm: float | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        if type(self.starts) is not int or not 1 <= self.starts <= 64:
+            raise ValueError(f"starts {self.starts!r} must be a whole number from 1 to 64: the thread's starts")
+        if type(self.alternate_flanks) is not bool:
+            raise ValueError("alternate_flanks must be True or False")
 
     def to_dict(self):
-        return _op("thread", self.__dict__)
+        data = dict(self.__dict__)
+        # A single start and one-sided infeed are the engine's own: left
+        # out, so a thread written before #54 is the same operation.
+        if data["starts"] == 1:
+            data.pop("starts")
+        if not data["alternate_flanks"]:
+            data.pop("alternate_flanks")
+        return _op("thread", data)
 
 
 @dataclass(frozen=True)
@@ -1406,6 +1479,53 @@ class TurnDrill:
 
 
 @dataclass(frozen=True)
+class BarDepthOfCut:
+    """A boring bar's depth-of-cut model (#56): how deep a cut the bar takes at its overhang, as the bar's maker
+    (or the shop's own record) gives it. ``limits`` is ((overhang_ratio, depth_of_cut_mm), ...): up to each
+    overhang, in bar diameters, the deepest cut; ratios rising, depths falling. A bar hanging out further than
+    the last ratio has no depth declared and is refused. Nothing is assumed: a long bar chatters at a depth a
+    short one takes, and only the bar's own data says where.
+
+    ``TurnBoreRough.for_bar`` reads the overhang from the tool: the round ``Bar`` of its holder, its length
+    (``z_mm``) over its diameter."""
+
+    limits: tuple
+
+    def __post_init__(self):
+        try:
+            limits = tuple((float(ratio), float(depth)) for ratio, depth in self.limits)
+        except (TypeError, ValueError):
+            raise ValueError("BarDepthOfCut limits must be ((overhang_ratio, depth_of_cut_mm), ...)") from None
+        if not limits or any(not (math.isfinite(r) and math.isfinite(d) and r > 0 and d > 0) for r, d in limits):
+            raise ValueError("BarDepthOfCut needs at least one (overhang_ratio, depth_of_cut_mm), both positive")
+        if any(b[0] <= a[0] or b[1] > a[1] for a, b in zip(limits, limits[1:])):
+            raise ValueError("BarDepthOfCut limits must have rising overhang ratios and depths that do not rise")
+        object.__setattr__(self, "limits", limits)
+
+    def overhang_ratio(self, tool):
+        """The bar's length over its diameter, from the tool's round ``Bar``."""
+        bar = getattr(getattr(tool, "holder", None), "bar", None)
+        if bar is None:
+            raise TypeError(
+                f"a bar's depth of cut needs the boring tool itself, with a round Bar in its holder, not {tool!r}"
+            )
+        low, high = bar.z_mm
+        return abs(high - low) / bar.diameter_mm
+
+    def depth_of_cut_mm(self, tool):
+        """The deepest cut for ``tool`` at its overhang."""
+        ratio = self.overhang_ratio(tool)
+        for limit, depth in self.limits:
+            if ratio <= limit + 1e-9:
+                return depth
+        raise ValueError(
+            f"tool {tool.id!r}: the bar hangs out {ratio:.2f} diameters, past the {self.limits[-1][0]:g} the bar's "
+            "depth-of-cut model goes to: no depth of cut is declared for it. Use a shorter or thicker bar, or "
+            "the model of a bar made for that overhang"
+        )
+
+
+@dataclass(frozen=True)
 class TurnBoreRough:
     """Inside roughing with a boring tool (``side="inner"``): axial passes
     opening the existing hole by at most ``depth_of_cut_mm``, with a pass at
@@ -1423,6 +1543,22 @@ class TurnBoreRough:
     rpm: float = field(kw_only=True)
     surface_speed_m_min: float | None = None
     retract_mm: float = 0.5
+
+    @classmethod
+    def for_bar(cls, id, tool, z_end_mm, model, *, depth_of_cut_mm=None, **options):
+        """This operation with its depth of cut held to the bar's model (#56): ``tool`` is the boring tool
+        itself and ``model`` its ``BarDepthOfCut``. With no ``depth_of_cut_mm`` it cuts as deep as the model
+        allows at the bar's overhang; a depth given is kept, and refused where it is deeper than that."""
+        allowed = model.depth_of_cut_mm(tool)
+        if depth_of_cut_mm is None:
+            depth_of_cut_mm = allowed
+        elif depth_of_cut_mm > allowed + 1e-12:
+            raise ValueError(
+                f"{id}: depth_of_cut_mm {depth_of_cut_mm:g} is deeper than the {allowed:g} mm the bar's model allows "
+                f"at its overhang of {model.overhang_ratio(tool):.2f} diameters (tool {tool.id!r}): cut that deep "
+                "at most, or use a shorter or thicker bar"
+            )
+        return cls(id, tool.id, z_end_mm, depth_of_cut_mm, **options)
 
     def to_dict(self):
         return _op("bore_rough", self.__dict__)
@@ -1457,6 +1593,12 @@ class TurnBoreFinish:
     # control applying only the wear in its offset's nose radius.
     compensation: str = "computer"
     surface_speed_m_min: float | None = None
+
+    @classmethod
+    def for_roughness(cls, id, tool, z_end_mm, peak_to_valley_um, *, feed_limit_mm_rev=None, **options):
+        """This operation with its feed worked out from the finish wanted (#56), as
+        ``TurnFinish.for_roughness``: ``tool`` is the boring bar's ``TurningTool``."""
+        return _for_roughness(cls, id, tool, peak_to_valley_um, (z_end_mm,), feed_limit_mm_rev, options)
 
     def to_dict(self):
         return _op("bore_finish", self.__dict__)
@@ -1501,6 +1643,14 @@ class TurnFinish:
     surface_speed_m_min: float | None = None
     z_from_mm: float | None = field(default=None, kw_only=True)
     z_to_mm: float | None = field(default=None, kw_only=True)
+
+    @classmethod
+    def for_roughness(cls, id, tool, peak_to_valley_um, *, feed_limit_mm_rev=None, **options):
+        """This operation with its feed worked out from the finish wanted (#51): the largest feed whose
+        ridges under ``tool``'s nose stand ``peak_to_valley_um`` high (``finishing_feed_mm_rev``), at most
+        ``feed_limit_mm_rev`` when given. ``tool`` is the ``TurningTool`` itself; the other options are the
+        operation's own (``rpm`` and the rest)."""
+        return _for_roughness(cls, id, tool, peak_to_valley_um, (), feed_limit_mm_rev, options)
 
     def to_dict(self):
         return _op("finish", self.__dict__)
