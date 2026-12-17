@@ -3,8 +3,8 @@
 `offset2D` of a spline wire leaves `GeomAbs_OffsetCurve` edges: as trimming curves of the planar faces they bound
 and as the basis curves of the extruded walls. The adapter had no derivative bound for them and refused the solid.
 Their bounds come from the basis curve's control nets (first to third derivative, and its speed bounded away from
-zero), and are checked here against the kernel's own derivatives, the trims' real sag, and the mesh against the
-solid, none of it with the adapter's own bookkeeping.
+zero: `camlib._offset_curve`), and are checked here against the kernel's own derivatives, the trims' real sag, and
+the mesh against the solid, none of it with the adapter's own bookkeeping.
 """
 
 import math
@@ -131,33 +131,60 @@ class OffsetCurveBoundTest(unittest.TestCase):
 
         # A cubic that stops at its start (its first two poles are one point): no bounded normal there.
         stopped = Geom_OffsetCurve(bezier(((0, 0, 0), (0, 0, 0), (1, 1, 0), (2, 0, 0))), 0.5, gp_Dir(0, 0, 1))
-        with self.assertRaisesRegex(ValueError, "speed is not bounded away from zero"):
+        with self.assertRaisesRegex(ValueError, "GeomAbs_OffsetCurve.*basis tangent vanishes"):
             cad._curve_bounds(GeomAdaptor_Curve(stopped), 3)
-        # A 3D offset of a curve that leaves the plane across its offset direction.
-        lifted = Geom_OffsetCurve(bezier(((0, 0, 0), (1, 1, 0), (2, 1, 1), (3, 0, 1))), 0.5, gp_Dir(0, 0, 1))
-        with self.assertRaisesRegex(ValueError, "leaves the plane"):
-            cad._curve_bounds(GeomAdaptor_Curve(lifted), 3)
 
-    def test_the_least_speed_of_a_rational_arc_is_bounded_near_its_real_speed(self):
-        # A quarter circle of radius 3 as a rational quadratic: its speed is not constant on this parameter, between
-        # 3 sqrt(2) at its ends and 6 (sqrt(2) - 1) sqrt(2) ... measured below from the curve itself.
+    def test_a_curve_off_the_plane_across_its_offset_direction_is_bounded(self):
+        from OCP.Geom import Geom_BezierCurve, Geom_OffsetCurve
+        from OCP.GeomAdaptor import GeomAdaptor_Curve
+        from OCP.gp import gp_Dir, gp_Pnt
+
+        try:
+            from OCP.TColgp import TColgp_Array1OfPnt
+        except ImportError:  # OCP 8 moved collection aliases.
+            from OCP.collections import Array1_gp_Pnt as TColgp_Array1OfPnt
+
+        # The offset is along T x V over its length, whatever plane the curve lies in: a curve that climbs along V
+        # (not along it anywhere) has a normal with bounded derivatives too.
+        array = TColgp_Array1OfPnt(1, 4)
+        for i, xyz in enumerate(((0, 0, 0), (1, 1, 0), (2, 1, 1), (3, 0, 1)), 1):
+            array.SetValue(i, gp_Pnt(*xyz))
+        lifted = GeomAdaptor_Curve(Geom_OffsetCurve(Geom_BezierCurve(array), 0.5, gp_Dir(0, 0, 1)))
+        speed, accel = cad._curve_bounds(lifted, 3)
+        samples = [derivatives(lifted, 3, n / 400) for n in range(401)]
+        real_speed, real_accel = max(s for s, _ in samples), max(a for _, a in samples)
+        self.assertGreaterEqual(speed, real_speed - 1e-9)
+        self.assertGreaterEqual(accel, real_accel - 1e-9)
+        self.assertLessEqual(speed, 2 * real_speed)
+        self.assertLessEqual(accel, 4 * real_accel)
+
+    def test_the_offset_of_a_rational_arc_is_bounded_near_its_real_derivatives(self):
+        from OCP.Geom2d import Geom2d_BezierCurve, Geom2d_OffsetCurve
+        from OCP.Geom2dAdaptor import Geom2dAdaptor_Curve
+        from OCP.gp import gp_Pnt2d
+
+        try:
+            from OCP.TColgp import TColgp_Array1OfPnt2d
+            from OCP.TColStd import TColStd_Array1OfReal
+        except ImportError:  # OCP 8 moved collection aliases.
+            from OCP.collections import Array1_gp_Pnt2d as TColgp_Array1OfPnt2d
+            from OCP.collections import Array1_double as TColStd_Array1OfReal
+
+        # A quarter circle of radius 3 as a rational quadratic: its speed is not constant on this parameter, so the
+        # least speed its normal's bound divides by is not the speed of its hull's nearest pole.
         w = math.sqrt(0.5)
-        homogeneous = [(3.0, 0.0, 1.0), (3.0 * w, 3.0 * w, w), (0.0, 3.0, 1.0)]
-
-        def point(t):
-            b = ((1 - t) ** 2, 2 * t * (1 - t), t * t)
-            x, y, weight = (sum(c * h[i] for c, h in zip(b, homogeneous)) for i in range(3))
-            return x / weight, y / weight
-
-        step = 1e-5
-        speeds = [math.dist(point(t - step), point(t + step)) / (2 * step) for t in (n / 200 for n in range(1, 200))]
-        pieces = cad._bezier_offset_terms(homogeneous, 1.0)
-        self.assertIsNotNone(pieces)
-        least = min(piece[3] for piece in pieces)
-        self.assertGreater(least, 0)
-        self.assertLessEqual(least, min(speeds) + 1e-6)
-        self.assertGreaterEqual(max(piece[0] for piece in pieces), max(speeds) - 1e-6)
-        self.assertGreaterEqual(least, 0.3 * min(speeds))
+        poles, weights = TColgp_Array1OfPnt2d(1, 3), TColStd_Array1OfReal(1, 3)
+        for i, (xy, weight) in enumerate((((3.0, 0.0), 1.0), ((3.0, 3.0), w), ((0.0, 3.0), 1.0)), 1):
+            poles.SetValue(i, gp_Pnt2d(*xy))
+            weights.SetValue(i, weight)
+        curve = Geom2dAdaptor_Curve(Geom2d_OffsetCurve(Geom2d_BezierCurve(poles, weights), 0.5))
+        speed, accel = cad._curve_bounds(curve, 2)
+        samples = [derivatives(curve, 2, n / 400) for n in range(401)]
+        real_speed, real_accel = max(s for s, _ in samples), max(a for _, a in samples)
+        self.assertGreaterEqual(speed, real_speed - 1e-9)
+        self.assertGreaterEqual(accel, real_accel - 1e-9)
+        self.assertLessEqual(speed, 2 * real_speed)
+        self.assertLessEqual(accel, 4 * real_accel)
 
 
 @unittest.skipIf(cq is None, "needs CadQuery")
@@ -198,7 +225,8 @@ class OffsetCurveSolidTest(unittest.TestCase):
         plain = export_surface_mesh(
             spline_pocket(), source=dict(model="spline pocket", revision="1"), max_error_mm=MAX_ERROR
         )
-        self.assertLess(len(self.surface.triangles), 20 * len(plain.triangles))
+        # Measured: 2,876 against 1,830.
+        self.assertLess(len(self.surface.triangles), 3 * len(plain.triangles))
 
 
 if __name__ == "__main__":
