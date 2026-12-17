@@ -67,7 +67,7 @@ class _OffsetCurveBounds:
         i1 = max(i0 + 1, min(i1, len(self.spans)))
         sp = max(self.spans[i][2] for i in range(i0, i1))
         ac = max(self.spans[i][3] for i in range(i0, i1))
-        kinked = self._force_c0 or any(a + 1e-12 < k < b - 1e-12 for k in self.c0_knots)
+        kinked = self._force_c0 or any(a < k < b for k in self.c0_knots)
         return sp, None if kinked else ac
 
     def local(self, t0, t1):
@@ -83,10 +83,11 @@ class _OffsetCurveBounds:
             return self._local_single(a, b)
         s1, a1 = self._local_single(a, dom0 + self.period)
         s2, a2 = self._local_single(dom0, b - self.period)
+        seam_tol = 4 * math.ulp(max(abs(dom0), abs(dom0 + self.period), self.period))
         kinked = (
             a1 is None
             or a2 is None
-            or any(abs(k - dom0) <= 1e-12 or abs(k - (dom0 + self.period)) <= 1e-12 for k in self.c0_knots)
+            or any(abs(k - dom0) <= seam_tol or abs(k - (dom0 + self.period)) <= seam_tol for k in self.c0_knots)
         )
         return max(s1, s2), None if kinked else max(a1, a2)
 
@@ -197,7 +198,7 @@ def _bound_bezier_arc(arc, t0, t1, offset, dimension, direction):
         else:
             s_min = 0.0
 
-        if s_min <= 1e-12 * max(1.0, w0):
+        if s_min <= 0.0 or s_min <= 1e-12 * w0:
             if depth >= _MAX_SUBDIV_DEPTH:
                 raise ValueError(
                     "GeomAbs_OffsetCurve: cannot certify positive offset normal norm "
@@ -282,7 +283,11 @@ def _bspline_canonical_arcs(basis, dimension):
 
 
 def _clip_canonical_arcs(arcs, period, u0, first, last):
-    """Clip canonical Bezier arcs `(arc, k0, k1)` to `[first, last]` using Bezier `.Segment`."""
+    """Clip canonical Bezier arcs `(arc, k0, k1)` to `[first, last]`.
+    Returns `(sub_arc, arc_a, arc_b, clip_lo, clip_hi)` where `[arc_a, arc_b]` is
+    the true parameter domain of `sub_arc` (either `[clip_lo, clip_hi]` when
+    segmented, or the unclipped containing `[a, b]` when OCCT's `Segment` refuses
+    an ultra-narrow fraction), ensuring every positive-width overlap is covered."""
     selected = []
     if period is not None:
         m_lo = math.floor((first - u0) / period)
@@ -294,14 +299,24 @@ def _clip_canonical_arcs(arcs, period, u0, first, last):
         for arc, k0, k1 in arcs:
             a, b = k0 + shift, k1 + shift
             lo, hi = max(first, a), min(last, b)
-            if hi <= lo + 1e-12:
+            if hi <= lo:
                 continue
-            if lo > a + 1e-12 or hi < b - 1e-12:
-                sub = arc.Copy()
-                sub.Segment((lo - a) / (b - a), (hi - a) / (b - a))
+            if lo > a or hi < b:
+                u_lo = max(0.0, (lo - a) / (b - a))
+                u_hi = min(1.0, (hi - a) / (b - a))
+                if u_hi > u_lo:
+                    try:
+                        sub = arc.Copy()
+                        sub.Segment(u_lo, u_hi)
+                        selected.append((sub, lo, hi, lo, hi))
+                        continue
+                    except Exception:
+                        pass
+                # Ultra-narrow fraction below OCCT's Segment tolerance: keep the
+                # containing arc with its true domain [a, b] (conservative superset).
+                selected.append((arc, a, b, lo, hi))
             else:
-                sub = arc
-            selected.append((sub, lo, hi))
+                selected.append((arc, a, b, lo, hi))
     if not selected:
         raise ValueError("GeomAbs_OffsetCurve: B-spline conversion produced no arcs")
     return selected
@@ -317,7 +332,13 @@ def offset_curve_bounds(adaptor, dimension):
         raise ValueError("GeomAbs_OffsetCurve: nonfinite offset distance")
     basis = _unwrap_basis(oc.BasisCurve(), dimension)
     raw_period = adaptor.Period() if adaptor.IsPeriodic() else None
-    period = raw_period if (raw_period is not None and last - first >= raw_period - 1e-12) else None
+    period = (
+        raw_period
+        if (
+            raw_period is not None and last - first >= raw_period - 4 * math.ulp(max(abs(first), abs(last), raw_period))
+        )
+        else None
+    )
 
     if offset == 0.0:
         from ._cad_surface import _bezier_bounds, _curve_bounds
@@ -345,9 +366,9 @@ def offset_curve_bounds(adaptor, dimension):
                     m_hi = math.ceil((last - k0) / b_period)
                     for m in range(m_lo, m_hi + 1):
                         k = k0 + m * b_period
-                        if first + 1e-12 < k < last - 1e-12:
+                        if first < k < last:
                             c0_knots.append(k)
-            spans = [(k0, k1, *_bezier_bounds(arc, k1 - k0)) for arc, k0, k1 in clipped]
+            spans = [(lo, hi, *_bezier_bounds(arc, arc_b - arc_a)) for arc, arc_a, arc_b, lo, hi in clipped]
             return _OffsetCurveBounds(spans, c0_knots, (first, last), None)
 
         ba = BasisAdaptor(basis, first, last)
@@ -459,20 +480,34 @@ def offset_curve_bounds(adaptor, dimension):
 
     if isinstance(basis, Geom_BezierCurve if dimension == 3 else Geom2d_BezierCurve):
         b0, b1 = basis.FirstParameter(), basis.LastParameter()
-        if first > b0 + 1e-12 or last < b1 - 1e-12:
-            arc = basis.Copy()
-            arc.Segment((first - b0) / (b1 - b0), (last - b0) / (b1 - b0))
+        if first > b0 or last < b1:
+            u0 = max(0.0, (first - b0) / (b1 - b0))
+            u1 = min(1.0, (last - b0) / (b1 - b0))
+            segmented = None
+            if u1 > u0:
+                try:
+                    arc = basis.Copy()
+                    arc.Segment(u0, u1)
+                    segmented = arc
+                except Exception:
+                    segmented = None
+            if segmented is not None:
+                spans = _bound_bezier_arc(segmented, first, last, offset, dimension, direction)
+            else:
+                arc_spans = _bound_bezier_arc(basis, b0, b1, offset, dimension, direction)
+                spans = [(first, last, max(s[2] for s in arc_spans), max(s[3] for s in arc_spans))]
         else:
-            arc = basis
-        spans = _bound_bezier_arc(arc, first, last, offset, dimension, direction)
+            spans = _bound_bezier_arc(basis, first, last, offset, dimension, direction)
         return _OffsetCurveBounds(spans, (), (first, last), period)
 
     if isinstance(basis, Geom_BSplineCurve if dimension == 3 else Geom2d_BSplineCurve):
         deg = basis.Degree()
         c0_knots = []
         arcs, b_period, u0 = _bspline_canonical_arcs(basis, dimension)
+        endpoint_tol = 4 * math.ulp(max(abs(first), abs(last)))
         if b_period is not None:
-            if last - first >= b_period - 1e-12:
+            period_tol = 4 * math.ulp(max(abs(first), abs(last), b_period))
+            if last - first >= b_period - period_tol:
                 for i in range(1, basis.NbKnots()):
                     mult = basis.Multiplicity(i)
                     if mult >= deg:
@@ -493,24 +528,28 @@ def offset_curve_bounds(adaptor, dimension):
                 m_hi = math.ceil((last - k0) / b_period)
                 for m in range(m_lo, m_hi + 1):
                     k = k0 + m * b_period
-                    if mult >= deg and first - 1e-12 <= k <= last + 1e-12:
+                    if mult >= deg and first - endpoint_tol <= k <= last + endpoint_tol:
                         raise ValueError(
                             "GeomAbs_OffsetCurve: basis B-spline is only C0 (offset curve is discontinuous)"
                         )
-                    if mult == deg - 1 and first + 1e-12 < k < last - 1e-12:
+                    if mult == deg - 1 and first < k < last:
                         c0_knots.append(k)
         else:
             period = None
             for i in range(2, basis.NbKnots()):
                 k = basis.Knot(i)
                 mult = basis.Multiplicity(i)
-                if mult >= deg and first - 1e-12 <= k <= last + 1e-12:
+                if mult >= deg and first - endpoint_tol <= k <= last + endpoint_tol:
                     raise ValueError("GeomAbs_OffsetCurve: basis B-spline is only C0 (offset curve is discontinuous)")
-                if mult == deg - 1 and first + 1e-12 < k < last - 1e-12:
+                if mult == deg - 1 and first < k < last:
                     c0_knots.append(k)
         spans = []
-        for arc, k0, k1 in _clip_canonical_arcs(arcs, b_period, u0, first, last):
-            spans.extend(_bound_bezier_arc(arc, k0, k1, offset, dimension, direction))
+        for arc, arc_a, arc_b, lo, hi in _clip_canonical_arcs(arcs, b_period, u0, first, last):
+            arc_spans = _bound_bezier_arc(arc, arc_a, arc_b, offset, dimension, direction)
+            if arc_a == lo and arc_b == hi:
+                spans.extend(arc_spans)
+            else:
+                spans.append((lo, hi, max(s[2] for s in arc_spans), max(s[3] for s in arc_spans)))
         return _OffsetCurveBounds(spans, c0_knots, (first, last), period)
 
     raise ValueError(f"GeomAbs_OffsetCurve: unsupported basis curve {type(basis).__name__}")
@@ -537,12 +576,14 @@ def _bezier_offset_hull(arc, span, offset, c0, ehat, nhat):
         return None
     b1 = [(deg * (q[0] - p[0]) / span, deg * (q[1] - p[1]) / span) for p, q in zip(poles, poles[1:])]
     hodo = [(y, -x) for x, y in b1]
-    if any(math.hypot(x, y) <= 1e-12 for x, y in hodo):
+    hodo_norms = [math.hypot(x, y) for x, y in hodo]
+    max_hodo = max(hodo_norms, default=0.0)
+    if max_hodo <= 0.0 or any(n <= 1e-12 * max_hodo for n in hodo_norms):
         return None
     avg_x = sum(x for x, _ in hodo)
     avg_y = sum(y for _, y in hodo)
     avg_n = math.hypot(avg_x, avg_y)
-    if avg_n <= 1e-12:
+    if avg_n <= 1e-12 * max_hodo:
         return None
     dx, dy = avg_x / avg_n, avg_y / avg_n
     angles = []
@@ -566,7 +607,7 @@ def _bezier_offset_hull(arc, span, offset, c0, ehat, nhat):
         (math.cos(thm) * inv_cos, math.sin(thm) * inv_cos),
     )
     monotone_dist = None
-    if ehat is not None and s_min > 1e-12:
+    if ehat is not None and s_min > 1e-12 * max_hodo:
         ex, ey = ehat
         nx, ny = nhat
         if deg >= 2:
@@ -596,14 +637,25 @@ def offset_trim_reach(curve, segment_distance):
         canon_arcs, b_period, u0 = _bspline_canonical_arcs(basis, 2)
 
         def arcs_of(t0, t1):
-            return [(arc, k1 - k0) for arc, k0, k1 in _clip_canonical_arcs(canon_arcs, b_period, u0, t0, t1)]
+            return [
+                (arc, arc_b - arc_a)
+                for arc, arc_a, arc_b, _lo, _hi in _clip_canonical_arcs(canon_arcs, b_period, u0, t0, t1)
+            ]
+
     elif isinstance(basis, Geom2d_BezierCurve):
         low, high = basis.FirstParameter(), basis.LastParameter()
 
         def arcs_of(t0, t1):
-            arc = basis.Copy()
-            arc.Segment((t0 - low) / (high - low), (t1 - low) / (high - low))
-            return [(arc, t1 - t0)]
+            u0 = max(0.0, (t0 - low) / (high - low))
+            u1 = min(1.0, (t1 - low) / (high - low))
+            if u1 > u0:
+                try:
+                    arc = basis.Copy()
+                    arc.Segment(u0, u1)
+                    return [(arc, t1 - t0)]
+                except Exception:
+                    pass
+            return [(basis, high - low)]
 
     def reach(t0, t1, a, b, shift):
         c0 = curve.Value(t0).Coord()

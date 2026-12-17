@@ -330,6 +330,50 @@ class OffsetCurveBoundsTest(unittest.TestCase):
             p = ad2.Value(5.0 + 2.0 * i / 32).Coord()
             self.assertLessEqual(cad._segment_distance(p, a, b), bound + 1e-9)
 
+    def test_short_parameter_spans_and_nearby_kinks_are_not_dropped(self):
+        # Finding 1: short positive-width span [1e-8, 1e-8 + 9e-13] carries 0.0145 mm
+        # of geometry and crosses the C0 offset kink at 1e-8; neither may be discarded.
+        sp1 = Geom2d_BSplineCurve(
+            _points2([(0.0, 0.0), (1.0, 0.0), (3.0, 0.0), (3.0, 2000.0)]),
+            _reals([0.0, 1e-8, 2e-8]),
+            _ints([3, 1, 3]),
+            2,
+        )
+        oc1 = Geom2d_OffsetCurve(sp1, 1.0)
+        end = 1e-8 + 9e-13
+        ad1 = Geom2dAdaptor_Curve(oc1, 0.0, end)
+        speed, accel = cad._curve_bounds(ad1, 2)
+        self.assertTrue(math.isfinite(speed) and speed > 0)
+        self.assertIsNone(accel)
+        reach = cad._trim_reach(ad1)
+        a, b = ad1.Value(0.0).Coord(), ad1.Value(end).Coord()
+        bound = reach(0.0, end, a, b, (0.0, 0.0))
+        actual = cad._segment_distance(ad1.Value(1e-8).Coord(), a, b)
+        self.assertGreater(actual, 0.01)
+        self.assertGreaterEqual(bound, actual)
+
+        # Finding 2: local() crossing a C0 offset kink by 9e-13 on each side must still
+        # return a Lipschitz bound that exceeds the actual midpoint error.
+        sp2 = Geom_BSplineCurve(
+            _points3([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (3.0, 0.0, 0.0), (3.0, 100.0, 0.0)]),
+            _reals([0.0, 1e-8, 2e-8]),
+            _ints([3, 1, 3]),
+            2,
+        )
+        oc2 = Geom_OffsetCurve(sp2, 1.0, gp_Dir(0, 0, 1))
+        ad2 = GeomAdaptor_Curve(oc2)
+        bounds = offset_curve_bounds(ad2, 3)
+        u0, u1 = 1e-8 - 9e-13, 1e-8 + 9e-13
+        self.assertIsNone(bounds.local(u0, u1)[1])
+        uv = ((u0, 0.0), (u1, 0.0), (1e-8, 1.0))
+        local = _OffsetExtrusionBounds(bounds, -1.0, 1.0).local(u0, u1, 0.0, 1.0)
+        err = cad._interpolation_error(uv, local)
+        p0, pm, p1 = ad2.Value(u0).Coord(), ad2.Value(1e-8).Coord(), ad2.Value(u1).Coord()
+        linear_mid = tuple(0.5 * (x + y) for x, y in zip(p0, p1))
+        actual_mid = math.dist(pm, linear_mid)
+        self.assertGreater(actual_mid, 0.004)
+        self.assertGreaterEqual(err, actual_mid)
+
     def test_refusals_name_curve_type_and_cause(self):
         def expect_refusal(oc, pattern, first=None, last=None):
             ad = GeomAdaptor_Curve(oc) if first is None else GeomAdaptor_Curve(oc, first, last)
