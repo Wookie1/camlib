@@ -9,7 +9,7 @@ except ImportError:  # pragma: no cover - CI installs CadQuery
     cq = None
 
 from camlib import _cad_surface as cad
-from camlib._offset_curve import offset_curve_bounds
+from camlib._offset_curve import _OffsetExtrusionBounds, offset_curve_bounds
 from camlib.cadquery import export_surface_mesh
 
 if cq is not None:
@@ -240,6 +240,96 @@ class OffsetCurveBoundsTest(unittest.TestCase):
         self.assertIsNotNone(loc_accel)
         self.assertLessEqual(loc_speed, bounds.speed + 1e-12)
 
+    def test_c0_knot_at_endpoint_is_refused(self):
+        # C0 knot (mult == deg) sits at a trim endpoint; both sides must be refused.
+        sp = Geom2d_BSplineCurve(
+            _points2([(0, 0), (1, 0), (1, 1)]),
+            _reals([0.0, 0.5, 1.0]),
+            _ints([2, 1, 2]),
+            1,
+        )
+        oc = Geom2d_OffsetCurve(sp, 1.0, True)
+        for t0, t1 in ((0.0, 0.5), (0.5, 1.0)):
+            ad = Geom2dAdaptor_Curve(oc, t0, t1)
+            with self.assertRaisesRegex(ValueError, r"GeomAbs_OffsetCurve.*C0"):
+                cad._curve_bounds(ad, 2)
+
+    def test_periodic_quadratic_seam_is_classified_as_c0_offset(self):
+        tau = 2.0 * math.pi
+        poles = [(5.0 * math.cos(i * tau / 6.0), 5.0 * math.sin(i * tau / 6.0), 0.0) for i in range(6)]
+        spline = Geom_BSplineCurve(
+            _points3(poles),
+            _reals([float(i) for i in range(7)]),
+            _ints([1] * 7),
+            2,
+            True,
+        )
+        oc = Geom_OffsetCurve(spline, 1.0, gp_Dir(0, 0, 1))
+        ad = GeomAdaptor_Curve(oc)
+        bounds = offset_curve_bounds(ad, 3)
+        self.assertIsNone(bounds.accel)
+        self.assertIsNone(bounds.local(-0.001, 0.001)[1])
+        self.assertIsNotNone(bounds.local(0.1, 0.9)[1])
+
+        uv = ((-0.001, 0.0), (0.001, 0.0), (0.0, 1.0))
+        local = _OffsetExtrusionBounds(bounds, -1.0, 1.0).local(-0.001, 0.001, 0.0, 1.0)
+        err = cad._interpolation_error(uv, local)
+        p_lo = ad.Value(-0.001).Coord()
+        p_mid = ad.Value(0.0).Coord()
+        p_hi = ad.Value(0.001).Coord()
+        linear_mid = tuple(0.5 * (a + b) for a, b in zip(p_lo, p_hi))
+        self.assertGreater(err, math.dist(p_mid, linear_mid))
+
+    def test_nearly_axial_circle_offset_does_not_underestimate(self):
+        circle = Geom_Circle(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 5.0)
+        ad = GeomAdaptor_Curve(Geom_OffsetCurve(circle, -5.0, gp_Dir(1e-6, 0.0, 1.0)))
+        speed, accel = cad._curve_bounds(ad, 3)
+        d1, d2 = _sample_d1_d2(ad, 3)
+        self.assertGreater(d1, 1e-6)
+        self.assertGreaterEqual(speed, d1)
+        self.assertGreaterEqual(accel, d2)
+
+    def test_periodic_cubic_spline_interval_ending_on_knots_across_seam(self):
+        tau = 2.0 * math.pi
+        poles = [(5.0 * math.cos(i * tau / 6.0), 5.0 * math.sin(i * tau / 6.0), 0.0) for i in range(6)]
+        spline = Geom_BSplineCurve(
+            _points3(poles),
+            _reals([float(i) for i in range(7)]),
+            _ints([1] * 7),
+            3,
+            True,
+        )
+        oc = Geom_OffsetCurve(spline, 1.0, gp_Dir(0, 0, 1))
+        for t0, t1 in ((5.0, 7.0), (5.1, 7.1)):
+            ad = GeomAdaptor_Curve(oc, t0, t1)
+            speed, accel = cad._curve_bounds(ad, 3)
+            d1, d2 = _sample_d1_d2(ad, 3)
+            self.assertTrue(math.isfinite(speed) and speed > 0)
+            self.assertGreaterEqual(speed, d1 - 1e-9)
+            self.assertGreaterEqual(accel, d2 - 1e-9)
+
+        poles2 = [(5.0 * math.cos(i * tau / 6.0), 5.0 * math.sin(i * tau / 6.0)) for i in range(6)]
+        spline2 = Geom2d_BSplineCurve(
+            _points2(poles2),
+            _reals([float(i) for i in range(7)]),
+            _ints([1] * 7),
+            3,
+            True,
+        )
+        oc2 = Geom2d_OffsetCurve(spline2, 1.0)
+        ad2 = Geom2dAdaptor_Curve(oc2, 5.0, 7.0)
+        speed, accel = cad._curve_bounds(ad2, 2)
+        d1, d2 = _sample_d1_d2(ad2, 2)
+        self.assertTrue(math.isfinite(speed) and speed > 0)
+        self.assertGreaterEqual(speed, d1 - 1e-9)
+        self.assertGreaterEqual(accel, d2 - 1e-9)
+        reach = cad._trim_reach(ad2)
+        a, b = ad2.Value(5.0).Coord(), ad2.Value(7.0).Coord()
+        bound = reach(5.0, 7.0, a, b, (0.0, 0.0))
+        for i in range(1, 32):
+            p = ad2.Value(5.0 + 2.0 * i / 32).Coord()
+            self.assertLessEqual(cad._segment_distance(p, a, b), bound + 1e-9)
+
     def test_refusals_name_curve_type_and_cause(self):
         def expect_refusal(oc, pattern, first=None, last=None):
             ad = GeomAdaptor_Curve(oc) if first is None else GeomAdaptor_Curve(oc, first, last)
@@ -324,26 +414,14 @@ class OffsetCurveExportTest(unittest.TestCase):
         pocket = (
             cq.Workplane("XY")
             .box(60.0, 50.0, 15.0, centered=(False, False, False))
-            .cut(
-                cq.Workplane("XY")
-                .workplane(offset=15.0)
-                .spline(pts)
-                .close()
-                .offset2D(2.0, kind="arc")
-                .extrude(-5.0)
-            )
+            .cut(cq.Workplane("XY").workplane(offset=15.0).spline(pts).close().offset2D(2.0, kind="arc").extrude(-5.0))
             .val()
         )
         boss = (
             cq.Workplane("XY")
             .box(60.0, 50.0, 10.0, centered=(False, False, False))
             .union(
-                cq.Workplane("XY")
-                .workplane(offset=10.0)
-                .spline(pts)
-                .close()
-                .offset2D(-1.5, kind="arc")
-                .extrude(5.0)
+                cq.Workplane("XY").workplane(offset=10.0).spline(pts).close().offset2D(-1.5, kind="arc").extrude(5.0)
             )
             .val()
         )
@@ -362,13 +440,7 @@ class OffsetCurveExportTest(unittest.TestCase):
         wp_tilted = cq.Workplane(cq.Plane(origin=(120.0, -40.0, 13.0), normal=(1.0, 2.0, 3.0)))
         tilted_pocket = (
             wp_tilted.box(60.0, 50.0, 15.0, centered=(False, False, False))
-            .cut(
-                wp_tilted.workplane(offset=15.0)
-                .spline(pts)
-                .close()
-                .offset2D(2.0, kind="arc")
-                .extrude(-5.0)
-            )
+            .cut(wp_tilted.workplane(offset=15.0).spline(pts).close().offset2D(2.0, kind="arc").extrude(-5.0))
             .val()
         )
 
