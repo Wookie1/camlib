@@ -316,8 +316,8 @@ def _unwrap_basis(basis, dimension):
 
 def _bspline_canonical_arcs(basis, dimension):
     """Extract exact rational Bezier arcs directly from a B-spline's original poles,
-    weights, and knot sequence via exact `Fraction` Boehm knot insertion (no OCCT
-    floating-point conversion or `Segment`, zero coordinate-offset cancellation).
+    weights, and knot sequence via local per-span exact `Fraction` Boehm knot insertion
+    in O(M * p^2) time (no OCCT floating-point conversion or `Segment`, zero cancellation).
     Returns `(arcs, period, u0)` where each entry of `arcs` is `(hp_exact, is_rational, k0, k1)`."""
     p = basis.Degree()
     n_orig = basis.NbPoles()
@@ -339,43 +339,63 @@ def _bspline_canonical_arcs(basis, dimension):
     dim = len(hp[0][0])
     is_rational = bool(basis.IsRational())
     period = basis.Period() if basis.IsPeriodic() else None
+    u_first = Fraction(basis.FirstParameter())
+    u_last = Fraction(basis.LastParameter())
 
-    distinct = []
-    for j in range(basis.FirstUKnotIndex(), basis.LastUKnotIndex() + 1):
-        kv = Fraction(basis.Knot(j))
-        if not distinct or kv > distinct[-1]:
-            distinct.append(kv)
-    if len(distinct) < 2:
-        raise ValueError("GeomAbs_OffsetCurve: B-spline conversion produced no arcs")
-
-    for u in distinct:
-        s = sum(1 for x in knots if x == u)
-        for _ in range(p - s):
-            k = max(i for i, x in enumerate(knots) if x <= u)
-            new_hp = list(hp[: k - p + 1])
-            for i in range(k - p + 1, k - s + 1):
-                alpha = (u - knots[i]) / (knots[i + p] - knots[i])
-                one_m = 1 - alpha
-                p0, w0 = hp[i - 1]
-                p1, w1 = hp[i]
-                new_hp.append((tuple(one_m * p0[d] + alpha * p1[d] for d in range(dim)), one_m * w0 + alpha * w1))
-            new_hp.extend(hp[k - s :])
-            knots = knots[: k + 1] + [u] + knots[k + 1 :]
-            hp = new_hp
+    def _insert_local(lk, lhp, u, pos):
+        s = 0
+        j = pos
+        while j >= 0 and lk[j] == u:
             s += 1
+            j -= 1
+        for _ in range(p - s):
+            nxt = list(lhp[: pos - p + 1])
+            for i in range(pos - p + 1, pos - s + 1):
+                alpha = (u - lk[i]) / (lk[i + p] - lk[i])
+                one_m = 1 - alpha
+                p0, w0 = lhp[i - 1]
+                p1, w1 = lhp[i]
+                nxt.append((tuple(one_m * p0[d] + alpha * p1[d] for d in range(dim)), one_m * w0 + alpha * w1))
+            nxt.extend(lhp[pos - s :])
+            lk = lk[: pos + 1] + [u] + lk[pos + 1 :]
+            lhp = nxt
+            pos += 1
+            s += 1
+        return lk, lhp, pos
 
     arcs = []
-    for s_idx in range(len(distinct) - 1):
-        u0, u1 = distinct[s_idx], distinct[s_idx + 1]
-        k = max(i for i, x in enumerate(knots) if x == u0)
-        arcs.append((hp[k - p : k + 1], is_rational, float(u0), float(u1)))
-    return arcs, period, float(distinct[0])
+    k = p
+    while k < n_seq and knots[k] < u_first:
+        k += 1
+    while k < n_seq and knots[k] < u_last:
+        while k + 1 < n_seq and knots[k + 1] == knots[k]:
+            k += 1
+        if k >= n_seq or knots[k] >= u_last:
+            break
+        u0 = knots[k]
+        u1 = knots[k + 1]
+        loc_k = list(knots[k - p : k + p + 2])
+        loc_hp = list(hp[k - p : k + 1])
+        loc_k, loc_hp, pos0 = _insert_local(loc_k, loc_hp, u0, p)
+        pos1 = pos0 + 1
+        while pos1 + 1 < len(loc_k) and loc_k[pos1 + 1] == u1:
+            pos1 += 1
+        loc_k, loc_hp, _ = _insert_local(loc_k, loc_hp, u1, pos1)
+        arcs.append((loc_hp[pos0 - p : pos0 + 1], is_rational, float(u0), float(u1)))
+        k += 1
+    if not arcs:
+        raise ValueError("GeomAbs_OffsetCurve: B-spline conversion produced no arcs")
+    return arcs, period, float(u_first)
 
 
-def _clip_canonical_arcs(arcs, period, u0, first, last):
+def _clip_canonical_arcs(arcs, period, u0, first, last, starts=None, ends=None):
     """Restrict canonical exact Bezier arcs `(hp, is_rational, k0, k1)` to `[first, last]`
-    using exact `Fraction` de Casteljau subdivision (no OCCT `Segment`, zero cancellation).
+    in O(log M + K) via binary search and exact `Fraction` de Casteljau subdivision.
     Returns `(hp_sub, is_rational, lo, hi)` covering every positive-width overlap."""
+    if starts is None:
+        starts = [a[2] for a in arcs]
+    if ends is None:
+        ends = [a[3] for a in arcs]
     selected = []
     if period is not None:
         m_lo = math.floor((first - u0) / period)
@@ -384,7 +404,10 @@ def _clip_canonical_arcs(arcs, period, u0, first, last):
     else:
         shifts = [0.0]
     for shift in shifts:
-        for hp, is_rational, k0, k1 in arcs:
+        i0 = bisect_right(ends, first - shift)
+        i1 = bisect_left(starts, last - shift)
+        for idx in range(i0, i1):
+            hp, is_rational, k0, k1 = arcs[idx]
             a, b = k0 + shift, k1 + shift
             lo, hi = max(first, a), min(last, b)
             if hi <= lo:
@@ -724,6 +747,8 @@ def offset_trim_reach(curve, segment_distance):
     arcs_of = None
     if isinstance(basis, Geom2d_BSplineCurve):
         canon_arcs, b_period, u0 = _bspline_canonical_arcs(basis, 2)
+        canon_starts = [a[2] for a in canon_arcs]
+        canon_ends = [a[3] for a in canon_arcs]
         b_low = None if b_period is not None else basis.FirstParameter()
         b_high = None if b_period is not None else basis.LastParameter()
 
@@ -732,7 +757,9 @@ def offset_trim_reach(curve, segment_distance):
                 return None
             return [
                 (sub_hp, is_rational, hi - lo)
-                for sub_hp, is_rational, lo, hi in _clip_canonical_arcs(canon_arcs, b_period, u0, t0, t1)
+                for sub_hp, is_rational, lo, hi in _clip_canonical_arcs(
+                    canon_arcs, b_period, u0, t0, t1, canon_starts, canon_ends
+                )
             ]
 
     elif isinstance(basis, Geom2d_BezierCurve):

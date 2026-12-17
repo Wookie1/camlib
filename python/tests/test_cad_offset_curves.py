@@ -449,6 +449,31 @@ class OffsetCurveBoundsTest(unittest.TestCase):
             interp_bounds.append(err)
         self.assertAlmostEqual(interp_bounds[0], interp_bounds[1], delta=1e-9)
 
+    def test_large_multispan_bspline_bounds_and_trim_reach(self):
+        # 250-span cubic B-spline verifies O(M * p^2) exact local Boehm extraction
+        # and O(log M) arc clipping stay accurate across many spans.
+        spans = 250
+        pts = [(float(i), 2.0 * math.sin(i * 0.25), 0.0) for i in range(spans + 3)]
+        knots = [float(i) for i in range(spans + 1)]
+        mults = [4] + [1] * (spans - 1) + [4]
+        sp3 = Geom_BSplineCurve(_points3(pts), _reals(knots), _ints(mults), 3)
+        ad3 = GeomAdaptor_Curve(Geom_OffsetCurve(sp3, 0.5, gp_Dir(0, 0, 1)))
+        speed, accel = cad._curve_bounds(ad3, 3)
+        d1, d2 = _sample_d1_d2(ad3, 3, n=128)
+        self.assertGreaterEqual(speed, d1 - 1e-9)
+        self.assertGreaterEqual(accel, d2 - 1e-9)
+
+        pts2 = [(x, y) for x, y, _ in pts]
+        sp2 = Geom2d_BSplineCurve(_points2(pts2), _reals(knots), _ints(mults), 3)
+        ad2 = Geom2dAdaptor_Curve(Geom2d_OffsetCurve(sp2, 0.5))
+        reach = cad._trim_reach(ad2)
+        for i in (0, 125, spans - 1):
+            t0, t1 = float(i), float(i + 1)
+            a, b = ad2.Value(t0).Coord(), ad2.Value(t1).Coord()
+            bound = reach(t0, t1, a, b, (0.0, 0.0))
+            actual = max(cad._segment_distance(ad2.Value(t0 + k / 16.0).Coord(), a, b) for k in range(17))
+            self.assertGreaterEqual(bound, actual - 1e-9)
+
     def test_refusals_name_curve_type_and_cause(self):
         def expect_refusal(oc, pattern, first=None, last=None):
             ad = GeomAdaptor_Curve(oc) if first is None else GeomAdaptor_Curve(oc, first, last)
