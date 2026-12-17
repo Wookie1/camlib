@@ -56,7 +56,14 @@ def _bezier_bounds(curve, span=1.0):
 
 def _curve_bounds(adaptor, dimension):
     """Global derivative bounds over the represented analytic/Bezier spans."""
-    from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Circle, GeomAbs_Ellipse, GeomAbs_BezierCurve, GeomAbs_BSplineCurve
+    from OCP.GeomAbs import (
+        GeomAbs_Line,
+        GeomAbs_Circle,
+        GeomAbs_Ellipse,
+        GeomAbs_BezierCurve,
+        GeomAbs_BSplineCurve,
+        GeomAbs_OffsetCurve,
+    )
 
     kind = adaptor.GetType()
     if kind == GeomAbs_Line:
@@ -88,6 +95,11 @@ def _curve_bounds(adaptor, dimension):
         spline = adaptor.BSpline()
         c1 = all(spline.Multiplicity(i) <= spline.Degree() - 1 for i in range(2, spline.NbKnots()))
         return max(b[0] for b in bounds), max(b[1] for b in bounds) if c1 else None
+    if kind == GeomAbs_OffsetCurve:
+        from ._offset_curve import offset_curve_bounds
+
+        found = offset_curve_bounds(adaptor, dimension)
+        return found.speed, found.accel
     raise ValueError(f'no derivative bound for CAD trimming/basis curve {kind}')
 
 
@@ -208,10 +220,14 @@ def _extrusion_bounds(adaptor):
 
     The derivatives of the whole curve at once (`_surface_bounds`) put the
     sharpest bend's facets on every span of it."""
-    from OCP.GeomAbs import GeomAbs_BezierCurve, GeomAbs_BSplineCurve
+    from OCP.GeomAbs import GeomAbs_BezierCurve, GeomAbs_BSplineCurve, GeomAbs_OffsetCurve
     from OCP.GeomConvert import GeomConvert_BSplineCurveToBezierCurve
 
     basis = adaptor.BasisCurve()
+    if basis.GetType() == GeomAbs_OffsetCurve:
+        from ._offset_curve import offset_extrusion_bounds
+
+        return offset_extrusion_bounds(adaptor)
     v0, v1 = adaptor.FirstVParameter(), adaptor.LastVParameter()
     if not (math.isfinite(v0) and math.isfinite(v1) and v1 > v0):
         return None
@@ -276,6 +292,7 @@ def _surface_bounds(adaptor, spline=None):
         GeomAbs_SurfaceOfExtrusion,
         GeomAbs_BSplineSurface,
         GeomAbs_BezierSurface,
+        GeomAbs_OffsetCurve,
     )
 
     kind = adaptor.GetType()
@@ -303,7 +320,10 @@ def _surface_bounds(adaptor, spline=None):
         total = torus.MajorRadius() + r
         return total, r, total, r, r
     if kind == GeomAbs_SurfaceOfExtrusion:
-        speed, accel = _curve_bounds(adaptor.BasisCurve(), 3)
+        basis = adaptor.BasisCurve()
+        if spline is not None and basis.GetType() == GeomAbs_OffsetCurve:
+            return spline.whole
+        speed, accel = _curve_bounds(basis, 3)
         return speed, 1.0, accel or 0.0, 0.0, 0.0, accel is None
     raise ValueError(f'no parametric interpolation bound for CAD surface {kind}')
 
@@ -391,10 +411,15 @@ def _trim_reach(curve):
     between the ends' feet meets it.
 
     Lines, circles and ellipses keep their closed-form sag."""
-    from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_BezierCurve
+    from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_BezierCurve, GeomAbs_OffsetCurve
+
+    kind = curve.GetType()
+    if kind == GeomAbs_OffsetCurve:
+        from ._offset_curve import offset_trim_reach
+
+        return offset_trim_reach(curve, _segment_distance)
 
     speed, accel = _curve_bounds(curve, 2)
-    kind = curve.GetType()
     poles = None
     if kind == GeomAbs_BSplineCurve:
         from OCP.Geom2dConvert import Geom2dConvert_BSplineCurveToBezierCurve
