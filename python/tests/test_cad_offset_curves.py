@@ -406,6 +406,49 @@ class OffsetCurveBoundsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"GeomAbs_OffsetCurve.*outside basis"):
             cad._curve_bounds(ad_ext_bs, 2)
 
+    def test_multispan_bspline_translation_invariance_trim_and_extrusion(self):
+        # Multi-span quadratic B-spline translated by +1000 in Y: exact Boehm knot
+        # insertion must preserve the first span's Y curvature (no float cancellation).
+        raw2 = [(0.0, 0.0), (1e-14, 0.0), (1.00000001e-6, 1e-6), (1.0, 1.0)]
+        shifted2 = [(x, y + 1000.0) for x, y in raw2]
+        knots = _reals([0.0, 1e-8, 1.0])
+        mults = _ints([3, 1, 3])
+        end = 9e-9
+
+        # 2D trim reach on both original and +1000 Y-translated multi-span splines.
+        reaches = []
+        for pts in (raw2, shifted2):
+            sp = Geom2d_BSplineCurve(_points2(pts), knots, mults, 2)
+            ad = Geom2dAdaptor_Curve(Geom2d_OffsetCurve(sp, 1.0), 0.0, end)
+            reach = cad._trim_reach(ad)
+            a, b = ad.Value(0.0).Coord(), ad.Value(end).Coord()
+            bound = reach(0.0, end, a, b, (0.0, 0.0))
+            actual = max(cad._segment_distance(ad.Value(end * i / 64).Coord(), a, b) for i in range(65))
+            self.assertGreater(actual, 0.06)
+            self.assertGreaterEqual(bound, actual)
+            reaches.append(bound)
+        self.assertAlmostEqual(reaches[0], reaches[1], delta=1e-9)
+
+        # 3D extrusion interpolation bound on both original and +1000 Y-translated splines.
+        raw3 = [(x, y, 0.0) for x, y in raw2]
+        shifted3 = [(x, y, 0.0) for x, y in shifted2]
+        interp_bounds = []
+        for pts in (raw3, shifted3):
+            sp3 = Geom_BSplineCurve(_points3(pts), knots, mults, 2)
+            ad3 = GeomAdaptor_Curve(Geom_OffsetCurve(sp3, 1.0, gp_Dir(0, 0, 1)), 0.0, end)
+            eb = _OffsetExtrusionBounds(offset_curve_bounds(ad3, 3), -1.0, 1.0)
+            uv = ((0.0, 0.0), (end, 0.0), (0.5 * end, 1.0))
+            err = cad._interpolation_error(uv, eb.local(0.0, end, 0.0, 1.0))
+            p0 = ad3.Value(0.0).Coord()
+            p1 = ad3.Value(end).Coord()
+            pm = ad3.Value(0.5 * end).Coord()
+            lin_mid = tuple(0.5 * (u + v) for u, v in zip(p0, p1))
+            actual_3d = math.dist(pm, lin_mid)
+            self.assertGreater(actual_3d, 0.08)
+            self.assertGreaterEqual(err, actual_3d)
+            interp_bounds.append(err)
+        self.assertAlmostEqual(interp_bounds[0], interp_bounds[1], delta=1e-9)
+
     def test_refusals_name_curve_type_and_cause(self):
         def expect_refusal(oc, pattern, first=None, last=None):
             ad = GeomAdaptor_Curve(oc) if first is None else GeomAdaptor_Curve(oc, first, last)

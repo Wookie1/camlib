@@ -30,14 +30,6 @@ def _project(v, dimension, direction):
     return _cross(v, direction)
 
 
-def _real_array(low, high):
-    try:
-        from OCP.TColStd import TColStd_Array1OfReal
-    except ImportError:
-        from OCP.collections import Array1_double as TColStd_Array1OfReal
-    return TColStd_Array1OfReal(low, high)
-
-
 def _offset_derivatives(m1, m2, w1, w2, s_min, abs_offset):
     m_u1 = w1 / s_min
     u1_sq = m_u1 * m_u1
@@ -323,29 +315,61 @@ def _unwrap_basis(basis, dimension):
 
 
 def _bspline_canonical_arcs(basis, dimension):
-    """Convert a B-spline (unwrapping one canonical period if periodic) to exact rational
-    Bezier arcs without calling `Segment`, returning `(arcs, period, u0)` where each entry
-    of `arcs` is `(hp_exact, is_rational, k0, k1)`."""
-    if basis.IsPeriodic():
-        period = basis.Period()
-        unwrapped = basis.Copy()
-        unwrapped.SetNotPeriodic()
-        source = unwrapped
-    else:
-        period = None
-        source = basis
-    if dimension == 3:
-        from OCP.GeomConvert import GeomConvert_BSplineCurveToBezierCurve as Converter
-    else:
-        from OCP.Geom2dConvert import Geom2dConvert_BSplineCurveToBezierCurve as Converter
-    conv = Converter(source)
-    count = conv.NbArcs()
-    if count < 1:
+    """Extract exact rational Bezier arcs directly from a B-spline's original poles,
+    weights, and knot sequence via exact `Fraction` Boehm knot insertion (no OCCT
+    floating-point conversion or `Segment`, zero coordinate-offset cancellation).
+    Returns `(arcs, period, u0)` where each entry of `arcs` is `(hp_exact, is_rational, k0, k1)`."""
+    p = basis.Degree()
+    n_orig = basis.NbPoles()
+    if p < 1 or n_orig < 2:
         raise ValueError("GeomAbs_OffsetCurve: B-spline conversion produced no arcs")
-    knots = _real_array(1, count + 1)
-    conv.Knots(knots)
-    arcs = [(*_arc_to_exact_hp(conv.Arc(i)), knots.Value(i), knots.Value(i + 1)) for i in range(1, count + 1)]
-    return arcs, period, knots.Value(1)
+    ks = basis.KnotSequence()
+    knots = [Fraction(ks.Value(i)) for i in range(ks.Lower(), ks.Upper() + 1)]
+    n_seq = len(knots) - p - 1
+    if n_seq < p + 1:
+        raise ValueError("GeomAbs_OffsetCurve: B-spline conversion produced no arcs")
+    orig_pts = [tuple(Fraction(c) for c in basis.Pole(i).Coord()) for i in range(1, n_orig + 1)]
+    orig_weights = [Fraction(basis.Weight(i)) for i in range(1, n_orig + 1)]
+    if min(orig_weights) <= 0:
+        raise ValueError("GeomAbs_OffsetCurve: all weights must be positive")
+    hp = [
+        (tuple(orig_weights[idx % n_orig] * c for c in orig_pts[idx % n_orig]), orig_weights[idx % n_orig])
+        for idx in range(n_seq)
+    ]
+    dim = len(hp[0][0])
+    is_rational = bool(basis.IsRational())
+    period = basis.Period() if basis.IsPeriodic() else None
+
+    distinct = []
+    for j in range(basis.FirstUKnotIndex(), basis.LastUKnotIndex() + 1):
+        kv = Fraction(basis.Knot(j))
+        if not distinct or kv > distinct[-1]:
+            distinct.append(kv)
+    if len(distinct) < 2:
+        raise ValueError("GeomAbs_OffsetCurve: B-spline conversion produced no arcs")
+
+    for u in distinct:
+        s = sum(1 for x in knots if x == u)
+        for _ in range(p - s):
+            k = max(i for i, x in enumerate(knots) if x <= u)
+            new_hp = list(hp[: k - p + 1])
+            for i in range(k - p + 1, k - s + 1):
+                alpha = (u - knots[i]) / (knots[i + p] - knots[i])
+                one_m = 1 - alpha
+                p0, w0 = hp[i - 1]
+                p1, w1 = hp[i]
+                new_hp.append((tuple(one_m * p0[d] + alpha * p1[d] for d in range(dim)), one_m * w0 + alpha * w1))
+            new_hp.extend(hp[k - s :])
+            knots = knots[: k + 1] + [u] + knots[k + 1 :]
+            hp = new_hp
+            s += 1
+
+    arcs = []
+    for s_idx in range(len(distinct) - 1):
+        u0, u1 = distinct[s_idx], distinct[s_idx + 1]
+        k = max(i for i, x in enumerate(knots) if x == u0)
+        arcs.append((hp[k - p : k + 1], is_rational, float(u0), float(u1)))
+    return arcs, period, float(distinct[0])
 
 
 def _clip_canonical_arcs(arcs, period, u0, first, last):
