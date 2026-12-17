@@ -208,6 +208,7 @@ _EXPORTS = {
             "TurnBoreRough",
             "BarDepthOfCut",
             "TurnBoreFinish",
+            "finishing_feed_mm_rev",
             "FaceGroove",
             "FaceGrooveInsert",
             "TurnFaceGroove",
