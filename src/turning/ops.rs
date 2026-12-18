@@ -2098,8 +2098,8 @@ impl Planner<'_> {
                         )?;
                         after.apply(&changes)?;
                         // Where it covers a bin in part, what it certainly
-                        // cleared there (#509).
-                        for r in after.line_rings(&c, tool.rn, side, step.slack) {
+                        // cleared there (#509; an arc piece, #252).
+                        for r in after.swept_rings(&c, tool.rn, side, step.slack, step.sag) {
                             after.record_nose_ring(r);
                         }
                     }
@@ -2147,8 +2147,8 @@ impl Planner<'_> {
                         )?;
                         after.apply(&changes)?;
                         // Where it covers a bin in part, what it certainly
-                        // cleared there (#509).
-                        for r in after.line_rings(&c, tool.rn, side, step.slack) {
+                        // cleared there (#509; an arc piece, #252).
+                        for r in after.swept_rings(&c, tool.rn, side, step.slack, step.sag) {
                             after.record_nose_ring(r);
                         }
                     }
@@ -2287,10 +2287,45 @@ impl Planner<'_> {
                             .iter()
                             .flat_map(|c| pose(*c).into_iter().map(|q| [q[0] - c[0], q[1] - c[1]]))
                             .collect::<Vec<_>>();
-                        super::rub::exposed_fixed(&local, &shields)
+                        let fixed: Vec<Vec<[f64; 2]>> = super::rub::exposed_fixed(&local, &shields)
                             .iter()
                             .map(|part| carried(part, points))
-                            .collect()
+                            .collect();
+                        // That counts only the face where it is. What the
+                        // face has swept earlier in the piece is clear too
+                        // (#252): the piece along its chord, enclosed
+                        // (`rub.rs`). Both hold everything exposed, so the
+                        // piece rubs only if it does by both. (A thread's
+                        // crests stay where the insert has passed.)
+                        let (a, corner, b) = (points[0], points[1], points[2]);
+                        let by = [b[0] - a[0], b[1] - a[1]];
+                        let length = by[0].hypot(by[1]);
+                        let worst = |parts: &[Vec<[f64; 2]>]| {
+                            parts
+                                .iter()
+                                .map(|part| into(part))
+                                .fold(f64::NEG_INFINITY, f64::max)
+                        };
+                        let rub = worst(&fixed);
+                        if rub <= 0. || kind == MoveKind::Thread || length <= 0. {
+                            return rub;
+                        }
+                        let mut normal = [by[1] / length, -by[0] / length];
+                        let mut bow =
+                            normal[0] * (corner[0] - a[0]) + normal[1] * (corner[1] - a[1]);
+                        if bow < 0. {
+                            normal = [-normal[0], -normal[1]];
+                            bow = -bow;
+                        }
+                        return rub.min(worst(&super::rub::exposed_bowed(
+                            &local,
+                            &shields,
+                            a,
+                            by,
+                            normal,
+                            [0., bow],
+                            step.slack,
+                        )));
                     };
                     parts
                         .iter()

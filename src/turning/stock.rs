@@ -675,6 +675,49 @@ impl TurnStock {
         rings
     }
 
+    /// The same for a piece of any nose path (#252): a straight one as it
+    /// is; an arc piece by its chord. An arc piece stays within its sagitta
+    /// `sag` of its chord, on one side of it, and the point of the arc
+    /// level with a point of the chord (across the chord) is that near it:
+    /// the nose shrunk by the sagitta, carried along the chord, is inside
+    /// the nose's sweep along the arc, so what that capsule certainly
+    /// clears the arc does. An arc piece's sweep that ends inside a bin was
+    /// not known to the next move at all.
+    pub fn swept_rings(
+        &self,
+        curve: &Curve,
+        rn: f64,
+        side: TurnSide,
+        slack: f64,
+        sag: f64,
+    ) -> Vec<[f64; 4]> {
+        match curve {
+            Curve::Line { .. } => self.line_rings(curve, rn, side, slack),
+            Curve::Arc {
+                start,
+                end,
+                plane: Plane::Xz,
+                sweep_rad,
+                ..
+            } if sag.is_finite()
+                && sag >= 0.
+                && sweep_rad.abs() <= std::f64::consts::FRAC_PI_2
+                && (start[0], start[2]) != (end[0], end[2]) =>
+            {
+                self.line_rings(
+                    &Curve::Line {
+                        start: *start,
+                        end: *end,
+                    },
+                    rn,
+                    side,
+                    slack + sag,
+                )
+            }
+            _ => vec![],
+        }
+    }
+
     /// The highest radius material may have along z, outside: pieces `[z0,
     /// z1, r]` tiling the stock's length in order, 0 where a bin holds no
     /// material. A bin's outer upper bound, lowered within it where removed
@@ -1138,6 +1181,88 @@ mod tests {
             start: [a[0], 0., a[1]],
             end: [b[0], 0., b[1]],
         }
+    }
+
+    #[test]
+    fn an_arc_piece_that_ends_inside_a_bin_is_known_to_the_next_move() {
+        // #252: a nose following an arc down into the bar and stopping
+        // inside a bin (bins of 0.5 mm from z -50). The bin keeps the
+        // height of what still stands in it; what the arc certainly cut
+        // beside that was not recorded, and the next move found the whole
+        // bin standing.
+        let mut s = TurnStock::new(spec()).unwrap();
+        let rn = 0.4;
+        // The nose centre on a circle of radius 6 about (r 24, z -20.2),
+        // from 0.25 rad before its lowest point to 0.1 rad before it: a
+        // piece 0.9 mm long that bows 0.017 mm from its chord.
+        let (centre, radius, a0, sweep) = ([24., -20.2], 6., 0.25_f64, -0.15_f64);
+        let on = |a: f64| [centre[0] - radius * a.cos(), centre[1] - radius * a.sin()];
+        let (from, to) = (on(a0), on(a0 + sweep));
+        let arc = Curve::Arc {
+            start: [from[0], 0., from[1]],
+            end: [to[0], 0., to[1]],
+            center: [centre[0], 0., centre[1]],
+            plane: Plane::Xz,
+            sweep_rad: sweep,
+        };
+        let sag = radius * (1. - (sweep.abs() / 2.).cos());
+        assert!(sag > 0.016 && sag < 0.018);
+        s.apply(&s.preview(&arc, rn, TurnSide::Outer, 1e-4).unwrap())
+            .unwrap();
+        // The lowest the nose's sweep along the arc itself reaches at z:
+        // from the circle, not from the engine.
+        let reach = |z: f64| {
+            (0..=20_000)
+                .filter_map(|k| {
+                    let c = on(a0 + sweep * k as f64 / 20_000.);
+                    let d = z - c[1];
+                    (d.abs() <= rn).then(|| c[0] - (rn * rn - d * d).sqrt())
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let rings = s.swept_rings(&arc, rn, TurnSide::Outer, 0., sag);
+        assert!(!rings.is_empty(), "{rings:?}");
+        let before = s.outer_top();
+        for &[p, q, floor, top] in &rings {
+            assert!(q > p && top == 20.);
+            // In a bin the sweep covers only in part, which still stands
+            // at the bar's radius.
+            let bin = s.bin_index((p + q) / 2.);
+            assert_eq!(s.cells()[bin].outer.upper_mm, 20.);
+            let [za, zb] = s.bin(bin);
+            assert!(p > za || q < zb);
+            // Sound: everywhere in the ring the arc's own sweep reaches at
+            // least as low as the ring's floor; and close: within the
+            // sagitta and the corner of the capsule's end of it somewhere.
+            let mut nearest = f64::INFINITY;
+            for k in 0..=400 {
+                let z = p + (q - p) * k as f64 / 400.;
+                assert!(reach(z) <= floor + 1e-9, "{z}: {} over {floor}", reach(z));
+                nearest = nearest.min(floor - reach(z));
+            }
+            assert!(nearest < 0.1, "{nearest}");
+            s.record_nose_ring([p, q, floor, top]);
+        }
+        // The next move finds the ring's part of the bin cut, the rest of
+        // the stock as it was.
+        let after = s.outer_top();
+        let at = |top: &[[f64; 3]], z: f64| top.iter().find(|t| t[0] <= z && z < t[1]).unwrap()[2];
+        let [p, q, floor, _] = rings[0];
+        assert_eq!(at(&before, (p + q) / 2.), 20.);
+        assert_eq!(at(&after, (p + q) / 2.), floor);
+        assert_eq!(at(&after, -30.), 20.);
+        // Nothing is made of more than a quarter turn, an inside tool, or
+        // a sagitta that leaves no nose.
+        let wide = Curve::Arc {
+            start: [from[0], 0., from[1]],
+            end: [to[0], 0., to[1]],
+            center: [centre[0], 0., centre[1]],
+            plane: Plane::Xz,
+            sweep_rad: 2.,
+        };
+        assert!(s.swept_rings(&wide, rn, TurnSide::Outer, 0., sag).is_empty());
+        assert!(s.swept_rings(&arc, rn, TurnSide::Inner, 0., sag).is_empty());
+        assert!(s.swept_rings(&arc, rn, TurnSide::Outer, 0., rn).is_empty());
     }
 
     #[test]

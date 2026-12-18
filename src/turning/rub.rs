@@ -53,10 +53,31 @@
 //! point's radius is a convex function of the move's parameter, so its
 //! chord is never below it, which is the safe side in a bore.
 //!
+//! An arc piece (#252) is parametrised by how far along its chord the nose
+//! centre is: at most a quarter turn, so that only ever grows. With the
+//! chord from a by D, n its unit normal, the centre at the share τ of the
+//! chord is at a + τ·D + h·n + e, where h is in the piece's bow [h0, h1]
+//! (0 on the chord, to its tangents' corner) and e, within the piece's
+//! slack, is how far the path may stray from its circle. Then, exactly:
+//!
+//! - where the face is at the share s, it holds a + s·D + T clear, with
+//!   T = the shield moved by every h·n and e at once, i.e. each of its
+//!   sides n_i·x <= c_i drawn in to c_i + min(h0·n_i·n, h1·n_i·n) - slack;
+//!   so at τ the space a + T ⊕ [0, τ]·D is clear, a straight move's clear
+//!   space with a smaller shield;
+//! - a body point is, at τ, in a + τ·D + B, with B the body grown by the
+//!   bow and the slack: a straight move's track of a larger body.
+//!
+//! So `exposed_bowed` is `exposed_line` of the larger body against the
+//! smaller shield along the chord: everything exposed on the arc is in it.
+//! Nothing is allowed for; the bow (a quarter of the tolerance at most) is
+//! taken on the refusing side twice.
+//!
 //! Limits (each on the refusing side):
-//! - An arc piece is not parametrised: only the face where it is at that
-//!   instant counts as clear (`exposed_fixed`), not what it swept earlier in
-//!   the same piece.
+//! - An arc piece's exposed set is enclosed, not exact: by the bow above,
+//!   and no better than `exposed_fixed` (only the face where it is) where
+//!   that is smaller. In a bore the body is the hull of its images at the
+//!   piece's points.
 //! - A threading pass leaves its crests: only the face where it is counts.
 //! - The stock a move finds holds, per z bin, the highest material left in
 //!   the bin, lowered where an earlier straight move's nose certainly
@@ -163,6 +184,34 @@ impl Shield {
                 if let Some(c) = self.support(m) {
                     out.push((m, 0., c + dot(m, from)));
                 }
+            }
+        }
+        out
+    }
+
+    /// The same for an arc piece along its chord from `from` by `by`
+    /// (module note): the shield drawn in by the piece's bow along the unit
+    /// `normal` of the chord and by its `slack` every way.
+    fn over_bowed(
+        &self,
+        from: P2,
+        by: P2,
+        normal: P2,
+        bow: [f64; 2],
+        slack: f64,
+    ) -> Vec<HalfSpace> {
+        let drawn_in = |n: P2| {
+            let along = dot(n, normal);
+            (along * bow[0]).min(along * bow[1]).min(0.) - slack * (n[0].abs() + n[1].abs())
+        };
+        let mut out: Vec<HalfSpace> = self
+            .planes
+            .iter()
+            .map(|&(n, c)| (n, dot(n, by).max(0.), c + drawn_in(n) + dot(n, from)))
+            .collect();
+        for m in [normal, [-normal[0], -normal[1]]] {
+            if let Some(c) = self.support(m) {
+                out.push((m, 0., c + drawn_in(m) + dot(m, from)));
             }
         }
         out
@@ -274,15 +323,58 @@ pub(crate) fn exposed_line(
     by: P2,
     trailing: bool,
 ) -> Vec<Vec<P2>> {
+    let clear: Vec<Vec<HalfSpace>> = shields
+        .iter()
+        .map(|s| s.over_line(from, by, trailing))
+        .collect();
+    exposed_track(w0, w1, &clear)
+}
+
+/// Everywhere a tool piece is while it is not in clear space on an arc
+/// piece, enclosed (module note): `body` is the piece in the tool's frame (a
+/// convex polygon holding it at every pose of the piece), the nose centre
+/// goes from `from` to `from + by` staying, along the chord's unit
+/// `normal`, within `bow` of the chord (`bow[0] <= 0 <= bow[1]`) and within
+/// `slack` of that path, never turning back along the chord.
+pub(crate) fn exposed_bowed(
+    body: &[P2],
+    shields: &[Shield],
+    from: P2,
+    by: P2,
+    normal: P2,
+    bow: [f64; 2],
+    slack: f64,
+) -> Vec<Vec<P2>> {
+    let grown = hull(
+        body.iter()
+            .flat_map(|p| {
+                bow.into_iter().flat_map(move |h| {
+                    [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|e| {
+                        [
+                            p[0] + from[0] + h * normal[0] + slack * e[0],
+                            p[1] + from[1] + h * normal[1] + slack * e[1],
+                        ]
+                    })
+                })
+            })
+            .collect(),
+    );
+    let end: Vec<P2> = grown.iter().map(|p| [p[0] + by[0], p[1] + by[1]]).collect();
+    let clear: Vec<Vec<HalfSpace>> = shields
+        .iter()
+        .map(|s| s.over_bowed(from, by, normal, bow, slack))
+        .collect();
+    exposed_track(&grown, &end, &clear)
+}
+
+/// The track of a convex polygon from `w0` (t = 0) to `w1` (t = 1), less
+/// the clear spaces.
+fn exposed_track(w0: &[P2], w1: &[P2], clear: &[Vec<HalfSpace>]) -> Vec<Vec<P2>> {
     let (k0, k1) = (w0.len(), w1.len());
     let points: Vec<P3> = w0
         .iter()
         .map(|p| [p[0], p[1], 0.])
         .chain(w1.iter().map(|p| [p[0], p[1], 1.]))
-        .collect();
-    let clear: Vec<Vec<HalfSpace>> = shields
-        .iter()
-        .map(|s| s.over_line(from, by, trailing))
         .collect();
     // Wholly inside one clear space (the usual case: the insert's body
     // under its face): nothing is exposed.
@@ -338,7 +430,7 @@ pub(crate) fn exposed_line(
             points,
             edges: Some(edges),
         },
-        &clear,
+        clear,
     )
 }
 
@@ -608,6 +700,216 @@ mod tests {
             (below[0] + 10.5).abs() < 1e-9 && (below[1] - 0.5).abs() < 1e-9,
             "{below:?}"
         );
+    }
+
+    /// An arc piece: its ends, the unit normal of its chord toward the
+    /// corner of its end tangents, and how far that corner is from the
+    /// chord (the piece bows no further).
+    struct Bowed {
+        centre: P2,
+        radius: f64,
+        a0: f64,
+        sweep: f64,
+    }
+    impl Bowed {
+        fn at(&self, t: f64) -> P2 {
+            let a = self.a0 + self.sweep * t;
+            [
+                self.centre[0] + self.radius * a.cos(),
+                self.centre[1] + self.radius * a.sin(),
+            ]
+        }
+        /// (from, by, normal, bow) as `exposed_bowed` takes them.
+        fn chord(&self) -> (P2, P2, P2, [f64; 2]) {
+            let (a, b) = (self.at(0.), self.at(1.));
+            let by = [b[0] - a[0], b[1] - a[1]];
+            let l = by[0].hypot(by[1]);
+            let half = self.a0 + self.sweep / 2.;
+            let grow = self.radius / (self.sweep.abs() / 2.).cos();
+            let corner = [
+                self.centre[0] + grow * half.cos(),
+                self.centre[1] + grow * half.sin(),
+            ];
+            let mut normal = [by[1] / l, -by[0] / l];
+            let mut h = dot(normal, [corner[0] - a[0], corner[1] - a[1]]);
+            if h < 0. {
+                normal = [-normal[0], -normal[1]];
+                h = -h;
+            }
+            (a, by, normal, [0., h])
+        }
+    }
+
+    /// The enclosure of an arc piece's exposed set holds the set the
+    /// definition gives, sampled on the arc itself: every body point at
+    /// every sampled instant that is not under the face where the face is
+    /// or has been on the arc lies in one of the polygons. Arcs of every
+    /// size up to a quarter turn, bowing either way, with and without
+    /// slack.
+    #[test]
+    fn an_arc_pieces_enclosure_holds_everything_exposed_on_the_arc() {
+        let mut numbers = Numbers(11);
+        let (guard, margin) = (0.01, 2e-3);
+        let (mut exposed_points, mut shielded_points, mut cases) = (0, 0, 0);
+        for case in 0..44 {
+            let up = case % 2 == 0;
+            let face = numbers.polygon([0., 0.], 3.);
+            let centre = [2. * (numbers.next() - 0.5), 2. * (numbers.next() - 0.5)];
+            let body = numbers.polygon(centre, 4.);
+            if face.len() < 3 || body.len() < 3 {
+                continue;
+            }
+            cases += 1;
+            let sign = if case % 4 < 2 { 1. } else { -1. };
+            let arc = Bowed {
+                centre: [10. * numbers.next(), 20. + 5. * numbers.next()],
+                radius: 0.5 + 5. * numbers.next(),
+                a0: std::f64::consts::TAU * numbers.next(),
+                sweep: sign * (0.02 + 1.2 * numbers.next()),
+            };
+            // A path that strays from its circle by up to the slack (a
+            // radius blended to an end off the circle).
+            let slack = if case % 3 == 0 { 0.004 } else { 0. };
+            let path = |t: f64| {
+                let p = arc.at(t);
+                let a = arc.a0 + arc.sweep * t;
+                [p[0] + slack * t * a.cos(), p[1] + slack * t * a.sin()]
+            };
+            let open = if up { [0., 1.] } else { [0., -1.] };
+            let shield = Shield::new(&face, open, guard).unwrap();
+            let (from, by, normal, bow) = arc.chord();
+            let polygons = exposed_bowed(
+                &body,
+                std::slice::from_ref(&shield),
+                from,
+                by,
+                normal,
+                bow,
+                slack,
+            );
+            let steps = 8000;
+            assert!(arc.radius * arc.sweep.abs() / steps as f64 <= margin / 2.);
+            let clear = |x: P2, t: f64| -> bool {
+                let last = (t * steps as f64).floor() as usize;
+                std::iter::once(t)
+                    .chain((0..=last).map(|k| k as f64 / steps as f64))
+                    .any(|s| {
+                        let c = path(s);
+                        in_shield(&face, up, guard + margin, [x[0] - c[0], x[1] - c[1]])
+                    })
+            };
+            let samples = points_of(&body);
+            for k in 0..=20 {
+                let t = k as f64 / 20.;
+                let c = path(t);
+                for w in &samples {
+                    let x = [c[0] + w[0], c[1] + w[1]];
+                    if clear(x, t) {
+                        shielded_points += 1;
+                        continue;
+                    }
+                    exposed_points += 1;
+                    assert!(
+                        polygons.iter().any(|p| inside(p, x, 1e-7)),
+                        "case {case}: {x:?} at {t} is exposed and in no polygon"
+                    );
+                }
+            }
+        }
+        assert!(cases > 30 && exposed_points > 5_000 && shielded_points > 5_000);
+    }
+
+    /// #252, the first case. A part of the body that trails the face along
+    /// an arc piece is where the face has just been. With only the face's
+    /// own place counted (`exposed_fixed`, carried along the piece) it is
+    /// exposed all along, over stock the face removed before it came; on
+    /// the arc itself (sampled here, from the definition) it is exposed
+    /// only until the face's sweep reaches it; and the enclosure says so.
+    #[test]
+    fn what_trails_the_face_along_an_arc_piece_is_not_refused() {
+        // A face 2 wide, open upward; a body 0.4 behind its back, above
+        // its floor. The nose centre runs 3 along -u on a gentle arc
+        // (radius 40) that bows 0.028 from its chord (its tangents' corner
+        // is 0.056 from it).
+        let face = [[-1., 0.], [1., 0.], [1., 1.], [-1., 1.]];
+        let body = vec![[1.4, 0.5], [2.4, 0.5], [2.4, 1.5], [1.4, 1.5]];
+        let guard = 0.01;
+        let shield = [Shield::new(&face, [0., 1.], guard).unwrap()];
+        let half = (1.5f64 / 40.).asin();
+        let arc = Bowed {
+            centre: [0., 40.],
+            radius: 40.,
+            a0: -std::f64::consts::FRAC_PI_2 + half,
+            sweep: -2. * half,
+        };
+        let (from, by, normal, bow) = arc.chord();
+        assert!((by[0] + 3.).abs() < 1e-9 && by[1].abs() < 1e-9 && bow[1] < 0.06);
+        // The stock this piece finds: a shoulder the face is about to cut,
+        // from just ahead of the face's first column to the piece's end,
+        // standing above the body's floor.
+        let stock = |x: P2| x[0] <= from[0] - 1.05 && x[1] >= 0.2;
+        // From the definition, on the arc: no body point is in the stock
+        // while it is not under the face where the face is or has been.
+        let steps = 6000;
+        let mut worst_start = f64::INFINITY;
+        for k in 0..=600 {
+            let t = k as f64 / 600.;
+            let c = arc.at(t);
+            for w in points_of(&body) {
+                let x = [c[0] + w[0], c[1] + w[1]];
+                let last = (t * steps as f64).floor() as usize;
+                let clear = (0..=last).map(|i| i as f64 / steps as f64).any(|s| {
+                    let c = arc.at(s);
+                    in_shield(&face, true, guard, [x[0] - c[0], x[1] - c[1]])
+                });
+                if !clear {
+                    worst_start = worst_start.min(x[0]);
+                    assert!(!stock(x), "{x:?} at {t}");
+                }
+            }
+        }
+        // (It is exposed at first: behind the face's first column.)
+        assert!(worst_start.is_finite() && worst_start > from[0] + 1.);
+        let reaches = |polygons: &[Vec<P2>]| {
+            polygons.iter().any(|polygon| {
+                // The polygon's lowest u at or above the stock's floor.
+                let n = polygon.len();
+                (0..n).any(|i| {
+                    let (p, q) = (polygon[i], polygon[(i + 1) % n]);
+                    (0..=200).any(|k| {
+                        let t = k as f64 / 200.;
+                        stock([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t])
+                    })
+                })
+            })
+        };
+        // Refused before: the body, beside the face, carried along the
+        // whole piece (the hull of its poses at the ends and the corner).
+        let corner = [
+            from[0] + by[0] / 2. + normal[0] * bow[1],
+            from[1] + normal[1] * bow[1],
+        ];
+        let carried: Vec<Vec<P2>> = exposed_fixed(&body, &shield)
+            .iter()
+            .map(|part| {
+                hull(
+                    [from, corner, [from[0] + by[0], from[1] + by[1]]]
+                        .iter()
+                        .flat_map(|c| part.iter().map(|p| [p[0] + c[0], p[1] + c[1]]))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert!(reaches(&carried));
+        // Admitted now.
+        let enclosed = exposed_bowed(&body, &shield, from, by, normal, bow, 0.);
+        assert!(!enclosed.is_empty() && !reaches(&enclosed));
+        // And still refused where it should be: the same body ahead of the
+        // face runs into the shoulder before the face has cut it.
+        let ahead: Vec<P2> = body.iter().map(|p| [p[0] - 3.8, p[1]]).collect();
+        assert!(reaches(&exposed_bowed(
+            &ahead, &shield, from, by, normal, bow, 0.
+        )));
     }
 
     /// Without a parametrised move, the body less the face's own place.
