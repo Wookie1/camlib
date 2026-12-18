@@ -2298,12 +2298,12 @@ height linear in the angle about the arc's centre. What the run's own heights
 are off that line is counted in the arc's band with its distance from the
 run in plan, and each climbing chord is bounded against the part by its own
 contact, in pieces where one support does not reach its ends. A spiral over a
-20 mm dome on a 60 x 50 mm block, 0.5 mm pitch, posts in 498 blocks with it
-where its lines were 8,600 (249 helices on the dome). Two things decide how
+20 mm dome on a 60 x 50 mm block, 0.5 mm pitch, posts in 530 blocks with it
+where its lines were 8,600 (240 helices on the dome). Two things decide how
 much is fitted. The mesh: the ball's path follows the facets, and an arc may
 be half the path error (0.0025 mm by default) off its run, so on a mesh
 coarser than that the path wanders more than a helix can follow (the same
-dome meshed to 0.01 mm: 247 helices, and 5,651 of its 8,542 lines left);
+dome meshed to 0.01 mm: 334 helices, and 3,600 of its 8,542 lines left);
 give curved faces a mesh as fine as the arc's band if helices are wanted. And
 the controller: a helix whose climb is under the post's output resolution is
 refused at posting ("helix pitch collapses at output precision"), which is

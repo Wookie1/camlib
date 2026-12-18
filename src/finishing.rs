@@ -2654,7 +2654,7 @@ impl ParallelPlan {
         let hi = [spec.max_mm[0] + radius, spec.max_mm[1] + radius];
         // Reserve part of the pattern error for the optional fitted arc.
         let sagitta = if fine_chords(op) {
-            op.path_error_mm / 4.
+            op.path_error_mm * FINE_CHORD
         } else {
             op.path_error_mm
         };
@@ -3662,13 +3662,11 @@ impl ParallelPlan {
             }
             dropped.push(end);
             // Vertices on one straight line are merged. With `fit_arcs` the
-            // pattern was chorded four times finer, to leave three quarters
-            // of the path error for an arc; where no arc is fitted (a
-            // sloping pass is not one), those three quarters go to merging
-            // chords instead: a chord may leave out vertices up to that far
-            // from it (the pattern is within the last quarter of the chords
-            // it was given as), so the option does not cost blocks where it
-            // cannot save them (#23).
+            // pattern was chorded finer (`FINE_CHORD`), to leave three
+            // quarters of the path error for an arc; where no arc is fitted
+            // those three quarters go to merging chords instead: a chord
+            // may leave out vertices up to that far from it (the pattern is
+            // within the rest of the chords it was given as) (#23).
             let off_chord = if self.fine_chords() {
                 0.75 * self.op.path_error_mm
             } else {
@@ -4533,7 +4531,7 @@ impl ParallelPlan {
 /// Two-way distance bound between the line run and arc. Each source chord
 /// differs from the chord of its radially projected ends by at most the
 /// larger endpoint shift. The intervening minor arc adds its sagitta.
-/// Whether the pattern is chorded at a quarter of the path error, leaving
+/// Whether the pattern is chorded finer (`FINE_CHORD` of the path error), leaving
 /// the rest of it for a fitted arc or, where none is fitted, for merging
 /// chords.
 fn fine_chords<G>(op: &ParallelOperation<G>) -> bool {
@@ -4542,6 +4540,19 @@ fn fine_chords<G>(op: &ParallelOperation<G>) -> bool {
         && op.rest_threshold_mm.is_none()
         && (op.slope_from_deg, op.slope_to_deg) == (0., 90.)
 }
+
+/// With `fit_arcs` a pattern is chorded this share of the path error fine,
+/// to leave room for an arc. Three sixteenths, measured against a quarter
+/// (#23): the finer run lies nearer the curve, so more of it fits inside an
+/// arc's band where the mesh's facets make the path wander (a spiral on a
+/// 20 mm dome meshed to 0.01 mm, with helices: 7,955 cut moves at a quarter,
+/// 6,067 here; on a 0.002 mm mesh 2,463 and 2,538). Where no arc fits, two
+/// such chords merged have their middle vertex three quarters of the path
+/// error off the merged chord, the most `next_cut` allows. A pass with no
+/// arc in it still costs blocks with the option (a spiral on a sloping
+/// plane: 2,458 without, 3,610 with), so the option is for surfaces that
+/// have arcs.
+const FINE_CHORD: f64 = 3. / 16.;
 
 /// The most vertices of a run one fitted arc may take (`fitted_cut`): 128
 /// chords. It tries the whole run, then a half, down to a sixteenth of it.
