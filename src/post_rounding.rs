@@ -48,6 +48,31 @@ impl RadiusTolerance {
     }
 }
 
+/// The value a decoder reads from `value` written with `decimals` decimals:
+/// `format_number(value, decimals)` parsed, without the text when the digit
+/// the rounding turns on is clear.
+///
+/// With `scaled = value * 10^decimals` under 1e9 in size (so its rounding
+/// error is under 2e-7) and more than 1e-3 from a half, the text's last digit
+/// is `k = round(scaled)` whichever way a tie would go, and the text parses
+/// to the binary64 nearest k / 10^decimals, which is what the division gives
+/// (k and 10^decimals are exact, and division is correctly rounded). A zero
+/// word is written without a sign. Anything else takes the text.
+fn word_value(value: f64, decimals: usize) -> Result<f64, String> {
+    if !value.is_finite() || value.abs() > 1e6 {
+        return Err("invalid post number".into());
+    }
+    let power = 10f64.powi(decimals as i32);
+    let scaled = value * power;
+    if decimals <= 9 && scaled.abs() < 1e9 && ((scaled - scaled.floor()) - 0.5).abs() > 1e-3 {
+        let k = scaled.round();
+        return Ok(if k == 0. { 0. } else { k / power });
+    }
+    format_number(value, decimals)?
+        .parse::<f64>()
+        .map_err(|e| e.to_string())
+}
+
 /// Start and end radius (mm) of circular words, and their mismatch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArcRadii {
@@ -123,8 +148,53 @@ pub fn arc_radii(start: [f64; 2], end: [f64; 2], offset: [f64; 2], unit: f64) ->
 
 /// `max_sweep_rad`: the largest sweep the machine accepts in one block;
 /// candidates whose written sweep exceeds it are not taken.
+///
+/// A post asks for an arc's words twice running, once to decide how the arc
+/// is written and once to write it: the last answer is kept per thread and
+/// given again for the same question, compared bit for bit.
 #[allow(clippy::too_many_arguments)]
 pub fn circular_words(
+    source: &Curve,
+    start: Vec3,
+    unit: f64,
+    decimals: usize,
+    geometry_tolerance: f64,
+    output_tolerance: f64,
+    radius_tolerance: RadiusTolerance,
+    max_sweep_rad: f64,
+) -> Result<(Vec3, Vec3), String> {
+    type Answer = Result<(Vec3, Vec3), String>;
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(String, Answer)>> = const { std::cell::RefCell::new(None) };
+    }
+    // `{:?}` of a binary64 is its shortest exact text, and tells -0 from 0.
+    let question = format!(
+        "{source:?} {start:?} {unit:?} {decimals} {geometry_tolerance:?} {output_tolerance:?} \
+         {radius_tolerance:?} {max_sweep_rad:?}"
+    );
+    if let Some(answer) = LAST.with(|last| {
+        last.borrow()
+            .as_ref()
+            .and_then(|(asked, answer)| (*asked == question).then(|| answer.clone()))
+    }) {
+        return answer;
+    }
+    let answer = choose_circular_words(
+        source,
+        start,
+        unit,
+        decimals,
+        geometry_tolerance,
+        output_tolerance,
+        radius_tolerance,
+        max_sweep_rad,
+    );
+    LAST.with(|last| *last.borrow_mut() = Some((question, answer.clone())));
+    answer
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_circular_words(
     source: &Curve,
     start: Vec3,
     unit: f64,
@@ -163,12 +233,7 @@ pub fn circular_words(
         return Err("split multi-turn circular output before formatting".into());
     }
     let [u, v, a] = plane.axes();
-    let quantize = |value: f64| -> Result<f64, String> {
-        Ok(format_number(value / unit, decimals)?
-            .parse::<f64>()
-            .map_err(|e| e.to_string())?
-            * unit)
-    };
+    let quantize = |value: f64| word_value(value / unit, decimals).map(|word| word * unit);
     let mut end = source.end();
     for value in &mut end {
         *value = quantize(*value)?;
@@ -204,6 +269,9 @@ pub fn circular_words(
     for k in [u, v] {
         offsets[k] = quantize(center[k] - start[k])?;
     }
+    let closes_most = radius_tolerance
+        .written_mm
+        .max((geometry_tolerance * 0.5).max(1e-9));
     let assess = |end: Vec3, offsets: Vec3| -> Option<f64> {
         let mut c = start;
         for k in [u, v] {
@@ -220,6 +288,15 @@ pub fn circular_words(
             unit,
         );
         if radii.start < 1e-6 || !radius_tolerance.accepts_arc(&radii) {
+            return None;
+        }
+        // The arc below sweeps from the start to the direction of the end at
+        // the start radius, so it misses the end by the radius mismatch, and
+        // `prepare` refuses it beyond `closes_within` (at most `closes_most`).
+        // Words further apart than that, with a margin a thousand times the
+        // rounding of either computation, are refused here without building
+        // the arc: nearly every candidate of the searches below.
+        if radii.error > closes_most + 1e-9 {
             return None;
         }
         let angle = (x * ey - y * ex).atan2(x * ex + y * ey);
@@ -399,6 +476,52 @@ mod tests {
         relative: 0.,
         written_mm: 0.005,
     };
+    /// The quick word value is the written text's, bit for bit: random
+    /// values of every size and precision, values on and next to a rounding
+    /// tie, zeros of both signs, and the range's ends.
+    #[test]
+    fn a_word_value_is_what_its_text_parses_to() {
+        let text = |value: f64, decimals: usize| {
+            format_number(value, decimals).map(|t| t.parse::<f64>().unwrap().to_bits())
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut checked = 0;
+        for case in 0..400_000 {
+            let decimals = 2 + case % 8;
+            let step = 10f64.powi(-(decimals as i32));
+            let size = [1e-4, 1., 50., 1e3, 1e6][case % 5];
+            let base = ((next() % 2_000_001) as f64 / 1e6 - 1.) * size;
+            let value = match case % 6 {
+                // On a tie of the last decimal, and a few bits either side.
+                0 | 1 => {
+                    let tie = ((base / step).floor() + 0.5) * step;
+                    f64::from_bits(tie.to_bits().wrapping_add(next() % 9).wrapping_sub(4))
+                }
+                // On a word, and a few bits either side.
+                2 => {
+                    let word = (base / step).round() * step;
+                    f64::from_bits(word.to_bits().wrapping_add(next() % 9).wrapping_sub(4))
+                }
+                3 => [0., -0., 1e6, -1e6, step / 2., -step / 2., 1e-300, -1e-300][case / 6 % 8],
+                _ => base,
+            };
+            assert_eq!(
+                word_value(value, decimals).map(f64::to_bits),
+                text(value, decimals),
+                "{value:e} at {decimals} decimals"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 400_000);
+        assert!(word_value(1.000_000_1e6, 3).is_err() && word_value(f64::NAN, 3).is_err());
+    }
+
     /// LinuxCNC 2.9 interp_arc.cc: rejected when abs > 100 T, or when
     /// rel > R and abs > T (T = CENTER_ARC_RADIUS_TOLERANCE_MM, R = 0.001).
     #[test]
