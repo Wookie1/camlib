@@ -105,6 +105,7 @@ _EXPORTS = {
             "Scallop",
             "Geodesic",
             "steep_and_shallow",
+            "v_carve_flat_bottom",
             "ProbeSurface",
             "ProbeOutsideCorner",
             "ProbeInsideCorner",

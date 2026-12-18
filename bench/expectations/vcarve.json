@@ -2,24 +2,24 @@
   "name": "vcarve",
   "operations": {
     "carve": {
-      "air_cut_mm": 20.844,
-      "cut_mm": 96.806,
-      "cycle_seconds_exact_stop": 28.837,
-      "cycle_seconds_tangent": 20.505,
+      "air_cut_mm": 0.899,
+      "cut_mm": 96.805,
+      "cycle_seconds_exact_stop": 16.65,
+      "cycle_seconds_tangent": 16.63,
       "link_mm": 0.0,
-      "moves": 1986,
+      "moves": 639,
       "plunges": 1,
       "rapid_mm": 17.071,
-      "removed_mm3": 107.0,
+      "removed_mm3": 106.983,
       "retracts": 1
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 28.837,
-    "cycle_seconds_tangent": 20.505,
+    "cycle_seconds_exact_stop": 16.65,
+    "cycle_seconds_tangent": 16.63,
     "material": null,
-    "moves": 1986,
+    "moves": 639,
     "post_error": null,
-    "posted_blocks": 2009
+    "posted_blocks": 662
   }
 }

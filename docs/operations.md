@@ -1875,9 +1875,34 @@ its cone must be to be that wide at `top_z_mm`, so the walls are sharp: convex
 corners run out to the surface, concave corners are swept around. Every
 interior point lies in one of those disks, so the region is cleared; between
 outline samples (`sample_mm`, 0.05) the carve is checked against the outline
-and refined where it would cross it. Parts narrower than a flat-tipped bit's
+and refined where it would cross it. Samples that lie on one straight line
+in space (along a straight wall, a channel of even width, a corner's
+bisector) are joined into one move, each sample left out within the planning
+tolerance of it and its cone still fitting the region there (#37: an
+L-shaped letter went from 1,986 moves to 639, a rectangle's border from
+2,007 to 22; the report counts `joined_samples`). Parts narrower than a flat-tipped bit's
 tip are left (reported). `max_depth_mm` limits the depth; a region too wide
 for it is refused, since its middle needs a flat clearing tool.
+
+Flat-bottom V-carving (#37) is that clearing tool and the carve together,
+for large letters and logos. `flat_bottom=True` (with `max_depth_mm`) carves
+a wide region's border at the depth limit, the bit's centre the cone's
+radius there inside the outline so that the cone is on the outline at the
+top surface; corners and narrow parts are carved as deep as they are wide,
+as before. `camlib.v_carve_flat_bottom(id, v_bit, flat_tool, region,
+top_z_mm, clearance_z_mm, max_depth_mm=, stepdown_mm=, stepover_mm=, ...)`
+returns the two operations to add to a setup: a `Pocket` with the flat tool
+that clears the middle to `top_z_mm - max_depth_mm`, its walls left the
+cone's radius inside the outline (where the cone meets the floor), and the
+`VCarve`. Settings for one of them go in `pocket=` and `carve=` (tool and
+length numbers); the rest go to both. The report gives `flat_offset_mm`
+(that radius) and `flat_border_mm` (the carve's length at the limit). The
+end mill leaves the floor's inside corners at its own radius, which the
+material check reports; a smaller end mill leaves less. Measured on a
+30 x 20 mm rectangle with a 90 degree bit, 2 mm deep: the cone is within
+0.002 mm of the outline at every point of the carve, and the stock
+afterwards is as deep as each point is far from the outline, 2 mm at most,
+to the stock model's 0.1 mm cells.
 
 ## Trace / engrave: `Trace`
 

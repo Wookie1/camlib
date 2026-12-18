@@ -30,6 +30,14 @@ pub struct VCarveOperation {
     /// Deepest cut allowed; None: as deep as the region needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_depth_mm: Option<f64>,
+    /// Flat-bottom V-carving (#37), with `max_depth_mm`: where the region
+    /// is wider than the bit can carve within that depth, the bit runs at
+    /// that depth with its cone on the outline (the outline's offset by the
+    /// cone's radius there), and the middle is left for a flat tool to
+    /// clear to the same depth (`VCarveReport::flat_offset_mm` from the
+    /// outline). Without it such a region is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flat_bottom: bool,
     /// Outline sample spacing.
     pub sample_mm: f64,
     pub clearance_z_mm: f64,
@@ -57,10 +65,22 @@ pub struct VCarveReport {
     pub loops: usize,
     pub samples: usize,
     pub refined_samples: usize,
+    /// Samples left out because they lay on one straight move with their
+    /// neighbours.
+    pub joined_samples: usize,
     pub max_depth_mm: f64,
     /// Outline length where the region is narrower than the bit's tip (left
     /// uncarved there).
     pub narrower_than_tip_mm: f64,
+    /// Flat-bottom mode: how far inside the outline the bit's centre runs
+    /// at `max_depth_mm` (its cone's radius at the top surface there). What
+    /// lies farther inside than that is the flat tool's: a pocket with this
+    /// as its wall allowance, floored at the top less `max_depth_mm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flat_offset_mm: Option<f64>,
+    /// Flat-bottom mode: the carve's length (mm) at `max_depth_mm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flat_border_mm: Option<f64>,
     pub completed_moves: usize,
     pub machining_scope: &'static str,
 }
@@ -150,6 +170,10 @@ impl VCarvePlan {
                     "max_depth_mm must be positive".into(),
                 ),
                 (
+                    !op.flat_bottom || op.max_depth_mm.is_some(),
+                    "flat_bottom needs max_depth_mm: the depth of the flat floor".into(),
+                ),
+                (
                     op.feed_mm_min > 0. && op.plunge_mm_min > 0. && op.spindle_rpm > 0.,
                     "feeds and spindle speed must be positive".into(),
                 ),
@@ -208,8 +232,11 @@ impl VCarvePlan {
             loops: 0,
             samples: 0,
             refined_samples: 0,
+            joined_samples: 0,
             max_depth_mm: 0.,
             narrower_than_tip_mm: 0.,
+            flat_offset_mm: None,
+            flat_border_mm: None,
             completed_moves: 0,
             machining_scope: "maximal inscribed disks along the outline; cone width at the top surface equals the disk",
         };
@@ -309,6 +336,60 @@ impl VCarvePlan {
                 }
                 points.push(points[0]);
                 report.samples += points.len();
+                // Samples on one straight line are one move (#37): along a
+                // straight wall, a channel of even width or a corner's
+                // bisector the carve is a straight line in space, and 0.05 mm
+                // samples made it thousands of moves. A run is joined when
+                // every sample left out is within `guard` of the joined
+                // move and the cone at that place of the move still fits
+                // the region as a sample's must (the same test, at the same
+                // places).
+                let mut joined: Vec<Vec3> = vec![points[0]];
+                let mut i = 0;
+                while i + 1 < points.len() {
+                    if cancel.is_cancelled() {
+                        return Err("v-carve planning cancelled".into());
+                    }
+                    let a = points[i];
+                    let mut j = i + 1;
+                    'grow: while j + 1 < points.len() {
+                        let b = points[j + 1];
+                        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                        let l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                        for p in &points[i + 1..=j] {
+                            let v = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+                            let t = if l2 > 0. {
+                                ((v[0] * d[0] + v[1] * d[1] + v[2] * d[2]) / l2).clamp(0., 1.)
+                            } else {
+                                0.
+                            };
+                            let on = [a[0] + t * d[0], a[1] + t * d[1], a[2] + t * d[2]];
+                            let off = ((p[0] - on[0]).powi(2)
+                                + (p[1] - on[1]).powi(2)
+                                + (p[2] - on[2]).powi(2))
+                            .sqrt();
+                            if off > guard {
+                                break 'grow;
+                            }
+                            // The cone's radius at the top surface with the
+                            // tip at `on` (nothing is cut at the surface).
+                            let deep = op.top_z_mm - on[2];
+                            if deep > 0. {
+                                let q = region.query([on[0], on[1]])?;
+                                if q.signed_clearance_mm.unwrap_or(f64::NEG_INFINITY)
+                                    < tip + deep * slope - check
+                                {
+                                    break 'grow;
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                    joined.push(points[j]);
+                    i = j;
+                }
+                report.joined_samples += points.len() - joined.len();
+                let points = joined;
                 report.loops += 1;
                 // Up to travel height, over the first carve point, down at
                 // rapid to the feed height, plunge, carve the loop, leave.
@@ -340,14 +421,27 @@ impl VCarvePlan {
         if report.loops == 0 {
             return Err("v-carve region has no outline".into());
         }
-        if op
-            .max_depth_mm
-            .is_some_and(|d| report.max_depth_mm >= d - guard)
-        {
-            return Err(format!(
-                "the region is wider than the bit can carve within max_depth_mm {}: its middle needs a flat clearing tool (not supported yet)",
-                op.max_depth_mm.unwrap()
-            ));
+        if let Some(limit) = op.max_depth_mm.filter(|d| report.max_depth_mm >= d - guard) {
+            if !op.flat_bottom {
+                return Err(format!(
+                    "the region is wider than the bit can carve within max_depth_mm {limit}: its middle needs a flat clearing tool; set flat_bottom=True to carve its border at that depth and clear the middle with a pocket (camlib.v_carve_flat_bottom plans both)"
+                ));
+            }
+            // The carve at the limit: the bit's centre the cone's radius
+            // inside the outline, its cone on the outline at the top.
+            let mut border = 0.;
+            let mut last: Option<Vec3> = None;
+            for &(end, kind) in &moves {
+                if let (Some(a), MoveKind::Cut) = (last, kind)
+                    && (a[2] - (op.top_z_mm - limit)).abs() <= guard
+                    && (end[2] - (op.top_z_mm - limit)).abs() <= guard
+                {
+                    border += metallic::hypot(end[0] - a[0], end[1] - a[1]);
+                }
+                last = Some(end);
+            }
+            report.flat_offset_mm = Some(reach);
+            report.flat_border_mm = Some(border);
         }
         let end = [position[0], position[1], heights.clearance];
         push(&mut moves, &mut position, end, MoveKind::Rapid);

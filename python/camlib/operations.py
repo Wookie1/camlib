@@ -395,6 +395,70 @@ def steep_and_shallow(
     return steep, flat
 
 
+def v_carve_flat_bottom(
+    id,
+    v_bit,
+    flat_tool,
+    region,
+    top_z_mm,
+    clearance_z_mm,
+    *,
+    max_depth_mm,
+    stepdown_mm,
+    stepover_mm,
+    carve=None,
+    pocket=None,
+    **common,
+):
+    """Flat-bottom V-carving (#37), as in commercial CAM for large letters and
+    logos: a region too wide for the V bit to carve to its middle within
+    ``max_depth_mm`` gets a flat floor at that depth. Returns the two
+    operations to add to a setup, the pocket first:
+
+    - a ``Pocket`` with ``flat_tool`` (an end mill) that clears the middle to
+      ``top_z_mm - max_depth_mm``, its walls left the V bit's radius at that
+      depth inside the outline, where the bit's cone meets the floor;
+    - a ``VCarve(flat_bottom=True)`` that carves the border at that depth with
+      the cone on the outline, and the corners and narrow parts as deep as
+      they are wide, as an ordinary V-carve.
+
+    ``common`` goes to both (feeds, spindle speed, coolant, heights);
+    ``carve`` and ``pocket`` are dicts of settings for one of them (tool and
+    length numbers, a feed of its own). The end mill leaves the floor's
+    inside corners at its own radius: the material checker reports them."""
+    shape = dict(getattr(getattr(v_bit, "cutter", None), "shape", ()))
+    if shape.get("kind") != "chamfer":
+        raise ValueError("v_carve_flat_bottom needs a V (chamfer) bit as v_bit")
+    if not (isinstance(max_depth_mm, (int, float)) and math.isfinite(max_depth_mm) and max_depth_mm > 0):
+        raise ValueError("max_depth_mm must be positive")
+    # Where the cone is at the top surface with the tip at the floor.
+    reach = shape["tip_diameter_mm"] / 2 + max_depth_mm * math.tan(shape["included_angle_rad"] / 2)
+    floor = top_z_mm - max_depth_mm
+    clear = Pocket(
+        f"{id}-flat",
+        flat_tool,
+        region,
+        top_z_mm=top_z_mm,
+        floor_z_mm=floor,
+        stepdown_mm=stepdown_mm,
+        stepover_mm=stepover_mm,
+        clearance_z_mm=clearance_z_mm,
+        radial_allowance_mm=reach,
+        **{**common, **(pocket or {})},
+    )
+    carved = VCarve(
+        f"{id}-carve",
+        v_bit,
+        region,
+        top_z_mm,
+        clearance_z_mm,
+        max_depth_mm=max_depth_mm,
+        flat_bottom=True,
+        **{**common, **(carve or {})},
+    )
+    return clear, carved
+
+
 @dataclass(frozen=True)
 class Scallop:
     """Ball-end scallop (constant stepover) finishing: offsets of the
@@ -2596,6 +2660,11 @@ class VCarve:
     retract_z_mm: float | None = None
     feed_z_mm: float | None = None
 
+    # Flat-bottom V-carving (#37), with max_depth_mm: where the region is wider than the bit can carve within that
+    # depth, the bit runs at that depth with its cone on the outline and the middle is left for a flat tool
+    # (camlib.v_carve_flat_bottom plans the pocket with it). Without it such a region is refused.
+    flat_bottom: bool = field(default=False, kw_only=True)
+
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
         result.update(
@@ -2603,6 +2672,8 @@ class VCarve:
             tool=getattr(self.tool, "id", self.tool),
             region=self.region.to_dict() if hasattr(self.region, "to_dict") else self.region,
         )
+        if not result["flat_bottom"]:
+            result.pop("flat_bottom")
         for key in ("max_depth_mm", "retract_z_mm", "feed_z_mm"):
             if result[key] is None:
                 result.pop(key)

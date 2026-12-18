@@ -654,6 +654,38 @@ def _vcarve():
     return _options(t.config(op))
 
 
+def _vcarve_flat_bottom():
+    import camlib
+    import test_vcarve_flat_bottom as t
+
+    # A 30 x 20 mm plaque carved 2 mm deep at most: an end mill clears the middle, the V bit carves the border at
+    # that depth and the corners out to the surface (#37).
+    tools = (t.end_mill(), t.v_bit())
+    ops = camlib.v_carve_flat_bottom(
+        "plaque",
+        tools[1],
+        tools[0],
+        t.region(),
+        t.TOP,
+        20,
+        max_depth_mm=t.DEEP,
+        stepdown_mm=1.0,
+        stepover_mm=1.2,
+        carve=dict(tool_number=2, length_register=2),
+        pocket=dict(tool_number=1, length_register=1),
+        **CUT,
+    )
+    return _options(
+        dict(
+            stock=camlib.StockSpec((0, 0, 0), (40, 30, t.TOP), 0.1),
+            tools=tools,
+            operations=ops,
+            revision="bench",
+            initial_position_mm=(0, 0, 20),
+        )
+    )
+
+
 # --- milling: surfaces ------------------------------------------------------
 
 
@@ -1758,6 +1790,13 @@ WORKLOADS = (
         _trace_mondrian,
     ),
     Workload("vcarve", "mill", "V-carve an L-shaped letter", {"carve": ("VCarve", 37)}, _vcarve),
+    Workload(
+        "vcarve-flat-bottom",
+        "mill",
+        "Flat-bottom V-carve of a plaque: an end mill for the middle, the V bit for the border and corners",
+        {"plaque-flat": ("Pocket", 37), "plaque-carve": ("VCarve", 37)},
+        _vcarve_flat_bottom,
+    ),
     Workload("flat", "mill", "Flat areas of a stepped part", {"flats": ("Flat", 38)}, _flat, _stepped_target),
     Workload(
         "flat-cad-walls",
