@@ -2047,8 +2047,28 @@ fn flatten(b: &Boundary, sag: f64, out: &mut Vec<(Point, Point)>) {
 }
 
 /// Greedy line/arc fit of a polyline: each output stroke passes within `tol`
-/// of every point it replaces.
+/// of every point it replaces. When a previous stroke exists, prefers a
+/// G1 tangent-continuous continuation whenever it spans at least 80% of the
+/// unconstrained fit without fragmenting long smooth arcs.
 fn fit_strokes(pts: &[Point], tol: f64, max_radius: f64) -> Vec<Stroke> {
+    fn end_tangent(s: &Stroke) -> Option<Point> {
+        match s.arc {
+            None => {
+                let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
+                let l = metallic::hypot(dx, dy);
+                (l >= 1e-9).then_some([dx / l, dy / l])
+            }
+            Some((c, sweep)) => {
+                let (rx, ry) = (s.b[0] - c[0], s.b[1] - c[1]);
+                let rho = metallic::hypot(rx, ry);
+                if rho < 1e-9 {
+                    return None;
+                }
+                let sign = if sweep >= 0. { 1. } else { -1. };
+                Some([-sign * ry / rho, sign * rx / rho])
+            }
+        }
+    }
     fn one(q: &[Point], tol: f64, max_radius: f64) -> Option<Option<(Point, f64)>> {
         let (a, b) = (q[0], *q.last().unwrap());
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -2106,32 +2126,116 @@ fn fit_strokes(pts: &[Point], tol: f64, max_radius: f64) -> Vec<Stroke> {
         }
         (sweep.abs() <= 0.9 * PI && sweep != 0.).then_some(Some((c, sweep)))
     }
+    fn one_tangent(
+        q: &[Point],
+        t: Point,
+        tol: f64,
+        max_radius: f64,
+    ) -> Option<Option<(Point, f64)>> {
+        let (a, b) = (q[0], *q.last().unwrap());
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = metallic::hypot(dx, dy);
+        if l < 1e-9 {
+            return None;
+        }
+        let cross = t[0] * dy - t[1] * dx;
+        let dot = t[0] * dx + t[1] * dy;
+        if dot > 0.
+            && cross.abs() <= 1e-6 * l
+            && q.iter().all(|p| {
+                let along = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l;
+                ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx).abs() / l <= tol
+                    && along >= -tol
+                    && along <= l + tol
+            })
+        {
+            return Some(None);
+        }
+        if cross.abs() < 1e-12 * l {
+            return None;
+        }
+        let s = (l * l) / (2. * cross);
+        let rho = s.abs();
+        if !rho.is_finite() || rho > max_radius {
+            return None;
+        }
+        let c = [a[0] - s * t[1], a[1] + s * t[0]];
+        if q.iter()
+            .any(|p| (metallic::hypot(p[0] - c[0], p[1] - c[1]) - rho).abs() > tol)
+        {
+            return None;
+        }
+        let mut sweep = 0.;
+        for w in q.windows(2) {
+            let mut da = metallic::atan2(w[1][1] - c[1], w[1][0] - c[0])
+                - metallic::atan2(w[0][1] - c[1], w[0][0] - c[0]);
+            if da > PI {
+                da -= TAU;
+            }
+            if da < -PI {
+                da += TAU;
+            }
+            if sweep != 0. && da != 0. && da.signum() != f64::signum(sweep) {
+                return None;
+            }
+            sweep += da;
+        }
+        (sweep.abs() <= 0.9 * PI && sweep != 0. && sweep * cross > 0.).then_some(Some((c, sweep)))
+    }
     let mut out = vec![];
+    let mut prev_tangent: Option<Point> = None;
     let mut i = 0;
     while i + 1 < pts.len() {
-        let mut best = (i + 1, None);
+        let mut fb = (i + 1, None);
         let mut j = i + 1;
         while j < pts.len() {
             match one(&pts[i..=j], tol, max_radius) {
                 Some(f) => {
-                    best = (j, f);
+                    fb = (j, f);
                     j += 1;
                 }
                 None if j == i + 1 => {
                     // Coincident points: skip.
-                    best = (j, None);
+                    fb = (j, None);
                     break;
                 }
                 None => break,
             }
         }
+        let mut best = fb;
+        if let Some(t) = prev_tangent
+            && pts[i] != pts[fb.0]
+        {
+            let mut tbest: Option<(usize, Option<(Point, f64)>)> = None;
+            let mut tj = i + 1;
+            while tj < pts.len() {
+                match one_tangent(&pts[i..=tj], t, tol, max_radius) {
+                    Some(f) => {
+                        tbest = Some((tj, f));
+                        tj += 1;
+                    }
+                    None if tj == i + 1 => {
+                        tj += 1;
+                    }
+                    None => break,
+                }
+            }
+            if let Some((tj, tarc)) = tbest
+                && (tj >= i + 3 || tarc.is_none())
+                && (tj - i) * 5 >= (fb.0 - i) * 4
+            {
+                best = (tj, tarc);
+            }
+        }
         let (j, arc) = best;
         if pts[i] != pts[j] {
-            out.push(Stroke {
+            let stroke = Stroke {
                 a: pts[i],
                 b: pts[j],
                 arc,
-            });
+            };
+            prev_tangent = end_tangent(&stroke);
+            out.push(stroke);
         }
         i = j;
     }
@@ -2273,7 +2377,6 @@ fn stroke_part(s: Stroke, f0: f64, f1: f64) -> Stroke {
 
 /// Line/arc fit tolerance as a fraction of the steering grid cell.
 const FIT_FRACTION: f64 = 0.25;
-/// Cells of width the steering gives away (see `steering_width`).
 /// Cells of width the steering gives away (see `steering_width`): half a
 /// cell for material next to a wall that the grid does not count
 /// (`Layer::reachable`), and the stroke fit tolerance.
@@ -7467,6 +7570,7 @@ mod tests {
         }
         let op = &mut m["operations"][0];
         op["target"]["triangles"] = serde_json::to_value(triangles).unwrap();
+        op["clearing"]["max_radial_engagement_mm"] = 1.0.into();
         op["entry"]["kind"] = "stock_edge".into();
         m
     }
@@ -9363,5 +9467,152 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn stroke_tangent(s: &Stroke, at_end: bool) -> Point {
+        match s.arc {
+            None => {
+                let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
+                let l = metallic::hypot(dx, dy);
+                [dx / l, dy / l]
+            }
+            Some((c, sweep)) => {
+                let p = if at_end { s.b } else { s.a };
+                let (rx, ry) = (p[0] - c[0], p[1] - c[1]);
+                let rho = metallic::hypot(rx, ry);
+                let sign = if sweep >= 0. { 1. } else { -1. };
+                [-sign * ry / rho, sign * rx / rho]
+            }
+        }
+    }
+
+    fn point_to_stroke_err(s: &Stroke, p: Point) -> f64 {
+        match s.arc {
+            None => {
+                let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
+                let l = metallic::hypot(dx, dy);
+                ((p[0] - s.a[0]) * dy - (p[1] - s.a[1]) * dx).abs() / l
+            }
+            Some((c, _)) => {
+                let rho = metallic::hypot(s.a[0] - c[0], s.a[1] - c[1]);
+                (metallic::hypot(p[0] - c[0], p[1] - c[1]) - rho).abs()
+            }
+        }
+    }
+
+    #[test]
+    fn fit_strokes_g1_tangent_continuous_on_s_curve() {
+        // Smooth S-curve: two tangent quarter-circles (R=10 CCW then R=6 CW)
+        // joined at (10, 10) with tangent (0, 1), sampled densely.
+        let mut pts: Vec<Point> = Vec::new();
+        for i in 0..=20 {
+            let a = -0.5 * PI + (0.5 * PI) * (i as f64 / 20.);
+            pts.push([10. * metallic::cos(a), 10. + 10. * metallic::sin(a)]);
+        }
+        for i in 1..=20 {
+            let a = PI - (0.5 * PI) * (i as f64 / 20.);
+            pts.push([16. + 6. * metallic::cos(a), 10. + 6. * metallic::sin(a)]);
+        }
+        let tol = 0.025;
+        let strokes = fit_strokes(&pts, tol, 1000.);
+        assert!(
+            strokes.len() >= 2 && strokes.len() <= 4,
+            "expected compact G1 arc fit, got {} strokes",
+            strokes.len()
+        );
+        for w in strokes.windows(2) {
+            let t0 = stroke_tangent(&w[0], true);
+            let t1 = stroke_tangent(&w[1], false);
+            let dot = (t0[0] * t1[0] + t0[1] * t1[1]).clamp(-1., 1.);
+            let angle = metallic::acos(dot);
+            assert!(
+                angle < 1e-3,
+                "expected G1 junction (< 1e-3 rad), got {angle:.6} rad between {:?} and {:?}",
+                w[0],
+                w[1]
+            );
+        }
+        let mut at = 0;
+        for s in &strokes {
+            let from = at + pts[at..].iter().position(|&p| p == s.a).unwrap();
+            let to = from + pts[from..].iter().position(|&p| p == s.b).unwrap();
+            for &p in &pts[from..=to] {
+                assert!(
+                    point_to_stroke_err(s, p) <= tol + 1e-9,
+                    "point {p:?} exceeded tol {tol} on stroke {s:?}"
+                );
+            }
+            at = to;
+        }
+    }
+
+    #[test]
+    fn fit_strokes_rejects_backward_tangent_arc() {
+        // Forward run along +X, then an immediate hairpin reversal along -X with
+        // a slight +Y offset: `one_tangent` must not emit a backward arc.
+        let pts = vec![
+            [0., 0.],
+            [5., 0.],
+            [10., 0.],
+            [9., 0.5],
+            [7., 0.5],
+            [5., 0.5],
+            [3., 0.5],
+        ];
+        let tol = 0.025;
+        let strokes = fit_strokes(&pts, tol, 1000.);
+        assert!(!strokes.is_empty());
+        assert_eq!(strokes.first().unwrap().a, pts[0]);
+        assert_eq!(strokes.last().unwrap().b, *pts.last().unwrap());
+        let mut at = 0;
+        for s in &strokes {
+            let from = at + pts[at..].iter().position(|&p| p == s.a).unwrap();
+            let to = from + pts[from..].iter().position(|&p| p == s.b).unwrap();
+            for &p in &pts[from..=to] {
+                assert!(point_to_stroke_err(s, p) <= tol + 1e-9);
+            }
+            at = to;
+        }
+    }
+
+    #[test]
+    fn fit_strokes_span_gate_preserves_long_arc_after_corner() {
+        // Line along +X into a sharp 90-deg corner, followed by a long 120-deg
+        // circular arc (R=10, 24 samples). Span gating must not fragment the arc
+        // to force G1 continuity at the intentional corner.
+        let mut pts: Vec<Point> = vec![[0., 0.], [5., 0.], [10., 0.]];
+        for i in 1..=24 {
+            let a = PI - (2. * PI / 3.) * (i as f64 / 24.);
+            pts.push([20. + 10. * metallic::cos(a), 10. * metallic::sin(a)]);
+        }
+        let strokes = fit_strokes(&pts, 0.025, 1000.);
+        assert_eq!(
+            strokes.len(),
+            2,
+            "expected 1 line + 1 unfragmented arc, got {} strokes: {strokes:?}",
+            strokes.len()
+        );
+        assert!(strokes[0].arc.is_none());
+        assert!(strokes[1].arc.is_some());
+    }
+
+    #[test]
+    fn fit_strokes_skips_coincident_points() {
+        let pts = vec![
+            [0., 0.],
+            [0., 0.],
+            [2., 0.],
+            [4., 0.],
+            [4., 0.],
+            [6., 2.],
+            [6., 2.],
+        ];
+        let strokes = fit_strokes(&pts, 0.025, 1000.);
+        assert!(!strokes.is_empty());
+        for s in &strokes {
+            assert_ne!(s.a, s.b, "zero-length stroke emitted");
+        }
+        assert_eq!(strokes.first().unwrap().a, [0., 0.]);
+        assert_eq!(strokes.last().unwrap().b, [6., 2.]);
     }
 }
