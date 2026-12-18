@@ -3587,9 +3587,9 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
         stock.apply_delta(&delta).unwrap();
     }
     // Golden count, with continued entry-helix turns counted as one motion.
-    // Measured with the engagement front (#190, #26; was 5021 before pass-start
-    // and concave-front optimization, 5366 on the removed stock_front planner).
-    assert_eq!(count - continued_entry_turns(&curves) as u64, 4444);
+    // Measured with the engagement front (#190, #26; was 4444 before G1 arc
+    // fitting, 5021 before pass-start optimization, 5366 on stock_front).
+    assert_eq!(count - continued_entry_turns(&curves) as u64, 4452);
     assert_eq!(observed_layers.len(), 4);
     let drained = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(drained["motions"], count);
