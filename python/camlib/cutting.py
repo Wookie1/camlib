@@ -50,6 +50,16 @@ class EngagementFeedPolicy:
     budgets. Optional air increases require a whole-sweep original-stock miss;
     tool_limits enables conservative general-shape load bounds. No cutting-data
     defaults or chip-thinning guarantee.
+
+    ``split_moves_mm`` feeds a long move in pieces, each by its own contact:
+    a move has one feed, set by its largest contact, so a move that runs from
+    a light cut into a heavy one is slow, with a thin chip, along the light
+    part. A bounded move at least twice this long is cut into equal pieces no
+    shorter than this, each bounded on the stock the pieces before it leave,
+    and neighbours that take one feed are joined again. The pieces lie on the
+    move's own line or circle, so the path is the same; the scheduled program
+    has more blocks, and its moves are numbered afresh (the report's
+    ``motion_sources`` gives each move's number in the input).
     """
 
     bands: tuple
@@ -57,6 +67,7 @@ class EngagementFeedPolicy:
     options: dict | None = None
     air_feed_mm_min: float | None = None
     tool_limits: tuple = ()
+    split_moves_mm: float | None = None
 
     def __post_init__(self):
         if not isinstance(self.bands, (list, tuple)) or not all(isinstance(b, EngagementFeedBand) for b in self.bands):
@@ -72,6 +83,8 @@ class EngagementFeedPolicy:
         value = asdict(self)
         if value['options'] is None:
             value.pop('options')
+        if value['split_moves_mm'] is None:
+            value.pop('split_moves_mm')
         return value
 
 
@@ -135,7 +148,41 @@ def schedule_engagement(program, stock, *, policy, initial_stock=None, sweep=Non
         ):
             raise RuntimeError('engagement feed increase lacks declared whole-sweep air proof')
         events[index] = replace(event, feed_mm_min=feed)
+        pieces = row.get('pieces')
+        if pieces:
+            # The move in pieces, each on the move's own line or circle and fed by its own contact: never
+            # faster than the move was stated, never slower than the whole move would be.
+            if policy.split_moves_mm is None or any(
+                not feed <= piece['requested_feed_mm_min'] <= event.feed_mm_min for piece in pieces
+            ):
+                raise RuntimeError('engagement report splits a move outside the declared policy')
+            events[index] = [
+                replace(event, curve=_curve(piece['curve']), feed_mm_min=piece['requested_feed_mm_min'])
+                for piece in pieces
+            ]
+    if any(isinstance(event, list) for event in events):
+        # Motion ids rise through a program, so every move after a split one is numbered afresh.
+        flat, sources, added = [], {}, 0
+        for event in events:
+            for k, piece in enumerate(event if isinstance(event, list) else [event]):
+                if isinstance(piece, Motion):
+                    added += k > 0
+                    sources[piece.id + added] = piece.id
+                    piece = replace(piece, id=piece.id + added)
+                flat.append(piece)
+        events = flat
+        report['motion_sources'] = sources
     return EngagementScheduledProgram(replace(snapshot, revision=report['revision'], events=tuple(events)), report)
+
+
+def _curve(data):
+    from .motion import Arc, Line
+
+    if data['kind'] == 'line':
+        return Line(tuple(data['start']), tuple(data['end']))
+    if data['kind'] == 'arc':
+        return Arc(tuple(data['start']), tuple(data['end']), tuple(data['center']), data['sweep_rad'], data['plane'])
+    raise RuntimeError(f"engagement report piece of kind {data['kind']!r}")
 
 
 @dataclass(frozen=True)

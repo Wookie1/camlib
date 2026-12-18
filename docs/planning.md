@@ -140,6 +140,31 @@ workloads with bands every 5 degrees set for a constant chip thickness, the
 bound is 2 to 4 degrees over the largest contact angle measured on the move,
 and the chip is never over its target.
 
+A move has one feed, set by its largest contact, so a move that runs from a
+light cut into a heavy one is slow, with a thin chip, along the light part.
+`EngagementFeedPolicy(..., split_moves_mm=1.0)` feeds such a move in pieces:
+a bounded move at least twice that long is cut into equal pieces no shorter
+than it, each bounded as a move of its own on the stock the pieces before it
+leave, and neighbouring pieces that take one feed are joined again. A piece
+is never fed over its own band's cap, nor slower than the whole move would
+be. The pieces are parts of the move's own line or circle, so the path is
+unchanged; the scheduled program has more blocks, and since motion ids rise
+through a program its moves are numbered afresh (`report["motion_sources"]`
+maps each to its number in the input; a split move's observation lists its
+`pieces`). Off unless declared. Measured on the benchmark's `adaptive-pocket`
+(bands as above, 316 cutting moves, chip thickness from independently
+measured contact angles):
+
+| `split_moves_mm` | Cutting length with the chip within 0.70 to 1.05 of target | Moves | Seconds cutting |
+|---|---:|---:|---:|
+| not set | 78.1% | 316 | 48.8 |
+| 4 | 82.9% | 322 | 47.3 |
+| 2 | 87.8% | 334 | 46.2 |
+| 1 | 92.6% | 396 | 44.8 |
+| 0.5 | 94.9% | 478 | 44.1 |
+
+The chip is never over its target at any setting.
+
 Legacy empty `tool_limits` retains horizontal flat-cutter line/XY-arc slowdown
 behavior and explicit `unresolved="refuse"` or `"preserve"`. Supplying
 `ToolLoadLimit(tool,max_axial_mm,max_radial_mm,max_cut_feed_mm_min)` enables

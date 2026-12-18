@@ -126,6 +126,7 @@ fn engagement_policy_owns_its_prefix_and_never_raises_authored_feeds() {
         options: Default::default(),
         air_feed_mm_min: None,
         tool_limits: vec![],
+        split_moves_mm: None,
     };
     let run = |policy: &FeedPolicy| {
         apply(
@@ -199,6 +200,167 @@ fn engagement_policy_owns_its_prefix_and_never_raises_authored_feeds() {
         })
         .is_err()
     );
+}
+/// #23: a move has one feed, set by its largest contact. A side pass that
+/// runs on into the solid is, as one move, fed as the solid all the way;
+/// cut into pieces, the side pass keeps its own feed. Checked against the
+/// contact worked out here from the shapes (the slot, its round end and the
+/// stock above it), not from the engine.
+#[test]
+fn a_move_that_runs_from_a_light_cut_into_a_heavy_one_is_fed_in_pieces() {
+    use camlib::feed_policy::{FeedBand, FeedPolicy, UnresolvedPolicy, apply};
+    // A 4 mm cutter opens a slot along Y 10 from X 5 to 10, comes back, steps
+    // 0.5 mm aside and runs along the slot's side and on to X 17.
+    let ends = [
+        ([5., 10., 6.], [10., 10., 6.]),
+        ([10., 10., 6.], [5., 10., 6.]),
+        ([5., 10., 6.], [5., 10.5, 6.]),
+        ([5., 10.5, 6.], [17., 10.5, 6.]),
+    ];
+    let motions: Vec<Motion> = ends
+        .iter()
+        .enumerate()
+        .map(|(i, (a, b))| {
+            let mut m = line(*a, *b);
+            m.id = i as u64 + 1;
+            m
+        })
+        .collect();
+    let mut events = vec![
+        Event::WorkOffset { number: 1 },
+        Event::ToolChange {
+            tool: "t1".into(),
+            number: 1,
+            length_register: 1,
+            position_after_mm: ends[0].0,
+        },
+        Event::Spindle {
+            rpm: 12000.,
+            direction: SpindleDirection::Cw,
+        },
+    ];
+    events.extend(motions.iter().cloned().map(|motion| Event::Motion { motion }));
+    let program = Program {
+        version: 1,
+        id: "feed-pieces".into(),
+        revision: "1".into(),
+        units: "mm".into(),
+        tolerance_mm: 1e-6,
+        frame: WorkFrame::identity(),
+        initial_position_mm: ends[0].0,
+        tools: vec![tool(CutterShape::Flat).definition().clone()],
+        events,
+    };
+    let bands = [(30., 900.), (60., 600.), (90., 300.)];
+    let policy = FeedPolicy {
+        bands: bands
+            .iter()
+            .map(|&(at_least_angle_deg, max_feed_mm_min)| FeedBand {
+                at_least_angle_deg,
+                max_feed_mm_min,
+            })
+            .collect(),
+        unresolved: UnresolvedPolicy::Refuse,
+        options: Default::default(),
+        air_feed_mm_min: None,
+        tool_limits: vec![],
+        split_moves_mm: None,
+    };
+    let run = |policy: &FeedPolicy| {
+        apply(
+            &program,
+            spec(0.5),
+            None,
+            SweepOptions::default(),
+            policy,
+            &|| false,
+        )
+    };
+    let whole = run(&policy).unwrap();
+    let side = &whole.observations[3];
+    assert_eq!(side.requested_feed_mm_min, Some(300.));
+    assert!(side.pieces.is_empty());
+    let split = run(&FeedPolicy {
+        split_moves_mm: Some(1.),
+        ..policy.clone()
+    })
+    .unwrap();
+    // The moves before it are short or already at one feed: not cut up.
+    // The slot into the solid is one feed from end to end: not cut up.
+    assert!(split.observations[0].pieces.is_empty());
+    // The way back along the slot is free until the cutter is home in the
+    // slot's round start, which it touches all round: all but that piece
+    // keeps the stated feed.
+    let back = &split.observations[1].pieces;
+    assert_eq!(back.len(), 2);
+    assert_eq!(back[0].requested_feed_mm_min, 1000.);
+    assert!(back[0].curve.end()[0] <= 6.);
+    let side = &split.observations[3];
+    assert_eq!(side.requested_feed_mm_min, Some(300.));
+    let pieces = &side.pieces;
+    assert!(pieces.len() >= 2, "{}", pieces.len());
+    // The pieces are the move: end to end on its line, from its start to its end.
+    assert_eq!(pieces[0].curve.start(), ends[3].0);
+    assert_eq!(pieces.last().unwrap().curve.end(), ends[3].1);
+    for pair in pieces.windows(2) {
+        assert_eq!(pair[0].curve.end(), pair[1].curve.start());
+        assert_ne!(pair[0].requested_feed_mm_min, pair[1].requested_feed_mm_min);
+    }
+    // The contact of the cutter at (x, 10.5), from the shapes: a point of the
+    // leading half of its rim is in material when it is above the slot's
+    // side (Y over 12), or past the slot's round end (centre (10, 10),
+    // radius 2).
+    let contact_deg = |x: f64| {
+        let n = 20_000;
+        (0..n)
+            .filter(|&i| {
+                let angle = (-0.5 + (i as f64 + 0.5) / n as f64) * std::f64::consts::PI;
+                let (px, py) = (x + 2. * angle.cos(), 10.5 + 2. * angle.sin());
+                py > 12. || px > 10. && (px - 10.).powi(2) + (py - 10.).powi(2) > 4.
+            })
+            .count() as f64
+            * 180.
+            / n as f64
+    };
+    assert!((contact_deg(7.) - 0.75_f64.acos().to_degrees()).abs() < 0.02);
+    for piece in pieces {
+        let (a, b) = (piece.curve.start()[0], piece.curve.end()[0]);
+        assert!(piece.curve.start()[1] == 10.5 && piece.curve.end()[1] == 10.5 && a < b);
+        let most = (0..=200)
+            .map(|i| contact_deg(a + (b - a) * i as f64 / 200.))
+            .fold(0., f64::max);
+        // Never bounded under its true contact, so never fed over the band's cap for it.
+        assert!(piece.upper_angle_deg >= most - 0.05, "{a} to {b}: {most}");
+        let allowed = bands
+            .iter()
+            .filter(|band| most >= band.0)
+            .map(|band| band.1)
+            .fold(1000., f64::min);
+        assert!(piece.requested_feed_mm_min <= allowed, "{a} to {b}");
+    }
+    // And it is worth it: the side pass (41.4 degrees, to X 8 at least before
+    // the round end is met) keeps the 900 of its band, and the solid at the
+    // end takes the 300.
+    assert_eq!(pieces[0].requested_feed_mm_min, 900.);
+    assert!(pieces[0].curve.end()[0] >= 8.);
+    assert_eq!(pieces.last().unwrap().requested_feed_mm_min, 300.);
+    // The pieces were premises for one another only: the same question again
+    // gives the same answer, and a piece length under the tolerance is refused.
+    let again = run(&FeedPolicy {
+        split_moves_mm: Some(1.),
+        ..policy.clone()
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::to_string(&again.observations).unwrap(),
+        serde_json::to_string(&split.observations).unwrap()
+    );
+    let error = run(&FeedPolicy {
+        split_moves_mm: Some(0.),
+        ..policy
+    })
+    .unwrap_err();
+    assert!(error.contains("split_moves_mm"), "{error}");
 }
 fn tool(shape: CutterShape) -> PreparedAssembly {
     ToolAssembly {

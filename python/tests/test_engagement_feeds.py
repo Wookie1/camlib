@@ -5,7 +5,7 @@ import math
 import unittest
 
 from camlib.cutting import EngagementFeedBand, EngagementFeedPolicy, schedule_engagement
-from camlib.motion import Line
+from camlib.motion import Arc, Line, Motion
 from camlib.post import Cancellation, post_program
 from camlib.posted import OperationEvents
 from camlib.postprocessor import _event_data, _typed
@@ -245,6 +245,105 @@ class EngagementFeedsTest(unittest.TestCase):
         self.assertGreaterEqual(closer['upper_angle_deg'], exact - 1e-6)
         self.assertLess(closer['upper_angle_deg'], 45)
         self.assertEqual(closer['requested_feed_mm_min'], 1200 - 10 * 40)
+
+    def test_a_long_move_is_fed_in_pieces_by_their_own_contact(self):
+        # #23. A move has one feed, set by its largest contact. The side pass of the test above, run on past the
+        # slot's end into the solid, is fed as the solid all the way; with split_moves_mm the side pass keeps its
+        # own feed. The contact is worked out here from the shapes, not taken from the engine.
+        program, machine = fixture()
+        slot = program.events[4]
+        back = replace(slot, id=2, curve=Line((10, 0, 3), (5, 0, 3)))
+        over = replace(slot, id=3, curve=Line((5, 0, 3), (5, 0.5, 3)))
+        side = replace(slot, id=4, curve=Line((5, 0.5, 3), (17, 0.5, 3)))
+        program = replace(program, events=(*program.events[:5], back, over, side, *program.events[5:]))
+        bands = (EngagementFeedBand(30, 900), EngagementFeedBand(60, 600), EngagementFeedBand(90, 300))
+        policy = EngagementFeedPolicy(bands, 'refuse')
+        whole = schedule_engagement(program, STOCK, policy=policy)
+        self.assertEqual(whole.report['observations'][3]['requested_feed_mm_min'], 300)
+        self.assertNotIn('motion_sources', whole.report)
+        self.assertEqual(len(whole.program.events), len(program.events))
+        self.assertNotIn('split_moves_mm', policy.to_dict())
+
+        result = schedule_engagement(program, STOCK, policy=replace(policy, split_moves_mm=1.0))
+        motions = [e for e in result.program.events if isinstance(e, Motion)]
+        sources = result.report['motion_sources']
+        # Numbered afresh, rising, each with the move it came from; the other events are as they were.
+        self.assertEqual([m.id for m in motions], list(range(1, len(motions) + 1)))
+        self.assertEqual(sorted(sources), [m.id for m in motions])
+        self.assertEqual(sorted(set(sources.values())), [1, 2, 3, 4])
+        self.assertEqual(
+            [e for e in result.program.events if not isinstance(e, Motion)],
+            [e for e in program.events if not isinstance(e, Motion)],
+        )
+        # The path is the same: each move's pieces run end to end on its line, from its start to its end.
+        for source in (slot, back, over, side):
+            pieces = [m for m in motions if sources[m.id] == source.id]
+            self.assertEqual(pieces[0].curve.start, source.curve.start)
+            self.assertEqual(pieces[-1].curve.end, source.curve.end)
+            for a, b in zip(pieces, pieces[1:]):
+                self.assertEqual(a.curve.end, b.curve.start)
+                self.assertNotEqual(a.feed_mm_min, b.feed_mm_min)
+            self.assertTrue(all(isinstance(m.curve, Line) and m.kind == source.kind for m in pieces))
+
+        def contact_deg(x):
+            # The leading half of the rim of the cutter at (x, 0.5): in material above the slot's side (Y over 2)
+            # or past the slot's round end (centre (10, 0), radius 2).
+            n = 4000
+            inside = 0
+            for i in range(n):
+                angle = (-0.5 + (i + 0.5) / n) * math.pi
+                px, py = x + 2 * math.cos(angle), 0.5 + 2 * math.sin(angle)
+                inside += py > 2 or (px > 10 and (px - 10) ** 2 + py**2 > 4)
+            return inside * 180 / n
+
+        self.assertAlmostEqual(contact_deg(7), math.degrees(math.acos(0.75)), delta=0.1)
+        pieces = [m for m in motions if sources[m.id] == 4]
+        self.assertGreaterEqual(len(pieces), 2)
+        for m in pieces:
+            a, b = m.curve.start[0], m.curve.end[0]
+            most = max(contact_deg(a + (b - a) * i / 100) for i in range(101))
+            allowed = min([1200, *(band.max_feed_mm_min for band in bands if most >= band.at_least_angle_deg)])
+            # Never over the cap of the band its true contact is in.
+            self.assertLessEqual(m.feed_mm_min, allowed, (a, b, most))
+        # And worth it: the side pass keeps the 900 of its band to X 8 at least; the solid at the end takes 300.
+        self.assertEqual(pieces[0].feed_mm_min, 900)
+        self.assertGreaterEqual(pieces[0].curve.end[0], 8)
+        self.assertEqual(pieces[-1].feed_mm_min, 300)
+        # The scheduled program posts, and decodes to the same moves and feeds.
+        posted = [m for chunk in post_program(result.program, machine=machine) for m in chunk.motions]
+        self.assertEqual([(m.curve, m.feed_mm_min) for m in posted], [(m.curve, m.feed_mm_min) for m in motions])
+        # The input is untouched, the answer repeats, and a piece length under the tolerance is refused.
+        self.assertEqual(len([e for e in program.events if isinstance(e, Motion)]), 4)
+        again = schedule_engagement(program, STOCK, policy=replace(policy, split_moves_mm=1.0))
+        self.assertEqual(again.program, result.program)
+        with self.assertRaisesRegex(ValueError, 'split_moves_mm'):
+            schedule_engagement(program, STOCK, policy=replace(policy, split_moves_mm=0.0))
+
+    def test_an_arc_is_fed_in_pieces_of_its_own_circle(self):
+        # #23. An arc that leaves the slot for the solid: its pieces are arcs about its centre, their sweeps adding
+        # up to its sweep, the free part at the stated feed and the solid at its band's.
+        program, machine = fixture()
+        slot = program.events[4]
+        back = replace(slot, id=2, curve=Line((10, 0, 3), (5, 0, 3)))
+        out = replace(slot, id=3, curve=Arc((5, 0, 3), (9, 4, 3), (5, 4, 3), math.pi / 2))
+        program = replace(program, events=(*program.events[:5], back, out, *program.events[5:]))
+        policy = EngagementFeedPolicy((EngagementFeedBand(90, 300),), 'refuse', split_moves_mm=0.5)
+        result = schedule_engagement(program, STOCK, policy=policy)
+        sources = result.report['motion_sources']
+        pieces = [e for e in result.program.events if isinstance(e, Motion) and sources[e.id] == 3]
+        self.assertGreaterEqual(len(pieces), 2)
+        self.assertTrue(all(isinstance(m.curve, Arc) and m.curve.center == (5, 4, 3) for m in pieces))
+        self.assertAlmostEqual(sum(m.curve.sweep_rad for m in pieces), math.pi / 2, places=12)
+        self.assertEqual((pieces[0].curve.start, pieces[-1].curve.end), ((5, 0, 3), (9, 4, 3)))
+        for a, b in zip(pieces, pieces[1:]):
+            self.assertEqual(a.curve.end, b.curve.start)
+        for m in pieces:
+            for point in (m.curve.start, m.curve.end):
+                self.assertAlmostEqual(math.dist(point[:2], (5, 4)), 4, places=12)
+        self.assertEqual(pieces[0].feed_mm_min, 1200)
+        self.assertEqual(pieces[-1].feed_mm_min, 300)
+        posted = [m for chunk in post_program(result.program, machine=machine) for m in chunk.motions]
+        self.assertEqual(len(posted), len([e for e in result.program.events if isinstance(e, Motion)]))
 
     def test_declared_caps_use_committed_prefix_and_post_actual_new_feeds(self):
         program, machine = fixture()
