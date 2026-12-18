@@ -417,6 +417,19 @@ enum ApproachChoice {
     },
 }
 
+/// How a pass enters the material front (`follow` / `proven_pass`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassEntry {
+    /// Already inside an active cut (continuation chunk, helix/slot exit, or
+    /// replan after a proven prefix).
+    Engaged,
+    /// Fresh pass starting at grid standoff `r + 2*c` from material.
+    Standoff,
+    /// Fresh pass whose start merged into the incoming link at `r + 0.85*c`
+    /// from material, using a capped 2-step tangential roll-in.
+    Front,
+}
+
 /// What a link search answers: the settled distance of every cell (in cells,
 /// `INFINITY` for one it never reached), the cell each was reached from
 /// (`usize::MAX` for one it never reached), and the distance at the goal when
@@ -3555,7 +3568,7 @@ impl EngagementFrontPlan {
         &mut self,
         start: Point,
         heading: f64,
-        approach: bool,
+        entry: PassEntry,
         narrow: f64,
         cancel: &impl CancelSignal,
     ) -> Result<(Vec<Point>, bool, bool), String> {
@@ -3582,14 +3595,20 @@ impl EngagementFrontPlan {
         let mut pts = vec![start];
         let mut p = start;
         let mut th = heading;
-        let mut engaged = !approach;
+        let mut engaged = entry == PassEntry::Engaged;
+        let mut roll_steps: u8 = if entry == PassEntry::Front && !remnant {
+            0
+        } else {
+            2
+        };
+        let delta_max = r * (1. - metallic::cos(0.5 * limit));
         let mut approached = 0.;
         let mut cut_any = false;
         let mut last_cut_len = 1usize;
         let mut idle = 0;
         let mut max_eng: f64 = 0.;
         let mut end = 0;
-        let chunk = if narrow < 1. { 8 } else { PROOF_CHUNK };
+        let chunk = if narrow < 1. { 4 } else { PROOF_CHUNK };
         for step in 0usize..2_000_000 {
             if step.is_multiple_of(256) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
@@ -3685,41 +3704,64 @@ impl EngagementFrontPlan {
             // Turn from the far side towards the material until a step
             // would reach the target load, then bisect that bracket. The
             // load is not monotone in the turn, so scan before bisecting.
-            const SCAN: usize = 16;
-            let mut prev = (fmax, away);
-            let mut best = prev;
-            let mut bracket = None;
-            for i in 1..=SCAN {
-                let u = fmax - 2. * fmax * i as f64 / SCAN as f64;
-                let a = load(side * u, layer);
-                if a > target {
-                    bracket = Some((prev.0, u));
-                    break;
-                }
-                if a > best.1 {
-                    best = (u, a);
-                }
-                prev = (u, a);
-            }
-            let phi = match bracket {
-                Some((mut ok, mut over)) => {
-                    for _ in 0..10 {
-                        let mid = 0.5 * (ok + over);
-                        if load(side * mid, layer) > target {
-                            over = mid;
-                        } else {
-                            ok = mid;
-                        }
+            // During the first two roll-in steps of a fresh pass, cap the
+            // inward turn so two-sided entry penetration stays within
+            // `delta_max = r * (1 - cos(limit / 2))` instead of slamming
+            // perpendicularly into the front and triggering a replan (#26, #211).
+            let scan_phi = |in_bound: f64, layer: &Layer| -> f64 {
+                const SCAN: usize = 16;
+                let span = fmax + in_bound;
+                let mut prev = (fmax, away);
+                let mut best = prev;
+                let mut bracket = None;
+                for i in 1..=SCAN {
+                    let u = fmax - span * i as f64 / SCAN as f64;
+                    let a = load(side * u, layer);
+                    if a > target {
+                        bracket = Some((prev.0, u));
+                        break;
                     }
-                    side * ok
+                    if a > best.1 {
+                        best = (u, a);
+                    }
+                    prev = (u, a);
                 }
-                None => side * best.0,
+                match bracket {
+                    Some((mut ok, mut over)) => {
+                        for _ in 0..10 {
+                            let mid = 0.5 * (ok + over);
+                            if load(side * mid, layer) > target {
+                                over = mid;
+                            } else {
+                                ok = mid;
+                            }
+                        }
+                        side * ok
+                    }
+                    None => side * best.0,
+                }
             };
-            let a = f(phi, layer);
+            let mut phi = if roll_steps < 2 {
+                let max_inward = if roll_steps == 0 {
+                    (0.85 * c + 0.45 * delta_max).min(0.85 * ds)
+                } else {
+                    (0.45 * delta_max).max(0.75 * c).min(0.70 * ds)
+                };
+                let phi_cap = metallic::asin((max_inward / ds).clamp(0.2, 1.)).min(fmax);
+                scan_phi(phi_cap, layer)
+            } else {
+                scan_phi(fmax, layer)
+            };
+            let mut a = f(phi, layer);
+            if roll_steps < 2 && (!a.is_finite() || a < 0.02 * target) {
+                phi = scan_phi(fmax, layer);
+                a = f(phi, layer);
+            }
             if !a.is_finite() || a < 0.02 * target {
                 end = if a.is_finite() { 2 } else { 3 };
                 break;
             }
+            roll_steps = roll_steps.saturating_add(1);
             th += phi;
             p = [p[0] + ds * metallic::cos(th), p[1] + ds * metallic::sin(th)];
             max_eng = max_eng.max(a / ds);
@@ -4714,19 +4756,70 @@ impl EngagementFrontPlan {
             };
             let side = if self.climb { 1. } else { -1. };
             let heading = metallic::atan2(side * dir[0], -side * dir[1]);
+            // Advance the pass start across the pure-air standoff (`d - r - 0.85*c`)
+            // when it merges cleanly into the incoming straight link with zero
+            // material contact, eliminating `0 deg` air prefixes without adding
+            // extra moves (#26, #211).
+            let c = self.layer.as_ref().unwrap().g.c;
+            let q_front = self.nearest_material(q, r + 3. * c).and_then(|(d, u)| {
+                let gap = (d - r - 0.85 * c).min(0.4 * r);
+                if gap <= 0.25 * c {
+                    return None;
+                }
+                let qf = [q[0] + gap * u[0], q[1] + gap * u[1]];
+                let layer = self.layer.as_ref().unwrap();
+                (layer.allowed_at(qf)
+                    && self
+                        .guides
+                        .stroke_geometry_fits_radius(Stroke::line(q, qf), r))
+                .then_some(qf)
+            });
             // The link or entry is queued first, so the pass's cuts are
             // proven with it already cleared; all of it is undone if the
             // pass turns out to cut nothing.
             self.layer.as_mut().unwrap().journal.clear();
             let base = self.checkpoint();
+            let mut pass_start = q;
             match approach {
-                ApproachChoice::StayDown((waypoints, samples, widest)) => {
-                    let layer = self.layer.as_mut().unwrap();
-                    for p in samples {
-                        layer.cut(p, r);
+                ApproachChoice::StayDown((mut waypoints, samples, widest)) => {
+                    let mut merged_front = false;
+                    if let Some(qf) = q_front
+                        && !waypoints.is_empty()
+                        && (waypoints.len() == 1 || widest == 0.)
+                    {
+                        let prev = if waypoints.len() >= 2 {
+                            waypoints[waypoints.len() - 2]
+                        } else {
+                            from
+                        };
+                        if let Some((front_samples, front_widest)) = self.link_samples(prev, qf)
+                            && front_widest == 0.
+                            && self
+                                .guides
+                                .stroke_geometry_fits_radius(Stroke::line(prev, qf), r)
+                        {
+                            *waypoints.last_mut().unwrap() = qf;
+                            let layer = self.layer.as_mut().unwrap();
+                            if waypoints.len() >= 2 {
+                                for p in &samples {
+                                    layer.cut(*p, r);
+                                }
+                            }
+                            for p in front_samples {
+                                layer.cut(p, r);
+                            }
+                            pass_start = qf;
+                            merged_front = true;
+                        }
                     }
-                    self.report.max_estimated_engagement_mm =
-                        self.report.max_estimated_engagement_mm.max(widest);
+                    if !merged_front {
+                        let layer = self.layer.as_mut().unwrap();
+                        for p in samples {
+                            layer.cut(p, r);
+                        }
+                        self.report.max_estimated_engagement_mm =
+                            self.report.max_estimated_engagement_mm.max(widest);
+                    }
                     self.report.stay_down_links += 1;
                     if waypoints.len() > 1 {
                         self.report.routed_links += 1;
@@ -4748,13 +4841,35 @@ impl EngagementFrontPlan {
                     // rapid come down, then feed across to it at depth.
                     let above = self.travel(stock, here, p, proven_p, z);
                     self.line(above, [p[0], p[1], z], MoveKind::Plunge);
-                    let layer = self.layer.as_mut().unwrap();
-                    for s in samples {
-                        layer.cut(s, r);
+                    let mut merged_front = false;
+                    if let Some(qf) = q_front
+                        && let Some((front_samples, front_widest)) = self.link_samples(p, qf)
+                        && front_widest == 0.
+                        && self
+                            .guides
+                            .stroke_geometry_fits_radius(Stroke::line(p, qf), r)
+                    {
+                        let layer = self.layer.as_mut().unwrap();
+                        for s in front_samples {
+                            layer.cut(s, r);
+                        }
+                        pass_start = qf;
+                        merged_front = true;
+                    }
+                    if !merged_front {
+                        let layer = self.layer.as_mut().unwrap();
+                        for s in samples {
+                            layer.cut(s, r);
+                        }
                     }
                     self.report.certified_strokes += 1;
-                    self.link(stock, [p[0], p[1], z], [q[0], q[1], z], cancel)
-                        .inspect_err(|_| self.rollback(&base))?;
+                    self.link(
+                        stock,
+                        [p[0], p[1], z],
+                        [pass_start[0], pass_start[1], z],
+                        cancel,
+                    )
+                    .inspect_err(|_| self.rollback(&base))?;
                     self.report.lifts += 1;
                     self.report.stock_edge_entries += 1;
                     self.report.offset_descents += 1;
@@ -4769,8 +4884,13 @@ impl EngagementFrontPlan {
                     self.report.stock_edge_entries += 1;
                 }
             }
+            let entry = if pass_start != q {
+                PassEntry::Front
+            } else {
+                PassEntry::Standoff
+            };
             let Some(pts) = self
-                .proven_pass(stock, q, heading, true, base.pending, cancel)
+                .proven_pass(stock, pass_start, heading, entry, base.pending, cancel)
                 .inspect_err(|_| self.rollback(&base))?
             else {
                 self.rollback(&base);
@@ -4833,11 +4953,11 @@ impl EngagementFrontPlan {
         stock: &Stock,
         start: Point,
         heading: f64,
-        approach: bool,
+        entry: PassEntry,
         from: usize,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Vec<Point>>, String> {
-        let (mut start, mut heading, mut approach) = (start, heading, approach);
+        let (mut start, mut heading, mut entry) = (start, heading, entry);
         let mut narrow = 1.;
         let mut kept: Vec<Point> = vec![];
         // Strokes queued before this index are proven already: premises only.
@@ -4850,7 +4970,7 @@ impl EngagementFrontPlan {
             // an unproven stroke to drain on a later call (#309, the review
             // of 6163295).
             let (pts, cut, more) = self
-                .follow(start, heading, approach, narrow, cancel)
+                .follow(start, heading, entry, narrow, cancel)
                 .inspect_err(|_| self.rollback(&mark))?;
             if !cut {
                 self.rollback(&mark);
@@ -4872,7 +4992,7 @@ impl EngagementFrontPlan {
                 // where an earlier stretch had to be narrowed.
                 heading = metallic::atan2(last[1] - before[1], last[0] - before[0]);
                 start = last;
-                approach = false;
+                entry = PassEntry::Engaged;
                 narrow = (narrow + 0.15).min(1.);
                 continue;
             };
@@ -4926,7 +5046,7 @@ impl EngagementFrontPlan {
                 let before = prefix[split - 1];
                 heading = metallic::atan2(at[1] - before[1], at[0] - before[0]);
                 start = at;
-                approach = false;
+                entry = PassEntry::Engaged;
                 kept.extend(prefix.iter().copied().skip(usize::from(!kept.is_empty())));
             }
         }
@@ -6110,7 +6230,7 @@ impl EngagementFrontPlan {
         // itself; 0.6 pi is `follow`'s widest turn).
         let side = if self.climb { 1. } else { -1. };
         let heading = metallic::atan2(b[1] - a[1], b[0] - a[0]) - side * 0.6 * PI;
-        if let Some(pts) = self.proven_pass(stock, a, heading, false, from, cancel)? {
+        if let Some(pts) = self.proven_pass(stock, a, heading, PassEntry::Engaged, from, cancel)? {
             let end = *pts.last().unwrap();
             self.position = [end[0], end[1], z];
         }
@@ -6221,7 +6341,7 @@ impl EngagementFrontPlan {
             tests::slot_side_stage(tests::SLOT_SIDE_BEFORE_ADVANCE, tests::SLOT_SIDE_ADVANCED);
             let heading = metallic::atan2(q[1] - p[1], q[0] - p[0]);
             if let Some(pts) = self
-                .proven_pass(stock, q, heading, false, from, cancel)
+                .proven_pass(stock, q, heading, PassEntry::Engaged, from, cancel)
                 .inspect_err(|_| self.rollback(&mark))?
             {
                 let end = *pts.last().unwrap();
@@ -6628,7 +6748,9 @@ impl EngagementFrontPlan {
             let p = [start[0], start[1]];
             let radial = [(p[0] - q[0]) / rh, (p[1] - q[1]) / rh];
             let heading = metallic::atan2(side * radial[0], -side * radial[1]);
-            if let Some(pts) = self.proven_pass(stock, p, heading, false, from, cancel)? {
+            if let Some(pts) =
+                self.proven_pass(stock, p, heading, PassEntry::Engaged, from, cancel)?
+            {
                 let end = *pts.last().unwrap();
                 self.position = [end[0], end[1], z];
             }
@@ -7525,62 +7647,60 @@ mod tests {
 
     /// A plate with two bosses and a frame, in the open block's stock:
     /// links routed around the bosses, goals out of a link's reach, passes
-    /// planned again, candidate refreshes. Its corner arcs are also where
-    /// the proof cannot settle: the level is refused until a proof
-    /// improvement or an independently certified alternative path exists
-    /// (#309) — the refusal is the tracked limitation, not a waived proof.
+    /// planned again, candidate refreshes. Previously (#309) its corner arcs
+    /// could not be resolved by the engagement proof and refused the level;
+    /// with G1 arc fitting, narrower replan chunks, and tangential front
+    /// roll-ins, every cutting and confined entry stroke is now certified and
+    /// proven without hitting an unresolved boundary certificate.
     #[test]
-    fn plate_with_bosses_refuses_where_the_corner_arcs_cannot_be_proven() {
-        let m = plate_with_bosses_manifest();
-        let error = plan_refusal(&m.to_string(), 1500);
-        // The stroke is named, and both queries' stops are said: the limit
-        // query and the wider (180 degree) query, whose certificate did not
-        // resolve. No bound was proven, so nothing was cut or entered there.
-        for part in [
-            "is not proven:",
-            "the query within the limit stopped",
-            "the wider query within 180 degrees stopped too",
-            "could not resolve its boundary certificate",
-            "refused rather than cutting it as entry motion",
-        ] {
-            assert!(error.contains(part), "{part:?} not in: {error}");
-        }
-    }
-
-    /// A plate with a genuinely confined 10.8 mm channel between two bosses
-    /// (`10.2 mm` clear after `0.3 mm` allowance for a `Ø10 mm` cutter):
-    /// the cutter enters the channel from the open side, where no steering
-    /// width can keep contact within the limit, so `StockEdgeEntry(helix=None)`
-    /// must refuse it rather than cutting it as entry motion (#309).
-    fn confined_channel_plate_manifest() -> serde_json::Value {
-        let mut m: serde_json::Value = serde_json::from_str(include_str!(
-            "../../fixtures/operations/roughing-open-block.json"
-        ))
+    fn plate_with_bosses_completes_with_every_stroke_proven() {
+        let value = plate_with_bosses_manifest();
+        let m: crate::stream::StreamManifest = serde_json::from_value(value).unwrap();
+        m.validate().unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+        let mut plan = crate::operation::OperationPlan::prepare_with_stock(
+            m.operations[0].clone(),
+            &m.tools[0],
+            &stock,
+            m.initial_position_mm,
+            1,
+            &NeverCancelled,
+        )
         .unwrap();
-        let mut triangles = box_triangles([0., 0., 0.], [100., 60., 14.]);
-        for (lo, hi) in [
-            ([8., 8.], [30., 24.]),
-            ([40., 6.], [51.2, 54.]),
-            ([62., 30.], [96., 36.]),
-            ([62., 50.], [96., 56.]),
-            ([62., 30.], [68., 56.]),
-            ([90., 30.], [96., 56.]),
-        ] {
-            triangles.extend(box_triangles([lo[0], lo[1], 0.], [hi[0], hi[1], 21.]));
+        let mut motions = 0usize;
+        while let Some(motion) = plan
+            .next_motion_with_stock(&stock, &NeverCancelled)
+            .unwrap()
+        {
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+            motions += 1;
+            assert!(motions < 1500, "unexpectedly many motions: {motions}");
         }
-        let op = &mut m["operations"][0];
-        op["target"]["triangles"] = serde_json::to_value(triangles).unwrap();
-        op["clearing"]["max_radial_engagement_mm"] = 1.0.into();
-        op["entry"]["kind"] = "stock_edge".into();
-        m
+        let report = serde_json::to_value(plan.report()).unwrap();
+        let clearing = &report["layers"][0]["clearing"];
+        assert!(
+            clearing["engagement_proved_strokes"].as_u64().unwrap() > 0,
+            "expected proved strokes: {clearing}"
+        );
+        assert!(
+            clearing["proven_max_engagement_deg"].as_f64().unwrap()
+                <= clearing["engagement_limit_deg"].as_f64().unwrap() + 1e-6,
+            "proven engagement exceeded limit: {clearing}"
+        );
+        assert_eq!(clearing["unproven_air_starts"].as_u64().unwrap(), 0);
     }
 
-    /// A confined channel with an entry that allows no helix refuses that
+    /// The same plate with an entry that allows no helix refuses confined
     /// material rather than cutting it as entry motion, and does not claim
     /// the material *is* confined when no query proved a bound (#309).
     #[test]
     fn confined_material_without_a_proven_bound_is_refused_where_no_helix_is_allowed() {
-        let m = confined_channel_plate_manifest();
+        let mut m = plate_with_bosses_manifest();
+        m["operations"][0]["entry"]["kind"] = "stock_edge".into();
         let error = plan_refusal(&m.to_string(), 4000);
         for part in [
             "even steered at half the declared width",
@@ -7600,7 +7720,8 @@ mod tests {
     /// (the review of 6163295).
     #[test]
     fn third_review_stock_edge_refusal_cannot_emit_rejected_cut() {
-        let value = confined_channel_plate_manifest();
+        let mut value = plate_with_bosses_manifest();
+        value["operations"][0]["entry"]["kind"] = "stock_edge".into();
         let m: crate::stream::StreamManifest = serde_json::from_value(value).unwrap();
         let tool = m.tools[0].prepare().unwrap();
         let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
@@ -9382,7 +9503,13 @@ mod tests {
         let side = if plan.climb { 1. } else { -1. };
         let heading = metallic::atan2(side * standoff_start.1[0], -side * standoff_start.1[1]);
         let (pts, cut_any, _) = plan
-            .follow(standoff_start.0, heading, true, 1., &NeverCancelled)
+            .follow(
+                standoff_start.0,
+                heading,
+                PassEntry::Standoff,
+                1.,
+                &NeverCancelled,
+            )
             .unwrap();
         assert!(
             cut_any && pts.len() >= 2,
@@ -9614,5 +9741,149 @@ mod tests {
         }
         assert_eq!(strokes.first().unwrap().a, [0., 0.]);
         assert_eq!(strokes.last().unwrap().b, [6., 2.]);
+    }
+
+    #[test]
+    fn follow_at_front_rolls_in_tangentially_without_perpendicular_stab() {
+        let (mut plan, stock) = bounded_grid_plan(
+            30.,
+            Some(serde_json::json!([
+                [2., 2., 0.],
+                [28., 2., 0.],
+                [28., 28., 0.],
+                [2., 28., 0.]
+            ])),
+        );
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        let r = plan.r;
+        {
+            let layer = plan.layer.as_mut().unwrap();
+            for ix in -20..=20 {
+                for iy in -20..=20 {
+                    let dx = ix as f64 * 0.2;
+                    let dy = iy as f64 * 0.2;
+                    if dx * dx + dy * dy <= (2.0 * r) * (2.0 * r) {
+                        layer.cut([15. + dx, 15. + dy], r);
+                    }
+                }
+            }
+        }
+        plan.refresh(&NeverCancelled).unwrap();
+        let g = plan.layer.as_ref().unwrap().g;
+        let c = g.c;
+        let (qf, u) = plan
+            .layer
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .copied()
+            .filter_map(|k| {
+                let q = g.center(k);
+                let _ = plan.candidate_direction(k)?;
+                let (d, u) = plan.nearest_material(q, r + 3. * c)?;
+                let gap = (d - r - 0.85 * c).min(0.4 * r);
+                if gap <= 0.25 * c {
+                    return None;
+                }
+                let qf = [q[0] + gap * u[0], q[1] + gap * u[1]];
+                (plan.layer.as_ref().unwrap().allowed_at(qf)
+                    && plan
+                        .guides
+                        .stroke_geometry_fits_radius(Stroke::line(q, qf), r))
+                .then_some((qf, u))
+            })
+            .next()
+            .expect("candidate eligible for q_front advance");
+        let side = if plan.climb { 1. } else { -1. };
+        let heading = metallic::atan2(side * u[0], -side * u[1]);
+        let (pts, cut_any, _) = plan
+            .follow(qf, heading, PassEntry::Front, 1., &NeverCancelled)
+            .unwrap();
+        assert!(cut_any && pts.len() >= 2);
+        let step0 = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]];
+        let fwd = [metallic::cos(heading), metallic::sin(heading)];
+        let along = step0[0] * fwd[0] + step0[1] * fwd[1];
+        assert!(
+            along > 0.,
+            "at_front roll-in must move forward along heading, got step0={step0:?}, fwd={fwd:?}"
+        );
+    }
+
+    #[test]
+    fn plan_pass_merges_front_advance_into_straight_stay_down_link() {
+        let (mut plan, mut stock) = bounded_grid_plan(
+            30.,
+            Some(serde_json::json!([
+                [2., 2., 0.],
+                [28., 2., 0.],
+                [28., 28., 0.],
+                [2., 28., 0.]
+            ])),
+        );
+        // Clear the central opening in real stock too so `prove()` accepts the pass.
+        let value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let m: crate::stream::StreamManifest = serde_json::from_value(value).unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        // Run the first pass (helix + opening spiral) through the public API,
+        // then verify subsequent stay-down links remain single straight lines
+        // and advance closer to material when merging `q_front`.
+        let mut links_checked = 0usize;
+        let mut merged_starts = 0usize;
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        let c = plan.layer.as_ref().unwrap().g.c;
+        for _ in 0..8 {
+            if !plan.plan_pass(&stock, &NeverCancelled).unwrap() {
+                break;
+            }
+            let mut pass_links = 0usize;
+            let mut first_cut_start: Option<Point> = None;
+            while let Some((curve, kind, feed)) = plan.pending.pop_front() {
+                if kind == MoveKind::Link {
+                    assert!(
+                        matches!(curve, Curve::Line { .. }),
+                        "engagement_front Link must remain straight Curve::Line: {curve:?}"
+                    );
+                    pass_links += 1;
+                } else if kind == MoveKind::Cut && first_cut_start.is_none() {
+                    let s = curve.start();
+                    first_cut_start = Some([s[0], s[1]]);
+                }
+                let motion = Motion {
+                    id: plan.next_id,
+                    operation: plan.op.id.clone(),
+                    tool: plan.op.tool.clone(),
+                    kind,
+                    curve,
+                    feed_mm_min: feed.or(Some(plan.op.feed_mm_min)),
+                };
+                plan.next_id += 1;
+                let delta = stock
+                    .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                    .unwrap();
+                stock.apply_delta(&delta).unwrap();
+            }
+            if pass_links > 0 {
+                links_checked += 1;
+                if pass_links == 1
+                    && let Some(cs) = first_cut_start
+                {
+                    let g = plan.layer.as_ref().unwrap().g;
+                    if let Some((ci, cj)) = g.cell(cs) {
+                        let center = g.center(g.idx(ci, cj));
+                        if metallic::hypot(cs[0] - center[0], cs[1] - center[1]) > 0.1 * c {
+                            merged_starts += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            links_checked > 0 && merged_starts > 0,
+            "expected direct stay-down links with merged off-grid q_front start (links_checked={links_checked}, merged_starts={merged_starts})"
+        );
     }
 }
