@@ -361,10 +361,23 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
         );
     }
     assert_eq!(report["helical_entries"], 1);
-    assert!(
-        reentry_descents > 0,
-        "did not exercise the continuation branch"
-    );
+    if rotated {
+        assert!(
+            reentry_descents > 0,
+            "did not exercise the continuation branch"
+        );
+    } else {
+        // Unrotated L-pocket now completes via stay-down links without mid-level lifts
+        // (or still passes the re-entry column proof above if any plunge occurs).
+        assert!(
+            reentry_descents > 0
+                || report["layers"][0]["clearing"]["stay_down_links"]
+                    .as_u64()
+                    .unwrap()
+                    > 0,
+            "expected stay-down clearing or re-entry continuation"
+        );
+    }
     assert!(stock.volume().removed_lower_mm3 > 180.);
     // Independent dense remaining-stock corroboration across the analytic
     // reachable domain, inset0.02mm to separate construction/numeric boundaries.

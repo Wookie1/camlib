@@ -795,8 +795,18 @@ fn engagement_front_pocket_rapid_descent_stays_clear_of_stock() {
     };
     // Without the option every rapid stops at the feed height above the
     // stock top (Z10); with it, rapids reach into the first level (floor Z9).
+    // With zero mid-level retracts on level 2, the lowest rapid stops at the
+    // helical entry's start height: floor Z9 + ramp_clearance (0.5) + skin.
     assert!(lowest(&plain) >= 10., "{}", lowest(&plain));
-    assert!(lowest(&quick) < 9.5, "{}", lowest(&quick));
+    assert!(lowest(&quick) < 9.6, "{}", lowest(&quick));
+    // With a tighter ramp clearance (0.2 mm), the rapid descent reaches all
+    // the way down to floor Z9 + rapid_descent_clearance (0.25) < 9.5.
+    let tighter = front_run(|op| {
+        op.rapid_descent_clearance_mm = Some(0.25);
+        op.ramp_clearance_mm = Some(0.2);
+    })
+    .unwrap();
+    assert!(lowest(&tighter) < 9.5, "{}", lowest(&tighter));
     for (i, motion) in quick.motions.iter().enumerate() {
         if motion.kind != MoveKind::Rapid {
             continue;

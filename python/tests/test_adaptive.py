@@ -533,7 +533,11 @@ class FrontStreamTest(unittest.TestCase):
         quick, _, quick_removed, _ = run(rapid_descent_clearance_mm=0.25, ramp_clearance_mm=0.5)
         lowest = lambda moves: min(m["curve"]["end"][2] for m in moves if m["kind"] == "rapid")  # noqa: E731
         self.assertGreaterEqual(lowest(plain), 10)
-        self.assertLess(lowest(quick), 9.5)
+        # Level 2 completes from its single helical entry (no mid-level retracts), so the lowest
+        # rapid stops at floor Z9 + ramp_clearance_mm (0.5) + skin = 9.50001.
+        self.assertLess(lowest(quick), 9.6)
+        tighter, _, _, _ = run(rapid_descent_clearance_mm=0.25, ramp_clearance_mm=0.2)
+        self.assertLess(lowest(tighter), 9.5)
         curves = lambda moves, kind: [m["curve"] for m in moves if m["kind"] == kind]  # noqa: E731
         self.assertEqual(curves(quick, "cut"), curves(plain, "cut"))
         added = [c for c in curves(quick, "link") if c not in curves(plain, "link")]

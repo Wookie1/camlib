@@ -182,7 +182,7 @@ class ArcOutputPolicyTest(unittest.TestCase):
                     curves += u.motion["curve"]["kind"] in ("arc", "helix")
         tools = tuple(ToolAssembly.from_dict(t) for t in manifest["tools"])
         program = Program("adaptive-arcs", "1", tools, tuple(manifest["initial_position_mm"]), tuple(events))
-        self.assertEqual(curves, 720)
+        self.assertEqual(curves, 918)
         text = "".join(c.text for c in post_program(program, machine, lowering=LoweringOptions(native_arcs=True)))
         lines = text.splitlines()
         native = sum(line.startswith(("G2 ", "G3 ")) for line in lines)
