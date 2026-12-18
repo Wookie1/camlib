@@ -4624,6 +4624,42 @@ fn simplified(b: &crate::planar::Boundary, error: f64) -> crate::planar::Boundar
     }
 }
 
+/// How far a polygon is from convex: the most any of its vertices lies
+/// beyond the line of any of its edges, on the edge's outer side (0 for a
+/// convex polygon). Infinite for an outline with arcs or fewer than three
+/// vertices, which `band_gaps` then measures in full.
+///
+/// With that at most d, the whole polygon lies within d of the inner side
+/// of every edge's line, so its offset by r lies within r + d of it: from a
+/// point of an edge, the offset's boundary is met within r + d along the
+/// edge's outward normal, and no nearer than r.
+fn beyond_edges(outline: &crate::planar::Boundary) -> f64 {
+    let v = &outline.vertices;
+    if v.len() < 3 || v.iter().any(|p| p[2] != 0.) {
+        return f64::INFINITY;
+    }
+    let n = v.len();
+    let area: f64 = (0..n)
+        .map(|i| v[i][0] * v[(i + 1) % n][1] - v[(i + 1) % n][0] * v[i][1])
+        .sum();
+    // Outward is to the right of a counter-clockwise edge.
+    let side = if area >= 0. { 1. } else { -1. };
+    let mut most = 0f64;
+    for i in 0..n {
+        let (a, b) = (v[i], v[(i + 1) % n]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let length = dx.hypot(dy);
+        if length <= 0. {
+            continue;
+        }
+        for p in v {
+            let out = side * ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / length;
+            most = most.max(out);
+        }
+    }
+    most
+}
+
 /// A gap one band of a flat or bull-nose level passes over (#568).
 pub(crate) struct LevelGap {
     min: [f64; 2],
@@ -4659,6 +4695,19 @@ fn band_gaps(
         .flat_map(Stroke::from_boundary)
         .collect();
     if path.is_empty() {
+        return Ok(vec![]);
+    }
+    // A shadow that is one convex outline has no gap to close over: its
+    // offset stands exactly `reach` from every point of it. The same holds,
+    // within what a stretch may be left before it counts (`tolerance`
+    // below), for an outline that is convex to within that
+    // (`beyond_edges`). Then nothing is sampled: a 45 degree cone's 73
+    // bands a level spent 40% of the level here.
+    if outward == 0.
+        && let [only] = shadow.components.as_slice()
+        && only.holes.is_empty()
+        && beyond_edges(&only.outer) <= shadow.boundary_error_mm + 64. * tolerance_mm
+    {
         return Ok(vec![]);
     }
     let prepared = shadow.prepare(crate::planar::ConstructionOptions { tolerance_mm })?;
@@ -4717,6 +4766,48 @@ fn band_gaps(
 mod joined_tests {
     use super::*;
     use crate::planar::Boundary;
+
+    #[test]
+    fn a_polygon_is_as_far_from_convex_as_its_deepest_notch() {
+        let polygon = |points: &[[f64; 2]]| Boundary {
+            vertices: points.iter().map(|p| [p[0], p[1], 0.]).collect(),
+        };
+        let square = polygon(&[[0., 0.], [10., 0.], [10., 10.], [0., 10.]]);
+        assert_eq!(beyond_edges(&square), 0.);
+        // The same going the other way round.
+        let clockwise = polygon(&[[0., 0.], [0., 10.], [10., 10.], [10., 0.]]);
+        assert_eq!(beyond_edges(&clockwise), 0.);
+        // A notch 0.3 deep in one side: the notch's edges have the rest of
+        // that side 0.3 beyond their lines or more (the sloping ones see
+        // the far corners farther out).
+        let notched = polygon(&[
+            [0., 0.],
+            [4., 0.],
+            [5., 0.3],
+            [6., 0.],
+            [10., 0.],
+            [10., 10.],
+            [0., 10.],
+        ]);
+        let depth = beyond_edges(&notched);
+        assert!((0.3..2.).contains(&depth), "{depth}");
+        // A slot across the square is as deep as it is.
+        let slotted = polygon(&[
+            [0., 0.],
+            [4., 0.],
+            [4., 8.],
+            [6., 8.],
+            [6., 0.],
+            [10., 0.],
+            [10., 10.],
+            [0., 10.],
+        ]);
+        assert!(beyond_edges(&slotted) >= 6.);
+        // An outline with an arc is not judged.
+        let mut round = square.clone();
+        round.vertices[0][2] = 0.2;
+        assert_eq!(beyond_edges(&round), f64::INFINITY);
+    }
 
     /// The distance from `p` to the nearest point of the outline's chords
     /// (its arcs here are flat enough to be read as chords, or absent).
