@@ -329,6 +329,16 @@ def _adaptive_corner_target():
     return ("region", operation.region, operation.floor_z_mm)
 
 
+def _adaptive_rect(width_mm):
+    def build():
+        from test_arc_output_policy import adaptive_job
+
+        job, _ = adaptive_job(width_mm)
+        return _options(job)
+
+    return build
+
+
 def _roughing(**kind):
     return lambda: _options(_support("roughing").roughing_job(**kind))
 
@@ -1376,6 +1386,27 @@ WORKLOADS = (
         {"adaptive": ("AdaptivePocket", 25)},
         _adaptive_corner_cap,
         _adaptive_corner_target,
+    ),
+    Workload(
+        "adaptive-pocket-rect-0p6",
+        "mill",
+        "Rectangular 50 x 30 mm adaptive pocket at 0.6 mm (5% D) radial engagement (#445, #26)",
+        {"face": ("Facing", 24), "pocket": ("AdaptivePocket", 26)},
+        _adaptive_rect(0.6),
+    ),
+    Workload(
+        "adaptive-pocket-rect-1p5",
+        "mill",
+        "Rectangular 50 x 30 mm adaptive pocket at 1.5 mm (12.5% D) radial engagement (#445, #26)",
+        {"face": ("Facing", 24), "pocket": ("AdaptivePocket", 26)},
+        _adaptive_rect(1.5),
+    ),
+    Workload(
+        "adaptive-pocket-rect-2p4",
+        "mill",
+        "Rectangular 50 x 30 mm adaptive pocket at 2.4 mm (20% D) radial engagement (#445, #26)",
+        {"face": ("Facing", 24), "pocket": ("AdaptivePocket", 26)},
+        _adaptive_rect(2.4),
     ),
     Workload(
         "roughing-raster",
