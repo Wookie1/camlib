@@ -163,7 +163,8 @@ fn surface_finishing_reports_passes_done_of_passes_planned() {
     assert_eq!(rest, plain);
     check_one_operation(&updates, "finish-roof", Basis::Passes);
     let total = updates[1].total.unwrap();
-    assert!(total > 4, "{total} passes");
+    // The roof's 41 rows are linked into a few passes (#39).
+    assert!(total >= 2, "{total} passes");
     let done: Vec<_> = updates[1..].iter().map(|u| u.done.unwrap()).collect();
     assert_eq!(done, (0..=total).collect::<Vec<_>>());
 }

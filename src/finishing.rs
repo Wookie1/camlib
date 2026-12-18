@@ -2221,7 +2221,18 @@ impl ParallelPlan {
             });
         let limited = limits.is_some() || rest.is_some() || region_limits.is_some();
         let link_within = match op.link_within_mm {
+            // To-and-fro rows are linked unless told otherwise (#39): a row
+            // ends a stepover from where the next begins, and the cut along
+            // the part between them takes the place of a retract, a rapid
+            // and a new entry for every row (on the `parallel` workload 41
+            // retracts to 6 and 335 s to 175 s, the same material removed
+            // and left). Two stepovers reach the next row and no farther.
+            None if op.pattern.is_raster() && !op.one_way && op.stepover_mm > 0. => {
+                Some((2. * op.stepover_mm).min(4. * radius))
+            }
             None => None,
+            // 0 turns it off: every pass entered and left on its own.
+            Some(0.) => None,
             Some(within) => {
                 if matches!(
                     op.pattern,

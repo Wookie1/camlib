@@ -101,9 +101,10 @@ class LinkPassesTest(unittest.TestCase):
         return Parallel("p", self.tool, self.mesh, part.BASE - 0.1, 0.5, 40, entry=self.entry, **CUT, **options)
 
     def test_a_rasters_rows_are_one_pass(self):
-        (plain,), (plain_report,) = (list(v.values()) for v in run(self.job, (self.parallel(),)))
+        (plain,), (plain_report,) = (list(v.values()) for v in run(self.job, (self.parallel(link_within_mm=0),)))
         (linked,), (report,) = (list(v.values()) for v in run(self.job, (self.parallel(link_within_mm=1.0),)))
-        # 113 rows, each entered by a ramp and left by a retract: 3 passes now.
+        # 113 rows, each entered by a ramp and left by a retract (`link_within_mm=0`, every pass on its own): 3
+        # passes now.
         self.assertEqual(plain_report["rows"], 113)
         self.assertNotIn("linked_passes", plain_report)
         self.assertLessEqual(report["rows"], 4)
@@ -137,7 +138,7 @@ class LinkPassesTest(unittest.TestCase):
                 threshold_deg=30, entry=self.entry, **CUT, **options,
             )  # fmt: skip
 
-        plain_ops, linked_ops = shallow(), shallow(link_within_mm=1.0)
+        plain_ops, linked_ops = shallow(link_within_mm=0), shallow(link_within_mm=1.0)
         plain, plain_reports = run(self.job, plain_ops)
         linked, reports = run(self.job, linked_ops)
         # The option reaches the shallow operation (the waterline has its own links).
@@ -167,6 +168,16 @@ class LinkPassesTest(unittest.TestCase):
         # at one point beside the boundary here).
         self.assertLess(float((after - before).max()), 0.002)
         self.assertGreater(float((after - before).min()), -0.01)
+
+    def test_to_and_fro_rows_are_linked_unless_told_otherwise(self):
+        # Since #39 a raster's rows are linked at two stepovers by default; 0 turns it off.
+        (default,), (report,) = (list(v.values()) for v in run(self.job, (self.parallel(),)))
+        (asked,), (asked_report,) = (list(v.values()) for v in run(self.job, (self.parallel(link_within_mm=1.0),)))
+        self.assertEqual(report["rows"], asked_report["rows"])
+        self.assertEqual(report["linked_passes"], asked_report["linked_passes"])
+        self.assertEqual(len(default), len(asked))
+        self.assertNotIn("link_within_mm", self.parallel().to_dict())
+        self.assertEqual(self.parallel(link_within_mm=0).to_dict()["link_within_mm"], 0)
 
     def test_what_the_option_is_refused_for(self):
         scallop = Scallop("s", self.tool, self.mesh, part.BASE - 0.1, 0.5, 40, entry=self.entry, **CUT)

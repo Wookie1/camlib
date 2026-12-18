@@ -120,7 +120,8 @@ class PlanningProgressTest(unittest.TestCase):
     def test_surface_finishing_counts_passes(self):
         progress = self.check("parallel", "finish-roof", "passes")
         total = progress[1].total
-        self.assertGreater(total, 4)
+        # The roof's 41 rows are linked into a few passes (#39): the count is of passes.
+        self.assertGreaterEqual(total, 2)
         self.assertEqual([u.done for u in progress[1:]], list(range(total + 1)))
 
     def test_an_operation_with_nothing_to_count_has_no_fraction(self):

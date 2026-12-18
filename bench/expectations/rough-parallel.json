@@ -2,16 +2,16 @@
   "name": "rough-parallel",
   "operations": {
     "parallel": {
-      "air_cut_mm": 625.126,
-      "cut_mm": 1805.027,
-      "cycle_seconds_exact_stop": 368.641,
-      "cycle_seconds_tangent": 350.801,
+      "air_cut_mm": 132.697,
+      "cut_mm": 1330.667,
+      "cycle_seconds_exact_stop": 177.705,
+      "cycle_seconds_tangent": 157.738,
       "link_mm": 0.0,
-      "moves": 3321,
-      "plunges": 41,
-      "rapid_mm": 530.29,
+      "moves": 3404,
+      "plunges": 3,
+      "rapid_mm": 50.371,
       "removed_mm3": 292.384,
-      "retracts": 41
+      "retracts": 6
     },
     "rough": {
       "air_cut_mm": 4553.261,
@@ -27,8 +27,8 @@
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 2046.805,
-    "cycle_seconds_tangent": 2028.274,
+    "cycle_seconds_exact_stop": 1855.869,
+    "cycle_seconds_tangent": 1835.21,
     "material": {
       "leftover_mm3": [
         0.0,
@@ -39,8 +39,8 @@
         99.569
       ]
     },
-    "moves": 4495,
+    "moves": 4578,
     "post_error": null,
-    "posted_blocks": 4526
+    "posted_blocks": 4609
   }
 }

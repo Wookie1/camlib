@@ -743,6 +743,9 @@ class RowEntryTest(unittest.TestCase):
         import camlib
 
         tool, op, stock = self.wedge_rows(camlib.RampEntry(angle_deg=10, min_length_mm=1))
+        # Each row entered on its own: this is about row entries, and linked rows (the default since #39) are
+        # entered once.
+        op = replace(op, link_within_mm=0)
         previous, plunges = [], []
 
         def watch(m, s, heights):

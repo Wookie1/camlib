@@ -141,6 +141,9 @@ fn rows_that_meet_a_step_edge_at_the_balls_widest_point_are_followed() {
         [[0., 3., top], [24., 5., top], [0., 5., top]],
     ]);
     op.stepover_mm = 0.02;
+    // Counted row by row (linked, as by default since #39, they are a few
+    // passes).
+    op.link_within_mm = Some(0.);
     m.operations[0] = Operation::Parallel(op.clone());
     let (motions, _, rows) = run_rows(&m, op);
     assert!(rows > 100);
@@ -826,6 +829,10 @@ fn one_way_rows_cut_one_direction_link_by_rapid_and_leave_the_zigzag_surface() {
         let k = if axis == TraverseAxis::X { 0 } else { 1 };
         let forward = if reverse { -1. } else { 1. };
         let mut op = operation(&m);
+        // Row against row: each entered and left on its own (to-and-fro
+        // rows are linked by default since #39, which is not what one-way
+        // rows are compared with here).
+        op.link_within_mm = Some(0.);
         op.axis = axis;
         op.reverse = reverse;
         let (retract, feed) = (top + 1., top + 0.5);
@@ -1045,6 +1052,9 @@ fn pass_angle_rows_run_along_it_and_finish_the_roof() {
         let mut op = operation(&m);
         op.pass_angle_deg = Some(30.);
         op.one_way = one_way;
+        // The rows themselves: without the links between them (#39), which
+        // run across the rows.
+        op.link_within_mm = Some(0.);
         let stepover = op.stepover_mm;
         let spec = m.stock.height().unwrap().clone();
         let cancel = AtomicBool::new(false);

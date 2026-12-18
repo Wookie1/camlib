@@ -2,21 +2,21 @@
   "name": "parallel-dense",
   "operations": {
     "finish-roof": {
-      "air_cut_mm": 3169.925,
-      "cut_mm": 8456.616,
-      "cycle_seconds_exact_stop": 1617.954,
-      "cycle_seconds_tangent": 1555.834,
+      "air_cut_mm": 1126.599,
+      "cut_mm": 6357.666,
+      "cycle_seconds_exact_stop": 790.395,
+      "cycle_seconds_tangent": 726.95,
       "link_mm": 0.0,
-      "moves": 14023,
-      "plunges": 201,
-      "rapid_mm": 2004.746,
+      "moves": 13403,
+      "plunges": 7,
+      "rapid_mm": 38.471,
       "removed_mm3": 1510.585,
-      "retracts": 201
+      "retracts": 14
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 1617.954,
-    "cycle_seconds_tangent": 1555.834,
+    "cycle_seconds_exact_stop": 790.395,
+    "cycle_seconds_tangent": 726.95,
     "material": {
       "leftover_mm3": [
         0.0,
@@ -27,8 +27,8 @@
         100.996
       ]
     },
-    "moves": 14023,
+    "moves": 13403,
     "post_error": null,
-    "posted_blocks": 14046
+    "posted_blocks": 13426
   }
 }

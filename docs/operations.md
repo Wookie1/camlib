@@ -2327,9 +2327,13 @@ G2/G3 where the machine and post precision allow it, use
 `LoweringOptions(native_arcs=True)`. Existing stock, machine and
 decoded-program verification still apply to the posted output.
 
-Links between passes: every pass is left by a retract and the next entered
-from above, however near the two are (a raster of 41 rows retracts 41
-times). `link_within_mm=` (#693; on `Parallel`, `Spiral`, `Radial`, `Morph`,
+Links between passes: the rows of a to-and-fro `Parallel` raster are joined
+at their ends by default (#39), at two stepovers: a row ends a stepover from
+where the next begins, and the cut along the part between them takes the
+place of a retract, a rapid and a new entry for every row.
+`link_within_mm=0` turns that off (every row entered and left on its own),
+and a value sets the reach. The other patterns are not linked unless asked:
+`link_within_mm=` (#693; on `Parallel`, `Spiral`, `Radial`, `Morph`,
 `Project` and `Pencil`) joins a pass to the one before by the straight way
 between their ends where they are no farther apart than that, at most two
 cutter diameters. The link is then a chord of the pass like any other: lifted

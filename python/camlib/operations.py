@@ -202,7 +202,8 @@ class Parallel:
 
     # Passes whose ends are within this (mm) of each other are joined by a cut along the part in place of a retract,
     # a rapid and a new entry (#693); the rows of a to-and-fro raster are then also cut in the order that travels
-    # least. At most two cutter diameters. None: every pass is entered and left on its own.
+    # least. At most two cutter diameters. None: to-and-fro rows are linked at two stepovers (#39) and one-way rows
+    # are not; 0: every row is entered and left on its own.
     link_within_mm: float | None = field(default=None, kw_only=True)
 
     def to_dict(self):

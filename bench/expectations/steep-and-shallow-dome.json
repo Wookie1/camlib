@@ -2,16 +2,16 @@
   "name": "steep-and-shallow-dome",
   "operations": {
     "finish-shallow": {
-      "air_cut_mm": 11070.22,
-      "cut_mm": 16950.624,
-      "cycle_seconds_exact_stop": 4744.087,
-      "cycle_seconds_tangent": 4719.757,
+      "air_cut_mm": 2293.953,
+      "cut_mm": 8094.831,
+      "cycle_seconds_exact_stop": 1277.14,
+      "cycle_seconds_tangent": 1260.152,
       "link_mm": 0.0,
-      "moves": 10890,
-      "plunges": 3852,
-      "rapid_mm": 8145.241,
-      "removed_mm3": 658.831,
-      "retracts": 464
+      "moves": 7249,
+      "plunges": 593,
+      "rapid_mm": 1034.756,
+      "removed_mm3": 658.959,
+      "retracts": 64
     },
     "finish-steep": {
       "air_cut_mm": 302.716,
@@ -27,11 +27,11 @@
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 5043.642,
-    "cycle_seconds_tangent": 5018.249,
+    "cycle_seconds_exact_stop": 1576.695,
+    "cycle_seconds_tangent": 1558.644,
     "material": null,
-    "moves": 12329,
+    "moves": 8688,
     "post_error": null,
-    "posted_blocks": 12360
+    "posted_blocks": 8719
   }
 }
