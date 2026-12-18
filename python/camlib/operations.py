@@ -284,8 +284,9 @@ def _pattern_dict(op, kind, pattern_fields):
         if result.get(key, 0) is None:
             result.pop(key)
     _drop_default_slopes(result)
-    if result.get('fit_arcs') is False:
-        result.pop('fit_arcs')
+    for key in ('fit_arcs', 'fit_helices'):
+        if result.get(key) is False:
+            result.pop(key)
     return result
 
 
@@ -426,6 +427,8 @@ class Scallop:
     entry: object | None = None
 
     fit_arcs: bool = field(default=False, kw_only=True)
+    # With fit_arcs: a run that climbs evenly is cut as a helix (#40).
+    fit_helices: bool = field(default=False, kw_only=True)
 
     intrinsic_spacing: bool = field(default=False, kw_only=True)
 
@@ -670,6 +673,8 @@ class Spiral:
     entry: object | None = None
 
     fit_arcs: bool = field(default=False, kw_only=True)
+    # With fit_arcs: a run that climbs evenly is cut as a helix (#40).
+    fit_helices: bool = field(default=False, kw_only=True)
 
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
@@ -817,6 +822,8 @@ class Morph:
     entry: object | None = None
 
     fit_arcs: bool = field(default=False, kw_only=True)
+    # With fit_arcs: a run that climbs evenly is cut as a helix (#40).
+    fit_helices: bool = field(default=False, kw_only=True)
 
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
@@ -895,6 +902,8 @@ class Project:
     entry: object | None = None
 
     fit_arcs: bool = field(default=False, kw_only=True)
+    # With fit_arcs: a run that climbs evenly is cut as a helix (#40).
+    fit_helices: bool = field(default=False, kw_only=True)
 
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
