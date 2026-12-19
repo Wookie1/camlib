@@ -127,8 +127,11 @@ checks. The loop does not claim arbitrary surface reach or invent new paths.
 `schedule_engagement(program, stock, policy=EngagementFeedPolicy(...),
 initial_stock=..., sweep=...)` returns a new typed program and per-move report.
 Thresholds strictly increase within 0–360 degrees; caps are positive, finite and
-nonincreasing (equal adjacent caps are valid). The report binds source, policy,
-stock, exact motion and committed stock generation.
+nonincreasing (equal adjacent caps are valid). `engagement_feed_bands` builds
+such bands from a caller-supplied reference feed and contact angle, keeping the
+chip thickness within the declared ratio of the target without exceeding it; it
+assumes no cutting data. The report binds source, policy, stock, exact motion
+and committed stock generation.
 
 The angle a band is compared with is the cutter's contact on its leading side
 (`EngagementScene::check_leading`, #23): the contact that sets the chip
@@ -151,7 +154,8 @@ be. The pieces are parts of the move's own line or circle, so the path is
 unchanged; the scheduled program has more blocks, and since motion ids rise
 through a program its moves are numbered afresh (`report["motion_sources"]`
 maps each to its number in the input; a split move's observation lists its
-`pieces`). Off unless declared. Measured on the benchmark's `adaptive-pocket`
+`pieces`). Splitting refines feed-band transitions within coarse pieces, so a
+move crossing bands is fed closer to each band's cap. Off unless declared. Measured on the benchmark's `adaptive-pocket`
 (bands as above, 316 cutting moves, chip thickness from independently
 measured contact angles):
 

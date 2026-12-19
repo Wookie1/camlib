@@ -60,36 +60,39 @@ pub struct FeedPiece {
     pub requested_feed_mm_min: f64,
 }
 /// The most pieces one move is cut into.
-const MOST_PIECES: usize = 256;
+const MOST_PIECES: usize = 1024;
+/// Binary-search steps used to refine a feed-band transition between adjacent pieces.
+const TRANSITION_STEPS: usize = 4;
 
-/// `n + 1` points along a horizontal line or XY arc that cut it into `n`
-/// equal pieces: its own start and end, and between them points on the line
-/// or on the circle of its start about its centre.
-fn piece_points(curve: &Curve, n: usize) -> Vec<[f64; 3]> {
-    let (start, end) = (curve.start(), curve.end());
-    let mut points = vec![start];
-    for k in 1..n {
-        let t = k as f64 / n as f64;
-        points.push(match *curve {
-            Curve::Arc {
-                center, sweep_rad, ..
-            } => {
-                let (x, y) = (start[0] - center[0], start[1] - center[1]);
-                let (sin, cos) = (sweep_rad * t).sin_cos();
-                [
-                    center[0] + x * cos - y * sin,
-                    center[1] + x * sin + y * cos,
-                    start[2],
-                ]
-            }
-            _ => std::array::from_fn(|i| start[i] + (end[i] - start[i]) * t),
-        });
+/// The point at fraction `t` along `curve`: its own start at `t <= 0`, its own
+/// end at `t >= 1`, and between them a point on the circle of its start about
+/// its centre (arc) or on the line (anything else).
+fn point_at(curve: &Curve, t: f64) -> [f64; 3] {
+    if t <= 0. {
+        return curve.start();
     }
-    points.push(end);
-    points
+    if t >= 1. {
+        return curve.end();
+    }
+    let (start, end) = (curve.start(), curve.end());
+    match *curve {
+        Curve::Arc {
+            center, sweep_rad, ..
+        } => {
+            let (x, y) = (start[0] - center[0], start[1] - center[1]);
+            let (sin, cos) = (sweep_rad * t).sin_cos();
+            [
+                center[0] + x * cos - y * sin,
+                center[1] + x * sin + y * cos,
+                start[2],
+            ]
+        }
+        _ => std::array::from_fn(|i| start[i] + (end[i] - start[i]) * t),
+    }
 }
-/// The part of `curve` from `points[from]` to `points[to]` of `n` pieces.
-fn piece_curve(curve: &Curve, points: &[[f64; 3]], from: usize, to: usize, n: usize) -> Curve {
+/// The part of `curve` from fraction `t0` to fraction `t1`, with the given
+/// endpoints: an arc of the same circle and plane, or a line.
+fn sub_curve(curve: &Curve, start: [f64; 3], end: [f64; 3], t0: f64, t1: f64) -> Curve {
     match *curve {
         Curve::Arc {
             center,
@@ -97,17 +100,80 @@ fn piece_curve(curve: &Curve, points: &[[f64; 3]], from: usize, to: usize, n: us
             sweep_rad,
             ..
         } => Curve::Arc {
-            start: points[from],
-            end: points[to],
+            start,
+            end,
             center,
             plane,
-            sweep_rad: sweep_rad * (to - from) as f64 / n as f64,
+            sweep_rad: sweep_rad * (t1 - t0),
         },
-        _ => Curve::Line {
-            start: points[from],
-            end: points[to],
-        },
+        _ => Curve::Line { start, end },
     }
+}
+/// The smallest band threshold whose cap is below `feed`, if any band caps a
+/// feed that low.
+fn threshold_below_feed(policy: &FeedPolicy, feed: f64) -> Option<f64> {
+    policy
+        .bands
+        .iter()
+        .filter(|band| {
+            band.at_least_angle_deg.is_finite()
+                && band.at_least_angle_deg > 0.
+                && band.at_least_angle_deg <= 360.
+                && band.max_feed_mm_min < feed
+        })
+        .map(|band| band.at_least_angle_deg)
+        .fold(None, |best: Option<f64>, angle| {
+            Some(match best {
+                Some(b) if b <= angle => b,
+                _ => angle,
+            })
+        })
+}
+/// The feed for a bound at `upper_angle_deg`: `motion_feed` capped by every
+/// band that applies at that angle and by the tool's load limits, never below
+/// `floor_feed`.
+fn feed_for_bound(
+    motion_feed: f64,
+    upper_angle_deg: f64,
+    policy: &FeedPolicy,
+    limits: Option<&ToolLoadLimit>,
+    floor_feed: f64,
+) -> f64 {
+    let mut feed = motion_feed;
+    for band in &policy.bands {
+        if band.at_least_angle_deg.is_finite()
+            && band.at_least_angle_deg >= 0.
+            && band.at_least_angle_deg <= 360.
+            && band.at_least_angle_deg <= upper_angle_deg
+        {
+            feed = feed.min(band.max_feed_mm_min);
+        }
+    }
+    if let Some(limits) = limits {
+        feed = feed.min(limits.max_cut_feed_mm_min);
+    }
+    feed.max(floor_feed)
+}
+/// `n + 1` points along a horizontal line or XY arc that cut it into `n`
+/// equal pieces: its own start and end, and between them points on the line
+/// or on the circle of its start about its centre.
+fn piece_points(curve: &Curve, n: usize) -> Vec<[f64; 3]> {
+    let mut points = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        points.push(point_at(curve, k as f64 / n as f64));
+    }
+    points
+}
+/// The part of `curve` from `points[from]` to `points[to]` of `n` pieces.
+#[cfg(test)]
+fn piece_curve(curve: &Curve, points: &[[f64; 3]], from: usize, to: usize, n: usize) -> Curve {
+    sub_curve(
+        curve,
+        points[from],
+        points[to],
+        from as f64 / n as f64,
+        to as f64 / n as f64,
+    )
 }
 /// The leading contact of a move, bounded at the policy's own thresholds.
 ///
@@ -155,6 +221,307 @@ fn leading_bound(
     }
     Ok(report)
 }
+struct PieceRun {
+    start_t: f64,
+    start_pt: [f64; 3],
+    end_t: f64,
+    end_pt: [f64; 3],
+    upper_angle_deg: f64,
+    feed: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_move(
+    scene: &mut EngagementScene,
+    motion: &crate::motion::Motion,
+    radius: f64,
+    length: f64,
+    split: f64,
+    whole: f64,
+    motion_feed: f64,
+    sweep: SweepOptions,
+    policy: &FeedPolicy,
+    limits: Option<&ToolLoadLimit>,
+    cancel: &impl CancelSignal,
+) -> Result<Vec<FeedPiece>, String> {
+    let n = ((length / split).floor() as usize).min(MOST_PIECES);
+    let points = piece_points(&motion.curve, n);
+    let mark = scene.mark();
+    let mut runs: Vec<PieceRun> = Vec::new();
+    let mut prev_piece_mark = None;
+    let mut prev_piece_start_t = 0.;
+    let mut prev_piece_start_pt = points[0];
+
+    let append_piece = |scene: &mut EngagementScene, curve: Curve| -> Result<(), String> {
+        let mut part = motion.clone();
+        part.curve = curve;
+        scene.append(ClearedSweep::from_motion(
+            &part,
+            radius,
+            sweep.tolerance_mm,
+        )?)
+    };
+
+    for k in 0..n {
+        if cancel.is_cancelled() {
+            scene.restore(mark);
+            return Err("engagement feed analysis cancelled".into());
+        }
+        let t_k = k as f64 / n as f64;
+        let t_next = (k + 1) as f64 / n as f64;
+        let (pt_k, pt_next) = (points[k], points[k + 1]);
+        let mut part = motion.clone();
+        part.curve = sub_curve(&motion.curve, pt_k, pt_next, t_k, t_next);
+        let bound = leading_bound(scene, &part, radius, policy, cancel)?;
+        if !matches!(bound.status, EngagementStatus::Bounded) {
+            scene.restore(mark);
+            return Ok(Vec::new());
+        }
+        let piece_feed = feed_for_bound(motion_feed, bound.upper_angle_deg, policy, limits, whole);
+
+        match runs.last().map(|r| r.feed) {
+            None => {
+                runs.push(PieceRun {
+                    start_t: t_k,
+                    start_pt: pt_k,
+                    end_t: t_next,
+                    end_pt: pt_next,
+                    upper_angle_deg: bound.upper_angle_deg,
+                    feed: piece_feed,
+                });
+                prev_piece_mark = Some(scene.mark());
+                prev_piece_start_t = t_k;
+                prev_piece_start_pt = pt_k;
+                append_piece(scene, part.curve)?;
+            }
+            Some(prev_feed) if prev_feed == piece_feed => {
+                let prev = runs.last_mut().unwrap();
+                prev.end_t = t_next;
+                prev.end_pt = pt_next;
+                prev.upper_angle_deg = prev.upper_angle_deg.max(bound.upper_angle_deg);
+                prev_piece_mark = Some(scene.mark());
+                prev_piece_start_t = t_k;
+                prev_piece_start_pt = pt_k;
+                append_piece(scene, part.curve)?;
+            }
+            Some(prev_feed) if prev_feed > piece_feed => {
+                // Fast-to-slow transition: binary-search inside [t_k, t_next] to
+                // extend the faster run right up to the contact-band jump.
+                let mut shifted = false;
+                if let Some(thresh) = threshold_below_feed(policy, prev_feed)
+                    && (t_next - t_k) * length >= 2. * sweep.tolerance_mm
+                {
+                    let (mut lo, mut hi) = (t_k, t_next);
+                    let mut lo_pt = pt_k;
+                    let mut lo_upper = 0.0_f64;
+                    let under = thresh * (1. - 1e-12);
+                    for _ in 0..TRANSITION_STEPS {
+                        if cancel.is_cancelled() {
+                            scene.restore(mark);
+                            return Err("engagement feed analysis cancelled".into());
+                        }
+                        let mid = 0.5 * (lo + hi);
+                        let mid_pt = point_at(&motion.curve, mid);
+                        let mut probe = motion.clone();
+                        probe.curve = sub_curve(&motion.curve, pt_k, mid_pt, t_k, mid);
+                        let rep =
+                            scene.check_leading(&probe, radius, under, policy.options, cancel)?;
+                        if matches!(rep.status, EngagementStatus::Bounded) {
+                            lo = mid;
+                            lo_pt = mid_pt;
+                            lo_upper = rep.upper_angle_deg;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    if lo > t_k {
+                        let prev = runs.last_mut().unwrap();
+                        prev.end_t = lo;
+                        prev.end_pt = lo_pt;
+                        prev.upper_angle_deg = prev.upper_angle_deg.max(lo_upper);
+                        append_piece(scene, sub_curve(&motion.curve, pt_k, lo_pt, t_k, lo))?;
+                        prev_piece_mark = Some(scene.mark());
+                        prev_piece_start_t = lo;
+                        prev_piece_start_pt = lo_pt;
+
+                        let mut rem = motion.clone();
+                        rem.curve = sub_curve(&motion.curve, lo_pt, pt_next, lo, t_next);
+                        let rem_bound = leading_bound(scene, &rem, radius, policy, cancel)?;
+                        if !matches!(rem_bound.status, EngagementStatus::Bounded) {
+                            scene.restore(mark);
+                            return Ok(Vec::new());
+                        }
+                        let rem_feed = feed_for_bound(
+                            motion_feed,
+                            rem_bound.upper_angle_deg,
+                            policy,
+                            limits,
+                            whole,
+                        );
+                        if rem_feed == prev_feed {
+                            let prev = runs.last_mut().unwrap();
+                            prev.end_t = t_next;
+                            prev.end_pt = pt_next;
+                            prev.upper_angle_deg =
+                                prev.upper_angle_deg.max(rem_bound.upper_angle_deg);
+                        } else {
+                            runs.push(PieceRun {
+                                start_t: lo,
+                                start_pt: lo_pt,
+                                end_t: t_next,
+                                end_pt: pt_next,
+                                upper_angle_deg: rem_bound.upper_angle_deg,
+                                feed: rem_feed,
+                            });
+                        }
+                        append_piece(scene, rem.curve)?;
+                        shifted = true;
+                    }
+                }
+                if !shifted {
+                    runs.push(PieceRun {
+                        start_t: t_k,
+                        start_pt: pt_k,
+                        end_t: t_next,
+                        end_pt: pt_next,
+                        upper_angle_deg: bound.upper_angle_deg,
+                        feed: piece_feed,
+                    });
+                    prev_piece_mark = Some(scene.mark());
+                    prev_piece_start_t = t_k;
+                    prev_piece_start_pt = pt_k;
+                    append_piece(scene, part.curve)?;
+                }
+            }
+            Some(_) => {
+                // Slow-to-fast transition: rewind the previous piece and
+                // binary-search inside [prev_piece_start_t, t_k] to start the
+                // faster run as soon as contact drops into its band.
+                let mut shifted = false;
+                if let Some(thresh) = threshold_below_feed(policy, piece_feed)
+                    && (t_k - prev_piece_start_t) * length >= 2. * sweep.tolerance_mm
+                    && let Some(prev_mark) = prev_piece_mark.take()
+                {
+                    scene.restore(prev_mark);
+                    let (mut lo, mut hi) = (prev_piece_start_t, t_k);
+                    let mut hi_pt = pt_k;
+                    let mut hi_upper = 0.0_f64;
+                    let mut found = false;
+                    let under = thresh * (1. - 1e-12);
+                    for _ in 0..TRANSITION_STEPS {
+                        if cancel.is_cancelled() {
+                            scene.restore(mark);
+                            return Err("engagement feed analysis cancelled".into());
+                        }
+                        let mid = 0.5 * (lo + hi);
+                        let mid_pt = point_at(&motion.curve, mid);
+                        let m = scene.mark();
+                        append_piece(
+                            scene,
+                            sub_curve(
+                                &motion.curve,
+                                prev_piece_start_pt,
+                                mid_pt,
+                                prev_piece_start_t,
+                                mid,
+                            ),
+                        )?;
+                        let mut probe = motion.clone();
+                        probe.curve = sub_curve(&motion.curve, mid_pt, pt_k, mid, t_k);
+                        let rep =
+                            scene.check_leading(&probe, radius, under, policy.options, cancel)?;
+                        scene.restore(m);
+                        if matches!(rep.status, EngagementStatus::Bounded) {
+                            hi = mid;
+                            hi_pt = mid_pt;
+                            hi_upper = rep.upper_angle_deg;
+                            found = true;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    if found && hi > prev_piece_start_t && hi < t_k {
+                        let prev = runs.last_mut().unwrap();
+                        prev.end_t = hi;
+                        prev.end_pt = hi_pt;
+                        append_piece(
+                            scene,
+                            sub_curve(
+                                &motion.curve,
+                                prev_piece_start_pt,
+                                hi_pt,
+                                prev_piece_start_t,
+                                hi,
+                            ),
+                        )?;
+                        append_piece(scene, sub_curve(&motion.curve, hi_pt, pt_k, hi, t_k))?;
+                        prev_piece_mark = Some(scene.mark());
+                        prev_piece_start_t = t_k;
+                        prev_piece_start_pt = pt_k;
+                        runs.push(PieceRun {
+                            start_t: hi,
+                            start_pt: hi_pt,
+                            end_t: t_next,
+                            end_pt: pt_next,
+                            upper_angle_deg: hi_upper.max(bound.upper_angle_deg),
+                            feed: piece_feed,
+                        });
+                        append_piece(scene, part.curve.clone())?;
+                        shifted = true;
+                    } else {
+                        append_piece(
+                            scene,
+                            sub_curve(
+                                &motion.curve,
+                                prev_piece_start_pt,
+                                pt_k,
+                                prev_piece_start_t,
+                                t_k,
+                            ),
+                        )?;
+                    }
+                }
+                if !shifted {
+                    runs.push(PieceRun {
+                        start_t: t_k,
+                        start_pt: pt_k,
+                        end_t: t_next,
+                        end_pt: pt_next,
+                        upper_angle_deg: bound.upper_angle_deg,
+                        feed: piece_feed,
+                    });
+                    prev_piece_mark = Some(scene.mark());
+                    prev_piece_start_t = t_k;
+                    prev_piece_start_pt = pt_k;
+                    append_piece(scene, part.curve)?;
+                }
+            }
+        }
+    }
+
+    // The pieces were premises for one another only:
+    // the move itself is committed below.
+    scene.restore(mark);
+    if runs.len() > 1 {
+        Ok(runs
+            .into_iter()
+            .map(|run| FeedPiece {
+                curve: sub_curve(
+                    &motion.curve,
+                    run.start_pt,
+                    run.end_pt,
+                    run.start_t,
+                    run.end_t,
+                ),
+                upper_angle_deg: run.upper_angle_deg,
+                requested_feed_mm_min: run.feed,
+            })
+            .collect())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolLoadLimit {
@@ -514,64 +881,20 @@ pub fn apply(
                             && length >= 2. * split
                             && whole < most
                         {
-                            let n = ((length / split).floor() as usize).min(MOST_PIECES);
-                            let points = piece_points(&motion.curve, n);
-                            let mark = scene.mark();
-                            // (first point, upper angle, feed) of each run of
-                            // pieces that take one feed.
-                            let mut runs: Vec<(usize, f64, f64)> = Vec::new();
-                            let mut bounded = true;
-                            for k in 0..n {
-                                if cancel.is_cancelled() {
-                                    return Err("engagement feed analysis cancelled".into());
-                                }
-                                let mut part = motion.clone();
-                                part.curve = piece_curve(&motion.curve, &points, k, k + 1, n);
-                                let bound =
-                                    leading_bound(&mut scene, &part, radius, policy, cancel)?;
-                                if !matches!(bound.status, EngagementStatus::Bounded) {
-                                    bounded = false;
-                                    break;
-                                }
-                                let mut piece_feed = motion.feed_mm_min.ok_or("cut has no feed")?;
-                                for band in &policy.bands {
-                                    if bound.upper_angle_deg >= band.at_least_angle_deg {
-                                        piece_feed = piece_feed.min(band.max_feed_mm_min);
-                                    }
-                                }
-                                if let Some(l) = limits {
-                                    piece_feed = piece_feed.min(l.max_cut_feed_mm_min);
-                                }
-                                // The whole move's bound holds on every
-                                // piece of it (the pieces before only take
-                                // material away), so a piece is never fed
-                                // slower than the move would be.
-                                let piece_feed = piece_feed.max(whole);
-                                match runs.last_mut() {
-                                    Some(run) if run.2 == piece_feed => {
-                                        run.1 = run.1.max(bound.upper_angle_deg)
-                                    }
-                                    _ => runs.push((k, bound.upper_angle_deg, piece_feed)),
-                                }
-                                scene.append(ClearedSweep::from_motion(
-                                    &part,
-                                    radius,
-                                    sweep.tolerance_mm,
-                                )?)?;
-                            }
-                            // The pieces were premises for one another only:
-                            // the move itself is committed below.
-                            scene.restore(mark);
-                            if bounded && runs.len() > 1 {
-                                for (i, run) in runs.iter().enumerate() {
-                                    let to = runs.get(i + 1).map_or(n, |next| next.0);
-                                    observation.pieces.push(FeedPiece {
-                                        curve: piece_curve(&motion.curve, &points, run.0, to, n),
-                                        upper_angle_deg: run.1,
-                                        requested_feed_mm_min: run.2,
-                                    });
-                                }
-                            }
+                            let motion_feed = motion.feed_mm_min.ok_or("cut has no feed")?;
+                            observation.pieces = split_move(
+                                &mut scene,
+                                motion,
+                                radius,
+                                length,
+                                split,
+                                whole,
+                                motion_feed,
+                                sweep,
+                                policy,
+                                limits,
+                                cancel,
+                            )?;
                         }
                     }
                 }
@@ -653,5 +976,62 @@ mod tests {
             assert!((piece.prepare(1e-9).unwrap().length_mm() - 2.).abs() < 1e-12);
         }
         assert_eq!(piece_curve(&line, &points, 0, 5, 5), line);
+    }
+
+    /// Sub-curves cut at uneven fractions still meet exactly end to end, stay
+    /// on the circle of an arc, and add up to the whole move's length.
+    #[test]
+    fn non_uniform_sub_curves_close_and_sum_to_whole() {
+        let ts = [0.0, 0.13, 0.625, 1.0];
+        let center = [3., -2., 1.5];
+        let radius = 7.25;
+        let sweep_rad = 2.9;
+        let at = |angle: f64| {
+            [
+                center[0] + radius * angle.cos(),
+                center[1] + radius * angle.sin(),
+                1.5,
+            ]
+        };
+        let arc = Curve::Arc {
+            start: at(0.4),
+            end: at(0.4 + sweep_rad),
+            center,
+            plane: Plane::Xy,
+            sweep_rad,
+        };
+        let whole = arc.prepare(1e-9).unwrap().length_mm();
+        let mut length = 0.;
+        for w in ts.windows(2) {
+            let (t0, t1) = (w[0], w[1]);
+            let piece = sub_curve(&arc, point_at(&arc, t0), point_at(&arc, t1), t0, t1);
+            assert_eq!(piece.start(), point_at(&arc, t0));
+            assert_eq!(piece.end(), point_at(&arc, t1));
+            for p in [piece.start(), piece.end()] {
+                let r = (p[0] - center[0]).hypot(p[1] - center[1]);
+                assert!((r - radius).abs() < 1e-12 && p[2] == 1.5);
+            }
+            length += piece.prepare(1e-9).unwrap().length_mm();
+        }
+        assert_eq!(point_at(&arc, 0.0), arc.start());
+        assert_eq!(point_at(&arc, 1.0), arc.end());
+        assert!((length - whole).abs() < 1e-9);
+
+        let line = Curve::Line {
+            start: [1., 2., 3.],
+            end: [9., -4., 3.],
+        };
+        let whole = line.prepare(1e-9).unwrap().length_mm();
+        let mut length = 0.;
+        for w in ts.windows(2) {
+            let (t0, t1) = (w[0], w[1]);
+            let piece = sub_curve(&line, point_at(&line, t0), point_at(&line, t1), t0, t1);
+            assert_eq!(piece.start(), point_at(&line, t0));
+            assert_eq!(piece.end(), point_at(&line, t1));
+            length += piece.prepare(1e-9).unwrap().length_mm();
+        }
+        assert_eq!(point_at(&line, 0.0), line.start());
+        assert_eq!(point_at(&line, 1.0), line.end());
+        assert!((length - whole).abs() < 1e-9);
     }
 }

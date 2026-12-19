@@ -4,6 +4,7 @@ from dataclasses import replace
 import math
 import unittest
 
+from camlib import engagement_feed_bands
 from camlib.cutting import EngagementFeedBand, EngagementFeedPolicy, schedule_engagement
 from camlib.motion import Arc, Line, Motion
 from camlib.post import Cancellation, post_program
@@ -450,6 +451,151 @@ class EngagementFeedsTest(unittest.TestCase):
         cancelled.cancel()
         with self.assertRaisesRegex(ValueError, 'cancelled'):
             schedule_engagement(program, STOCK, policy=POLICY, cancel=cancelled)
+
+    def test_engagement_feed_bands_hold_chip_ratio_without_exceeding_target(self):
+        reference_angle = math.degrees(math.acos(0.25))
+        target = 600 * math.sin(math.radians(reference_angle))
+        bands = engagement_feed_bands(
+            reference_feed_mm_min=600,
+            reference_angle_deg=reference_angle,
+            max_feed_mm_min=3000,
+            min_chip_ratio=0.8,
+        )
+        self.assertIsInstance(bands, tuple)
+        self.assertTrue(bands)
+        self.assertTrue(all(isinstance(band, EngagementFeedBand) for band in bands))
+        angles = [band.at_least_angle_deg for band in bands]
+        feeds = [band.max_feed_mm_min for band in bands]
+        self.assertTrue(all(0 < angle <= 90 for angle in angles))
+        self.assertTrue(all(a < b for a, b in zip(angles, angles[1:])))
+        self.assertTrue(all(feed > 0 for feed in feeds))
+        self.assertTrue(all(a >= b for a, b in zip(feeds, feeds[1:])))
+
+        start = bands[0].at_least_angle_deg
+        steps = round((180.0 - start) / 0.25)
+        for index in range(steps + 1):
+            angle = start + index * 0.25
+            feed = 3000.0
+            for band in bands:
+                if angle >= band.at_least_angle_deg:
+                    feed = min(feed, band.max_feed_mm_min)
+            chip = feed * math.sin(math.radians(min(angle, 90.0)))
+            self.assertGreaterEqual(chip, 0.8 * target - 1e-9, msg=f'angle={angle}')
+            self.assertLessEqual(chip, target + 1e-9, msg=f'angle={angle}')
+
+        angle = 0.25
+        while angle < start:
+            chip = 3000.0 * math.sin(math.radians(min(angle, 90.0)))
+            self.assertLessEqual(chip, target + 1e-9, msg=f'angle={angle}')
+            angle += 0.25
+
+        self.assertEqual(
+            engagement_feed_bands(reference_feed_mm_min=600, reference_angle_deg=90, max_feed_mm_min=600),
+            (EngagementFeedBand(90.0, 600.0),),
+        )
+
+        for kwargs in (
+            dict(reference_feed_mm_min=600, reference_angle_deg=90, max_feed_mm_min=500),
+            dict(reference_feed_mm_min=600, reference_angle_deg=0, max_feed_mm_min=3000),
+            dict(reference_feed_mm_min=600, reference_angle_deg=181, max_feed_mm_min=3000),
+            dict(reference_feed_mm_min=600, reference_angle_deg=90, max_feed_mm_min=3000, min_chip_ratio=0),
+            dict(reference_feed_mm_min=600, reference_angle_deg=90, max_feed_mm_min=3000, min_chip_ratio=1.0),
+            dict(reference_feed_mm_min=600, reference_angle_deg=True, max_feed_mm_min=3000),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                engagement_feed_bands(**kwargs)
+
+        program, _ = fixture()
+        cut = replace(program.events[4], curve=Line((5, 0, 3), (10, 0, 3)))
+        program = replace(program, events=(*program.events[:4], cut, *program.events[5:]))
+        policy = EngagementFeedPolicy(bands=bands, unresolved='preserve')
+        result = schedule_engagement(program, STOCK, policy=policy)
+        self.assertEqual(len(result.program.events), len(program.events))
+        self.assertGreater(result.program.events[4].feed_mm_min, 0)
+        self.assertLessEqual(result.program.events[4].feed_mm_min, 3000)
+
+    def test_pocket_vertical_walls_have_no_trim_gap_and_schedule_within_target(self):
+        from pathlib import Path
+        import sys
+
+        support_dir = str(Path(__file__).resolve().parent / 'support')
+        if support_dir not in sys.path:
+            sys.path.insert(0, support_dir)
+        import pocket as pocket_support
+        from camlib.motion import Program
+        from camlib.postprocessor import _typed
+        from camlib.simulation import OperationUpdate, Simulation, Update
+
+        config = pocket_support.cadquery_job()
+        op = config['operations'][0]
+        events = []
+        with Simulation(**config) as sim:
+            manifest = sim.state.manifest
+            for update in sim.run_operations():
+                if isinstance(update, OperationUpdate):
+                    events.extend(_typed(event) for event in update.events)
+                elif isinstance(update, Update):
+                    events.append(_typed(dict(kind='motion', motion=update.motion)))
+        program = Program(
+            id=manifest['run']['id'],
+            revision=manifest['run']['revision'],
+            tools=config['tools'],
+            initial_position_mm=config['initial_position_mm'],
+            events=tuple(events),
+        )
+        # Vertical outer wall links and the vertical boundary cleanup passes
+        # share the exact same X coordinate (no 4 * tolerance_mm trim sliver).
+        z_first = op.top_z_mm - op.stepdown_mm
+        wall_xs = {
+            round(event.curve.start[0], 9)
+            for event in program.events
+            if isinstance(event, Motion)
+            and event.kind == 'cut'
+            and isinstance(event.curve, Line)
+            and abs(event.curve.start[2] - z_first) < 1e-9
+            and event.curve.start[0] == event.curve.end[0]
+        }
+        link_xs = {
+            round(event.curve.start[0], 9)
+            for event in program.events
+            if isinstance(event, Motion)
+            and event.kind == 'link'
+            and isinstance(event.curve, Line)
+            and abs(event.curve.start[2] - z_first) < 1e-9
+            and event.curve.start[0] == event.curve.end[0]
+        }
+        self.assertEqual(len(wall_xs), 2)
+        self.assertEqual(wall_xs, link_xs)
+
+        radius = op.tool.cutter.diameter_mm / 2.0
+        limit_deg = math.degrees(math.acos(1.0 - op.stepover_mm / radius))
+        max_feed = 3000.0
+        bands = engagement_feed_bands(
+            reference_feed_mm_min=op.feed_mm_min,
+            reference_angle_deg=limit_deg,
+            max_feed_mm_min=max_feed,
+            min_chip_ratio=0.8,
+        )
+        raised = replace(
+            program,
+            events=tuple(
+                replace(event, feed_mm_min=max_feed) if isinstance(event, Motion) and event.kind == 'cut' else event
+                for event in program.events
+            ),
+        )
+        scheduled = schedule_engagement(
+            raised,
+            config['stock'],
+            policy=EngagementFeedPolicy(bands=bands, unresolved='preserve', split_moves_mm=1.0),
+        )
+        self.assertIn('motion_sources', scheduled.report)
+        self.assertTrue(any(obs.get('pieces') for obs in scheduled.report['observations']))
+        # Every scheduled cut move stays within the declared max_feed cap and posts cleanly.
+        cut_feeds = [
+            event.feed_mm_min for event in scheduled.program.events if isinstance(event, Motion) and event.kind == 'cut'
+        ]
+        self.assertTrue(all(0 < feed <= max_feed for feed in cut_feeds))
+        self.assertGreater(max(cut_feeds), op.feed_mm_min)
 
 
 if __name__ == '__main__':

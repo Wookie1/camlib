@@ -185,6 +185,55 @@ def _curve(data):
     raise RuntimeError(f"engagement report piece of kind {data['kind']!r}")
 
 
+def engagement_feed_bands(*, reference_feed_mm_min, reference_angle_deg, max_feed_mm_min, min_chip_ratio=0.75):
+    """Feed caps by leading contact angle for ``EngagementFeedPolicy``.
+
+    No assumed cutting data: the caller supplies the reference feed and the
+    contact angle it was measured at. The target chip thickness is the
+    reference feed scaled by ``sin`` of that angle (capped at 90 degrees), and
+    each band caps the feed so the chip stays in ``[min_chip_ratio, 1.0]`` of
+    the target above the lowest band without exceeding the target. Bands are
+    returned in strictly increasing angle order with nonincreasing caps.
+    """
+    ref_feed = _positive('reference_feed_mm_min', reference_feed_mm_min)
+    max_feed = _positive('max_feed_mm_min', max_feed_mm_min)
+    if max_feed < ref_feed:
+        raise ValueError(f"max_feed_mm_min {max_feed} must not be below reference_feed_mm_min {ref_feed}")
+    if (
+        isinstance(reference_angle_deg, bool)
+        or not isinstance(reference_angle_deg, (int, float))
+        or not math.isfinite(reference_angle_deg)
+        or not 0 < reference_angle_deg <= 180
+    ):
+        raise ValueError(f"reference_angle_deg must be finite in (0, 180], got {reference_angle_deg!r}")
+    if (
+        isinstance(min_chip_ratio, bool)
+        or not isinstance(min_chip_ratio, (int, float))
+        or not math.isfinite(min_chip_ratio)
+        or not 0 < min_chip_ratio <= 0.99
+    ):
+        raise ValueError(f"min_chip_ratio must be finite in (0, 0.99], got {min_chip_ratio!r}")
+    target = ref_feed * math.sin(math.radians(min(float(reference_angle_deg), 90.0)))
+    sin_min = target / max_feed
+    if sin_min >= 1.0:
+        return (EngagementFeedBand(90.0, min(target, max_feed)),)
+    bands = []
+    s_hi = 1.0
+    while s_hi > sin_min + 1e-12:
+        s_lo = max(s_hi * float(min_chip_ratio), sin_min)
+        bands.append(EngagementFeedBand(math.degrees(math.asin(min(1.0, s_lo))), min(target / s_hi, max_feed)))
+        s_hi = s_lo
+    ordered = []
+    for band in reversed(bands):
+        if ordered and ordered[-1].at_least_angle_deg == band.at_least_angle_deg:
+            ordered[-1] = EngagementFeedBand(
+                band.at_least_angle_deg, min(ordered[-1].max_feed_mm_min, band.max_feed_mm_min)
+            )
+        else:
+            ordered.append(band)
+    return tuple(ordered)
+
+
 @dataclass(frozen=True)
 class CuttingData:
     spindle_rpm: float

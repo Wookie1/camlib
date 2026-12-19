@@ -15,7 +15,7 @@
     },
     "plaque-flat": {
       "air_cut_mm": 6.0,
-      "cut_mm": 725.617,
+      "cut_mm": 725.619,
       "cycle_seconds_exact_stop": 88.711,
       "cycle_seconds_tangent": 88.711,
       "link_mm": 23.635,

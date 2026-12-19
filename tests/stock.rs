@@ -362,6 +362,197 @@ fn a_move_that_runs_from_a_light_cut_into_a_heavy_one_is_fed_in_pieces() {
     .unwrap_err();
     assert!(error.contains("split_moves_mm"), "{error}");
 }
+
+#[test]
+fn split_move_refines_off_grid_fast_to_slow_and_slow_to_fast_transitions() {
+    use camlib::feed_policy::{FeedBand, FeedPolicy, UnresolvedPolicy, apply};
+    let bands = [(30., 900.), (60., 600.), (90., 300.)];
+    let policy = FeedPolicy {
+        bands: bands
+            .iter()
+            .map(|&(at_least_angle_deg, max_feed_mm_min)| FeedBand {
+                at_least_angle_deg,
+                max_feed_mm_min,
+            })
+            .collect(),
+        unresolved: UnresolvedPolicy::Refuse,
+        options: Default::default(),
+        air_feed_mm_min: None,
+        tool_limits: vec![],
+        split_moves_mm: Some(1.),
+    };
+    let make_program = |id: &str, ends: &[([f64; 3], [f64; 3])]| {
+        let mut events = vec![
+            Event::WorkOffset { number: 1 },
+            Event::ToolChange {
+                tool: "t1".into(),
+                number: 1,
+                length_register: 1,
+                position_after_mm: ends[0].0,
+            },
+            Event::Spindle {
+                rpm: 12000.,
+                direction: SpindleDirection::Cw,
+            },
+        ];
+        for (i, &(a, b)) in ends.iter().enumerate() {
+            let mut m = line(a, b);
+            m.id = i as u64 + 1;
+            events.push(Event::Motion { motion: m });
+        }
+        Program {
+            version: 1,
+            id: id.into(),
+            revision: "1".into(),
+            units: "mm".into(),
+            tolerance_mm: 1e-6,
+            frame: WorkFrame::identity(),
+            initial_position_mm: ends[0].0,
+            tools: vec![tool(CutterShape::Flat).definition().clone()],
+            events,
+        }
+    };
+
+    // Fast-to-slow off-grid transition: slot ends at X = 9.5; side pass runs
+    // along Y = 10.5 from X = 5 to X = 15 (coarse grid at integer X).
+    let f2s = make_program(
+        "f2s-refine",
+        &[
+            ([5., 10., 6.], [9.5, 10., 6.]),
+            ([9.5, 10., 6.], [5., 10., 6.]),
+            ([5., 10., 6.], [5., 10.5, 6.]),
+            ([5., 10.5, 6.], [15., 10.5, 6.]),
+        ],
+    );
+    let report = apply(
+        &f2s,
+        spec(0.5),
+        None,
+        SweepOptions::default(),
+        &policy,
+        &|| false,
+    )
+    .unwrap();
+    let pieces = &report.observations[3].pieces;
+    assert!(pieces.len() >= 2, "{}", pieces.len());
+    assert_eq!(pieces[0].curve.start(), [5., 10.5, 6.]);
+    assert_eq!(pieces.last().unwrap().curve.end(), [15., 10.5, 6.]);
+    for pair in pieces.windows(2) {
+        assert_eq!(pair[0].curve.end(), pair[1].curve.start());
+        assert_ne!(pair[0].requested_feed_mm_min, pair[1].requested_feed_mm_min);
+    }
+    // Without transition refinement, the 900 mm/min run would stop at an
+    // integer coarse boundary; binary refinement extends past it while staying
+    // sound against the geometric contact angle.
+    assert_eq!(pieces[0].requested_feed_mm_min, 900.);
+    let f2s_end_x = pieces[0].curve.end()[0];
+    assert!(
+        f2s_end_x > 8.0 && (f2s_end_x - f2s_end_x.round()).abs() > 1e-3,
+        "expected refined non-grid fast-to-slow boundary, got X={f2s_end_x}"
+    );
+    let contact_f2s = |x: f64| {
+        let n = 10_000;
+        (0..n)
+            .filter(|&i| {
+                let angle = (-0.5 + (i as f64 + 0.5) / n as f64) * std::f64::consts::PI;
+                let (px, py) = (x + 2. * angle.cos(), 10.5 + 2. * angle.sin());
+                py > 12. || px > 9.5 && (px - 9.5).powi(2) + (py - 10.).powi(2) > 4.
+            })
+            .count() as f64
+            * 180.
+            / n as f64
+    };
+    for piece in pieces {
+        let (a, b) = (piece.curve.start()[0], piece.curve.end()[0]);
+        let most = (0..=100)
+            .map(|i| contact_f2s(a + (b - a) * i as f64 / 100.))
+            .fold(0., f64::max);
+        assert!(piece.upper_angle_deg >= most - 0.1, "{a} to {b}: {most}");
+        let allowed = bands
+            .iter()
+            .filter(|band| most >= band.0)
+            .map(|band| band.1)
+            .fold(1000., f64::min);
+        assert!(piece.requested_feed_mm_min <= allowed, "{a} to {b}");
+    }
+
+    // Slow-to-fast off-grid transition: open a slot from X = 10.5 to X = 16
+    // along Y = 10, retract/rapid/plunge to (5, 10.5, 6), then cut from X = 5
+    // (solid) to X = 15 along Y = 10.5.
+    let mut s2f = make_program(
+        "s2f-refine",
+        &[
+            ([10.5, 10., 6.], [16., 10., 6.]),
+            ([16., 10., 6.], [16., 10., 12.]),
+            ([16., 10., 12.], [5., 10.5, 12.]),
+            ([5., 10.5, 12.], [5., 10.5, 6.]),
+            ([5., 10.5, 6.], [15., 10.5, 6.]),
+        ],
+    );
+    if let Event::Motion { motion } = &mut s2f.events[4] {
+        motion.kind = MoveKind::Retract;
+    }
+    if let Event::Motion { motion } = &mut s2f.events[5] {
+        motion.kind = MoveKind::Rapid;
+        motion.feed_mm_min = None;
+    }
+    if let Event::Motion { motion } = &mut s2f.events[6] {
+        motion.kind = MoveKind::Plunge;
+    }
+    let report = apply(
+        &s2f,
+        spec(0.5),
+        None,
+        SweepOptions::default(),
+        &policy,
+        &|| false,
+    )
+    .unwrap();
+    let pieces = &report.observations[4].pieces;
+    assert!(pieces.len() >= 2, "{}", pieces.len());
+    assert_eq!(pieces[0].curve.start(), [5., 10.5, 6.]);
+    assert_eq!(pieces.last().unwrap().curve.end(), [15., 10.5, 6.]);
+    for pair in pieces.windows(2) {
+        assert_eq!(pair[0].curve.end(), pair[1].curve.start());
+        assert_ne!(pair[0].requested_feed_mm_min, pair[1].requested_feed_mm_min);
+    }
+    assert_eq!(pieces[0].requested_feed_mm_min, 300.);
+    assert_eq!(pieces.last().unwrap().requested_feed_mm_min, 900.);
+    let s2f_end_x = pieces[0].curve.end()[0];
+    assert!(
+        (s2f_end_x - s2f_end_x.round()).abs() > 1e-3,
+        "expected refined non-grid slow-to-fast boundary, got X={s2f_end_x}"
+    );
+    let contact_s2f = |x: f64| {
+        let n = 10_000;
+        (0..n)
+            .filter(|&i| {
+                let angle = (-0.5 + (i as f64 + 0.5) / n as f64) * std::f64::consts::PI;
+                let (px, py) = (x + 2. * angle.cos(), 10.5 + 2. * angle.sin());
+                // Cleared slot is Y in [8, 12] for X in [10.5, 16] plus round caps at 10.5 and 16.
+                let in_slot = (10.5..=16.).contains(&px) && (8. ..=12.).contains(&py)
+                    || (px - 10.5).powi(2) + (py - 10.).powi(2) <= 4.
+                    || (px - 16.).powi(2) + (py - 10.).powi(2) <= 4.;
+                !in_slot
+            })
+            .count() as f64
+            * 180.
+            / n as f64
+    };
+    for piece in pieces {
+        let (a, b) = (piece.curve.start()[0], piece.curve.end()[0]);
+        let most = (0..=100)
+            .map(|i| contact_s2f(a + (b - a) * i as f64 / 100.))
+            .fold(0., f64::max);
+        assert!(piece.upper_angle_deg >= most - 0.1, "{a} to {b}: {most}");
+        let allowed = bands
+            .iter()
+            .filter(|band| most >= band.0)
+            .map(|band| band.1)
+            .fold(1000., f64::min);
+        assert!(piece.requested_feed_mm_min <= allowed, "{a} to {b}");
+    }
+}
 fn tool(shape: CutterShape) -> PreparedAssembly {
     ToolAssembly {
         id: "t1".into(),
