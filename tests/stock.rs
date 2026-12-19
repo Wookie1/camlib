@@ -464,6 +464,7 @@ fn split_move_refines_off_grid_fast_to_slow_and_slow_to_fast_transitions() {
     };
     for piece in pieces {
         let (a, b) = (piece.curve.start()[0], piece.curve.end()[0]);
+        assert!(b - a >= 1.0 - 1e-9, "piece shorter than split_moves_mm: {a} to {b}");
         let most = (0..=100)
             .map(|i| contact_f2s(a + (b - a) * i as f64 / 100.))
             .fold(0., f64::max);
@@ -541,6 +542,7 @@ fn split_move_refines_off_grid_fast_to_slow_and_slow_to_fast_transitions() {
     };
     for piece in pieces {
         let (a, b) = (piece.curve.start()[0], piece.curve.end()[0]);
+        assert!(b - a >= 1.0 - 1e-9, "piece shorter than split_moves_mm: {a} to {b}");
         let most = (0..=100)
             .map(|i| contact_s2f(a + (b - a) * i as f64 / 100.))
             .fold(0., f64::max);

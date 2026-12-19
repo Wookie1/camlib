@@ -154,8 +154,9 @@ be. The pieces are parts of the move's own line or circle, so the path is
 unchanged; the scheduled program has more blocks, and since motion ids rise
 through a program its moves are numbered afresh (`report["motion_sources"]`
 maps each to its number in the input; a split move's observation lists its
-`pieces`). Splitting refines feed-band transitions within coarse pieces, so a
-move crossing bands is fed closer to each band's cap. Off unless declared. Measured on the benchmark's `adaptive-pocket`
+`pieces`). Splitting refines feed-band transitions within coarse pieces while
+conservatively coalescing runs so no emitted piece is shorter than
+`split_moves_mm`. Off unless declared. Measured on the benchmark's `adaptive-pocket`
 (bands as above, 316 cutting moves, chip thickness from independently
 measured contact angles):
 
