@@ -404,8 +404,15 @@ impl LinkQueue for LinkBuckets {
 /// by taking the goal from it.
 ///
 /// A stay-down link once routed: the waypoints after the start, the samples
-/// to cut along them, and the widest step between two of its samples.
-type Link = (Vec<Point>, Vec<Point>, f64);
+/// to cut along them, the number of samples belonging to the route prefix
+/// before the final leg (so replacing the final waypoint never marks the
+/// discarded segment), and the widest step between two of its samples.
+struct Link {
+    waypoints: Vec<Point>,
+    samples: Vec<Point>,
+    prefix_samples: usize,
+    widest: f64,
+}
 
 /// Selected approach from the cutter's current pose to a pass or wall start.
 #[allow(clippy::type_complexity)]
@@ -3595,12 +3602,8 @@ impl EngagementFrontPlan {
         let mut pts = vec![start];
         let mut p = start;
         let mut th = heading;
-        let mut engaged = entry == PassEntry::Engaged;
-        let mut roll_steps: u8 = if entry == PassEntry::Front && !remnant {
-            0
-        } else {
-            2
-        };
+        let mut engaged = entry != PassEntry::Standoff;
+        let mut roll_steps: u8 = if entry == PassEntry::Front { 0 } else { 2 };
         let delta_max = r * (1. - metallic::cos(0.5 * limit));
         let mut approached = 0.;
         let mut cut_any = false;
@@ -3666,7 +3669,8 @@ impl EngagementFrontPlan {
             // the stock face) is cleared from here, at depth beside cleared
             // stock, rather than bored onto by a helix. A few such steps
             // that clear nothing end it as before.
-            if (!remnant || cut_any || idle >= 4)
+            if (roll_steps > 0)
+                && (!remnant || cut_any || idle >= 4)
                 && into.min(1e9) < 0.25 * target
                 && away < 0.25 * target
             {
@@ -3741,7 +3745,7 @@ impl EngagementFrontPlan {
                     None => side * best.0,
                 }
             };
-            let mut phi = if roll_steps < 2 {
+            let phi = if roll_steps < 2 {
                 let max_inward = if roll_steps == 0 {
                     (0.85 * c + 0.45 * delta_max).min(0.85 * ds)
                 } else {
@@ -3752,11 +3756,7 @@ impl EngagementFrontPlan {
             } else {
                 scan_phi(fmax, layer)
             };
-            let mut a = f(phi, layer);
-            if roll_steps < 2 && (!a.is_finite() || a < 0.02 * target) {
-                phi = scan_phi(fmax, layer);
-                a = f(phi, layer);
-            }
+            let a = f(phi, layer);
             if !a.is_finite() || a < 0.02 * target {
                 end = if a.is_finite() { 2 } else { 3 };
                 break;
@@ -4034,6 +4034,7 @@ impl EngagementFrontPlan {
         // while the bounded-engagement check and region certificate hold.
         let mut waypoints = vec![];
         let mut samples = vec![];
+        let mut prefix_samples = 0usize;
         let mut widest: f64 = 0.;
         let mut at = 0;
         while at + 1 < chain.len() {
@@ -4056,12 +4057,18 @@ impl EngagementFrontPlan {
             let Some((next, s, wd)) = best else {
                 return Ok(None);
             };
+            prefix_samples = samples.len();
             samples.extend(s);
             widest = widest.max(wd);
             waypoints.push(chain[next]);
             at = next;
         }
-        Ok(Some((waypoints, samples, widest)))
+        Ok(Some(Link {
+            waypoints,
+            samples,
+            prefix_samples,
+            widest,
+        }))
     }
 
     /// Front step length: short against the cutter and the target width.
@@ -4541,7 +4548,12 @@ impl EngagementFrontPlan {
                 .guides
                 .stroke_geometry_fits_radius(Stroke::line(from, q), r)
         {
-            Some((vec![q], samples, widest))
+            Some(Link {
+                waypoints: vec![q],
+                samples,
+                prefix_samples: 0,
+                widest,
+            })
         } else {
             self.routed_link(from, q, 3. * keep_down, cancel)?
         };
@@ -4710,7 +4722,12 @@ impl EngagementFrontPlan {
                         .guides
                         .stroke_geometry_fits_radius(Stroke::line(from, uq), r)
                 {
-                    Some((vec![uq], samples, widest))
+                    Some(Link {
+                        waypoints: vec![uq],
+                        samples,
+                        prefix_samples: 0,
+                        widest,
+                    })
                 } else {
                     None
                 };
@@ -4761,19 +4778,23 @@ impl EngagementFrontPlan {
             // material contact, eliminating `0 deg` air prefixes without adding
             // extra moves (#26, #211).
             let c = self.layer.as_ref().unwrap().g.c;
-            let q_front = self.nearest_material(q, r + 3. * c).and_then(|(d, u)| {
-                let gap = (d - r - 0.85 * c).min(0.4 * r);
-                if gap <= 0.25 * c {
-                    return None;
-                }
-                let qf = [q[0] + gap * u[0], q[1] + gap * u[1]];
-                let layer = self.layer.as_ref().unwrap();
-                (layer.allowed_at(qf)
-                    && self
-                        .guides
-                        .stroke_geometry_fits_radius(Stroke::line(q, qf), r))
-                .then_some(qf)
-            });
+            let q_front = if self.remnant {
+                None
+            } else {
+                self.nearest_material(q, r + 3. * c).and_then(|(d, u)| {
+                    let gap = (d - r - 0.85 * c).min(0.4 * r);
+                    if gap <= 0.25 * c {
+                        return None;
+                    }
+                    let qf = [q[0] + gap * u[0], q[1] + gap * u[1]];
+                    let layer = self.layer.as_ref().unwrap();
+                    (layer.allowed_at(qf)
+                        && self
+                            .guides
+                            .stroke_geometry_fits_radius(Stroke::line(q, qf), r))
+                    .then_some(qf)
+                })
+            };
             // The link or entry is queued first, so the pass's cuts are
             // proven with it already cleared; all of it is undone if the
             // pass turns out to cut nothing.
@@ -4781,14 +4802,14 @@ impl EngagementFrontPlan {
             let base = self.checkpoint();
             let mut pass_start = q;
             match approach {
-                ApproachChoice::StayDown((mut waypoints, samples, widest)) => {
+                ApproachChoice::StayDown(mut link) => {
                     let mut merged_front = false;
                     if let Some(qf) = q_front
-                        && !waypoints.is_empty()
-                        && (waypoints.len() == 1 || widest == 0.)
+                        && !link.waypoints.is_empty()
+                        && (link.waypoints.len() == 1 || link.widest == 0.)
                     {
-                        let prev = if waypoints.len() >= 2 {
-                            waypoints[waypoints.len() - 2]
+                        let prev = if link.waypoints.len() >= 2 {
+                            link.waypoints[link.waypoints.len() - 2]
                         } else {
                             from
                         };
@@ -4798,12 +4819,10 @@ impl EngagementFrontPlan {
                                 .guides
                                 .stroke_geometry_fits_radius(Stroke::line(prev, qf), r)
                         {
-                            *waypoints.last_mut().unwrap() = qf;
+                            *link.waypoints.last_mut().unwrap() = qf;
                             let layer = self.layer.as_mut().unwrap();
-                            if waypoints.len() >= 2 {
-                                for p in &samples {
-                                    layer.cut(*p, r);
-                                }
+                            for p in &link.samples[..link.prefix_samples] {
+                                layer.cut(*p, r);
                             }
                             for p in front_samples {
                                 layer.cut(p, r);
@@ -4814,18 +4833,18 @@ impl EngagementFrontPlan {
                     }
                     if !merged_front {
                         let layer = self.layer.as_mut().unwrap();
-                        for p in samples {
+                        for p in link.samples {
                             layer.cut(p, r);
                         }
                         self.report.max_estimated_engagement_mm =
-                            self.report.max_estimated_engagement_mm.max(widest);
+                            self.report.max_estimated_engagement_mm.max(link.widest);
                     }
                     self.report.stay_down_links += 1;
-                    if waypoints.len() > 1 {
+                    if link.waypoints.len() > 1 {
                         self.report.routed_links += 1;
                     }
                     let mut at = here;
-                    for w in waypoints {
+                    for w in link.waypoints {
                         self.report.certified_strokes += 1;
                         let next = [w[0], w[1], z];
                         self.link(stock, at, next, cancel)
@@ -5642,19 +5661,19 @@ impl EngagementFrontPlan {
             return Ok(false);
         };
         match approach {
-            ApproachChoice::StayDown((waypoints, samples, widest)) => {
+            ApproachChoice::StayDown(link) => {
                 let layer = self.layer.as_mut().unwrap();
-                for p in samples {
+                for p in link.samples {
                     layer.cut(p, r);
                 }
                 self.report.max_estimated_engagement_mm =
-                    self.report.max_estimated_engagement_mm.max(widest);
+                    self.report.max_estimated_engagement_mm.max(link.widest);
                 self.report.stay_down_links += 1;
-                if waypoints.len() > 1 {
+                if link.waypoints.len() > 1 {
                     self.report.routed_links += 1;
                 }
                 let mut at = here;
-                for w in waypoints {
+                for w in link.waypoints {
                     self.report.certified_strokes += 1;
                     let next = [w[0], w[1], z];
                     self.link(stock, at, next, cancel)?;
@@ -9885,5 +9904,248 @@ mod tests {
             links_checked > 0 && merged_starts > 0,
             "expected direct stay-down links with merged off-grid q_front start (links_checked={links_checked}, merged_starts={merged_starts})"
         );
+    }
+
+    #[test]
+    fn front_roll_in_never_takes_perpendicular_step_on_thin_wall_skin() {
+        // Exact pre-cut bands fixture from `a_committed_wall_run_marks_the_skin_it_cut`,
+        // where front candidates beside thin wall skins have perpendicular area
+        // below `0.25 * target`. `PassEntry::Front` must never execute the 90-deg
+        // standoff approach or discard the roll-in cap via an unrestricted retry.
+        let mut m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+        for y in [5.1f64, 9.5, 11., 12.5, 14., 15.5, 17., 20.9] {
+            let pre = Motion {
+                id: 0,
+                operation: "pre".into(),
+                tool: m.tools[0].id.clone(),
+                feed_mm_min: Some(100.),
+                kind: MoveKind::Cut,
+                curve: Curve::Line {
+                    start: [3.5, y, 8.],
+                    end: [22.5, y, 8.],
+                },
+            };
+            let delta = stock
+                .preview_sweep(&tool, &pre, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        let crate::pocket::Operation::AdaptivePocket(mut p) = m.operations.remove(0) else {
+            panic!("fixture");
+        };
+        p.pocket.entry = Some(
+            serde_json::from_value(serde_json::json!({
+                "kind": "stock_edge_or_helix",
+                "angle_rad": 0.05235987755982989
+            }))
+            .unwrap(),
+        );
+        let mut plan = EngagementFrontPlan::prepare(
+            p.pocket,
+            &m.tools[0],
+            stock.spec(),
+            m.initial_position_mm,
+            0.5,
+            true,
+            &NeverCancelled,
+        )
+        .unwrap()
+        .with_wall_runs(true);
+        plan.walls_done = true;
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        let r = plan.r;
+        let g = plan.layer.as_ref().unwrap().g;
+        let c = g.c;
+        let w = plan.steering_width();
+        let ds = (0.15 * r).min(0.6 * w).max(2. * c);
+        let target = w * ds;
+        let side = if plan.climb { 1. } else { -1. };
+        let mut checked = 0usize;
+        let mut thin_checked = 0usize;
+        // Walk through the clearing passes of the pre-cut bands fixture (where
+        // thin wall skins with `perp_area < 0.25 * target` emerge between passes),
+        // checking every `PassEntry::Front`-eligible candidate.
+        for _ in 0..40 {
+            let candidates = plan.layer.as_ref().unwrap().candidates.clone();
+            for k in candidates {
+                let Some(dir) = plan.candidate_direction(k) else {
+                    continue;
+                };
+                let q = g.center(k);
+                let Some((d, u)) = plan.nearest_material(q, r + 3. * c) else {
+                    continue;
+                };
+                let gap = (d - r - 0.85 * c).min(0.4 * r);
+                if gap <= 0.25 * c {
+                    continue;
+                }
+                let qf = [q[0] + gap * u[0], q[1] + gap * u[1]];
+                if !plan.layer.as_ref().unwrap().allowed_at(qf)
+                    || !plan
+                        .guides
+                        .stroke_geometry_fits_radius(Stroke::line(q, qf), r)
+                {
+                    continue;
+                }
+                let heading = metallic::atan2(side * dir[0], -side * dir[1]);
+                let perp = [
+                    qf[0] + ds * metallic::cos(heading - side * PI / 2.),
+                    qf[1] + ds * metallic::sin(heading - side * PI / 2.),
+                ];
+                let mut cells = vec![];
+                plan.layer
+                    .as_ref()
+                    .unwrap()
+                    .gather(qf, r + ds + 2. * c, &mut cells);
+                let mut near = vec![];
+                step_cells(&cells, qf, ds, r, c, &mut near);
+                let perp_area = if plan.layer.as_ref().unwrap().allowed_at(perp) {
+                    area_of(&near, perp, r, c)
+                } else {
+                    f64::INFINITY
+                };
+                if perp_area > 0. && perp_area < 0.25 * target {
+                    thin_checked += 1;
+                }
+                plan.layer.as_mut().unwrap().journal.clear();
+                let mark = plan.checkpoint();
+                let (pts, _, _) = plan
+                    .follow(qf, heading, PassEntry::Front, 1., &NeverCancelled)
+                    .unwrap();
+                plan.rollback(&mark);
+                checked += 1;
+                if pts.len() >= 2 {
+                    let step0 = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]];
+                    let fwd = [metallic::cos(heading), metallic::sin(heading)];
+                    let in_dir = [
+                        metallic::cos(heading - side * PI / 2.),
+                        metallic::sin(heading - side * PI / 2.),
+                    ];
+                    let along = step0[0] * fwd[0] + step0[1] * fwd[1];
+                    let inward = step0[0] * in_dir[0] + step0[1] * in_dir[1];
+                    assert!(
+                        along > 0. && inward <= 0.85 * ds + 1e-9,
+                        "PassEntry::Front must roll in tangentially, not step perpendicularly \
+                         (qf={qf:?}, perp_area={perp_area:.5}, thresh={:.5}, along={along:.5}, inward={inward:.5}, ds={ds:.5})",
+                        0.25 * target
+                    );
+                }
+            }
+            if !plan.plan_pass(&stock, &NeverCancelled).unwrap() {
+                break;
+            }
+            while let Some((curve, kind, feed)) = plan.pending.pop_front() {
+                let motion = Motion {
+                    id: plan.next_id,
+                    operation: plan.op.id.clone(),
+                    tool: plan.op.tool.clone(),
+                    kind,
+                    curve,
+                    feed_mm_min: feed.or(Some(plan.op.feed_mm_min)),
+                };
+                plan.next_id += 1;
+                let delta = stock
+                    .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                    .unwrap();
+                stock.apply_delta(&delta).unwrap();
+            }
+        }
+        assert!(
+            checked > 0 && thin_checked > 0,
+            "expected thin-skin PassEntry::Front candidates on pre-cut bands fixture (checked={checked}, thin_checked={thin_checked})"
+        );
+    }
+
+    #[test]
+    fn merged_routed_link_does_not_mark_discarded_final_segment() {
+        // L-pocket with a cleared L-shaped corridor so `routed_link` produces
+        // a 2-leg link (`from -> corner -> q`) around the re-entrant corner.
+        let (mut plan, stock) = bounded_grid_plan(26., None);
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        let r = plan.r;
+        let z = plan.z;
+        // Clear a wide L-shaped air corridor around the inner corner of the L-pocket:
+        // arm 1 along y = 7.5 (x in 7..19), arm 2 along x = 7.5 (y in 7.5..19).
+        {
+            let layer = plan.layer.as_mut().unwrap();
+            for step in 0..=60 {
+                let x = 7.5 + 11.5 * step as f64 / 60.;
+                layer.cut([x, 7.5], r);
+            }
+            for step in 0..=60 {
+                let y = 7.5 + 11.5 * step as f64 / 60.;
+                layer.cut([7.5, y], r);
+            }
+        }
+        let from = [18.5, 7.5];
+        let q = [7.5, 18.5];
+        let link = plan
+            .routed_link(from, q, 18. * r, &NeverCancelled)
+            .unwrap()
+            .expect("routed link around L-pocket inner corner");
+        assert!(
+            link.waypoints.len() >= 2,
+            "expected multi-leg routed link, got {} waypoints",
+            link.waypoints.len()
+        );
+        assert!(
+            link.prefix_samples > 0 && link.prefix_samples < link.samples.len(),
+            "expected non-empty prefix ({}) strictly smaller than total samples ({})",
+            link.prefix_samples,
+            link.samples.len()
+        );
+        // Pick a synthetic replacement final waypoint `qf` shifted away from `q`,
+        // then mark an uncut sentinel cell near `q` (covered by the discarded
+        // final segment `prev -> q`, NOT by the unchanged prefix or `prev -> qf`).
+        let prev = link.waypoints[link.waypoints.len() - 2];
+        let qf = [
+            prev[0] + 0.3 * (q[0] - prev[0]),
+            prev[1] + 0.3 * (q[1] - prev[1]),
+        ];
+        let (front_samples, _) = plan
+            .link_samples(prev, qf)
+            .expect("replacement leg samples");
+        let sentinel = q;
+        let sentinel_k = {
+            let layer = plan.layer.as_mut().unwrap();
+            let (si, sj) = layer.g.cell(sentinel).unwrap();
+            let k = layer.g.idx(si, sj);
+            layer.cleared.set(k, z + 5.);
+            k
+        };
+        // Verify the discarded segment WOULD have covered `sentinel`, while
+        // neither the unchanged prefix nor `front_samples` covers it.
+        assert!(
+            link.samples[link.prefix_samples..]
+                .iter()
+                .any(|p| metallic::hypot(p[0] - sentinel[0], p[1] - sentinel[1]) <= r),
+            "discarded final segment should cover sentinel"
+        );
+        assert!(
+            link.samples[..link.prefix_samples]
+                .iter()
+                .chain(front_samples.iter())
+                .all(|p| metallic::hypot(p[0] - sentinel[0], p[1] - sentinel[1]) > r),
+            "prefix and replacement leg must stay clear of sentinel"
+        );
+        // Apply only the unchanged prefix + replacement samples (exact `plan_pass` merge logic).
+        {
+            let layer = plan.layer.as_mut().unwrap();
+            for p in &link.samples[..link.prefix_samples] {
+                layer.cut(*p, r);
+            }
+            for p in &front_samples {
+                layer.cut(*p, r);
+            }
+            assert!(
+                layer.cleared.at(sentinel_k) > z,
+                "sentinel cell on discarded final routed leg must remain unmarked"
+            );
+        }
     }
 }
