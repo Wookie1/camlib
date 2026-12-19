@@ -3829,8 +3829,14 @@ class GCodeDecoder(_TransactionCopy):
                 raise ValueError(f'one {what} per probing cycle')
             return next(iter(values), None)
 
+        # Each touch's search is read back as the difference of two written
+        # coordinates, so touches of one search differ by their rounding: within
+        # half a last digit they are one search (the smallest is kept).
+        half = 0.5 * 10**-self.machine.decimals * self.units + 1e-9
+        if search and max(search) - min(search) > half:
+            raise ValueError('one search distance per probing cycle')
         decoded = dict(cycle)
-        decoded['search_mm'] = one(search, 'search distance')
+        decoded['search_mm'] = min(search, default=None)
         decoded['result'] = result
         decoded['measure_feed_mm_min'] = one(feeds['measure'], 'measuring feed')
         decoded['return_feed_mm_min'] = one(feeds['return'], 'return feed')

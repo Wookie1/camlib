@@ -60,6 +60,16 @@ impl Seen {
         }
         Ok(self.0.first().copied())
     }
+    /// One value within `half` (values read back as the difference of two
+    /// written coordinates differ by their rounding): the smallest.
+    fn one_within(&self, what: &str, half: f64) -> Result<Option<f64>, String> {
+        let low = self.0.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = self.0.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if !self.0.is_empty() && high - low > half {
+            return Err(format!("one {what} per probing cycle"));
+        }
+        Ok((!self.0.is_empty()).then_some(low))
+    }
 }
 #[derive(Default)]
 struct Feeds {
@@ -203,6 +213,8 @@ impl Decoder {
     ) -> Result<(Vec<Move>, ProbeCycle), String> {
         let d = self.machine.dialect.clone();
         let unit = self.unit()?;
+        // Half the last written digit: what reading a written number back can be off by.
+        let half = 0.5 * 10f64.powi(-(self.machine.decimals as i32)) * unit + 1e-9;
         let axis_of = |c: char| d.axes.iter().position(|a| a.len() == 1 && a.starts_with(c));
         let feed_letter = d
             .feed_word
@@ -487,7 +499,6 @@ impl Decoder {
                         );
                     }
                     let stored = r.strip_prefix("R[").and_then(number).unwrap() * unit;
-                    let half = 0.5 * 10f64.powi(-(self.machine.decimals as i32)) * unit + 1e-9;
                     if (stored - radius).abs() > half {
                         return Err(
                             "the stored tool radius starts from the tool's declared radius".into(),
@@ -503,7 +514,7 @@ impl Decoder {
         }
         let result = result.ok_or("a probing cycle stores its result")?;
         self.probe_labels = labels;
-        Ok((moves, decoded(cycle, &search, &feeds, result)?))
+        Ok((moves, decoded(cycle, &search, &feeds, result, half)?))
     }
 
     /// `GCodeDecoder._probe_inspection_plus_read`: Renishaw Inspection Plus
@@ -521,6 +532,8 @@ impl Decoder {
     ) -> Result<(Vec<Move>, ProbeCycle), String> {
         let d = self.machine.dialect.clone();
         let unit = self.unit()?;
+        // Half the last written digit: what reading a written number back can be off by.
+        let half = 0.5 * 10f64.powi(-(self.machine.decimals as i32)) * unit + 1e-9;
         let fast = d
             .probe_fast_feed_mm_min
             .ok_or("Inspection Plus probing needs the installed fast feed #119")?;
@@ -734,7 +747,7 @@ impl Decoder {
             return Err("one work offset per probing cycle".into());
         };
         let result = ProbeResult::WorkOffset { number };
-        Ok((moves, decoded(cycle, &search, &feeds, result)?))
+        Ok((moves, decoded(cycle, &search, &feeds, result, half)?))
     }
 }
 
@@ -745,8 +758,11 @@ fn decoded(
     search: &Seen,
     feeds: &Feeds,
     result: ProbeResult,
+    half: f64,
 ) -> Result<ProbeCycle, String> {
-    let search_mm = search.one("search distance")?;
+    // Each touch's search is read back as the difference of two written
+    // coordinates: touches of one search differ by their rounding.
+    let search_mm = search.one_within("search distance", half)?;
     let measure = feeds.measure.one("measuring feed")?;
     let back = feeds.back.one("return feed")?;
     let position = feeds.position.one("protected positioning feed")?;
@@ -1007,6 +1023,53 @@ mod tests {
             &machine("inspection_plus", false),
             golden.clone(),
             "Inspection Plus",
+        );
+    }
+
+    /// A 6.6 mm bore at (10, 10) with a 1 mm search, as the Python post writes
+    /// it: each touch's search is read back as the difference of two written
+    /// coordinates (12.3 - 11.3 = 1, 8.7 - 7.7 = 0.9999999999999991), one
+    /// search within half a written digit.
+    #[test]
+    fn a_bore_off_the_round_numbers_is_one_search() {
+        let m = machine("g38", false);
+        let mut c = cycle(
+            serde_json::json!({"kind": "bore", "center_mm": [10.0, 10.0], "z_mm": 5.0, "diameter_mm": 6.6}),
+            100.,
+            1000.,
+        );
+        c.search_mm = 1.;
+        let touch = |axis: &str, sign: &str, to: &str, n: u32, var: u32, at: &str| -> Vec<String> {
+            vec![
+                format!("G38.2 {axis}{to} F100"),
+                format!("#<probe{n}> = [#{var} {sign} {at}]"),
+                format!("G1 {axis}10 F1000"),
+            ]
+        };
+        let lines = [
+            protected("Z5", 100),
+            touch("X", "-", "12.3", 1, 5061, "11.3"),
+            touch("X", "-", "7.7", 2, 5061, "8.7"),
+            touch("Y", "-", "12.3", 3, 5062, "11.3"),
+            touch("Y", "-", "7.7", 4, 5062, "8.7"),
+            protected("Z20", 101),
+            vec!["G10 L2 P1 X[#5221 + [#<probe1> + #<probe2>] / 2] Y[#5222 + [#<probe3> + #<probe4>] / 2]".into()],
+        ]
+        .concat();
+        let events = read(&m, &c, &lines).unwrap();
+        let Event::Probe {
+            cycle: read_back, ..
+        } = &events[0]
+        else {
+            panic!("a probing cycle expected");
+        };
+        assert!((read_back.search_mm - 1.).abs() < 1e-9);
+        // Touches whose searches differ by more than half a digit are refused.
+        let mut wide = lines.clone();
+        wide[7] = "G38.2 X7.6 F100".into();
+        assert_eq!(
+            read(&m, &c, &wide).unwrap_err(),
+            "one search distance per probing cycle"
         );
     }
 }

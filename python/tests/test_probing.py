@@ -179,6 +179,19 @@ class LinuxCNCTest(unittest.TestCase):
             ],
         )
 
+    def test_a_bore_off_the_round_numbers_is_one_search(self):
+        # A 6.6 mm hole at (10, 10) with a 4 mm ball and a 1 mm search: each
+        # touch's search is read back as the difference of two written
+        # coordinates, 12.3 - 11.3 = 1 but 8.7 - 7.7 = 0.9999999999999991 as
+        # floating point. Within half a written digit they are one search.
+        values = {**COMMON, **FEEDS, 'search_mm': 1}
+        hole = camlib.ProbeBore('bore', PROBE, center_mm=(10, 10), z_mm=5, diameter_mm=6.6, **values)
+        nc = posted_text(job(hole), g38(job(hole)))
+        self.assertEqual(
+            [line for line in cycle(nc, 'G38.3', 'G10') if line.startswith('G38.2')],
+            ['G38.2 X12.3 F100', 'G38.2 X7.7 F100', 'G38.2 Y12.3 F100', 'G38.2 Y7.7 F100'],
+        )
+
     def test_every_feature_posts(self):
         values = {**COMMON, **FEEDS}
         features = (
