@@ -44,11 +44,13 @@ pub struct FeedPolicy {
     /// Feed a long move in pieces, each by its own contact (#23): a move has
     /// one feed, set by its largest contact, so one that runs from a light
     /// cut into a heavy one is slow and thin-chipped along the light part.
-    /// A bounded move at least twice this long is cut into equal pieces no
+    /// A bounded move at least twice this long is split along coarse pieces no
     /// shorter than this, each bounded as a move of its own on the stock the
-    /// pieces before it leave; neighbours that take the same feed are joined
-    /// again. The pieces lie on the move's own line or circle. Off unless
-    /// declared: it changes the program's blocks.
+    /// prefix before it leaves; feed-band transitions are refined within coarse
+    /// pieces, neighbours that take the same feed are joined again, and short
+    /// runs are conservatively coalesced so no emitted piece is shorter than
+    /// `split_moves_mm`. The pieces lie on the move's own line or circle. Off
+    /// unless declared: it changes the program's blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_moves_mm: Option<f64>,
 }

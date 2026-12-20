@@ -54,12 +54,15 @@ class EngagementFeedPolicy:
     ``split_moves_mm`` feeds a long move in pieces, each by its own contact:
     a move has one feed, set by its largest contact, so a move that runs from
     a light cut into a heavy one is slow, with a thin chip, along the light
-    part. A bounded move at least twice this long is cut into equal pieces no
-    shorter than this, each bounded on the stock the pieces before it leave,
-    and neighbours that take one feed are joined again. The pieces lie on the
-    move's own line or circle, so the path is the same; the scheduled program
-    has more blocks, and its moves are numbered afresh (the report's
-    ``motion_sources`` gives each move's number in the input).
+    part. A bounded move at least twice this long is split along coarse pieces
+    no shorter than this, each bounded on the stock the prefix before it
+    leaves; feed-band transitions are refined within coarse pieces, neighbouring
+    pieces that take one feed are joined again, and short runs are
+    conservatively coalesced so no emitted piece is shorter than
+    ``split_moves_mm``. The pieces lie on the move's own line or circle, so
+    the path is the same; the scheduled program has more blocks, and its moves
+    are numbered afresh (the report's ``motion_sources`` gives each move's
+    number in the input).
     """
 
     bands: tuple
@@ -199,9 +202,9 @@ def engagement_feed_bands(*, reference_feed_mm_min, reference_angle_deg, max_fee
     thickness; this helper does not certify chip thickness for arbitrary
     contact orientations.
 
-    Always includes a ``0.0°`` band enforcing ``max_feed_mm_min`` even when
-    authored feeds exceed it, and returns a nonempty tuple in strictly
-    increasing angle order with positive nonincreasing caps.
+    Always includes a ``0.0°`` band capping feed at most at ``max_feed_mm_min``
+    even when authored feeds exceed it, and returns a nonempty tuple in
+    strictly increasing angle order with positive nonincreasing caps.
     """
     ref_feed = _positive('reference_feed_mm_min', reference_feed_mm_min)
     max_feed = _positive('max_feed_mm_min', max_feed_mm_min)

@@ -130,7 +130,7 @@ Thresholds strictly increase within 0–360 degrees; caps are positive, finite a
 nonincreasing (equal adjacent caps are valid). `engagement_feed_bands` builds
 such bands from a caller-supplied reference feed, peripheral contact angle and
 maximum feed cap using the radial chip-thinning formula for side-milling
-engagement (with a `0.0` degree band enforcing the maximum feed). Because
+engagement (with a `0.0` degree band capping feed at most at `max_feed_mm_min`). Because
 `schedule_engagement` bounds total leading angular extent rather than contact
 orientation, narrow forward-edge contact can still reach full chip thickness;
 the helper assumes no cutting data and does not certify chip thickness for
@@ -150,17 +150,17 @@ and the chip is never over its target.
 A move has one feed, set by its largest contact, so a move that runs from a
 light cut into a heavy one is slow, with a thin chip, along the light part.
 `EngagementFeedPolicy(..., split_moves_mm=1.0)` feeds such a move in pieces:
-a bounded move at least twice that long is cut into equal pieces no shorter
-than it, each bounded as a move of its own on the stock the pieces before it
-leave, and neighbouring pieces that take one feed are joined again. A piece
+a bounded move at least twice that long is split along coarse pieces no shorter
+than it, each bounded as a move of its own on the stock the prefix before it
+leaves; feed-band transitions are refined within coarse pieces, neighbouring
+pieces that take one feed are joined again, and short runs are conservatively
+coalesced so no emitted piece is shorter than `split_moves_mm`. A piece
 is never fed over its own band's cap, nor slower than the whole move would
 be. The pieces are parts of the move's own line or circle, so the path is
 unchanged; the scheduled program has more blocks, and since motion ids rise
 through a program its moves are numbered afresh (`report["motion_sources"]`
 maps each to its number in the input; a split move's observation lists its
-`pieces`). Splitting refines feed-band transitions within coarse pieces while
-conservatively coalescing runs so no emitted piece is shorter than
-`split_moves_mm`. Off unless declared. Measured on the benchmark's `adaptive-pocket`
+`pieces`). Off unless declared. Measured on the benchmark's `adaptive-pocket`
 (bands as above, 316 cutting moves, chip thickness from independently
 measured contact angles):
 
