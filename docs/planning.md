@@ -143,9 +143,11 @@ thickness. Behind the cutter is its own trail. A move's `upper_angle_deg` is
 an upper bound proven under the lowest band threshold it can be proven under
 (found by bisection over the policy's thresholds), not the tightest bound
 there is: finer bands give a closer one. Measured on the benchmark's adaptive
-workloads with bands every 5 degrees set for a constant chip thickness, the
-bound is 2 to 4 degrees over the largest contact angle measured on the move,
-and the chip is never over its target.
+workloads with bands every 5 degrees set for a constant peripheral chip
+thickness (`feed * sin(min(contact_angle, 90°))`, which uses total leading
+contact angle rather than contact orientation), the bound is 2 to 4 degrees
+over the largest contact angle measured on the move, and that peripheral chip
+metric never exceeds its target.
 
 A move has one feed, set by its largest contact, so a move that runs from a
 light cut into a heavy one is slow, with a thin chip, along the light part.
@@ -172,7 +174,9 @@ measured contact angles):
 | 1 | 92.6% | 396 | 44.8 |
 | 0.5 | 94.9% | 478 | 44.1 |
 
-The chip is never over its target at any setting.
+Under that peripheral contact-angle metric (not accounting for arbitrary
+forward-edge contact orientation), the chip never exceeds its target at any
+setting.
 
 Legacy empty `tool_limits` retains horizontal flat-cutter line/XY-arc slowdown
 behavior and explicit `unresolved="refuse"` or `"preserve"`. Supplying

@@ -785,8 +785,9 @@ class EngagementFeedsTest(unittest.TestCase):
                 )
 
         self.assertGreater(total_cut_mm, 2000.0)
-        # Never over target chip thickness even accounting for actual contact orientation.
-        self.assertLessEqual(max_chip_ratio, 1.05)
+        # Stays within 1.01x of target chip thickness (allowing the 1-degree rim-sampling
+        # discretization) even accounting for actual contact orientation.
+        self.assertLessEqual(max_chip_ratio, 1.01)
         self.assertGreaterEqual(in_band_mm / total_cut_mm, 0.92)
 
         # Posted replay: post and decode the scheduled program against a declared machine.
