@@ -186,14 +186,22 @@ def _curve(data):
 
 
 def engagement_feed_bands(*, reference_feed_mm_min, reference_angle_deg, max_feed_mm_min, min_chip_ratio=0.75):
-    """Feed caps by leading contact angle for ``EngagementFeedPolicy``.
+    """Peripheral-milling feed caps by leading contact angle for ``EngagementFeedPolicy``.
 
-    No assumed cutting data: the caller supplies the reference feed and the
-    contact angle it was measured at. The target chip thickness is the
-    reference feed scaled by ``sin`` of that angle (capped at 90 degrees), and
-    each band caps the feed so the chip stays in ``[min_chip_ratio, 1.0]`` of
-    the target above the lowest band without exceeding the target. Bands are
-    returned in strictly increasing angle order with nonincreasing caps.
+    No assumed cutting data: the caller supplies a reference feed, the
+    peripheral contact angle it applies to, and the maximum allowed feed. The
+    helper applies the radial chip-thinning formula (``feed * sin(min(angle, 90°))``)
+    assuming engagement starts from the side of the cutter (±90° from travel).
+
+    Because ``schedule_engagement`` bounds total leading angular extent rather
+    than contact orientation, a narrow contact centered on the forward edge
+    (such as entering a flat stock face normally) can still produce full chip
+    thickness; this helper does not certify chip thickness for arbitrary
+    contact orientations.
+
+    Always includes a ``0.0°`` band enforcing ``max_feed_mm_min`` even when
+    authored feeds exceed it, and returns a nonempty tuple in strictly
+    increasing angle order with positive nonincreasing caps.
     """
     ref_feed = _positive('reference_feed_mm_min', reference_feed_mm_min)
     max_feed = _positive('max_feed_mm_min', max_feed_mm_min)
@@ -215,19 +223,19 @@ def engagement_feed_bands(*, reference_feed_mm_min, reference_angle_deg, max_fee
         raise ValueError(f"min_chip_ratio must be finite in (0, 0.99], got {min_chip_ratio!r}")
     target = ref_feed * math.sin(math.radians(min(float(reference_angle_deg), 90.0)))
     sin_min = target / max_feed
-    if sin_min >= 1.0:
-        return (EngagementFeedBand(90.0, min(target, max_feed)),)
+    if sin_min >= 1.0 - 1e-12:
+        return (EngagementFeedBand(0.0, min(target, max_feed)),)
     bands = []
     s_hi = 1.0
     while s_hi > sin_min + 1e-12:
         s_lo = max(s_hi * float(min_chip_ratio), sin_min)
         bands.append(EngagementFeedBand(math.degrees(math.asin(min(1.0, s_lo))), min(target / s_hi, max_feed)))
         s_hi = s_lo
-    ordered = []
+    ordered = [EngagementFeedBand(0.0, max_feed)]
     for band in reversed(bands):
-        if ordered and ordered[-1].at_least_angle_deg == band.at_least_angle_deg:
+        if band.at_least_angle_deg <= ordered[-1].at_least_angle_deg:
             ordered[-1] = EngagementFeedBand(
-                band.at_least_angle_deg, min(ordered[-1].max_feed_mm_min, band.max_feed_mm_min)
+                ordered[-1].at_least_angle_deg, min(ordered[-1].max_feed_mm_min, band.max_feed_mm_min)
             )
         else:
             ordered.append(band)

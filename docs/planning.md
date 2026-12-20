@@ -128,10 +128,14 @@ checks. The loop does not claim arbitrary surface reach or invent new paths.
 initial_stock=..., sweep=...)` returns a new typed program and per-move report.
 Thresholds strictly increase within 0–360 degrees; caps are positive, finite and
 nonincreasing (equal adjacent caps are valid). `engagement_feed_bands` builds
-such bands from a caller-supplied reference feed and contact angle, keeping the
-chip thickness within the declared ratio of the target without exceeding it; it
-assumes no cutting data. The report binds source, policy, stock, exact motion
-and committed stock generation.
+such bands from a caller-supplied reference feed, peripheral contact angle and
+maximum feed cap using the radial chip-thinning formula for side-milling
+engagement (with a `0.0` degree band enforcing the maximum feed). Because
+`schedule_engagement` bounds total leading angular extent rather than contact
+orientation, narrow forward-edge contact can still reach full chip thickness;
+the helper assumes no cutting data and does not certify chip thickness for
+arbitrary contact orientations. The report binds source, policy, stock, exact
+motion and committed stock generation.
 
 The angle a band is compared with is the cutter's contact on its leading side
 (`EngagementScene::check_leading`, #23): the contact that sets the chip

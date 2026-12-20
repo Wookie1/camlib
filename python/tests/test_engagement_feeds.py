@@ -462,20 +462,22 @@ class EngagementFeedsTest(unittest.TestCase):
             min_chip_ratio=0.8,
         )
         self.assertIsInstance(bands, tuple)
-        self.assertTrue(bands)
+        self.assertGreaterEqual(len(bands), 2)
         self.assertTrue(all(isinstance(band, EngagementFeedBand) for band in bands))
+        self.assertEqual(bands[0], EngagementFeedBand(0.0, 3000.0))
         angles = [band.at_least_angle_deg for band in bands]
         feeds = [band.max_feed_mm_min for band in bands]
-        self.assertTrue(all(0 < angle <= 90 for angle in angles))
+        self.assertTrue(all(0 <= angle <= 90 for angle in angles))
         self.assertTrue(all(a < b for a, b in zip(angles, angles[1:])))
         self.assertTrue(all(feed > 0 for feed in feeds))
         self.assertTrue(all(a >= b for a, b in zip(feeds, feeds[1:])))
 
-        start = bands[0].at_least_angle_deg
+        # Above the first positive band, peripheral chip thickness stays in [0.8, 1.0] * target.
+        start = bands[1].at_least_angle_deg
         steps = round((180.0 - start) / 0.25)
         for index in range(steps + 1):
             angle = start + index * 0.25
-            feed = 3000.0
+            feed = 6000.0  # above max_feed_mm_min; the 0.0-degree band still caps it
             for band in bands:
                 if angle >= band.at_least_angle_deg:
                     feed = min(feed, band.max_feed_mm_min)
@@ -483,16 +485,26 @@ class EngagementFeedsTest(unittest.TestCase):
             self.assertGreaterEqual(chip, 0.8 * target - 1e-9, msg=f'angle={angle}')
             self.assertLessEqual(chip, target + 1e-9, msg=f'angle={angle}')
 
+        # Below the first positive band, the 0.0-degree band enforces max_feed_mm_min.
         angle = 0.25
         while angle < start:
-            chip = 3000.0 * math.sin(math.radians(min(angle, 90.0)))
-            self.assertLessEqual(chip, target + 1e-9, msg=f'angle={angle}')
+            feed = 6000.0
+            for band in bands:
+                if angle >= band.at_least_angle_deg:
+                    feed = min(feed, band.max_feed_mm_min)
+            self.assertEqual(feed, 3000.0)
+            self.assertLessEqual(feed * math.sin(math.radians(angle)), target + 1e-9, msg=f'angle={angle}')
             angle += 0.25
 
+        # Degenerate sin_min >= 1 and near-90-degree edge cases never return an empty policy.
         self.assertEqual(
             engagement_feed_bands(reference_feed_mm_min=600, reference_angle_deg=90, max_feed_mm_min=600),
-            (EngagementFeedBand(90.0, 600.0),),
+            (EngagementFeedBand(0.0, 600.0),),
         )
+        near_90 = engagement_feed_bands(reference_feed_mm_min=600, reference_angle_deg=89.99999, max_feed_mm_min=600)
+        self.assertEqual(len(near_90), 1)
+        self.assertEqual(near_90[0].at_least_angle_deg, 0.0)
+        self.assertLessEqual(near_90[0].max_feed_mm_min, 600.0)
 
         for kwargs in (
             dict(reference_feed_mm_min=600, reference_angle_deg=90, max_feed_mm_min=500),
@@ -505,29 +517,46 @@ class EngagementFeedsTest(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 engagement_feed_bands(**kwargs)
 
+        # Regression: authored feed above max_feed_mm_min on a shallow peripheral cut
+        # (contact ~8.1 deg, below the first positive band) is still capped at max_feed_mm_min.
         program, _ = fixture()
-        cut = replace(program.events[4], curve=Line((5, 0, 3), (10, 0, 3)))
-        program = replace(program, events=(*program.events[:4], cut, *program.events[5:]))
-        policy = EngagementFeedPolicy(bands=bands, unresolved='preserve')
-        result = schedule_engagement(program, STOCK, policy=policy)
-        self.assertEqual(len(result.program.events), len(program.events))
-        self.assertGreater(result.program.events[4].feed_mm_min, 0)
-        self.assertLessEqual(result.program.events[4].feed_mm_min, 3000)
+        slot = replace(program.events[4], id=1, curve=Line((5, 0, 3), (12, 0, 3)), feed_mm_min=6000)
+        back = replace(slot, id=2, curve=Line((12, 0, 3), (5, 0, 3)))
+        step = replace(slot, id=3, curve=Line((5, 0, 3), (5, 0.02, 3)))
+        shallow = replace(slot, id=4, curve=Line((5, 0.02, 3), (10, 0.02, 3)))
+        shallow_program = replace(program, events=(*program.events[:4], slot, back, step, shallow, *program.events[5:]))
+        result = schedule_engagement(
+            shallow_program, STOCK, policy=EngagementFeedPolicy(bands=bands, unresolved='refuse')
+        )
+        shallow_obs = result.report['observations'][3]
+        self.assertEqual(shallow_obs['status'], 'bounded')
+        self.assertLess(shallow_obs['upper_angle_deg'], bands[1].at_least_angle_deg)
+        self.assertEqual(result.program.events[7].feed_mm_min, 3000.0)
+
+        # Near-90-degree bands are also accepted directly by schedule_engagement.
+        near_90_result = schedule_engagement(
+            shallow_program, STOCK, policy=EngagementFeedPolicy(bands=near_90, unresolved='refuse')
+        )
+        self.assertLessEqual(near_90_result.program.events[7].feed_mm_min, 600.0)
 
     def test_pocket_vertical_walls_have_no_trim_gap_and_schedule_within_target(self):
         from pathlib import Path
         import sys
+
+        import numpy as np
 
         support_dir = str(Path(__file__).resolve().parent / 'support')
         if support_dir not in sys.path:
             sys.path.insert(0, support_dir)
         import pocket as pocket_support
         from camlib.motion import Program
+        from camlib.post import ToolSetting
         from camlib.postprocessor import _typed
         from camlib.simulation import OperationUpdate, Simulation, Update
 
         config = pocket_support.cadquery_job()
         op = config['operations'][0]
+        stock = config['stock']
         events = []
         with Simulation(**config) as sim:
             manifest = sim.state.manifest
@@ -569,6 +598,7 @@ class EngagementFeedsTest(unittest.TestCase):
 
         radius = op.tool.cutter.diameter_mm / 2.0
         limit_deg = math.degrees(math.acos(1.0 - op.stepover_mm / radius))
+        target_chip = op.feed_mm_min * math.sin(math.radians(limit_deg))
         max_feed = 3000.0
         bands = engagement_feed_bands(
             reference_feed_mm_min=op.feed_mm_min,
@@ -583,19 +613,205 @@ class EngagementFeedsTest(unittest.TestCase):
                 for event in program.events
             ),
         )
+        # Strict unresolved='refuse': any unresolved or unsupported cutting move fails immediately.
         scheduled = schedule_engagement(
             raised,
-            config['stock'],
-            policy=EngagementFeedPolicy(bands=bands, unresolved='preserve', split_moves_mm=1.0),
+            stock,
+            policy=EngagementFeedPolicy(bands=bands, unresolved='refuse', split_moves_mm=1.0),
         )
         self.assertIn('motion_sources', scheduled.report)
         self.assertTrue(any(obs.get('pieces') for obs in scheduled.report['observations']))
-        # Every scheduled cut move stays within the declared max_feed cap and posts cleanly.
-        cut_feeds = [
-            event.feed_mm_min for event in scheduled.program.events if isinstance(event, Motion) and event.kind == 'cut'
+        # Explicit unresolved accounting: every cutting observation is bounded; zero unresolved/unsupported.
+        observations = scheduled.report['observations']
+        self.assertFalse(any(obs['status'] in ('unresolved', 'unsupported') for obs in observations))
+        input_motions = {event.id: event for event in raised.events if isinstance(event, Motion)}
+        for obs in observations:
+            if input_motions[obs['motion_id']].kind == 'cut':
+                self.assertEqual(obs['status'], 'bounded')
+
+        # Independent orientation-aware contact-location & chip-thickness oracle over the
+        # scheduled moves: at each pose along every horizontal cut, sample the leading rim
+        # theta in (-90 deg, +90 deg) from the travel direction and compute max(cos(theta))
+        # over rim points still in uncut stock (never cleared by an earlier feed move at <= z).
+        feed_motions = [
+            event for event in scheduled.program.events if isinstance(event, Motion) and event.kind != 'rapid'
         ]
-        self.assertTrue(all(0 < feed <= max_feed for feed in cut_feeds))
-        self.assertGreater(max(cut_feeds), op.feed_mm_min)
+        samples = 180
+        theta = np.radians(-90.0 + (np.arange(samples) + 0.5) * (180.0 / samples))
+        cos_theta = np.cos(theta)
+        rim_x, rim_y = radius * np.cos(theta), radius * np.sin(theta)
+        reach = radius * (1.0 - 1e-7)
+        smin, smax = stock.min_mm, stock.max_mm
+
+        # Precompute swept segments for earlier-move subtraction.
+        prior_lines = []  # (z0, z1, ax, ay, bx, by)
+        prior_arcs = []  # (z0, z1, cx, cy, r, sx, sy, ex, ey, sweep)
+        total_cut_mm = 0.0
+        in_band_mm = 0.0
+        max_chip_ratio = 0.0
+
+        def point_cleared_by_lines(px, py, lines):
+            if not lines:
+                return np.zeros(len(px), dtype=bool)
+            a = np.array([[row[0], row[1]] for row in lines])
+            b = np.array([[row[2], row[3]] for row in lines])
+            dx, dy = (b - a).T
+            l2 = dx * dx + dy * dy
+            vx = px[:, None] - a[None, :, 0]
+            vy = py[:, None] - a[None, :, 1]
+            t = np.clip((vx * dx + vy * dy) / np.where(l2 == 0, 1.0, l2), 0.0, 1.0)
+            vx -= t * dx
+            vy -= t * dy
+            return (vx * vx + vy * vy < reach * reach).any(axis=1)
+
+        def point_cleared_by_arcs(px, py, arcs):
+            if not arcs:
+                return np.zeros(len(px), dtype=bool)
+            cleared = np.zeros(len(px), dtype=bool)
+            for cx, cy, ar, sx, sy, ex, ey, sweep in arcs:
+                vx, vy = px - cx, py - cy
+                sense = 1.0 if sweep >= 0 else -1.0
+                after = (sx * vy - sy * vx) * sense >= 0
+                before = (vx * ey - vy * ex) * sense >= 0
+                inside = (after & before) if abs(sweep) <= math.pi else (after | before)
+                near = inside & (np.abs(np.hypot(vx, vy) - ar) < reach)
+                for ux, uy in ((sx, sy), (ex, ey)):
+                    qx, qy = vx - ar * ux, vy - ar * uy
+                    near |= qx * qx + qy * qy < reach * reach
+                cleared |= near
+            return cleared
+
+        for motion in feed_motions:
+            curve = motion.curve
+            z0, z1 = curve.start[2], curve.end[2]
+            if motion.kind == 'cut' and z0 == z1:
+                z = z0
+                if isinstance(curve, Line):
+                    dx_m = curve.end[0] - curve.start[0]
+                    dy_m = curve.end[1] - curve.start[1]
+                    length = math.hypot(dx_m, dy_m)
+                    steps = max(1, math.ceil(length / 0.25))
+                    ts = (np.arange(steps) + 0.5) / steps
+                    centres = np.column_stack([curve.start[0] + ts * dx_m, curve.start[1] + ts * dy_m])
+                    headings = np.full(steps, math.atan2(dy_m, dx_m))
+                else:
+                    cx, cy = curve.center[:2]
+                    ar = math.hypot(curve.start[0] - cx, curve.start[1] - cy)
+                    length = abs(ar * curve.sweep_rad)
+                    steps = max(1, math.ceil(length / 0.25))
+                    ts = (np.arange(steps) + 0.5) / steps
+                    ang0 = math.atan2(curve.start[1] - cy, curve.start[0] - cx)
+                    ang = ang0 + ts * curve.sweep_rad
+                    centres = np.column_stack([cx + ar * np.cos(ang), cy + ar * np.sin(ang)])
+                    headings = ang + math.copysign(math.pi / 2.0, curve.sweep_rad)
+
+                lo = centres.min(axis=0) - 2.0 * radius
+                hi = centres.max(axis=0) + 2.0 * radius
+                active_lines = [
+                    (ax, ay, bx, by)
+                    for lz0, lz1, ax, ay, bx, by in prior_lines
+                    if min(lz0, lz1) <= z + 1e-6
+                    and max(ax, bx) >= lo[0]
+                    and min(ax, bx) <= hi[0]
+                    and max(ay, by) >= lo[1]
+                    and min(ay, by) <= hi[1]
+                ]
+                active_arcs = [
+                    (acx, acy, ar, sx, sy, ex, ey, sw)
+                    for az0, az1, acx, acy, ar, sx, sy, ex, ey, sw in prior_arcs
+                    if min(az0, az1) <= z + 1e-6
+                    and acx + ar >= lo[0]
+                    and acx - ar <= hi[0]
+                    and acy + ar >= lo[1]
+                    and acy - ar <= hi[1]
+                ]
+                step_len = length / steps
+                for step_i in range(steps):
+                    hx, hy = math.cos(headings[step_i]), math.sin(headings[step_i])
+                    px = centres[step_i, 0] + hx * rim_x - hy * rim_y
+                    py = centres[step_i, 1] + hy * rim_x + hx * rim_y
+                    in_stock = (
+                        (px >= smin[0]) & (px <= smax[0]) & (py >= smin[1]) & (py <= smax[1]) & (z < smax[2] - 1e-6)
+                    )
+                    live = np.flatnonzero(in_stock)
+                    if len(live):
+                        live = live[~point_cleared_by_lines(px[live], py[live], active_lines)]
+                    if len(live):
+                        live = live[~point_cleared_by_arcs(px[live], py[live], active_arcs)]
+                    if len(live) and isinstance(curve, Arc):
+                        cx, cy = curve.center[:2]
+                        ar = math.hypot(curve.start[0] - cx, curve.start[1] - cy)
+                        ang0 = math.atan2(curve.start[1] - cy, curve.start[0] - cx)
+                        sw = float(ts[step_i] * curve.sweep_rad)
+                        self_arc = (
+                            cx,
+                            cy,
+                            ar,
+                            math.cos(ang0),
+                            math.sin(ang0),
+                            math.cos(ang0 + sw),
+                            math.sin(ang0 + sw),
+                            sw,
+                        )
+                        live = live[~point_cleared_by_arcs(px[live], py[live], [self_arc])]
+                    if len(live):
+                        max_cos = float(cos_theta[live].max())
+                        chip_ratio = (motion.feed_mm_min * max_cos) / target_chip
+                        max_chip_ratio = max(max_chip_ratio, chip_ratio)
+                        total_cut_mm += step_len
+                        if 0.70 <= chip_ratio <= 1.05:
+                            in_band_mm += step_len
+
+            if isinstance(curve, Line):
+                prior_lines.append((z0, z1, curve.start[0], curve.start[1], curve.end[0], curve.end[1]))
+            else:
+                cx, cy = curve.center[:2]
+                ar = math.hypot(curve.start[0] - cx, curve.start[1] - cy)
+                ang0 = math.atan2(curve.start[1] - cy, curve.start[0] - cx)
+                ang1 = ang0 + curve.sweep_rad
+                prior_arcs.append(
+                    (
+                        z0,
+                        z1,
+                        cx,
+                        cy,
+                        ar,
+                        math.cos(ang0),
+                        math.sin(ang0),
+                        math.cos(ang1),
+                        math.sin(ang1),
+                        curve.sweep_rad,
+                    )
+                )
+
+        self.assertGreater(total_cut_mm, 2000.0)
+        # Never over target chip thickness even accounting for actual contact orientation.
+        self.assertLessEqual(max_chip_ratio, 1.05)
+        self.assertGreaterEqual(in_band_mm / total_cut_mm, 0.92)
+
+        # Posted replay: post and decode the scheduled program against a declared machine.
+        _, base_machine = fixture()
+        machine = replace(
+            base_machine,
+            tools=(
+                ToolSetting.for_tool(
+                    op.tool,
+                    number=op.tool_number,
+                    length_register=op.length_register,
+                    position_after_mm=config['initial_position_mm'],
+                ),
+            ),
+            max_feed_mm_min=4000,
+        )
+        scheduled_motions = [event for event in scheduled.program.events if isinstance(event, Motion)]
+        posted_motions = [m for chunk in post_program(scheduled.program, machine=machine) for m in chunk.motions]
+        self.assertEqual(len(posted_motions), len(scheduled_motions))
+        for expected, decoded in zip(scheduled_motions, posted_motions):
+            self.assertEqual(decoded.kind, expected.kind)
+            if expected.feed_mm_min is not None:
+                self.assertAlmostEqual(decoded.feed_mm_min, expected.feed_mm_min, delta=0.1)
+                if expected.kind == 'cut':
+                    self.assertLessEqual(decoded.feed_mm_min, max_feed + 0.1)
 
 
 if __name__ == '__main__':
