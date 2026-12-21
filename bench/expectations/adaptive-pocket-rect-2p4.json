@@ -1,0 +1,37 @@
+{
+  "name": "adaptive-pocket-rect-2p4",
+  "operations": {
+    "face": {
+      "air_cut_mm": 65.4,
+      "cut_mm": 1363.404,
+      "cycle_seconds_exact_stop": 84.094,
+      "cycle_seconds_tangent": 84.094,
+      "link_mm": 54.4,
+      "moves": 24,
+      "plunges": 1,
+      "rapid_mm": 19.488,
+      "removed_mm3": 6655.933,
+      "retracts": 1
+    },
+    "pocket": {
+      "air_cut_mm": 452.204,
+      "cut_mm": 1503.109,
+      "cycle_seconds_exact_stop": 123.43,
+      "cycle_seconds_tangent": 123.347,
+      "link_mm": 434.645,
+      "moves": 224,
+      "plunges": 1,
+      "rapid_mm": 82.549,
+      "removed_mm3": 11184.0,
+      "retracts": 2
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 207.524,
+    "cycle_seconds_tangent": 207.44,
+    "material": null,
+    "moves": 248,
+    "post_error": null,
+    "posted_blocks": 279
+  }
+}

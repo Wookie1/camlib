@@ -91,9 +91,10 @@ class HelicalEntryTest(unittest.TestCase):
             self.assertTrue(all(abs(abs(m['curve']['sweep_rad']) - math.tau) < 1e-9 for m in helices))
             self.assertEqual(report['helical_entries'], len(descents))
             if adaptive:
-                # The engagement front (#190) enters this ring around an island four times over its two levels;
-                # each helix starts on the material it meets.
-                self.assertEqual(len(descents), 4)
+                # One helical entry per level over its two levels (was 4 before #26/#211
+                # pass-start selection, which now starts the next pass where the last can
+                # be reached without leaving the cut); each helix starts on the material it meets.
+                self.assertEqual(len(descents), 2)
             else:
                 self.assertEqual(len(descents), 2)
                 self.assertEqual(report['entry_turns'], 14)

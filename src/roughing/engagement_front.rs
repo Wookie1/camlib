@@ -407,6 +407,16 @@ impl LinkQueue for LinkBuckets {
 /// to cut along them, and the widest step between two of its samples.
 type Link = (Vec<Point>, Vec<Point>, f64);
 
+/// Selected approach from the cutter's current pose to a pass or wall start.
+#[allow(clippy::type_complexity)]
+enum ApproachChoice {
+    StayDown(Link),
+    Vertical {
+        proven: Option<f64>,
+        descent: Option<(Point, Option<f64>, Vec<Point>)>,
+    },
+}
+
 /// What a link search answers: the settled distance of every cell (in cells,
 /// `INFINITY` for one it never reached), the cell each was reached from
 /// (`usize::MAX` for one it never reached), and the distance at the goal when
@@ -3320,12 +3330,17 @@ impl EngagementFrontPlan {
         let (r, c) = (self.r, g.c);
         let side = if self.climb { 1. } else { -1. };
         let standoff = r + 2. * c;
-        let step = 0.5 * r;
+        // Keep step small enough that a concave front's sagitta over `step`
+        // stays below `c` (previously `0.5 * r` had sagitta 0.134*r >> c,
+        // landing `q` inside the blocked zone and aborting the upstream walk).
+        let step = (0.25 * r).min(4. * c).max(2. * c);
         let origin = g.center(k);
         let mut best = (k, dir);
         let mut p = origin;
         let mut along = dir;
-        let limit = 2 * (g.nx + g.ny);
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(k);
+        let limit = (4 * (g.nx + g.ny)).max(256);
         for i in 0..limit {
             if i.is_multiple_of(32) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
@@ -3337,21 +3352,77 @@ impl EngagementFrontPlan {
             let Some((d, to)) = self.nearest_material(back, standoff + step) else {
                 break;
             };
-            let q = [
+            let mut q = [
                 back[0] + (d - standoff) * to[0],
                 back[1] + (d - standoff) * to[1],
             ];
+            // Push `q` clear of any blocking material (including walls/corners
+            // on a concave front) before testing candidate validity.
+            for _ in 0..2 {
+                let Some((_, m, da)) = layer.nearest_set(&layer.bits.any, q, standoff) else {
+                    break;
+                };
+                if da >= r + 1.25 * c || da <= 1e-12 {
+                    break;
+                }
+                let ux = (m[0] - q[0]) / da;
+                let uy = (m[1] - q[1]) / da;
+                q = [q[0] + (da - standoff) * ux, q[1] + (da - standoff) * uy];
+            }
             let Some((ci, cj)) = g.cell(q) else { break };
             let cell = g.idx(ci, cj);
-            let Some(found) = self.candidate_direction(cell) else {
+            let next = if let Some(found) = self.candidate_direction(cell) {
+                Some((cell, found))
+            } else {
+                // Single-cell rounding or an isolated dead cell beside a curve:
+                // pick the valid 8-neighbour advancing furthest upstream.
+                let mut pick: Option<(f64, usize, Point)> = None;
+                for dj in -1isize..=1 {
+                    for di in -1isize..=1 {
+                        if di == 0 && dj == 0 {
+                            continue;
+                        }
+                        let (ni, nj) = (ci as isize + di, cj as isize + dj);
+                        if ni < 0 || nj < 0 || ni as usize >= g.nx || nj as usize >= g.ny {
+                            continue;
+                        }
+                        let nc = g.idx(ni as usize, nj as usize);
+                        if visited.contains(&nc) {
+                            continue;
+                        }
+                        if let Some(found) = self.candidate_direction(nc) {
+                            let np = g.center(nc);
+                            let adv = -(np[0] - p[0]) * heading[0] - (np[1] - p[1]) * heading[1];
+                            if adv > 0.25 * c
+                                && pick.is_none_or(|(b, bc, _)| {
+                                    adv.total_cmp(&b).then(bc.cmp(&nc)).is_gt()
+                                })
+                            {
+                                pick = Some((adv, nc, found));
+                            }
+                        }
+                    }
+                }
+                pick.map(|(_, nc, found)| (nc, found))
+            };
+            let Some((cell, found)) = next else {
                 break;
             };
-            if i > 2 && (q[0] - origin[0]).hypot(q[1] - origin[1]) < step {
+            // Stop at a sharp corner/wall transition instead of walking around
+            // onto a perpendicular wall cusp where `heading` points into the wall.
+            if found[0] * along[0] + found[1] * along[1] < 0.5 {
+                break;
+            }
+            let np = g.center(cell);
+            if i > 4 && metallic::hypot(np[0] - origin[0], np[1] - origin[1]) < 1.5 * step {
                 // Back where it began: a closed front.
                 return Ok((k, dir));
             }
+            if !visited.insert(cell) {
+                break;
+            }
             best = (cell, found);
-            p = g.center(cell);
+            p = np;
             along = found;
         }
         Ok(best)
@@ -3411,14 +3482,16 @@ impl EngagementFrontPlan {
         let mut engaged = !approach;
         let mut approached = 0.;
         let mut cut_any = false;
+        let mut last_cut_len = 1usize;
         let mut idle = 0;
         let mut max_eng: f64 = 0.;
         let mut end = 0;
+        let chunk = if narrow < 1. { 8 } else { PROOF_CHUNK };
         for step in 0usize..2_000_000 {
             if step.is_multiple_of(256) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
             }
-            if pts.len() > PROOF_CHUNK {
+            if pts.len() > chunk {
                 // Enough to prove at once; the pass continues from here.
                 end = 4;
                 break;
@@ -3441,13 +3514,23 @@ impl EngagementFrontPlan {
             };
             if !engaged {
                 let a0 = f(-side * PI / 2., layer);
-                if a0 == 0. && approached < 0.4 * r {
+                if a0 < 0.25 * target && approached < 0.4 * r {
                     p = [
                         p[0] + ds * metallic::cos(th - side * PI / 2.),
                         p[1] + ds * metallic::sin(th - side * PI / 2.),
                     ];
                     approached += ds;
-                    pts.push(p);
+                    if a0 > 0. {
+                        max_eng = max_eng.max(a0 / ds);
+                        let cleared = layer.cut(p, r) > 0;
+                        pts.push(p);
+                        if cleared {
+                            cut_any = true;
+                            last_cut_len = pts.len();
+                        }
+                    } else {
+                        pts.push(p);
+                    }
                     continue;
                 }
                 engaged = true;
@@ -3541,13 +3624,22 @@ impl EngagementFrontPlan {
             // step merely meets: cells just beyond the cutter's reach along a
             // boundary count in the step's area but are never cleared, and a
             // pass that only meets them would be planned again forever.
-            cut_any |= layer.cut(p, r) > 0;
-            idle += usize::from(!cut_any);
+            let cleared = layer.cut(p, r) > 0;
             pts.push(p);
+            if cleared {
+                cut_any = true;
+                last_cut_len = pts.len();
+            }
+            idle += usize::from(!cut_any);
         }
         self.scratch = cells;
         self.scratch_load = near;
         if cut_any {
+            // Trailing steps after `last_cut_len` cleared zero cells in `layer`,
+            // so trimming them leaves `layer` consistent and `pts.len() >= 2`.
+            if end != 4 && last_cut_len >= 2 && last_cut_len < pts.len() {
+                pts.truncate(last_cut_len);
+            }
             match end {
                 0 => self.report.pass_ends_exhausted += 1,
                 1 => self.report.pass_ends_overload += 1,
@@ -3928,17 +4020,34 @@ impl EngagementFrontPlan {
                 feed_mm_min: Some(fast),
             };
             let mut work = 1usize << 20;
-            let air = self
-                .guides
-                .cleared_link([p[0], p[1]], [q[0], q[1]], p[2], stock, cancel)?
-                || !stock.may_remove_material(
+            // Fast when whole-cell stock bounds prove the full cutter footprint
+            // clear, or when exact committed sweeps prove the cutter clear and
+            // every stock cell wholly under the cutter (`dist <= r - 0.5*min(wx,wy)`)
+            // is already down at this depth (so no stock cell bound changes).
+            let [wx, wy] = stock.cell_widths_mm();
+            let inner_r = self.r - 0.5 * wx.hypot(wy) - 0.5 * wx.min(wy);
+            let air = !stock.may_remove_material(
+                &probe,
+                self.r,
+                skin,
+                self.op.tolerance_mm,
+                &mut work,
+                cancel,
+            )? || (self.guides.cleared_link(
+                [p[0], p[1]],
+                [q[0], q[1]],
+                p[2],
+                stock,
+                cancel,
+            )? && inner_r > 0.
+                && !stock.may_remove_material(
                     &probe,
-                    self.r,
+                    inner_r,
                     skin,
                     self.op.tolerance_mm,
                     &mut work,
                     cancel,
-                )?;
+                )?);
             let feed = if air {
                 Some(fast)
             } else if self.chip_thinning {
@@ -4255,6 +4364,60 @@ impl EngagementFrontPlan {
         Ok(None)
     }
 
+    /// Choose a proven approach from `here` to `q` at this level: direct
+    /// stay-down (<= 6r), routed stay-down (<= 18r), or vertical re-entry
+    /// (with optional `offset_descent`). Uses the exact existing safety
+    /// proofs and stays independent of feed/entry speed options and total
+    /// retract height so opt-in speed options keep move-for-move invariance
+    /// and deep layers plan identically to shallow ones (#26).
+    /// Returns `Ok(None)` only when no stay-down link fits and the vertical
+    /// column at `q` is not proven clear.
+    #[allow(clippy::type_complexity)]
+    fn choose_approach(
+        &self,
+        stock: &Stock,
+        here: Vec3,
+        q: Point,
+        toward: Point,
+        prechecked_direct: Option<Link>,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<ApproachChoice>, String> {
+        let (z, r) = (self.z, self.r);
+        let at_layer = (here[2] - z).abs() < 1e-9;
+        let from = [here[0], here[1]];
+        let keep_down = 6. * r;
+        let link = if prechecked_direct.is_some() {
+            prechecked_direct
+        } else if !at_layer {
+            None
+        } else if metallic::hypot(q[0] - from[0], q[1] - from[1]) <= keep_down
+            && let Some((samples, widest)) = self.link_samples(from, q)
+            && self
+                .guides
+                .stroke_geometry_fits_radius(Stroke::line(from, q), r)
+        {
+            Some((vec![q], samples, widest))
+        } else {
+            self.routed_link(from, q, 3. * keep_down, cancel)?
+        };
+        if let Some(link) = link {
+            return Ok(Some(ApproachChoice::StayDown(link)));
+        }
+        // No stay-down link: vertical entry needs the committed sweeps (or
+        // air outside the original stock) to prove the whole column clear.
+        let (height, _) = self
+            .guides
+            .cleared_entry_start(q, 0., z, Some(stock), cancel)?;
+        if height - z > crate::entry::skin(self.op.tolerance_mm) {
+            return Ok(None);
+        }
+        let proven = self
+            .proven(height)
+            .map(|h| h.max(self.guides.cell_entry_height(stock, q)));
+        let descent = self.offset_descent(stock, q, toward, proven, cancel)?;
+        Ok(Some(ApproachChoice::Vertical { proven, descent }))
+    }
+
     fn emit_cuts(&mut self, pts: &[Point]) -> Result<(), String> {
         let c = self.layer.as_ref().unwrap().g.c;
         let z = self.z;
@@ -4282,31 +4445,77 @@ impl EngagementFrontPlan {
         let min_area = 0.02 * r * r;
         let keep_down = 6. * r;
         let mut refreshed = false;
+        const MAX_SEEDS: usize = 6;
         loop {
             if cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
             }
             let pos = [self.position[0], self.position[1]];
-            // Nearest valid start among the cached candidates.
-            let mut found = None;
-            // The candidates by distance, measured once: a stale candidate
-            // is dropped and the next nearest taken from the queue, where
-            // every drop used to scan the whole list again (#192).
+            // Collect up to K spatially distinct valid candidates near `pos`,
+            // trigger a bounded refresh if the nearest cached start is far,
+            // then compare their post-`upstream` arrival costs (#26, #211).
+            let mut seeds: Vec<(usize, Point, Point)> = Vec::with_capacity(MAX_SEEDS);
+            let mut kept_valid: Vec<usize> = Vec::new();
+            let mut first_d = None;
+            let mut need_refresh = false;
             let mut queue = StartQueue::new(self.layer.as_ref().unwrap(), pos);
+            let mut popped = 0usize;
             loop {
-                // A fine grid has many stale candidates to drop in a row.
-                if cancel.is_cancelled() {
+                if popped.is_multiple_of(64) && cancel.is_cancelled() {
+                    let layer = self.layer.as_mut().unwrap();
+                    layer.candidates.extend(kept_valid);
                     return Err("engagement_front planning cancelled".into());
                 }
+                popped += 1;
                 let Some(k) = queue.take(self.layer.as_mut().unwrap()) else {
                     break;
                 };
-                if let Some(dir) = self.candidate_direction(k) {
-                    found = Some((k, dir));
+                let Some(dir) = self.candidate_direction(k) else {
+                    continue;
+                };
+                let q0 = self.layer.as_ref().unwrap().g.center(k);
+                let d0 = metallic::hypot(q0[0] - pos[0], q0[1] - pos[1]);
+                if first_d.is_none() {
+                    if !refreshed && !self.remnant && d0 > 2. * r {
+                        kept_valid.push(k);
+                        need_refresh = true;
+                        break;
+                    }
+                    first_d = Some(d0);
+                }
+                kept_valid.push(k);
+                let far_enough = seeds
+                    .iter()
+                    .all(|&(_, _, sp)| metallic::hypot(q0[0] - sp[0], q0[1] - sp[1]) >= r);
+                if far_enough {
+                    seeds.push((k, dir, q0));
+                    if seeds.len() >= MAX_SEEDS {
+                        break;
+                    }
+                }
+                if let Some(d_min) = first_d
+                    && d0 > d_min + 4. * r
+                {
                     break;
                 }
             }
-            let Some((k, dir)) = found else {
+            if need_refresh {
+                let left = match self.refresh(cancel) {
+                    Ok(left) => left,
+                    Err(e) => {
+                        self.layer.as_mut().unwrap().candidates.extend(kept_valid);
+                        return Err(e);
+                    }
+                };
+                let start = self.area_mm2.map_or(left, |(_, start)| start.max(left));
+                self.area_mm2 = Some((left, start));
+                refreshed = true;
+                if left < min_area {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if seeds.is_empty() {
                 if refreshed {
                     if self.revive_thin_starts(cancel)? {
                         self.remnant = true;
@@ -4325,45 +4534,81 @@ impl EngagementFrontPlan {
                     return Ok(false);
                 }
                 continue;
-            };
-            // Start where the material this pass will cut begins (see
-            // `upstream`), not merely at the nearest point beside it.
-            let (k, dir) = self.upstream(k, dir, cancel)?;
-            let q = self.layer.as_ref().unwrap().g.center(k);
+            }
             let here = self.position;
             let at_layer = (here[2] - z).abs() < 1e-9;
-            let len = metallic::hypot(q[0] - here[0], q[1] - here[1]);
             let from = [here[0], here[1]];
-            let link = if !at_layer {
-                None
-            } else if len <= keep_down
-                && let Some((samples, widest)) = self.link_samples(from, q)
-                && self
-                    .guides
-                    .stroke_geometry_fits_radius(Stroke::line(from, q), r)
-            {
-                Some((vec![q], samples, widest))
-            } else {
-                self.routed_link(from, q, 3. * keep_down, cancel)?
-            };
-            let mut proven = None;
-            let mut descent = None;
-            if link.is_none() {
-                // A vertical entry needs the committed sweeps (or air outside
-                // the original stock) to prove the whole column clear.
-                let (height, _) = self
-                    .guides
-                    .cleared_entry_start(q, 0., z, Some(stock), cancel)?;
-                if height - z > crate::entry::skin(self.op.tolerance_mm) {
-                    self.report.unproven_air_starts += 1;
-                    self.mark_dead(q, 1);
+            let mut chosen: Option<(f64, usize, usize, Point, Point, Option<Link>)> = None;
+            let mut seen_upstream: Vec<usize> = Vec::with_capacity(seeds.len());
+            for (seed_k, seed_dir, _) in seeds {
+                let (uk, udir) = if self.remnant {
+                    (seed_k, seed_dir)
+                } else {
+                    match self.upstream(seed_k, seed_dir, cancel) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            self.layer.as_mut().unwrap().candidates.extend(kept_valid);
+                            return Err(e);
+                        }
+                    }
+                };
+                if seen_upstream.contains(&uk) {
                     continue;
                 }
-                proven = self
-                    .proven(height)
-                    .map(|h| h.max(self.guides.cell_entry_height(stock, q)));
-                descent = self.offset_descent(stock, q, dir, proven, cancel)?;
+                seen_upstream.push(uk);
+                let uq = self.layer.as_ref().unwrap().g.center(uk);
+                let ulen = metallic::hypot(uq[0] - here[0], uq[1] - here[1]);
+                let direct = if at_layer
+                    && ulen <= keep_down
+                    && let Some((samples, widest)) = self.link_samples(from, uq)
+                    && self
+                        .guides
+                        .stroke_geometry_fits_radius(Stroke::line(from, uq), r)
+                {
+                    Some((vec![uq], samples, widest))
+                } else {
+                    None
+                };
+                // Height- and option-independent arrival-cost proxy: direct
+                // stay-down beats routed stay-down, which beats a lift+plunge,
+                // keeping deep and shallow layers identical (#26, #237).
+                let cost = if direct.is_some() {
+                    ulen
+                } else if at_layer && ulen <= 3. * keep_down {
+                    keep_down + 1.5 * ulen
+                } else {
+                    4. * keep_down + 0.5 * ulen
+                };
+                let better = chosen.as_ref().is_none_or(|b| {
+                    cost.total_cmp(&b.0)
+                        .then(uk.cmp(&b.2))
+                        .then(seed_k.cmp(&b.1))
+                        .is_lt()
+                });
+                if better {
+                    chosen = Some((cost, seed_k, uk, udir, uq, direct));
+                }
             }
+            let (_, chosen_seed, _k, dir, q, direct_link) = chosen.unwrap();
+            let approach = match self.choose_approach(stock, here, q, dir, direct_link, cancel) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.layer.as_mut().unwrap().candidates.extend(kept_valid);
+                    return Err(e);
+                }
+            };
+            // Put back valid candidates we inspected but did not choose.
+            let layer = self.layer.as_mut().unwrap();
+            for vk in kept_valid {
+                if vk != chosen_seed {
+                    layer.candidates.push(vk);
+                }
+            }
+            let Some(approach) = approach else {
+                self.report.unproven_air_starts += 1;
+                self.mark_dead(q, 1);
+                continue;
+            };
             let side = if self.climb { 1. } else { -1. };
             let heading = metallic::atan2(side * dir[0], -side * dir[1]);
             // The link or entry is queued first, so the pass's cuts are
@@ -4371,45 +4616,55 @@ impl EngagementFrontPlan {
             // pass turns out to cut nothing.
             self.layer.as_mut().unwrap().journal.clear();
             let base = self.checkpoint();
-            if let Some((waypoints, samples, widest)) = link {
-                let layer = self.layer.as_mut().unwrap();
-                for p in samples {
-                    layer.cut(p, r);
+            match approach {
+                ApproachChoice::StayDown((waypoints, samples, widest)) => {
+                    let layer = self.layer.as_mut().unwrap();
+                    for p in samples {
+                        layer.cut(p, r);
+                    }
+                    self.report.max_estimated_engagement_mm =
+                        self.report.max_estimated_engagement_mm.max(widest);
+                    self.report.stay_down_links += 1;
+                    if waypoints.len() > 1 {
+                        self.report.routed_links += 1;
+                    }
+                    let mut at = here;
+                    for w in waypoints {
+                        self.report.certified_strokes += 1;
+                        let next = [w[0], w[1], z];
+                        self.link(stock, at, next, cancel)
+                            .inspect_err(|_| self.rollback(&base))?;
+                        at = next;
+                    }
                 }
-                self.report.max_estimated_engagement_mm =
-                    self.report.max_estimated_engagement_mm.max(widest);
-                self.report.stay_down_links += 1;
-                if waypoints.len() > 1 {
-                    self.report.routed_links += 1;
-                }
-                let mut at = here;
-                for w in waypoints {
+                ApproachChoice::Vertical {
+                    descent: Some((p, proven_p, samples)),
+                    ..
+                } => {
+                    // Plunge beside the entry, where the stock bounds let the
+                    // rapid come down, then feed across to it at depth.
+                    let above = self.travel(stock, here, p, proven_p, z);
+                    self.line(above, [p[0], p[1], z], MoveKind::Plunge);
+                    let layer = self.layer.as_mut().unwrap();
+                    for s in samples {
+                        layer.cut(s, r);
+                    }
                     self.report.certified_strokes += 1;
-                    let next = [w[0], w[1], z];
-                    self.link(stock, at, next, cancel)
+                    self.link(stock, [p[0], p[1], z], [q[0], q[1], z], cancel)
                         .inspect_err(|_| self.rollback(&base))?;
-                    at = next;
+                    self.report.lifts += 1;
+                    self.report.stock_edge_entries += 1;
+                    self.report.offset_descents += 1;
                 }
-            } else if let Some((p, proven_p, samples)) = descent {
-                // Plunge beside the entry, where the stock bounds let the
-                // rapid come down, then feed across to it at depth.
-                let above = self.travel(stock, here, p, proven_p, z);
-                self.line(above, [p[0], p[1], z], MoveKind::Plunge);
-                let layer = self.layer.as_mut().unwrap();
-                for s in samples {
-                    layer.cut(s, r);
+                ApproachChoice::Vertical {
+                    proven,
+                    descent: None,
+                } => {
+                    let above = self.travel(stock, here, q, proven, z);
+                    self.line(above, [q[0], q[1], z], MoveKind::Plunge);
+                    self.report.lifts += 1;
+                    self.report.stock_edge_entries += 1;
                 }
-                self.report.certified_strokes += 1;
-                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], cancel)
-                    .inspect_err(|_| self.rollback(&base))?;
-                self.report.lifts += 1;
-                self.report.stock_edge_entries += 1;
-                self.report.offset_descents += 1;
-            } else {
-                let above = self.travel(stock, here, q, proven, z);
-                self.line(above, [q[0], q[1], z], MoveKind::Plunge);
-                self.report.lifts += 1;
-                self.report.stock_edge_entries += 1;
             }
             let Some(pts) = self
                 .proven_pass(stock, q, heading, true, base.pending, cancel)
@@ -4515,7 +4770,7 @@ impl EngagementFrontPlan {
                 heading = metallic::atan2(last[1] - before[1], last[0] - before[0]);
                 start = last;
                 approach = false;
-                narrow = (narrow / RETRY_SCALE).min(1.);
+                narrow = (narrow + 0.15).min(1.);
                 continue;
             };
             if narrow * RETRY_SCALE < 0.5 {
@@ -4974,6 +5229,18 @@ impl EngagementFrontPlan {
             }
         }
         loops.retain(|wall| wall.first().map(|s| s.a) == wall.last().map(|s| s.b));
+        if !self.climb {
+            for wall in &mut loops {
+                wall.reverse();
+                for s in wall.iter_mut() {
+                    *s = Stroke {
+                        a: s.b,
+                        b: s.a,
+                        arc: s.arc.map(|(c, sweep)| (c, -sweep)),
+                    };
+                }
+            }
+        }
         loops
     }
 
@@ -5148,67 +5415,56 @@ impl EngagementFrontPlan {
     ) -> Result<bool, String> {
         let (z, r) = (self.z, self.r);
         let here = self.position;
-        let from = [here[0], here[1]];
-        let keep_down = 6. * r;
-        let link = if (here[2] - z).abs() >= 1e-9 {
-            None
-        } else if (q[0] - from[0]).hypot(q[1] - from[1]) <= keep_down
-            && let Some((samples, widest)) = self.link_samples(from, q)
-            && self
-                .guides
-                .stroke_geometry_fits_radius(Stroke::line(from, q), r)
-        {
-            Some((vec![q], samples, widest))
-        } else {
-            self.routed_link(from, q, 3. * keep_down, cancel)?
-        };
-        if let Some((waypoints, samples, widest)) = link {
-            let layer = self.layer.as_mut().unwrap();
-            for p in samples {
-                layer.cut(p, r);
-            }
-            self.report.max_estimated_engagement_mm =
-                self.report.max_estimated_engagement_mm.max(widest);
-            self.report.stay_down_links += 1;
-            if waypoints.len() > 1 {
-                self.report.routed_links += 1;
-            }
-            let mut at = here;
-            for w in waypoints {
-                self.report.certified_strokes += 1;
-                let next = [w[0], w[1], z];
-                self.link(stock, at, next, cancel)?;
-                at = next;
-            }
-            return Ok(true);
-        }
-        let (height, _) = self
-            .guides
-            .cleared_entry_start(q, 0., z, Some(stock), cancel)?;
-        if height - z > crate::entry::skin(self.op.tolerance_mm) {
+        let Some(approach) = self.choose_approach(stock, here, q, toward, None, cancel)? else {
             return Ok(false);
-        }
-        let proven = self
-            .proven(height)
-            .map(|h| h.max(self.guides.cell_entry_height(stock, q)));
-        if let Some((p, proven_p, samples)) =
-            self.offset_descent(stock, q, toward, proven, cancel)?
-        {
-            let above = self.travel(stock, here, p, proven_p, z);
-            self.line(above, [p[0], p[1], z], MoveKind::Plunge);
-            let layer = self.layer.as_mut().unwrap();
-            for s in samples {
-                layer.cut(s, r);
+        };
+        match approach {
+            ApproachChoice::StayDown((waypoints, samples, widest)) => {
+                let layer = self.layer.as_mut().unwrap();
+                for p in samples {
+                    layer.cut(p, r);
+                }
+                self.report.max_estimated_engagement_mm =
+                    self.report.max_estimated_engagement_mm.max(widest);
+                self.report.stay_down_links += 1;
+                if waypoints.len() > 1 {
+                    self.report.routed_links += 1;
+                }
+                let mut at = here;
+                for w in waypoints {
+                    self.report.certified_strokes += 1;
+                    let next = [w[0], w[1], z];
+                    self.link(stock, at, next, cancel)?;
+                    at = next;
+                }
+                Ok(true)
             }
-            self.report.certified_strokes += 1;
-            self.link(stock, [p[0], p[1], z], [q[0], q[1], z], cancel)?;
-            self.report.offset_descents += 1;
-        } else {
-            let above = self.travel(stock, here, q, proven, z);
-            self.line(above, [q[0], q[1], z], MoveKind::Plunge);
+            ApproachChoice::Vertical {
+                descent: Some((p, proven_p, samples)),
+                ..
+            } => {
+                let above = self.travel(stock, here, p, proven_p, z);
+                self.line(above, [p[0], p[1], z], MoveKind::Plunge);
+                let layer = self.layer.as_mut().unwrap();
+                for s in samples {
+                    layer.cut(s, r);
+                }
+                self.report.certified_strokes += 1;
+                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], cancel)?;
+                self.report.offset_descents += 1;
+                self.report.lifts += 1;
+                Ok(true)
+            }
+            ApproachChoice::Vertical {
+                proven,
+                descent: None,
+            } => {
+                let above = self.travel(stock, here, q, proven, z);
+                self.line(above, [q[0], q[1], z], MoveKind::Plunge);
+                self.report.lifts += 1;
+                Ok(true)
+            }
         }
-        self.report.lifts += 1;
-        Ok(true)
     }
 
     /// The committed cleared sweeps as the scene the proofs are made in,
@@ -7188,13 +7444,39 @@ mod tests {
         }
     }
 
-    /// The same plate with an entry that allows no helix keeps refusing that
+    /// A plate with a genuinely confined 10.8 mm channel between two bosses
+    /// (`10.2 mm` clear after `0.3 mm` allowance for a `Ø10 mm` cutter):
+    /// the cutter enters the channel from the open side, where no steering
+    /// width can keep contact within the limit, so `StockEdgeEntry(helix=None)`
+    /// must refuse it rather than cutting it as entry motion (#309).
+    fn confined_channel_plate_manifest() -> serde_json::Value {
+        let mut m: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/operations/roughing-open-block.json"
+        ))
+        .unwrap();
+        let mut triangles = box_triangles([0., 0., 0.], [100., 60., 14.]);
+        for (lo, hi) in [
+            ([8., 8.], [30., 24.]),
+            ([40., 6.], [51.2, 54.]),
+            ([62., 30.], [96., 36.]),
+            ([62., 50.], [96., 56.]),
+            ([62., 30.], [68., 56.]),
+            ([90., 30.], [96., 56.]),
+        ] {
+            triangles.extend(box_triangles([lo[0], lo[1], 0.], [hi[0], hi[1], 21.]));
+        }
+        let op = &mut m["operations"][0];
+        op["target"]["triangles"] = serde_json::to_value(triangles).unwrap();
+        op["entry"]["kind"] = "stock_edge".into();
+        m
+    }
+
+    /// A confined channel with an entry that allows no helix refuses that
     /// material rather than cutting it as entry motion, and does not claim
     /// the material *is* confined when no query proved a bound (#309).
     #[test]
     fn confined_material_without_a_proven_bound_is_refused_where_no_helix_is_allowed() {
-        let mut m = plate_with_bosses_manifest();
-        m["operations"][0]["entry"]["kind"] = "stock_edge".into();
+        let m = confined_channel_plate_manifest();
         let error = plan_refusal(&m.to_string(), 4000);
         for part in [
             "even steered at half the declared width",
@@ -7208,14 +7490,13 @@ mod tests {
     /// The StockEdge entry-policy refusal restores the attempt it rejects:
     /// a caller that keeps requesting motions after the error must not be
     /// handed the stroke the refusal rejected. This is the natural
-    /// refusal — default proof budgets, no forced outcomes — on the
-    /// plate-with-bosses corner no declared width can prove, driven
-    /// through the public `OperationPlan` API with every preceding motion
-    /// committed to stock (the review of 6163295).
+    /// refusal — default proof budgets, no forced outcomes — on a confined
+    /// channel no declared width can prove, driven through the public
+    /// `OperationPlan` API with every preceding motion committed to stock
+    /// (the review of 6163295).
     #[test]
     fn third_review_stock_edge_refusal_cannot_emit_rejected_cut() {
-        let mut value = plate_with_bosses_manifest();
-        value["operations"][0]["entry"]["kind"] = "stock_edge".into();
+        let value = confined_channel_plate_manifest();
         let m: crate::stream::StreamManifest = serde_json::from_value(value).unwrap();
         let tool = m.tools[0].prepare().unwrap();
         let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
@@ -7228,13 +7509,22 @@ mod tests {
             &NeverCancelled,
         )
         .unwrap();
-        let mut refused = false;
+        let mut rejected_xy: Option<(f64, f64)> = None;
         for _ in 0..4000 {
             match plan.next_motion_with_stock(&stock, &NeverCancelled) {
                 Err(e) => {
                     eprintln!("original refusal: {e}");
                     assert!(e.contains("forbids cutting it as entry motion"));
-                    refused = true;
+                    // Parse "(x, y)" from the refusal message so we verify the
+                    // exact rejected cut is never published on subsequent polls.
+                    if let Some(rest) = e.split("from (").nth(1)
+                        && let Some(coords) = rest.split(')').next()
+                    {
+                        let mut parts = coords.split(',').map(|s| s.trim().parse::<f64>());
+                        if let (Some(Ok(x)), Some(Ok(y))) = (parts.next(), parts.next()) {
+                            rejected_xy = Some((x, y));
+                        }
+                    }
                     break;
                 }
                 Ok(Some(motion)) => {
@@ -7246,7 +7536,7 @@ mod tests {
                 Ok(None) => break,
             }
         }
-        assert!(refused);
+        let (rx, ry) = rejected_xy.expect("confined channel must trigger StockEdge refusal");
         for _ in 0..1000 {
             match plan.next_motion_with_stock(&stock, &NeverCancelled) {
                 Ok(Some(motion)) => {
@@ -7254,8 +7544,8 @@ mod tests {
                     let start = motion.curve.start();
                     assert!(
                         motion.kind != MoveKind::Cut
-                            || (start[0] - 59.30423836596916).abs() > 1e-6
-                            || (start[1] - 24.40582527946715).abs() > 1e-6,
+                            || (start[0] - rx).abs() > 1e-2
+                            || (start[1] - ry).abs() > 1e-2,
                         "published the specifically rejected cut: {motion:?}"
                     );
                     let delta = stock
@@ -8876,5 +9166,202 @@ mod tests {
         let error =
             crate::resources::with_memory_budget(1 << 20, || whole.grid_for(&stock)).unwrap_err();
         assert!(error.contains("CAMLIB_MEMORY_BUDGET_BYTES"), "{error}");
+    }
+
+    #[test]
+    fn upstream_walks_around_open_concave_front_without_sagitta_abort() {
+        // An open concave arc of radius 3.5*r inside a square pocket: old
+        // `step = 0.5*r` had concave sagitta 0.134*r >> c and aborted on step 0.
+        let (mut plan, stock) = bounded_grid_plan(
+            40.,
+            Some(serde_json::json!([
+                [2., 2., 0.],
+                [38., 2., 0.],
+                [38., 38., 0.],
+                [2., 38., 0.]
+            ])),
+        );
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        let r = plan.r;
+        // Clear a semicircular bay opening onto the bottom edge (x in 14..26, y <= 20)
+        // so the front forms an open concave arch around (20, 20).
+        {
+            let layer = plan.layer.as_mut().unwrap();
+            for deg in 0..=180 {
+                let rad = (deg as f64).to_radians();
+                for s in 0..=15 {
+                    let rho = (s as f64 / 15.) * 2.5 * r;
+                    layer.cut([20. + rho * rad.cos(), 18. + rho * rad.sin()], r);
+                }
+            }
+            // Also clear a flat corridor below y = 18 so the arch is open at both ends.
+            for ix in 0..=40 {
+                let x = 14. + 12. * (ix as f64 / 40.);
+                for iy in 0..=20 {
+                    let y = 10. + 8. * (iy as f64 / 20.);
+                    layer.cut([x, y], r);
+                }
+            }
+        }
+        plan.refresh(&NeverCancelled).unwrap();
+        let g = plan.layer.as_ref().unwrap().g;
+        // Pick a valid candidate near the apex of the concave arch (y > 20).
+        let apex = plan
+            .layer
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .copied()
+            .filter_map(|k| {
+                let p = g.center(k);
+                let dir = plan.candidate_direction(k)?;
+                (p[1] > 21.5 && (p[0] - 20.).abs() < 1.5).then_some((k, p, dir))
+            })
+            .next()
+            .expect("candidate on concave arch");
+        let (uk, _) = plan.upstream(apex.0, apex.2, &NeverCancelled).unwrap();
+        let up = g.center(uk);
+        let walked = metallic::hypot(up[0] - apex.1[0], up[1] - apex.1[1]);
+        assert!(
+            walked > r,
+            "upstream should walk around the concave arch (> r={r}), walked {walked:.3} mm from {:?} to {up:?}",
+            apex.1
+        );
+    }
+
+    #[test]
+    fn follow_light_graze_approach_engages_instead_of_stranding_candidate() {
+        let (mut plan, stock) = bounded_grid_plan(
+            30.,
+            Some(serde_json::json!([
+                [2., 2., 0.],
+                [28., 2., 0.],
+                [28., 28., 0.],
+                [2., 28., 0.]
+            ])),
+        );
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        let r = plan.r;
+        // Clear a central circular opening of radius 3*r.
+        {
+            let layer = plan.layer.as_mut().unwrap();
+            for ix in -20..=20 {
+                for iy in -20..=20 {
+                    let dx = ix as f64 * 0.2;
+                    let dy = iy as f64 * 0.2;
+                    if dx * dx + dy * dy <= (2.0 * r) * (2.0 * r) {
+                        layer.cut([15. + dx, 15. + dy], r);
+                    }
+                }
+            }
+        }
+        plan.refresh(&NeverCancelled).unwrap();
+        let g = plan.layer.as_ref().unwrap().g;
+        // Find a candidate standing > r + 2.2*c from material (where one `ds` step
+        // straight into material grazes 0 < a0 < 0.25*target).
+        let standoff_start = plan
+            .layer
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .copied()
+            .filter_map(|k| {
+                let p = g.center(k);
+                let dir = plan.candidate_direction(k)?;
+                let (d, _) = plan.nearest_material(p, r + 3. * g.c)?;
+                (d > r + 2.2 * g.c).then_some((p, dir))
+            })
+            .next()
+            .expect("candidate standing > r + 2.2*c from front");
+        let side = if plan.climb { 1. } else { -1. };
+        let heading = metallic::atan2(side * standoff_start.1[0], -side * standoff_start.1[1]);
+        let (pts, cut_any, _) = plan
+            .follow(standoff_start.0, heading, true, 1., &NeverCancelled)
+            .unwrap();
+        assert!(
+            cut_any && pts.len() >= 2,
+            "light-graze approach must engage and cut from {:?} (got cut_any={cut_any}, len={})",
+            standoff_start.0,
+            pts.len()
+        );
+    }
+
+    #[test]
+    fn adaptive_pocket_distance_refresh_eliminates_mid_level_lifts() {
+        let (mut plan, mut stock) = bounded_grid_plan(26., None);
+        let value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let m: crate::stream::StreamManifest = serde_json::from_value(value).unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        while let Some(motion) = plan
+            .next_motion_with_stock(&stock, &NeverCancelled)
+            .unwrap()
+        {
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            stock.apply_delta(&delta).unwrap();
+        }
+        assert_eq!(
+            plan.report.lifts, 1,
+            "L-pocket should clear with only its initial entry lift (report={:?})",
+            plan.report
+        );
+        assert_eq!(plan.report.stock_edge_entries, 0);
+        assert_eq!(plan.report.helical_entries, 1);
+    }
+
+    #[test]
+    fn plan_pass_cancellation_restores_inspected_candidates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut plan, stock) = bounded_grid_plan(26., None);
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        let r = plan.r;
+        // Clear a >2r-wide opening inside the L-pocket so valid start candidates exist.
+        {
+            let layer = plan.layer.as_mut().unwrap();
+            for dx in -5..=5 {
+                for dy in -5..=5 {
+                    layer.cut([8.65 + dx as f64 * 0.2, 7.65 + dy as f64 * 0.2], r);
+                }
+            }
+        }
+        plan.refresh(&NeverCancelled).unwrap();
+        let before: std::collections::HashSet<usize> = plan
+            .layer
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .copied()
+            .collect();
+        assert!(!before.is_empty());
+        // Cancel inside `plan_pass` after the initial top-of-loop poll so `kept_valid`
+        // is populated and must be restored on `Err`.
+        plan.position = [8.65, 7.65, plan.z];
+        let polls = AtomicUsize::new(0);
+        let cancel = || polls.fetch_add(1, Ordering::Relaxed) >= 2;
+        let err = plan.plan_pass(&stock, &cancel).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        let after: std::collections::HashSet<usize> = plan
+            .layer
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .copied()
+            .collect();
+        for k in &before {
+            if plan.candidate_direction(*k).is_some() {
+                assert!(
+                    after.contains(k),
+                    "valid candidate {k} lost after cancellation in plan_pass"
+                );
+            }
+        }
     }
 }
