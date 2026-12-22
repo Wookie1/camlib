@@ -1115,13 +1115,9 @@ impl<C: CancelSignal> Lowering<'_, C> {
         }
         let part = s.map(|s| self.frame.to_design(on_line(&p.tips, s)));
         if law == BlockLaw::GreatCircle {
-            return self.follow.swing_bend(
-                &p.swing,
-                s,
-                rotary[0],
-                &part,
-                self.gauge_length_mm,
-            );
+            return self
+                .follow
+                .swing_bend(&p.swing, s, rotary[0], &part, self.gauge_length_mm);
         }
         let turned = (0..2).map(|k| (rotary[1][k] - rotary[0][k]).abs()).sum();
         bend_mm(&self.follow.machine, self.gauge_length_mm, turned, |u| {
