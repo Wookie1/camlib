@@ -899,6 +899,10 @@ struct Run {
     length: f64,
 }
 
+/// A fine bored hole as an operation of its own, where C turns each hole under
+/// the tool; none where the operation is planned whole.
+type OwnBore = Option<Box<Operation>>;
+
 /// One placement of a milling operation while its moves are lowered.
 struct Seat<'a> {
     tool: &'a LiveTool,
@@ -1231,7 +1235,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         op: &MillTurnOperation,
         place: &Place,
         angles: &[f64],
-    ) -> Result<Vec<(f64, Option<Box<Operation>>)>, String> {
+    ) -> Result<Vec<(f64, OwnBore)>, String> {
         let whole = || angles.iter().map(|a| (*a, None)).collect();
         let Some(bore) = fine_bored(op) else {
             return Ok(whole());

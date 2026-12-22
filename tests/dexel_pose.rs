@@ -220,7 +220,8 @@ fn assert_sound(
                 .copied()
                 .filter(|x| *x > lo && *x < hi)
                 .collect();
-            let tries = if ends.is_empty() { 1 } else { 4 };
+            // Many on the rays that were cut: a small cutter bites few of them.
+            let tries = if ends.is_empty() { 1 } else { 32 };
             for k in 0..tries {
                 let mut q = [0.; 3];
                 q[u] = c[0] + (rng.next() - 0.5) * grid.step_mm[u];
@@ -1353,10 +1354,12 @@ fn a_setups_view_never_dips_below_a_sphere_of_stock() {
 /// from the side, solid where nothing was cut and open where it was.
 #[test]
 fn a_second_setup_sees_what_the_first_cut() {
-    let t = tool(CutterShape::Flat, 4., 12., None);
+    let t = tool(CutterShape::Flat, 6., 12., None);
     let mut stock = block([0.; 3], [20., 16., 10.], 0.5);
-    // From above: a step along X, 4 mm deep and 4 mm wide from the side Y 0.
-    let m = cut(line([-4., 2., 6.], [24., 2., 6.]), AxisLaw::Fixed);
+    // From above: a step along X, 4 mm deep and 4 mm wide from the side Y 0,
+    // the cutter 2 mm over that side. (Only touching it, a hair of the side's
+    // own face is not known to be cut.)
+    let m = cut(line([-4., 1., 6.], [24., 1., 6.]), AxisLaw::Fixed);
     sweep(
         &mut stock,
         &t,
