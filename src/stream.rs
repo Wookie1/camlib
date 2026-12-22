@@ -2222,7 +2222,11 @@ impl StreamProducer {
                 if admitted {
                     return Ok(true);
                 }
-                bored.clear(tool, &motion, ceiling, options.tolerance_mm, |m| {
+                let open = |tip: Vec3| -> Result<bool, String> {
+                    let lifts = crate::lift::Lifts::new(definition, options.tolerance_mm);
+                    Ok(lifts.is_some_and(|l| l.bounds_clear(view, tip)))
+                };
+                bored.clear(tool, &motion, ceiling, options.tolerance_mm, open, |m| {
                     let pose =
                         crate::indexed::stock_pose(setup, definition, m, options.tolerance_mm)?;
                     stock.proves_clear_pose(tool, &pose, options, cancel)
@@ -2270,14 +2274,14 @@ impl StreamProducer {
         let mut behind = false;
         let seen = match &self.setup_view {
             None => None,
-            Some(view) if !motion.kind.cuts() => Some(view.wire_delta(&motion, 1., vec![])),
+            Some(view) if !motion.kind.cuts() => Some(view.followed_delta(tool, &motion)),
             Some(view) => Some(
                 match view.preview_sweep(tool, &motion, 1., options, cancel) {
                     Ok(seen) => seen,
                     Err(e) if cancel.is_cancelled() => return Err(e),
                     Err(_) => {
                         behind = true;
-                        view.wire_delta(&motion, 1., vec![])
+                        view.followed_delta(tool, &motion)
                     }
                 },
             ),

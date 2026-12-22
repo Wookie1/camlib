@@ -34,9 +34,9 @@ trunnion = camlib.Kinematics(
 )
 machine = camlib.RotaryMachine(trunnion, min_mm=(-300, -300, -100), max_mm=(300, 300, 400))
 
-# A mill with one rotary table along X.
+# A mill with one rotary table along X, which turns without end.
 bar_table = camlib.RotaryMachine(
-    camlib.Kinematics((camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 3600, travel_deg=(-370, 370)),)),
+    camlib.Kinematics((camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 0), 3600, wraps=True),)),
     min_mm=(-100, -100, 0),
     max_mm=(100, 100, 200),
 )
@@ -297,7 +297,7 @@ shaft = camlib.Job(
                     "rough", stock_radius_mm=17, stepdown_mm=2, stepover_mm=2.5, allowance_mm=0.4, **round_cut
                 ),
                 camlib.RotaryFinishing("finish", stepover=camlib.PassDistance(2.5), pattern="rings", **round_cut),
-                camlib.Wrap(slot, axis, radius_mm=10, stock_radius_mm=11),
+                camlib.Wrap(slot, axis, radius_mm=10),
             ),
             initial_position_mm=(0, 0, 40),
             verification=checks,
@@ -312,7 +312,9 @@ shaft.compile()
 
 A cutter over the axis leaves walls parallel to itself. Where the walls have to run
 along the part's radii, give `Wrap(..., walls=camlib.RadialWalls(lead_mm=1))`. A
-drawing may run past a whole turn; the table's travel has to allow it.
+drawing may run past a whole turn. Rings are cut one after another the same way
+round, and the table is never wound back between them: it has to turn without end
+(`wraps=True`), or give `turn_deg` and let it go to and fro.
 
 ## 6. Swarf: a ruled wall with the side of the cutter
 
@@ -350,6 +352,9 @@ swarf = camlib.Job(
                     wall_tolerance_mm=0.02,
                     lead_radius_mm=3,
                     clearance_z_mm=30,
+                    # The end of a leaning cutter is not level. Half a millimetre under the foot it leaves
+                    # nothing standing beside the wall.
+                    end=camlib.FootEnd(below_mm=0.5),
                     gouge_tolerance_mm=0.01,
                     holder_clearance_mm=0.5,
                     approach_mm=2,

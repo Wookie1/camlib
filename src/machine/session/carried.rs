@@ -771,8 +771,14 @@ impl Session {
             stock.proves_clear_pose(tool, &pose, sweep, cancel)
         };
         let ceiling = self.replay.stock()?.spec().max_mm[2];
+        let lifts = crate::lift::Lifts::new(tool.definition(), sweep.tolerance_mm);
+        let open = |tip: Vec3| -> Result<bool, String> {
+            let view = self.replay.stock()?;
+            Ok(self.view_along_tool()?
+                && lifts.as_ref().is_some_and(|l| l.bounds_clear(view, tip)))
+        };
         Ok(c.bored
-            .clear(tool, d.motion, ceiling, m.options.tolerance_mm, prove)
+            .clear(tool, d.motion, ceiling, m.options.tolerance_mm, open, prove)
             .unwrap_or(false))
     }
     /// The tool against the stock by the kernels that know its profile.

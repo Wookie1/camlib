@@ -862,6 +862,39 @@ fn constant_stepover_passes_ring_a_dome() {
 }
 
 #[test]
+fn a_pass_that_turns_straight_back_is_cut_to_its_tip() {
+    // Out along X, back past where it began: at the tip a tool that leads by
+    // 15 degrees swings half round the contact, which stays where it is.
+    let op = operation(
+        plate(10., [-2., 2.]),
+        ContactPattern::Curves {
+            curves: vec![ContactCurve {
+                points_mm: vec![[-3., 0., 0.], [5., 0., 0.], [-8., 0., 0.]],
+                normals: None,
+            }],
+        },
+        lead(15., 0.),
+    );
+    let stock = block([-10., -2., -5.], [10., 2., 1.]);
+    let run = run(op, &ball(), &stock);
+    assert_eq!(run.report["unreached"], 0);
+    assert_eq!(run.report["cuts"], 1);
+    let (mut far, mut round) = (f64::NEG_INFINITY, 0f64);
+    for (tip, axis) in every_place(&run) {
+        // The ball's centre is 3 mm over the plate, on the pass.
+        let centre = step(tip, axis, 3.);
+        assert!((centre[2] - 3.).abs() <= 0.005 + 1e-9 && centre[1].abs() <= 0.005 + 1e-9);
+        far = far.max(centre[0]);
+        // 15 degrees all the way round, to what a move may leave it by.
+        let lean = degrees_between(axis, [0., 0., 1.]);
+        assert!((lean - 15.).abs() < 1.2, "{axis:?}");
+        round = round.max(axis[1].abs());
+    }
+    assert!((far - 5.).abs() < 0.005 + 1e-9, "{far}");
+    assert!((round - 15f64.to_radians().sin()).abs() < 0.02, "{round}");
+}
+
+#[test]
 fn rest_finishing_cuts_only_where_the_stock_still_stands() {
     let mut op = operation(plate(10., [-2., 2.]), across_y(), lead(10., 0.));
     op.stepover_mm = Some(2.);

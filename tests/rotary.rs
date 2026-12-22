@@ -569,6 +569,46 @@ fn work_in_a_turned_setup_reads_the_stock_where_the_part_has_it() {
 }
 
 #[test]
+fn a_pocket_wrapped_on_a_square_bar_starts_from_the_bar() {
+    // Drawn 5 mm to either side at a radius of 12 on a bar 24 square: at
+    // 5 / 12 rad the face is 12 / cos(5 / 12) = 13.12 from the axis, 1.12 over
+    // the drawn top.
+    let wrapped: Operation = serde_json::from_value(json!({
+        "kind": "wrap", "id": "r", "tool": "t", "radius_mm": 12., "stock_radius_mm": 17., "tolerance_mm": 0.02,
+        "axis": { "point_mm": [0., 0., 0.], "direction": [1., 0., 0.], "zero": [0., 0., 1.] },
+        "walls": { "kind": "parallel", "held_at": "surface" },
+        "work": {
+            "kind": "pocket", "id": "r", "tool": "t", "top_z_mm": 0., "floor_z_mm": -4., "stepdown_mm": 2.,
+            "stepover_mm": 2., "radial_allowance_mm": 0., "bottom_allowance_mm": 0., "feed_mm_min": 500.,
+            "plunge_mm_min": 100., "spindle_rpm": 6000., "work_offset": 1, "tool_number": 1, "length_register": 1,
+            "coolant": "off", "clearance_z_mm": 10., "tolerance_mm": 1e-5,
+            "region": { "version": 1, "units": "mm", "name": "p", "boundary_error_mm": 0., "components": [{
+                "outer": { "vertices": [[4., -5., 0.], [14., -5., 0.], [14., 5., 0.], [4., 5., 0.]] }, "holes": [],
+            }] },
+        },
+    }))
+    .unwrap();
+    let (motions, report, _) = run_in(
+        &WorkFrame::identity(),
+        [[0., -12., -12.], [18., 12., 12.]],
+        &wrapped,
+    );
+    // An upper bound: the face climbs there, and the bar is read in cells of
+    // 1 mm, twice. It is never above the radius that was stated.
+    let top = report["work_top_mm"].as_f64().unwrap();
+    assert!((1.12..=5.).contains(&top), "{top}");
+    let distance = |p: Vec3| p[1].hypot(p[2]);
+    let first = motions.iter().find(|m| m.kind == MoveKind::Cut).unwrap();
+    // The first depth is a stepdown under the bar, the last the floor.
+    assert!(distance(first.curve.start()) >= 12. + top - 2. - 1e-6, "{first:?}");
+    let lowest = motions
+        .iter()
+        .map(|m| distance(m.curve.end()))
+        .fold(f64::INFINITY, f64::min);
+    assert!((lowest - 8.).abs() < 0.02, "{lowest}");
+}
+
+#[test]
 fn numbers_that_cannot_work_are_refused_by_name() {
     let refusal = |kind: &str, fields: Value| {
         let mut all = if kind == "rotary_rough" {

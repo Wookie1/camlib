@@ -34,6 +34,7 @@ use super::{
     field::{AxisField, Blocked, Placed, Placer, law},
     lerp,
     passes::{ContactPattern, Stroke, contacts, order, strokes},
+    round,
     smooth::{self, JointLimit},
     square_to, stock_view, sub, tangent, turned, unit,
 };
@@ -709,7 +710,7 @@ impl Planner {
         // Round a corner of the path as round an edge: at one place, from
         // the one direction to the other.
         let ahead = if one_place {
-            lerp(a.contact.feed, b.contact.feed, share)
+            round(a.contact.feed, b.contact.feed, normal, share)
         } else {
             sub(pb, pa)
         };
@@ -828,6 +829,14 @@ impl Planner {
         })
     }
 
+    /// A stretch between two contacts that the tool stands on is not gone
+    /// over. Where the two are one place all of the pass is cut all the same,
+    /// in two cuts.
+    fn leave(&self, left: Left, out: &mut Pass) {
+        if left.length > EDGE * self.placer.path_error_mm {
+            out.left.push(left);
+        }
+    }
     /// The moves of a run, appended to `out.cuts`; broken where a move
     /// cannot be proven.
     fn moves(
@@ -848,7 +857,7 @@ impl Planner {
                         dense.extend(more);
                     }
                     self.thin(std::mem::take(&mut dense), out, cancel)?;
-                    out.left.push(gap.left);
+                    self.leave(gap.left, out);
                     dense.push(w[1]);
                     if let Some(first) = gap.first
                         && let Ok(more) = self.fill(first, w[1], cancel)?
@@ -890,11 +899,12 @@ impl Planner {
                 match self.prove(*a, *b, 0, cancel)? {
                     Ok(more) => cut.extend(more),
                     Err(why) => {
-                        out.left.push(Left {
+                        let left = Left {
                             point: a.contact.point,
                             length: distance(a.contact.point, b.contact.point),
                             why,
-                        });
+                        };
+                        self.leave(left, out);
                         if cut.len() > 1 {
                             out.cuts.push(std::mem::take(&mut cut));
                         }

@@ -3782,6 +3782,10 @@ rows vary with the surface, the evenly spaced patterns take the least anywhere.
 It is a planning rule, second order in the pass distance. What the surface
 keeps is measured by comparing the stock with the part.
 
+Round a corner of a pass the tool turns about the contact, which stays where it
+is; where a pass turns straight back (the tip of a spur that constant-stepover
+passes run into a corner) a leading tool turns half round it.
+
 ### What is proven, and what is left
 
 - Every cutting, plunge and retract move is proven against the part for the
@@ -3871,8 +3875,11 @@ whole turn; there is no seam.
 
 - `stock_radius_mm`: the stock's greatest distance from the axis (default
   `radius_mm`). On `DexelStockSpec` stock the plan starts from what the run
-  has left, otherwise from a full bar of it. `stock_x_mm`: the stock's ends
-  along the axis, where the work meets them (needed by a stock-edge entry).
+  has left, otherwise from a full bar of it. Where that may stand above a
+  pocket's top (the flat of a square bar, a cell's own size), the depths start
+  from there, and the report gives it as `work_top_mm`. `stock_x_mm`: the
+  stock's ends along the axis, where the work meets them (needed by a
+  stock-edge entry).
 - **Outlines are never overcut.** A cutter over the axis reaches further round
   than its radius (3 mm of radius reach 3.0114 mm on a 40 mm bar), so y is
   planned at the smaller radius the report gives as `planning_radius_mm`. Walls

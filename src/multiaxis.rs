@@ -58,6 +58,20 @@ pub(crate) fn lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
 pub(crate) fn tangent(v: Vec3, n: Vec3) -> Option<Vec3> {
     unit(along(v, n, -dot(v, n)))
 }
+/// The direction square to `n` a `share` of the way round from `a` to `b`,
+/// both square to it. Where they are opposite, no way round is shorter: the
+/// one that starts to the left of `a`, seen from the head of `n`.
+pub(crate) fn round(a: Vec3, b: Vec3, n: Vec3, share: f64) -> Vec3 {
+    if dot(a, b) > OPPOSITE {
+        return lerp(a, b, share);
+    }
+    let left = cross(n, a);
+    let (sin, cos) = metallic::sincos(share * std::f64::consts::PI);
+    std::array::from_fn(|i| cos * a[i] + sin * left[i])
+}
+/// Two unit vectors with a dot product below this (174 degrees apart) are
+/// opposite: a sum of them is mostly their errors.
+pub(crate) const OPPOSITE: f64 = -0.995;
 /// Any unit vector square to the unit vector `n`, always the same one.
 pub(crate) fn square_to(n: Vec3) -> Vec3 {
     let least = (0..3)
