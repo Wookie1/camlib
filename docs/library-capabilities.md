@@ -303,7 +303,8 @@ while the run continues; exporting the machine-ready program (`job.post_nc`,
 unless that kind is accepted on purpose (`accept={"uncertain"}`), and lists
 the checks that were not configured. Machine checking is required by default;
 missing coverage needs explicit `accept={"unchecked_machine"}`. A
-[declared machine model](machine.md) checks head/table kinematics, convex
+[declared machine model](machine.md) checks head/table kinematics, bodies that
+turn with declared rotary joints, convex
 mesh fixtures, lathe equipment, machine-axis travel, rapid envelopes and
 complete declared indexing routes against actual decoded output. Lathe
 part/stock checks always run:

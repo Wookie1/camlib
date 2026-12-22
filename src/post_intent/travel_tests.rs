@@ -217,6 +217,8 @@ fn machine_model(
                 ..Default::default()
             },
         },
+        kinematics: None,
+        initial_rotary_rad: None,
     };
     let definition = serde_json::json!({"machine":{"frame":WorkFrame::identity(),"work_to_machine":frame,"work_offset":1,"tools":[{"tool":"t1","length_register":1}]}});
     let mut session = Session::new(model, manifest, &definition, &|| false).unwrap();
