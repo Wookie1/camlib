@@ -257,6 +257,45 @@ pub(crate) struct Piece {
     pub slowed: bool,
 }
 
+/// A closed loop's corners as stretches of it from its start, (from, to),
+/// and its length. A corner is a join where the direction changes by at least
+/// `min` (radians; a stretch of no length), or an arc of at most the kerf
+/// path's `offset` in radius that turns by at least it (the arc the offset
+/// puts round a drawn outside corner). Joins inside a corner loop
+/// (`in_loop`) are none.
+pub(crate) fn corner_spans(
+    strokes: &[Stroke],
+    in_loop: &[bool],
+    min: f64,
+    offset: f64,
+    guard: f64,
+) -> (Vec<(f64, f64)>, f64) {
+    let n = strokes.len();
+    let mut begins = Vec::with_capacity(n);
+    let mut period = 0.;
+    for s in strokes {
+        begins.push(period);
+        period += crate::profiles::stroke_length(s);
+    }
+    let mut corners: Vec<(f64, f64)> = vec![];
+    for (k, s) in strokes.iter().enumerate() {
+        let before = (k + n - 1) % n;
+        if !(in_loop[k] && in_loop[before]) {
+            let (i, o) = (strokes[before].tangent(true), s.tangent(false));
+            if cross(i, o).atan2(dot(i, o)).abs() >= min {
+                corners.push((begins[k], begins[k]));
+            }
+        }
+        if !in_loop[k]
+            && radius(s).is_some_and(|r| r <= offset + guard)
+            && s.arc.is_some_and(|(_, w)| w.abs() >= min)
+        {
+            corners.push((begins[k], begins[k] + crate::profiles::stroke_length(s)));
+        }
+    }
+    (corners, period)
+}
+
 /// A loop's cut moves, in order, split where the feed changes, and the
 /// number of slowed stretches.
 ///
@@ -278,30 +317,7 @@ pub(crate) fn slow_down(
     tolerance: f64,
 ) -> Result<(Vec<Piece>, usize), String> {
     let min = slow.min_angle_deg.to_radians() - 1e-12;
-    let n = strokes.len();
-    let mut begins = Vec::with_capacity(n);
-    let mut period = 0.;
-    for s in strokes {
-        begins.push(period);
-        period += crate::profiles::stroke_length(s);
-    }
-    // Corners as stretches of the loop, from its start.
-    let mut corners: Vec<(f64, f64)> = vec![];
-    for (k, s) in strokes.iter().enumerate() {
-        let before = (k + n - 1) % n;
-        if !(in_loop[k] && in_loop[before]) {
-            let (i, o) = (strokes[before].tangent(true), s.tangent(false));
-            if cross(i, o).atan2(dot(i, o)).abs() >= min {
-                corners.push((begins[k], begins[k]));
-            }
-        }
-        if !in_loop[k]
-            && radius(s).is_some_and(|r| r <= offset + guard)
-            && s.arc.is_some_and(|(_, w)| w.abs() >= min)
-        {
-            corners.push((begins[k], begins[k] + crate::profiles::stroke_length(s)));
-        }
-    }
+    let (corners, period) = corner_spans(strokes, in_loop, min, offset, guard);
     // Widened by the distance, cut at the loop's start, merged.
     let mut spans: Vec<(f64, f64)> = vec![];
     if corners

@@ -863,6 +863,17 @@ pub enum Event {
     Beam {
         power_percent: f64,
     },
+    /// The beam's power from the start of the next move on, without the
+    /// machine stopping: a laser's ramp at a corner, or 0, dark, over the
+    /// webs of a fly-cut sweep. The next event is that move, and it is fed.
+    /// From the beam off only 0 is taken: the beam is then armed dark, to
+    /// come on at a move, where `Beam` fires it at rest. `Beam {
+    /// power_percent: 0 }` turns it off. Only fed traverses run dark, and no
+    /// traverse with the beam on. A post writes it only where its controller
+    /// documents a power change that moves on (`beam_power_moving`).
+    BeamPower {
+        power_percent: f64,
+    },
     /// Torch height control (THC) on or off, while the beam is on.
     HeightControl {
         on: bool,
@@ -1236,6 +1247,11 @@ pub struct ProgramValidator {
     beam_on: bool,
     /// The beam is on in the marking process (`Event::BeamMark`).
     beam_marking: bool,
+    /// The power the last `Event::BeamPower` set (none: the beam was fired
+    /// or turned off by another event since), and whether the move that
+    /// takes it up is still to come.
+    beam_level: Option<f64>,
+    beam_change: bool,
     height_control: bool,
     /// Probe tools, and every tool's cutter radius (a probe's ball).
     probes: HashSet<String>,
@@ -1309,6 +1325,8 @@ impl ProgramValidator {
                 .collect(),
             beam_on: false,
             beam_marking: false,
+            beam_level: None,
+            beam_change: false,
             height_control: false,
             probes: program
                 .tools
@@ -1367,6 +1385,8 @@ impl ProgramValidator {
         let mut oriented = self.oriented;
         let mut beam_on = self.beam_on;
         let mut beam_marking = self.beam_marking;
+        let mut beam_level = self.beam_level;
+        let mut beam_change = self.beam_change;
         let mut height_control = self.height_control;
         let mut css = self.css;
         let mut feed_rev = self.feed_rev;
@@ -1410,6 +1430,11 @@ impl ProgramValidator {
             {
                 return Err(error(
                     "only oriented-spindle shifts until the spindle restarts after an oriented stop",
+                ));
+            }
+            if beam_change && !matches!(event, Event::Motion { .. }) {
+                return Err(error(
+                    "a beam power change takes effect at the start of a move: the next event must be that move",
                 ));
             }
             let mut in_probe = false;
@@ -1612,6 +1637,36 @@ impl ProgramValidator {
                     }
                     beam_on = *power_percent > 0.;
                     beam_marking = false;
+                    beam_level = None;
+                }
+                Event::BeamPower { power_percent } => {
+                    // A percentage, as for `Beam`.
+                    if !power_percent.is_finite() || !(0. ..=100.).contains(power_percent) {
+                        return Err(error("beam power must be 0..100 percent"));
+                    }
+                    if !beam_tool(&active_tool) {
+                        return Err(error(
+                            "the beam needs an active beam tool (torch or laser head)",
+                        ));
+                    }
+                    if beam_marking {
+                        return Err(error(
+                            "the beam is on in the marking process: its power changes only between marks",
+                        ));
+                    }
+                    if !beam_on && *power_percent != 0. {
+                        return Err(error(
+                            "a power change on the move needs the beam fired first (Beam), or armed dark (a change to 0)",
+                        ));
+                    }
+                    if height_control && *power_percent == 0. {
+                        return Err(error(
+                            "turn torch height control off before the beam goes dark",
+                        ));
+                    }
+                    beam_on = true;
+                    beam_level = Some(*power_percent);
+                    beam_change = true;
                 }
                 Event::BeamStart { power_percent } => {
                     // A percentage, as for `Beam`.
@@ -1632,6 +1687,7 @@ impl ProgramValidator {
                     }
                     beam_on = true;
                     beam_marking = false;
+                    beam_level = None;
                 }
                 Event::BeamMark {
                     power_percent,
@@ -1663,6 +1719,7 @@ impl ProgramValidator {
                     }
                     beam_on = true;
                     beam_marking = true;
+                    beam_level = None;
                 }
                 Event::HeightControl { on } => {
                     if *on && !beam_on {
@@ -2045,6 +2102,24 @@ impl ProgramValidator {
                     // Numeric safety here; the machine's maximum feed below,
                     // where what makes up the feed can be named.
                     m.validate_feed(None).map_err(|e| m_error(&e))?;
+                    if beam_change && m.feed_mm_min.is_none() {
+                        return Err(m_error(
+                            "the move a beam power change belongs to must be fed: a rapid runs at the machine's own speed",
+                        ));
+                    }
+                    beam_change = false;
+                    if let Some(level) = beam_level {
+                        if m.kind.is_rapid() && level > 0. {
+                            return Err(m_error(
+                                "a traverse with the beam on: change its power to 0 first",
+                            ));
+                        }
+                        if !m.kind.is_rapid() && level == 0. {
+                            return Err(m_error(
+                                "a cutting motion with the beam dark: change its power first",
+                            ));
+                        }
+                    }
                     if m.kind == MoveKind::Shift {
                         // On the ray from the oriented stop away from the edge.
                         let Some((stop, edge)) = oriented else {
@@ -2265,6 +2340,8 @@ impl ProgramValidator {
         self.oriented = oriented;
         self.beam_on = beam_on;
         self.beam_marking = beam_marking;
+        self.beam_level = beam_level;
+        self.beam_change = beam_change;
         self.height_control = height_control;
         self.css = css;
         self.feed_rev = feed_rev;

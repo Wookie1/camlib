@@ -1191,6 +1191,7 @@ impl Session {
             Event::Beam { .. }
             | Event::BeamStart { .. }
             | Event::BeamMark { .. }
+            | Event::BeamPower { .. }
             | Event::HeightControl { .. } => {
                 return Err(
                     "machine crash model covers milling and turning, not thermal machinery".into(),

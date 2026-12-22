@@ -197,6 +197,9 @@ pub struct Decoder {
     /// source's attribution, as a fed move's kind is; its power is the
     /// word's.
     pub marking_source: bool,
+    /// `beam_power_moving = "analog_output"`: the power the output was last
+    /// set to with the beam off (`M68`), for the beam word that follows.
+    beam_output: Option<f64>,
     /// Probing: the program's probe tools, every tool's cutter radius (a
     /// probe's stylus ball) and the O-word labels already used.
     probes: BTreeSet<String>,
@@ -300,6 +303,7 @@ impl Decoder {
             beams: beam_tools,
             beam_marking: None,
             marking_source: false,
+            beam_output: None,
             probes: BTreeSet::new(),
             tool_radii: BTreeMap::new(),
             probe_labels: BTreeSet::new(),
@@ -448,6 +452,7 @@ impl Decoder {
             && !self.machine.dialect.x_diameter
             && self.feed_rev.is_none()
             && self.regroup.is_none()
+            && !self.power_in_block(line)
         {
             // NativeGCodeDecoder: single motion blocks through the compiled
             // motion grammar; everything else through the full reader.
@@ -484,6 +489,57 @@ impl Decoder {
             }
         }
         self.read_full(line, context)
+    }
+
+    /// Whether a block may carry a move and the beam power that belongs to
+    /// it (`beam_power_moving = "speed_word"`), which only the full reader
+    /// reads.
+    fn power_in_block(&self, line: &str) -> bool {
+        let d = &self.machine.dialect;
+        d.beam_power_moving.as_deref() == Some("speed_word")
+            && line
+                .split(';')
+                .next()
+                .is_some_and(|b| b.to_ascii_uppercase().contains(d.speed_word.as_str()))
+    }
+
+    /// The beam tool is active and its beam fired (or armed).
+    fn beam_fired(&self) -> bool {
+        self.rpm != 0.
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|t| self.beams.contains(&t.tool))
+    }
+
+    /// The power word of a fed move's block (`GCodeDecoder._moving_power`),
+    /// taken out of its values.
+    fn moving_power(
+        &self,
+        effect: &str,
+        values: &mut Vec<(char, f64)>,
+    ) -> Result<Option<Event>, String> {
+        let d = &self.machine.dialect;
+        let Some(at) = values
+            .iter()
+            .position(|(w, _)| w.to_string() == d.speed_word)
+            .filter(|_| d.beam_power_moving.as_deref() == Some("speed_word"))
+        else {
+            return Ok(None);
+        };
+        let s_max = d.beam_s_max.ok_or("NC beam without a declared beam_s_max")?;
+        if effect == "rapid" || !self.beam_fired() {
+            return Err(
+                "NC beam power in a move needs a fed move with the beam fired or armed".into(),
+            );
+        }
+        let (_, s) = values.remove(at);
+        if !(0. ..=s_max).contains(&s) {
+            return Err("NC beam power S outside 0..beam_s_max".into());
+        }
+        Ok(Some(Event::BeamPower {
+            power_percent: s / s_max * 100.,
+        }))
     }
 
     /// `GCodeDecoder.read_line`.
@@ -595,10 +651,11 @@ impl Decoder {
                 );
             }
             let effect = named[0].to_string();
-            return Ok(self
-                .motion(&effect, &values, context)?
-                .into_iter()
-                .collect());
+            let mut values = values.clone();
+            // The power belongs to the move: it takes effect at its start.
+            let power = self.moving_power(&effect, &mut values)?;
+            let motion = self.motion(&effect, &values, context)?;
+            return Ok(power.into_iter().chain(motion).collect());
         }
         let radius = ["radius_left", "radius_right", "radius_off"];
         if d.compensation_with_move
@@ -819,17 +876,39 @@ impl Decoder {
                     };
                     if name == "spindle_off" {
                         self.rpm = 0.;
+                        self.beam_output = None;
                         output.push(Event::Beam { power_percent: 0. });
                     } else {
                         if name != d.beam_effect || self.tool_pending {
                             return Err("NC beam word differs from the declared beam_effect".into());
                         }
                         used.insert(letter(&d.speed_word));
-                        let Some(s) = get(&d.speed_word).filter(|s| 0. < *s && *s <= s_max) else {
+                        // Fired at S, or armed dark (S0) on a control that
+                        // changes S on the move, or enabled at full S with
+                        // the power on its analog output.
+                        let moving = d.beam_power_moving.as_deref();
+                        let s = get(&d.speed_word).filter(|s| match moving {
+                            Some("analog_output") => *s == s_max,
+                            Some(_) => (0. ..=s_max).contains(s),
+                            None => 0. < *s && *s <= s_max,
+                        });
+                        let Some(s) = s else {
                             return Err("NC beam power S outside 0..beam_s_max".into());
                         };
-                        self.rpm = s;
-                        let power_percent = s / s_max * 100.;
+                        let power_percent = if moving == Some("analog_output") {
+                            self.beam_output.ok_or(
+                                "NC beam on before its analog output is set (beam_power_immediate)",
+                            )?
+                        } else {
+                            s / s_max * 100.
+                        };
+                        // The spindle words' state: running while the beam is
+                        // armed, dark or not.
+                        self.rpm = if s == 0. { s_max } else { s };
+                        if power_percent == 0. {
+                            output.push(Event::BeamPower { power_percent });
+                            continue;
+                        }
                         let marking = match d.beam_mark.as_deref() {
                             Some("mode") => self.beam_marking.ok_or(
                                 "NC beam on before its process (mark_mode or cut_mode) is selected",
@@ -862,6 +941,38 @@ impl Decoder {
                         );
                     }
                     self.beam_marking = Some(name == "mark_mode");
+                }
+                "beam_power_synchronized" | "beam_power_immediate" => {
+                    let (Some(number), Some(full)) = (d.beam_power_output, d.beam_power_output_max)
+                    else {
+                        return Err("NC beam output without a declared beam_power_output".into());
+                    };
+                    let at_rest = name == "beam_power_immediate";
+                    if self.tool_pending
+                        || at_rest == self.beam_fired()
+                        || !self
+                            .active
+                            .as_ref()
+                            .is_some_and(|t| self.beams.contains(&t.tool))
+                    {
+                        return Err(
+                            "NC beam output: it is set at once only with the beam off, and in step with the motion only with it fired or armed"
+                                .into(),
+                        );
+                    }
+                    used.extend(['E', 'Q']);
+                    if get("E") != Some(f64::from(number)) {
+                        return Err("NC beam output number differs from beam_power_output".into());
+                    }
+                    let Some(q) = get("Q").filter(|q| (0. ..=full).contains(q)) else {
+                        return Err("NC beam output Q outside 0..beam_power_output_max".into());
+                    };
+                    let power_percent = q / full * 100.;
+                    if at_rest {
+                        self.beam_output = Some(power_percent);
+                    } else {
+                        output.push(Event::BeamPower { power_percent });
+                    }
                 }
                 "height_control_on" | "height_control_off" => {
                     if let Some(word) = &d.height_control_word {

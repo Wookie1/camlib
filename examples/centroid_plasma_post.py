@@ -113,6 +113,11 @@ class CentroidPlasmaPost(GCodePost):
         self.emit('M65')
 
     def on_beam(self, event):
+        if event.power_percent not in (0, 100):
+            raise ValueError(
+                f'the cut asks for {event.power_percent:g} % power, and Centroid plasma takes no power from the '
+                'program: the torch cuts at its material setup; plan with power_percent=100'
+            )
         self.emit('M62' if event.power_percent == 0 else 'M61')
         self._spindle_on = event.power_percent != 0
 

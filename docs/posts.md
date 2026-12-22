@@ -225,6 +225,7 @@ Key settings:
 | `feed_per_rev` | Feed per revolution (`FeedPerRev` events): `G95 F<mm/rev>` (Centroid/FANUC lathes `G99`, with `feed_per_minute="G98"` and `cycle_return_initial=None`), back to `G94` at 0. The written F must keep the feed within `feed_tolerance_mm_min` at `max_spindle_rpm`, otherwise the post refuses and names the nearest feed the control writes (e.g. a metric feed in inch output: 0.15 mm is `F0.0059`, 0.14986 mm). A thread lead (`thread_synchronized`) is held the same way at the thread's spindle speed (#469), written at `Machine.thread_lead_decimals` where declared: a lead the word cannot hold is refused, never rounded to another thread (#493) |
 | `beam_s_max`, `beam_effect` | Plasma/laser: S at full power and the spindle code that fires the beam (`spindle_cw` M3, `spindle_ccw` M4); M5 turns it off. None refuses beam tools. Under `spindle_ccw` (GRBL dynamic laser power) the beam is off while the machine stands still, so the default post refuses a dwell with the beam fired (a pierce delay) and the decoder refuses to read one; the GRBL example post writes it at constant power instead |
 | `beam_mark` | How the machine marks with its beam ([`ThermalMark`](operations.md#plasma-and-laser-marking-thermalmark), `BeamMark` events), declared by its owner. `None` (default): a marking program is refused. `"power"`: the beam word at the marking power (a laser; GRBL v1.1 laser mode scales the laser power with S). `"mode"`: the controller has a marking process; its codes are declared with `with_commands(mark_mode="M..", cut_mode="M..")` and written with the beam off before the program's first marking beam, before its first cutting beam, and at every change. camlib knows no such code. See [Beam marking](#beam-marking) |
+| `beam_power_moving`, `beam_power_output`, `beam_power_output_max`, `beam_power_delay_s` | How the control changes the beam's power on the move, without stopping (`BeamPower` events: `ThermalCut`'s `corner_ramp` and `fly_cut`). `None` (default): refused. `"speed_word"`: S in the move's own block (GRBL 1.1 laser mode). `"analog_output"`: an output in step with the motion (LinuxCNC `M67 E- Q-`), its number, its value at full power and its longest delay. See [Beam power on the move](#beam-power-on-the-move) |
 | `height_control_word` | Word after the `height_control_on`/`off` codes (e.g. `P2` for QtPlasmaC `M63 P2`/`M62 P2`) |
 | `probing` | Probing back end: `None` (probing cycles are refused), `"g38"` (LinuxCNC G38.x) or `"inspection_plus"` (Renishaw Inspection Plus macros); see [Probing](#probing) |
 | `probe_fast_feed_mm_min`, `probe_switching` | Inspection Plus: the installed fast feed #119 (at most `Machine.max_feed_mm_min`), and whether each cycle switches the probe on and off (`G65 P9832`/`P9833`) |
@@ -295,6 +296,55 @@ moves are not taken from a source here; post them with `probing="g38"`.
 Premises: the macros installed (some controls embed them behind an M code),
 the probe calibrated with `O9801`-`O9804`, and the macros restoring the modal
 state they change.
+
+## Beam power on the move
+
+`BeamPower(power_percent)` changes the beam's power from the start of the next
+move on, without stopping: the steps of `ThermalCut`'s `corner_ramp`, and the
+switching of its `fly_cut` (0 is dark; from the beam off it arms the beam dark
+for a sweep's run-up). A post writes it only as its controller documents it, so
+the dialect declares the way or the post refuses.
+
+```python
+# GRBL 1.1 laser mode: examples/grbl_post.py declares it for every laser.
+#   M4 S0 / G1 X5 F6000 / G1 X11 F6000 S800 / G1 X17 F6000 S0 ... M5
+GCodeDialect(beam_s_max=1000, beam_power_moving="speed_word").with_commands(exact_stop="G61")
+# LinuxCNC 2.9: the laser's power on motion.analog-out-00, 0 to 10 at full power.
+#   M68 E0 Q0 / M3 S100 / G1 X5 F600 / M67 E0 Q8 / G1 X11 F600 / M67 E0 Q0 / G1 X17 F600 ... M5
+GCodeDialect.linuxcnc(beam_s_max=100, beam_power_moving="analog_output", beam_power_output=0,
+                      beam_power_output_max=10, beam_power_delay_s=0.001)
+```
+
+| Declared | Source | Written and read |
+| --- | --- | --- |
+| `"speed_word"` | "Grbl will move continuously through consecutive motion commands when programmed with a new S spindle speed (laser power). The spindle PWM pin will be updated instantaneously through each motion without stopping"; `S0` turns the laser off "for the duration of that motion and future motions until set greater than zero" (Grbl v1.1 Laser Mode, gnea/grbl `doc/markdown/laser_mode.md`, *Laser Mode Operation*) | S in the block of the move, only where it changes. Never alone: gcode.c (step 4) empties the planner for an S without a move, so the machine would stop; the decoder refuses such a block |
+| `"analog_output"` | `M67`: "The actual change of the specified outputs will happen at the beginning of the next motion command"; `M68` acts at once and "will break blending" (LinuxCNC 2.9 M-code reference). The S word cannot do it: the task waits for the motion before it (emctaskmain.cc `emcTaskCheckPreconditions`) | `M67 E Q` before the move; `M68 E Q` and `M3 S<beam_s_max>` to fire at rest. The power is the output's and S only enables the beam, so `M5` must switch the laser off in the machine's HAL |
+
+Premises and limits:
+
+- The path mode must carry on through points on one line. LinuxCNC's `G61`
+  does ("If two sequential moves are exactly co-linear movement will not
+  stop"), its `G61.1` stops at every block (G-code reference), so a machine that
+  declares `beam_power_moving` with `G61.1` is refused; `GCodeDialect.linuxcnc`
+  writes `G61` with `"analog_output"`. GRBL's junction speed on a straight line
+  has no limit (planner.c). The dark stretches of a sweep are `G1` moves at the
+  sweep's feed on both: a `G0` has another speed, and LinuxCNC does not blend
+  one with a feed move (tp.c `handleModeChange`).
+- `beam_power_delay_s` is the longest time between the start of a move and its
+  power. LinuxCNC sets it in the servo cycle in which the move takes over (tp.c
+  `tpHandleSplitCycle`): one `SERVO_PERIOD` (1 ms by default). A beam switched on
+  or off is then that time times the feed away from its point, and the posted
+  program is refused where that is more than `Machine.tolerance_mm`, with the
+  feed that fits: 600 mm/min at 0.01 mm and 1 ms. A power changed between two
+  values that both burn is a step of a ramp and has no such edge. GRBL prepares
+  each block's power from its first step and documents no delay.
+- GRBL: `$32=1`, `$30` equal to `beam_s_max` and `$31=0` (a higher `$31` raises
+  every lower S to it).
+- The decoded power is held to the planned one within 0.5 % of full power, or a
+  twentieth of a power under 10 %; dark must read as dark. A change that is not
+  written in its own move's block, or not followed by a fed move, is refused.
+- `schedule_post_feeds` is refused with it: it would change the feed the power
+  was planned with.
 
 ## Beam marking
 
@@ -503,7 +553,7 @@ class MyShopPost(GCodePost):
 Hooks: `on_begin(program)`, `on_work_offset`, `on_tool_change`,
 `on_spindle`, `on_coolant`, `on_stop`, `on_dwell`, `on_motion(motion)`,
 `on_cycle`, `on_cutter_compensation`, `on_spindle_orient`, `on_beam`,
-`on_beam_mark`, `on_height_control`, `on_surface_speed`, `on_feed_per_rev`, `on_finish()`. The default `on_dwell` writes the dialect's `dwell` code (G4)
+`on_beam_mark`, `on_beam_power`, `on_height_control`, `on_surface_speed`, `on_feed_per_rev`, `on_finish()`. The default `on_dwell` writes the dialect's `dwell` code (G4)
 with the time in seconds in `dwell_word` (P), rounded up to
 `dwell_resolution_s` and checked against `dwell_max_s`. `dwell_max_s` has no
 default (`None`): when unset, `on_dwell` and canned-cycle dwells refuse by
@@ -588,8 +638,8 @@ them against your machine before use:
 
 | File | Controller | Notes |
 | --- | --- | --- |
-| `GCodeDialect.linuxcnc()` | LinuxCNC 2.9 | `GCodeDialect.linuxcnc(beam_s_max=...)` writes a beam as `M3 S`/`M5`; `probing="g38"` writes probing cycles |
-| `grbl_post.py` | GRBL 1.1h | Lines only (arcs as checked segments), one preloaded tool, checked with GRBL's own binary32 arithmetic; vertical moves are written with Z only. `define_machine(..., beam_s_max=1000)` (= `$30`) writes a laser as `M4 S` (laser mode `$32=1`); with `beam_mark="power"` it also marks, as `M4 S<marking power>`. A pierce delay is written with the beam on: `G1 M3` (with `F` at the declared maximum feed until the program has stated a feed; no move is made at it), `G4 P<s>`, `M4`, since under M4 the laser is off while the machine stands still and is on only in G1/G2/G3 (Grbl v1.1 Laser Mode); the decoder checks the beam is on at every dwell. `grbl_linear.py` is a complete example |
+| `GCodeDialect.linuxcnc()` | LinuxCNC 2.9 | `GCodeDialect.linuxcnc(beam_s_max=...)` writes a beam as `M3 S`/`M5`, and with `beam_power_moving="analog_output"` its power on an output that changes on the move (`M67`/`M68`); `probing="g38"` writes probing cycles |
+| `grbl_post.py` | GRBL 1.1h | Lines only (arcs as checked segments), one preloaded tool, checked with GRBL's own binary32 arithmetic; vertical moves are written with Z only. `define_machine(..., beam_s_max=1000)` (= `$30`) writes a laser as `M4 S` (laser mode `$32=1`), a power change on the move as S in that move's block; with `beam_mark="power"` it also marks, as `M4 S<marking power>`. A pierce delay is written with the beam on: `G1 M3` (with `F` at the declared maximum feed until the program has stated a feed; no move is made at it), `G4 P<s>`, `M4`, since under M4 the laser is off while the machine stands still and is on only in G1/G2/G3 (Grbl v1.1 Laser Mode); the decoder checks the beam is on at every dwell. `grbl_linear.py` is a complete example |
 | `carvera_post.py` | Makera Carvera (metric milling) | Python and Rust named pair; [setup and retract premises](carvera-post.md) |
 | `haas_ngc_post.py` | Haas NGC (2020 manual) | [setup notes](haas-ngc-post.md) |
 | `fanuc_0imb_post.py` | FANUC 0i-MB | [setup notes](fanuc-0imb-post.md); `inspection_plus_fast_feed_mm_min=` posts probing as Renishaw Inspection Plus macros |

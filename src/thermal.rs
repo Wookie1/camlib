@@ -30,8 +30,11 @@ mod bridges;
 mod common_line;
 mod control;
 mod corners;
+pub(crate) mod features;
+mod fly;
 mod lead_placement;
 mod leads;
+mod ramp;
 pub(crate) mod reach;
 mod sheet;
 mod skeleton;
@@ -39,7 +42,10 @@ mod tip_up;
 pub use bridges::{BridgeReport, Bridges};
 pub use common_line::{CommonLine, CommonLineReport};
 pub use corners::{CornerLoops, CornerSlowdown, loop_reach_mm};
+pub use features::{CutFeature, HeadLimits, LoopRef};
+pub use fly::{FlyCut, FlyCutReport};
 pub use lead_placement::{LeadPlacement, LeadPreference};
+pub use ramp::{CornerRamp, RampPower};
 pub use skeleton::SkeletonCutUp;
 pub use tip_up::AvoidCutParts;
 
@@ -237,6 +243,23 @@ pub struct ThermalCutOperation {
     /// set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<CropCut>,
+    /// What the head is run at, as its owner declares it. Every power and
+    /// feed of the cut is held to it where it is given; `features`,
+    /// `corner_ramp` and `fly_cut` need it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_limits: Option<Box<HeadLimits>>,
+    /// Loops cut at a power and feed of their own (see
+    /// `thermal/features.rs`). None unless given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<CutFeature>,
+    /// Feed and power falling towards corners in declared steps (see
+    /// `thermal/ramp.rs`). Off unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_ramp: Option<Box<CornerRamp>>,
+    /// Straight-edged holes cut in sweeps, the beam switched on the move
+    /// (see `thermal/fly.rs`). Off unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fly_cut: Option<Box<FlyCut>>,
     /// "wear": the same beam-center path posted with G41/G42 so the operator
     /// can trim the kerf at the controller (turned on over the straight
     /// lead-in, off over the straight lead-out).
@@ -339,6 +362,16 @@ pub struct ThermalCutReport {
     /// Stretches cut at the reduced feed (`corner_slowdown`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corner_slowdowns: Option<usize>,
+    /// Loops cut at a power and feed of their own (`features`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_loops: Option<usize>,
+    /// Corners the feed and power are ramped at (`corner_ramp`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corner_ramps: Option<usize>,
+    /// The holes cut in sweeps (`fly_cut`): they are among `loops` and
+    /// `order`, and none is one of `pierces`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fly_cut: Option<FlyCutReport>,
     /// Loops started in open material instead of pierced (`edge_starts`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_starts: Option<usize>,
@@ -897,6 +930,20 @@ impl ThermalCutPlan {
             lead.validate(which)
                 .map_err(|e| format!("thermal cut {}: {e}", op.id))?;
         }
+        let named = |e: String| format!("thermal cut {}: {e}", op.id);
+        let head = op.head_limits.as_deref();
+        if let Some(h) = head {
+            h.validate().map_err(named)?;
+            h.power("power_percent:", op.power_percent).map_err(named)?;
+            h.feed("feed_mm_min:", op.feed_mm_min).map_err(named)?;
+            if let Some(s) = &op.small_holes {
+                h.feed(
+                    "small_holes: the reduced",
+                    op.feed_mm_min * s.feed_percent / 100.,
+                )
+                .map_err(named)?;
+            }
+        }
         let z_cut = top + op.cut_height_mm;
         let (z_pierce, z_travel) = if program {
             (top + pierce_h, top + travel_h)
@@ -928,6 +975,21 @@ impl ThermalCutPlan {
         }
         let offset = kerf / 2. + error + margin;
         let definition = source.definition().clone();
+        let hole_counts: Vec<usize> = definition
+            .components
+            .iter()
+            .map(|c| c.holes.len())
+            .collect();
+        let settings = features::Settings::new(
+            features::Setting {
+                power_percent: op.power_percent,
+                feed_mm_min: op.feed_mm_min,
+            },
+            &op.features,
+            &hole_counts,
+            head,
+        )
+        .map_err(named)?;
         // Common lines: parts whose kerf paths coincide are offset one by
         // one (the offset of the whole region cannot represent paths that
         // touch). Without any, the region is offset as a whole as always.
@@ -1259,6 +1321,50 @@ impl ThermalCutPlan {
                 ));
             }
         }
+        if let Some(c) = &op.corner_slowdown
+            && let Some(h) = head
+        {
+            for (whose, s) in settings.all() {
+                h.feed(
+                    &format!("corner_slowdown: the reduced feed of {whose}:"),
+                    s.feed_mm_min * c.feed_percent / 100.,
+                )
+                .map_err(named)?;
+            }
+        }
+        if !op.features.is_empty() && op.common_line.is_some() {
+            return Err(named("features are not planned together with common_line (a shared cut belongs to two parts); use one of them".into()));
+        }
+        if let Some(ramp) = op.corner_ramp.as_deref() {
+            let h = features::required(head, "corner_ramp").map_err(named)?;
+            ramp.validate(guard).map_err(named)?;
+            for (whose, s) in settings.all() {
+                let (feed, power) = ramp.at(0, s.feed_mm_min, s.power_percent);
+                let what = format!("corner_ramp: at a corner of {whose}:");
+                h.feed(&what, feed).map_err(named)?;
+                h.power(&what, power).map_err(named)?;
+            }
+            let other = if op.corner_slowdown.is_some() {
+                Some("corner_slowdown (it ramps the feed itself)")
+            } else if op.common_line.is_some() {
+                Some("common_line")
+            } else if op.compensation != Compensation::Computer {
+                Some(
+                    "wear or control compensation (a power change is not written inside a compensated stretch)",
+                )
+            } else if op.height_control {
+                Some(
+                    "height_control (a plasma torch's corners are slowed with corner_slowdown, which holds height control off)",
+                )
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                return Err(named(format!(
+                    "corner_ramp is not planned together with {other}; use one of them"
+                )));
+            }
+        }
         if let Some(b) = &op.bridges {
             b.validate()
                 .map_err(|e| format!("thermal cut {}: {e}", op.id))?;
@@ -1514,23 +1620,207 @@ impl ThermalCutPlan {
         let mut rerouted = 0;
         let mut leads_moved = 0;
         let (mut corner_loops, mut corner_slowdowns) = (0, 0);
+        let (mut feature_loops, mut corner_ramps) = (0usize, 0usize);
+        // The straight kerfs cut so far (centre lines), which a later loop
+        // may start over (`edge_starts`).
+        let mut cut_kerfs: Vec<([f64; 2], [f64; 2])> = vec![];
         let lead_rules = op
             .lead_placement
             .as_ref()
             .map(|placement| lead_placement::Prepared::new(placement, offset, guard))
             .transpose()
             .map_err(|e| format!("thermal cut {}: {e}", op.id))?;
+        // The power and feed of a loop: its own where a feature names it. A
+        // bridged group is one loop, so its parts' outlines have one.
+        let setting_of = |lp: &Loop| -> Result<features::Setting, String> {
+            let setting = settings.of(lp.part, lp.hole);
+            if lp.hole.is_none()
+                && let Some(other) = members_of(lp.part)
+                    .into_iter()
+                    .find(|p| settings.of(*p, None) != setting)
+            {
+                return Err(named(format!(
+                    "the outlines of parts {} and {other} are joined by a bridge and cut as one loop, but features give them different power or feed: name every outline of the group in one feature",
+                    lp.part
+                )));
+            }
+            Ok(setting)
+        };
+        // Fly cutting: the holes cut in sweeps, before every other loop, so
+        // no part has been cut free under the head.
+        let mut fly_report: Option<FlyCutReport> = None;
+        if let Some(fly) = op.fly_cut.as_deref() {
+            features::required(head, "fly_cut").map_err(named)?;
+            fly.validate().map_err(named)?;
+            let other = if op.common_line.is_some() {
+                Some("common_line")
+            } else if op.compensation != Compensation::Computer {
+                Some("wear or control compensation (it is not switched on and off on the move)")
+            } else if op.height_control {
+                Some(
+                    "height_control (it needs an arc that burns without a break: fly cutting is for lasers)",
+                )
+            } else if op.avoid_cut_parts.is_some() {
+                Some(
+                    "avoid_cut_parts (the last sweeps run over holes whose slugs are already cut free)",
+                )
+            } else if op.micro_joints.is_some_and(|j| j.holes) {
+                Some("micro_joints on holes")
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                return Err(named(format!(
+                    "fly_cut is not planned together with {other}; use one of them"
+                )));
+            }
+            let mut chosen: Vec<usize> = vec![];
+            match &fly.holes {
+                None => {
+                    chosen.extend((0..loops.len()).filter(|&l| loops[l].hole.is_some()));
+                    if chosen.is_empty() {
+                        return Err(named(
+                            "fly_cut: the parts have no holes to cut in sweeps".into(),
+                        ));
+                    }
+                }
+                Some(holes) => {
+                    for &[part, hole] in holes {
+                        let l = loops
+                            .iter()
+                            .position(|lp| lp.part == part && lp.hole == Some(hole))
+                            .ok_or_else(|| {
+                                named(format!(
+                                    "fly_cut: holes names part {part} hole {hole}, which the parts do not have"
+                                ))
+                            })?;
+                        if chosen.contains(&l) {
+                            return Err(named(format!(
+                                "fly_cut: holes names part {part} hole {hole} twice"
+                            )));
+                        }
+                        chosen.push(l);
+                    }
+                }
+            }
+            let mut edges: Vec<fly::Edge> = vec![];
+            // Per edge, the hole it belongs to (an index of `chosen`).
+            let mut owner: Vec<usize> = vec![];
+            for (c, &l) in chosen.iter().enumerate() {
+                let lp = &loops[l];
+                let refuse = |why: String| {
+                    named(format!(
+                        "fly_cut: {}: {why}; leave it out of fly_cut (holes=((part, hole), ...) names the ones to cut in sweeps), and it is cut as usual",
+                        loop_name(lp)
+                    ))
+                };
+                if let Some(s) = lp.strokes.iter().find(|s| s.arc.is_some()) {
+                    return Err(refuse(format!(
+                        "its kerf path is curved near ({:.3}, {:.3}), and a sweep is a straight line: only holes with straight edges and corners that point out of the hole can be cut so",
+                        s.a[0], s.a[1]
+                    )));
+                }
+                if let Some(s) = lp
+                    .strokes
+                    .iter()
+                    .find(|s| crate::profiles::stroke_length(s) <= 8. * guard)
+                {
+                    return Err(refuse(format!(
+                        "its edge near ({:.3}, {:.3}) is too short to switch the beam over",
+                        s.a[0], s.a[1]
+                    )));
+                }
+                if let Some(rules) = &lead_rules
+                    && let Some(s) = lp.strokes.iter().find(|s| rules.kept_off(s.a))
+                {
+                    return Err(refuse(format!(
+                        "the beam would come on at its corner near ({:.3}, {:.3}), on an edge kept free of starts (lead_placement.keep_off)",
+                        s.a[0], s.a[1]
+                    )));
+                }
+                // A part in the hole is cut before the hole, so before every
+                // sweep: there is no such order.
+                let before: usize = hole_counts[..lp.part].iter().sum();
+                let region = &holes[before + lp.hole.unwrap_or(0)].1;
+                for (inner, component) in definition.components.iter().enumerate() {
+                    let v = component.outer.vertices[0];
+                    if inner != lp.part
+                        && region
+                            .query([v[0], v[1]])?
+                            .signed_clearance_mm
+                            .unwrap_or(-1.)
+                            > 0.
+                    {
+                        return Err(refuse(format!(
+                            "part {inner} lies in it and must be cut first, but the sweeps come before every part"
+                        )));
+                    }
+                }
+                let setting = setting_of(lp)?;
+                feature_loops += usize::from(settings.declared(lp.part, lp.hole).is_some());
+                for s in &lp.strokes {
+                    owner.push(c);
+                    edges.push(fly::Edge {
+                        a: s.a,
+                        b: s.b,
+                        setting,
+                    });
+                }
+            }
+            let sweeps = fly::plan(&edges, fly, [pos[0], pos[1]], guard, cancel)?;
+            let mut flown = vec![];
+            let mut left = vec![0usize; chosen.len()];
+            for &c in &owner {
+                left[c] += 1;
+            }
+            let mut completed = vec![];
+            for sweep in &sweeps {
+                for &(a, b) in &sweep.cuts {
+                    probe(
+                        &kerf_probe,
+                        line(at_z(a, z_check), at_z(b, z_check)),
+                        "kerf path",
+                    )
+                    .map_err(|e| named(format!("fly_cut: {e}")))?;
+                    cut_kerfs.push((a, b));
+                }
+                flown.extend(fly::steps(
+                    sweep,
+                    z_cut,
+                    program.then_some(z_travel),
+                    &mut pos,
+                ));
+                for &edge in &sweep.edges {
+                    let c = owner[edge];
+                    left[c] -= 1;
+                    if left[c] == 0 {
+                        completed.push(chosen[c]);
+                    }
+                }
+            }
+            let read = fly::check(&flown, &edges, fly.acceleration_mm_s2, guard).map_err(named)?;
+            cut_length += read.cut_length_mm;
+            fly_report = Some(FlyCutReport {
+                holes: chosen.len(),
+                ..read
+            });
+            steps.extend(flown);
+            for l in completed {
+                report_order.push((loops[l].part, loops[l].hole));
+                steps.push_back(Step::Done);
+                freed_by_loop.push(None);
+            }
+            order.retain(|l| !chosen.contains(l));
+        }
         // What each pierce cuts, for the refusals of the kerf checks.
         let mut pierced = vec![];
         // Chain cutting: the beam was left on at the end of the last outline,
         // for a link to this one.
         let mut pending_link = false;
         let (mut chain_links, mut chain_length) = (0usize, 0.);
-        // Edge starts: how many, and the straight kerfs cut so far (centre
-        // lines), which a later loop may start over.
+        // Edge starts: how many.
         let mut edge_starts = 0usize;
         let mut stopped_short = vec![];
-        let mut cut_kerfs: Vec<([f64; 2], [f64; 2])> = vec![];
         for (index, &l) in order.iter().enumerate() {
             if l >= loops.len() {
                 let [a, b] = common.cut(l - loops.len()).parts;
@@ -1584,10 +1874,16 @@ impl ThermalCutPlan {
                     lp.length / PI + kerf <= s.max_diameter_mm.unwrap_or(1.5 * thickness)
                 });
             small += usize::from(is_small);
-            let feed = if is_small {
+            // A loop named in `features` is cut at exactly what is declared
+            // for it, small or not.
+            let setting = setting_of(lp)?;
+            let declared_setting = settings.declared(lp.part, lp.hole).is_some();
+            feature_loops += usize::from(declared_setting);
+            let power = setting.power_percent;
+            let feed = if is_small && !declared_setting {
                 op.feed_mm_min * op.small_holes.unwrap().feed_percent / 100.
             } else {
-                op.feed_mm_min
+                setting.feed_mm_min
             };
             let thc =
                 op.height_control && !(is_small && op.small_holes.unwrap().height_control_off);
@@ -2221,12 +2517,13 @@ impl ThermalCutPlan {
                         )
                         .is_ok());
                 if linked {
+                    // Both outlines have one setting (`pending_link`).
                     push_move(
                         &mut steps,
                         at_z(pierce, z_cut),
                         &mut pos,
                         MoveKind::Lead,
-                        Some(op.feed_mm_min),
+                        Some(setting.feed_mm_min),
                     );
                     chain_links += 1;
                     chain_length += length;
@@ -2360,6 +2657,8 @@ impl ThermalCutPlan {
             // cut at the corner feed.
             const LOOP: u8 = 1;
             const SLOW: u8 = 2;
+            // Above them: the step of a corner ramp plus one (0: none).
+            const RAMP: u32 = 2;
             let mut tags: Vec<u8> = vec![];
             if lin.length_mm > 0. {
                 cuts.push((line(at_z(pierce, z_cut), at_z(a, z_cut)), MoveKind::Lead));
@@ -2508,6 +2807,32 @@ impl ThermalCutPlan {
                 for piece in pieces {
                     cuts.push((piece.curve, MoveKind::Cut));
                     tags.push(old[piece.source] | if piece.slowed { SLOW } else { 0 });
+                }
+                cut_moves = cuts.len();
+            }
+            // Corner ramps: the loop's cut moves split at every step. A
+            // small hole is cut at its own reduced feed.
+            if let Some(ramp) = op.corner_ramp.as_deref().filter(|_| !is_small) {
+                let curves: Vec<Curve> = cuts[lead_in_moves..]
+                    .iter()
+                    .map(|(c, _)| c.clone())
+                    .collect();
+                let (pieces, count) = ramp::pieces(
+                    &curves,
+                    &strokes,
+                    &in_loop,
+                    ramp,
+                    offset,
+                    guard,
+                    op.tolerance_mm,
+                )?;
+                corner_ramps += count;
+                let old = tags.split_off(lead_in_moves);
+                cuts.truncate(lead_in_moves);
+                for piece in pieces {
+                    cuts.push((piece.curve, MoveKind::Cut));
+                    let step = piece.step.map_or(0, |k| k as u8 + 1);
+                    tags.push(old[piece.source] | (step << RAMP));
                 }
                 cut_moves = cuts.len();
             }
@@ -2807,7 +3132,7 @@ impl ThermalCutPlan {
                         && let Curve::Line { start: s2, end: e2 } = &curve
                         && let Some(&last_tag) = joined_tags.last()
                         && (last_tag | tag) & LOOP != 0
-                        && (last_tag ^ tag) & SLOW == 0
+                        && (last_tag ^ tag) & !LOOP == 0
                         && end == s2
                     {
                         let (u, v) = (
@@ -2842,6 +3167,14 @@ impl ThermalCutPlan {
             let corner_feed = op
                 .corner_slowdown
                 .map_or(feed, |slow| feed * slow.feed_percent / 100.);
+            // A move's feed and power: the loop's, or its step's of a ramp.
+            let values = |tag: u8| match (tag >> RAMP, op.corner_ramp.as_deref()) {
+                (0, _) | (_, None) => (feed, power),
+                (step, Some(ramp)) => ramp.at(u32::from(step) - 1, feed, power),
+            };
+            // The beam's power, as the events so far leave it: it was fired
+            // at the loop's.
+            let mut fired = power;
             // Whether height control is on, as the events so far leave it.
             let mut thc_on = false;
             for (k, (curve, kind)) in cuts.into_iter().enumerate() {
@@ -2855,8 +3188,10 @@ impl ThermalCutPlan {
                     steps.push_back(Step::Event(Event::Beam { power_percent: 0. }));
                     pos = curve.end();
                     steps.push_back(Step::Move(curve, MoveKind::Rapid, None));
+                    // Fired again at the next move's power.
+                    fired = values(tags.get(k + 1).copied().unwrap_or(0)).1;
                     steps.push_back(Step::Event(Event::Beam {
-                        power_percent: power,
+                        power_percent: fired,
                     }));
                     if op.pierce_delay_s > 0. {
                         steps.push_back(Step::Event(Event::Dwell {
@@ -2950,11 +3285,18 @@ impl ThermalCutPlan {
                 if let Curve::Line { start, end } = &curve {
                     cut_kerfs.push(([start[0], start[1]], [end[0], end[1]]));
                 }
+                let (own_feed, own_power) = values(tags.get(k).copied().unwrap_or(0));
+                if own_power != fired {
+                    steps.push_back(Step::Event(Event::BeamPower {
+                        power_percent: own_power,
+                    }));
+                    fired = own_power;
+                }
                 pos = curve.end();
                 steps.push_back(Step::Move(
                     curve,
                     kind,
-                    Some(if slowed { corner_feed } else { feed }),
+                    Some(if slowed { corner_feed } else { own_feed }),
                 ));
             }
             if thc_on {
@@ -2962,11 +3304,14 @@ impl ThermalCutPlan {
             }
             // Chain cutting: the next outline may be reached by a link, so
             // the beam stays on until that is decided at its start.
+            // Only to one cut at the same power and feed: the link is.
             pending_link = op.chain.is_some()
                 && lp.hole.is_none()
-                && order
-                    .get(index + 1)
-                    .is_some_and(|&next| next < loops.len() && loops[next].hole.is_none());
+                && order.get(index + 1).is_some_and(|&next| {
+                    next < loops.len()
+                        && loops[next].hole.is_none()
+                        && settings.of(loops[next].part, None) == setting
+                });
             if !pending_link {
                 steps.push_back(Step::Event(Event::Beam { power_percent: 0. }));
             }
@@ -3406,7 +3751,8 @@ impl ThermalCutPlan {
             .sum();
         for step in &steps {
             match step {
-                Step::Move(curve, kind, Some(feed)) if !kind.is_rapid() => {
+                // Every move with a feed, a sweep's dark ones too.
+                Step::Move(curve, _, Some(feed)) => {
                     feed_seconds += curve.prepare(op.tolerance_mm)?.length_mm() / feed * 60.;
                 }
                 Step::Event(Event::Dwell { seconds }) => dwell_seconds += seconds,
@@ -3425,7 +3771,7 @@ impl ThermalCutPlan {
             kerf_mm: kerf,
             applied_offset_mm: offset,
             parts: definition.components.len(),
-            loops: order.len() - common.len(),
+            loops: order.len() - common.len() + fly_report.map_or(0, |f| f.holes),
             small_holes: small,
             pierces: order.len() + usize::from(op.crop.is_some()) + skeleton_cuts
                 - chain_links
@@ -3444,6 +3790,9 @@ impl ThermalCutPlan {
             leads_moved: op.lead_placement.as_ref().map(|_| leads_moved),
             corner_loops: op.corner_loops.map(|_| corner_loops),
             corner_slowdowns: op.corner_slowdown.map(|_| corner_slowdowns),
+            feature_loops: (!op.features.is_empty()).then_some(feature_loops),
+            corner_ramps: op.corner_ramp.as_ref().map(|_| corner_ramps),
+            fly_cut: fly_report,
             crop_length_mm,
             feed_seconds,
             dwell_seconds,
@@ -3551,7 +3900,9 @@ impl ThermalCutPlan {
                         tool: self.tool.clone(),
                         curve,
                         kind,
-                        feed_mm_min: if kind.is_rapid() { None } else { feed },
+                        // A rapid has none but where it is flown at a
+                        // sweep's feed.
+                        feed_mm_min: feed,
                         axis: Default::default(),
                     };
                     self.next_id += 1;

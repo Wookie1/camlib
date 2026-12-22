@@ -370,6 +370,12 @@ pub fn schedule(
     for (index, event) in program.events.iter().enumerate() {
         cancelled(cancel)?;
         identity.update(serde_json::to_vec(event).map_err(|e| e.to_string())?);
+        if matches!(event, Event::BeamPower { .. }) {
+            // A laser's power change belongs to the start of the next move
+            // and stops nothing: GRBL 1.1 takes it "without stopping" (Grbl
+            // v1.1 Laser Mode), LinuxCNC 2.9 queues it with the motion (M67).
+            continue;
+        }
         let Event::Motion { motion } = event else {
             previous = None;
             unmodeled += 1;
@@ -438,6 +444,6 @@ pub fn schedule(
         feed_limited_motions: limited,
         unmodeled_state_events: unmodeled,
         segments,
-        scope: "Nominal line/arc/helix path; constant scalar tangential acceleration, optional separate normal/axis-speed limits, no jerk or axis-acceleration model. Stops at state events, rapid boundaries and non-tangent corners; each stop adds the policy's per-block seconds. Rapid speed is an authored estimate. Excludes tool-change/spindle/operator dwell, endpoint correction and controller behavior; not physical cycle time.",
+        scope: "Nominal line/arc/helix path; constant scalar tangential acceleration, optional separate normal/axis-speed limits, no jerk or axis-acceleration model. Stops at state events (a beam power change on the move is none), rapid boundaries and non-tangent corners; each stop adds the policy's per-block seconds. Rapid speed is an authored estimate. Excludes tool-change/spindle/operator dwell, endpoint correction and controller behavior; not physical cycle time.",
     })
 }

@@ -81,6 +81,7 @@ modules! {
     thermal_common_line,
     thermal_control,
     thermal_dogleg,
+    thermal_laser,
     thermal_lead_proof,
     thermal_mark,
     thermal_sheet,

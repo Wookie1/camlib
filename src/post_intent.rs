@@ -49,6 +49,14 @@ pub struct Settings {
     /// regroup region (`turning::ops::regroup_region`) against travel (#432).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_change_tip_within_mm: Option<[f64; 2]>,
+    /// The longest time between the start of a move and the output of the
+    /// beam power that belongs to it (`GCodeDialect.beam_power_delay_s`:
+    /// LinuxCNC sets an M67 output in the servo cycle its move starts in).
+    /// A beam switched on or off on the move is then that time times the
+    /// feed away from its point, held to `tolerance_mm` as any posted
+    /// point is. None: the controller documents no delay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_power_delay_s: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -125,6 +133,13 @@ pub struct IntentChecker {
     /// A cutter-compensation change written in the block of the move that
     /// follows it (FANUC/Haas start-up and cancel), not yet seen there.
     deferred_compensation: Option<Event>,
+    /// A beam power change written in the block of the move that follows it
+    /// (GRBL's S word), not yet seen there.
+    deferred_power: Option<Event>,
+    /// The planned beam power, and whether the last change switched the beam
+    /// on or off for the move to come.
+    beam_power: f64,
+    beam_switched: bool,
     /// Gauge length per program tool, for gauge-line travel.
     gauge_lengths: std::collections::HashMap<String, f64>,
 }
@@ -149,6 +164,14 @@ fn agrees_with_wear(expected: &Event, actual: &Event) -> bool {
         ) => a == b && p == q && x.is_none_or(|limit| y.is_some_and(|v| v >= 0. && v <= limit)),
         _ => expected == actual,
     }
+}
+
+/// Whether a decoded beam power is the planned one. A power word has the
+/// controller's resolution (GRBL: S of $30): within half a percent of full
+/// power as `Event::Beam`'s, and within a twentieth of a small one, so a low
+/// step of a ramp is not read as another. Dark is dark.
+fn same_power(planned: f64, read: f64) -> bool {
+    (planned - read).abs() <= 0.5_f64.min(0.05 * planned) && (planned == 0.) == (read == 0.)
 }
 
 /// Transport bound on the blocks one source event writes: 8, or for a
@@ -473,6 +496,13 @@ impl IntentChecker {
                 "max_axis_feed_mm_min must be three positive finite limits, not {limits:?}"
             ));
         }
+        if let Some(delay) = settings.beam_power_delay_s
+            && !(delay.is_finite() && delay >= 0.)
+        {
+            return Err(format!(
+                "beam_power_delay_s must be finite and not negative, not {delay}"
+            ));
+        }
         settings.work_to_machine.validate()?;
         if settings.tip_travel_mm.is_some() && settings.gauge_travel_mm.is_some() {
             return Err("machine travel is declared once: tip_travel_mm (the tip box of one tool length) or gauge_travel_mm (the spindle gauge line's box, checked per tool)".into());
@@ -604,6 +634,9 @@ impl IntentChecker {
             pending_scheduled: None,
             cycle: None,
             deferred_compensation: None,
+            deferred_power: None,
+            beam_power: 0.,
+            beam_switched: false,
             gauge_lengths: header
                 .tools
                 .iter()
@@ -847,6 +880,52 @@ impl IntentChecker {
         }
         Ok(Some(checks))
     }
+    /// Follow the planned beam: what power it is at, and whether a change on
+    /// the move switches it on or off.
+    fn beam_change(&mut self, expected: &Event) -> Result<(), String> {
+        match expected {
+            Event::Beam { power_percent }
+            | Event::BeamStart { power_percent }
+            | Event::BeamMark { power_percent, .. } => {
+                self.beam_power = *power_percent;
+                self.beam_switched = false;
+            }
+            Event::BeamPower { power_percent } => {
+                if self.scheduling.is_some() {
+                    return Err(
+                        "a beam power changed on the move belongs to the feed it was planned with, and schedule_post_feeds would change that feed: post without schedule_post_feeds (Machine.schedule_post_feeds)"
+                            .into(),
+                    );
+                }
+                // Armed dark from the beam off (0 to 0) switches nothing.
+                self.beam_switched = (self.beam_power == 0.) != (*power_percent == 0.);
+                self.beam_power = *power_percent;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    /// A beam switched on or off at the start of this decoded move is within
+    /// the output tolerance of its point, at the move's own feed and the
+    /// controller's declared delay.
+    fn check_switch(&mut self, motion: &crate::motion::Motion) -> Result<(), String> {
+        let switched = std::mem::take(&mut self.beam_switched);
+        let (Some(delay), Some(feed)) = (self.settings.beam_power_delay_s, motion.feed_mm_min)
+        else {
+            return Ok(());
+        };
+        let late = feed / 60. * delay;
+        if !switched || late <= self.settings.tolerance_mm {
+            return Ok(());
+        }
+        let highest = (self.settings.tolerance_mm / delay * 60.).floor();
+        Err(format!(
+            "{}: at {} mm/min the beam switches up to {late:.4} mm away from the planned point (this control outputs a power change up to {delay} s from the start of its move: GCodeDialect.beam_power_delay_s), beyond the output tolerance {} mm: lower the feed of what is cut on the move to {highest} mm/min, or declare the accuracy the cut needs (Machine.tolerance_mm)",
+            motion.operation,
+            feed_words(feed),
+            self.settings.tolerance_mm
+        ))
+    }
     /// `held`: the decoder's reading of each block (`Line::holds_axes`),
     /// empty when it held none.
     fn chunk(
@@ -925,6 +1004,27 @@ impl IntentChecker {
             }
             carried = true;
         }
+        if let Some(change) = self.deferred_power.take() {
+            // The move may round to no motion of its own; its power word
+            // still stands for the moves after it.
+            let written = matches!(expected, Event::Motion { .. })
+                && matches!(
+                    (&change, actual.first()),
+                    (Event::BeamPower { power_percent: a }, Some(Event::BeamPower { power_percent: b }))
+                        if same_power(*a, *b)
+                )
+                && actual.len() <= 2
+                && actual[1..]
+                    .iter()
+                    .all(|e| matches!(e, Event::Motion { .. }));
+            if !written {
+                return Err(format!(
+                    "event {index}: the beam power change must be written in this move's block, at the planned power"
+                ));
+            }
+            carried = true;
+        }
+        self.beam_change(expected)?;
         if matches!(expected, Event::CutterCompensation { .. })
             && lines.is_empty()
             && actual.is_empty()
@@ -933,6 +1033,11 @@ impl IntentChecker {
                 .is_none_or(|(c, last)| index <= c || index > last)
         {
             self.deferred_compensation = Some(expected.clone());
+        } else if matches!(expected, Event::BeamPower { .. })
+            && lines.is_empty()
+            && actual.is_empty()
+        {
+            self.deferred_power = Some(expected.clone());
         } else if let Event::Cycle { covers, .. } = expected {
             if !actual.is_empty() {
                 return Err(format!(
@@ -1060,6 +1165,7 @@ impl IntentChecker {
                     ));
                 }
                 self.check_curve(&b.curve, &b.tool, self.decoded.wear_bound.or(previous_wear))?;
+                self.check_switch(b)?;
                 (Some(b.clone()), Some(bound))
             }
             (
@@ -1147,6 +1253,14 @@ impl IntentChecker {
             // $30): within half a percent.
             (Event::Beam { power_percent: a }, [Event::Beam { power_percent: b }])
                 if (a - b).abs() <= 0.5 && (*a == 0.) == (*b == 0.) =>
+            {
+                (None, None)
+            }
+            // A power change on the move: each step of a ramp, and each
+            // switch of a sweep, at its own move.
+            (Event::BeamPower { .. }, []) if self.deferred_power.is_some() => (None, None),
+            (Event::BeamPower { power_percent: a }, [Event::BeamPower { power_percent: b }])
+                if same_power(*a, *b) =>
             {
                 (None, None)
             }
@@ -1806,6 +1920,7 @@ impl IntentChecker {
         if self.finished
             || !self.pending.is_empty()
             || self.deferred_compensation.is_some()
+            || self.deferred_power.is_some()
             || lines.is_empty()
             || lines.len() > 8
         {

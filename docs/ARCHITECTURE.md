@@ -239,6 +239,15 @@ refuses a mark over a cell that is or may be cut through, or beyond the
 sheet, so a mark after the cut around it fails in the planned run and in the
 replay of the decoded program.
 
+A laser's power changes on the move (`Event::BeamPower`; #305) belong to the
+move that follows them: the program validator takes no other event between the
+two, a post may write both in one block (GRBL's S word), and the decoded move's
+checked record then holds the change before the motion. The stock removes
+what the beam is on over: a sweep's dark stretches are fed `Rapid` moves,
+which never cut, and the validator refuses a cutting move in the dark and a
+traverse with the beam on. `thermal/fly.rs` reads its own finished sweeps back
+(`check`) against the holes' edges before any of them is given out.
+
 A flat cutter's `MoveKind::Air` also removes nothing. It retains its role through
 posting and decoding. Before accepting it, native stock replay proves the whole
 horizontal cutter sweep inside previously committed clearance, using the decoded

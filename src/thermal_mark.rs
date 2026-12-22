@@ -7,7 +7,8 @@
 //! caller declares for the machine and material: camlib assumes none of
 //! them. Each path is one beam-on: travel to its start, the marking beam on
 //! (`Event::BeamMark`), the path as `MoveKind::Mark` moves, the beam off.
-//! Paths run in the order given.
+//! Paths run in the order given; with `more_passes` each path is marked
+//! again, once per pass at that pass's own power and feed, before the next.
 //!
 //! What sets a mark's depth and width is the machine's: "You can vary the
 //! depth and width of marks by varying torch speed, output current, and
@@ -38,12 +39,20 @@ use crate::{
     planar::{ConstructionOptions, PlanarRegion, PreparedRegion},
     pocket::ResidualStatus,
     stock::{CancelSignal, Stock, StockSpec},
-    thermal::HeightMode,
+    thermal::{HeadLimits, HeightMode, features::required},
     tool::{CutterShape, ToolAssembly, valid_id},
     trace::TracePath,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+
+/// One more pass over every path, at its own power and feed.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkPass {
+    pub power_percent: f64,
+    pub feed_mm_min: f64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +81,14 @@ pub struct ThermalMarkOperation {
     pub power_percent: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scribe_offset_mm: Option<[f64; 2]>,
+    /// Passes after the first, which runs at `power_percent` and
+    /// `feed_mm_min`. None unless given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_passes: Vec<MarkPass>,
+    /// What the head is run at, as its owner declares it: every pass is held
+    /// to it, and `more_passes` needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_limits: Option<Box<HeadLimits>>,
     /// The width of the marked line on this material, declared by the
     /// caller: that width must stay inside the part.
     pub mark_width_mm: f64,
@@ -98,6 +115,10 @@ pub struct ThermalMarkReport {
     pub paths: usize,
     pub segments: usize,
     pub closed_paths: usize,
+    /// How often each path is marked (absent: once).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passes: Option<usize>,
+    /// The way marked, every pass counted.
     pub mark_length_mm: f64,
     /// The rapids between the marks, in the sheet's plane (as the cut's).
     pub rapid_length_mm: f64,
@@ -114,7 +135,7 @@ pub struct ThermalMarkReport {
 }
 
 enum Step {
-    Move(Curve, MoveKind),
+    Move(Curve, MoveKind, Option<f64>),
     Event(Event),
     /// A path is complete (for the report).
     Done,
@@ -128,7 +149,6 @@ pub struct ThermalMarkPlan {
     length_register: u32,
     initial: Vec3,
     spec: StockSpec,
-    feed: f64,
     steps: VecDeque<Step>,
     events: Vec<Event>,
     next_id: u64,
@@ -311,6 +331,35 @@ impl ThermalMarkPlan {
                 ),
             ],
         )?;
+        // Every pass, the first at the operation's own power and feed.
+        let mut passes = vec![MarkPass {
+            power_percent: op.power_percent,
+            feed_mm_min: op.feed_mm_min,
+        }];
+        passes.extend(op.more_passes.iter().copied());
+        let named = |e: String| format!("thermal mark {}: {e}", op.id);
+        let mut head = op.head_limits.as_deref().copied();
+        if !op.more_passes.is_empty() {
+            if op.scribe_offset_mm.is_some() {
+                return Err(named(
+                    "more_passes sets a laser's power per pass, and a mechanical scribe has none: give the paths again, or leave more_passes out"
+                        .into(),
+                ));
+            }
+            head = Some(required(head.as_ref(), "more_passes").map_err(named)?);
+        }
+        if let Some(h) = head {
+            h.validate().map_err(named)?;
+            for (k, pass) in passes.iter().enumerate() {
+                let what = if k == 0 {
+                    "the first pass:".to_string()
+                } else {
+                    format!("more_passes[{}]:", k - 1)
+                };
+                h.power(&what, pass.power_percent).map_err(named)?;
+                h.feed(&what, pass.feed_mm_min).map_err(named)?;
+            }
+        }
         let z_mark = top + op.mark_height_mm;
         let z_travel = if program { top + travel_h } else { z_mark };
         let options = ConstructionOptions {
@@ -346,6 +395,7 @@ impl ThermalMarkPlan {
                 steps.push_back(Step::Move(
                     Curve::Line { start: *pos, end },
                     MoveKind::Rapid,
+                    None,
                 ));
                 *pos = end;
             }
@@ -354,6 +404,7 @@ impl ThermalMarkPlan {
             push_move(&mut steps, [pos[0], pos[1], z_mark], &mut pos);
         }
         let (mut segments, mut closed_paths, mut length) = (0, 0, 0.);
+        let mut feed_seconds = 0.;
         let mut owners = vec![];
         let mut checked: Vec<usize> = vec![];
         for (k, path) in op.paths.iter().enumerate() {
@@ -409,25 +460,31 @@ impl ThermalMarkPlan {
             }
             owners.push(owner);
             let start = [path.start_mm[0], path.start_mm[1]];
-            if program {
-                push_move(&mut steps, [pos[0], pos[1], z_travel.max(pos[2])], &mut pos);
-                push_move(&mut steps, [start[0], start[1], pos[2]], &mut pos);
-            }
-            push_move(&mut steps, [start[0], start[1], z_mark], &mut pos);
-            steps.push_back(Step::Event(Event::BeamMark {
-                power_percent: op.power_percent,
-                scribe_offset_mm: op.scribe_offset_mm,
-            }));
-            for stroke in &strokes {
-                let curve = stroke.curve(z_mark);
-                length += curve.prepare(op.tolerance_mm)?.length_mm();
-                pos = curve.end();
-                steps.push_back(Step::Move(curve, MoveKind::Mark));
-            }
-            steps.push_back(Step::Event(Event::Beam { power_percent: 0. }));
-            steps.push_back(Step::Done);
-            if program {
-                push_move(&mut steps, [pos[0], pos[1], z_travel], &mut pos);
+            for (n, pass) in passes.iter().enumerate() {
+                if program {
+                    push_move(&mut steps, [pos[0], pos[1], z_travel.max(pos[2])], &mut pos);
+                    push_move(&mut steps, [start[0], start[1], pos[2]], &mut pos);
+                }
+                push_move(&mut steps, [start[0], start[1], z_mark], &mut pos);
+                steps.push_back(Step::Event(Event::BeamMark {
+                    power_percent: pass.power_percent,
+                    scribe_offset_mm: op.scribe_offset_mm,
+                }));
+                for stroke in &strokes {
+                    let curve = stroke.curve(z_mark);
+                    let own = curve.prepare(op.tolerance_mm)?.length_mm();
+                    length += own;
+                    feed_seconds += own / pass.feed_mm_min * 60.;
+                    pos = curve.end();
+                    steps.push_back(Step::Move(curve, MoveKind::Mark, Some(pass.feed_mm_min)));
+                }
+                steps.push_back(Step::Event(Event::Beam { power_percent: 0. }));
+                if n + 1 == passes.len() {
+                    steps.push_back(Step::Done);
+                }
+                if program {
+                    push_move(&mut steps, [pos[0], pos[1], z_travel], &mut pos);
+                }
             }
         }
         // With marks allowed off their parts, a path may cross any part.
@@ -444,7 +501,7 @@ impl ThermalMarkPlan {
         if let Some(limits) = op.limits.as_ref().filter(|l| !l.is_empty()) {
             let prepared = PreparedLimits::new(limits, op.mark_width_mm / 2., op.tolerance_mm)?;
             for step in &steps {
-                let Step::Move(curve, kind) = step else {
+                let Step::Move(curve, kind, _) = step else {
                     continue;
                 };
                 let marking = *kind == MoveKind::Mark;
@@ -500,7 +557,7 @@ impl ThermalMarkPlan {
         let rapid_length_mm: f64 = steps
             .iter()
             .map(|s| match s {
-                Step::Move(curve, MoveKind::Rapid) => {
+                Step::Move(curve, MoveKind::Rapid, _) => {
                     let (a, b) = (curve.start(), curve.end());
                     (a[0] - b[0]).hypot(a[1] - b[1])
                 }
@@ -515,9 +572,15 @@ impl ThermalMarkPlan {
             paths: op.paths.len(),
             segments,
             closed_paths,
+            passes: (passes.len() > 1).then_some(passes.len()),
             mark_length_mm: length,
             rapid_length_mm,
-            feed_seconds: length / op.feed_mm_min * 60.,
+            // One pass as it was always worked out, from the whole length.
+            feed_seconds: if passes.len() == 1 {
+                length / op.feed_mm_min * 60.
+            } else {
+                feed_seconds
+            },
             parts: owners,
             containment: if op.allow_off_part {
                 "not_checked"
@@ -535,7 +598,6 @@ impl ThermalMarkPlan {
             length_register: op.length_register,
             initial,
             spec: spec.clone(),
-            feed: op.feed_mm_min,
             steps,
             events,
             next_id: first_id,
@@ -597,7 +659,7 @@ impl ThermalMarkPlan {
             match step {
                 Step::Event(e) => self.events.push(e),
                 Step::Done => self.report.paths_completed += 1,
-                Step::Move(curve, kind) => {
+                Step::Move(curve, kind, feed) => {
                     curve.prepare(self.tolerance)?;
                     let m = Motion {
                         id: self.next_id,
@@ -605,7 +667,7 @@ impl ThermalMarkPlan {
                         tool: self.tool.clone(),
                         curve,
                         kind,
-                        feed_mm_min: (!kind.is_rapid()).then_some(self.feed),
+                        feed_mm_min: feed,
                         axis: Default::default(),
                     };
                     self.next_id += 1;

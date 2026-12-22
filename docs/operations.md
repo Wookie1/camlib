@@ -3968,7 +3968,9 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   holes=False)` leave uncut bridges on outlines; the beam turns off over each
   and fires again after it (no pierce clearance there). Not with wear or
   control compensation.
-- `power_percent` is the laser power (posted as S).
+- `power_percent` is the laser power (posted as S). Power and feed per loop,
+  ramps at corners and fly cutting:
+  [Laser](#laser-power-per-feature-corner-ramps-and-fly-cutting).
 - **Lead placement**: `lead_placement=camlib.LeadPlacement(keep_off, keep_off_distance_mm=...,
   prefer=...)` says where loops may start, and so where their leads go (a
   lead leaves a small mark where it meets the cut). `keep_off` holds the
@@ -4027,8 +4029,8 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   `height_control_off=False` where the controller holds it itself (a
   velocity anti-dive). Not planned together with `common_line`. The report
   counts the slowed stretches (`corner_slowdowns`), and `feed_seconds`
-  includes them at their feed. A laser's power ramp at corners is not
-  offered: no post here has a controller that documents one.
+  includes them at their feed. A laser's ramp of feed and power is
+  [`corner_ramp`](#laser-power-per-feature-corner-ramps-and-fly-cutting).
 - **Chain cutting**: `chain=camlib.ChainCutting(max_link_mm)` joins the
   outlines of parts cut one after the other by a straight cut through the
   scrap, from the end of one outline's lead-out to the start of the next
@@ -4198,6 +4200,127 @@ gap = cut.common_line_spacing_mm()   # place the parts this far apart
   `start_mm`, `end_mm`, `shared_length_mm`); `pierces` counts them, `loops` and
   `order` the closed loops (a group's outline is listed under its first part).
 
+### Laser: power per feature, corner ramps and fly cutting
+
+Three options of `ThermalCut` for lasers. All of them hold their values to
+what the head is run at, which its owner declares; camlib knows no value for
+any head:
+
+```python
+head = camlib.LaserHead("laser", kerf_width=0.2,
+                        power_range_percent=(5, 100),    # the least power the source stays lit at, the most
+                        feed_range_mm_min=(200, 12000))  # what the table follows
+cut = camlib.ThermalCut("laser", head, parts, 6000, 1, pierce_delay_s=0, power_percent=80,
+                        lead_in=camlib.Lead(1, 1), lead_out=camlib.Lead(0.5, 1),
+                        features=(camlib.CutFeature(((0, 3),), power_percent=45, feed_mm_min=1200),),
+                        corner_ramp=camlib.CornerRamp(6, feed_percent=40, power="speed", steps=4, min_angle_deg=60),
+                        fly_cut=camlib.FlyCut(acceleration_mm_s2=2000, holes=((0, 0), (0, 1), (0, 2))),
+                        tool_number=1, length_register=1)
+```
+
+With declared limits every power and feed of the operation is held to them
+(the cut's own, `small_holes`, `corner_slowdown`, every pass of a
+`ThermalMark`), and one outside is refused by name with the limits. A head that
+declares none works as before, without these three options.
+
+**Power and feed per feature.** `features=(CutFeature(loops, power_percent=...,
+feed_mm_min=...), ...)` cuts the named loops, `(part, hole)` or `(part, None)`
+for a part's outline, at exactly the power and feed given for them, leads
+included. Both are declared, never derived: `small_holes` does not slow a named
+loop. Every other loop runs at the cut's own. A loop named twice, one the
+parts do not have, and the outlines of one bridged group at different settings
+are refused. A chain link joins only outlines cut at one setting. The order of
+cutting does not change. The report counts the named loops
+(`feature_loops`). Not with `common_line`. The beam is fired at each loop's own
+power, so every post that writes a power writes these (generic G-code, GRBL,
+LinuxCNC); the plasma posts, whose controllers take no power from the program,
+refuse anything but 100 % by name. Engraving at reduced power, in one pass or
+several, is [`ThermalMark`](#plasma-and-laser-marking-thermalmark) with
+`more_passes`.
+
+**Ramps at corners.** A machine slows down to turn a sharp corner; a beam left
+at full power there burns it. `corner_ramp=CornerRamp(distance_mm,
+feed_percent=..., power=..., steps=..., min_angle_deg=...)` brings feed and
+power down together over `distance_mm` before each corner and up again after
+it, in `steps` equal steps on each side. Step `k` of `n` from the corner runs
+at the corner's share plus `k / n` of what is missing to the whole; the corner
+itself (and the tight arc the kerf offset puts round a drawn outside corner)
+at the declared share. `power="speed"` keeps the power in proportion to the
+feed, so each millimetre gets the same energy; a number is the percentage of
+the loop's power at the corner, a profile of its own. What a corner is is as
+for `corner_slowdown`. Between two corners nearer than twice the distance each
+point belongs to the nearer one. Nothing has a default.
+
+The profile is a staircase because that is what the controllers document: a
+power word holds from the start of its move to the start of the next. What
+the beam does inside a move is the controller's:
+
+| Controller | Between moves | Inside a move |
+| --- | --- | --- |
+| GRBL 1.1, laser mode, `M4` | A new `S` with a move is taken "instantaneously through each motion without stopping" (Grbl v1.1 Laser Mode, *Laser Mode Operation*); each planner block starts with its own (stepper.c `st_prep_buffer`) | The power follows the real speed over the programmed one, "Dynamic Laser Power Mode"; so while the machine brakes into the slower step the energy per millimetre stays the step's |
+| GRBL 1.1, laser mode, `M3` | The same | Constant |
+| LinuxCNC 2.9, `M67` | "The actual change of the specified outputs will happen at the beginning of the next motion command" (M-code reference, *M67 Analog Output, Synchronized*) | The output holds its value, also while the machine brakes; scaling it by the speed is the machine's own HAL |
+
+The decoder reads every step back, power and feed, and compares it with the
+plan. Not planned with `corner_slowdown`, `common_line`, `height_control`
+(a plasma torch's corners are `corner_slowdown`'s) or wear and control
+compensation. Small holes keep their reduced feed, and a hole cut in sweeps has
+no ramp: it is cut at one speed. The report counts the corners
+(`corner_ramps`).
+
+**Fly cutting.** In thin sheet the beam cuts through at once, so a grid of
+holes needs no pierce, no leads and no stop at each corner:
+`fly_cut=FlyCut(acceleration_mm_s2, holes=None, max_gap_mm=None)` runs the head
+straight along every line that carries hole edges, at the cut's feed, with the
+beam on over the edges and off over the webs. All edges on one line, cut at one
+power and feed, are one sweep; a web longer than `max_gap_mm` ends it, and
+the head goes on at the rapid. Lines of one direction follow each other across
+the sheet, each from its nearer end.
+
+- *What can be cut so*: holes with straight edges only, at any angle, whose
+  corners point out of the hole: squares, rectangles, triangles, hexagons.
+  Each edge is one straight stretch of the kerf path and is cut from corner to
+  corner, so two sweeps cross at every corner and the slug comes free.
+- *What cannot*, and is refused by name: a round hole, a slot with round ends,
+  or a hole with a corner that sticks into it (the kerf path goes round that
+  corner on an arc). A straight sweep only touches a circle; following it on
+  the move needs a curved path from hole to hole, which is not planned. Also a
+  hole with another part in it (that part comes first, the sweeps come before
+  every part), an edge too short to switch the beam over, and a corner on an
+  edge `lead_placement` keeps free of starts. `holes` names the ones to cut;
+  the others are pierced as usual. Without it every hole must qualify.
+- *Run-up and run-out*: each sweep starts `v² / 2a` before its first edge and
+  ends as far past its last, beam off, `v` the feed and `a` the declared
+  acceleration, the machine's own along the sweep (GRBL `$120`-`$122`, mm/s²;
+  LinuxCNC `MAX_ACCELERATION`). 6000 mm/min at 2000 mm/s² is 2.5 mm. The head
+  passes over neighbouring holes, webs and the sheet's edge there; the
+  machine's travel is checked when the program is posted.
+- *On and off points* are the edges' own ends. The beam comes on at a corner
+  of the hole at full speed: there is no pierce and no pierce delay, so the
+  power and feed must cut this sheet at once, and that is the caller's to
+  know. Neither controller documents a switching delay a program could take
+  back, so none is compensated. LinuxCNC sets the output in the servo cycle
+  its move starts in: the machine declares that time (`beam_power_delay_s`),
+  and a feed at which it is more than the output tolerance is refused with the
+  highest feed that is not.
+- *Order*: the swept holes are cut before everything else, so no part is free
+  yet. The sweeps do run over slugs of this same cut that are already free,
+  which is why `avoid_cut_parts` is refused with it. Also refused with
+  `common_line`, `height_control`, `micro_joints` on holes, and wear or control
+  compensation.
+- *Checked*: the finished moves are read back on their own (where the beam is
+  on, at what power and feed, the distance before and after) and compared with
+  the holes' edges; every stretch is proven clear of the parts as a kerf
+  path; the stock is cut by exactly the moves the beam is on over. After
+  posting, the decoded program is compared with the plan point by point and
+  cuts the stock again.
+
+The report's `fly_cut` gives `holes`, `sweeps`, `switched_on`, `cut_length_mm`
+and `dark_length_mm`; the holes are in `loops` and `order`, not in `pierces`.
+A ramp and a sweep need a post whose controller documents a power change
+without a stop ([Posts](posts.md#beam-power-on-the-move)); every other post
+refuses them by name.
+
 ### Edge starts (experimental; controller support pending)
 
 `ThermalCut(edge_starts=camlib.EdgeStarts(run_on_mm, max_lead_mm=...,
@@ -4252,6 +4375,7 @@ setup = camlib.Setup("sheet", stock=sheet, tools=(torch,), operations=(mark, cut
 | `feed_mm_min`, `mark_height_mm` | Marking feed, and the nozzle (or focus) height above the sheet top |
 | `power_percent` | A laser's marking power (posted as S). A plasma torch fires at the current its controller's marking process sets: give 100 |
 | `mark_width_mm` | The width of the marked line on this material: that width must stay inside the part |
+| `more_passes` | More passes over the same paths, each `MarkPass(power_percent=, feed_mm_min=)` at its own power and feed: a path is marked once per pass before the next path. Needs the limits the `LaserHead` declares, and holds every pass to them |
 | `edge_clearance_mm` | Extra distance kept between a mark's edge and its part's edges (default 0) |
 | `allow_off_part` | Marks may lie on the scrap or cross parts (remnant labels, layout lines); default False |
 | `height_mode`, `travel_height_mm` | `"fixed"` (default): one Z, the marking height (the controller owns Z). `"program"`: travel between paths at `travel_height_mm` |
@@ -5911,7 +6035,8 @@ work planes waits for #2 and #5.
 (widest at the tip, the flank `angle` degrees from the tip face),
 `BoringBar(diameter=, bar_diameter=, reach=, insert_length=1)`,
 `Torch(kerf_width=, nozzle_diameter=6, body_diameter=30)` and
-`LaserHead(kerf_width=, nozzle_diameter=3, body_diameter=25)` and
+`LaserHead(kerf_width=, nozzle_diameter=3, body_diameter=25,
+power_range_percent=, feed_range_mm_min=)` and
 `ProbeTool(ball_diameter=, stem_diameter=, stylus_length=, body_diameter=,
 body_length=)` (complete assemblies). The cutter helpers take
 `diameter`, `flute_length`, `overall_length` and optional `shank_diameter`,
