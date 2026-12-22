@@ -4683,6 +4683,9 @@ mod tests {
         }))
         .unwrap();
         // Only which operation it is counts here.
+        let region = serde_json::json!({"version": 1, "units": "mm", "name": "p", "boundary_error_mm": 0., "components": [{
+                    "outer": {"vertices": [[4., -5., 0.], [14., -5., 0.], [14., 5., 0.], [4., 5., 0.]]},
+                    "holes": []}]});
         let op: Operation = serde_json::from_value(serde_json::json!({
             "kind": "wrap", "id": "op", "tool": "slot", "radius_mm": 20., "stock_radius_mm": 20., "tolerance_mm": 0.02,
             "axis": {"point_mm": [0., 0., 0.], "direction": [1., 0., 0.], "zero": [0., 0., 1.]},
@@ -4691,9 +4694,7 @@ mod tests {
                 "stepdown_mm": 3.5, "stepover_mm": 3., "radial_allowance_mm": 0., "bottom_allowance_mm": 0.,
                 "feed_mm_min": 500., "plunge_mm_min": 100., "spindle_rpm": 6000., "work_offset": 1,
                 "tool_number": 1, "length_register": 1, "coolant": "off", "clearance_z_mm": 5., "tolerance_mm": 1e-5,
-                "region": {"version": 1, "units": "mm", "name": "p", "boundary_error_mm": 0., "components": [{
-                    "outer": {"vertices": [[4., -5., 0.], [14., -5., 0.], [14., 5., 0.], [4., 5., 0.]]},
-                    "holes": []}]}},
+                "region": region},
         }))
         .unwrap();
         let (sin, cos) = (0.5, 0.75f64.sqrt());
