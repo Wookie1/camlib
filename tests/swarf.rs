@@ -11,9 +11,13 @@ use camlib::{
     multiaxis::swarf::*,
     operation::{OperationPlan, OperationReport},
     pocket::Operation,
-    stock::{Stock, StockSpec},
+    regeneration,
+    stock::{Stock, StockSpec, SweepOptions},
+    stream::{DEFAULT_FRAME_LIMIT, StreamManifest, StreamProducer, StreamReceiver},
+    stream_verification::{Binding, Check, PartReport},
     surface::SurfaceMesh,
     tool::{Cutter, CutterShape, HolderSection, PreparedCutter, ToolAssembly},
+    verification::Status,
 };
 use std::f64::consts::{PI, TAU};
 
@@ -1094,4 +1098,226 @@ fn it_is_an_operation_like_any_other() {
     let json = serde_json::from_value::<Operation>(written).unwrap();
     let cancelled = || true;
     assert!(OperationPlan::prepare(json, &tool, &stock(), [0., 0., 80.], 1, &cancelled).is_err());
+}
+
+// The checks of a run.
+
+/// How much the head of `twisted_block` runs away from its foot, per mm.
+const LEAN: f64 = 0.3;
+/// The block behind the wall from the foot (u, 0, 0) to the head
+/// (u, LEAN u, 30), u from -20 to 20, back to y = 14, closed. Its cells are 1
+/// by 1 mm, so its facets leave the wall by a quarter of the cells' twist:
+/// 0.3 / 30 / 4 = 0.0025 mm.
+fn twisted_block() -> Vec<[Vec3; 3]> {
+    let u = |i: usize| i as f64 - 20.;
+    let wall = |i: usize, k: usize| [u(i), LEAN * u(i) * (k as f64 / 30.), k as f64];
+    let back = |i: usize, z: f64| [u(i), 14., z];
+    let mut out = vec![];
+    let mut quad = |q: [Vec3; 4]| out.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
+    for i in 0..40 {
+        for k in 0..30 {
+            quad([
+                wall(i, k),
+                wall(i + 1, k),
+                wall(i + 1, k + 1),
+                wall(i, k + 1),
+            ]);
+        }
+        quad([wall(i, 30), wall(i + 1, 30), back(i + 1, 30.), back(i, 30.)]);
+        quad([wall(i + 1, 0), wall(i, 0), back(i, 0.), back(i + 1, 0.)]);
+        quad([back(i + 1, 0.), back(i, 0.), back(i, 30.), back(i + 1, 30.)]);
+    }
+    // The two ends: a fan from the back's foot over the rulings there.
+    for i in [0, 40] {
+        let mut edge: Vec<Vec3> = (0..=30).map(|k| wall(i, k)).collect();
+        edge.push(back(i, 30.));
+        for w in edge.windows(2) {
+            let (a, b) = if i == 0 { (w[0], w[1]) } else { (w[1], w[0]) };
+            out.push([back(i, 0.), a, b]);
+        }
+    }
+    out
+}
+/// A box, closed: corner i has bit k set where it is at the high end of axis k.
+fn cuboid(lo: Vec3, hi: Vec3) -> Vec<[Vec3; 3]> {
+    let p = |i: usize| -> Vec3 {
+        std::array::from_fn(|k| if (i >> k) & 1 == 0 { lo[k] } else { hi[k] })
+    };
+    [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ]
+    .iter()
+    .flat_map(|[a, b, c, d]| [[p(*a), p(*b), p(*c)], [p(*a), p(*c), p(*d)]])
+    .collect()
+}
+const GOUGE: f64 = 0.015;
+/// A run of the twisted wall, cut in one pass by a 10 mm cutter square to its
+/// middle with the lowest point of its end at Z 0, against `part`.
+fn checked_run(part: Vec<[Vec3; 3]>) -> StreamManifest {
+    let mut op = operation(vec![guides(
+        line([-20., 0., 0.], [20., 0., 0.]),
+        line([-20., -20. * LEAN, 30.], [20., 20. * LEAN, 30.]),
+    )]);
+    op.fit = SwarfFit::Middle;
+    op.wall_tolerance_mm = 0.08;
+    op.end = SwarfEnd::Floor {
+        point_mm: [0.; 3],
+        normal: [0., 0., 1.],
+        clearance_mm: 0.,
+    };
+    let tool = assembly(cutter(CutterShape::Flat, 10., 35.));
+    serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "run": {"id": "run", "revision": "1"},
+        "stock": {"version": 1, "units": "mm", "model": "tri_dexel", "cell_size_mm": 1.,
+            "min_mm": [-20., -12., -3.], "max_mm": [20., 14., 30.],
+            "max_rays": 1_000_000, "max_intervals": 10_000_000},
+        "tools": [tool],
+        "initial_position_mm": [0., 0., 80.],
+        "sweep": SweepOptions::default(),
+        "operations": [Operation::Swarf(op)],
+        "verification": {"scene": null, "solid": {
+            "id": "part", "revision": "1", "surface": mesh(part, 0.0026),
+            "tolerance_mm": 0.02, "gouge_tolerance_mm": GOUGE, "clearance_mm": 0.,
+            "max_tests": 1_000_000, "compare": true, "history_proven": true}},
+    }))
+    .unwrap()
+}
+/// The run's moves and its report on the part, read back as a receiver does.
+fn part_report(m: &StreamManifest) -> (Vec<Motion>, PartReport) {
+    let mut producer = StreamProducer::new(m.clone()).unwrap();
+    let mut receiver = StreamReceiver::new(m.clone()).unwrap();
+    let binding = Binding::new(m).unwrap();
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let (mut moves, mut found) = (vec![], None);
+    regeneration::run_uncached(&mut producer, &never, |bytes| {
+        match u16::from_le_bytes([bytes[10], bytes[11]]) {
+            11 => moves.push(receiver.accept(bytes, DEFAULT_FRAME_LIMIT)?),
+            8 => {
+                let record = binding.decode(bytes, receiver.completed(), moves.last())?;
+                if let Check::Solid { report } = record.check {
+                    found = Some(*report);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .unwrap();
+    (moves, found.unwrap())
+}
+/// (8.8) for this wall: a ruling turns by t = LEAN / 30 a mm along it, and
+/// half way up, where the cutter is square to it, the axis' way is
+/// sqrt(1 + (R t)^2) of the wall's. At the ends, 15 mm away:
+/// 5 * 15^2 * 0.01^2 / 2 / 1.0025 = 0.0561 mm.
+const OVERCUT: f64 = 0.0561;
+
+#[test]
+fn a_runs_checks_allow_the_certified_cut_on_the_wall() {
+    // Another piece of the part, 1.5 mm under the cutter's end.
+    let mut part = twisted_block();
+    part.extend(cuboid([-4., -11.5, -3.], [-2., -9., -1.5]));
+    let (moves, report) = part_report(&checked_run(part));
+    assert_eq!(report.status, Status::Clear, "{report:?}");
+    assert_eq!((report.moves.gouges, report.moves.unproven), (0, 0), "{report:?}");
+    // The deviation is the plan's own, more than the gouge tolerance and
+    // within the operation's; the report says what was allowed and to how many
+    // moves.
+    let [allowed] = &report.deviations[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!((allowed.operation.as_str(), allowed.earlier), ("s", false));
+    assert_eq!(allowed.wall_tolerance_mm, 0.08);
+    // The stations' own share is at most a sixteenth of the tolerance, the
+    // certificate's resolution a fiftieth.
+    assert!(
+        (OVERCUT * 0.99..OVERCUT + 0.0066).contains(&allowed.certified_mm),
+        "{allowed:?}"
+    );
+    let cuts = moves.iter().filter(|m| m.kind.cuts()).count() as u64;
+    assert!((1..=cuts).contains(&allowed.moves), "{allowed:?}");
+    assert!(report.detail.contains("operation s is certified"), "{report:?}");
+}
+
+#[test]
+fn a_gouge_as_deep_anywhere_else_is_still_one() {
+    // The same piece as high over Z 0 as the cut into the wall is deep. Left
+    // of the middle the tool leans away from the wall, so the lowest point of
+    // its end, at Z 0, is the rim on the far side, 10 mm from the wall: it runs
+    // through the piece. A little inside the rim, as far from it as from the
+    // end, the piece is deepest in the cutter: 0.0561 less the end's rise over
+    // that, 0.056 * tan(LEAN * 4 / 30) = 0.0022 mm at most.
+    let mut part = twisted_block();
+    part.extend(cuboid([-4., -11.5, -3.], [-2., -9., OVERCUT]));
+    let (_, report) = part_report(&checked_run(part));
+    assert_eq!(report.status, Status::Violation, "{report:?}");
+    assert!(report.moves.gouges > 0, "{report:?}");
+    let gouges: Vec<(f64, Vec3)> = report
+        .moves
+        .findings
+        .iter()
+        .filter_map(|f| Some((f.depth_mm?, f.point_mm?)))
+        .collect();
+    let deepest = gouges.iter().fold(0f64, |m, g| m.max(g.0));
+    assert!((OVERCUT - 0.004..OVERCUT + 1e-3).contains(&deepest), "{deepest}");
+    for (_, at) in gouges {
+        assert!(at[1] < -8.9 && at[2] > -0.1, "{at:?}");
+    }
+    // No deeper than the operation is certified for on its own wall.
+    assert!(report.deviations[0].certified_mm > OVERCUT * 0.99);
+    assert!(report.detail.contains("cut part part deeper"), "{report:?}");
+}
+
+#[test]
+fn a_program_read_back_is_allowed_what_its_operation_was() {
+    let part = twisted_block();
+    let planned = checked_run(part);
+    let (moves, _) = part_report(&planned);
+    let Operation::Swarf(op) = planned.operations[0].clone() else {
+        panic!("a swarf operation");
+    };
+    // The same moves given to a run that has no operation, with and without
+    // the operation named to its checks.
+    let given = |walls: Vec<SwarfWalls>| {
+        let mut m = planned.clone();
+        m.operations.clear();
+        m.verification.as_mut().unwrap().swarf = walls;
+        let mut producer = StreamProducer::new(m).unwrap();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        for motion in &moves {
+            producer
+                .push_checked_motion(motion.clone(), DEFAULT_FRAME_LIMIT, &never)
+                .unwrap();
+        }
+        let bytes = producer.finish_solid_verification(&never).unwrap();
+        let binding = Binding::new(producer.manifest()).unwrap();
+        let record = binding
+            .decode(&bytes.unwrap(), producer.completed(), None)
+            .unwrap();
+        match record.check {
+            Check::Solid { report } => *report,
+            other => panic!("{other:?}"),
+        }
+    };
+    let walls = |earlier: bool| SwarfWalls {
+        operation: op.clone(),
+        tool: planned.tools[0].clone(),
+        frame: WorkFrame::identity(),
+        earlier,
+    };
+    let known = given(vec![walls(false)]);
+    assert_eq!(known.status, Status::Clear, "{known:?}");
+    assert!(known.deviations[0].moves > 0);
+    let unknown = given(vec![]);
+    assert_eq!(unknown.status, Status::Violation, "{unknown:?}");
+    assert!(unknown.deviations.is_empty());
+    // Of a setup before, it allows no move of this run anything.
+    let earlier = given(vec![walls(true)]);
+    assert_eq!(earlier.moves.gouges, unknown.moves.gouges, "{earlier:?}");
+    assert!(earlier.deviations[0].earlier && earlier.deviations[0].moves == 0);
 }

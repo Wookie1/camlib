@@ -771,6 +771,124 @@ struct Stop {
     spent: bool,
 }
 
+/// What the proofs of a move's bodies against the facets came to.
+enum Apart {
+    /// Nothing the tool sweeps meets a facet; the lowest and highest height
+    /// over the tip of what was proven of its cutting part.
+    Proven([f64; 2]),
+    Stopped(PoseClearance),
+}
+
+/// Some of a part's facets, and how deep the cutting part may come into them.
+pub(crate) struct PartPiece<'a> {
+    pub name: &'static str,
+    pub surface: &'a ObliqueSurface,
+    pub depth_mm: f64,
+    /// For a wall that the cutter's side is let into: how deep its end may
+    /// come, which is what the rest of the part allows. None: `depth_mm` holds
+    /// for the whole cutting part.
+    pub end_mm: Option<f64>,
+}
+impl PartPiece<'_> {
+    /// The proof of `check_move` that nothing the tool sweeps meets a facet.
+    fn apart(
+        &self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        clearance_mm: f64,
+        max_tests: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<Apart, String> {
+        let (surface, gouge_tolerance_mm) = (self.surface, self.depth_mm);
+        if !(gouge_tolerance_mm.is_finite() && gouge_tolerance_mm > 0.) {
+            return Err(format!(
+                "gouge_tolerance_mm {gouge_tolerance_mm} must be finite and positive"
+            ));
+        }
+        if !(clearance_mm.is_finite() && clearance_mm >= 0.) {
+            return Err(format!(
+                "clearance_mm {clearance_mm} must be finite and not negative"
+            ));
+        }
+        let definition = tool.definition();
+        let start = pose.pose(0.)?;
+        let mut check = Check {
+            pose,
+            fixed: pose.fixed_axis(),
+            guard: surface.guard(start.tip).max(surface.guard(pose.pose(1.)?.tip)),
+            tests: 0,
+            max_tests,
+            cancel,
+        };
+        let error = surface.surface_error;
+        let cutting = |real: Solid, top_share: f64, exact: bool| Body {
+            name: "cutting part",
+            real,
+            // Without a core the cutter is proven as it is: clear of the
+            // part it still may be, touching it not.
+            proven: self
+                .end_mm
+                .map_or_else(
+                    || real.core(gouge_tolerance_mm, top_share),
+                    |end| real.side_core(gouge_tolerance_mm, end, top_share),
+                )
+                .unwrap_or(real),
+            need: error,
+            tolerance: Some(gouge_tolerance_mm),
+            exact,
+        };
+        let core;
+        if let Some(real) = tool.cutter().solid() {
+            let body = cutting(*real, tool.cutter().top_share(), true);
+            if let Some(stop) = surface.prove(&body, &mut check)? {
+                return Ok(Apart::Stopped(surface.explain(&body, stop, &check)?));
+            }
+            core = body.proven;
+        } else if let Some(shape) = tool.cutter().indexable() {
+            // Its inserts leave the middle uncut: filled cylinders around
+            // what they sweep prove it clear, and never a gouge.
+            for region in &shape.cutting().definition().regions {
+                let [r, z] = region.bounds();
+                let body = cutting(Solid::frustum(z, [r[1]; 2]), 1., false);
+                if let Some(stop) = surface.prove(&body, &mut check)? {
+                    return Ok(Apart::Stopped(surface.explain(&body, stop, &check)?));
+                }
+            }
+            let radius = definition.cutter.diameter_mm / 2.;
+            core = Solid::frustum(shape.cutting().bounds()[1], [radius; 2]);
+        } else {
+            return Err(format!(
+                "tool {}: a plasma arc or laser beam cuts through the part and has no solid cutter to prove clear of it",
+                definition.id
+            ));
+        }
+        let (parts, around) = tool.noncutting_solids();
+        let blunt = |name, solid: &Solid| Body {
+            name,
+            real: *solid,
+            proven: *solid,
+            need: clearance_mm + error,
+            tolerance: None,
+            exact: true,
+        };
+        // Usually one cylinder around all of it is far enough away. It has a
+        // small share of the work, so that a close one costs little.
+        let spent = check.tests;
+        check.max_tests = max_tests.min(spent.saturating_add(256));
+        let whole = surface.prove(&blunt("holder", around), &mut check)?.is_none();
+        (check.tests, check.max_tests) = (spent, max_tests);
+        if !whole {
+            for part in parts {
+                let body = blunt(part.name, &part.solid);
+                if let Some(stop) = surface.prove(&body, &mut check)? {
+                    return Ok(Apart::Stopped(surface.explain(&body, stop, &check)?));
+                }
+            }
+        }
+        Ok(Apart::Proven(core.heights()))
+    }
+}
+
 /// What the parts of one check share.
 struct Check<'a, C> {
     pose: &'a PoseMove,
@@ -978,89 +1096,69 @@ impl ObliqueSurface {
         max_tests: usize,
         cancel: &impl CancelSignal,
     ) -> Result<PoseClearance, String> {
-        if !(gouge_tolerance_mm.is_finite() && gouge_tolerance_mm > 0.) {
-            return Err(format!(
-                "gouge_tolerance_mm {gouge_tolerance_mm} must be finite and positive"
-            ));
+        let every = PartPiece {
+            name: "part",
+            surface: self,
+            depth_mm: gouge_tolerance_mm,
+            end_mm: None,
+        };
+        self.check_pieces(&[every], tool, pose, clearance_mm, max_tests, cancel)
+            .map(|(found, _)| found)
+    }
+
+    /// `check_move` where some faces of the part allow a deeper cut than the
+    /// others: `pieces` are the part's facets, sorted, and `self` is all of
+    /// them, which says on which side of the part the tool is. A gouge in any
+    /// piece is one of the move; short of that a piece that is not proven
+    /// leaves it unproven. With what was found, the name of its piece.
+    ///
+    /// The claim is the module's for each piece: the core for a wall's side
+    /// lies inside the core for the rest of the part (`Solid::side_core`), so
+    /// that one core stays off every facet.
+    pub(crate) fn check_pieces(
+        &self,
+        pieces: &[PartPiece<'_>],
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        clearance_mm: f64,
+        max_tests: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<(PoseClearance, &'static str), String> {
+        let mut unproven = None;
+        let mut proven = None;
+        for piece in pieces {
+            match piece.apart(tool, pose, clearance_mm, max_tests, cancel)? {
+                Apart::Proven(heights) => proven = Some(heights),
+                Apart::Stopped(found @ PoseClearance::Gouge { .. }) => {
+                    return Ok((found, piece.name));
+                }
+                Apart::Stopped(found) => {
+                    unproven.get_or_insert((found, piece.name));
+                }
+            }
         }
-        if !(clearance_mm.is_finite() && clearance_mm >= 0.) {
-            return Err(format!(
-                "clearance_mm {clearance_mm} must be finite and not negative"
-            ));
+        match (unproven, proven) {
+            (Some(found), _) => Ok(found),
+            (None, Some(heights)) => Ok((self.outside(tool, pose, heights)?, "part")),
+            (None, None) => Err("a part in pieces needs at least one".into()),
         }
+    }
+
+    /// The other half of `check_move`: a tool whose every sweep is clear of
+    /// the facets, its cutting part proven between two `heights` over the
+    /// tip, is outside the part and not wholly inside it.
+    fn outside(
+        &self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        [bottom, top]: [f64; 2],
+    ) -> Result<PoseClearance, String> {
         let definition = tool.definition();
         let start = pose.pose(0.)?;
-        let mut check = Check {
-            pose,
-            fixed: pose.fixed_axis(),
-            guard: self.guard(start.tip).max(self.guard(pose.pose(1.)?.tip)),
-            tests: 0,
-            max_tests,
-            cancel,
-        };
-        let error = self.surface_error;
-        let cutting = |real: Solid, top_share: f64, exact: bool| Body {
-            name: "cutting part",
-            real,
-            // Without a core the cutter is proven as it is: clear of the
-            // part it still may be, touching it not.
-            proven: real.core(gouge_tolerance_mm, top_share).unwrap_or(real),
-            need: error,
-            tolerance: Some(gouge_tolerance_mm),
-            exact,
-        };
-        let core;
-        if let Some(real) = tool.cutter().solid() {
-            let body = cutting(*real, tool.cutter().top_share(), true);
-            if let Some(stop) = self.prove(&body, &mut check)? {
-                return self.explain(&body, stop, &check);
-            }
-            core = body.proven;
-        } else if let Some(shape) = tool.cutter().indexable() {
-            // Its inserts leave the middle uncut: filled cylinders around
-            // what they sweep prove it clear, and never a gouge.
-            for region in &shape.cutting().definition().regions {
-                let [r, z] = region.bounds();
-                let body = cutting(Solid::frustum(z, [r[1]; 2]), 1., false);
-                if let Some(stop) = self.prove(&body, &mut check)? {
-                    return self.explain(&body, stop, &check);
-                }
-            }
-            let radius = definition.cutter.diameter_mm / 2.;
-            core = Solid::frustum(shape.cutting().bounds()[1], [radius; 2]);
-        } else {
-            return Err(format!(
-                "tool {}: a plasma arc or laser beam cuts through the part and has no solid cutter to prove clear of it",
-                definition.id
-            ));
-        }
-        let (parts, around) = tool.noncutting_solids();
-        let blunt = |name, solid: &Solid| Body {
-            name,
-            real: *solid,
-            proven: *solid,
-            need: clearance_mm + error,
-            tolerance: None,
-            exact: true,
-        };
-        // Usually one cylinder around all of it is far enough away. It has a
-        // small share of the work, so that a close one costs little.
-        let spent = check.tests;
-        check.max_tests = max_tests.min(spent.saturating_add(256));
-        let whole = self.prove(&blunt("holder", around), &mut check)?.is_none();
-        (check.tests, check.max_tests) = (spent, max_tests);
-        if !whole {
-            for part in parts {
-                let body = blunt(part.name, &part.solid);
-                if let Some(stop) = self.prove(&body, &mut check)? {
-                    return self.explain(&body, stop, &check);
-                }
-            }
-        }
+        let (_, around) = tool.noncutting_solids();
         // Nothing the tool swept meets the surface, so all of it is on one
         // side: the part's, when the way out along the axis crosses the
         // surface an odd number of times.
-        let [bottom, top] = core.heights();
         let middle = (bottom + top) / 2.;
         let (crossings, first) = self.crossings(&start, middle);
         if crossings % 2 == 1 {

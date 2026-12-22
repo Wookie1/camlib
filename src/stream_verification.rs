@@ -4,7 +4,8 @@ use crate::{
     dexel::{DexelStockSpec, SolidAssessment, SolidReport},
     kinematics::PoseMove,
     material,
-    motion::{Motion, Vec3},
+    motion::{Motion, Vec3, WorkFrame},
+    multiaxis::swarf::{CertifiedWalls, SwarfOperation, SwarfWalls, WallDeviation, WallSplit},
     pocket::Operation,
     stock::{CancelSignal, Stock},
     stream::{DEFAULT_FRAME_LIMIT, RunIdentity, RunStock, StreamManifest},
@@ -137,10 +138,20 @@ pub struct PartReport {
     pub moves: PartMoves,
     /// The finished stock against the part, at the end of the job.
     pub solid: Option<SolidReport>,
+    /// The certified deviations allowed on the walls of the swarf operations
+    /// that cut so far, on top of the tolerances and there alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deviations: Vec<WallDeviation>,
 }
 impl PartReport {
-    fn new(check: &SolidCheck, sha256: &str, moves: PartMoves, solid: Option<SolidReport>) -> Self {
-        let (status, detail) = part_status(check, &moves, solid.as_ref());
+    fn new(
+        check: &SolidCheck,
+        sha256: &str,
+        moves: PartMoves,
+        solid: Option<SolidReport>,
+        deviations: Vec<WallDeviation>,
+    ) -> Self {
+        let (status, detail) = part_status(check, &moves, solid.as_ref(), &deviations);
         Self {
             target_id: check.id.clone(),
             target_revision: check.revision.clone(),
@@ -150,6 +161,7 @@ impl PartReport {
             history_proven: check.history_proven,
             moves,
             solid,
+            deviations,
         }
     }
 }
@@ -166,8 +178,19 @@ fn part_status(
     check: &SolidCheck,
     moves: &PartMoves,
     solid: Option<&SolidReport>,
+    deviations: &[WallDeviation],
 ) -> (verification::Status, String) {
     use verification::Status;
+    // What a clear part was allowed besides its tolerance.
+    let certified: String = deviations
+        .iter()
+        .map(|d| {
+            format!(
+                "; swarf operation {} is certified to cut up to {:.4} mm into its own wall, where that is allowed too",
+                d.operation, d.certified_mm
+            )
+        })
+        .collect();
     let first = |gouge: bool| {
         moves
             .findings
@@ -210,21 +233,21 @@ fn part_status(
         Some(s) if s.gouge.assessment == SolidAssessment::WithinTolerance => (
             Status::Clear,
             format!(
-                "the finished stock is nowhere cut into part {} by more than {} mm",
+                "the finished stock is nowhere cut into part {} by more than {} mm{certified}",
                 check.id, check.tolerance_mm
             ),
         ),
         Some(_) if seen && check.history_proven => (
             Status::Clear,
             format!(
-                "every move of the job is proven not to cut part {} deeper than {} mm",
+                "every move of the job is proven not to cut part {} deeper than {} mm{certified}",
                 check.id, check.gouge_tolerance_mm
             ),
         ),
         None if seen => (
             Status::Clear,
             format!(
-                "every move of the setup is proven not to cut part {} deeper than {} mm",
+                "every move of the setup is proven not to cut part {} deeper than {} mm{certified}",
                 check.id, check.gouge_tolerance_mm
             ),
         ),
@@ -267,6 +290,12 @@ pub struct Config<G = crate::surface::SurfaceMesh> {
     pub stock_contact: Option<crate::stock_contact::Options>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solid: Option<SolidCheck<G>>,
+    /// Swarf operations this run does not plan but whose certified deviation
+    /// its checks are to allow on their own walls: those of a program read
+    /// back, and of the setups before this one. A run's own operations need
+    /// no naming here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swarf: Vec<SwarfWalls<G>>,
 }
 impl<G> Config<G> {
     pub(crate) fn map_geometry<H, E>(
@@ -303,6 +332,11 @@ impl<G> Config<G> {
                     })
                 })
                 .transpose()?,
+            swarf: self
+                .swarf
+                .into_iter()
+                .map(|w| w.map_geometry(f))
+                .collect::<Result<_, E>>()?,
         })
     }
 }
@@ -339,6 +373,20 @@ impl Config {
                     "material stage/target pair must be unique and name a manifest operation or end of run"
                         .into(),
                 );
+            }
+        }
+        for (i, walls) in self.swarf.iter().enumerate() {
+            let id = &walls.operation.id;
+            walls.frame.validate()?;
+            if !crate::tool::valid_id(id)
+                || !walls.earlier
+                    && self.swarf[..i]
+                        .iter()
+                        .any(|w| !w.earlier && w.operation.id == *id)
+            {
+                return Err(format!(
+                    "the swarf walls the checks allow a certified cut into must be named once each: {id:?}"
+                ));
             }
         }
         Ok(())
@@ -597,6 +645,9 @@ pub struct Binding {
     solid_sha256: Option<String>,
     raw_stock: bool,
     r_plane_operations: HashMap<String, ()>,
+    /// The swarf operations known to the checks: id, whether of a setup
+    /// before, and wall tolerance.
+    swarf: Vec<(String, bool, f64)>,
 }
 impl Binding {
     pub fn new(manifest: &StreamManifest) -> Result<Self, String> {
@@ -647,6 +698,10 @@ impl Binding {
                 .map(verification::identity)
                 .transpose()?,
             raw_stock: raw_stock(manifest),
+            swarf: swarf_walls(manifest, &config)
+                .into_iter()
+                .map(|w| (w.operation.id, w.earlier, w.operation.wall_tolerance_mm))
+                .collect(),
             r_plane_operations: manifest
                 .operations
                 .iter()
@@ -663,6 +718,16 @@ impl Binding {
             manifest_sha256: format!("{:x}", sha2::Sha256::digest(manifest.canonical_bytes()?)),
             identity: crate::stream::identity_bytes(manifest)?,
         })
+    }
+    /// A deviation a report allows is one of a swarf operation the run knows,
+    /// inside that operation's own tolerance.
+    fn allows(&self, d: &WallDeviation, completed: u64) -> bool {
+        d.certified_mm > 0.
+            && d.certified_mm <= d.wall_tolerance_mm
+            && d.moves <= completed
+            && self.swarf.iter().any(|(id, earlier, tolerance)| {
+                *id == d.operation && *earlier == d.earlier && *tolerance == d.wall_tolerance_mm
+            })
     }
     fn material_index(
         &self,
@@ -994,6 +1059,9 @@ impl Binding {
                     // gouge cells, at the configured tolerance.
                     || sweep_proof.as_ref().is_some_and(|p| {
                         p.decided_cells > r.gouge.possible_only_cells
+                            || p.certified_cells > r.gouge.possible_only_cells
+                            || (p.certified_cells != 0 && p.certified.is_empty())
+                            || !p.certified.iter().all(|d| self.allows(d, completed))
                             || p.tolerance_mm != c.options.gouge_tolerance()
                             || p.surface_error_mm != self.proof_source_error_mm[i]
                             // Complete history needs the raw stock, and then
@@ -1044,7 +1112,9 @@ impl Binding {
                             || f.cursor > completed
                             || !(0. ..=1.).contains(&f.fraction)
                     })
-                    || part_status(c, m, r.solid.as_ref()) != (r.status, r.detail.clone())
+                    || !r.deviations.iter().all(|d| self.allows(d, completed))
+                    || part_status(c, m, r.solid.as_ref(), &r.deviations)
+                        != (r.status, r.detail.clone())
                 {
                     return Err("finished-part check source, cursor or coverage mismatch".into());
                 }
@@ -1063,6 +1133,146 @@ fn raw_stock(manifest: &StreamManifest) -> bool {
             .indexed
             .as_ref()
             .is_none_or(|s| s.stock_before.is_none())
+}
+
+/// Every swarf operation whose certificate the run's checks know of: those the
+/// run plans, and the ones its configuration names.
+fn swarf_walls(manifest: &StreamManifest, config: &Config) -> Vec<SwarfWalls> {
+    let mut out: Vec<SwarfWalls> = manifest
+        .operations
+        .iter()
+        .filter_map(|op| {
+            let Operation::Swarf(op) = op else {
+                return None;
+            };
+            Some(SwarfWalls {
+                operation: SwarfOperation {
+                    part: None,
+                    ..op.clone()
+                },
+                tool: manifest.tools.iter().find(|t| t.id == op.tool)?.clone(),
+                frame: setup_frame(manifest),
+                earlier: false,
+            })
+        })
+        .collect();
+    for walls in &config.swarf {
+        let planned = out
+            .iter()
+            .any(|w| !walls.earlier && !w.earlier && w.operation.id == walls.operation.id);
+        if !planned {
+            out.push(walls.clone());
+        }
+    }
+    out
+}
+/// Where the run's setup is in the stock's coordinates.
+fn setup_frame(manifest: &StreamManifest) -> WorkFrame {
+    manifest
+        .indexed
+        .as_ref()
+        .map_or_else(WorkFrame::identity, |s| s.frame.clone())
+}
+
+/// A swarf operation known to the checks. Its walls are worked out when a move
+/// that is not proven without them, or the finished stock, first asks.
+struct Swarfed {
+    source: SwarfWalls,
+    /// In the stock's coordinates, and in the setup's.
+    walls: Option<[CertifiedWalls; 2]>,
+    /// The finished part, and each material target, sorted into the walls and
+    /// the rest.
+    part: Option<WallSplit>,
+    targets: Vec<Option<WallSplit>>,
+    /// It has cut: in a setup before, or by a move of this run.
+    seen: bool,
+    /// The moves proven only with the certificate, without the move being made
+    /// and with it.
+    moves: [u64; 2],
+}
+impl Swarfed {
+    fn new(source: SwarfWalls, targets: usize, completed: u64) -> Self {
+        Self {
+            // What moved before a run was resumed is unseen.
+            seen: source.earlier || completed > 0,
+            source,
+            walls: None,
+            part: None,
+            targets: (0..targets).map(|_| None).collect(),
+            moves: [0; 2],
+        }
+    }
+    /// Whether `motion` is one of its cuts.
+    fn makes(&self, motion: &Motion) -> bool {
+        !self.source.earlier && self.source.operation.id == motion.operation && motion.kind.cuts()
+    }
+    fn certify(&mut self, setup: &WorkFrame, cancel: &impl CancelSignal) -> Result<(), String> {
+        if self.walls.is_none() {
+            let own = CertifiedWalls::of(&self.source.operation, &self.source.tool, cancel)?;
+            let in_stock = own.placed(&self.source.frame);
+            let in_setup = in_stock.placed(&crate::indexed::inverse(setup));
+            self.walls = Some([in_stock, in_setup]);
+        }
+        Ok(())
+    }
+    /// What the checks allow it, once its walls are worked out; none where its
+    /// cut does not go into them.
+    fn deviation(&self) -> Option<WallDeviation> {
+        let certified_mm = self.walls.as_ref()?[0].into_mm;
+        (certified_mm > 0.).then(|| WallDeviation {
+            operation: self.source.operation.id.clone(),
+            earlier: self.source.earlier,
+            certified_mm,
+            wall_tolerance_mm: self.source.operation.wall_tolerance_mm,
+            moves: self.moves[1],
+        })
+    }
+    /// A cut of this operation that is not proven against `surface` as it is,
+    /// again with the certified deviation allowed on its own walls. `target`:
+    /// the material target `surface` is, in the setup's coordinates; none for
+    /// the finished part, in the stock's. None: nothing is certified.
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        &mut self,
+        target: Option<usize>,
+        (surface, mesh): (&ObliqueSurface, &crate::surface::SurfaceMesh),
+        setup: &WorkFrame,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        (gouge_tolerance_mm, clearance_mm, max_tests): (f64, f64, usize),
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<PoseClearance>, String> {
+        self.certify(setup, cancel)?;
+        let Some(walls) = &self.walls else {
+            return Ok(None);
+        };
+        let (walls, split) = match target {
+            None => (&walls[0], &mut self.part),
+            Some(i) => (&walls[1], &mut self.targets[i]),
+        };
+        if walls.into_mm <= 0. {
+            return Ok(None);
+        }
+        if split.is_none() {
+            *split = Some(walls.split(mesh, cancel)?);
+        }
+        let Some(split) = split else {
+            return Ok(None);
+        };
+        let (found, _) = split.check_move(
+            surface,
+            tool,
+            pose,
+            gouge_tolerance_mm,
+            clearance_mm,
+            max_tests,
+            cancel,
+        )?;
+        if found == PoseClearance::Clear {
+            self.moves[1] = self.moves[0] + 1;
+        }
+        Ok(Some(found))
+    }
 }
 
 #[derive(Clone)]
@@ -1203,6 +1413,9 @@ struct PartProof {
     before: Option<PartMoves>,
 }
 impl PartProof {
+    /// `swarfed`: the swarf operation this move is a cut of, and the frame of
+    /// the run's setup.
+    #[allow(clippy::too_many_arguments)]
     fn motion(
         &mut self,
         check: &SolidCheck,
@@ -1210,10 +1423,11 @@ impl PartProof {
         motion: &Motion,
         pose: &PoseMove,
         completed: u64,
+        swarfed: Option<(&mut Swarfed, &WorkFrame)>,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         self.before = Some(self.moves.clone());
-        let found = self.surface.check_move(
+        let mut found = self.surface.check_move(
             tool,
             pose,
             check.gouge_tolerance_mm,
@@ -1221,6 +1435,27 @@ impl PartProof {
             check.max_tests,
             cancel,
         )?;
+        let mut allowed = String::new();
+        if found != PoseClearance::Clear
+            && let Some((swarfed, setup)) = swarfed
+            && let Some(again) = swarfed.check(
+                None,
+                (&self.surface, &check.surface),
+                setup,
+                tool,
+                pose,
+                (check.gouge_tolerance_mm, check.clearance_mm, check.max_tests),
+                cancel,
+            )?
+        {
+            found = again;
+            if let Some(d) = swarfed.deviation() {
+                allowed = format!(
+                    " ({:.4} mm more than the tolerance is allowed, on the operation's own certified wall alone)",
+                    d.certified_mm
+                );
+            }
+        }
         let (fraction, depth_mm, point_mm, reason) = match found {
             PoseClearance::Clear => {
                 self.moves.proven += 1;
@@ -1233,14 +1468,14 @@ impl PartProof {
             } => {
                 self.moves.gouges += 1;
                 let reason = format!(
-                    "it cuts {depth_mm:.4} mm deep at ({:.3}, {:.3}, {:.3})",
+                    "it cuts {depth_mm:.4} mm deep at ({:.3}, {:.3}, {:.3}){allowed}",
                     point[0], point[1], point[2]
                 );
                 (at, Some(depth_mm), Some(point), reason)
             }
             PoseClearance::Unproven { at, reason } => {
                 self.moves.unproven += 1;
-                (at, None, None, reason)
+                (at, None, None, format!("{reason}{allowed}"))
             }
         };
         if self.moves.findings.len() < PART_FINDINGS {
@@ -1328,6 +1563,9 @@ pub(crate) struct Runtime {
     /// Per surface target: its facets for a turning tool, once one moves.
     turning: Vec<Option<ObliqueSurface>>,
     part: Option<PartProof>,
+    swarfed: Vec<Swarfed>,
+    /// Places the setup's coordinates in the stock's.
+    frame: WorkFrame,
     /// The stream's curve tolerance (validated every motion already).
     sweep_tolerance_mm: f64,
     sweep_options: crate::stock::SweepOptions,
@@ -1401,6 +1639,11 @@ impl Runtime {
                 .map(|c| c.target.prepare(c.options))
                 .collect::<Result<_, _>>()?,
             turning: binding.config.material.iter().map(|_| None).collect(),
+            swarfed: swarf_walls(manifest, &binding.config)
+                .into_iter()
+                .map(|w| Swarfed::new(w, binding.config.material.len(), completed))
+                .collect(),
+            frame: setup_frame(manifest),
             part: binding
                 .config
                 .solid
@@ -1511,15 +1754,32 @@ impl Runtime {
         for proof in self.proofs.iter_mut().flatten() {
             proof.begin_motion(completed);
         }
+        for swarfed in &mut self.swarfed {
+            swarfed.moves[0] = swarfed.moves[1];
+        }
+        let mut swarfed = self.swarfed.iter_mut().find(|s| s.makes(motion));
+        if let Some(swarfed) = &mut swarfed {
+            swarfed.seen = true;
+        }
         for (i, proof) in self.proofs.iter_mut().enumerate() {
             let Some(proof) = proof else { continue };
-            if motion.axis.is_fixed() {
+            if motion.axis.is_fixed()
+                && (swarfed.is_none() || proof.proves(tool, motion, tolerance, cancel)?)
+            {
                 proof.motion(tool, motion, tolerance, cancel)?;
                 continue;
             }
             // The same claim for a tool that turns (`docs/multi-axis.md`
-            // 8.4), against the target's facets.
-            let placed = placed.as_ref().ok_or(TURNING)?;
+            // 8.4), against the target's facets; and for one that cuts a
+            // swarf wall, which may go into that wall by what is certified.
+            let own;
+            let pose = match &placed {
+                Some(p) => p.in_setup,
+                None => {
+                    own = crate::indexed::setup_pose(None, tool.definition(), motion, tolerance)?;
+                    &own
+                }
+            };
             let c = &self.tracker.binding.config.material[i];
             let gouge = c.options.gouge_tolerance();
             let found = match &c.target {
@@ -1528,7 +1788,21 @@ impl Runtime {
                         self.turning[i] = Some(ObliqueSurface::new(&t.surface, cancel)?);
                     }
                     let surface = self.turning[i].as_ref().ok_or(TURNING)?;
-                    surface.check_move(tool, placed.in_setup, gouge, 0., TURNING_TESTS, cancel)?
+                    let found = surface.check_move(tool, pose, gouge, 0., TURNING_TESTS, cancel)?;
+                    match swarfed.as_deref_mut() {
+                        Some(swarfed) if found != PoseClearance::Clear => swarfed
+                            .check(
+                                Some(i),
+                                (surface, &t.surface),
+                                &self.frame,
+                                tool,
+                                pose,
+                                (gouge, 0., TURNING_TESTS),
+                                cancel,
+                            )?
+                            .unwrap_or(found),
+                        _ => found,
+                    }
                 }
                 _ => PoseClearance::Unproven {
                     at: 0.,
@@ -1538,10 +1812,15 @@ impl Runtime {
             let at = match found {
                 PoseClearance::Clear => None,
                 PoseClearance::Gouge { at, .. } | PoseClearance::Unproven { at, .. } => {
-                    Some(placed.in_setup.pose(at.clamp(0., 1.))?.tip)
+                    Some(pose.pose(at.clamp(0., 1.))?.tip)
                 }
             };
-            proof.turning(tool, motion, at);
+            if at.is_some() && motion.axis.is_fixed() {
+                // It says better which cells an upright tool reaches.
+                proof.motion(tool, motion, tolerance, cancel)?;
+            } else {
+                proof.turning(tool, motion, at);
+            }
         }
         if let (Some(part), Some(check)) =
             (&mut self.part, self.tracker.binding.config.solid.as_ref())
@@ -1554,7 +1833,8 @@ impl Runtime {
                     &own
                 }
             };
-            part.motion(check, tool, motion, pose, completed, cancel)?;
+            let swarfed = swarfed.map(|s| (s, &self.frame));
+            part.motion(check, tool, motion, pose, completed, swarfed, cancel)?;
         }
         if !self.tracker.binding.config.motion_checks() {
             return Ok(None);
@@ -1660,6 +1940,27 @@ impl Runtime {
         {
             part.moves = before;
         }
+        if !commit {
+            for swarfed in &mut self.swarfed {
+                swarfed.moves[1] = swarfed.moves[0];
+            }
+        }
+    }
+    /// What is certified of the swarf walls cut so far, where a cut goes into
+    /// them, in the stock's coordinates or the setup's.
+    fn certified(
+        &mut self,
+        in_setup: bool,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<(CertifiedWalls, WallDeviation)>, String> {
+        let mut out = vec![];
+        for swarfed in self.swarfed.iter_mut().filter(|s| s.seen) {
+            swarfed.certify(&self.frame, cancel)?;
+            if let (Some(walls), Some(deviation)) = (&swarfed.walls, swarfed.deviation()) {
+                out.push((walls[usize::from(in_setup)].clone(), deviation));
+            }
+        }
+        Ok(out)
     }
     /// The run against the finished part, once every move is made.
     pub fn solid(
@@ -1668,23 +1969,33 @@ impl Runtime {
         completed: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Vec<u8>>, String> {
-        let b = &self.tracker.binding;
-        let (Some(part), Some(check), Some(sha256)) =
-            (&self.part, &b.config.solid, &b.solid_sha256)
-        else {
+        let b = self.tracker.binding.clone();
+        let (Some(check), Some(sha256)) = (&b.config.solid, &b.solid_sha256) else {
+            return Ok(None);
+        };
+        let certified = self.certified(false, cancel)?;
+        let Some(part) = &self.part else {
             return Ok(None);
         };
         let compared = if check.compare {
-            Some(stock.dexel()?.compare_solid(
+            let beyond = |p: Vec3| {
+                certified
+                    .iter()
+                    .map(|(walls, _)| walls.beyond(p))
+                    .fold([f64::INFINITY; 2], |a, b| [a[0].min(b[0]), a[1].min(b[1])])
+            };
+            Some(stock.dexel()?.compare_certified(
                 &check.surface.triangles,
                 check.surface.surface_error_mm,
                 check.tolerance_mm,
+                &beyond,
                 cancel,
             )?)
         } else {
             None
         };
-        let report = PartReport::new(check, sha256, part.moves.clone(), compared);
+        let deviations = certified.into_iter().map(|(_, d)| d).collect();
+        let report = PartReport::new(check, sha256, part.moves.clone(), compared, deviations);
         let mut progress = self.tracker.progress.clone();
         progress.records += 1;
         let bytes = self.encode(&Record {
@@ -1747,6 +2058,12 @@ impl Runtime {
         let (i, cursor) = self.tracker.pending.ok_or("no material check active")?;
         if cursor != completed {
             return Err("stock advanced during material check".into());
+        }
+        if matches!(self.targets[i], material::PreparedMaterial::Surface(_)) {
+            let certified = self.certified(true, cancel)?;
+            if let Some(proof) = &mut self.proofs[i] {
+                proof.certify(certified);
+            }
         }
         let b = &self.tracker.binding;
         let context = material::Context {
