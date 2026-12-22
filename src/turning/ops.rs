@@ -7931,16 +7931,6 @@ impl TurnReplay {
     }
 }
 
-impl TurnReplay {
-    /// Go on after moves this replay did not make (`range.rs` made them): on
-    /// the stock they left, from the tool and the controlled point ([radius,
-    /// z]) they stopped at.
-    pub(super) fn resume(&mut self, stock: TurnStock, last: Option<(String, [f64; 2])>) {
-        self.stock = Some(stock);
-        self.last = last;
-    }
-}
-
 /// The turned stock compared with the part (a lathe run's material check).
 ///
 /// Gouges are excluded per move, exactly: every planned (and every replayed
