@@ -1262,11 +1262,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                 tries.push((sizes[a.step] + across + sizes[b.step], i, j));
             }
         }
-        tries.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-        });
+        tries.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         for (_, i, j) in tries {
             if self.cancel.is_cancelled() {
                 return Err("bevel cut planning cancelled".into());
@@ -1294,8 +1290,7 @@ impl<C: CancelSignal> Planner<'_, C> {
         feed: f64,
     ) -> Result<Option<Vec<Leg>>, String> {
         let whole = |size: [f64; 2]| -> Result<Option<Vec<Leg>>, String> {
-            let [out, back] =
-                [0, 1].map(|k| Self::aside(ends[k], k == 1, found[k].way, size[k]));
+            let [out, back] = [0, 1].map(|k| Self::aside(ends[k], k == 1, found[k].way, size[k]));
             let Some(turn) = self.swung(&out, &back, swing, feed) else {
                 return Ok(None);
             };
