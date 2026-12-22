@@ -3871,7 +3871,8 @@ whole turn; there is no seam.
 
 - `stock_radius_mm`: the stock's greatest distance from the axis (default
   `radius_mm`). On `DexelStockSpec` stock the plan starts from what the run
-  has left, otherwise from a full bar of it. `stock_x_mm`: the stock's ends
+  has left, its depths measured from the highest of it over the work;
+  otherwise from a full bar of it. `stock_x_mm`: the stock's ends
   along the axis, where the work meets them (needed by a stock-edge entry).
 - **Outlines are never overcut.** A cutter over the axis reaches further round
   than its radius (3 mm of radius reach 3.0114 mm on a 40 mm bar), so y is

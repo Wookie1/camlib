@@ -1013,6 +1013,65 @@ fn a_wrapped_line_is_one_block_and_on_the_cylinder() {
     }
 }
 
+/// The bar is 20 in radius behind z -40 and turned to 15 where the drawing is:
+/// 0.2 deep is 0.2 for the cutter there, not 5.2 from the bar's own radius. A
+/// cell of 0.5 on the diameter stands out of it by 0.71 at most, so 2 mm of
+/// cutting length are enough.
+#[test]
+fn a_mark_on_a_turned_diameter_is_as_deep_as_it_is_drawn() {
+    let operation: Operation = serde_json::from_value(serde_json::json!({
+        "kind": "wrap",
+        "id": "mark",
+        "tool": "engraver",
+        "work": {
+            "kind": "trace",
+            "id": "mark",
+            "tool": "engraver",
+            "paths": [{
+                "start_mm": [28., 0.],
+                "segments": [{"kind": "line", "end_mm": [32., 15. * PI]}],
+            }],
+            "top_z_mm": 0.,
+            "depth_z_mm": -0.2,
+            "stepdown_mm": 0.5,
+            "clearance_z_mm": 7.,
+            "feed_mm_min": 300.,
+            "plunge_mm_min": 100.,
+            "tolerance_mm": 1e-4,
+            "spindle_rpm": 5000.,
+            "work_offset": 1,
+            "tool_number": 8,
+            "length_register": 8,
+            "coolant": "off",
+        },
+        "axis": {"point_mm": [0., 0., 0.], "direction": [0., -1., 0.], "zero": [0., 0., 1.]},
+        "radius_mm": 15.,
+        "stock_radius_mm": 20.,
+        "walls": {"kind": "parallel", "held_at": "surface"},
+        "tolerance_mm": 0.002,
+    }))
+    .unwrap();
+    let [facing, rough] = face_and_rough();
+    let mark = MillTurnOperation::Mill {
+        operation: Box::new(operation),
+        at: Place::Round {
+            path: RoundPath::Joints,
+        },
+    };
+    let mut j = job(vec![facing, rough, finish(), mark]);
+    j.live_tools
+        .push(live(end_mill("engraver", 1., 2., 20.), 8, Station::Radial));
+    let run = plan(&j, &never).unwrap();
+    let cuts: Vec<&MillBlock> = blocks(&run.events)
+        .into_iter()
+        .filter(|b| b.kind == MoveKind::Cut)
+        .collect();
+    assert_eq!(cuts.len(), 1);
+    for x in [cuts[0].curve.start()[0], cuts[0].curve.end()[0]] {
+        assert!((x - 14.8).abs() < 1e-9, "{x}");
+    }
+}
+
 /// Modes out of place are caught when a program is run as events.
 #[test]
 fn a_program_with_a_wrong_mode_is_refused() {

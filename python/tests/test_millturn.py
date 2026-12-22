@@ -469,7 +469,9 @@ class MillTurnTest(unittest.TestCase):
                 places = {round(words(line)["C"]) % 360 for line in lines if "C" in words(line)}
                 self.assertTrue({270, 150, 30} <= places, places)
                 self.assertEqual(sum(words(line).get("X") == 12 for line in lines), 1)
-                self.assertEqual(sum(line.startswith("G1 Z-4") for line in lines), 3)
+                # (By the word: turning passes to beyond Z -40 begin with the same letters.)
+                drills = [line for line in lines if line.startswith("G1") and words(line).get("Z") == -4]
+                self.assertEqual(len(drills), 3)
                 self.assertAlmostEqual(plan.ray("z", (0.25, 6.25))[0][-1][1], -4, delta=0.01)
 
     def test_a_tapped_cross_hole(self):
@@ -599,17 +601,22 @@ class MillTurnTest(unittest.TestCase):
         plan = hexagon_job().plan()
         cuts = [e["block"] for e in plan.events if e["kind"] == "block" and e["block"]["kind"] == "cut"]
         self.assertGreater(len(cuts), 12)
-        inner = math.inf
+        # The hexagon's sides are 9 from the axis and 2 x 9 tan 30 long.
+        half = 9 * math.tan(math.pi / 6)
         for block in cuts:
             (x0, y0, _), (x1, y1, _) = block["curve"]["start"], block["curve"]["end"]
             self.assertEqual((y0, y1), (0, 0))
             for k in range(21):
-                # The work turned by C sees the tool at -C. The nearest flat of a regular hexagon is the one its
-                # direction is within 30 degrees of; the cutter, 5 in radius, stands 5 off it.
+                # The work turned by C sees the tool at -C. The nearest side is the one its direction is within 30
+                # degrees of. The cutter, 5 in radius, touches the hexagon all the way round: beside a side its centre
+                # is 14 from the axis across it; round a corner it is 5 from the corner, 9 / cos 30 + 5 = 15.392 from
+                # the axis, which is only 13.330 across either side and cuts nothing.
                 x, c = (a + k / 20 * (b - a) for a, b in ((x0, x1), block["c_rad"]))
                 off = (-c + math.pi / 6) % (math.pi / 3) - math.pi / 6
-                inner = min(inner, x * math.cos(off))
-        self.assertAlmostEqual(inner, 14, delta=0.01 + 0.005 + 1e-6)
+                across, beside = x * math.cos(off) - 9, abs(x * math.sin(off)) - half
+                near = math.hypot(max(across, 0), max(beside, 0))
+                # The contour's own 0.01 and the blocks' 0.005.
+                self.assertAlmostEqual(near, 5, delta=0.01 + 0.005 + 1e-6)
         possible, certain = plan.ray("x", (0.25, -2.25))
         self.assertAlmostEqual(possible[0][0], -9, delta=0.36)
         self.assertAlmostEqual(certain[0][1], 9, delta=0.36)
