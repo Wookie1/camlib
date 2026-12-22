@@ -147,6 +147,10 @@ trim chord is bounded by the control polygon of the trimming curve's own
 span. The mesh has about twice the facets of the kernel's own (unproven)
 triangulation at the same deflection.
 
+An edge so short that the kernel meshes it as one point (a few nanometres,
+as two offsets of a spline outline leave) is one vertex of the mesh on every
+face it bounds (#714); what that moves is part of the measured error.
+
 Offset curves are exported too (#666): the edges `offset2D` leaves on a
 spline wire, as trimming curves and as the basis curves of extruded walls.
 An offset curve is its basis curve moved along its unit normal (in 3D, its

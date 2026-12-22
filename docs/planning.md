@@ -127,8 +127,15 @@ checks. The loop does not claim arbitrary surface reach or invent new paths.
 `schedule_engagement(program, stock, policy=EngagementFeedPolicy(...),
 initial_stock=..., sweep=...)` returns a new typed program and per-move report.
 Thresholds strictly increase within 0–360 degrees; caps are positive, finite and
-nonincreasing (equal adjacent caps are valid). The report binds source, policy,
-stock, exact motion and committed stock generation.
+nonincreasing (equal adjacent caps are valid). `engagement_feed_bands` builds
+such bands from a caller-supplied reference feed, peripheral contact angle and
+maximum feed cap using the radial chip-thinning formula for side-milling
+engagement (with a `0.0` degree band capping feed at most at `max_feed_mm_min`). Because
+`schedule_engagement` bounds total leading angular extent rather than contact
+orientation, narrow forward-edge contact can still reach full chip thickness;
+the helper assumes no cutting data and does not certify chip thickness for
+arbitrary contact orientations. The report binds source, policy, stock, exact
+motion and committed stock generation.
 
 The angle a band is compared with is the cutter's contact on its leading side
 (`EngagementScene::check_leading`, #23): the contact that sets the chip
@@ -136,16 +143,20 @@ thickness. Behind the cutter is its own trail. A move's `upper_angle_deg` is
 an upper bound proven under the lowest band threshold it can be proven under
 (found by bisection over the policy's thresholds), not the tightest bound
 there is: finer bands give a closer one. Measured on the benchmark's adaptive
-workloads with bands every 5 degrees set for a constant chip thickness, the
-bound is 2 to 4 degrees over the largest contact angle measured on the move,
-and the chip is never over its target.
+workloads with bands every 5 degrees set for a constant peripheral chip
+thickness (`feed * sin(min(contact_angle, 90°))`, which uses total leading
+contact angle rather than contact orientation), the bound is 2 to 4 degrees
+over the largest contact angle measured on the move, and that peripheral chip
+metric never exceeds its target.
 
 A move has one feed, set by its largest contact, so a move that runs from a
 light cut into a heavy one is slow, with a thin chip, along the light part.
 `EngagementFeedPolicy(..., split_moves_mm=1.0)` feeds such a move in pieces:
-a bounded move at least twice that long is cut into equal pieces no shorter
-than it, each bounded as a move of its own on the stock the pieces before it
-leave, and neighbouring pieces that take one feed are joined again. A piece
+a bounded move at least twice that long is split along coarse pieces no shorter
+than it, each bounded as a move of its own on the stock the prefix before it
+leaves; feed-band transitions are refined within coarse pieces, neighbouring
+pieces that take one feed are joined again, and short runs are conservatively
+coalesced so no emitted piece is shorter than `split_moves_mm`. A piece
 is never fed over its own band's cap, nor slower than the whole move would
 be. The pieces are parts of the move's own line or circle, so the path is
 unchanged; the scheduled program has more blocks, and since motion ids rise
@@ -163,7 +174,9 @@ measured contact angles):
 | 1 | 92.6% | 396 | 44.8 |
 | 0.5 | 94.9% | 478 | 44.1 |
 
-The chip is never over its target at any setting.
+Under that peripheral contact-angle metric (not accounting for arbitrary
+forward-edge contact orientation), the chip never exceeds its target at any
+setting.
 
 Legacy empty `tool_limits` retains horizontal flat-cutter line/XY-arc slowdown
 behavior and explicit `unresolved="refuse"` or `"preserve"`. Supplying

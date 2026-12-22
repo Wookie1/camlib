@@ -294,7 +294,14 @@ _EXPORTS = {
     ),
     **dict.fromkeys(("cutting_data", "CuttingData"), "cutting"),
     **dict.fromkeys(
-        ('EngagementFeedBand', 'EngagementFeedPolicy', 'EngagementScheduledProgram', 'schedule_engagement'), 'cutting'
+        (
+            'EngagementFeedBand',
+            'EngagementFeedPolicy',
+            'EngagementScheduledProgram',
+            'engagement_feed_bands',
+            'schedule_engagement',
+        ),
+        'cutting',
     ),
 }
 

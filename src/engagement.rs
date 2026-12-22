@@ -449,6 +449,7 @@ pub struct EngagementScene {
     index: Vec<IndexNode>,
     roots: Vec<usize>,
 }
+#[derive(Clone)]
 pub(crate) struct SceneMark {
     supports: usize,
     index: usize,
