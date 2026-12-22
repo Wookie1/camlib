@@ -3657,6 +3657,126 @@ move). They are streamed one at a time. The moves are part of the job's
 identity: the operation's input digest and regeneration cache key cover every
 coordinate, computed in one pass.
 
+## Several setups on one stock
+
+A job whose setups cut the same piece from different directions keeps **one** tri-dexel stock, in the part's own
+coordinates. Each setup starts from exactly what the ones before it left, undercuts included, so a later setup's rest
+cuts, entries and rapids see the earlier cuts.
+
+```python
+job = camlib.Job(
+    "bracket", "1", setups,
+    stock=camlib.DexelStockSpec((0, -20, -20), (40, 20, 20), cell_size_mm=0.25),
+    part=camlib.SolidCheck("bracket", "1", finished_part_mesh, tolerance_mm=0.4, gouge_tolerance_mm=0.02),
+)
+```
+
+- `Setup.frame` places a setup in the part: its origin and directions in the part's coordinates, its z the way the tool
+  points (tip to spindle). Every operation is written in the setup's own coordinates, as in any setup, with +Z up.
+- Leave `Setup.stock` `None`. Planners work from a height view of the shared stock along the setup's Z, on a grid over
+  the whole stock at its cell size; give a `StockSpec` box there (it must cover the whole stock) for another cell size.
+- `part` is optional: the finished part, a closed mesh in the part's coordinates. Every move of every setup is proven
+  not to cut into it, and the finished stock is compared with it once, after the last setup. Where two cut walls meet
+  the rays decide to about 1.5 cells, so `tolerance_mm` should be no less; `gouge_tolerance_mm` is the moves' own.
+
+`job.regenerate()` runs the setups in order. `run.results[setup_id]` has the stock it left (`state`), every check
+result that is not clear (`findings`, `status`) and its joint values (`rotary`); `run.part` is the finished stock against
+the part and `run.status` the worst of all. `job.record(setup_id)`, `job.post(setup_id)` and `job.post_nc(setup_id)` run
+the setups before it first; `stock_before=run.results[...]` gives them what those left instead.
+
+### By hand, or on a rotary table (3+1)
+
+Without `Setup.rotary` the operator turns the part between the setups, and each setup is a program of its own. With it
+the machine turns the part. Declare its joints as [the machine's kinematics](python.md), with the part placed on it by
+`part_to_machine`:
+
+```python
+a = camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 120), 3600, travel_deg=(-10, 370), clamp_codes=("M10", "M11"))
+table = camlib.RotaryMachine(
+    camlib.Kinematics((a,), gauge_mm=(0, 0, 600), part_to_machine=camlib.WorkFrame((0, 0, 120))),
+    min_mm=(-300, -200, -500), max_mm=(300, 200, 0),
+    crash_model=machine_model,
+)
+
+# The four sides of a bar along X: the table turns about -X, so at A 90 the part's -Y is up.
+sides = [(0, 0, 1), (0, -1, 0), (0, 0, -1), (0, 1, 0)]
+setups = tuple(
+    camlib.Setup(
+        f"side{k}",
+        stock=None,
+        tools=(mill,),
+        operations=(camlib.OperationNode(pocket),),
+        initial_position_mm=(0, 0, 50),
+        frame=camlib.WorkFrame((0, 0, 0), (1, 0, 0), (0, z[2], -z[1]), z),
+        verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+        rotary=table,
+        index_position_mm=(0, 0, -100) if k else None,
+    )
+    for k, z in enumerate(sides)
+)
+```
+
+`frame.z` is all that says which way up: the job solves the joint values. `index_position_mm` is where machine X, Y and
+Z stand while the machine turns **to** a setup: with the tool clear of the part, what holds it and the turning table.
+There is no default, and a setup the machine turns to is refused without one.
+
+### On two rotary axes (3+2)
+
+The same, with both joints declared and each setup's plane tilted. This one looks at a face 30 degrees from the top,
+its X along the face:
+
+```python
+c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
+tilted = camlib.WorkFrame(origin_mm=(60, 20, 40), x=(c, 0, -s), y=(0, 1, 0), z=(s, 0, c))
+trunnion = camlib.RotaryMachine(
+    camlib.Kinematics(
+        (
+            camlib.RotaryJoint("A", "work", (-1, 0, 0), a_point, 3600, travel_deg=(-120, 30)),
+            camlib.RotaryJoint("C", "work", (0, 0, -1), c_point, 7200, wraps=True),
+        ),
+        part_to_machine=part_on_table,
+        prefer=("A", "-"),
+    ),
+    min_mm=low, max_mm=high,
+)
+camlib.Setup("chamfered_face", stock=None, frame=tilted, rotary=trunnion, index_position_mm=(0, 0, -50), ...)
+```
+
+Two joints usually reach a direction in two ways. The job takes, in this order: one that keeps the setup's start and its
+whole stock inside the linear travel; the sign `prefer` asks for; the least turning time from the setup before.
+`job.compile().setup(id).rotary` says what was taken (`rotary_deg`, `index_time_s`, the range of machine X, Y and Z over
+the stock, `linear_mm`, whether that whole range is in the travel, `whole_stock_in_travel`, and how the setup's X lies on
+the machine, `x_turn_deg`) and lists every other solution with its `reason`. `RotaryMachine(rotary_deg=...)` states the
+values instead.
+
+### What is refused, and when
+
+Before anything moves, naming the setup: a direction the joints cannot give, or only outside their travel (with the angle
+it would take); a setup whose start is outside the linear travel in every solution; a stated `rotary_deg` that does not
+point the tool along the setup's Z.
+
+While a setup is planned: a move that leaves the linear travel; and the move to the next setup when it is not proven
+clear. That move is part of the setup it leaves: up to the index position, across, brakes off, the turn, brakes on,
+across and down to the next setup's start. The tool, its holder included, is checked against the stock all the way round,
+and with `crash_model` (the machine's bodies, with the same kinematics) every body against every other, the two that may
+touch named. One joint turns at a time where that is needed to pass, and where the machine's rapids are not declared to
+run on a line. The brake moves are typed events (`camlib.motion.RotaryClamp`).
+
+The checks of a setup are those of any setup, in its own coordinates: a scene's fixtures are where they stand in that
+setup. The machine's own bodies are proven for the index move here, and for the cutting moves by the posted program's
+check against `Machine.crash_model`.
+
+### Programs
+
+`job.post_nc(setup_id, machine=...)` writes one setup's program. Where the machine turns, `Machine.kinematics` must be the
+ones the setups were planned for. `job.post_program(machine=..., path=..., accept=...)` writes one program for the whole
+job, with the index moves between; it is read back, and what was read is run on the one stock with every setup's checks
+and the comparison with the finished part before the file is released. The machine's bodies are checked by `post_nc`, not
+for the joined program, so it always needs `accept={"unchecked_machine"}`. `job.programs()` gives the planned programs and
+their joint values to a post of your own.
+
+Not supported: lathe setups, declared blanks (`InitialStock`) and the regeneration cache on a shared stock.
+
 ## Plasma and laser cutting: `ThermalCut`
 
 Required: `parts` (a `PlanarRegion`: each component is a part to keep, with its

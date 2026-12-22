@@ -606,8 +606,8 @@ class Job:
             for setup in setups:
                 if setup.rotary is not None or setup.index_position_mm is not None or setup.stock is None:
                     raise ValueError(
-                        f"setup {setup.id!r}: a setup on a rotary machine, or without its own stock, cuts the stock its "
-                        "job's setups share: give Job(stock=DexelStockSpec(...)) in the part's coordinates"
+                        f"setup {setup.id!r}: a setup on a rotary machine, or without its own stock, cuts the stock "
+                        "its job's setups share: give Job(stock=DexelStockSpec(...)) in the part's coordinates"
                     )
             if self.part is not None:
                 raise ValueError(

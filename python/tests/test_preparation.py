@@ -65,6 +65,34 @@ class PreparationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stale'):
             confirmed_initial_stock(proposal, confirmation)
 
+    def test_a_blank_turned_over_is_an_outer_solid(self):
+        # Half a turn about X: the scan's 1 to 2 mm heights and its 2.6 mm square are the same box either way up.
+        over = WorkFrame((0, 0, 0), (1, 0, 0), (0, -1, 0), (0, 0, -1))
+
+        def place(source_enclosure):
+            return blank_placements(
+                surface(),
+                (over,),
+                ((0.2, 0.2, 1), (2.8, 2.8, 2)),
+                StockSpec((0, 0, 0), (3, 3, 3), 1.1),
+                declaration(),
+                tolerance_mm=1e-6,
+                max_work=100000,
+                max_candidates=4,
+                ambiguity_gap_mm=0.01,
+                source_enclosure=source_enclosure,
+            )['proposals'][0]
+
+        with self.assertRaisesRegex(ValueError, "outer_solid"):
+            place('top_down_outer')
+        proposal = place('outer_solid')
+        self.assertAlmostEqual(proposal['score_mm'], 0)
+        self.assertIsNone(proposal['reason'])
+        blank = confirmed_initial_stock(proposal, confirm_blank(proposal, who='test engineer'))
+        # Nothing is certain under a surface that was the bottom; the tops still hold it: 2 mm, and the error.
+        self.assertEqual({low for low, _ in blank.bounds_mm}, {0})
+        self.assertAlmostEqual(max(high for _, high in blank.bounds_mm), 2, delta=1e-3)
+
     def test_ambiguous_upright_fit_never_selects_automatically(self):
         orientations = (WorkFrame(), WorkFrame(x=(0, 1, 0), y=(-1, 0, 0)))
         report = blank_placements(

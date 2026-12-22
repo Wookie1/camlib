@@ -89,7 +89,7 @@ CRC-32), then the payload. Kinds (`src/stream.rs`):
 | 8 | Verification | A check record for a move or a material stage (JSON) |
 | 9 | Control | Typed control events (version 2 runs) |
 | 10 | Turn chunk | One lathe move and its turning stock change |
-| 11 | Dexel chunk | One milling move on tri-dexel stock and the rays it changed |
+| 11 | Dexel chunk | One milling move on tri-dexel stock and the rays it changed. The curve's kind byte holds the law of the tool's axis in its high four bits (0: it stands; else the law's numbers follow the curve). The move is in the setup's coordinates, the rays in the stock's |
 | 12 | Progress | Planning progress (JSON); sent only when asked, never stored (#198) |
 
 Every frame carries the run id, revision and manifest digest. A frame from
@@ -276,6 +276,20 @@ none (its columns reach its box's faces).
   leaves uncertain is clear when one ray grid proves the swept assembly misses
   possible material (`DexelStock::proves_clear`); violations come from the
   height view's certain material.
+- **One stock for a job's setups** (`src/indexed.rs`, #3, #5): the manifest's
+  `indexed` places the run's setup in the stock's (the part's) coordinates,
+  with the stock the setup before left (`stock_before`, every ray to the last
+  bit), the machine and its joint values, and the setup the machine turns to
+  next. Motions stay in setup coordinates everywhere; `PoseMove::of(motion,
+  frame, ..)` places one in the part, and sweep, contact, travel and gouge
+  proofs take that. The producer plans on a height view along the setup's axis
+  (`DexelStock::setup_view`), taken again before each operation and an upper
+  bound in between; a receiver holds the stock only. The index move is the end
+  of the run it leaves, its beginning marked by an "index" operation control.
+  A checkpoint written while the tool leans holds its direction (flag 4). The
+  run's one check against the finished part is its last verification record
+  (`Check::Solid`), made before the end frame; a run that asks for it does not
+  finish without it.
 - **Tri-dexel material** (`src/dexel/material.rs`,
   `DexelStock::compare_solid`, Python `DexelStockState.compare_solid`):
   dexel stock against a closed triangle mesh of the part with a stated
