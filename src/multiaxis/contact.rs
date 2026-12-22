@@ -54,9 +54,8 @@ impl Contact {
         let (sl, cl) = metallic::sincos(lead);
         let (st, ct) = metallic::sincos(tilt);
         let side = cross(self.normal, self.feed);
-        let v = std::array::from_fn(|i| {
-            sl * self.feed[i] + cl * (ct * self.normal[i] + st * side[i])
-        });
+        let v =
+            std::array::from_fn(|i| sl * self.feed[i] + cl * (ct * self.normal[i] + st * side[i]));
         unit(v).unwrap_or(self.normal)
     }
 }
@@ -425,13 +424,7 @@ impl DriveSurface {
     /// How `cutter` fits the part at `contact` (on `facet`) with the tool
     /// along `axis`. The contact itself must be one the cutter has
     /// (`PreparedCutter::tip_for_contact`).
-    pub fn fit(
-        &self,
-        facet: usize,
-        contact: &Contact,
-        axis: Vec3,
-        cutter: &PreparedCutter,
-    ) -> Fit {
+    pub fn fit(&self, facet: usize, contact: &Contact, axis: Vec3, cutter: &PreparedCutter) -> Fit {
         let (n, f) = (contact.normal, contact.feed);
         let g = cross(n, f);
         // A flat face lying on the part has no curvature.

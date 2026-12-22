@@ -1100,8 +1100,7 @@ fn lay(
         (0..last)
             .map(|i| {
                 let (a, b) = (&rulings[i], &rulings[i + 1]);
-                let normal =
-                    wall::facing(a, b, 0.5, 0.5, whole.side).unwrap_or(middles[i].2);
+                let normal = wall::facing(a, b, 0.5, 0.5, whole.side).unwrap_or(middles[i].2);
                 let mut patch = path::patch(a, b, normal, band);
                 patch.span = spans[i];
                 patch
@@ -1125,12 +1124,8 @@ fn lay(
             op.lead_angle_deg.to_radians(),
             share_mm,
         )?;
-        let deepest = Sweep::new(body, &[&pair[0], &pair[1]])?.deepest(
-            &patches,
-            -found[0],
-            resolution,
-            cancel,
-        )?;
+        let deepest = Sweep::new(body, &[&pair[0], &pair[1]])?
+            .deepest(&patches, -found[0], resolution, cancel)?;
         let allowed = op.wall_tolerance_mm - whole.error_mm;
         if deepest > allowed && -found[0] <= allowed {
             return Err(format!(

@@ -28,11 +28,7 @@ pub(crate) fn cylinders(tool: &PreparedAssembly) -> Vec<[f64; 3]> {
     }
     out.push([at, assembly.stickout_mm, cutter.shank_diameter_mm / 2.]);
     for h in &assembly.holders {
-        out.push([
-            h.z_min_mm,
-            h.z_max_mm,
-            h.radius_min_mm.max(h.radius_max_mm),
-        ]);
+        out.push([h.z_min_mm, h.z_max_mm, h.radius_min_mm.max(h.radius_max_mm)]);
     }
     out
 }
@@ -46,7 +42,9 @@ pub(crate) fn clear(
     to: (Vec3, Vec3),
     cancel: &impl CancelSignal,
 ) -> Result<bool, String> {
-    let reach = tool.iter().fold(0f64, |r, c| r.max(metallic::hypot(c[1], c[2])));
+    let reach = tool
+        .iter()
+        .fold(0f64, |r, c| r.max(metallic::hypot(c[1], c[2])));
     let [dx, dy] = stock.cell_widths_mm();
     // A piece moving less than this says no more when it is cut further:
     // the columns themselves are this coarse.

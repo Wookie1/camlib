@@ -498,7 +498,10 @@ impl Planner {
             return Ok(());
         }
         let n = run.len();
-        let pairs = (1..n).rev().map(|i| (i, i - 1)).chain((1..n).map(|i| (i - 1, i)));
+        let pairs = (1..n)
+            .rev()
+            .map(|i| (i, i - 1))
+            .chain((1..n).map(|i| (i - 1, i)));
         for (from, to) in pairs {
             let (a, b) = (run[from], run[to]);
             let angle = angle_between(a.placed.axis, b.placed.axis);
@@ -1406,8 +1409,7 @@ impl MultiaxisPlan {
                         if planner.placer.touch(&contact, axis).is_none() {
                             continue;
                         }
-                        let fit =
-                            surface.fit(facet, &contact, axis, planner.placer.tool.cutter());
+                        let fit = surface.fit(facet, &contact, axis, planner.placer.tool.cutter());
                         // Where the cutter digs in beside the contact
                         // nothing is cut at this axis, and it sets no
                         // stepover.
@@ -1438,7 +1440,11 @@ impl MultiaxisPlan {
             let rows = matches!(op.pattern, ContactPattern::Parallel { .. });
             report.stepover_mm = Some([low, if rows { high } else { low }]);
         }
-        let reach = if low.is_finite() { low / 4. } else { planner.sample };
+        let reach = if low.is_finite() {
+            low / 4.
+        } else {
+            planner.sample
+        };
         let either_way = op.pattern.steps_over() && !op.one_way;
         Ok(order(surface, found, either_way, op.reverse, reach))
     }

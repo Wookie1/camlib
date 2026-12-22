@@ -226,7 +226,9 @@ impl<'a> Sweep<'a> {
                     angle_rad,
                 } = turn_between(pair[0].axis, pair[1].axis)?
                 else {
-                    return Err("a planned turn of the tool axis has a start and a direction".into());
+                    return Err(
+                        "a planned turn of the tool axis has a start and a direction".into(),
+                    );
                 };
                 let mut step = Step {
                     tip: [pair[0].tip, pair[1].tip],
@@ -258,11 +260,7 @@ impl<'a> Sweep<'a> {
         let node = if end - first == 1 {
             let step = &self.steps[first];
             Node {
-                centre: super::along(
-                    step.middle.tip,
-                    step.middle.axis,
-                    (bottom + self.top) / 2.,
-                ),
+                centre: super::along(step.middle.tip, step.middle.axis, (bottom + self.top) / 2.),
                 radius: (self.top - bottom) / 2. + step.travel + radius,
                 first,
                 children: None,

@@ -414,9 +414,9 @@ impl OperationPlan {
                     p, tool, stock, initial, first_id, cancel,
                 )?,
             ))),
-            Operation::MultiaxisContour(p) => Ok(Self::Multiaxis(Box::new(p.plan(
-                tool, stock, None, initial, first_id, cancel,
-            )?))),
+            Operation::MultiaxisContour(p) => Ok(Self::Multiaxis(Box::new(
+                p.plan(tool, stock, None, initial, first_id, cancel)?,
+            ))),
             Operation::Trace(p) => Ok(Self::Trace(Box::new(TracePlan::prepare(
                 p, tool, stock, initial, first_id, cancel,
             )?))),

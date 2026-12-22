@@ -13,9 +13,7 @@ use super::{
     contact::{Contact, DriveSurface},
     cross, distance, dot, lerp, norm, square_to, sub, unit,
 };
-use crate::{
-    finishing::GeodesicSeed, motion::Vec3, stock::CancelSignal, surface::SurfaceMesh,
-};
+use crate::{finishing::GeodesicSeed, motion::Vec3, stock::CancelSignal, surface::SurfaceMesh};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -99,12 +97,16 @@ impl ContactPattern {
         match self {
             Self::Parallel { across } => {
                 if !is_unit(across) {
-                    return Err("across, the direction the rows step in, must be a unit vector".into());
+                    return Err(
+                        "across, the direction the rows step in, must be a unit vector".into(),
+                    );
                 }
             }
             Self::Geodesic { seed, view } => {
                 if !is_unit(view) {
-                    return Err("view, the direction the surface faces, must be a unit vector".into());
+                    return Err(
+                        "view, the direction the surface faces, must be a unit vector".into(),
+                    );
                 }
                 match seed {
                     ContactSeed::Boundary => {}
@@ -572,7 +574,9 @@ fn morph(
             .iter()
             .map(|(line, sum)| {
                 let target = share * sum[sum.len() - 1];
-                let i = sum.partition_point(|s| *s <= target).clamp(1, sum.len() - 1);
+                let i = sum
+                    .partition_point(|s| *s <= target)
+                    .clamp(1, sum.len() - 1);
                 let run = sum[i] - sum[i - 1];
                 let t = if run > 0. {
                     ((target - sum[i - 1]) / run).clamp(0., 1.)

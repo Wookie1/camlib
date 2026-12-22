@@ -154,7 +154,9 @@ impl Body {
                         flank = Some(found);
                     }
                 }
-                ProfilePiece::Arc { center, radius, .. } if center[0].abs() < 1e-9 && radius > 0. => {
+                ProfilePiece::Arc { center, radius, .. }
+                    if center[0].abs() < 1e-9 && radius > 0. =>
+                {
                     chains.push(Chain {
                         h: [center[1]; 2],
                         r: [radius + allowance; 2],

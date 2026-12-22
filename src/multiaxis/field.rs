@@ -87,8 +87,7 @@ impl AxisField {
                 }
             }
             Self::Interpolated { guides } => {
-                if guides.is_empty()
-                    || !guides.iter().all(|g| finite(&g.at_mm) && is_unit(&g.axis))
+                if guides.is_empty() || !guides.iter().all(|g| finite(&g.at_mm) && is_unit(&g.axis))
                 {
                     return Err(
                         "interpolated tool axes need at least one guide, each a finite point with a unit vector"
@@ -204,7 +203,9 @@ impl std::fmt::Display for Blocked {
                 f,
                 "the tool would touch the part away from the contact (its neck, shank or holder, or the cutter itself); allow it to tilt away (avoid_tilt_deg), or use a longer or slimmer tool"
             ),
-            Self::Unproven(why) => write!(f, "the pose could not be proven clear of the part: {why}"),
+            Self::Unproven(why) => {
+                write!(f, "the pose could not be proven clear of the part: {why}")
+            }
         }
     }
 }
@@ -306,11 +307,7 @@ impl Placer {
             PoseClearance::Unproven { reason, .. } => Err(Blocked::Unproven(reason)),
         })
     }
-    fn stands(
-        &self,
-        placed: &Placed,
-        cancel: &impl CancelSignal,
-    ) -> Result<PoseClearance, String> {
+    fn stands(&self, placed: &Placed, cancel: &impl CancelSignal) -> Result<PoseClearance, String> {
         self.check((placed.tip, placed.axis), (placed.tip, placed.axis), cancel)
     }
     /// The proof of 8.4 for the straight move between two poses (tip, axis).
@@ -382,8 +379,7 @@ impl Placer {
         let directions: Vec<Vec3> = (0..DIRECTIONS)
             .map(|k| {
                 let step = k.div_ceil(2) as f64 * if k % 2 == 1 { 1. } else { -1. };
-                let (s, c) =
-                    metallic::sincos(step * std::f64::consts::TAU / DIRECTIONS as f64);
+                let (s, c) = metallic::sincos(step * std::f64::consts::TAU / DIRECTIONS as f64);
                 std::array::from_fn(|i| c * lead[i] + s * side[i])
             })
             .collect();
@@ -536,10 +532,7 @@ mod tests {
             ],
         };
         field.validate().unwrap();
-        assert!(close(
-            field.axis(&contact([0.; 3])).unwrap(),
-            [0., 0., 1.]
-        ));
+        assert!(close(field.axis(&contact([0.; 3])).unwrap(), [0., 0., 1.]));
         assert!(close(
             field.axis(&contact([10., 0., 0.])).unwrap(),
             [0.6, 0., 0.8]

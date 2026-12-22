@@ -314,7 +314,11 @@ impl Layout<'_> {
             });
         }
         let count = stretches.len();
-        let joints = if self.closed && !smooth { count } else { count - 1 };
+        let joints = if self.closed && !smooth {
+            count
+        } else {
+            count - 1
+        };
         let mut between = vec![];
         for j in 0..joints {
             between.push(self.joint(&mut stretches, j, band, spans, kept)?);
@@ -460,11 +464,7 @@ impl Layout<'_> {
                 if det < 1e-12 {
                     break;
                 }
-                p = along(
-                    along(p, ua, (ea - c * eb) / det),
-                    ub,
-                    (eb - c * ea) / det,
-                );
+                p = along(along(p, ua, (ea - c * eb) / det), ub, (eb - c * ea) / det);
             }
             let Some((on_a, on_b)) = found else {
                 return Err(format!(

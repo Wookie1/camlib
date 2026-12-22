@@ -144,9 +144,11 @@ impl Rail {
                     let arc = !matches!(curve, Curve::Line { .. });
                     slack = slack.max(gap + if arc { tolerance_mm } else { 0. });
                     last = Some(curve.end());
-                    pieces.push(Piece::Curve(Box::new(curve.prepare(tolerance_mm).map_err(
-                        |e| format!("the {name} guide's curve {i}: {e}"),
-                    )?)));
+                    pieces.push(Piece::Curve(Box::new(
+                        curve
+                            .prepare(tolerance_mm)
+                            .map_err(|e| format!("the {name} guide's curve {i}: {e}"))?,
+                    )));
                 }
                 (pieces, slack)
             }
@@ -742,17 +744,17 @@ fn ruled_error(
                 rest = ahead;
                 behind
             };
-            piece_error(&own, &rulings[j % count..j % count + 2], resolution_mm, &mut worst);
+            piece_error(
+                &own,
+                &rulings[j % count..j % count + 2],
+                resolution_mm,
+                &mut worst,
+            );
         }
     }
     Ok(worst)
 }
-fn piece_error(
-    polygon: &[Vec3],
-    patch: &[[Vec3; 2]],
-    resolution_mm: f64,
-    worst: &mut (f64, Vec3),
-) {
+fn piece_error(polygon: &[Vec3], patch: &[[Vec3; 2]], resolution_mm: f64, worst: &mut (f64, Vec3)) {
     let twist = sub(up_side(patch, 1), up_side(patch, 0));
     let slabs = (norm(twist) / (4. * resolution_mm)).ceil().clamp(1., 1024.) as usize;
     let middle = [
@@ -778,7 +780,8 @@ fn piece_error(
         for &x in &own {
             let at = project(patch, x);
             let past = |v: f64| (-v).max(v - 1.).max(0.);
-            let width = norm(sub(patch[1][0], patch[0][0])).max(norm(sub(patch[1][1], patch[0][1])));
+            let width =
+                norm(sub(patch[1][0], patch[0][0])).max(norm(sub(patch[1][1], patch[0][1])));
             let height = norm(up_side(patch, 0)).max(norm(up_side(patch, 1)));
             let off = norm(sub(x, mixture(patch, at[0], at[1])))
                 + past(at[0]) * width
