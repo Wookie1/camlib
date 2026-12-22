@@ -325,6 +325,56 @@ class TurningInsert:
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class TurnInsertRange:
+    """The inserts a tool may hold, for ``CompiledSetup.insert_range_bounds``.
+
+    ``nose_radius_mm``: the least and most radius of the cutting corner (of a
+    round insert: half its diameter), with the tool's own radius between
+    them. ``major_side_deg`` and ``minor_side_deg``: how far each cutting side
+    may be turned from its drawn direction, (least, most) degrees, positive
+    opening the corner; the major side is the one facing the feed. Both are
+    required for an insert with sides, ``(0, 0)`` for a side known to be as
+    drawn; a round insert takes neither.
+
+    ``datum``: how the offsets were established. ``"touch_off"``: the insert
+    touched on a diameter and on a face. ``"nose_center"``: the centre of the
+    nose circle was measured. ``measured_by``: the measuring method and its
+    source, in your words; the report repeats it. camlib supplies none of
+    these values. The mathematics is in docs/insert-ranges.md."""
+
+    nose_radius_mm: tuple
+    datum: str
+    measured_by: str
+    major_side_deg: tuple | None = None
+    minor_side_deg: tuple | None = None
+
+    def to_dict(self):
+        def ends(value, what):
+            pair = [float(v) for v in value]
+            if len(pair) != 2:
+                raise ValueError(f"{what} is the least and the most value")
+            return pair
+
+        if self.datum not in ("touch_off", "nose_center"):
+            raise ValueError(
+                f"datum is touch_off (touched on a diameter and a face) or nose_center, not {self.datum!r}"
+            )
+        data = dict(
+            nose_radius_mm=ends(self.nose_radius_mm, "nose_radius_mm"),
+            datum=self.datum,
+            measured_by=str(self.measured_by),
+        )
+        if (self.major_side_deg is None) != (self.minor_side_deg is None):
+            raise ValueError("give both major_side_deg and minor_side_deg ((0, 0) for a side known to be as drawn)")
+        if self.major_side_deg is not None:
+            data["sides"] = dict(
+                major_deg=ends(self.major_side_deg, "major_side_deg"),
+                minor_deg=ends(self.minor_side_deg, "minor_side_deg"),
+            )
+        return data
+
+
 @dataclass(frozen=True)
 class GrooveInsert:
     """A grooving or parting insert ``width_mm`` wide, ``depth_mm`` deep."""

@@ -773,6 +773,19 @@ fn insert_pieces(
             })
             .collect()
     };
+    let seat = seat(body, polygon);
+    for piece in &mut insert {
+        piece.iter_mut().for_each(&seat);
+    }
+    for flank in &mut flanks {
+        flank.points.iter_mut().for_each(&seat);
+    }
+    Ok((insert, flanks))
+}
+
+/// How the seat turns a point (x, z, y) of the insert whose face is
+/// `polygon`, about its nose center at the origin: a linear map.
+pub(super) fn seat(body: &InsertBody, polygon: &[[f64; 2]]) -> impl Fn(&mut [f64; 3]) + use<> {
     // The seat: rake about the major edge, then inclination about the
     // in-plane direction across it (into the insert), both about the nose.
     let e = [
@@ -801,7 +814,7 @@ fn insert_pieces(
     // Positive angles of this rotation raise the edge away from the nose:
     // that is a negative inclination.
     let (theta1, theta2) = (-gamma_n, -lambda);
-    let seat = |v: &mut [f64; 3]| {
+    move |v: &mut [f64; 3]| {
         let (a, b, c) = (v[0] * e[0] + v[1] * e[1], v[0] * q[0] + v[1] * q[1], v[2]);
         let (b, c) = (
             b * theta1.cos() - c * theta1.sin(),
@@ -812,14 +825,7 @@ fn insert_pieces(
             a * theta2.sin() + c * theta2.cos(),
         );
         *v = [a * e[0] + b * q[0], a * e[1] + b * q[1], c];
-    };
-    for piece in &mut insert {
-        piece.iter_mut().for_each(seat);
     }
-    for flank in &mut flanks {
-        flank.points.iter_mut().for_each(seat);
-    }
-    Ok((insert, flanks))
 }
 
 fn holder_pieces(

@@ -596,6 +596,40 @@ fn turning_taper_section(
         .map_err(PyValueError::new_err)
 }
 
+/// A program's moves bounded for every insert of the declared ranges
+/// (`turning::range::bounds`), as JSON with the stock left.
+#[pyfunction]
+fn turning_insert_range(
+    py: Python<'_>,
+    id: &str,
+    setup: &str,
+    stock: &str,
+    initial: [f64; 2],
+    motions: &str,
+    ranges: &str,
+) -> PyResult<String> {
+    use camlib::turning::range;
+    let invalid = |what: &str, e: serde_json::Error| {
+        PyValueError::new_err(format!("invalid {what}: {e}"))
+    };
+    let setup: camlib::turning::ops::TurnSetup =
+        serde_json::from_str(setup).map_err(|e| invalid("turning setup", e))?;
+    let stock: camlib::turning::stock::TurnStockSpec =
+        serde_json::from_str(stock).map_err(|e| invalid("turning stock", e))?;
+    let motions: Vec<camlib::motion::Motion> =
+        serde_json::from_str(motions).map_err(|e| invalid("motions", e))?;
+    let ranges: std::collections::BTreeMap<String, range::InsertRange> =
+        serde_json::from_str(ranges).map_err(|e| invalid("insert range", e))?;
+    let job = setup.job(id, &stock, initial);
+    let (report, left) = py
+        .detach(|| range::bounds(&job, &motions, &ranges))
+        .map_err(PyValueError::new_err)?;
+    let json = |e: serde_json::Error| PyValueError::new_err(e.to_string());
+    let mut result = serde_json::to_value(&report).map_err(json)?;
+    result["stock"] = serde_json::from_str(&turn_stock_json(&left)?).map_err(json)?;
+    serde_json::to_string(&result).map_err(json)
+}
+
 /// An ISO 1832 insert's worst-case thickness and clearance (#103).
 #[pyfunction]
 fn turning_iso_insert_body(code: &str) -> PyResult<(f64, f64)> {
@@ -3084,6 +3118,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(turn_stock_carried, module)?)?;
     module.add_function(wrap_pyfunction!(turning_iso_insert, module)?)?;
     module.add_function(wrap_pyfunction!(turning_taper_section, module)?)?;
+    module.add_function(wrap_pyfunction!(turning_insert_range, module)?)?;
     module.add_function(wrap_pyfunction!(turning_iso_code, module)?)?;
     module.add_function(wrap_pyfunction!(turning_holder_approach, module)?)?;
     module.add_function(wrap_pyfunction!(turning_iso_insert_body, module)?)?;

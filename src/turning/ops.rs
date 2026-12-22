@@ -942,7 +942,7 @@ fn bore_envelope(job: &TurningJob) -> Result<Option<Envelope>, String> {
 }
 
 /// The upper boundary of the stock's possible material as an envelope.
-fn stock_envelope(stock: &TurnStock) -> Envelope {
+pub(super) fn stock_envelope(stock: &TurnStock) -> Envelope {
     if stock.rings().is_empty() && stock.nose_rings().is_empty() {
         return bins_envelope(stock);
     }
@@ -974,7 +974,7 @@ fn bins_envelope(stock: &TurnStock) -> Envelope {
 
 /// The stock's certainly open bore (inner lower bound) over z, for tools
 /// working on the axis. Where the stock is gone the bore is unbounded.
-fn stock_bore(stock: &TurnStock) -> Envelope {
+pub(super) fn stock_bore(stock: &TurnStock) -> Envelope {
     runs(stock, |c| {
         if c.outer.upper_mm <= c.inner.lower_mm {
             1e6
@@ -7125,6 +7125,14 @@ impl TurnReplay {
         }
         self.stock = Some(stock);
         Ok(self)
+    }
+
+    /// Go on after moves this replay did not make (`range.rs` made them): on
+    /// the stock they left, from the tool and the controlled point ([radius,
+    /// z]) they stopped at.
+    pub(super) fn resume(&mut self, stock: TurnStock, last: Option<(String, [f64; 2])>) {
+        self.stock = Some(stock);
+        self.last = last;
     }
 
     /// Check one move (a line or an arc in the XZ plane, in program

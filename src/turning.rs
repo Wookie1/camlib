@@ -9,6 +9,9 @@ mod chucking_tests;
 pub mod model;
 pub mod ops;
 pub mod profile;
+pub mod range;
+#[cfg(test)]
+mod range_tests;
 #[cfg(test)]
 mod rough_tests;
 mod rub;

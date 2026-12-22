@@ -68,6 +68,7 @@ and writes G-code through a postprocessor you can read and change.
 
 Turning uses the supplied insert profile for cutting and clearance checks.
 For a straight round-insert cut, a decoded move can also report the taper radius range at a drawing station.
+For an insert known only within a range of nose radii and side directions, the posted program's stock, clearance, gouge, rubbing and surface deviations are bounded over the whole range ([insert ranges](docs/insert-ranges.md)).
 See the [turning insert premises](docs/operations.md#turning-insert-premises).
 
 Every setup (milling, plasma/laser and lathe) runs as one stream: each move

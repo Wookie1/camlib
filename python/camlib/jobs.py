@@ -280,6 +280,54 @@ class CompiledSetup:
         )
         return dict(motion_id=motion.id, z_mm=z_mm, radius_mm=tuple(radius), radial_error_mm=tuple(error))
 
+    def insert_range_bounds(self, chunks, ranges):
+        """What this setup's posted program does with every insert of a range.
+
+        ``chunks``: the whole program, as decoded from the checked post, in
+        order. ``ranges``: ``camlib.TurnInsertRange`` by tool id. Returns a dict:
+
+        - ``moves``: for each decoded move, ``stock`` (its cells' new bounds,
+          which hold for every insert of the range) and, for a tool with a
+          range, ``gouge_mm`` and ``part_clearance_mm`` as [least, most] over the
+          range, the least ``holder_clearance_mm`` and ``chuck_clearance_mm``,
+          and the most ``rub_mm``, ``holder_rub_mm``, ``beyond_edges_mm`` and
+          ``rapid_contact_mm``; ``surfaces``, the deviation from the drawing a
+          cut along one of its lines or arcs leaves ([least, most], positive:
+          metal left); ``findings``, what an insert of the range can do that
+          the setup does not allow, in words. None: nothing to measure.
+        - ``stock``: the stock left, as a run's ``stock()``; ``material``: it
+          against the part.
+        - ``ranges``: what was declared; ``admitted``: no move has findings.
+
+        Nothing is planned, posted or allowed by this. A tool without a range,
+        or with one of no width, gives the ordinary replay's stock changes and
+        refusals. See docs/insert-ranges.md.
+        """
+        from ._buffers import native
+
+        config = self.config
+        if "turning" not in config:
+            raise ValueError("insert ranges are a turning setup's")
+        if not ranges:
+            raise ValueError("give at least one tool's camlib.TurnInsertRange, by tool id")
+        motions = []
+        for chunk in chunks:
+            identity = chunk.data["identity"]
+            if identity["program_id"] != self.id or identity["revision"] != config["revision"]:
+                raise ValueError("decoded chunk belongs to a different setup or revision")
+            motions.extend(motion.to_dict()["motion"] for motion in chunk.motions)
+        radius, _, z = config["initial_position_mm"]
+        return json.loads(
+            native.turning_insert_range(
+                self.id,
+                json.dumps(config["turning"]),
+                json.dumps(config["stock"]),
+                [radius, z],
+                json.dumps(motions),
+                json.dumps({tool: limits.to_dict() for tool, limits in ranges.items()}),
+            )
+        )
+
     def post(self, *, machine, cache=None, **options):
         """Post this immutable snapshot through the ordinary checked run."""
         from .posted import PostedRun, OperationEvents, check_tool_change_pose

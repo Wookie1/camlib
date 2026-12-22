@@ -190,6 +190,7 @@ _EXPORTS = {
             "TurnStockSpec",
             "TurningTool",
             "TurningInsert",
+            "TurnInsertRange",
             "InsertOutline",
             "TurningHolder",
             "TurningBar",

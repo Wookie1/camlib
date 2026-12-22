@@ -5273,9 +5273,34 @@ roughing setup its allowance.
     a side about a corner changes clearance at the far end. The model only
     bounds parallel side displacements. On a round insert, varying the diameter
     changes the cutting radius by half that amount. camlib supports a declared
-    round outline and refuses a nonzero size tolerance on it. Verification
-    across a range of nose radii or corner angles remains open in
-    [#336](https://github.com/stevecad/camlib/issues/336).
+    round outline and refuses a nonzero size tolerance on it.
+  - **An insert known only within a range.** `CompiledSetup.insert_range_bounds`
+    takes the posted program and, per tool, the nose radii and side directions
+    the insert may have (`TurnInsertRange`: your measured limits, how the
+    offsets were established and how the values were measured). For every
+    move and every insert of the range it bounds the stock certainly removed
+    and possibly left, the clearance and the gouge, rubbing below the cutting
+    face, and the deviation left on the drawing's tapers and fillets. The run
+    and the program are unchanged by it.
+
+    ```python
+    ranges = {
+        "cnmg": camlib.TurnInsertRange(
+            nose_radius_mm=(0.75, 0.85),
+            major_side_deg=(-0.25, 0.25), minor_side_deg=(-0.25, 0.25),
+            datum="touch_off",
+            measured_by="ten inserts of the box on an optical comparator",
+        ),
+    }
+    chunks = list(post_program(program, machine=machine))
+    report = setup.insert_range_bounds(chunks, ranges)
+    for move in report["moves"]:
+        for surface in move["surfaces"]:
+            print(move["operation"], surface["deviation_mm"])
+    ```
+
+    What each bound covers, how it is derived and which way it errs:
+    [insert-ranges.md](insert-ranges.md).
   - **Straight taper with a round insert.** For a straight XZ finishing move
     with tool compensation calculated by camlib, `CompiledSetup.taper_section` bounds the
     cutting edge's radial reach at a drawing station. Supply the measured
