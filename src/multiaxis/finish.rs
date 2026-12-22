@@ -937,7 +937,11 @@ impl Planner {
     /// Cuts of one pass that end and begin within a move of each other, as
     /// either side of an inside corner the cutter does not fit, joined by
     /// that move where it is proven.
-    fn bridge(&self, cuts: &mut Vec<Vec<Sample>>, cancel: &impl CancelSignal) -> Result<(), String> {
+    fn bridge(
+        &self,
+        cuts: &mut Vec<Vec<Sample>>,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
         let mut joined: Vec<Vec<Sample>> = vec![];
         for mut cut in cuts.drain(..) {
             if let Some(before) = joined.last_mut() {

@@ -237,7 +237,12 @@ fn assert_travel(run: &Run, tool: &ToolAssembly, stock: &Stock) {
     let holder = &tool.holders[0];
     for m in run.motions.iter().filter(|m| m.kind == MoveKind::Rapid) {
         for (tip, axis) in places(m, 8) {
-            let x = unit(cross(axis, if axis[0].abs() < 0.8 { [1., 0., 0.] } else { [0., 1., 0.] }));
+            let across = if axis[0].abs() < 0.8 {
+                [1., 0., 0.]
+            } else {
+                [0., 1., 0.]
+            };
+            let x = unit(cross(axis, across));
             let y = cross(axis, x);
             for (from, to, r) in [
                 (0., tool.stickout_mm, tool.cutter.diameter_mm / 2.),

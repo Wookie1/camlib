@@ -121,7 +121,7 @@ pub struct Fit {
 }
 
 /// A flat end's rim has no radius: its curvature stands in as this (1/mm),
-/// the curvature of a nanometre edge break times a thousand.
+/// that of a rim rounded by a nanometre.
 const SHARP: f64 = 1e6;
 
 impl DriveSurface {

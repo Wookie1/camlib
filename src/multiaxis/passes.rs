@@ -476,7 +476,8 @@ fn geodesic(
         (x, cross(z, x))
     };
     let seen = |p: Vec3| [dot(p, x), dot(p, y), dot(p, z)];
-    let back = |p: Vec3| -> Vec3 { std::array::from_fn(|i| p[0] * x[i] + p[1] * y[i] + p[2] * z[i]) };
+    let back =
+        |p: Vec3| -> Vec3 { std::array::from_fn(|i| p[0] * x[i] + p[1] * y[i] + p[2] * z[i]) };
     let flat = |p: Vec3| {
         let q = seen(p);
         [q[0], q[1]]
