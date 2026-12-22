@@ -360,7 +360,10 @@ impl Indexed {
                 let Some(first) = found.first() else {
                     return Err(machine.unreachable(header.frame.z));
                 };
-                first.rotary_rad[..n].iter().map(|a| a.to_degrees()).collect()
+                first.rotary_rad[..n]
+                    .iter()
+                    .map(|a| a.to_degrees())
+                    .collect()
             }
         };
         let goal = goal
@@ -471,8 +474,8 @@ impl Indexed {
         if matches!(out.controller, Some(Controller::Carvera(_))) {
             // Its retract is a word in machine coordinates (G53 G0 Z-3): the
             // linear axis's own position, without the gauge point's.
-            for i in 0..3 {
-                out.work_to_machine.origin_mm[i] -= k.gauge_mm[i];
+            for (v, g) in out.work_to_machine.origin_mm.iter_mut().zip(k.gauge_mm) {
+                *v -= g;
             }
         }
         out
