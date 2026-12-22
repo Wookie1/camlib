@@ -1,4 +1,4 @@
-"""Swarf milling (#6): the operation's manifest, and a twisted wall cut on tri-dexel stock and compared with the part."""
+"""Swarf milling (#6): the manifest, and a twisted wall cut on tri-dexel stock and compared with the part."""
 
 import json
 import math

@@ -55,6 +55,7 @@ and writes G-code through a postprocessor you can read and change.
 | Trace / engrave | Open or closed line/arc paths at depth, no radius offset; or the cutter beside an open path (left/right side offset) |
 | Perfect Mondrian partition panel | A pattern: a square divided into 42 rectangles of equal area, no two the same shape (a published, machine-checked partition), its lines engraved (`mondrian_trace`) or marked on sheet (`mondrian_mark`), each line once; no machining benefit claimed |
 | Undercut | T-slot, keyseat, lollipop and dovetail cutters under material, on tri-dexel stock (3D stock that holds undercuts) |
+| Swarf milling | Ruled walls cut with the side of an end mill whose axis follows them, from guide curves or a face of the part; the deviation on a twisted wall certified and held to a stated tolerance |
 | Supplied toolpath | Moves planned elsewhere, run unchanged as one operation of the job: same stock simulation, checks, export gate and posting; malformed moves refused by index |
 | Flat-area finishing | Horizontal faces at their exact heights, flat end mills |
 | Parallel, spiral, radial, project, pencil, scallop, waterline, ramp, steep-and-shallow, morph, flow finishing | Triangle-mesh surfaces: ball (certified error), flat and bull-nose end mills; slope limits; rest finishing from the stock |

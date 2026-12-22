@@ -1050,7 +1050,11 @@ fn lay(
     }
     // The axis' great circle leaves its chord by h W^2 / 8 at the height h.
     let up_rad = (8. * share_mm / flank.y[1]).sqrt();
-    let rulings = wall::refined(&whole.rulings, up_rad, roll_rad)?;
+    let mut rulings = wall::refined(&whole.rulings, up_rad, roll_rad)?;
+    if closed {
+        // A closed cut starts between two corners: there is a ruling there.
+        wall::halve_widest(&mut rulings);
+    }
     let last = rulings.len() - 1;
     let mut middles = vec![];
     for (i, r) in rulings.iter().enumerate() {

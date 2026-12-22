@@ -1587,8 +1587,12 @@ finds is then **stated, not trusted**: the reported deviation is
 
 since `ε` is 1-Lipschitz in `X` (a distance), with `dist(X, Σ_A)` itself
 taken as a certified minimum over `u` (the distance to a moving line is
-Lipschitz in `u` with constant `sup |P_u|`). The pass is refused when (8.9)
-exceeds the operation's stated tolerance, and the message gives the
+Lipschitz in `u` with constant `sup |P_u|`). (8.9) is sound but falls only
+with the spacing itself: 0.01 mm would take a grid of 0.01 mm. The engine
+evaluates two bounds of the same supremum that fall with its square, from
+the hulls of the corners of a cell of the wall and of the motion; they are
+derived in `src/multiaxis/swarf/certify.rs`. The pass is refused when that
+bound exceeds the operation's stated tolerance, and the message gives the
 number: a smaller or tapered cutter, or two passes over half the height,
 reduce it (8.8 falls as `λ²`).
 

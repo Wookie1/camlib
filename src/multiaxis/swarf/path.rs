@@ -69,6 +69,8 @@ struct Stretch {
     /// Place along `ids`, pose and normal; fewer than `ids` where an inside
     /// corner cuts it short.
     stations: Vec<(f64, Pose, Vec3)>,
+    /// The places the inside corners at its two ends leave between them.
+    reach: [f64; 2],
 }
 
 fn near(p: Vec3) -> String {
@@ -132,8 +134,7 @@ pub(super) fn bands(
                 .map(|(r, y)| {
                     let height = norm(sub(r[1], r[0]));
                     if k == 0 {
-                        return floor
-                            .unwrap_or(Hold::Height(y + middle * height * flank.cos));
+                        return floor.unwrap_or(Hold::Height(y + middle * height * flank.cos));
                     }
                     // Over the depth below: the flank begins a little under
                     // its own band, as far as it has length to spare.
@@ -157,7 +158,7 @@ impl Layout<'_> {
     }
 
     /// The rulings where the wall turns a corner.
-    fn corners(&self) -> Result<Vec<usize>, String> {
+    fn corners(&self) -> Vec<usize> {
         let n = self.count();
         let mut out = vec![];
         for i in 0..n {
@@ -179,30 +180,30 @@ impl Layout<'_> {
                 out.push(i);
             }
         }
-        Ok(out)
+        out
     }
 
     /// The wall in smooth stretches of its rulings, in order; on a closed
     /// wall with corners the last ends where the first begins.
-    fn stretches(&self) -> Result<Vec<Vec<usize>>, String> {
-        let (n, corners) = (self.count(), self.corners()?);
+    fn stretches(&self) -> Vec<Vec<usize>> {
+        let (n, corners) = (self.count(), self.corners());
         if !self.closed {
             let mut ends = vec![0];
             ends.extend(corners);
             ends.push(n);
-            return Ok(ends.windows(2).map(|w| (w[0]..=w[1]).collect()).collect());
+            return ends.windows(2).map(|w| (w[0]..=w[1]).collect()).collect();
         }
         if corners.is_empty() {
-            return Ok(vec![(0..n).collect()]);
+            return vec![(0..n).collect()];
         }
-        Ok((0..corners.len())
+        (0..corners.len())
             .map(|j| {
                 let from = corners[j];
                 let to = corners[(j + 1) % corners.len()];
                 let to = if to <= from { to + n } else { to };
                 (from..=to).map(|i| i % n).collect()
             })
-            .collect())
+            .collect()
     }
 
     /// The cutter's seats on a stretch: the wall's normal half way up the
@@ -281,7 +282,7 @@ impl Layout<'_> {
         kept: &mut Vec<SwarfCorner>,
         cancel: &impl CancelSignal,
     ) -> Result<Track, String> {
-        let all = self.stretches()?;
+        let all = self.stretches();
         let smooth = self.closed && all.len() == 1 && all[0].len() == self.count();
         let mut stretches = vec![];
         for ids in all {
@@ -304,6 +305,7 @@ impl Layout<'_> {
                 .map(|(k, pose)| (k as f64, pose, run.seats[k % run.seats.len()].normal))
                 .collect();
             stretches.push(Stretch {
+                reach: [0., (ids.len() - 1) as f64],
                 rulings: ids.iter().map(|&i| self.rulings[i]).collect(),
                 ids,
                 seats: run.seats,
@@ -318,7 +320,7 @@ impl Layout<'_> {
             between.push(self.joint(&mut stretches, j, band, spans, kept)?);
         }
         for s in &stretches {
-            if s.stations.is_empty() {
+            if s.reach[0] >= s.reach[1] {
                 return Err(format!(
                     "the cutter does not fit between the inside corners near {} and {}: use a smaller one, or cut that wall's ends apart",
                     near(s.rulings[0][0]),
@@ -326,47 +328,48 @@ impl Layout<'_> {
                 ));
             }
         }
+        // Where the longest stretch lies in the track, and how long its way
+        // is.
+        let mut longest = (0..0, 0f64);
         let mut track = Track::default();
-        if !self.closed || smooth {
-            for (j, s) in stretches.iter().enumerate() {
-                for &(_, pose, normal) in &s.stations {
-                    track.push(pose, normal);
-                }
-                if let Some(joint) = between.get(j) {
-                    for &(pose, normal) in joint {
-                        track.push(pose, normal);
-                    }
-                }
-            }
-            return Ok(track);
-        }
-        // A closed cut begins and ends in the middle of its longest stretch,
-        // not at a corner.
-        let mut first = 0;
         for (j, s) in stretches.iter().enumerate() {
-            if s.stations.len() > stretches[first].stations.len() {
-                first = j;
-            }
-        }
-        let half = stretches[first].stations.len() / 2;
-        for k in 0..=count {
-            let j = (first + k) % count;
-            let stations = &stretches[j].stations;
-            let own = if k == 0 {
-                &stations[half..]
-            } else if k == count {
-                &stations[..=half]
-            } else {
-                &stations[..]
-            };
-            for &(_, pose, normal) in own {
+            let from = track.poses.len();
+            for &(_, pose, normal) in &s.stations {
                 track.push(pose, normal);
             }
-            if k < count {
-                for &(pose, normal) in &between[j] {
+            let own = from..track.poses.len();
+            let length = track.poses[own.clone()]
+                .windows(2)
+                .map(|w| norm(sub(w[1].tip, w[0].tip)))
+                .sum::<f64>();
+            // The first of equals.
+            if length > longest.1 + 1e-6 || (longest.0.is_empty() && !own.is_empty()) {
+                longest = (own, length);
+            }
+            if let Some(joint) = between.get(j) {
+                for &(pose, normal) in joint {
                     track.push(pose, normal);
                 }
             }
+        }
+        if self.closed && !smooth {
+            // A closed cut begins and ends in the middle of its longest
+            // stretch, not at a corner.
+            let (own, length) = longest;
+            let mut start = own.start;
+            let mut way = 0.;
+            for k in own {
+                if way > length / 2. + 1e-6 {
+                    break;
+                }
+                start = k;
+                if let Some(next) = track.poses.get(k + 1) {
+                    way += norm(sub(next.tip, track.poses[k].tip));
+                }
+            }
+            track.poses.rotate_left(start);
+            track.normals.rotate_left(start);
+            track.push(track.poses[0], track.normals[0]);
         }
         Ok(track)
     }
@@ -480,6 +483,8 @@ impl Layout<'_> {
             tip: along(lerp(p, q, 0.5), axis, -(hp + hq) / 2.),
             axis,
         };
+        stretches[j].reach[1] = places[0];
+        stretches[next].reach[0] = places[1];
         stretches[j].stations.retain(|s| s.0 < places[0] - 1e-9);
         stretches[next].stations.retain(|s| s.0 > places[1] + 1e-9);
         shorten(&stretches[j].ids, places[0], 1, spans);
@@ -526,7 +531,7 @@ pub(super) fn patch(a: &[Vec3; 2], b: &[Vec3; 2], normal: Vec3, band: &Band) -> 
     }
 }
 
-/// A quarter turn or less onto the wall (`lead_in`) and off it, the axis as
+/// A quarter turn or less onto the wall and off it, the axis as
 /// it is on the wall. On an open wall the arc runs on past the wall's end; on
 /// a closed one it follows the wall while it moves away, so that a twisted
 /// wall is not cut by a cutter that leaves it on a tangent.

@@ -1072,3 +1072,19 @@ pub(super) fn refined(
     }
     Ok(out)
 }
+
+/// One more ruling in the middle of the widest gap between two.
+pub(super) fn halve_widest(rulings: &mut Vec<[Vec3; 2]>) {
+    let middle = |r: &[Vec3; 2]| lerp(r[0], r[1], 0.5);
+    let mut widest = (0, 0f64);
+    for (i, w) in rulings.windows(2).enumerate() {
+        let width = norm(sub(middle(&w[1]), middle(&w[0])));
+        // The first of equals.
+        if width > widest.1 + 1e-6 {
+            widest = (i, width);
+        }
+    }
+    let i = widest.0;
+    let (a, b) = (rulings[i], rulings[i + 1]);
+    rulings.insert(i + 1, [lerp(a[0], b[0], 0.5), lerp(a[1], b[1], 0.5)]);
+}
