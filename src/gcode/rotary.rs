@@ -100,9 +100,7 @@ pub(super) fn validate(m: &Machine) -> Result<(), String> {
         return Err("rotary_words decimals must be a whole number from 0 to 9".into());
     }
     if !(words.axis_tolerance_deg > 0. && words.axis_tolerance_deg <= 1.) {
-        return Err(
-            "rotary_words axis_tolerance_deg must be above 0 and at most 1 degree".into(),
-        );
+        return Err("rotary_words axis_tolerance_deg must be above 0 and at most 1 degree".into());
     }
     let d = &m.dialect;
     for (k, j) in kinematics.joints.iter().enumerate() {
@@ -309,7 +307,10 @@ impl Indexed {
             ));
         }
         if declared.tool_axis != [0., 0., 1.] {
-            return Err("this post writes an upright spindle: its length offset acts along machine Z".into());
+            return Err(
+                "this post writes an upright spindle: its length offset acts along machine Z"
+                    .into(),
+            );
         }
         let setup = m.rotary_setup.clone().unwrap_or(RotarySetup {
             rotary_deg: None,
