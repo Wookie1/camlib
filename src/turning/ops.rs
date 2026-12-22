@@ -7126,14 +7126,6 @@ impl TurnReplay {
         Ok(self)
     }
 
-    /// Go on after moves this replay did not make (`range.rs` made them): on
-    /// the stock they left, from the tool and the controlled point ([radius,
-    /// z]) they stopped at.
-    pub(super) fn resume(&mut self, stock: TurnStock, last: Option<(String, [f64; 2])>) {
-        self.stock = Some(stock);
-        self.last = last;
-    }
-
     /// Check one move (a line or an arc in the XZ plane, in program
     /// coordinates) and return its stock change; the stock advances only
     /// when it passes.
@@ -7334,6 +7326,16 @@ impl TurnReplay {
             rings: vec![],
             nose_rings: vec![],
         }))
+    }
+}
+
+impl TurnReplay {
+    /// Go on after moves this replay did not make (`range.rs` made them): on
+    /// the stock they left, from the tool and the controlled point ([radius,
+    /// z]) they stopped at.
+    pub(super) fn resume(&mut self, stock: TurnStock, last: Option<(String, [f64; 2])>) {
+        self.stock = Some(stock);
+        self.last = last;
     }
 }
 
