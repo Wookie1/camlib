@@ -147,7 +147,7 @@ def c1_contact():
         ok_all &= report(
             f"C1 contact to location, {kind}",
             ok,
-            f"{used} poses: contact point off the cutter surface by at most {worst_touch:.2e} mm; deepest of 1e6 "
+            f"{used} poses: contact point off the cutter surface by at most {worst_touch:.2e} mm; deepest "
             f"surface samples below the tangent plane {worst_pen:.2e} mm; lowest sample {worst_gap:.2e} mm above it, "
             f"within {worst_where:.3f} mm of the contact",
         )

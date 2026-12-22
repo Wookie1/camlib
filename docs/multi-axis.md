@@ -58,7 +58,7 @@ is:
 
 | What | Where | Why it carries over |
 |---|---|---|
-| Every milling planner (pocket, adaptive, roughing, finishing, waterline, holes, chamfer, deburr, trace, v-carve, slots, facing) | `src/operation.rs`, `src/pocket.rs:` `Operation`, `src/finishing.rs`, `src/roughing.rs` | They plan tip curves in setup coordinates with the tool along setup +Z. A rotated setup gives them a part and a stock expressed in that setup. |
+| Every milling planner (pocket, adaptive, roughing, finishing, waterline, holes, chamfer, deburr, trace, v-carve, slots, facing) | `src/operation.rs` (`OperationPlan`), `src/pocket.rs` (`Operation`), `src/finishing.rs`, `src/roughing.rs` | They plan tip curves in setup coordinates with the tool along setup +Z. A rotated setup gives them a part and a stock expressed in that setup. |
 | Tip curves | `src/motion.rs:45-64` (`Curve`: line, arc, helix), `:459-496` (`position`) | Pure geometry in the program frame. |
 | Height-field stock and its sweep | `src/stock.rs:228` (`HeightBounds`), `:1919` (`preview_sweep`) | A height field along the setup's own Z. |
 | Tri-dexel stock, tool along a signed stock axis | `src/dexel/sweep.rs:42-68` (`Axis`: ±X, ±Y, ±Z as signed permutations), `:427-435` (`preview_sweep_axis`) | The kernel already removes a cutter whose axis is any of the six signed axes; `tests/dexel.rs:501` exercises +X. |
@@ -329,8 +329,8 @@ With a head joint `(u, p)`, (2.1) reads
 `q = R_W(F(w)) − p − Rot(u, θ)(g0 − p − L k0)`. The linear joints follow a
 circle whose radius is the distance of the tip from the joint's axis. For a
 tool along `k0 ⊥ u` whose line meets the axis, that radius is `D + L`,
-where the **pivot length** `D = (g0 − p) · k0` is the distance from the
-joint's axis to the gauge point. It is not a separate parameter: it is
+where the **pivot length** `D = (p − g0) · k0` is the distance from the
+gauge point up to the joint's axis. It is not a separate parameter: it is
 `g0` and `p`. LinuxCNC's `pivot_length` is this `D + L` in one number
 ("pivot_length hal pin must agree with mechanical pivot length + tool
 offset", `5axiskins.c:14-17`).
@@ -357,11 +357,11 @@ it does not. Nearness has two measurable consequences, and each has its own
 rule:
 
 1. **The outer joint's rate.** A path that passes the singular direction at
-   closest angle `ρ_min` swings the outer joint through
-   `Φ = 2 atan(l / tan ρ_min)`-like angles approaching π, over a tip
-   distance that does not grow. The feed the joint allows is bounded by
-   (4.3); the engine computes it per block and reports the lowest. Nothing
-   is refused for being slow.
+   closest angle `ρ_min` swings the outer joint through the angle (3.7),
+   which approaches a half turn as `ρ_min → 0`, over a tip distance that
+   does not grow. The feed the joint allows follows from 4.3; the engine
+   computes it per block and reports the lowest. Nothing is refused for
+   being slow.
 2. **Interpolation error.** A controller that interpolates rotary angles
    moves the tool axis off the planned great circle by at most (3.6), which
    depends on the joint angles turned in the block, not on `ρ`. Passing the
@@ -420,7 +420,8 @@ the `S_i`: dynamic programming, `best_i(s) = min over s' in S_{i−1} of
 best_{i−1}(s') + T(s', s)`, kept with its predecessor; the answer is read
 back from the cheapest state of the last layer. It is exact, deterministic
 (ties broken by the declared preference, then by the lower joint value) and
-costs `O(N K²)` for `N` samples and `K ≤ 4` candidates. If some layer has
+costs `O(N K²)` for `N` samples and `K` candidates a sample (two branches
+times the turns inside travel). If some layer has
 no candidate, the path is refused naming the sample, its tool axis and the
 joint whose travel excludes it: that pose is out of the machine's reach.
 
@@ -479,7 +480,7 @@ What each controller interpolates (10 gives the modes and words):
 
 | Controller | Tool-centre-point mode | Law | Source |
 |---|---|---|---|
-| LinuxCNC | a kinematics module with tool-centre-point mathematics (`xyzac-trt`, `xyzbc-trt`, `5axiskins`), selected in the machine's configuration | P3: the planner moves X Y Z and A B C "at constant speed ... all axes move from their starting positions to their end positions at the same time" in the programmed coordinates, and the kinematics turn those into joints every servo cycle | [LinuxCNC machining-center, "Coordinated Linear Motion"]; `trtfuncs.c` |
+| LinuxCNC | a kinematics module with tool-centre-point mathematics (`xyzac-trt`, `xyzbc-trt`, `5axiskins`), selected in the machine's configuration | P3: coordinated linear motion moves the programmed X Y Z and A B C so that "each axis moves at constant speed and all axes move from their starting positions to their end positions at the same time", and the module's inverse turns each programmed pose into joints (`trtfuncs.c`). That the pose, not the joints, is what the planner interpolates was not read in the motion controller's source: **Assumed** | [LinuxCNC machining-center, "Coordinated Linear Motion"]; `trtfuncs.c` |
 | LinuxCNC | identity kinematics | P4 | the same |
 | Siemens | `TRAORI` with `ORIVECT`/`ORIPLANE`, or `ORIWKS` | P2: "With an orientation change with a fixed tool tip, the tool moves in the plane set up by the start and end vectors"; `ORIVECT`: "Large-circle interpolation" | [Siemens PGA, 6.2.6, 6.2.7] |
 | Siemens | `TRAORI` with `ORIAXES`, or `ORIMKS` | P3: "linear interpolation takes place between the rotary axis positions" | [Siemens PGA, 6.2.6] |
@@ -662,12 +663,14 @@ block rule that holds the tip on its path to `E` also holds the feed to
 
 ### 4.3 The feed a block may have
 
-    T ≥ max( l / F,
-             max_J Δ_J / ω_J,
-             max_k |q-axis k| speed bound / v_k,
-             l / F_path_max )
+    T ≥ max( l / F,                       the programmed feed
+             l / F_max,                   the machine's path feed limit
+             max_J Δ_J / ω_J,             each rotary joint's rate
+             max_k |Δq_k| / v_k           (P4: each linear joint is linear)
+          or V_q / min_k v_k )            (P2, P3: by (4.1), every linear
+                                           joint's speed is at most V_q / T)
 
-The first block feed that meets all four is the block's feed; where it is
+The largest block feed that meets all of them is the block's feed; where it is
 below the programmed feed the block is **limited**, and the run reports
 the lowest ratio and where. Acceleration: between consecutive blocks joint
 `J`'s rate changes by `|Δ_J/T − Δ'_J/T'|`; the scheduler's junction rule
@@ -688,7 +691,7 @@ look-ahead is not modelled.
 | Haas | without `G234` | "G93 inverse time feed mode must be in effect for simultaneous 4- or 5-axis motion"; at most `F45000`; an F on every block | [Haas mill, p. 244, p. 366] |
 | Haas | `G94`, one rotary axis | the control turns mm/min into an angular rate with Setting 34, "4th Axis Diameter" | [Haas mill, p. 448] |
 | Siemens | `G94` with rotary axes in `FGROUP` | path feed in the linear unit, a rotary axis counted at its reference radius `FGREF` (default: 1 degree = 1 mm, radius 57.296 mm) | [Siemens PG, 7.1] |
-| Centroid | `G93` | minutes by default; machine parameter bit selects inverse seconds | [Centroid mill, 12.40, 15.3.44] |
+| Centroid | `G93` | minutes by default; bit 3 of machine parameter 56 selects inverse seconds | [Centroid mill, 12.40, 15.3.41] |
 | FANUC | any | **UNVERIFIED** | 13, Q1 |
 
 Rules that follow, each **Proven** from the quoted definition:
@@ -706,7 +709,8 @@ Rules that follow, each **Proven** from the quoted definition:
   holds when the path group is the geometry axes (`FGROUP()` default).
 - **No tool-centre-point mode, LinuxCNC `G94`.** If the block moves X, Y or
   Z: `F = |Δq| / T`, the speed of the linear joints; else
-  `F = √(Σ Δ_J²) / T` in degrees per minute. Posts use `G93` instead
+  `F = √(Σ Δ_J²) / T` in degrees per minute (reading "pseudo-cartesian" as
+  the Euclidean length of the rotary words' changes). Posts use `G93` instead
   wherever it exists, because this rule changes with which words a rounded
   block happens to contain; it is given so the decoder can read programs
   that use it.
@@ -747,7 +751,7 @@ neither a stock axis nor constant.
 > **Lemma 1 (Proven).** Let `g`, `g̃` be two poses and `B ⊆ T` a part of
 > the tool, and suppose every point `y` of `B` satisfies
 > `|g(y) − g̃(y)| ≤ ε`. Then `g(B) ⊆ g̃(B) ⊕ ball(ε)`, and
-> `g̃(B ⊖ ε) ⊆ g(T)`, where `B ⊖ ε = { y : ball(y, ε) ⊆ T }`.
+> `g̃(B ⊖ ε) ⊆ g(T)`, where `B ⊖ ε = { y ∈ B : ball(y, ε) ⊆ T }`.
 
 Proof. The first is the hypothesis. For the second take `y ∈ B ⊖ ε` and
 put `y' = g⁻¹ g̃ (y)`. `g` is an isometry, so
@@ -845,8 +849,11 @@ already uses (`src/dexel/sweep.rs:193-203`). A profile that changes within
 the window (a taper, a barrel's flank, a bull-nose corner) is bounded by
 frusta, not cylinders: the sweep primitive of 5.6 takes a linear radius
 `A + m h`, and the bounds of Lemma 2 apply with `R_min`, `R_max` replaced
-by lines that lie inside and outside the profile over the widened heights,
-moved by `(e + U sin δ) √(1 + m²)` across the axis. The number of frusta
+by lines that lie inside and outside the profile over the widened heights.
+A point within the window is displaced by at most `e + U sin δ` across the
+axis and `e + ρ sin δ` along it, so a line `r ≤ A + m h` is moved by
+`(e + U sin δ) + |m| (e + ρ sin δ)` (**Proven**: if `r ≤ A + m h` then
+`r' ≤ A + m h' + |m| |h' − h| + |r' − r|`). The number of frusta
 for an arc of radius `ρ_c` to a tolerance `g` is about
 `arc length / √(8 ρ_c g)`.
 
@@ -990,3 +997,1214 @@ moves. Tool-change envelopes stay as they are: a tool changer is not part
 of the kinematic chain.
 
 ---
+
+## 6. 3+1 and 3+2 (#3, #5)
+
+An indexed job is three-axis work between index moves. Nothing in the
+planners changes; what is new is where the stock lives, how the machine is
+turned, and how the program says so.
+
+### 6.1 One stock for the job
+
+A job with more than one setup keeps **one tri-dexel stock in the part's
+own frame** for all of them. A setup's `WorkFrame` (`src/motion.rs:871`)
+already places it in that frame: `to_design` maps setup coordinates to the
+part, and the setup's tool axis in the part is `frame.z`. Each move of a
+setup is swept into the shared stock as law P1 with the axis `frame.z` and
+the tip `to_design(tip)`: with the existing signed-axis kernel when
+`frame.z` is a stock axis (every 90° index), with 5.7 otherwise. Stock is
+therefore carried with no transfer and no loss between setups, undercuts
+included, and the material check against the part
+(`DexelStock::compare_solid`) is made once, in the part's frame.
+
+The planners still read a height field in their own setup. Each setup
+gets a **height view**: a `Stock` in setup coordinates that bounds the
+shared stock from above along the setup's Z.
+
+> **View rule (Proven).** Every possible span of a ray is a box (the
+> ray's cell times the span). Material lies inside the possible sets of
+> all three grids, so the boxes of any one grid cover it. For a setup
+> column (a cell of the setup's grid, extended along setup Z), the highest
+> setup-Z of the part of any such box that lies inside the column (the
+> box clipped by the column's four planes) is an upper bound on the
+> material in the column. The view's upper bound is the least of the three
+> grids' values.
+
+The bound is exact when the setup's axes are signed stock axes and the
+grids share cells; otherwise it is high by no more than a tilted box
+rises across one cell of each grid. The view's lower bound (certain
+material) is claimed only where a setup column's prism below a height lies
+inside one grid's certain boxes; elsewhere it is the stock's bottom, which
+claims nothing. During the setup the view is cut by the existing
+height-field kernel with the setup's own moves, which keeps it an upper
+bound of the material (that kernel lowers a cell only where the cutter's
+sweep covers the whole cell). Findings come from the shared
+stock; the view only steers planning, as the tri-dexel run's view does
+today (`src/dexel.rs:396-399`).
+
+This lifts R8 and R9 of 1.2: indexable cutters and air moves take their
+admission from the setup's view in the setup's own frame, where the tool
+is along +Z.
+
+### 6.2 The index move
+
+Between two setups the job plans, as moves of the earlier setup's
+operation (the way `regeneration::after_operation` adds the retract before
+a tool change):
+
+1. a retract to the declared index position (`Setup.index_position`:
+   machine linear joints, declared, like a tool-change position);
+2. the rotary move: law P4, a rapid, the linear joints held;
+3. the approach to the next setup's start, in that setup.
+
+with `RotaryClamp { joint, on }` events where the machine declares clamps
+(Haas: "M10/M11 engages/disengages the fourth axis brake. M12/M13
+engages/disengages the fifth axis brake" [Haas mill, p. 245]).
+
+Proof that the index move is clear, both parts required:
+
+- the tool assembly against the shared stock, by 5.7 on the P4 move in
+  work coordinates (the stock turning past the tool is the tool moving
+  round the stock);
+- every machine body pair, the fixtures and the stock cells against the
+  machine bodies, by Lemma 3.
+
+Where the controller moves its axes independently in a rapid ("the axes
+arrive at the programmed position at different times" [Haas mill,
+p. 244]; `rapid_mode: axis_independent`, `docs/machine.md`), two rotary
+joints may each be anywhere between their ends: Lemma 3 is applied over
+that rectangle of angles, bisected in both. A move that may touch is
+refused naming the two bodies and the angle, before any NC is written.
+This is #3's "Index moves that would hit the part or a declared fixture
+are refused".
+
+### 6.3 Which solution
+
+For a setup whose tool axis is `a = frame.z`, 2.3 gives up to two rotary
+solutions, each with the turns its travel allows. The choice, in order:
+
+1. inside the travel of every joint, with the whole setup's `q` range
+   inside the linear travel (2.7). None: the setup is refused before any
+   motion, naming the axis and the joint ("An unreachable plane ... is
+   refused before any motion", #5);
+2. the declared preference (`Kinematics.prefer`: a sign for the tilt
+   joint), if it leaves one;
+3. the least index time `max_J |Δθ_J| / ω_J` from the previous setup.
+
+The setup's report states the solution taken and the one not taken.
+
+The tool axis fixes two degrees of freedom; the setup's X direction about
+it is the third. On a machine with two rotary joints the pair turns the
+setup's X to a fixed direction in machine coordinates, at an angle `ψ`
+about the tool axis from machine X. `ψ` is computed, not chosen:
+`(cos ψ, sin ψ)` are the machine X and Y components of
+`Rhᵀ Rw Fr frame.x`.
+
+### 6.4 Posting
+
+Two ways, declared per dialect; the decoder reads both.
+
+**By explicit rotary positions.** The program positions the rotary joints,
+then writes linear words for (2.4). During the setup the angles are fixed,
+so `q(s) = Rw Fr w(s) + constant`: a rigid image of the setup's tip curve.
+
+- *Table rotaries only.* `Rh = I`, so (2.2) puts the tool axis on machine
+  `k0`: the setup's Z is the machine's Z and its XY plane is the machine's
+  XY plane turned by `ψ`. Lines stay lines, XY arcs stay `G17` arcs,
+  drilling cycles along Z stay cycles, and the length offset acts along
+  the spindle as always (2.4). The words are `q` less the work offset: the
+  setup's coordinates turned by `ψ` and shifted by `R_W(F(0))`, which
+  moves with the angles. The post writes that shift into the words (the
+  work offset is not touched), so the program is right for the declared
+  rotary centres and work offset, which are premises of the machine model
+  with their calibration interval, as `work_to_machine` is today.
+- *A head rotary.* The tool axis is not machine Z. A plain length offset
+  compensates along machine Z, so the controller must either have a
+  tilted-plane or tool-centre-point function, or the program must carry
+  the tool length: the words are the gauge point's positions from (2.4)
+  with `L` inside. That is opt-in on the machine
+  (`length_in_program=True`), posts with the length offset cancelled, and
+  the export states that the program is valid only for the declared gauge
+  lengths. Arcs and cycles are not in a principal plane then: arcs are
+  lowered to checked lines and cycles written as their moves, both
+  existing mechanisms.
+
+**By the controller's plane function.** The program states the plane and
+the controller does the rest.
+
+| Controller | Function | What the words then mean | Status |
+|---|---|---|---|
+| Haas | `G254` after positioning the rotaries, `G255` to cancel | X Y Z are in the active work offset, "the appropriate offsets" applied for the table's angles: the word is `Rw Fr w` (the work point from the offset's origin, in machine directions at the table's angles), and the controller adds where the origin went. Rules: "All rotary motion must be complete before G254 is commanded"; "After G254 is invoked, you must specify an X-, Y-, and Z-Axis position prior to any cutting command", X and Y in one block and Z in another; "Cancel G254 with G255 immediately after use and before ANY rotary motion"; "The B-Axis value of the work offset ... MUST be zero"; retract with `G53` before rotary motion | Read [Haas UMC, ch. 5] |
+| Siemens | `CYCLE800` (swivel) | the manual read shows only its reset form `CYCLE800()`; its parameters are in the cycles manual, not opened | **UNVERIFIED** |
+| FANUC | `G68.2` with `G53.1`, `G69` | | **UNVERIFIED** |
+| LinuxCNC | none in the 2.9 G-code reference (no `G68.2`, `G53.1` or tilted-plane word in it) | explicit positions only | Read [LinuxCNC G-code] |
+| Centroid | "TWCS (Transformed WCS)" for articulated-head machines is named in the parameter list; its programming is not described there | explicit positions | Partly read [Centroid mill, 15.3.67] |
+
+A plane function that is UNVERIFIED is not posted: the dialect cannot
+declare it until its semantics are entered from the manual with a
+citation, which is rule 1 of AGENTS.md. The explicit way covers every
+controller meanwhile; nothing in #3 or #5 depends on a plane function.
+
+**Decoding.** The decoder keeps the rotary joints as modal state. For each
+block it forms `q` from the linear words and the active offsets, then the
+tip and axis by (2.3), and compares with the plan in the part's frame.
+Under `G254` it first maps the words back with the offset rule of the
+table. It never reads the post's own angles.
+
+### 6.5 What is refused
+
+| Case | Reason |
+|---|---|
+| A setup whose tool axis no rotary solution reaches | geometrically impossible on that machine (2.3 existence, or travel) |
+| An index move that may touch | would hit the machine or the part |
+| `G254` on a work offset with a nonzero B value; rotary motion while it is active | the controller's manual rules it out |
+| A head-rotary machine with neither a tool-centre-point or plane function nor `length_in_program` | would gouge or hit: a length offset along machine Z is wrong for a tilted spindle (2.4) |
+
+---
+
+## 7. Continuous 4-axis (#4)
+
+One rotary joint `e` on the work side, turning while the tool cuts. By 2.3
+the reachable tool axes are those with `e · t = e · k0`: on the usual
+machine, every axis square to the rotary axis, at any tip position. Take
+the rotary axis as work X for the formulas; the engine uses the declared
+`e` and `p`.
+
+### 7.1 Wrapping is exact for straight lines
+
+The unwrapped plane has coordinates `(u, v)`: `u` along the axis, `v` arc
+length at the wrap radius `ρ_w`. A point at depth `d` is at radius
+`r = ρ_w − d`, angle `v/ρ_w`:
+
+    W(u, v, r) = ( u,  r cos(v/ρ_w),  r sin(v/ρ_w) )
+
+and the tool on centre has its axis along the radius there.
+
+> **Proven.** A straight segment of the unwrapped plane, with the depth
+> linear along it, is run exactly by linearly interpolated X, Z and rotary
+> joints with Y on centre: the tip is on the wrapped segment and the tool
+> axis is radial throughout.
+
+Proof. On centre, (2.3) gives tip radius equal to Z less the tool length,
+angle equal to minus the rotary joint plus a constant, and axial position
+X. `u`, `v` and `r` are linear along the segment, so X, the joint and Z
+are. This is law P4, and in work coordinates it is a helix whose radius
+changes linearly. `wrap.py` W1 runs it through the general inverse and
+forward kinematics, assuming neither Y = 0 nor the joint's sign: tip off
+the wrapped line by at most 5.1e-14 mm.
+
+So wrapped work without a controller mode needs no linearisation of
+straight moves at all. An arc of the plan is either written natively under
+the controller's cylindrical mapping (10.4) or lowered to chords in the
+plane; a chord error `e` in the plane is at most `e` on the cylinder at any
+radius up to `ρ_w`, because the wrap never stretches there (W2: largest
+ratio 1.000000).
+
+### 7.2 The cutter's footprint is not a disc
+
+On centre at radius `r`, a cylindrical cutter of radius `R < r` cuts the
+points whose distance from the radial line is at most `R`. In unwrapped
+coordinates at that radius (arc length `v = rθ` from the tool):
+
+    u² + r² sin²(v / r) ≤ R²                                      (7.1)
+
+an oval: `R` along the axis and `r asin(R/r)` round the cylinder.
+
+> **Proven.** disc(`R`) ⊆ footprint ⊆ disc(`r asin(R/r)`), since
+> `r |sin(v/r)| ≤ |v|`, and `R² + r²(t² − sin² t)` increases in `t` up to
+> `t = asin(R/r)` where it equals `(r asin(R/r))²`.
+
+So a planar toolpath offset by `R` and wrapped **cuts into walls that face
+round the cylinder** by `r asin(R/r) − R ≈ R³/(6r²)` (W3: 0.01137 mm for
+`R` = 3 at `r` = 20). The ticket's "plan in the unwrapped plane ... the
+new part is the mapping" misses this.
+
+The fix is exact on the safe side and costs nothing: **plan with the
+effective wrap radius**
+
+    ρ_eff(r) = R / asin(R / r)                                    (7.2)
+
+that is, scale arc length by `κ = sin t / t`, `t = asin(R/r)`, before
+planning. In the scaled plane the footprint is inside the disc of radius
+`R` and touches it on both axes:
+
+> **Proven.** `r sin(v/r) ≥ κ v` on `[0, r t]` (a concave function above
+> its chord), so (7.1) implies `u² + (κ v)² ≤ R²`. The planning disc
+> exceeds the footprint, measured round the cylinder, by at most
+> `r (tan φ − φ)` with `cos φ = κ`, reached at half-chord
+> `r √(1 − κ²)`.
+
+W7: no cut point outside the planning disc; the excess equals the bound;
+0.00439 mm for `R` = 3 at `r` = 20. So walls along and round the cylinder
+are exact, oblique walls keep at most that much stock, and nothing is
+gouged. The existing planar planners run unchanged in the scaled plane.
+
+### 7.3 Walls are not radial, and what is done about it
+
+The planning radius `r` of 7.2 is one radius; the cutter cuts at all
+depths. On centre its flank is the plane at distance `R` from the radial
+line, so the wall it leaves is **parallel to the tool axis**, not radial.
+Relative to the radial plane through the wall's edge at `r_top`:
+
+    wall(r) = r sin( asin(R/r) − asin(R/r_top) )                  (7.3)
+
+into the material, growing with depth (**Proven**: the flank meets the
+circle of radius `r` at angle `asin(R/r)`; W4 confirms, and prints
+0.4561 mm for `R` = 3, `r_top` = 20, 3 mm deep, and 0.0010 mm for an
+engraving cutter of radius 0.1 at 0.2 mm). Siemens says the same of its
+own cylinder transformation: with "a tool, whose diameter is less than the
+groove width, the same groove wall geometry is not generated as with a
+tool whose diameter is the same as the groove width" [Siemens PGA, 6.8.2].
+
+Both kinds of wall are delivered:
+
+- **Parallel walls** (`walls="parallel"`, on centre). The region is held at
+  a declared reference radius (`top` or `floor`); the operation report
+  states (7.3) at the other, and the material check is made against the
+  solid an on-centre cutter makes, which the operation builds as its
+  target: the wrapped region swept along the tool direction, not along
+  radii. This is what engraving, shallow pockets and keyways want.
+- **Radial walls** (`walls="radial"`). The wall is a ruled surface whose
+  rulings are radii. A cylindrical cutter whose axis is parallel to the
+  ruling and `R` off it along the wall's normal has its flank on the
+  ruling: this is swarf milling (8.6) with tool axes square to the rotary
+  axis, which one rotary joint reaches. The machine stands off centre by
+  exactly `R` (W5: the general inverse kinematics give the Y offset, depth
+  and flank distance to 2.1e-14 mm). Along a straight axial wall the cut is
+  exact; along a wall that turns, the rulings twist and 8.6 gives the
+  deviation. The cutter's flat end is then not at one radius (it spans `r`
+  to `√(r² + 4R²)`: 1.5407 mm for `R` = 4, `r` = 20), so radial walls are a
+  finishing pass after the floor is cut on centre.
+
+### 7.4 Floors
+
+On centre, a pass round the cylinder leaves the floor at exactly the tip's
+radius: every point of the floor passes under the cutter's centre line. A
+pass along the axis leaves a flat, and passes an angle `Δθ` apart leave
+cusps of
+
+    r ( sec(Δθ/2) − 1 )                                           (7.4)
+
+when the cutter is wide enough to reach the cusp (`R ≥ r tan(Δθ/2)`).
+**Proven** (the flats are tangent planes to the cylinder of radius `r`);
+W6: relative difference 2.9e-11. The angular stepover for a cusp `h` is
+`Δθ = 2 acos(r/(r + h))`. A ball end leaves the scallop of 8.3 with the
+floor as a convex surface of radius `r`.
+
+### 7.5 Rotary roughing and finishing
+
+The part is a closed mesh about the rotary axis. The planners work in
+`(x, θ, r)`.
+
+- **The radial drop.** `H(x, θ)`: the least tip radius at which the
+  cutter, on centre and radial at angle `θ`, clears the part. It is the
+  existing drop-cutter with the mesh seen from direction `θ`: the
+  triangles near the tool's line are taken from a spatial index of the
+  mesh, turned into the tool's frame, and the per-triangle contact of
+  `src/surface.rs` applied. This "contact along an arbitrary axis" query
+  is the one new surface primitive; 8.4 uses the same one.
+- **Finishing along the axis** at fixed angles: each pass is a three-axis
+  parallel pass in the setup turned to that angle, kept on the centre
+  line: the certified chords of today, with (7.4) for the stepover.
+- **Finishing round the part** (rings or one helix): samples
+  `(x_i, θ_i, H)`, joined by P4 moves (7.1 makes a move between two
+  samples exact as a path; whether it clears the part between them is the
+  gouge proof of 8.4, not an assumption). `H` is not continuous in `θ`
+  (a wall turning into the cutter's side raises it at once), so no
+  interpolation bound is claimed; the proof decides each move and a move
+  that fails is split at its middle sample.
+- **Roughing** by radial levels: at level `r_k` the region to clear is
+  `{ (x, θ) : H(x, θ) ≤ r_k − allowance }` less what the stock no longer
+  holds, a planar region in the unwrapped plane at that radius, cleared by
+  the existing pocket and adaptive planners through 7.2. Levels step down
+  as Z levels do.
+
+Feeds are section 4: the tip's speed over the work, as inverse time or
+through the controller's own rule.
+
+### 7.6 Tools, parts, refusals
+
+Any cutter of revolution. Parts: any closed mesh; what a radial tool
+cannot see (a surface hidden from every radial line) stays as stock, and
+the material check reports it as remaining, which is the truth.
+
+| Case | Reason |
+|---|---|
+| Cutter radius `R ≥ r` at the planning radius | (7.1) has no on-centre footprint: the cutter is wider than the cylinder there; geometrically impossible on centre |
+| A tool axis not square to the rotary axis | not reachable with one rotary joint (2.3) |
+| `walls="parallel"` where (7.3) exceeds the tolerance against a target that has radial walls | an on-centre cutter cannot make that wall; the message gives (7.3) and names `walls="radial"` |
+
+---
+
+## 8. 5-axis simultaneous (#6)
+
+### 8.1 From cutter contact to cutter location
+
+At a contact point `p` of the part let `n` be the unit normal pointing out
+of the material, `f` the unit feed direction (tangent), `b = n × f`. The
+tool axis from **lead** `α` and **tilt** `β`:
+
+    a = sin α · f + cos α ( cos β · n + sin β · b )               (8.1)
+
+`α > 0` leans the tool's top toward the feed, `β > 0` toward `b`; `|a| = 1`.
+The inclination `κ` between the tool and the normal has
+`cos κ = n · a = cos α cos β`.
+
+The cutter is a solid of revolution with profile pieces in the `(r, h)`
+half-plane, tip at the origin. Where the cutter touches the part its
+outward normal is `−n`. Split `−n` along and across the tool:
+
+    N_h = −(n · a)          e = −( n − (n · a) a ) / sin κ        (8.2)
+
+`e` is the unit radial direction of the contact, `N_r = sin κ ≥ 0`.
+
+> **Arc piece (Proven).** For a profile arc of radius `ρ` centred at
+> `(r_c, h_c)`, used where the axial part of its normal is `N_h`, the tip
+> is at
+>
+>     T = p + ρ n − h_c a − r_c e                                 (8.3)
+
+Proof. The profile point with normal `(N_r, N_h)` is
+`(r_c + ρ N_r, h_c + ρ N_h)`, so the surface point is
+`T + (h_c + ρN_h) a + (r_c + ρN_r) e`, and `N_h a + N_r e = −n` by (8.2).
+Setting it equal to `p` gives (8.3).
+
+| Cutter | `ρ`, `(r_c, h_c)`, range of `N_h` | Tip |
+|---|---|---|
+| Ball, radius `R` | `R`, `(0, R)`, `[−1, 0]` | `p + R (n − a)` |
+| Bull, radius `R`, corner `r` | `r`, `(R − r, r)`, `[−1, 0]` | `p + r (n − a) − (R − r) e` |
+| Flat, radius `R` | `0`, `(R, 0)`, `[−1, 0]` | `p − R e` |
+| Barrel flank, arc `ρ_b` centred `(r_c, h_c)` | the arc's own range | `p + ρ_b n − h_c a − r_c e` |
+| Tapered ball: ball `R`, flank half-angle `γ` | ball: `R`, `(0, R)`, `[−1, −sin γ]` | `p + R (n − a)` on the ball |
+
+Outside every arc's range the contact is on a straight piece: a cone's
+flank (`N_h = −sin γ` exactly), which is a line contact and belongs to 8.6,
+or a flat face (`κ = 0`), where the tip is `p` moved anywhere within the
+face. At `κ = 0` a ball needs no `e` (`r_c = 0`); a flat or bull cutter
+has none: the contact is the flat
+face and the strategy places the cutter by the feed direction (the face's
+leading edge on `p`).
+
+`contact.py` C1 places all five cutters under random lead and tilt and
+samples the cutter's surface: the contact point is on the cutter to
+8.4e-14 mm, no sample is below the tangent plane, and the lowest sample is
+at the contact.
+
+### 8.2 Local gouge: the curvature condition
+
+Measure heights along `n` over the tangent plane at `p`. To second order
+the part is `½ xᵀ S x` and the cutter is `½ xᵀ C x`, with `S`, `C` their
+second fundamental forms with respect to `n` (positive curvature: bending
+toward `+n`; a dome has negative curvature, a bowl positive).
+
+> **Condition (Proven to second order).** The cutter does not cut into
+> the part near `p` if `C − S` is positive definite, and does if it has a
+> negative eigenvalue.
+
+The cutter's form at an arc contact has principal directions along the
+meridian (`t_m = t_l × n`) and along the parallel of latitude
+(`t_l = a × e`), with curvatures
+
+    k_m = 1/ρ          k_l = N_r / (r_c + ρ N_r)                  (8.4)
+
+(the meridian is the arc; the latitude circle has radius `r_c + ρN_r` and
+its plane makes the angle whose cosine is `N_r` with the normal: Meusnier).
+For a ball both are `1/R`; for a flat end `k_m` is infinite and
+`k_l = sin κ / R`, the familiar effective radius `R / sin κ` of a tilted
+flat cutter; for a bull `k_l = sin κ / ((R − r) + r sin κ)`.
+
+This is the standard second-order condition of five-axis machining; no
+paper was opened for it, it is derived here, and C2 tests it
+against a brute-force patch of the cutter on 1086 random contacts with a
+ball, a bull and a barrel on paraboloids of both signs: no disagreement
+where the least eigenvalue is at least 5 % of the larger tool curvature.
+Between, the contact is too nearly second-order tangent to decide from
+curvature and the global check (8.4) decides.
+
+### 8.3 Scallop height and stepover
+
+Along a pass the cutter leaves the envelope of its positions. To second
+order the gap between cutter and part is `½ xᵀ M x`, `M = C − S`; taking
+the least over positions along the feed leaves, at distance `y` across it,
+
+    gap(y) = ½ k_eff y²,       k_eff = det M / (fᵀ M f)           (8.5)
+
+(**Proven** to second order: minimise `½ (x − ξ f)ᵀ M (x − ξ f)` over
+`ξ`.) Two passes `L` apart leave a scallop of
+
+    h ≈ k_eff L² / 8,          L = √(8 h / k_eff)                 (8.6)
+
+For a ball on a plane `k_eff = 1/R`; on a part whose radius of curvature
+across the feed is `ρ_s`, `1/R + 1/ρ_s` on a convex part and `1/R − 1/ρ_s`
+in a concave one. The exact values for a ball are
+
+    plane:    h = R − √(R² − L²/4)
+    convex:   h = (ρ_s + R) cos(ψ/2) − √(R² − (ρ_s + R)² sin²(ψ/2)) − ρ_s
+    concave:  h = ρ_s − (ρ_s − R) cos(ψ/2) − √(R² − (ρ_s − R)² sin²(ψ/2))
+
+with `ψ = L/ρ_s` the angle between the passes (**Proven**: two circles of
+radius `R` with centres `ρ_s ± R` from the part's centre). C4: exact
+against a brute-force section to 4.0e-10 relative. C3: (8.5) for a bull
+cutter under lead and tilt against the brute-force envelope of the cutter
+seen along the feed, within 0.08 %.
+
+(8.6) sets the stepover. It is a planning rule: what the finished surface
+actually keeps is measured by the material check, which does not use it.
+
+### 8.4 The global check
+
+Local curvature says nothing about the cutter's heel, its flank, the
+holder or the next wall. Every move is proven against the part by the
+sweep of section 5, in the form the existing per-move proof has
+(`src/material/sweep_proof.rs`): the cutting part, as the **outer** set of
+5.3-5.5 shrunk by the gouge tolerance less the target's declared error,
+must not meet the part's mesh. With `B` that budget and `ε` the piece's
+error (5.3), the reference frustum is tested at its radius plus `ε − B`;
+the proof's pieces are cut until `ε ≤ B/2`, so the test always has room.
+Per piece and window this is "a frustum moved along a chord against
+triangles": the triangles near the piece come
+from a spatial index of the mesh, are turned into the window's frame, and
+tested with the chord tests of `src/flat.rs`. The non-cutting part of the
+assembly must clear the part and the possible stock with no shrinking.
+
+A move that is not proven is reported as today (`unproven`, with its
+reason); it is never dropped. Proven and unproven are per move of the law
+the controller runs (3.1).
+
+### 8.5 Tool-axis fields and their smoothing
+
+A field gives each contact sample a wanted axis `a*`:
+
+| Field | Input | `a*` |
+|---|---|---|
+| Relative to the surface | lead `α`, tilt `β` | (8.1) from `n` and `f` |
+| Through a point | a point `P`, toward or away | the unit vector along `±(P − p)` |
+| Through a curve | a curve `c(t)`, toward or away | as a point, at the curve's nearest point to `p` (or at the pass's own parameter) |
+| Fixed | a direction | that direction (3+2 as a special case) |
+| Collision-driven | a base field and the assembly | the base axis turned, in the plane holding `n`, by the least angle at which 8.4 holds |
+
+Smoothing is done **in the joints**, because that is where the limits
+are and where the singular direction shows:
+
+1. Solve every sample (2.3) and choose branches (2.6): joint sequences
+   `θ_J[i]` with nominal times `t[i]` from the tip path at the programmed
+   feed.
+2. For each joint, replace `θ[i]` by the minimiser of
+
+       Σ_i (θ[i] − θ*[i])² + λ Σ_i ( (θ[i+1] − θ[i])/Δt_i − (θ[i] − θ[i−1])/Δt_{i−1} )²
+
+   a banded linear system, solved exactly. `λ` is the least value from a
+   fixed increasing list for which the rates and accelerations of 4.3
+   hold. The axis may move from `a*` by at most the field's declared
+   `max_deviation_rad`; at the largest `λ` that keeps it, any limit still
+   exceeded is met by the feed (4.3), never by leaving the cone.
+3. Recompute every sample's axis from the smoothed joints (2.3 forward)
+   and its tip from the contact point by (8.3). For a ball the centre
+   `p + R n` does not move and only the tip does; for every other cutter
+   the tip and the contact geometry change with the axis.
+4. Re-test 8.2 at every sample. Where it fails the sample's axis goes
+   back toward `a*` by bisection until it holds.
+5. Lower to the controller's law (3.4), then prove every move (8.4).
+
+Nothing here needs its own proof: the motion that results is checked by
+8.4 and by the decoded replay, whatever the smoothing did.
+
+(The ticket says of this stage that "the tip path stays the existing
+certified one". It does not, for any cutter: with a ball the centre path
+stays and the tip is `centre − R a`; with a flat or bull cutter the
+contact moves round the cutter as the axis turns. The existing certified
+chords are the centre path of a three-axis ball pass and are reused as
+that.)
+
+### 8.6 Swarf milling
+
+A wall is a ruled surface `S(u, λ) = C(u) + λ t(u)`, `C` the middle curve,
+`t` the unit ruling, `|λ| ≤ l/2`, with normal `n(u, λ)` out of the
+material. The cutter is a cylinder of radius `R` whose axis is the line
+`M(u) + λ t_A(u)`.
+
+> **The cut surface (Proven).** A cylinder is the envelope of the balls of
+> radius `R` centred on its axis, so the swept volume is every point
+> within `R` of the surface `Σ_A` the axis sweeps, and the cut surface is
+> the offset of `Σ_A` by `R` on the part's side (where `R` is below the
+> reach of `Σ_A`, so the offset has no self-intersection). The deviation
+> of a point `X` of the designed wall is exactly
+>
+>     ε(X) = dist(X, Σ_A) − R                                     (8.7)
+>
+> negative when `X` is cut away (overcut by `−ε`), positive when material
+> is left.
+
+`swarf.py` S1: 81 points of the predicted cut surface on each of two
+walls are at distance `R` from the nearest axis position to 1.2e-9 mm.
+
+**Placement at the middle normal.** `M(u) = C(u) + R n(u, 0)`,
+`t_A = t`. Each ruling is then a line parallel to its axis at distance
+`R`, so it lies on the cylinder: `dist(X, Σ_A) ≤ R`, and
+**the wall is never left with material; it is overcut wherever its normal
+twists** (S2: largest material left 0 and 6e-15 mm).
+
+How much: let `τ = n(u,0) · t'(u)` (the twist of the rulings per unit
+`u`), `P(u, λ) = M(u) + λ t(u)`, `P⊥_u` the part of `P_u` across `t`.
+Expanding `|X − P(u + δ, λ + μ)|²` about `X = P − R n0` to second order
+and minimising over `μ`, then `δ`:
+
+    overcut(u, λ) ≈ R λ² τ² / (2 G)                               (8.8)
+    G = |P⊥_u|² + R n0·P_uu − 2 R τ (P_u·t) − R² τ²
+
+(**Checked**: a second-order expansion; S2 has it within 0.00001 mm of the
+exact 0.01077 mm and within 0.000002 mm of 0.00569 mm.) The textbook
+`R (1 − cos φ)`, with `φ` the twist of the wall's normal along the ruling,
+is (8.8) without the last three terms of `G`: S2 found it right to
+0.000002 mm on a hyperbolic paraboloid and wrong by 0.00041 mm in 0.00569
+(7 %) on a wall between two arcs. The engine uses neither as its answer;
+(8.7) is evaluated.
+
+**Balanced placement.** Moving the axis out by half the largest overcut
+makes the deviation run from minus to plus that half (S3: 0.01077 to
+0.00540 mm, and 0.00569 to 0.00285 mm). **Proven** to first order in the
+shift (a shift `σ` along `n0` adds `σ cos` of a small angle to
+`dist(X, Σ_A)`).
+
+**Best placement.** Per station the axis has three freedoms that matter:
+a shift along `n0`, a turn about `n0` and a turn about `t × n0` (a slide
+along `t` does nothing, and a shift across the rulings is a change of
+station). The delivered strategy starts from the balanced
+placement and minimises the largest `|ε|` over the wall by Gauss-Newton on
+those three per station with a smoothness term between stations, using
+(8.7) on a grid of the wall. It stops when no step reduces it. Whatever it
+finds is then **stated, not trusted**: the reported deviation is
+
+    sup |ε|  ≤  max over the grid of |ε| + grid spacing             (8.9)
+
+since `ε` is 1-Lipschitz in `X` (a distance), with `dist(X, Σ_A)` itself
+taken as a certified minimum over `u` (the distance to a moving line is
+Lipschitz in `u` with constant `sup |P_u|`). The pass is refused when (8.9)
+exceeds the operation's stated tolerance, and the message gives the
+number: a smaller or tapered cutter, or two passes over half the height,
+reduce it (8.8 falls as `λ²`).
+
+**Conical cutters.** A cone of half-angle `γ` is the envelope of balls
+centred on its axis whose radius is linear along it: at axial position
+`μ`, `ρ(μ) = r(μ) cos γ` with `r` the cone's radius there. Placing a
+generator on a ruling with the cone's outward normal `−n0`:
+
+    k = cos γ · t + sin γ · n0                       (the axis direction)
+    A0 = C + r_mid ( cos γ · n0 − sin γ · t )        (the axis point for λ = 0)
+    c(u, μ) = A0(u) + μ k(u),    λ = μ / cos γ
+
+(**Proven**: the point `A0 + μ k + r(μ) e_r`, `e_r = −cos γ n0 + sin γ t`,
+is `C + (μ/cos γ) t`.) The cut surface is the envelope of the two-parameter
+family of balls; its points are `c − ρ N` with
+
+    N · k = sin γ,          N · c_u = 0                           (8.10)
+
+(the envelope conditions of `|X − c(u, μ)| = ρ(μ)` in `μ` and `u`), and
+the deviation of a wall point is
+`ε(X) = min over (u, μ) of |X − c(u, μ)| − ρ(μ)`: again never positive at
+this placement. S4: 49 predicted envelope points per wall on the envelope
+to 1.3e-9 mm; the wall never left with material; overcut 0.01134 and
+0.00414 mm on the two test walls with a 4° cutter. Balanced and best
+placement are as for the cylinder with (8.7) replaced by this minimum.
+
+The cutter's end is kept off the floor and its reach along the ruling is
+checked by 8.4 like any move; the pass is P2 between stations and is
+lowered by 3.4.
+
+### 8.7 Multi-axis contouring
+
+A curve on the part (an edge, a flow line) with an axis field of 8.5.
+Samples along the curve are contact points; the tip is (8.3) with the
+normal of the face being cut; chords are P2 and lowered by 3.4. Rest
+machining is the same strategy run where the shared stock's possible
+material is above the part by more than the allowance, read from the
+stock as rest machining reads the height field today.
+
+### 8.8 The strategies
+
+| Strategy | Inputs | Algorithm | Proof obligation | Refused |
+|---|---|---|---|---|
+| Surface finishing with an axis field (parallel, scallop, flow, morph passes) | part mesh, cutter, pattern, field, scallop or stepover, feed | existing passes give contact points and normals; stepover by (8.6); axis by 8.5; tip by (8.3) | every move by 8.4; stock against the part by `compare_solid`; decoded replay | a contact whose axis no solution reaches (geometry); a move 8.4 cannot prove after the field's full deviation (would gouge) |
+| Swarf | ruled wall (two guide curves, or a face tested as ruled within tolerance), cylinder or cone, tolerance | 8.6: placement, exact deviation (8.9), stations by 3.4 | (8.9) stated and within tolerance; every move by 8.4 with the wall's allowance set to the stated deviation; replay | stated deviation above tolerance (geometry: that cutter cannot make that wall); wall not ruled within tolerance |
+| Multi-axis contour and rest | curve, face, cutter, field | 8.7 | as finishing | as finishing |
+| Rotary (section 7) | as 7.5 | 7.1-7.5 | as finishing | 7.6 |
+
+---
+
+## 9. Mill-turn (#15) and bevel cutting (#19)
+
+### 9.1 Mill-turn
+
+A lathe with a C axis is section 2 with one work joint: `e` the spindle
+axis (work Z), the live tool's direction `k0` declared per tool station:
+**radial** (`k0 ⊥ e`, work on the diameter) or **axial** (`k0 ∥ e`, work
+on the face). The linear joints are X (and Z, and Y where the machine has
+it), with X a radius in the formulas whatever the word (`x_diameter`,
+`python/camlib/postprocessor.py:482`). The words needed are the rotary and
+feed words of 10.3; LinuxCNC's were read, so the mill-turn dialect of the
+acceptance is a LinuxCNC lathe with C as a rotary axis, its mode-change
+codes declared by the machine.
+
+- **On the diameter, radial tool.** This is section 7 with the rotary axis
+  along Z: wrapped operations, parallel or radial walls, cross holes as
+  drilling along the tool in an indexed C position (section 6). A flat is
+  a face milled in an indexed position, or with Y.
+- **On the face, axial tool.** The tool cannot tilt (2.3: `k0 ∥ e`); C
+  places the work under it. Without Y, a work point `(x_w, y_w)` of the
+  face is reached at `X = √(x_w² + y_w²)`, `C = ∓atan2(y_w, x_w)` plus a
+  constant (the sign from the joint's declared `u`): a straight line on the face is not linear in X and C. It is
+  law P4 between samples with the bound (3.4), which here is
+  `Δ_C² X / 8 + Δ_C |ΔX| / 4`; or the controller's polar mode, in which the
+  program gives the line (10.4).
+  The spindle axis is this configuration's singular place: a line through
+  the centre asks C for a half turn at `X = 0`. It is handled as 2.5: the
+  cutter's centre standing on the axis is turned in place (the cutter is
+  a body of revolution about the same axis there, so the turn cuts
+  nothing new), or, where X can cross zero, the line continues with X
+  negative and C unchanged.
+- **Stock.** Turning stock is one radius interval per Z bin
+  (`src/turning/stock.rs`) and cannot hold a cross hole. At the first
+  milling operation the setup's stock becomes tri-dexel: each ray's
+  possible span is where it can meet the bins' outer bound less their
+  certainly removed bore, its certain span where it must lie inside the
+  certain material. The conversion is conservative, not exact (the ticket
+  says "exact: a solid of revolution is a dexel set"; a dexel ray has a
+  cell's width and the bins have their own bounds, so both carry over as
+  bounds), and it is proven the same way as the view rule of 6.1. Milling
+  then cuts it with 5.7.
+- **Mode changes** are events with the dialect's words and the decoder's
+  state: spindle to C-axis mode and back, live spindle on and off, polar
+  or cylindrical mode on and off.
+
+Turning **after** milling in the same setup needs the turning tool's cut
+on tri-dexel stock: a ray against a solid of revolution, a closed form of
+the same kind as 5.6. #15's acceptance (a cross hole and a flat on a
+turned shaft) does not need it; 13, Q4 recommends building it with the
+rest.
+
+### 9.2 Bevel cutting
+
+A torch or laser head with two rotary joints is a head-head machine of
+section 2 (a rotator about the vertical and a tilt), the "tool axis" the
+beam.
+
+- **Geometry.** Along an edge with unit direction `f` in the sheet's
+  plane, sheet normal `z` and `b = z × f` pointing into the scrap, a bevel
+  of angle `φ` (from the vertical) has the beam along
+  `a = cos φ · z ∓ sin φ · b`. The cut face is the plane through the edge
+  containing `f` and `a`. On a sheet of thickness `s` the top and bottom
+  contours of the part differ by `s tan φ` across the edge; which of them
+  carries the drawn dimension (the knife edge, the land's corner) is
+  declared per edge, and the other follows.
+- **Kerf.** The beam removes a cylinder of the kerf's width `k` about its
+  axis, through the sheet. The beam's axis is offset from the cut face by
+  `k/2` **across the beam**, that is by `k/(2 cos φ)` measured in the
+  sheet's plane. The cut's length through the sheet is `s / cos φ`, which
+  is what the declared cutting data must be for.
+- **Y and K bevels** (with a land) are two or three passes on one edge: a
+  vertical pass and one or two bevel passes, each placed by the rule
+  above with its own top or bottom reference; the order is declared.
+- **Corners.** Where two edges meet at exterior angle `θ_c`, the beam's
+  direction must change from one bevel plane to the other. The head makes
+  that change on a loop in the scrap: the path leaves along the first
+  edge's line, turns the rotator and tilt while clear of the part, and
+  enters along the second edge's line. The loop's moves are P2 or P4 moves
+  like any other and are proven clear of the part by 8.4 with the beam's
+  cylinder as the tool (through the sheet, on both sides of the tip), as
+  leads are proven today (`src/thermal/leads.rs`).
+- **Stock.** The sheet is a tri-dexel stock; the beam is a cylinder from
+  above the sheet to below it along `a`, swept by 5.7 (a cylinder has no
+  end face inside the sheet, so the sweep has no first-order term: 5.3).
+  The simulated edge then has the bevel at top and bottom within the
+  stock's bounds, which is #19's acceptance. This lifts G8 of 1.2.
+- **Posting** is section 10 for a head-head machine: tool-centre-point
+  mode where the controller has it, the pivot's positions from (2.4)
+  otherwise.
+
+What stays the controller's and the owner's: pierce height, arc voltage
+or height control on a tilted torch, and the cutting data for the tilted
+thickness. camlib posts what the dialect declares and has no defaults for
+them (DECISIONS 4).
+
+---
+
+## 10. Posting and decoding
+
+The decoder's job is unchanged: read the words, rebuild the motion with
+its own code, compare with the plan. It has the forward map (2.3) and
+never the inverse: the post solves for joints, the decoder only evaluates
+them, so the two share no code path.
+
+### 10.1 What the decoder keeps
+
+Modal state added to today's (`python/camlib/postprocessor.py`,
+`GCodeDecoder`; `src/gcode/decode.rs`):
+
+| State | Values | Set by |
+|---|---|---|
+| each rotary joint's position | degrees, unwrapped | its word, read by the dialect's rule (10.3) |
+| kinematic mode | `joints`, `tool_centre_point`, `plane` (6.4), `cylindrical`, `polar` | the dialect's words for each |
+| orientation law in tool-centre-point mode | P2 or P3 | declared, or the controller's words (Siemens) |
+| feed mode | per minute, inverse time, per revolution | `G93`/`G94`/`G95` |
+| length compensation | off, along machine Z, along the tool (tool-centre-point), carried by the program | the dialect's words |
+| clamp of each rotary joint | on, off | the declared M codes |
+
+From these, every block gives a pose law of 3.1 in the part's frame:
+
+| Mode | Linear words are | Law of the block |
+|---|---|---|
+| `joints` | `q` less the offsets | P4 (P1 when no rotary joint moves) |
+| `tool_centre_point` | the tip in the work offset's frame, turning with the table | P2 or P3 |
+| `plane` | the tip in the turned offset frame (6.4) | P1 |
+| `cylindrical` | unwrapped coordinates | P4 by 7.1 |
+| `polar` | the face's Cartesian coordinates | tip line on the face, C and X from it |
+
+### 10.2 Tool length
+
+- Table rotaries only: ordinary length compensation along machine Z is
+  exact in every mode (2.4).
+- A head rotary: compensation must follow the tool. The dialect declares
+  one of: tool-centre-point mode (which includes it), a five-axis length
+  function, or `length_in_program` (6.4). A program for a head-rotary
+  machine that selects plain Z compensation while a head joint is off zero
+  is refused by the decoder as well as by the post.
+
+### 10.3 The controllers
+
+What was read, where, and what the dialect must still declare from the
+machine's own manual. "Linear" for a rotary word means: the word is the
+target angle on an unbounded scale and the joint goes straight there, the
+long way if that is what the numbers say.
+
+**LinuxCNC 2.9** [LinuxCNC G-code; machining-center; INI; 5-axis]
+
+- Rotary words A B C in degrees; "wrapped linear axes ... the angular
+  position increases without limit". Reading: linear. With
+  `[AXIS_L] WRAPPED_ROTARY = 1` instead: "the axis will move 0-359.999
+  degrees. Positive Numbers will move the axis in a positive direction and
+  negative numbers ... in the negative direction": the word is a target
+  modulo 360 and its sign the direction. The dialect declares which
+  (`rotary_word="linear"` or `"wrapped_signed"`).
+- Modes: `joints` with identity kinematics; `tool_centre_point` when the
+  machine runs a kinematics module with that mathematics (`xyzac-trt`,
+  `xyzbc-trt`, `5axiskins`; 2.1 gives their axis vectors, K2 checks
+  them). The M codes a configuration uses to switch between the two were
+  not read (they belong to the configuration): **Assumed**, declared.
+- No tilted-plane word in the G-code reference. No cylindrical or polar
+  mode.
+- Feed: 4.4. `G93` needs an F on every `G1`/`G2`/`G3` line.
+- "Rotary axis words are not allowed in canned cycles."
+- A `G0` is a coordinated move, as `docs/machine.md` already takes it,
+  "rounded at direction changes"; the documentation's "each rotary axis makes less than one full
+  turn" optimisation is commented out in the source as unconfirmed, so it
+  is not relied on.
+
+**Haas (NGC, 2020)** [Haas mill; Haas UMC]
+
+- Rotary words linear: the manual's own example is `C960.` turning 960
+  degrees, with unwinding only on an incremental `G28` under Setting 108.
+- `G234` tool-centre-point: group 08; "invokes TCPC and cancels G43"; "An
+  H-code must ... be placed on the same block as G234"; cancelled by
+  `G49`, `G43`, `G44`, `M02`, `M30`, reset; ignored by `G28`, `G29`,
+  `G53`, `M06`; needs an active work offset; "cannot be used at the same
+  time as G254". Words: "programmed from the tool tip", in the work
+  offset, turning with the table.
+- `G254`/`G255`: 6.4.
+- `G107` cylindrical mapping exists, with a radius `R` or diameter `Q`
+  and one rotary axis: "translates all programmed motion occurring in a
+  specified linear axis into the equivalent motion along the surface of a
+  cylinder". The manual read does not say how arcs are run in it, so only
+  lines are posted under it: **partly read**.
+- Feed: 4.4. `G93` at most `F45000`.
+- Brakes `M10`/`M11`, `M12`/`M13`. Rapids are axis-independent.
+
+**Siemens SINUMERIK 840D sl / 828D (03/2013)** [Siemens PGA; Siemens PG]
+
+- Rotary positions: modulo axes take `DC` ("directly on the shortest
+  path ... a maximum range of 180°"), `ACP` (positive direction), `ACN`
+  (negative), value 0-360; the post writes `ACP`/`ACN` so the direction is
+  the plan's, never `DC`. "The positive direction of rotation ... is set
+  in the machine data."
+- `TRAORI` / `TRAFOOF`: tool-centre-point. Orientation as machine axis
+  positions `A= B= C=`, or vectors `A3= B3= C3=`; law by `ORIAXES` (P3) or
+  `ORIVECT`/`ORIPLANE` (P2), or by `ORIMKS`/`ORIWKS` where machine data
+  `MD21104` says those govern. The dialect declares `MD21104`'s setting.
+- **A machine setting that moves the path.** "the transformation can be
+  parameterized in such a way that orientation movements close to the
+  pole are put through the pole" (`$MC_TRAFO5_POLE_LIMIT`). With it set,
+  the control itself changes the tool axis near the pole by up to that
+  limit. The dialect declares the limit; it is added to the axis
+  tolerance of every check of a block that passes within it, and a
+  declaration of "unknown" refuses blocks near the pole.
+- `TRACYL(d)` cylinder transformation, `TRANSMIT` face transformation,
+  both ended by `TRAFOOF`.
+- Feed: `G93` "Inverse-time feedrate"; `G94` with `FGROUP`/`FGREF` (4.4).
+- `CYCLE800`: **UNVERIFIED** (6.4).
+
+**Centroid CNC12 v4.20, mill** [Centroid mill]
+
+- `G43.4`: "any feed move (G1) will be made such that the tip of the tool
+  moves in a straight line"; "G43.3 Compensation applies in this mode".
+  Only `G1`: rapids under it are not described, so the post writes
+  traverses as `G1`, as the Centroid post already does for doglegging
+  rapids (`docs/posts.md`, Traverse).
+- `G93` modal until `G94`; `G93.1` replaces the posted inverse-time values
+  with a set tip feed when smoothing is on: not posted (the feed must be
+  what the program says).
+- Rotary words: the manual read describes the display (wrap-around or
+  rotations shown) but not a shortest-path rule. Reading: linear,
+  **Assumed**.
+- No plane function read.
+
+**FANUC**: nothing for rotary axes could be read from FANUC. `G43.4`,
+`G43.5`, `G68.2`, `G53.1`, `G7.1`, `G12.1`, the roll-over parameters and
+the feed rule with rotary axes are all **UNVERIFIED**. A FANUC dialect
+cannot declare rotary behaviour until they are entered from the manual of
+the control in question (13, Q1). No ticket's acceptance needs FANUC.
+
+### 10.4 Cylindrical and polar modes
+
+They are conveniences, never needed: 7.1 and 9.1 post the same motion as
+P4 blocks. Where a dialect declares the mode with its semantics read
+(Siemens `TRACYL`, `TRANSMIT`; Haas `G107` for lines), the post may write
+the unwrapped or face coordinates, and the decoder maps them back with
+the wrap of 7.1 at the declared diameter or the polar map of 9.1 and
+compares with the plan like any block.
+
+### 10.5 What cannot be posted
+
+| Case | Reason |
+|---|---|
+| Cutter radius compensation (`G41`/`G42`) in a block where a rotary joint moves | the controllers' manuals read define it in a plane with the tool along that plane's normal; none defines it for a turning tool axis. Inside an indexed setup on a table machine it works as today. Refused: the controller's manual rules it out |
+| A canned cycle with rotary motion, or in a plane that is not a principal plane of the mode in force | LinuxCNC forbids the first; the second has no word. Written as its moves instead (existing mechanism), not refused |
+| An arc or helix not in a principal plane of the mode in force | lowered to checked lines (existing mechanism), not refused |
+| A `G93` block shorter than `F_tip / F_max` that cannot be merged | the controller's largest F word; refused naming the block |
+| Any word whose semantics are UNVERIFIED | would risk hitting the machine: an unread word is a guess (AGENTS.md rule 1) |
+
+### 10.6 Rounding
+
+A posted word is within half a unit of its value. For linear unit `u` and
+rotary unit `u_r` (radians):
+
+    joints mode:            tip moves ≤ (√3/2) u + Σ_J D_J u_r / 2
+    tool-centre-point mode: tip moves ≤ (√3/2) u; a tool point ϱ from the
+                            tip moves ≤ that + ϱ Σ_J u_r / 2
+
+(**Proven**: (3.1) with the rounding as the joint change.) With 0.001° and
+a work point 200 mm from a table axis, the rotary term alone is 0.0017 mm
+in joints mode, more than the linear rounding of a 0.001 mm word. So the
+dialect declares the rotary decimals, the decoder compares the decoded
+pose with the plan as it does today, and a program whose rounding exceeds
+the machine's tolerance is refused naming the joint and the radius, not
+passed.
+
+---
+
+## 11. Verification
+
+Each claim the engine will make, the check that does not trust the code
+making it, and a test whose answer is known.
+
+| # | Claim | Independent check | Analytic case |
+|---|---|---|---|
+| V-1 | The joints posted put the tip and axis where planned | the decoder's forward map (2.3), written separately from the post's inverse; LinuxCNC's own formulas as a third opinion in tests | `kinematics.py` K1-K2; a trunnion at A = 30°, C = 45° with hand-computed centre offsets |
+| V-2 | Every reachable pose is solved, every unreachable one refused | existence condition against a search of both angles | K3; a 45° nutating head at 0°, 45°, 90° and 91° off its first axis |
+| V-3 | A block's real path is within tolerance of the plan | the decoder recomputes (3.4)-(3.6) from the decoded joints with its own code and compares ends at equal `s` | one table joint turning 90° with the work point 100 mm out: sagitta `100 (1 − cos 45°)` = 29.289 mm against the bound `(π/2)² · 100 / 8` = 30.843 mm; `interpolation.py` I1-I3 |
+| V-4 | Stock after a move bounds the truth | receivers re-check every ray change (existing); volume bounds against closed forms | a flat cutter fed along its own oblique axis: `π R² L`; a ball whose centre is fixed while its axis swings: the ball's volume plus the shank's sweep; an on-centre flat cutter turned once round a bar: `π (ρ² − r²) · 2R`; `sweep.py` V1-V4 |
+| V-5 | No move cuts the part deeper than the tolerance | the per-move proof (8.4) on the decoded motion; `compare_solid` on the final stock, which uses no toolpath code | a ball finishing a sphere with lead 15°: stock within tolerance of the sphere and scallops by 8.3's exact form; a ball in a cone with the axis through the apex |
+| V-6 | The stated swarf deviation is the cut's | (8.7) with a certified minimum, and separately the stock against the wall by `compare_solid` | a hyperbolic paraboloid: `swarf.py` S1-S4; a plane wall and a cylinder wall (deviation zero) |
+| V-7 | A wrapped cut is where the plane said | the decoder's wrap (7.1) and the stock against the wrapped target | a straight groove along and round a bar: floor radius, width, (7.3) and (7.4) to the stock's bounds; `wrap.py` W1-W7 |
+| V-8 | An index or reposition move touches nothing | Lemma 3 in the machine check on the decoded program; 5.7 against the stock | a box on a table turning beside a fixed post: first contact at the angle where the box's corner circle meets the post, clear below it and refused above |
+| V-9 | The feed words give the planned times, and no joint exceeds its limit | the decoder's time from the F word by the controller's rule (4.4), against the plan; rates from decoded joints | a pure table rotation of 90° at inverse time `F2`: 30 s, 3°/s; a tool-centre-point block with the tip 100 mm from the axis |
+| V-10 | The setup's view bounds the stock | the view rule (6.1) against the rays directly, in tests | a sphere of stock seen from random directions: every column's upper bound at or above the sphere's height there |
+| V-11 | Stock carries across setups | one stock; the final `compare_solid` in the part's frame | a cube pocketed on four faces: volume bounds enclose the block less four pockets less their overlaps |
+| V-12 | A bevelled edge is at its angle | the stock's rays at the top and bottom faces against the edge planes | a 30° V bevel on a rectangle: top and bottom contours `s tan 30°` apart |
+| V-13 | A cross hole and a flat are in a turned shaft | `compare_solid` against the shaft's solid | a cross hole of the shaft's own radius: removed volume `16 r³ / 3` |
+
+Who checks whom: the post solves the inverse and the decoder evaluates
+the forward map; the planner places the cutter by (8.3) and the proof of
+8.4 tests the swept cutter against the mesh without it; the sweep changes
+rays and the receiver re-checks each change; the strategies choose
+stepovers and placements by 8.3 and 8.6 and `compare_solid` measures the
+stock against the part with no toolpath in hand.
+
+---
+
+## 12. What we deliver, in order
+
+Everything in #2, #3, #4, #5, #6, #15 and #19 is built. Sizes are
+relative (S, M, L, XL); risk is the chance the package needs rework after
+review. No dates. Every package carries its tests, its `docs/` changes
+and, for toolpaths, its benchmark workload (AGENTS.md).
+
+### 12.1 Work packages
+
+| # | Package | Needs | Files | Acceptance | Size | Risk | Ticket |
+|---|---|---|---|---|---|---|---|
+| 1 | **Kinematics core.** `Kinematics` declaration (joints `(u, p, side, word, travel, wraps, rate, accel)`, `k0`, `g0`, `prefer`), forward (2.3), inverse with all branches (2.3-2.4), existence, singular flag, Newton finish, the block bounds (3.1)-(3.6), (4.1) | none | new `src/kinematics.rs`; `src/lib.rs`; Python `camlib/kinematics.py`, `__init__.py` | Rust port of K1-K4 and I1-I2 (same machines, LinuxCNC formulas included); refusals for parallel joints and premise K-a | M | low | #2 |
+| 2 | **Pose laws on motions.** `AxisLaw` and `Curve::Joints` (3.1); validation; serialisation that leaves a fixed +Z motion's bytes as they are; stream frames and playback carry the law | 1 | `src/motion.rs`, `src/stream.rs`, `src/supplied.rs`, `python/camlib/motion.py`, `playback.py`, `simulation.py` | existing runs and posts byte-identical (the benchmark's toolpath data and `test_rust_post.py`); round-trip of each law through a stream and a saved run | M | medium: every consumer of `Motion` is touched | #2 |
+| 3 | **Rotary words, joints mode, decoder.** Dialect rotary words and their reading (10.3), clamps, rotary travel and rate limits on `Machine`, explicit rotary positions for a fixed-axis program (6.4), decoder with (2.3); lifts R1, R4-R7 for table machines | 1, 2 | `python/camlib/postprocessor.py`, `src/gcode/*`, `src/post_intent.rs`, `src/travel.rs`, `src/verification.rs`, `examples/linuxcnc_post.py`, `examples/haas_post.py` | #2's: a table-table and a head-table machine declared in Python; a fixed-axis program posts the right rotary positions; the decoder reproduces the tip path within tolerance; three-axis posts byte-identical | L | medium | closes #2 |
+| 4 | **Rotating bodies in the machine model.** Joint mounts, Lemma 3, rotary travel; lifts R2, R3, G9 | 1 | `src/machine.rs`, `src/machine/geometry.rs`, `src/machine/session.rs`, `python/camlib/machine.py`, `docs/machine.md` | V-8's analytic case; an index move into a declared fixture refused, the same move clear of it passed; existing machine tests unchanged | L | medium: the subdivision budget on real machine models | #3 |
+| 5 | **Job stock and setup views.** One tri-dexel stock per job in the part's frame; each setup swept as P1 with a signed stock axis (the existing kernel); the view rule (6.1); lifts R8, R9 | 2 | `src/stream.rs`, `src/regeneration.rs`, `src/dexel.rs`, `src/dexel/sweep.rs`, `python/camlib/jobs.py`, `dexel_state.py` | V-10; a two-setup job (top, then turned 90°) whose second setup's rest roughing sees the first's cuts; single-setup tri-dexel runs unchanged | L | medium | #3 |
+| 6 | **Index moves and 3+1.** `Setup.index_position`, the planned retract / rotary / approach, clamp events, solution choice (6.3), LinuxCNC and Haas posts | 3, 4, 5 | `src/regeneration.rs`, `python/camlib/jobs.py`, `postprocessor.py`, examples, `docs/operations.md` | #3's three points: a square part pocketed on four faces in one job with the stock carried; LinuxCNC and Haas output decoded to the planned tips with rotary words and clamps; a hitting index move refused | M | low | closes #3 |
+| 7 | **Sweep primitives and oblique fixed axis.** 5.6 (frustum, capsule), 5.2-5.4 for P1 with any axis; `preview_sweep_pose`; clearance of the non-cutting part; lifts G3 | 5 | `src/dexel/sweep.rs`, new `src/dexel/pose.rs`, `tests/dexel.rs`, `bench/` | Rust port of V1; V-4's oblique plunge (`π R² L` inside the bounds); for each signed axis the new kernel's bounds contain the existing kernel's result; benchmark against the signed-axis kernel on the same moves | L | high: speed and the robustness of the conic's candidates | #5 |
+| 8 | **3+2.** Compound-angle setups on the shared stock; `Haas G254` (6.4) and explicit positions; `length_in_program` for head machines; the per-move gouge proof in the setup's frame (unchanged) | 6, 7 | `postprocessor.py`, `src/gcode/*`, `examples/`, `python/camlib/jobs.py` | #5's three points: holes normal to two compound-angle faces in one job, decoded for LinuxCNC and Haas to the planned positions and axes; an unreachable plane refused before motion; stock reflects earlier setups | M | medium | closes #5 |
+| 9 | **Sweep of a turning axis.** Windows, ball capsules and chains (5.3-5.5) for P2-P4; per-window piece counts; `SweepOptions.axis_error_mm` | 7 | `src/dexel/pose.rs`, `src/dexel/sweep.rs`, `src/stock.rs` (`SweepOptions`) | Rust port of V2-V4; V-4's swinging ball and rotary ring; benchmark | XL | high: speed | #4, #6 |
+| 10 | **Contact along any axis, and the gouge proof on pose laws.** Spatial index of the mesh, per-triangle contact in the tool's frame (7.5), the proof of 8.4 | 9 | new `src/surface/oblique.rs`, `src/material/sweep_proof.rs`, `src/flat.rs` | V-5's cases; for +Z the new query equals the existing drop-cutter on the benchmark's surfaces; a deliberately gouging move reported with its place | L | high: speed on fine meshes | #4, #6 |
+| 11 | **Lowering, tool-centre-point posting, feeds.** 3.4, 3.5 with the `Reposition` move, P2/P3 posting for LinuxCNC kinematics modules, Haas `G234`, Siemens `TRAORI`, Centroid `G43.4`; `G93`; joint limits in the scheduler (4.3); rounding rule (10.6) | 3, 9 | `src/post_lowering.rs`, `src/dynamics.rs`, `src/post_intent.rs`, `postprocessor.py`, `src/gcode/*`, examples | Rust port of I3-I4; V-3 and V-9; decoded tip and axis within tolerance for LinuxCNC and one of the others | L | medium | #4, #6 |
+| 12 | **Wrapped operations.** `Wrap` of pocket, contour and trace with the effective radius (7.2), parallel walls with their target (7.3), floors (7.4); `G107`/`TRACYL` for lines | 9, 11 | new `src/wrap.rs`, `src/pocket.rs` (`Operation`), `operation.rs`, `python/camlib/operations.py`, `docs/operations.md`, `bench/workloads.py` | #4's first point as reworded in 12.3: wrapped text engraved at constant depth, the material check against the parallel-wall target passing; W-forms in Rust | M | medium | #4 |
+| 13 | **Rotary roughing and finishing.** 7.5; radial walls by swarf arrive with package 16 | 10, 12 | new `src/rotary.rs`, `operation.rs`, Python, docs, bench | #4's second and third points: a cam finished within its stated tolerance of the analytic profile; decoded rotary moves on the planned tips and block times | L | medium | closes #4 |
+| 14 | **Barrel and tapered-ball cutters.** Two `CutterShape`s with their profiles, sweeps and contact | 7 | `src/tool.rs`, `src/tool/rotational.rs`, `python/camlib/tools.py`, `docs/operations.md` | C1 in Rust for both; sweep bounds enclose analytic volumes | S | low | #6 |
+| 15 | **Axis fields and five-axis finishing.** (8.1)-(8.6), the fields and smoothing of 8.5 on parallel, scallop, flow and morph passes | 10, 11, 14 | new `src/multiaxis/` (`contact.rs`, `field.rs`, `smooth.rs`), `src/finishing.rs`, Python, docs, bench | #6's second and third points: a dome finished with a tilting axis inside its limits and no gouge by the material check; decoded tip and axis within tolerance on one tool-centre-point controller; Rust ports of C1-C4 | XL | high: the interplay of smoothing, limits and the proof | #6 |
+| 16 | **Swarf.** 8.6 for cylinders and cones, exact deviation, balanced and best placement; radial wrapped walls (7.3) | 15 | new `src/multiaxis/swarf.rs`, Python, docs, bench | #6's first point: a swarf pass on a ruled wall within tolerance with the stated deviation reported; S1-S4 in Rust; a twisted wall beyond tolerance refused with its number | L | medium | #6 |
+| 17 | **Multi-axis contour and rest.** 8.7 | 15 | `src/multiaxis/contour.rs`, Python, docs | an edge followed with a tilted ball; rest passes only where the shared stock holds material | M | low | closes #6 |
+| 18 | **Mill-turn.** Lathe kinematics with C (and Y), the turned stock as tri-dexel (9.1), cross holes and flats in indexed C, wrapped and face milling, mode events; one dialect | 8, 12 | `src/turning/stock.rs`, `src/regeneration.rs`, `src/stream.rs`, `python/camlib/turning.py`, `postprocessor.py`, examples, docs | #15's: a turned shaft with a cross hole and a flat in one job, both in the stock (V-13); decoded for one mill-turn dialect | L | medium | closes #15 |
+| 19 | **Bevel cutting.** Beam on tri-dexel stock (lifts G8), bevel edges with top/bottom references and kerf (9.2), corner loops proven clear, head-head posting | 9, 10, 11 | `src/thermal.rs`, new `src/thermal/bevel.rs`, `src/dexel/sweep.rs`, Python, docs, bench | #19's: a 30° V-bevelled rectangle whose simulated edge is the bevel at top and bottom within tolerance (V-12), corners proven clear, decoded to the planned torch positions and tilts | L | medium | closes #19 |
+
+Order: 1, 2, 3 (closes #2); 4, 5, 6 (closes #3); 7, 8 (closes #5); 9, 10,
+11, 12, 13 (closes #4); 14, 15, 16, 17 (closes #6); 18 (closes #15); 19
+(closes #19). Packages 4 and 5 can run beside 3; 14 beside 9-11; 18 and 19
+beside 15-17.
+
+### 12.2 The hard items, their obstacle and how it is overcome
+
+| Item | Obstacle | How |
+|---|---|---|
+| Sweeping a cutter that turns | no closed form for the envelope of a turning solid of revolution; sampling proves nothing | Lemmas 1-2: every piece is a frustum or ball moved along a chord, with the error added on the side that keeps the bound; windows keep the error second order except at real end faces; balls have no first-order term |
+| Cost of that sweep | pieces times windows times rays | a window's sweep meets only the rays at its height; the end windows, which need the fine pieces, are thin; the axis-aligned kernel stays as the fast path; measured on the benchmark before any claim |
+| Passing the singular direction | the outer joint's rate is unbounded and a cut path cannot make a half turn smaller | rate and error are separated (2.5): error by (3.6), which does not grow near the pole; rate by the feed; the half turn at the pole itself is a move in place, which changes no geometry |
+| Carrying stock between tilted setups | a height field cannot be turned without loss | one stock in the part's frame, never transferred; each setup reads a view with a proven bound |
+| Gouge proof with a turning tool | the existing proof is for +Z | the same proof per window in the window's frame: triangles are turned, the chord tests are reused |
+| Wrapped pockets cutting into walls | the on-centre footprint is an oval | plan in a plane scaled to the effective radius (7.2): the planners are unchanged and the result is on the safe side by a proven amount |
+| Radial walls on a 4th axis | an on-centre cutter cannot make them | they are swarf cuts with the machine off centre (7.3), which one rotary joint reaches |
+| Swarf on a twisted wall | the cylinder cannot lie on a twisted wall | the cut is the offset of the axis surface exactly (8.7); the deviation is computed and stated, placement is optimised against that exact number, and the pass is refused only when the number exceeds the tolerance |
+| Controllers whose multi-axis behaviour was not read | a wrong word crashes a machine | nothing unread is posted; every ticket's acceptance is met with controllers that were read (LinuxCNC, Haas, Siemens, Centroid) |
+
+### 12.3 Tickets whose acceptance is wrong or impossible as written
+
+Only these. Each with the reason and the exact replacement.
+
+**#2, second point.** "singular poses are refused with a clear message."
+Wrong: on a trunnion the pose with the tilt at zero is singular (2.3), and
+it is the pose of all ordinary three-axis work. Replace with:
+
+> Inverse kinematics round-trips against forward kinematics for random
+> poses. At a singular pose the free rotary joint keeps the angle it has
+> and the solution says so; a pose no joint angles reach is refused with a
+> message naming the tool axis and the limiting joint.
+
+**#4, third point.** "inverse-time feeds give the planned tip feed."
+Impossible exactly where the controller interpolates joints: the tip's
+speed varies inside a block (3.5). Replace with:
+
+> Posted rotary moves decode back to the planned tip path; each block's
+> inverse-time feed gives the planned time of the block, and the tip's
+> speed inside the block is within `4E/l` of the planned feed (`E` the
+> block's path deviation bound, `l` its length).
+
+**#4, first point.** "the material check against the wrapped target
+passes." Impossible if "wrapped target" means radial walls: an on-centre
+cutter leaves walls parallel to the tool (7.3; 0.4561 mm at 3 mm depth
+with a 6 mm cutter on a 40 mm bar). Replace with:
+
+> Text wrapped onto a cylinder engraves at constant depth within
+> tolerance; the material check passes against the wrapped target with
+> walls parallel to the tool (what an on-centre cutter makes), or with
+> radial walls when the operation is run with `walls="radial"`.
+
+Two statements in the tickets' *approach* sections are wrong and do not
+affect acceptance: #6 "The tip path stays the existing certified one"
+(8.5), and #15 "exact: a solid of revolution is a dexel set" (9.1). #4's
+"plan in the unwrapped plane ... the new part is the mapping" needs 7.2.
+#3 and #5 name "the controller's own frame rotation" and `G68.2`,
+`CYCLE800`: only Haas `G254` could be read (6.4), and neither acceptance
+depends on them.
+
+### 12.4 In, refused, out
+
+**In**: everything in 12.1.
+
+**Refused with a message** (each reason is one of: geometrically
+impossible; would hit the machine or gouge the part; the controller's
+manual rules it out): the tables of 6.5, 7.6, 8.8 and 10.5, and any move
+the machine check, the stock contact check or the gouge proof cannot
+prove, which is today's rule.
+
+**Out**, and why:
+
+- Words and functions marked UNVERIFIED (FANUC's rotary functions,
+  Siemens `CYCLE800`): AGENTS.md rule 1 forbids posting a controller
+  behaviour that was not read. They come in when the manual does.
+- Machines outside premise K-a or with more than two rotary joints: no
+  ticket asks for them (13, Q3).
+- A jerk limit: the engine has no jerk model for any axis (4.1).
+
+---
+
+## 13. Open questions
+
+| # | Question | Recommendation |
+|---|---|---|
+| Q1 | FANUC's five-axis and rotary functions could not be read from FANUC. | Obtain the operator's manual of the target control (the 30i-B series manual covers `G43.4`, `G68.2`, `G53.1`) and enter each function with page citations before a FANUC rotary dialect exists. Do not infer from other controllers. |
+| Q2 | Haas `G234` and Centroid `G43.4` say the tip moves in a line; neither says how the tool axis moves between block ends. | Declare P3 for both. It is the law with the larger deviation, so the plan stays inside the proven bound either way; confirm on a machine under #20. |
+| Q3 | Machines with a linear slide carried by a rotary joint (premise K-a), or with three rotary joints. | Not in any ticket. The formulation extends (the carried slide's direction becomes `Rot · d` in (2.1), still solved for `q` after the angles), so add it when a machine is declared that needs it; refuse such a declaration by name until then. |
+| Q4 | Turning after milling in one mill-turn setup. | Not needed by #15's acceptance, and small: one primitive (a ray against a solid of revolution on tri-dexel stock). Build it inside package 18. |
+| Q5 | Siemens `$MC_TRAFO5_POLE_LIMIT` lets the control change the tool axis near the pole. | Make it a required dialect field for `TRAORI`; 10.3 states how it is used. |
+| Q6 | How LinuxCNC configurations switch between identity and tool-centre-point kinematics was not read (it is per configuration). | A declared dialect command pair; refuse tool-centre-point posting when it is not declared. |
+| Q7 | How the tolerance is shared. | Checks run on the lowered motion (3.1), so the lowering tolerance is not part of the gouge budget; it only decides the plan's fidelity. Keep three separate declared values: `Machine.tolerance_mm` (decode and lowering), `SweepOptions.axis_error_mm` (stock bounds), `Options.gouge_tolerance_mm` (the proof). |
+| Q8 | Rotary word decimals. | A required dialect field; 10.6 makes the post refuse a program whose rounding exceeds the tolerance, so a coarse rotary word is found before export. |
+| Q9 | The speed of the general sweep and proof. | Unknown until built. Packages 7, 9 and 10 each add a benchmark workload and are judged on it (AGENTS.md rule 7); nothing in this plan claims a speed. |
+| Q10 | Bevel heads' controllers. | None was read. The bevel package posts through the general head-head path; a specific cutting controller's height control and pierce words need its manual. |
+| Q11 | ISO 841 was not opened. | The engine cites NIST's statement of the same convention and declares every axis vector explicitly, so nothing depends on the standard's text. Buy it only if a customer contract names it. |
+
+---
+
+## 14. What was run
+
+Each script ran alone in `python:3.12-slim` with numpy, scipy and sympy
+installed, 2 CPUs and 2 GB:
+
+    docker run --rm --memory 2g --cpus 2 -v <worktree>:/repo -w /repo \
+      python:3.12-slim sh -c "pip install -q numpy sympy scipy && \
+      python docs/multi-axis-checks/<script>.py"
+
+Every check printed PASS; every script ended `ALL PASS`. The numbers
+below are the scripts' own output.
+
+**`kinematics.py`** (section 2)
+
+- K1, round trips on 4000 random poses each: worst pose error from
+  2.5e-13 to 1.1e-12 (mm or unit vector) over table-table A/C and B/C,
+  head-table B/C and A/B, head-head C/B, head-head with a 45° nutating
+  joint, table-table with a 45° nutating joint, table-table with skew
+  axes, single A table, single B head; two solutions for every pose with
+  two joints, one with one; worst joint mismatch 1.1e-9. A C table under a
+  vertical tool: singular for every pose, as it must be.
+- K2, against LinuxCNC's source: xyzac-trt forward 2.4e-13 mm, inverse
+  2.3e-13 mm, axis 0; xyzbc-trt forward 2.5e-13 mm; 5axiskins forward
+  3.6e-13 mm, axis 1.6e-16.
+- K3, existence against brute force: 0 disagreements on all seven
+  two-joint machines tested.
+- K4, at 1e-3 to 1e-9 rad from the singular direction: reported singular
+  at it on every machine; worst pose error near it 2.3e-9 to 2.6e-8.
+
+**`interpolation.py`** (sections 3, 4)
+
+- I1, joints linear, largest true/bound over 120 blocks a machine: tip
+  0.934 to 0.999, axis 0.000 to 0.487, tip speed 0.931 to 0.997.
+- I2, tool-centre-point mode: axis 0.000 to 0.454; linear joint speed
+  0.966 to 0.992.
+- I3, subdivision near the singular direction, tolerances 0.002 mm and
+  0.02°: joints mode 11111 blocks over 24 paths, largest true/tolerance
+  0.445 (tip), 0.051 (axis); tool-centre-point mode 2436 blocks, 0.370
+  (axis); none refused. Through the pole: 16 blocks and 0.000 with the
+  tilt free to change sign; refused with a one-sided tilt, the outer joint
+  180.000° away.
+- I4, blocks to pass the pole at 0.02°: 78, 108, 108, 106 for misses of
+  0.1, 0.01, 0.001, 0.0001 rad (swings 143.1°, 176.2°, 179.6°, 180.0°);
+  the uniform estimate for a half turn is 59.4.
+
+**`sweep.py`** (section 5)
+
+- V1, 171 cases: no brute-force point outside the closed-form interval;
+  interval ends violate the frustum's inequalities by at most 9.0e-10.
+  The closed form reached up to 0.581 mm beyond the brute-force grid in
+  one thin sliver the grid could not resolve; its end was confirmed a
+  true point of the sweep by direct evaluation.
+- V2, window lemma: largest coordinate/allowed 0.9991 (inner), 0.9992
+  (outer).
+- V3, flat cutter (radius 5, length 20) turning 28.8° over 30 mm, 240
+  lines: 0 failures of either kind for whole-tool pieces, windows, and
+  windows with a ball chain. Mean length between outer and inner along a
+  line: 0.3816 mm with 96 whole-tool pieces (error 0.0540 mm); 0.1159 mm
+  with 16 windows of 12 pieces and 48 at the ends (side error 0.0203 mm,
+  end-face error 0.0265 mm); 0.1020 mm with balls every 0.5 mm inside.
+- V4, ball end (radius 4), 6 pieces: 0 failures; centre's chord error at
+  most 0.00351 mm; mean outer-inner length on the ball 0.02091 mm.
+
+**`wrap.py`** (section 7)
+
+- W1 5.1e-14 mm; W2 largest ratio 1.000000; W3 0 and 0 violations,
+  over-reach 0.01137 mm for R 3 at r 20; W4 worst difference 8.9e-06 mm
+  (grid), examples 0.4561 mm and 0.001000 mm; W5 2.1e-14 mm, end span
+  1.5407 mm; W6 2.9e-11; W7 0 gouging points, excess/bound 1.000000,
+  0.00439 mm for R 3 at r 20.
+
+**`contact.py`** (section 8.1-8.3)
+
+- C1, 60 poses a cutter (48 for the barrel): contact point on the cutter
+  to at most 8.4e-14 mm; deepest sample below the tangent plane at most
+  6.5e-16 mm; lowest sample within 0.011 mm of the contact.
+- C2: 378, 380, 328 contacts decided for ball, bull, barrel; 0
+  disagreements.
+- C3: 40 poses, worst relative difference 0.0008.
+- C4: 4.0e-10 relative; plane R 2.51 step 0.755: exact 0.028501 against
+  0.028339 by (8.6); convex R 5.69, ρ 49.9, step 3.626: 0.333557 against
+  0.321670; concave R 6.33, ρ 58.9, step 1.554: 0.042673 against 0.042561.
+
+**`swarf.py`** (section 8.6)
+
+- S1: 1.2e-9 and 3.2e-11 mm. S2 (cylinder R 6): material left 0 and
+  6.2e-15 mm; deepest overcut 0.01077 and 0.00569 mm; (8.8) off by
+  0.000010 and 0.000002 mm; `R (1 − cos twist)` with the wall's twist off
+  by 0.000002 and 0.000409 mm. S3: largest deviation 0.00540 against
+  0.01077 mm, and 0.00285 against 0.00569 mm. S4 (cone, 4°): envelope to
+  1.3e-9 and 3.4e-11 mm; material left never positive; overcut 0.01134
+  and 0.00414 mm.
+
+What the scripts do not cover: the view rule (6.1), Lemma 3 and the
+rounding bound (10.6) are proven in the text and have no script; the
+strategies of 7.5, 8.5 and 8.7 are algorithms whose results are verified
+by the checks of section 11, not bounds.
+
+---
+
+## 15. Sources
+
+Opened and read; quotations in the text are from these editions.
+
+- **[NIST]** T. R. Kramer, F. M. Proctor, E. Messina, *The NIST RS274NGC
+  Interpreter - Version 3*, NISTIR 6556, 17 August 2000, sections 2.1.2.2
+  (rotational axes), 2.1.2.3 (controlled point).
+  https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=823374
+- **[LinuxCNC G-code]** LinuxCNC 2.9 documentation, `docs/src/gcode/g-code.adoc`,
+  sections G0, G93-G95, canned cycles.
+  https://github.com/LinuxCNC/linuxcnc/blob/2.9/docs/src/gcode/g-code.adoc
+- **[LinuxCNC machining-center]** the same, `docs/src/gcode/machining-center.adoc`,
+  "Rotational Axes", "Coordinated Linear Motion", "Feed Rate".
+  https://github.com/LinuxCNC/linuxcnc/blob/2.9/docs/src/gcode/machining-center.adoc
+- **[LinuxCNC INI]** the same, `docs/src/config/ini-config.adoc`, `[TRAJ]`,
+  `[AXIS_<letter>]` (`WRAPPED_ROTARY`), `[JOINT_<num>]`.
+  https://github.com/LinuxCNC/linuxcnc/blob/2.9/docs/src/config/ini-config.adoc
+- **[LinuxCNC 5-axis]** the same, `docs/src/motion/5-axis-kinematics.adoc`,
+  and the source `src/emc/kinematics/trtfuncs.c` (lines 151-353) and
+  `src/emc/kinematics/5axiskins.c` (lines 14-17, 73-154), branch 2.9.
+  https://github.com/LinuxCNC/linuxcnc/tree/2.9/src/emc/kinematics
+- **[Haas mill]** Haas Automation, *Mill Operator's Manual, Next
+  Generation Control*, 2020, printed pages 244-245 (five-axis notes,
+  brakes), 366 (G93), 371 (G107), 448 (Setting 34).
+  https://haascnc.com/content/dam/haascnc/en/service/manual/operator/english---mill-ngc---operator%27s-manual---2020.pdf
+- **[Haas UMC]** Haas Automation, *UMC Series Operator's Manual
+  Supplement, Next Generation Control*, 2020, chapters 4 (G234, pages
+  17-20), 5 (G254, pages 21-24), 7 (rotary unwind, page 33).
+  https://haascnc.com/content/dam/haascnc/en/service/manual/supplement/english---umc-operator's-manual-supplement---2020.pdf
+- **[Siemens PGA]** Siemens, *SINUMERIK 840D sl / 828D Job Planning,
+  Programming Manual*, 03/2013, 6FC5398-2BP40-3BA1: 6.1 (pages 304-305),
+  6.2.6 (pages 321-323), 6.2.7 (page 324), 6.8.1 (page 347), 6.8.2 (pages
+  349-356).
+  https://cache.industry.siemens.com/dl/files/038/70265038/att_80019/v1/PGAsl_0313_en_en-US.pdf
+- **[Siemens PG]** Siemens, *SINUMERIK 840D sl / 828D Fundamentals,
+  Programming Manual*, 03/2013, 6FC5398-1BP40-3BA1: 7.1 (pages 101-108),
+  8.3.4 (pages 163-164).
+  https://cache.industry.siemens.com/dl/files/554/74475554/att_56792/v1/PGsl_0313_en_en-US.pdf
+- **[Centroid mill]** Centroid, *M-Series Mill Operators Manual, CNC12
+  version 4.20*: 12.17 (page 219), 12.40-12.42 (pages 241-242), 15.3.4
+  (pages 283-284), 15.3.41 (pages 293-294), 15.3.67 (pages 299-300).
+  https://www.centroidcnc.com/centroid_diy/downloads/CNC12-v420_operator_manuals/centroid-cnc12-oak-allin1dc-mill-operator-manual-v4.20.pdf
+
+Not opened, and so not relied on: ISO 841; any FANUC manual for rotary or
+five-axis functions; the Siemens cycles manual (`CYCLE800`); any paper on
+five-axis machining. The geometry of sections 5, 7 and 8 is derived in
+the text; where a result is a known one (the effective radius of a tilted
+flat cutter, `R (1 − cos φ)` for swarf, scallop height) it is named as
+such and re-derived or measured, not cited.
