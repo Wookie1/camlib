@@ -868,7 +868,7 @@ fn a_pose_told_of_another_point_of_the_axis_is_the_same_motion() {
     // strays from its chord by the bound at most, and by most of it.
     let piece = foot.piece(0.2, 0.7).unwrap();
     let mut most = 0_f64;
-    for i in 0..=100 {
+    for i in 0..=100_i32 {
         let f = f64::from(i) / 100.;
         let p = point(0.2 + 0.5 * f);
         let off: f64 = (0..3)

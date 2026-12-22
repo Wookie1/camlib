@@ -378,7 +378,7 @@ mod tests {
             state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (state >> 33) as f64 / (1_u64 << 31) as f64
         };
-        for case in 0..60 {
+        for case in 0..60_i32 {
             let lift = 0.6 * f64::from(case % 4);
             let mut set = |z: f64| -> [[f64; 3]; 4] {
                 std::array::from_fn(|_| [2. * next(), 2. * next(), z + next()])
@@ -388,7 +388,7 @@ mod tests {
             let mut sampled = f64::INFINITY;
             let points = |p: &[[f64; 3]; 4]| {
                 let mut out = vec![];
-                for i in 0..=6 {
+                for i in 0..=6_i32 {
                     for j in 0..=6 - i {
                         for k in 0..=6 - i - j {
                             let w = [i, j, k, 6 - i - j - k].map(|v| f64::from(v) / 6.);
