@@ -159,7 +159,7 @@ fn between_arcs(count: usize) -> Rulings {
         .collect()
 }
 /// The normals way x ruling in the middle, from the neighbours.
-fn normals(rulings: &Rulings) -> Vec<Vec3> {
+fn normals(rulings: &[(Vec3, Vec3)]) -> Vec<Vec3> {
     let middle = |i: usize| mix(rulings[i].0, rulings[i].1, 0.5);
     (0..rulings.len())
         .map(|i| {
@@ -173,7 +173,7 @@ fn normals(rulings: &Rulings) -> Vec<Vec3> {
 }
 /// Points of the wall between the rulings and on them: its foot, its head and
 /// seven heights between.
-fn points(rulings: &Rulings) -> Vec<Vec3> {
+fn points(rulings: &[(Vec3, Vec3)]) -> Vec<Vec3> {
     let mut out = vec![];
     for (i, w) in rulings.windows(2).enumerate() {
         let mut shares = vec![0., 0.5];
@@ -197,7 +197,7 @@ fn found(points: &[Vec3], poses: &[Pose], side: &impl Fn(f64, f64) -> f64) -> [f
         })
 }
 fn place(
-    rulings: &Rulings,
+    rulings: &[(Vec3, Vec3)],
     outward: &[Vec3],
     cutter: &PreparedCutter,
     fit: SwarfFit,
@@ -305,7 +305,7 @@ fn a_round_wall_is_cut_to_its_chords() {
 
 /// The certificate against the search, for one wall and one cutter.
 fn agrees(
-    rulings: &Rulings,
+    rulings: &[(Vec3, Vec3)],
     cutter: &PreparedCutter,
     side: &impl Fn(f64, f64) -> f64,
     sign: f64,
