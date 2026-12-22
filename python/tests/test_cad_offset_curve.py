@@ -40,7 +40,7 @@ def spline_pocket():
     return cq.Workplane("XY").box(60.0, 50.0, 15.0).cut(_wire().extrude(-5.0)).val()
 
 
-def lens_plate():
+def wavy_plate():
     """A plate with a pocket round an island, the island's outline a closed spline through 120 points offset 2 mm:
     the edges the kernel makes of it end a hair (1e-10) past the spline's knots."""
     points = []
@@ -108,7 +108,7 @@ class OffsetCurveBoundTest(unittest.TestCase):
     def test_an_edge_that_ends_a_hair_past_a_knot_is_bounded_near_its_real_derivatives(self):
         # The sliver of the spline's next arc is about 1e-10 long: its derivatives taken as float differences of its
         # poles were their rounding, and bounded one of 0.2 by 9,761.
-        found = [(name, curve) for name, curve, dimension in offset_curves(lens_plate()) if dimension == 3]
+        found = [(name, curve) for name, curve, dimension in offset_curves(wavy_plate()) if dimension == 3]
         self.assertGreater(len(found), 2)
         for name, curve in found:
             speed, accel = cad._curve_bounds(curve, 3)
@@ -252,8 +252,8 @@ class OffsetCurveSolidTest(unittest.TestCase):
 
     def test_a_plate_whose_edges_end_a_hair_past_a_knot_is_meshed_like_any_other(self):
         # Refused before: "needs about 12,802,919 facets ... and about 9.16 GiB of memory".
-        shape = lens_plate()
-        surface = export_surface_mesh(shape, source=dict(model="lens plate", revision="1"), max_error_mm=MAX_ERROR)
+        shape = wavy_plate()
+        surface = export_surface_mesh(shape, source=dict(model="wavy plate", revision="1"), max_error_mm=MAX_ERROR)
         self.assertEqual(unmatched_edges(surface.triangles), [])
         self.assertLess(len(surface.triangles), 25_000)
         reach = 4 * MAX_ERROR
