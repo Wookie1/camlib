@@ -2477,6 +2477,26 @@ fn replay_controller_offset(
         .map_err(PyValueError::new_err)?;
     serde_json::to_string(&replay).map_err(|e| PyValueError::new_err(e.to_string()))
 }
+/// The solid a wrapped pocket or trace leaves of a round bar
+/// (`camlib::wrap::target`), as a surface mesh in JSON.
+#[pyfunction]
+fn wrap_target(
+    operation_json: &str,
+    tool_json: &str,
+    x_mm: [f64; 2],
+    error_mm: f64,
+) -> PyResult<String> {
+    let fail = |e: serde_json::Error| PyValueError::new_err(e.to_string());
+    let operation: camlib::pocket::Operation =
+        serde_json::from_str(operation_json).map_err(fail)?;
+    let tool: camlib::tool::ToolAssembly = serde_json::from_str(tool_json).map_err(fail)?;
+    let camlib::pocket::Operation::Wrap(operation) = operation else {
+        return Err(PyValueError::new_err("a wrap target needs a Wrap"));
+    };
+    let mesh = camlib::wrap::target(&operation, &tool, x_mm, error_mm, &AtomicBool::new(false))
+        .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&mesh).map_err(fail)
+}
 /// A machine's kinematics (`camlib::kinematics::Kinematics` as JSON), checked.
 fn prepared_kinematics(json: &str) -> PyResult<camlib::kinematics::PreparedKinematics> {
     let declared: camlib::kinematics::Kinematics =
@@ -3116,6 +3136,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(format_post_words, module)?)?;
     module.add_function(wrap_pyfunction!(round_circular_words, module)?)?;
     module.add_function(wrap_pyfunction!(replay_controller_offset, module)?)?;
+    module.add_function(wrap_pyfunction!(wrap_target, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_check, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_reach, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_linear, module)?)?;

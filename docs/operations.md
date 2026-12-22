@@ -3552,6 +3552,124 @@ about an eighth of the time, with about a third of the contour points.
 On a 51,200-triangle dome, contours agreed with OpenCamLib's waterline and kept
 0.003 to 0.010 mm normal clearance to the true surface.
 
+## Round a rotary axis: `Wrap`, `RotaryRoughing`, `RotaryFinishing`
+
+The part turns about a line of it while the tool, along the line's radius,
+cuts (#4). The mathematics, with every proof, is
+[section 7 of the multi-axis plan](multi-axis.md#7-continuous-4-axis-4).
+
+```python
+# The axis along the part's X at z = 0; angles from +Z. Given in the setup's coordinates: RotaryAxis(...).in_setup(frame)
+# takes one given in the part's, `frame` being the setup's.
+axis = camlib.RotaryAxis(point_mm=(0, 0, 0), direction=(1, 0, 0), zero=(0, 0, 1))
+```
+
+The axis must be square to the setup's tool axis (one rotary joint keeps the
+tool square to it). Seen from outside with `direction` to the right, angles
+grow upward: a drawing with x along the axis and y round it reads on the part
+as drawn, and a cutter climbs where it climbs on a flat. Every operation
+starts with the tool along the setup's +Z, at or above its clearance, and ends
+so, over the axis. Rapids run at the clearance and approach along the radius;
+a retract is straight out along the tool.
+
+A straight move of the drawing is a straight move of the machine's linear axes
+and its rotary joint. It is written as a chain of moves with a straight tip
+line and a turning tool axis, cut so finely that the tip is within a quarter of
+`tolerance_mm` of it, at equal steps of the joints, from which
+`rotary::straight_runs` (Rust) finds the one move again.
+
+Avoid areas and containments of the setup are regions of its XY plane and say
+nothing of a tool that turns: they are refused on these operations. Limits
+drawn in a wrapped operation's own plane belong to that operation.
+
+### Wrapped work: `Wrap`
+
+```python
+slot = camlib.Pocket("slot", tool, region, top_z_mm=0, floor_z_mm=-3, stepdown_mm=1.5, stepover_mm=2,
+                     clearance_z_mm=5, **cutting)
+op = camlib.Wrap(slot, axis, radius_mm=20)
+```
+
+`work` is a `Pocket`, `AdaptivePocket`, `Contour`, `Trace`, `Chamfer` or
+`VCarve` drawn in the unwrapped plane: x along the axis from its point, y round
+it as arc length at `radius_mm`, z outward from that radius (0.2 mm deep is
+z -0.2). It is planned by its own planner. y may cross any angle and run past a
+whole turn; there is no seam.
+
+- `stock_radius_mm`: the stock's greatest distance from the axis (default
+  `radius_mm`). On `DexelStockSpec` stock the plan starts from what the run
+  has left, otherwise from a full bar of it. `stock_x_mm`: the stock's ends
+  along the axis, where the work meets them (needed by a stock-edge entry).
+- **Outlines are never overcut.** A cutter over the axis reaches further round
+  than its radius (3 mm of radius reach 3.0114 mm on a 40 mm bar), so y is
+  planned at the smaller radius the report gives as `planning_radius_mm`. Walls
+  along and round the part are exact; slanted ones keep at most
+  `oblique_wall_stock_mm`. A pointed cutter's cone needs no such correction and
+  the drawing is used as it is.
+- **Walls.** A cutter over the axis leaves walls parallel to itself, not along
+  radii. `ParallelWalls(held_at="surface")` (the default) holds the outline at
+  `radius_mm`, `held_at="floor"` at the floor; the report's
+  `wall_deviation_mm` is how far the other end of the wall is off the radial
+  plane, positive into the material: a 6 mm cutter 3 mm deep on a 40 mm bar
+  gives 0.4561 mm. With `tolerance_mm` a larger one is refused.
+  `RadialWalls(lead_mm, tolerance_mm)` cuts the floor held clear of the walls
+  and then finishes them in one pass at full depth with the cutter beside the
+  axis, its side on each wall's own radius (a flat end mill; `Pocket`,
+  `AdaptivePocket` and `Contour`). Walls along and round the part are then
+  exact. A slanted wall twists, and the pass is off it by up to
+  `wall_deviation_mm`, half too much and half too little; beyond the tolerance
+  it is refused with the number.
+- **Floors.** Every place the cutter's centre passes over is at the drawn
+  depth. A flat end leaves a flat beside walls that run along the axis.
+- `Wrap.target(x_mm)` is the solid a pocket or a trace leaves of a round bar,
+  as a closed mesh with its stated error, built from the drawing and the cutter
+  and not from the path: check the stock against it with
+  `DexelStockState.compare_solid`. A contour, a chamfer and a V-carve leave
+  what depends on the stock round them: check those against the part's model.
+- What the plan would run at rapid, or as proven air, through its own cuts is
+  fed: a flat end leaves the floor of a level in facets.
+
+Refused: a cutter as wide as the part where the outline is held; a floor at or
+past the axis; cutter compensation (G41/G42 offsets in a plane square to the
+tool, which turns); corners too tight for a radial pass; an entry from the
+stock's edge without `stock_x_mm`.
+
+### Rotary roughing: `RotaryRoughing`
+
+Levels of distance from the axis, `stepdown_mm` apart, from `stock_radius_mm`
+to `floor_radius_mm`. At each level the cutter runs `rows` of `"rings"` round
+the part or `"along"` the axis; it rides at the level, or over the part and
+`allowance_mm` where it does not fit so deep, so the last level leaves the
+allowance everywhere a centred cutter reaches. It cuts only where stock may
+still stand: with `DexelStockSpec` stock, what the operations before it left
+(the report's `stock_read`). Approaches are rapid to as far above the stock
+under the cutter as `feed_radius_mm` is above all of it. Stock is entered by a
+plunge, or with `ramp_angle_deg` down a ramp to and fro along the row; the few
+places where the part climbs steeper than the ramp are plunged and counted
+(`plunged_entries`).
+
+### Rotary finishing: `RotaryFinishing`
+
+The tip rides at the least distance from the axis at which the cutter clears
+the mesh, its stated error and `allowance_mm`: in `"rings"`, in one `"helix"`
+with a whole ring at each end, or in passes `"along"` the axis, in one
+stay-down run. The path never takes the cutter into the part and leaves it at
+most `tolerance_mm` off. Where a wall comes to the cutter's side the distance
+jumps: the cutter goes up, across and down. Every move is proven clear of the
+mesh; one that is not is halved and planned again, and what still is not is
+counted (`unproven_moves`) and named by the run's own check.
+
+`stepover` is `PassDistance(mm)` along the surface, or `PassScallop(mm)`: the
+ridge the cutter's own profile leaves between two passes. Between rings that is
+the profile seen along the pass, on the slope the part has there; between
+passes along the axis it is where two neighbouring cutters meet, for a flat end
+`r (1 / cos(step / 2) - 1)`. Rings are never more than the cutter's radius
+apart.
+
+Both take any closed mesh and any centre-cutting cutter that does not narrow
+toward the spindle. What no radius sees stays as stock, and the material check
+shows it.
+
 ## Supplied toolpath: `SuppliedToolpath`
 
 A toolpath planned somewhere else (another CAM system, a fork of camlib, your

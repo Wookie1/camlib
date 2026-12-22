@@ -232,6 +232,19 @@ _EXPORTS = {
     "Kinematics": "kinematics",
     "RotaryJoint": "kinematics",
     "RotarySolution": "kinematics",
+    **dict.fromkeys(
+        (
+            "Wrap",
+            "ParallelWalls",
+            "RadialWalls",
+            "RotaryAxis",
+            "RotaryRoughing",
+            "RotaryFinishing",
+            "PassDistance",
+            "PassScallop",
+        ),
+        "rotary",
+    ),
     **dict.fromkeys(("cutting_data", "CuttingData"), "cutting"),
     **dict.fromkeys(
         ('EngagementFeedBand', 'EngagementFeedPolicy', 'EngagementScheduledProgram', 'schedule_engagement'), 'cutting'
