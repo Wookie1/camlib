@@ -50,6 +50,7 @@ modules! {
     material_budgets,
     material_resume,
     material_surface,
+    mill_turn,
     multiaxis,
     nesting,
     no_entry,

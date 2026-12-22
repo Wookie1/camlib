@@ -1,0 +1,154 @@
+# Mill-turn: live tools and a C axis on a lathe
+
+A mill-turn job turns a part and mills it in one chucking: the main spindle
+turns the work, or stands as a rotary axis (C) while a driven tool on the
+turret cuts. `camlib.millturn.MillTurnJob` runs turning and milling in any
+order on one stock. The engine's part is `src/turning/mill.rs`; the
+mathematics is [Multi-axis machining](multi-axis.md), 9.1.
+
+```python
+import camlib
+from camlib.millturn import (
+    CAxis, CentrelinePasses, Face, LatheAxes, LiveTool, Mill, MillTurnJob, Radial, bolt_circle,
+)
+
+axes = LatheAxes(
+    c=CAxis(positive_about_z=True, max_rate_deg_min=36000, clamped=True),
+    x_travel_mm=(-30, 150), z_travel_mm=(-300, 200),   # the tool's tip, X a radius
+    rapid_mm_min=(10000, 10000, 20000), independent_rapids=False, max_feed_mm_min=5000,
+)
+job = MillTurnJob(
+    id="shaft", stock=stock, turning=turning_setup, tools=(turning_tool,),
+    live_tools=(LiveTool(drill, 5, 5, "radial"), LiveTool(mill, 6, 6, "radial"), LiveTool(small, 7, 7, "axial")),
+    operations=(
+        camlib.TurnFace(...), camlib.TurnRough(...),
+        Mill(camlib.Drilling("cross-hole", "drill", ((0, -10),), depth_z_mm=-12, clearance_z_mm=25, ...),
+             Radial((90,))),
+        CentrelinePasses(id="keyway", tool="mill", angles_deg=(0,), ...),
+        Mill(camlib.Drilling("bolts", "small", bolt_circle(6, 24), ...), Face()),
+        camlib.TurnFinish(...),
+    ),
+    initial_position_mm=(80, 50), axes=axes, cell_size_mm=0.25, tolerance_mm=0.005,
+)
+plan = job.plan()                  # every move checked and cut from the stock
+program = plan.post(machine)       # written, read back and run again
+```
+
+## Coordinates and angles
+
+The part's coordinates are the lathe's with C at zero: Z along the spindle, X
+toward the turret, the spindle's centre line at x = y = 0. X is a radius in
+every value camlib takes or returns; a diameter is a word of the post.
+
+`CAxis.positive_about_z` says which way a positive C turns the work. Builders
+differ, so it has no default. With `True` a feature at angle 90 on the part
+comes under the tool at C -90.
+
+## Where an operation runs
+
+`Mill(operation, place)` runs one of camlib's milling operations at a place:
+
+| Place | The operation's x, y, z | Notes |
+|---|---|---|
+| `Face(angles_deg, path)` | the part's x, y, z, turned by the angle | an axial live tool. `path="joints"`: C and X together. `"indexed"`: C held, X and Y (needs Y). `"polar"`: the control's own mode |
+| `Radial(angles_deg, z_mm)` | round the part, along the spindle, the radius | a radial live tool, C held and clamped. Off the centre line (x not 0) it needs Y |
+| `Round(path)` | as `Radial` at angle 0 | the operations that turn the tool's axis themselves (wrapped work, rotary roughing and finishing), with `SpindleAxis()` as their axis. C turns while the tool cuts; `"cylindrical"` runs it in the control's own mode |
+
+Heights are the operation's own, so on the diameter `clearance_z_mm` and
+`depth_z_mm` are radii, and on the face they are Z. An operation is planned
+against the stock as it stands then, seen along its tool; `Radial(z_mm=...)`
+limits that to a length of the part, so that a wider diameter elsewhere does
+not count as stock above the work.
+
+- **Cross holes, tapped cross holes**: `Drilling`, `Tapping` at `Radial`, the
+  centre at (0, z).
+- **Face holes, bolt circles**: the same at `Face`; `bolt_circle` gives the
+  centres. C and X bring each hole under the tool and the spindle is clamped
+  while it is drilled.
+- **Flats and polygons**: `flat` and `polygon` (a `Pocket` at each side, which
+  needs Y), or `CentrelinePasses` where the flat is narrower than its cutter.
+- **Keyways**: `CentrelinePasses` with a cutter as wide as the keyway; a
+  `Pocket` or `TrochoidalSlot` at `Radial` with Y otherwise.
+- **Face pockets, contours, engraving**: `Pocket`, `Contour`, `Trace`,
+  `VCarve` at `Face`.
+
+## On the face by C and X
+
+Without Y the tool reaches a point of the face at its distance from the
+centre, with C turned to bring the point there. A straight line is then no
+straight move of X and C. camlib cuts it into blocks until each block's own
+path, X and C linear, is proven within `tolerance_mm` of the line (equation
+3.4 of the plan).
+
+A line through the centre asks C for half a turn there. Where X may pass the
+centre (`x_travel_mm` below zero far enough) it is one block with C still.
+Where it may not, the tool stops on the axis, C turns the work half round
+under it, which cuts nothing new, and the cut goes on.
+
+## One stock
+
+Turning keeps its body of revolution, with its own bounds. At the first
+milling move the stock becomes tri-dexel rays (`cell_size_mm`): every ray's
+possible span is where some body within the turned bounds may be, its certain
+span where every such body is. Milling cuts those rays. Turning afterwards
+takes from every ray what the newly turned body no longer allows. The turning
+planner itself counts what was milled as still there, which keeps each of its
+checks on the safe side.
+
+`plan.ray(axis, at)` shows the material along a ray, `plan.report()` the
+volumes and every operation's report. With `part` (a `SurfaceMesh`) and
+`gouge_tolerance_mm` every milling cut is proven not to enter the finished
+part, and the final stock is compared with it.
+
+## What is checked
+
+Every event of the program goes through one state machine, planned or read
+back from a posted program:
+
+- the spindle turns the work or is the C axis, never both; it and the live
+  spindle are stopped, and the tool parked, for each change;
+- C is positioned by a move of its own before anything else moves; it does not
+  turn while clamped; it stays in its travel;
+- the tool stays inside the axes' travel, off the chuck (`chuck_z_mm`, and
+  outside `chuck_radius_mm` where declared) and off every `RevolvedBody`, such
+  as a tailstock with its centre. These are solids of revolution, so they hold
+  at every angle of C; give the chuck's jaws as wide as they sweep;
+- a rapid is proven to touch no stock; a cut's shank and holder too;
+- a polar path does not cross the spindle's centre line.
+
+Other tools on the turret are not modelled. Every tool is parked at
+`initial_position_mm` for its change and for an index, so choose a position
+that clears the work with the longest of them.
+
+## Posting
+
+`MillTurnMachine` subclasses in `examples/` hold a control's words:
+
+| Post | C axis | Face | Diameter with C turning | Live tapping |
+|---|---|---|---|---|
+| `linuxcnc_millturn_post.py` | the configuration's own blocks (`to_c_axis`, `to_turning`), `G93` for C with another axis | `joints`, `indexed` | `joints` | `G33.1 ... $n` |
+| `haas_millturn_post.py` | `M154`/`M155`, or none where the control does it by itself; brake `M14`/`M15` | `polar` (`G112`), `indexed`; holes with `joints` | `cylindrical` (`G107`) | `G195`/`G196`, `G95`/`G186` |
+
+Their sources, by page, and what each manual leaves open are in the files and
+in [Multi-axis controllers](multi-axis-controllers.md). Three things to know:
+
+- In `G112` a Haas lathe reads X as a radius, elsewhere as a diameter.
+- The Haas manual does not say which way a positive Y turns C under `G107`:
+  `cylinder_y_positive` has no default, and the machine must show it.
+- LinuxCNC configurations differ in the words that change between the spindle
+  and the C axis; those have no default either.
+
+A program is released only when three checks agree: each planned event is what
+the dialect's decoder reads from its blocks; every move ends where it was
+planned on the part, by the declared kinematics worked out apart from the
+engine; and the program as read runs through every check above from the bar.
+
+## Not covered
+
+- Tool changes other than at the start position (`TurnToolChange` modes that
+  keep the carriage where it is).
+- Cutter compensation in the control (`compensation="wear"`) for live tools;
+  turning operations keep theirs.
+- Fine boring with a live tool: no control here is declared to stop a live
+  spindle at an angle.
+- A sub-spindle, and a second turret.

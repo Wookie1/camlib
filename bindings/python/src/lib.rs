@@ -3248,6 +3248,102 @@ impl MachineCrashSession {
     }
 }
 
+/// A mill-turn program (#15), planned from a job or replayed from events,
+/// with the stock it leaves (`camlib::turning::mill`).
+#[pyclass]
+struct MillTurnRun {
+    job: camlib::turning::mill::MillTurnJob,
+    run: camlib::turning::mill::MillTurnRun,
+}
+#[pymethods]
+impl MillTurnRun {
+    /// Plan a `MillTurnJob` (JSON).
+    #[staticmethod]
+    #[pyo3(signature=(job, cancel=None))]
+    fn plan(
+        py: Python<'_>,
+        job: &str,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<Self> {
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let job = serde_json::from_str(job).map_err(|e| format!("mill-turn job: {e}"))?;
+            let run = camlib::turning::mill::plan(&job, &*flag)?;
+            Ok::<_, String>(Self { job, run })
+        })
+        .map_err(PyValueError::new_err)
+    }
+    /// Run a program's events (JSON) through every check of the job.
+    #[staticmethod]
+    #[pyo3(signature=(job, events, cancel=None))]
+    fn replay(
+        py: Python<'_>,
+        job: &str,
+        events: &str,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<Self> {
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let job = serde_json::from_str(job).map_err(|e| format!("mill-turn job: {e}"))?;
+            let events =
+                serde_json::from_str(events).map_err(|e| format!("mill-turn events: {e}"))?;
+            let run = camlib::turning::mill::replay(&job, events, &*flag)?;
+            Ok::<_, String>(Self { job, run })
+        })
+        .map_err(PyValueError::new_err)
+    }
+    fn events(&self) -> PyResult<String> {
+        serde_json::to_string(&self.run.events).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+    /// The operations' reports, the volumes and the material checks (JSON).
+    #[pyo3(signature=(cancel=None))]
+    fn report(
+        &self,
+        py: Python<'_>,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<String> {
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let report = self.run.report(&self.job, &*flag)?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .map_err(PyValueError::new_err)
+    }
+    /// The turned body (a lathe stock state's `stock()` as JSON).
+    fn turned(&self) -> PyResult<String> {
+        turn_stock_json(&self.run.turned)
+    }
+    /// The [possible, certain] material along the stock's ray through a point:
+    /// `axis` 0 to 2 for X, Y or Z, `at` the point's next two coordinates in
+    /// turn (Y and Z, Z and X, X and Y).
+    #[allow(clippy::type_complexity)]
+    fn ray(&self, axis: usize, at: [f64; 2]) -> PyResult<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
+        let stock = self
+            .run
+            .stock
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("nothing was milled: there is no milled stock"))?;
+        if axis > 2 {
+            return Err(PyValueError::new_err("axis is 0, 1 or 2 (X, Y or Z)"));
+        }
+        let (grid, spec) = (stock.grid(), stock.spec());
+        let [u, v] = camlib::dexel::DexelGrid::cross(axis);
+        let mut index = [0; 2];
+        for (i, w) in [u, v].into_iter().enumerate() {
+            if !(spec.min_mm[w]..=spec.max_mm[w]).contains(&at[i]) {
+                return Err(PyValueError::new_err("the ray is outside the stock's box"));
+            }
+            index[i] = (((at[i] - spec.min_mm[w]) / grid.step_mm[w]) as usize)
+                .min(grid.cells[w] - 1);
+        }
+        let ray = &stock.rays(axis)[index[1] * grid.cells[u] + index[0]];
+        Ok((
+            ray.possible.as_slice().to_vec(),
+            ray.certain.as_slice().to_vec(),
+        ))
+    }
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<RegionSession>()?;
@@ -3307,6 +3403,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(kinematics_indexed_frame, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_axis, module)?)?;
     module.add_function(wrap_pyfunction!(plan_indexed_setups, module)?)?;
+    module.add_class::<MillTurnRun>()?;
     module.add_function(wrap_pyfunction!(css_rpm_bound, module)?)?;
     module.add_function(wrap_pyfunction!(post_job, module)?)?;
     module.add_function(wrap_pyfunction!(post_program, module)?)?;

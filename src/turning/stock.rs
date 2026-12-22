@@ -14,7 +14,14 @@
 //! function of z, so its maximum over a bin is at the bin's ends and its
 //! minimum at its lowest point or an end: the bounds are updated exactly. An
 //! inside (boring) tool is the mirror image (radius negated).
-use crate::motion::{Curve, Plane, Vec3};
+use crate::{
+    dexel::{
+        DexelGrid, DexelModel, DexelStock, DexelStockSpec, Ray, RayChange, Spans, intersect,
+        normalize, subtract,
+    },
+    motion::{Curve, Plane, Vec3},
+    stock::CancelSignal,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1113,6 +1120,294 @@ impl TurnStock {
         let i = (((z - self.spec.z_min_mm) / self.spec.cell_mm) as usize).min(self.cells.len() - 1);
         let c = self.cells[i];
         (c.outer.upper_mm > c.inner.lower_mm).then_some((c.inner.lower_mm, c.outer.upper_mm))
+    }
+}
+
+// Turned stock on tri-dexel rays (#15, docs/multi-axis.md 9.1): a ray
+// against a solid of revolution, in closed form. A bin says between which
+// radii the surface lies over its length, so each ray gets two answers: the
+// spans where some point of its cross-section may be material (possible) and
+// those where every point of it is (certain). The part's frame: Z the
+// spindle axis, the spindle's centre line at x = y = 0.
+//
+// The same closed form is the turning cut on a stock that milling has
+// already changed: the material is the turned body less what was milled, and
+// taking away is the same in any order, so a cut leaves on every ray what
+// the ray held and the body turned so far both allow.
+
+/// Numeric safety: how far a possible span is widened and a certain one
+/// shortened, above the rounding of a radius within ±1e6 mm.
+const RAY_GUARD: f64 = 1e-9;
+
+/// A length of the body over which every radius bound is constant.
+struct Band {
+    z: [f64; 2],
+    /// Outer and bore radius, each [lower, upper].
+    outer: [f64; 2],
+    inner: [f64; 2],
+}
+
+/// Half the chord a circle of radius `r` cuts from a line `d` from its
+/// centre; none when the line passes outside.
+fn half_chord(r: f64, d: f64) -> Option<f64> {
+    (r > d).then(|| ((r - d) * (r + d)).sqrt())
+}
+/// The least and the greatest distance from zero over [lo, hi].
+fn distances(lo: f64, hi: f64) -> [f64; 2] {
+    let near = if lo <= 0. && hi >= 0. {
+        0.
+    } else {
+        lo.abs().min(hi.abs())
+    };
+    [near, lo.abs().max(hi.abs())]
+}
+/// The two spans at distance `from` to `to` on both sides of the centre, as
+/// one when they meet there.
+fn both_sides(from: f64, to: f64) -> Vec<[f64; 2]> {
+    if to <= 0. || from >= to {
+        vec![]
+    } else if from <= 0. {
+        vec![[-to, to]]
+    } else {
+        vec![[-to, -from], [from, to]]
+    }
+}
+
+/// The turned body as its rays see it.
+struct Revolved<'a> {
+    bands: Vec<Band>,
+    rings: Vec<&'a [f64; 4]>,
+    /// A ring that reaches the bar's own radius is open to the outside.
+    bar: f64,
+}
+
+impl<'a> Revolved<'a> {
+    fn new(stock: &'a TurnStock) -> Self {
+        let n = stock.cells.len();
+        let mut bands: Vec<Band> = vec![];
+        for (i, c) in stock.cells.iter().enumerate() {
+            // One expression for each boundary, so neighbours share it.
+            let end = if i + 1 == n {
+                stock.bin(i)[1]
+            } else {
+                stock.bin(i + 1)[0]
+            };
+            let (outer, inner) = (
+                [c.outer.lower_mm, c.outer.upper_mm],
+                [c.inner.lower_mm, c.inner.upper_mm],
+            );
+            match bands.last_mut() {
+                Some(b) if b.outer == outer && b.inner == inner => b.z[1] = end,
+                _ => bands.push(Band {
+                    z: [stock.bin(i)[0], end],
+                    outer,
+                    inner,
+                }),
+            }
+        }
+        Self {
+            bands,
+            rings: stock.rings.iter().chain(&stock.nose_rings).collect(),
+            bar: stock.spec.outer_radius_mm,
+        }
+    }
+
+    /// Where a ring certainly is empty out to.
+    fn ring_outer(&self, ring: &[f64; 4]) -> f64 {
+        if ring[3] >= self.bar {
+            f64::INFINITY
+        } else {
+            ring[3]
+        }
+    }
+
+    /// [possible, certain] along a ray across the spindle axis, whose other
+    /// cross coordinate runs over `s` and whose height over `z`.
+    fn across(&self, s: [f64; 2], z: [f64; 2]) -> [Vec<[f64; 2]>; 2] {
+        let [near, far] = distances(s[0], s[1]);
+        let (mut possible, mut certain) = (vec![], None::<Vec<[f64; 2]>>);
+        // The bins must hold the cell's whole height for anything in it to be
+        // certain (`JOIN`: the box's own faces up to rounding).
+        let held = self.bands.first().is_some_and(|b| b.z[0] <= z[0] + JOIN)
+            && self.bands.last().is_some_and(|b| b.z[1] >= z[1] - JOIN);
+        let first = self.bands.partition_point(|b| b.z[1] <= z[0]);
+        for b in self.bands[first..].iter().take_while(|b| b.z[0] < z[1]) {
+            if b.outer[1] > b.inner[0]
+                && let Some(a) = half_chord(b.outer[1], near)
+            {
+                let hole = half_chord(b.inner[0], far).map_or(0., |h| h - RAY_GUARD);
+                possible.extend(both_sides(hole, a + RAY_GUARD));
+            }
+            let here = match half_chord(b.outer[0], far) {
+                Some(a) if b.outer[0] > b.inner[1] => {
+                    let hole = half_chord(b.inner[1], near).map_or(0., |h| h + RAY_GUARD);
+                    both_sides(hole, a - RAY_GUARD)
+                }
+                _ => vec![],
+            };
+            certain = Some(match certain {
+                None => here,
+                Some(before) => intersect(&before, &here),
+            });
+        }
+        let mut possible = normalize(possible);
+        let mut certain = if held {
+            certain.unwrap_or_default()
+        } else {
+            vec![]
+        };
+        for ring in &self.rings {
+            if ring[1] <= z[0] || ring[0] >= z[1] {
+                continue;
+            }
+            let outer = self.ring_outer(ring);
+            if let Some(a) = half_chord(outer, near) {
+                let from = half_chord(ring[2], far).map_or(0., |h| h - RAY_GUARD);
+                certain = subtract(&certain, &both_sides(from, a + RAY_GUARD));
+            }
+            if ring[0] <= z[0]
+                && ring[1] >= z[1]
+                && let Some(a) = half_chord(outer, far)
+            {
+                let from = half_chord(ring[2], near).map_or(0., |h| h + RAY_GUARD);
+                possible = subtract(&possible, &both_sides(from, a - RAY_GUARD));
+            }
+        }
+        [possible, certain]
+    }
+
+    /// [possible, certain] along a ray parallel to the spindle axis whose
+    /// cross-section lies `near` to `far` from it.
+    fn along(&self, near: f64, far: f64) -> [Vec<[f64; 2]>; 2] {
+        let (mut possible, mut certain) = (vec![], vec![]);
+        for b in &self.bands {
+            if b.outer[1] > b.inner[0]
+                && near < b.outer[1] + RAY_GUARD
+                && far > b.inner[0] - RAY_GUARD
+            {
+                possible.push(b.z);
+            }
+            if b.outer[0] > b.inner[1]
+                && far < b.outer[0] - RAY_GUARD
+                && (b.inner[1] == 0. || near > b.inner[1] + RAY_GUARD)
+            {
+                certain.push(b.z);
+            }
+        }
+        let (mut possible, mut certain) = (normalize(possible), normalize(certain));
+        for ring in &self.rings {
+            let (z, outer) = ([ring[0], ring[1]], self.ring_outer(ring));
+            if near < outer + RAY_GUARD && far > ring[2] - RAY_GUARD {
+                certain = subtract(&certain, &[z]);
+            }
+            if far < outer - RAY_GUARD && (ring[2] == 0. || near > ring[2] + RAY_GUARD) {
+                possible = subtract(&possible, &[z]);
+            }
+        }
+        [possible, certain]
+    }
+
+    /// One ray of `stock`'s grid `axis` against the body alone.
+    fn ray(&self, stock: &DexelStock, axis: usize, index: usize) -> [Vec<[f64; 2]>; 2] {
+        let [u, v] = DexelGrid::cross(axis);
+        let nu = stock.grid().cells[u];
+        let (iu, iv) = (index % nu, index / nu);
+        let cell = |w: usize, i: usize| [stock.cell_bound(w, i), stock.cell_bound(w, i + 1)];
+        let (cu, cv) = (cell(u, iu), cell(v, iv));
+        let spans = match axis {
+            0 => self.across(cu, cv),
+            1 => self.across(cv, cu),
+            _ => {
+                let (x, y) = (distances(cu[0], cu[1]), distances(cv[0], cv[1]));
+                self.along(metallic::hypot(x[0], y[0]), metallic::hypot(x[1], y[1]))
+            }
+        };
+        let extent = [[stock.spec().min_mm[axis], stock.spec().max_mm[axis]]];
+        spans.map(|s| intersect(&s, &extent))
+    }
+}
+
+impl TurnStock {
+    /// The stock as tri-dexel rays in the part's frame, for milling: a box
+    /// about the bar with cells of `cell_size_mm`. Conservative both ways:
+    /// whatever may be material is possible on every grid, and certain spans
+    /// lie inside what certainly is.
+    pub fn to_dexel(
+        &self,
+        cell_size_mm: f64,
+        max_rays: usize,
+        max_intervals: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<DexelStock, String> {
+        let r = self.spec.outer_radius_mm;
+        let spec = DexelStockSpec {
+            version: 1,
+            units: "mm".into(),
+            model: DexelModel::TriDexel,
+            min_mm: [-r, -r, self.spec.z_min_mm],
+            max_mm: [r, r, self.spec.z_max_mm],
+            cell_size_mm,
+            max_rays,
+            max_intervals,
+        };
+        let block = DexelStock::new(spec.clone())?;
+        let body = Revolved::new(self);
+        let mut rays: [Vec<Ray>; 3] = Default::default();
+        for (axis, list) in rays.iter_mut().enumerate() {
+            let n = block.grid().rays(axis);
+            list.reserve_exact(n);
+            for index in 0..n {
+                if index % 1024 == 0 && cancel.is_cancelled() {
+                    return Err("turned stock conversion cancelled".into());
+                }
+                let [possible, certain] = body.ray(&block, axis, index);
+                list.push(Ray {
+                    certain: Spans::from_vec(intersect(&certain, &possible)),
+                    possible: Spans::from_vec(possible),
+                });
+            }
+        }
+        DexelStock::from_parts(spec, 0, rays)
+    }
+
+    /// What turning down to this stock takes from `stock`, a tri-dexel stock
+    /// in the same frame that milling may have cut: the changed rays, in
+    /// order (`DexelStock::apply_changes`).
+    pub fn turned_rays(
+        &self,
+        stock: &DexelStock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<RayChange>, String> {
+        let body = Revolved::new(self);
+        let mut changes = vec![];
+        for axis in 0..3 {
+            for (index, before) in stock.rays(axis).iter().enumerate() {
+                if index % 1024 == 0 && cancel.is_cancelled() {
+                    return Err("turning cut on tri-dexel stock cancelled".into());
+                }
+                if before.possible.is_empty() {
+                    continue;
+                }
+                let [may, must] = body.ray(stock, axis, index);
+                let possible = intersect(before.possible.as_slice(), &may);
+                let certain = intersect(&intersect(before.certain.as_slice(), &must), &possible);
+                if possible.as_slice() == before.possible.as_slice()
+                    && certain.as_slice() == before.certain.as_slice()
+                {
+                    continue;
+                }
+                changes.push(RayChange {
+                    axis: axis as u8,
+                    index: index as u32,
+                    before: before.clone(),
+                    after: Ray {
+                        possible: Spans::from_vec(possible),
+                        certain: Spans::from_vec(certain),
+                    },
+                });
+            }
+        }
+        Ok(changes)
     }
 }
 
