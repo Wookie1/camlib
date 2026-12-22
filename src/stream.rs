@@ -1809,12 +1809,18 @@ impl StreamProducer {
             ))?);
         }
         self.state.check_motion(&motion)?;
-        let delta = self
-            .turn_replay
-            .as_mut()
-            .ok_or("lathe replay missing")?
-            .motion(&motion)?;
-        self.push_turn_motion(motion, delta, limit, cancel)
+        let replay = self.turn_replay.as_mut().ok_or("lathe replay missing")?;
+        let mark = replay.mark();
+        let delta = replay.motion(&motion)?;
+        let pushed = self.push_turn_motion(motion, delta, limit, cancel);
+        // A move not committed (cancelled) was never made: the replay goes
+        // back to the committed stock, bins and partial-bin clearance alike.
+        if pushed.is_err()
+            && let Some(replay) = self.turn_replay.as_mut()
+        {
+            replay.back_to(self.state.stock.turn()?.clone(), mark);
+        }
+        pushed
     }
     /// A tri-dexel move: checks on the height view (as a height-field run),
     /// then the dexel kernel's change, committed with its native view records.
