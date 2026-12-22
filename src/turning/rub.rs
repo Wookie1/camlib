@@ -554,7 +554,8 @@ fn over(a: Range, b: Range) -> Range {
 /// its insert reaches across the axis. Its corners there keep their v, on
 /// the axis's other side: taken to radius 0 instead, the points of the front
 /// at the wall and at the axis spanned a sheet square to the axis, in front
-/// of a leading edge that leans back, and the hole there counted as rubbed.)
+/// of a leading edge that leans back, and the hole there counted as rubbed.
+/// What the hull has below radius 0 is no place of the tool.)
 pub(crate) fn radii(piece: &[P3], c: P2) -> Vec<P2> {
     piece
         .iter()
