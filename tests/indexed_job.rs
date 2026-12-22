@@ -564,14 +564,46 @@ fn planned_pockets_run_clear_whichever_way_the_setup_faces() {
     let edge = frame([38.2, 20., 17.6], [0.8, 0., -0.6], [0., 1., 0.], [0.6, 0., 0.8]);
     let mut flat = manifest(&block, &edge, [0., 0., 40.], tools);
     flat.operations = vec![pocket([-8., 6.], [-24., 24.], 0.)];
-    for (what, mut m, whole, cut) in [
-        ("side", side, 64_000., cut),
-        ("flat", flat, 32_000., 6.25 * 3. / 2. * 40.),
+    for (what, mut m, whole, cut, top) in [
+        ("side", side, 64_000., cut, 20.),
+        ("flat", flat, 32_000., 6.25 * 3. / 2. * 40., 3.),
     ] {
         check(&mut m, contact());
+        // The straight ways up: whether each is a rapid, and its two heights.
+        let lifts = |ran: &Ran| -> Vec<(bool, [f64; 2])> {
+            let up = |m: &Motion| (m.kind == MoveKind::Rapid, [m.curve.start()[2], m.curve.end()[2]]);
+            ran.motions
+                .iter()
+                .map(up)
+                .filter(|(_, [from, to])| to > from)
+                .collect()
+        };
+        // A manifest that does not ask for it keeps every retract at feed, to
+        // the clearance 10 mm over the stock: out of the first level, 1.5 mm
+        // down, and out of the second, 3 mm down.
+        let fed = lifts(&run(&m).unwrap_or_else(|e| panic!("{what}: {e}")));
+        assert!(fed.len() >= 2, "{what}: {fed:?}");
+        for (rapid, [from, to]) in &fed {
+            assert!(!rapid && (to - (top + 10.)).abs() < 1e-9, "{what}: {fed:?}");
+            let level = [1.5, 3.].iter().any(|d| (from - (top - d)).abs() < 1e-9);
+            assert!(level, "{what}: {fed:?}");
+        }
+        // Every job from Python does ask: the tool is fed past the stock
+        // beside it, never further than the stock's top, and goes the 10 mm
+        // from there at rapid.
+        m.rapid_retracts = true;
         let ran = run(&m).unwrap_or_else(|e| panic!("{what}: {e}"));
-        let leaves = |m: &Motion| m.kind == MoveKind::Rapid && m.curve.end()[2] > m.curve.start()[2];
-        assert!(ran.motions.iter().any(leaves), "{what}: nothing leaves at rapid");
+        let split = lifts(&ran);
+        let rapids = split.iter().filter(|(rapid, _)| *rapid).count();
+        assert_eq!(rapids, fed.len(), "{what}: {split:?}");
+        for (rapid, [from, to]) in &split {
+            if *rapid {
+                assert!((to - (top + 10.)).abs() < 1e-9, "{what}: {split:?}");
+                assert!(*from <= top + 1e-5, "{what}: {split:?}");
+            } else {
+                assert!(*to <= top + 1e-5, "{what}: {split:?}");
+            }
+        }
         for (c, m) in ran.checks.iter().zip(&ran.motions) {
             assert_eq!(c.motion_status(), Some(Status::Clear), "{what} {m:?}: {c:?}");
         }
