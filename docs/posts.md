@@ -688,8 +688,25 @@ setup that has to turn and names no such place is refused. It must be clear of
 the part, the fixture and the machine for the whole turn: `Job(stock=...)`
 proves that against the stock (see [Operations](operations.md#several-setups-on-one-stock)). With
 `rotary_deg` left out the post takes the first angles that point the tool along
-the setup's Z. Brakes (`RotaryJoint.clamp_codes`) are released for the turn and
-engaged for a setup that holds its angles.
+the setup's Z. A control whose rapids do not run on a line turns one axis after
+the other.
+
+The brakes a program works (`RotaryJoint.clamp_codes`, the code that engages
+and the one that releases, each a block of its own: `"M10"`, or `"M64 P0"` for a
+digital output) are released for the turn and engaged for a setup that holds its
+angles. Each is a `camlib.motion.RotaryClamp` event: the post's
+`on_rotary_clamp` writes it, the decoder reads it back from the declared code,
+and a program in which one is missing is refused.
+
+`RotarySetup.index_moves` is the way from the setup before as a job planned it
+and proved it clear (`Job.programs` gives it). The joints then turn in its
+order, the brakes are worked where it works them, and the program read back must
+have the tool at the planned places before and after each turn.
+
+Where the joints stand as the program starts is a premise:
+`RotarySetup.start_rotary_deg`, or the crash model's `initial_rotary_deg`.
+Without either the first setup needs its own index position, and the program
+turns every axis to it there.
 
 **The modes** (`RotarySetup.mode`):
 
@@ -730,9 +747,9 @@ are each refused. As in three axes this proves the program against the declared
 machine, not the declaration: axis directions, centres and settings have to be
 those of the machine that runs it.
 
-A program for a turning tool is not run in LinuxCNC's own interpreter
-([below](#checked-in-linuxcncs-own-interpreter)), and `schedule_post_feeds` is
-for three axes.
+Programs with rotary words are also run in LinuxCNC's own interpreter
+([below](#checked-in-linuxcncs-own-interpreter)). `schedule_post_feeds` is for
+three axes; `Machine.schedule` times a program with its rotary joints.
 
 **In Rust** the Haas NGC and Carvera posts, and the default post, write setups
 held at an angle by a table in the `joints` mode from the same JSON
@@ -744,8 +761,8 @@ Heads and the other modes are the Python posts'.
 `camlib.multiaxis_post.RotaryPost` and `RotaryDecoder` are mixed into a
 three-axis post and its decoder (`class MyPost(RotaryPost, MyThreeAxisPost)`).
 The post's hooks write words: `enter_mode` and `leave_mode` (a mode's start and
-end), `on_turn`, `on_machine_move`, `on_straight`, `on_feed_mode`, `on_law`,
-`tip_words`. The decoder's `mode_block` reads the mode words back, from the
+end), `on_turn`, `on_rotary_clamp`, `on_machine_move`, `on_straight`,
+`on_feed_mode`, `on_law`, `tip_words`. The decoder's `mode_block` reads the mode words back, from the
 manual and not from the post. `RotaryGCodePost` and `RotaryGCodeDecoder` are
 the pair for a control with explicit positions only.
 
@@ -1027,6 +1044,7 @@ What runs, and what is compared besides the path:
 |---|---|---|
 | Milling (`GCodeDialect.linuxcnc()`) | facing and pockets, arcs, two tools with a tool change, drilling as G81/G83/G73 cycles and as explicit moves, a contour with G41 wear compensation, G33.1 rigid tapping | spindle speed and direction, coolant, tool |
 | Turning (G7 or G8) | facing, roughing, finishing with arcs, grooving and parting off, drilling on the axis, boring, threading outside and inside | X as a diameter or a radius; constant surface speed and its rpm limit (`G96 D S`); feed per revolution (`G95`); each threading pass synchronised (`G33`) with the planned lead |
+| Rotary axes (`linuxcnc_rotary_post.py`) | a bar cut on four faces of a table, setups at compound angles on a trunnion, blocks that turn an axis with X Y Z still and moving, a tool centre point pass | where every axis of the machine goes, block by block: the interpreter has the tool's length in its table and the part's place in `G54`, so a `G53` position, a length offset and a work offset are its own to apply; rotary words within a turn (`WRAPPED_ROTARY`) and on an endless scale; the time `G93` gives; the brakes' outputs |
 | Plasma (QtPlasmaC post) | a plate with holes and a washer at a fixed height and with programmed heights; marking part numbers, then cutting | the torch on for every cut and lead and off for every rapid (`M3 $0 S1`, `M5 $0`); torch height control on and off where planned (`M63 P2`, `M62 P2`); feed hold (`M52 P1`) |
 
 Each group also has tests that change one word of a program (a coordinate
@@ -1044,6 +1062,11 @@ Limits, so this is not read as more than it is:
 - The interpreter is started at the position the `Machine` declares the
   tool is at when the program begins (a canned cycle takes its initial plane
   from there), with a tool table of zero offsets.
+- It runs no kinematics module: it does not know the words that switch the tool
+  centre point on (`M428`, `M429`: the configuration's own remaps) and stops at
+  them. That pass is run without them, which shows that the interpreter reads
+  the tip's place and the angles as they were planned and how long each block
+  takes, and nothing of what the module then does.
 - A rigid tap's lead (the `K` of `G33.1`) is not in the interpreter's
   output; camlib's decoder checks it.
 - QtPlasmaC changes material with `M190`, a script of its configuration and

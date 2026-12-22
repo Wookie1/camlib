@@ -4,6 +4,8 @@
 use camlib::{
     dexel::*,
     indexed::*,
+    kinematics::Kinematics,
+    machine::{Model, Session},
     motion::*,
     pocket::Operation,
     regeneration,
@@ -1036,4 +1038,122 @@ fn setups_that_cannot_share_the_stock_are_refused() {
         error.contains("setup face1") && error.contains("index_position_mm"),
         "{error}"
     );
+}
+
+/// The motions of two setups of one program against the machine's bodies: the
+/// first setup's, which end by turning the table, then the second's.
+fn through_two_setups(post: [f64; 2], second_start: Vec3) -> Result<camlib::machine::Report, String> {
+    let given = |mut m: StreamManifest| {
+        // A program read back: its moves are given, not planned.
+        m.operations.clear();
+        m.verification = None;
+        m.indexed.as_mut().unwrap().next = None;
+        m
+    };
+    let first = face(0, Some([20., 0., 150.]), None);
+    let ran = run(&first).unwrap();
+    let mut second = face(1, None, None);
+    second.indexed.as_mut().unwrap().stock_before = Some(ran.carried());
+    let then = run(&second).unwrap();
+    // The first setup starts with the tip at (10, 0, 25), 70 under the spindle.
+    let mut machine = model(post);
+    machine["initial_axes_mm"] = json!([10., 0., 95.]);
+    let machine: Model = serde_json::from_value(machine).unwrap();
+    let definition = json!({"machine": {"frame": WorkFrame::identity(),
+        "work_to_machine": WorkFrame::identity(), "work_offset": 1, "kinematics": fourth_axis(),
+        "tools": [{"tool": "mill6", "length_register": 1}]}});
+    let mut session = Session::new(machine, given(first), &definition, &NONE).unwrap();
+    let mut index = 0;
+    let mut push = |session: &mut Session, motions: &[Motion]| {
+        for motion in motions {
+            index += 1;
+            let motion = motion.clone();
+            session.event(Event::Motion { motion }, index, &NONE).unwrap();
+        }
+    };
+    push(&mut session, &ran.motions);
+    let mut second = given(second);
+    second.initial_position_mm = second_start;
+    session.next_setup(second, &NONE)?;
+    push(&mut session, &then.motions);
+    let moves = ran.motions.len() + then.motions.len();
+    session.finish(moves as u64, &NONE).cloned()
+}
+
+#[test]
+fn a_program_of_two_setups_is_one_check_of_the_machine() {
+    let start = [10., 0., 25.];
+    // The bar's corner passes 28.28 from the axis.
+    let clear = through_two_setups([32., 38.], start).unwrap();
+    assert_eq!(clear.status, Status::Clear, "{clear:?}");
+    // Four moves a face, five between them.
+    assert_eq!((clear.complete, clear.decoded_motions), (true, 13));
+    let hit = through_two_setups([24., 30.], start).unwrap();
+    assert_ne!(hit.status, Status::Clear);
+    // What the first setup's turn met is still there at the end, once.
+    assert_eq!(hit.findings.len(), 1, "{hit:?}");
+    assert_eq!(hit.findings[0].bodies, ["post", "@stock"]);
+    assert_eq!(hit.findings[0].motion_id, Some(7));
+    assert!(hit.complete);
+    // The second setup starts where the first one left the machine.
+    let error = through_two_setups([32., 38.], [0., 0., 25.]).unwrap_err();
+    assert!(error.contains("initial machine axes"), "{error}");
+}
+
+#[test]
+fn a_hole_read_back_off_the_setups_axis_is_left_the_way_it_was_cut() {
+    // The words round the table's angles: the tool stands 1e-5 off the
+    // setup's Z, and the hole is along the tool. The rapid out of it runs
+    // back up the cut, and the rays decide above the block.
+    let block = stock(BLOCK[0], BLOCK[1], 0.4);
+    let f = tilted()[0].clone();
+    let rotary = json!({"kinematics": trunnion(), "min_mm": [-200., -200., -200.], "max_mm": [200., 200., 300.]});
+    let chosen = choose(
+        &block,
+        json!([{"id": "one", "frame": f, "start_mm": [0., 0., 30.], "gauges_mm": [GAUGE], "rotary": rotary}]),
+    )
+    .unwrap();
+    let solved = chosen[0].rotary.as_ref().unwrap().rotary_rad;
+    let machine: Kinematics = serde_json::from_value(trunnion()).unwrap();
+    let machine = machine.prepare().unwrap();
+    for off in [0., 1e-5] {
+        let at = [solved[0] + off, solved[1] - off];
+        let part = machine.axis(&at);
+        let dot = |e: Vec3| (0..3).map(|k| e[k] * part[k]).sum::<f64>();
+        let axis = [dot(f.x), dot(f.y), dot(f.z)];
+        // Noise of a rounding, as positions that went through the joints have.
+        let along = |t: f64| [axis[0] * t + 3e-13, axis[1] * t - 2e-13, axis[2] * t];
+        let mut m = manifest(&block, &f, along(30.), json!([tool("mill6", 4., true)]));
+        check(&mut m, contact());
+        let setup = m.indexed.as_mut().unwrap();
+        let mut given = rotary.clone();
+        given["rotary_rad"] = json!(solved);
+        setup.machine = Some(serde_json::from_value(given).unwrap());
+        setup.start_axis = Some(axis);
+        let mut producer = StreamProducer::new(m.clone()).unwrap();
+        let binding = Binding::new(&m).unwrap();
+        let law = AxisLaw::Joints {
+            from_rad: at,
+            to_rad: at,
+        };
+        for (k, (from, to, kind)) in [
+            (30., 4., MoveKind::Rapid),
+            (4., -4., MoveKind::Plunge),
+            (-4., 1., MoveKind::Rapid),
+            (1., -3.5, MoveKind::Rapid),
+            (-3.5, -10., MoveKind::Plunge),
+            (-10., 30., MoveKind::Rapid),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let done = k as u64 + 1;
+            let move_ = motion(done, kind, along(from), along(to), law);
+            let (_, record) = producer
+                .push_checked_motion(move_.clone(), DEFAULT_FRAME_LIMIT, &NONE)
+                .unwrap();
+            let record = binding.decode(&record.unwrap(), done, Some(&move_)).unwrap();
+            assert_eq!(record.check.motion_status(), Some(Status::Clear), "{off} {k}: {record:?}");
+        }
+    }
 }

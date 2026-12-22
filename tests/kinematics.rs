@@ -580,3 +580,36 @@ fn every_direction_round_the_pole_is_solved() {
         }
     }
 }
+
+#[test]
+fn an_arc_with_the_joints_held_runs_along_their_axis() {
+    let declared = machines().remove(0).1;
+    let k = declared.prepare().unwrap();
+    // A half circle of 5 round the origin: half way it is at (0, 5, 0).
+    let arc = Curve::Arc {
+        start: [5., 0., 0.],
+        end: [-5., 0., 0.],
+        center: [0.; 3],
+        plane: Plane::Xy,
+        sweep_rad: PI,
+    };
+    let held = [0.2, 0.3];
+    let law = |to_rad| AxisLaw::Joints {
+        from_rad: held,
+        to_rad,
+    };
+    let m = motion(arc.clone(), law(held));
+    let p = PoseMove::of(&m, &WorkFrame::identity(), 1e-6, Some((&k, TOOL))).unwrap();
+    for (s, tip) in [(0., [5., 0., 0.]), (0.5, [0., 5., 0.]), (1., [-5., 0., 0.])] {
+        let at = p.pose(s).unwrap();
+        assert!(far(at.tip, tip) < 1e-9, "{at:?}");
+        assert!(far(at.axis, k.axis(&held)) < 1e-12, "{at:?}");
+    }
+    assert!(p.fixed_axis());
+    // It does not stand along +Z, so nothing may take it for an upright one.
+    assert!(p.upright().is_none());
+    // The machine says where the axis is; and joints that turn run a line.
+    assert!(PoseMove::of(&m, &WorkFrame::identity(), 1e-6, None).is_err());
+    let turning = motion(arc, law([0.2, 0.4]));
+    assert!(turning.validate_axis().unwrap_err().contains("straight tip line"));
+}

@@ -603,6 +603,8 @@ fn posted(header: &[&str], blocks: &[Block]) -> (Vec<camlib::post::Line>, Vec<ca
             control_effects: Some(vec![]),
             cycle_event_index: None,
             opens_cycle: false,
+            seconds: None,
+            axis_move: None,
         });
     }
     (lines, checked)
@@ -1147,6 +1149,8 @@ fn posted_cycle(
             control_effects: Some(vec![]),
             cycle_event_index: Some(cycle),
             opens_cycle: false,
+            seconds: None,
+            axis_move: None,
         });
     }
     assert!(after.is_empty(), "the cycle is the last block here");

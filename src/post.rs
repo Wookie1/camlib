@@ -45,6 +45,25 @@ pub struct Checked {
     /// when the first of them starts (`machine::Session::chunk`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opens_cycle: bool,
+    /// The time the posted blocks give a fed move, in seconds: its inverse
+    /// time word, or its feed by the control's rule. Stated for a machine
+    /// with rotary joints, whose tip may stand still while they turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    /// Blocks that take the joints of a machine with rotary axes somewhere
+    /// before the program has a tool, whose tip a motion would give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_move: Option<AxisMove>,
+}
+/// A rapid to machine positions. None: the joint stays where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AxisMove {
+    pub linear_mm: [Option<f64>; 3],
+    /// The rotary joints in their declared order.
+    pub rotary_rad: [Option<f64>; 2],
+    /// Its axes do not arrive together: each runs at its own rate.
+    pub independent: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct Chunk {

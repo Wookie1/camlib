@@ -12,8 +12,8 @@ use super::*;
 use crate::machine::{
     geometry::cross,
     rotary::{
-        Loose, Meeting, Query, Rigid, Role, STILL_MM, StockTree, Target, Track, between, corners,
-        mapped, norm, place_of,
+        Loose, Meeting, Query, Rigid, Role, STILL_MM, STILL_RAD, StockTree, Target, Track, between,
+        corners, mapped, norm, place_of,
     },
 };
 use crate::{
@@ -47,6 +47,9 @@ pub(super) struct Carried {
     spinning: bool,
     /// How far a decoded feed may be from the planned one.
     feed_tolerance: f64,
+    /// The time the posted blocks give the move being checked, when they
+    /// state one.
+    seconds: Option<f64>,
     /// The stock's enclosing boxes and how many moves were made before them.
     tree: Option<(u64, StockTree)>,
 }
@@ -72,8 +75,9 @@ struct Run<'a> {
 /// A decoded move in joints.
 struct Decoded<'a> {
     motion: &'a Motion,
-    /// The tip's curve, where the joints are held. (A move that only turns
-    /// may have a tip that stands still, which is no curve.)
+    /// The tip's curve, where the joints are held and it runs an arc or the
+    /// tool stands along the setup's Z. (A move that only turns may have a
+    /// tip that stands still, which is no curve.)
     curve: Option<&'a PreparedCurve>,
     joints: [Joints; 2],
     law: Law,
@@ -193,11 +197,24 @@ impl Carried {
             rotary: start,
             spinning: turning && rig.work > 0,
             feed_tolerance: read::<f64>(machine, "feed_tolerance_mm_min").unwrap_or(0.),
+            seconds: None,
             tree: None,
         }))
     }
     pub fn tool(&self) -> &Rigid {
         &self.tool
+    }
+    /// Where the rotary joints stand.
+    pub fn rotary(&self) -> [f64; 2] {
+        self.rotary
+    }
+    /// The time the next move's blocks state.
+    pub fn state_time(&mut self, seconds: Option<f64>) -> Result<(), String> {
+        if seconds.is_some_and(|t| !t.is_finite() || t <= 0.) {
+            return Err("a posted move's time must be positive and finite".into());
+        }
+        self.seconds = seconds;
+        Ok(())
     }
     /// The linear joints as a rigid image of the program's coordinates with
     /// the rotary joints at `rotary`, and what the tool adds.
@@ -235,11 +252,11 @@ impl Carried {
 /// What a report on a machine with rotary joints covers.
 pub(super) fn scope() -> Vec<String> {
     vec![
-        "Declared machine with rotary joints, nominal decoded paths: setups in any frame of the part, moves whose tool axis is held, whose tip runs a line while the rotary joints turn, or whose joints are all linear; rotary travel and, for fed moves of the tip, rotary rates against the declaration".into(),
+        "Declared machine with rotary joints, nominal decoded paths: setups in any frame of the part, moves whose tool axis is held, whose tip runs a line while the rotary joints turn, or whose joints are all linear; rotary travel and rates against the declaration".into(),
         "Convex body unions translate and turn with their declared joints; fixtures and stock ride on the last work side joint. Every pair is proven apart over the whole move from its place in the middle of a piece and a bound on how far the piece moves it. Tool solids and lathe stock use conservative outer enclosures; unresolved enclosure contact refuses export".into(),
         "Rapids and index moves follow the declared rapid_mode: with axis_independent every combination of axis positions between their ends is examined, rotary axes included".into(),
         "The joints' axes, points and the tool's direction are taken as declared: their calibration is not part of the declared interval. Tool changers are covered only by caller-certified complete swept envelopes; actual setup mistakes and servo/blending deviations are not inferred".into(),
-        "A fed rotary move whose tip stands still states no time here, so its rate is not checked. G28/G30/G53 and controller homing blocks are rejected by the independent decoder; controller-internal tool-change/end motion holds the rotary joints and must be fully declared in the bound routes".into(),
+        "Rotary rates of a fed move are held to the time its posted blocks state (inverse time, or degrees a minute), or to its feed along the tip's path; a fed turn that states neither is uncertain. G53 is read as the machine position it names; G28/G30 and controller homing blocks are rejected by the independent decoder; controller-internal tool-change/end motion holds the rotary joints and must be fully declared in the bound routes".into(),
     ]
 }
 
@@ -342,6 +359,7 @@ impl Session {
         self.exact = reached.exact;
         if let Some(c) = &mut self.carried {
             c.rotary = reached.rotary;
+            c.seconds = None;
         }
         self.report.decoded_motions += 1;
         Ok(())
@@ -357,16 +375,76 @@ impl Session {
         at: &Attribution,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
+        let held = self.carried()?.rotary;
+        self.carried_joints(to, held, independent, bodies, at, cancel)
+    }
+    /// The same with the rotary joints turning to `rotary`.
+    fn carried_joints(
+        &mut self,
+        to: Vec3,
+        rotary: [f64; 2],
+        independent: bool,
+        bodies: Option<Vec<Placed>>,
+        at: &Attribution,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
         let mut drafts = vec![];
         let mut tree = self.take_tree();
-        let result = self.examine_route(to, independent, bodies, &mut tree, &mut drafts, cancel);
+        let result = self.examine_route(
+            (to, rotary),
+            independent,
+            bodies,
+            &mut tree,
+            &mut drafts,
+            cancel,
+        );
         self.keep_tree(tree);
         self.attribute(drafts, at)?;
         result
     }
+    /// Blocks in machine coordinates before the program has a tool: the
+    /// retract and the first turn, from where the model says the machine
+    /// stands.
+    pub(super) fn axis_move(
+        &mut self,
+        to: &crate::post::AxisMove,
+        at: &Attribution,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        if self.failed || self.finished {
+            return Err("machine session is failed or finished".into());
+        }
+        self.failed = true;
+        let (c, m) = (self.carried()?, &self.prepared.model);
+        let (from, held) = (self.axes, c.rotary);
+        let linear: Vec3 = std::array::from_fn(|k| to.linear_mm[k].unwrap_or(from[k]));
+        let rotary: [f64; 2] = std::array::from_fn(|k| to.rotary_rad[k].unwrap_or(held[k]));
+        if linear.iter().chain(&rotary).any(|v| !v.is_finite()) {
+            return Err("a move in machine coordinates needs finite positions".into());
+        }
+        if (0..2).any(|k| k >= self.prepared.rig.turns.len() && rotary[k] != 0.) {
+            return Err("the program turns a rotary joint the crash model's kinematics do not declare".into());
+        }
+        if c.spinning && rotary != held {
+            return Err("the program positions a rotary joint during turning, while the spindle turns it".into());
+        }
+        let independent = to.independent || m.rapid_mode == RapidMode::AxisIndependent;
+        self.carried_joints(linear, rotary, independent, None, at, cancel)?;
+        for (exact, declared) in self.exact.iter_mut().zip(to.linear_mm) {
+            if declared.is_some() {
+                *exact = declared;
+            }
+        }
+        self.axes = linear;
+        if let Some(c) = &mut self.carried {
+            c.rotary = rotary;
+        }
+        self.failed = false;
+        Ok(())
+    }
     fn examine_route(
         &self,
-        to: Vec3,
+        (to, turned): (Vec3, [f64; 2]),
         independent: bool,
         bodies: Option<Vec<Placed>>,
         tree: &mut Option<(u64, StockTree)>,
@@ -378,9 +456,9 @@ impl Session {
             remaining: m.options.max_axis_tests,
             cancel,
         };
-        let joints = [self.axes, to].map(|linear_mm| Joints {
+        let joints = [(self.axes, c.rotary), (to, turned)].map(|(linear_mm, rotary_rad)| Joints {
             linear_mm,
-            rotary_rad: c.rotary,
+            rotary_rad,
         });
         if bodies.is_none() {
             // Declared machine-axis positions: exact, no calibration.
@@ -394,13 +472,16 @@ impl Session {
                     })
                 });
             out.extend(found.map(|f| self.travel_draft(&f)));
+            if turned != c.rotary {
+                out.extend(self.rotary_travel(&[c.rotary, turned]));
+            }
         }
         let gauge = match &self.active {
             Some(t) => gauge_error(self.calibration(t)?),
             None => [[0.; 3]; 2],
         };
         let mut track = Track::joints(&joints[0], &joints[1], independent);
-        let mut rotary = [c.rotary; 2];
+        let mut rotary = [c.rotary, turned];
         if c.spinning {
             track = track.spinning(rig);
             rotary = [[0.; 2], [TAU; 2]];
@@ -415,7 +496,7 @@ impl Session {
             true,
             false,
         );
-        let moving = to != self.axes;
+        let moving = to != self.axes || turned != c.rotary;
         let bodies = match bodies {
             Some(b) => b,
             None => self.bodies()?,
@@ -440,6 +521,13 @@ impl Session {
         let gauge_mm = gauge(self.calibration(&motion.tool)?);
         let (law, rotary) = match motion.axis {
             AxisLaw::Fixed => (Law::Fixed, [c.rotary; 2]),
+            // An arc with the joints held: the replay cuts it along the
+            // tool's own axis, not the setup's Z.
+            AxisLaw::Joints { from_rad, to_rad }
+                if from_rad == to_rad && !matches!(motion.curve, Curve::Line { .. }) =>
+            {
+                (Law::Fixed, [from_rad, to_rad])
+            }
             AxisLaw::TipLine { from_rad, to_rad } => (Law::TipLine, [from_rad, to_rad]),
             AxisLaw::Joints { from_rad, to_rad } => (Law::Joints, [from_rad, to_rad]),
             AxisLaw::Turn { .. } => {
@@ -485,7 +573,7 @@ impl Session {
                     .into(),
             );
         }
-        if law == Law::Fixed && !c.spinning {
+        if motion.axis.is_fixed() && !c.spinning {
             // The replay cuts along the setup's Z. The machine has to hold
             // the tool there: off it, the far end of the tool is elsewhere.
             let tool = rig
@@ -708,7 +796,7 @@ impl Session {
             {
                 return Ok(declared);
             }
-            if d.law == Law::Fixed && self.view_along_tool()? {
+            if motion.axis.is_fixed() && self.view_along_tool()? {
                 let check = crate::stock_contact::check(
                     self.replay.stock()?,
                     tool,
@@ -812,55 +900,93 @@ impl Session {
             Law::TipLine => self.tip_line_travel(d, &travel, range, work)?,
         };
         out.extend(found.map(|f| self.travel_draft(&f)));
+        out.extend(self.rotary_travel(&rotary));
         let length = norm(sub(d.ends()[1], d.ends()[0]));
+        let Some(feed) = d.motion.feed_mm_min else {
+            return Ok(());
+        };
         for (k, joint) in rig.turns.iter().enumerate() {
-            let axis = format!("axis_{}", joint.word.to_lowercase());
-            if let Some([low, high]) = joint.travel {
-                // Numeric safety: the rounding of a conversion from degrees.
-                let guard = 1e-12 * (1. + low.abs().max(high.abs()));
-                let beyond = [(0., rotary[0][k]), (1., rotary[1][k])]
-                    .into_iter()
-                    .find(|(_, v)| *v < low - guard || *v > high + guard);
-                if let Some((fraction, v)) = beyond {
-                    out.push(Draft {
-                        status: Status::Violation,
-                        kind: "machine_travel",
-                        bodies: [axis.clone(), "travel_limit".into()],
-                        fraction,
-                        detail: format!(
-                            "axis {} at {:.6}° exceeds declared [{:.6}°, {:.6}°] rotary travel",
-                            joint.word,
-                            v.to_degrees(),
-                            low.to_degrees(),
-                            high.to_degrees()
-                        ),
-                    });
-                }
-            }
             let turn = (rotary[1][k] - rotary[0][k]).abs();
-            if let Some(feed) = d.motion.feed_mm_min
-                && length > 0.
-            {
+            if turn <= STILL_RAD {
+                continue;
+            }
+            let (rate, how) = match c.seconds {
+                // What the blocks themselves say, whatever the tip does.
+                Some(t) => (turn / t, format!("in {t:.6} s")),
                 // The slowest feed the posted word may stand for.
-                let rate = turn * (feed - c.feed_tolerance).max(0.) / length / 60.;
-                if rate > joint.rate * (1. + 1e-9) {
+                None if length > 0. => (
+                    turn * (feed - c.feed_tolerance).max(0.) / length / 60.,
+                    format!("in {length:.4} mm at {feed} mm/min"),
+                ),
+                None => {
                     out.push(Draft {
-                        status: Status::Violation,
+                        status: Status::Uncertain,
                         kind: "machine_rate",
-                        bodies: [axis, "rate_limit".into()],
+                        bodies: [format!("axis_{}", joint.word.to_lowercase()), "rate_limit".into()],
                         fraction: 0.,
                         detail: format!(
-                            "axis {} would turn {:.3}° in {length:.4} mm at {feed} mm/min: {:.3}°/min, above its declared {:.3}°/min; feed this move slower",
+                            "axis {} turns {:.3}° with the tip still, and the posted blocks state no time for it: its rate is not shown to be within its declared {:.3}°/min",
                             joint.word,
                             turn.to_degrees(),
-                            (rate * 60.).to_degrees(),
                             (joint.rate * 60.).to_degrees()
                         ),
                     });
+                    continue;
                 }
+            };
+            // A stated time is read from an F word at its last digit.
+            let slack = if c.seconds.is_some() { 1e-6 } else { 1e-9 };
+            if rate > joint.rate * (1. + slack) {
+                out.push(Draft {
+                    status: Status::Violation,
+                    kind: "machine_rate",
+                    bodies: [format!("axis_{}", joint.word.to_lowercase()), "rate_limit".into()],
+                    fraction: 0.,
+                    detail: format!(
+                        "axis {} would turn {:.3}° {how}: {:.3}°/min, above its declared {:.3}°/min; feed this move slower",
+                        joint.word,
+                        turn.to_degrees(),
+                        (rate * 60.).to_degrees(),
+                        (joint.rate * 60.).to_degrees()
+                    ),
+                });
             }
         }
         Ok(())
+    }
+    /// The rotary joints at the two ends of a move against their travel;
+    /// each turns one way between them.
+    fn rotary_travel(&self, rotary: &[[f64; 2]; 2]) -> Vec<Draft> {
+        let mut out = vec![];
+        for (k, joint) in self.prepared.rig.turns.iter().enumerate() {
+            let Some([low, high]) = joint.travel else {
+                continue;
+            };
+            // Numeric safety: the rounding of a conversion from degrees.
+            let guard = 1e-12 * (1. + low.abs().max(high.abs()));
+            let beyond = [(0., rotary[0][k]), (1., rotary[1][k])]
+                .into_iter()
+                .find(|(_, v)| *v < low - guard || *v > high + guard);
+            if let Some((fraction, v)) = beyond {
+                out.push(Draft {
+                    status: Status::Violation,
+                    kind: "machine_travel",
+                    bodies: [
+                        format!("axis_{}", joint.word.to_lowercase()),
+                        "travel_limit".into(),
+                    ],
+                    fraction,
+                    detail: format!(
+                        "axis {} at {:.6}° exceeds declared [{:.6}°, {:.6}°] rotary travel",
+                        joint.word,
+                        v.to_degrees(),
+                        low.to_degrees(),
+                        high.to_degrees()
+                    ),
+                });
+            }
+        }
+        out
     }
     /// The linear axes while the tip runs its line and the rotary joints
     /// turn: between two instants each is within an eighth of its

@@ -2482,6 +2482,11 @@ impl RotaryTrack {
                 path = motion.curve.prepare(tolerance_mm)?;
                 Runs::Held(&path)
             }
+            // The joints stand while the tip runs an arc.
+            AxisLaw::Joints { .. } if !matches!(motion.curve, Curve::Line { .. }) => {
+                path = motion.curve.prepare(tolerance_mm)?;
+                Runs::Held(&path)
+            }
             AxisLaw::TipLine { .. } => Runs::TipLine,
             AxisLaw::Joints { .. } => Runs::Joints,
             AxisLaw::Turn { .. } => {
@@ -2588,24 +2593,25 @@ impl RotaryTrack {
         let machine = &self.follow.machine;
         let part = tips.map(|p| self.frame.to_design(p));
         let ends = self.ends(motion)?;
+        // An arc has its joints standing, whatever law states them.
+        if motion.axis.is_fixed() || !matches!(motion.curve, Curve::Line { .. }) {
+            let place = self.place(&motion.tool)?;
+            return crate::travel::curve_calibrated(
+                &place,
+                &travel,
+                &Calibration::lateral(&place, wear_mm),
+                &motion.curve.prepare(tolerance_mm)?,
+                ArcGap::Executed,
+            );
+        }
         let swing = match motion.axis {
-            AxisLaw::Fixed => {
-                let place = self.place(&motion.tool)?;
-                return crate::travel::curve_calibrated(
-                    &place,
-                    &travel,
-                    &Calibration::lateral(&place, wear_mm),
-                    &motion.curve.prepare(tolerance_mm)?,
-                    ArcGap::Executed,
-                );
-            }
             AxisLaw::Joints { .. } => {
                 return Ok([0, 1].into_iter().find_map(|i| {
                     let at = machine.linear(part[i], &ends[i], length);
                     crate::travel::joints_outside(&travel, i as f64, at)
                 }));
             }
-            AxisLaw::TipLine { .. } => None,
+            AxisLaw::Fixed | AxisLaw::TipLine { .. } => None,
             AxisLaw::Turn { .. } => Some(self.swing(motion)?),
         };
         let rotary = |s: f64| match &swing {

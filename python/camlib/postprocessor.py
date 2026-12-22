@@ -42,6 +42,7 @@ from .motion import (
     SurfaceSpeed,
     FeedPerRev,
     Probe,
+    RotaryClamp,
     WorkFrame,
     axis_law,
 )
@@ -510,6 +511,10 @@ class RotarySetup:
     starts: a premise, needed when the control turns relative to where it is. ``index_position_mm`` are the machine
     X, Y, Z the spindle goes to before the joints turn; None when nothing has to turn. ``mode`` is one of the
     dialect's modes. ``cylinder_radius_mm`` is the wrap radius of the cylindrical mode.
+
+    ``index_moves`` is the way from the setup before, as the job planned it and proved it clear (``Job.programs``): its
+    moves and ``RotaryClamp`` events, in that setup's coordinates. The post then turns the joints in that order, works
+    the brakes where it does, and the program read back must have the tool at the planned places.
     """
 
     rotary_deg: tuple | None = None
@@ -517,8 +522,12 @@ class RotarySetup:
     index_position_mm: tuple | None = None
     mode: str | None = None
     cylinder_radius_mm: float | None = None
+    index_moves: tuple = ()
 
     def __post_init__(self):
+        object.__setattr__(self, 'index_moves', tuple(self.index_moves))
+        if any(not isinstance(e, (Motion, RotaryClamp)) for e in self.index_moves):
+            raise ValueError('index_moves are the Motion and RotaryClamp events that turn the machine to the setup')
         for name, count in (('rotary_deg', None), ('start_rotary_deg', None), ('index_position_mm', 3)):
             value = getattr(self, name)
             if value is None:
@@ -1474,6 +1483,9 @@ class Machine:
             clamps = {j.word: list(j.clamp_codes) for j in self.kinematics.joints if j.clamp_codes is not None}
             if clamps:
                 data['rotary_clamp_codes'] = clamps
+        if 'rotary_setup' in data:
+            # The way between two setups belongs to one program's posting.
+            data['rotary_setup'].pop('index_moves')
         if data['dialect']['rotary_words'] is None:
             data['dialect'].pop('rotary_words')
         if self.crash_model is not None:
@@ -1623,6 +1635,7 @@ def _typed(data):
         'surface_speed': SurfaceSpeed,
         'feed_per_rev': FeedPerRev,
         'probe': Probe,
+        'rotary_clamp': RotaryClamp,
     }[kind](**value)
 
 
@@ -1939,6 +1952,14 @@ class PostProcessor(_TransactionCopy):
 
     def on_feed_per_rev(self, event):
         raise NotImplementedError
+
+    def on_rotary_clamp(self, event):
+        """The brake of a rotary joint on or off. The posts of machines with rotary axes write the machine's own codes
+        (``RotaryJoint.clamp_codes``); any other has none."""
+        raise ValueError(
+            f'the program works the brake of rotary joint {event.joint}, and this machine declares no rotary axes: '
+            'declare Machine.kinematics with the joint\'s clamp_codes'
+        )
 
     def on_probe(self, event):
         raise ValueError('this post writes no probing cycles')
@@ -5308,6 +5329,7 @@ class PostEngine:
                     SurfaceSpeed,
                     FeedPerRev,
                     Probe,
+                    RotaryClamp,
                 ),
             )
             else _typed(d)

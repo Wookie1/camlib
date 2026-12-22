@@ -336,32 +336,45 @@ impl RotaryMachine {
         };
         let joints = |tip: Vec3, rotary: &[f64; 2]| machine.linear(tip, rotary, gauge);
         let ends = [motion.curve.start(), motion.curve.end()].map(|p| frame.to_design(p));
-        match motion.axis {
-            AxisLaw::Turn { .. } => Ok(()),
-            AxisLaw::Fixed => {
-                // A position on a limit is inside; the joints here are
-                // computed, so it may come out a rounding beyond it.
-                let box_mm = Travel::tip(
-                    self.min_mm.map(|v| v - GUARD_MM),
-                    self.max_mm.map(|v| v + GUARD_MM),
-                );
-                let found = curve_calibrated(
-                    &slides(&machine, &self.rotary_rad, frame, gauge),
-                    &box_mm,
-                    &Calibration::NONE,
-                    &motion.curve.prepare(tolerance_mm)?,
-                    ArcGap::Planned,
-                )?;
-                match found {
-                    None => Ok(()),
-                    Some(f) => refuse(
-                        outside(f.machine_mm, travel).unwrap_or_else(|| {
-                            format!("machine {} beyond its travel", ["X", "Y", "Z"][f.axis])
-                        }),
-                        &self.rotary_rad,
-                    ),
-                }
+        // The joints the machine stands at: the setup's, or those an arc of a
+        // program read back states.
+        let standing = match motion.axis {
+            AxisLaw::Fixed => Some(self.rotary_rad),
+            AxisLaw::Joints { from_rad, to_rad }
+                if from_rad == to_rad && !matches!(motion.curve, Curve::Line { .. }) =>
+            {
+                rotary_in_travel(&self.kinematics, &from_rad)
+                    .map_err(|e| format!("motion {}: {e}", motion.id))?;
+                Some(from_rad)
             }
+            _ => None,
+        };
+        if let Some(held) = standing {
+            // A position on a limit is inside; the joints here are computed,
+            // so it may come out a rounding beyond it.
+            let box_mm = Travel::tip(
+                self.min_mm.map(|v| v - GUARD_MM),
+                self.max_mm.map(|v| v + GUARD_MM),
+            );
+            let found = curve_calibrated(
+                &slides(&machine, &held, frame, gauge),
+                &box_mm,
+                &Calibration::NONE,
+                &motion.curve.prepare(tolerance_mm)?,
+                ArcGap::Planned,
+            )?;
+            return match found {
+                None => Ok(()),
+                Some(f) => refuse(
+                    outside(f.machine_mm, travel).unwrap_or_else(|| {
+                        format!("machine {} beyond its travel", ["X", "Y", "Z"][f.axis])
+                    }),
+                    &held,
+                ),
+            };
+        }
+        match motion.axis {
+            AxisLaw::Fixed | AxisLaw::Turn { .. } => Ok(()),
             AxisLaw::Joints { from_rad, to_rad } | AxisLaw::TipLine { from_rad, to_rad } => {
                 for (tip, rotary) in ends.into_iter().zip([from_rad, to_rad]) {
                     rotary_in_travel(&self.kinematics, &rotary)
@@ -1044,22 +1057,98 @@ pub(crate) fn sweep(
 /// - a flat cutter of radius `R` fed along its axis from tip height `d` to
 ///   `c` leaves the cylinder of radius `R` from `c` to `d` plus its cutting
 ///   length empty, and a bar inside that cylinder touches nothing.
+///
+/// The positions of a program read back went through the machine's joints and
+/// back, so two lines within `GUARD_MM` of one another are one line here. A
+/// program whose rotary words round the tool's direction runs its holes off
+/// the setup's Z by that much: the first fact holds for them along the last
+/// line cut.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Bored {
-    /// Tip heights reached by cuts of one tool along one line.
-    cuts: HashMap<(String, [u64; 2]), [f64; 2]>,
+    /// Tip heights reached by cuts of one tool along lines of the setup's Z,
+    /// each with its place, by the cell of `CELL_MM` that place is in.
+    cuts: HashMap<(String, [i64; 2]), Vec<Bore>>,
+    /// The last straight cut with the machine standing.
+    line: Option<Retrace>,
     /// The bore the oriented-spindle shifts of the moment are in.
     shift: Option<(String, [f64; 2])>,
 }
+#[derive(Clone, Copy, Debug)]
+struct Bore {
+    xy: [f64; 2],
+    /// The lowest and the highest tip.
+    heights: [f64; 2],
+}
+#[derive(Clone, Debug)]
+struct Retrace {
+    tool: String,
+    /// The law it was cut under: the same rotary joints throughout.
+    axis: AxisLaw,
+    ends: [Vec3; 2],
+}
+impl Retrace {
+    /// How far along the line from its first end a point is, and how far
+    /// from the line.
+    fn place(&self, p: Vec3) -> [f64; 2] {
+        let run = sub(self.ends[1], self.ends[0]);
+        let u = run.map(|v| v / length(run));
+        let from = sub(p, self.ends[0]);
+        let t = dot(from, u);
+        [t, length(along(from, u, -t))]
+    }
+    fn holds(&self, motion: &Motion) -> bool {
+        self.tool == motion.tool && self.axis == motion.axis
+    }
+}
+/// The side of the cells bores are kept by.
+const CELL_MM: f64 = 1e-3;
 impl Bored {
-    fn key(tool: &str, p: Vec3) -> (String, [u64; 2]) {
-        (tool.to_string(), [p[0].to_bits(), p[1].to_bits()])
+    /// The cells a place may have been kept under: more than one only within
+    /// `GUARD_MM` of a cell's edge.
+    fn cells(p: Vec3) -> Vec<[i64; 2]> {
+        let cell = |v: f64| (v / CELL_MM).floor() as i64;
+        let near = |v: f64| {
+            let (a, b) = (cell(v - GUARD_MM), cell(v + GUARD_MM));
+            if a == b { vec![a] } else { vec![a, b] }
+        };
+        let ys = near(p[1]);
+        near(p[0])
+            .into_iter()
+            .flat_map(|x| ys.iter().map(move |y| [x, *y]))
+            .collect()
+    }
+    fn at(bore: &Bore, p: Vec3) -> bool {
+        (0..2).all(|k| (bore.xy[k] - p[k]).abs() <= GUARD_MM)
+    }
+    fn held(&self, tool: &str, p: Vec3) -> Option<[f64; 2]> {
+        Self::cells(p).into_iter().find_map(|cell| {
+            self.cuts
+                .get(&(tool.to_string(), cell))?
+                .iter()
+                .find(|bore| Self::at(bore, p))
+                .map(|bore| bore.heights)
+        })
     }
     fn axial(motion: &Motion) -> Option<[Vec3; 2]> {
         match motion.curve {
             Curve::Line { start, end }
-                if motion.axis.is_fixed() && start[0] == end[0] && start[1] == end[1] =>
+                if motion.axis.is_fixed()
+                    && (0..2).all(|k| (start[k] - end[k]).abs() <= GUARD_MM) =>
             {
+                Some([start, end])
+            }
+            _ => None,
+        }
+    }
+    /// The ends of a straight move with the machine standing.
+    fn standing(motion: &Motion) -> Option<[Vec3; 2]> {
+        let still = match motion.axis {
+            AxisLaw::Fixed => true,
+            AxisLaw::Joints { from_rad, to_rad } => from_rad == to_rad,
+            AxisLaw::Turn { .. } | AxisLaw::TipLine { .. } => false,
+        };
+        match motion.curve {
+            Curve::Line { start, end } if still && length(sub(end, start)) > MIN_LINE_MM => {
                 Some([start, end])
             }
             _ => None,
@@ -1070,9 +1159,8 @@ impl Bored {
         match &self.shift {
             Some((t, xy)) => (t == tool).then_some(*xy),
             None => self
-                .cuts
-                .get(&Self::key(tool, start))
-                .is_some_and(|[c, d]| (*c..=*d).contains(&start[2]))
+                .held(tool, start)
+                .is_some_and(|[c, d]| (c..=d).contains(&start[2]))
                 .then_some([start[0], start[1]]),
         }
     }
@@ -1086,17 +1174,116 @@ impl Bored {
             return;
         }
         self.shift = None;
-        if let Some([a, b]) = Self::axial(motion)
-            && motion.kind.cuts()
-        {
-            let cut = [a[2].min(b[2]), a[2].max(b[2])];
-            let held = self.cuts.entry(Self::key(&motion.tool, a)).or_insert(cut);
-            *held = if cut[0] <= held[1] && held[0] <= cut[1] {
-                [cut[0].min(held[0]), cut[1].max(held[1])]
-            } else {
-                cut
-            };
+        if !motion.kind.cuts() {
+            return;
         }
+        if let Some([a, b]) = Self::axial(motion) {
+            let cut = [a[2].min(b[2]), a[2].max(b[2])];
+            let cells = Self::cells(a);
+            let known = cells.iter().find(|cell| {
+                self.cuts
+                    .get(&(motion.tool.clone(), **cell))
+                    .is_some_and(|bores| bores.iter().any(|bore| Self::at(bore, a)))
+            });
+            // The first cell is where a new one is kept; every search of a
+            // place within `GUARD_MM` of this one looks there too.
+            let cell = *known.unwrap_or(&cells[0]);
+            let bores = self.cuts.entry((motion.tool.clone(), cell)).or_default();
+            match bores.iter_mut().find(|bore| Self::at(bore, a)) {
+                Some(bore) => {
+                    let held = &mut bore.heights;
+                    *held = if cut[0] <= held[1] && held[0] <= cut[1] {
+                        [cut[0].min(held[0]), cut[1].max(held[1])]
+                    } else {
+                        cut
+                    };
+                }
+                None => bores.push(Bore {
+                    xy: [a[0], a[1]],
+                    heights: cut,
+                }),
+            }
+        }
+        if let Some(cut) = Self::standing(motion) {
+            self.line = Some(match self.line.take() {
+                Some(line) if line.holds(motion) => Self::joined(&line, cut).unwrap_or(Retrace {
+                    ends: cut,
+                    ..line
+                }),
+                _ => Retrace {
+                    tool: motion.tool.clone(),
+                    axis: motion.axis,
+                    ends: cut,
+                },
+            });
+        }
+    }
+    /// A cut that goes on along the last one, or back into it, and that one.
+    fn joined(line: &Retrace, cut: [Vec3; 2]) -> Option<Retrace> {
+        let run = length(sub(line.ends[1], line.ends[0]));
+        let [a, b] = cut.map(|p| line.place(p));
+        let off = a[1].max(b[1]);
+        let (low, high) = (a[0].min(b[0]), a[0].max(b[0]));
+        if off > GUARD_MM || low > run + GUARD_MM || high < -GUARD_MM {
+            return None;
+        }
+        let mut ends = line.ends;
+        for (p, t) in cut.into_iter().zip([a[0], b[0]]) {
+            if t < 0. && t == low {
+                ends[0] = p;
+            } else if t > run && t == high {
+                ends[1] = p;
+            }
+        }
+        Some(Retrace {
+            ends,
+            ..line.clone()
+        })
+    }
+    /// Whether a move back along the last cut is clear. None: it is not on
+    /// that line, or none of it is.
+    fn retraced(
+        &self,
+        motion: &Motion,
+        prove: &impl Fn(&Motion) -> Result<bool, String>,
+    ) -> Result<Option<bool>, String> {
+        let (Some(line), Some([start, end])) = (&self.line, Self::standing(motion)) else {
+            return Ok(None);
+        };
+        if !line.holds(motion) {
+            return Ok(None);
+        }
+        let run = length(sub(line.ends[1], line.ends[0]));
+        let places = [start, end].map(|p| line.place(p));
+        if places.iter().any(|[_, off]| *off > GUARD_MM) {
+            return Ok(None);
+        }
+        let (low, high) = (
+            places[0][0].min(places[1][0]),
+            places[0][0].max(places[1][0]),
+        );
+        if low > run || high < 0. {
+            return Ok(None);
+        }
+        // Beyond the cut's own ends the stock's rays decide.
+        let outer = |t: f64| if places[0][0] == t { start } else { end };
+        for (beyond, from, to) in [
+            (-low, line.ends[0], outer(low)),
+            (high - run, line.ends[1], outer(high)),
+        ] {
+            if beyond > MIN_LINE_MM
+                && !prove(&Motion {
+                    curve: Curve::Line {
+                        start: from,
+                        end: to,
+                    },
+                    ..motion.clone()
+                })?
+            {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
     }
     /// Whether the whole assembly is shown clear of the stock along
     /// `motion`. `ceiling_mm`: no stock above this height (setup
@@ -1113,17 +1300,17 @@ impl Bored {
             return Ok(self.shift_clear(tool, motion, ceiling_mm, tolerance_mm)? || prove(motion)?);
         }
         let Some([a, b]) = Self::axial(motion) else {
-            return prove(motion);
+            return Ok(self.retraced(motion, &prove)? == Some(true) || prove(motion)?);
         };
         let (low, high) = (a[2].min(b[2]), a[2].max(b[2]));
-        match self.cuts.get(&Self::key(&motion.tool, a)) {
-            Some([c, d]) if *c <= low && high <= *d => Ok(true),
+        match self.held(&motion.tool, a) {
+            Some([c, d]) if c <= low && high <= d => Ok(true),
             // Along the cut as far as it goes; the rest by the rays.
-            Some([c, d]) if *c <= low && low < *d => prove(&Motion {
+            Some([c, d]) if c <= low && low < d => prove(&Motion {
                 curve: Curve::Line {
-                    start: [a[0], a[1], *d],
+                    start: [a[0], a[1], d],
                     // Never too short to be a line.
-                    end: [a[0], a[1], high.max(*d + 1e-6)],
+                    end: [a[0], a[1], high.max(d + 1e-6)],
                 },
                 ..motion.clone()
             }),
@@ -1141,11 +1328,7 @@ impl Bored {
         let Some(xy) = self.bore(&motion.tool, start) else {
             return Ok(false);
         };
-        let Some([bottom, top]) = self
-            .cuts
-            .get(&Self::key(&motion.tool, [xy[0], xy[1], 0.]))
-            .copied()
-        else {
+        let Some([bottom, top]) = self.held(&motion.tool, [xy[0], xy[1], 0.]) else {
             return Ok(false);
         };
         let cutter = tool.cutter().definition();

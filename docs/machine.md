@@ -262,9 +262,24 @@ stock by the possible material of its rays, holes left open.
 Linear travel holds for the whole move, also where the axes swing past both
 ends of it because a joint turns. Rotary travel is closed like the linear one:
 an angle on a limit is inside. A fed move that would turn a joint faster than
-its declared rate is a `machine_rate` violation. The calibration interval of
+its declared rate is a `machine_rate` violation: in the time its posted blocks
+state (inverse time, or degrees a minute), or, for a record that states none, at
+its feed along the tip's path. A turn with the tip still and no stated time is
+`uncertain`. The calibration interval of
 the work frame and of the gauge offset turn with what carries them. The axes
 themselves (their directions, points and squareness) are taken as declared.
+
+The program states where its setup is in the part (`Program.frame`, the
+`program_frame` of its definition), so a tilted setup posted alone is checked
+where the machine holds it. Blocks before the program has a tool, the retract
+and the first turn, are checked as machine positions, from `initial_axes_mm`
+and `initial_rotary_deg`: declare where the spindle and the joints stand as the
+program starts, and `initial_tool=None` when the first block that changes the
+tool is not the first that moves.
+
+`Job.post_program` runs a whole job's program through one check, from its first
+block to its last: the machine stands in each setup where the one before left
+it, index moves included, on the stock the setups share.
 
 `Model::check_joint_move` (Rust) answers the same question for one move of the
 joints before there is a program: index moves are refused by it, naming the two
@@ -278,15 +293,15 @@ bodies and the angles.
 - This is the nominal, exact-stop geometric path. Servo following error,
   controller blending, flex, breakage, unmodelled attachments and non-monotone
   overshoot are not inferred; real-machine post qualification remains #20.
-- Explicit G28/G30/G53/homing blocks are unsupported and refused by the
-  independent decoder; they cannot bypass the check. Internal M6/end motion
+- Explicit G28/G30/homing blocks are unsupported and refused by the
+  independent decoder; they cannot bypass the check, and nor can G53, which
+  only the decoders for rotary machines read, as the machine position it names.
+  Internal M6/end motion
   must be fully represented by the declared absolute routes and envelopes.
 - A tool changer or turret is not part of the rotary chain: its indexing is
   covered only by the complete declared swept envelope above.
 - The calibration of the rotary axes (where a centre of rotation really is) has
   no declared interval; measure it, and leave fixtures the room it needs.
-- A fed rotary move whose tip stands still has no tip feed, so its joint rate is
-  the post's to check, not this model's.
 - Height-field stock cannot represent material under an overhang (#1). Model
   such material as protected convex solids or use a different stock engine;
   a height-field result is no proof beneath an omitted overhang.

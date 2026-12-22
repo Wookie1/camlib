@@ -599,7 +599,9 @@ impl MoveKind {
 /// What the tool's axis does during a move (#2; `docs/multi-axis.md` 3.1).
 /// The axis is the unit vector from the tip toward the spindle, in the
 /// program's coordinates. Every law but the first has a straight tip line:
-/// the curve's two ends are the tip's.
+/// the curve's two ends are the tip's. (Rotary joints that stand still, `from`
+/// equal to `to`, may run an arc: a program read back, whose rotary words put
+/// the tool as near the program's +Z as they can say.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "law", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AxisLaw {
@@ -699,10 +701,12 @@ impl Motion {
                 }
             }
         }
-        if !matches!(self.curve, Curve::Line { .. }) {
+        let standing =
+            matches!(&self.axis, AxisLaw::Joints { from_rad, to_rad } if from_rad == to_rad);
+        if !standing && !matches!(self.curve, Curve::Line { .. }) {
             return refuse("a move whose tool axis turns has a straight tip line");
         }
-        if !matches!(
+        let turning_kind = matches!(
             self.kind,
             MoveKind::Rapid
                 | MoveKind::Cut
@@ -710,7 +714,8 @@ impl Motion {
                 | MoveKind::Lead
                 | MoveKind::Link
                 | MoveKind::Retract
-        ) {
+        );
+        if !standing && !turning_kind {
             return refuse(
                 "the tool axis stays fixed during an air, tapping, threading, probing, marking or oriented move",
             );
