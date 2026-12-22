@@ -534,6 +534,16 @@ impl StreamManifest {
                 {
                     return Err("undercut cutters (lollipop, dovetail) and undercut operations cut under material a height field cannot hold; use tri-dexel stock (DexelStockSpec)".into());
                 }
+                if let Some(op) = self
+                    .operations
+                    .iter()
+                    .find(|op| matches!(op, Operation::BevelCut(_)))
+                {
+                    return Err(format!(
+                        "{}: a tilted kerf leans under the sheet's top, which a height field cannot hold; use tri-dexel stock (DexelStockSpec)",
+                        op.id()
+                    ));
+                }
             }
             RunStockSpec::Dexel(spec) => {
                 spec.grid()?;
@@ -546,13 +556,19 @@ impl StreamManifest {
                 if self.turning.is_some() {
                     return Err("a turning setup needs turning stock".into());
                 }
+                // A tilted kerf leans under the sheet's top, which only
+                // tri-dexel stock holds; a straight one needs none of it.
                 if self
                     .tools
                     .iter()
                     .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam))
+                    && !self
+                        .operations
+                        .iter()
+                        .any(|op| matches!(op, Operation::BevelCut(_)))
                 {
                     return Err(
-                        "tri-dexel stock models milling cutters; plasma and laser runs use height-field stock"
+                        "tri-dexel stock models milling cutters; plasma and laser runs use height-field stock (only a run with a BevelCut needs tri-dexel stock)"
                             .into(),
                     );
                 }
@@ -704,7 +720,10 @@ impl StreamManifest {
                 ));
             }
             if mounted_xy.is_some()
-                && !matches!(op, Operation::ThermalCut(_) | Operation::ThermalMark(_))
+                && !matches!(
+                    op,
+                    Operation::ThermalCut(_) | Operation::ThermalMark(_) | Operation::BevelCut(_)
+                )
             {
                 return Err(
                     "mounted XY offsets are supported for a sheet cutting and marking carriage"

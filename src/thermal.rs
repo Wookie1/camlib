@@ -26,6 +26,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_PI_2, PI};
 
+pub mod bevel;
 mod bridges;
 mod common_line;
 mod control;
