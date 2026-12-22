@@ -18,6 +18,7 @@ fn settings(mode: JunctionMode) -> Settings {
         work_to_machine: WorkFrame::identity(),
         feed_quantum_mm_min: 0.001,
         adjust_feeds: true,
+        rotary: None,
     }
 }
 fn program(curves: Vec<Curve>, feeds: Vec<f64>) -> Program {

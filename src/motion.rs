@@ -1,5 +1,7 @@
 //! Controller-independent tip motion in mm, feed in mm/min, angles in radians.
 //! These contracts validate geometry/state, not collision-free machining.
+use crate::dynamics::RotaryProgram;
+use crate::pose_lowering::Pointing;
 use crate::tool::{ToolAssembly, valid_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1262,10 +1264,23 @@ pub struct ProgramValidator {
     /// radius a tool setter stored.
     probed_offsets: Vec<u8>,
     radius_set: HashSet<String>,
+    /// Where the tool points, on a machine with rotary joints.
+    pointing: Option<Pointing>,
     pub summary: ProgramSummary,
 }
 impl ProgramValidator {
+    /// A program of a machine without rotary joints: the tool along its +Z.
     pub fn new(program: &Program, capabilities: Option<&Capabilities>) -> Result<Self, String> {
+        Self::for_machine(program, capabilities, None)
+    }
+    /// With `rotary`, a program on a machine with rotary joints: its frame may
+    /// be at any angle in the part, its moves may turn the tool axis, and
+    /// each begins with the tool where the one before left it.
+    pub fn for_machine(
+        program: &Program,
+        capabilities: Option<&Capabilities>,
+        rotary: Option<&RotaryProgram>,
+    ) -> Result<Self, String> {
         // The tolerance as `Curve::prepare` bounds it: numeric safety below,
         // camlib's coarsest proven tolerance above.
         if program.version != 1
@@ -1281,11 +1296,11 @@ impl ProgramValidator {
         program.frame.validate()?;
         if let Some(c) = capabilities {
             c.validate()?;
-            // Initial three-axis profile: manual setup/work coordinates must
-            // already align their tool axis with machine +Z.
-            // Upright up to rounding (numeric safety).
-            if distance(program.frame.z, [0., 0., 1.]) > 1e-12 {
-                return Err("three-axis profile does not support tilted tool axis".into());
+            // Without rotary joints nothing turns the part or the spindle, so
+            // the setup's tool axis must already be along the machine's +Z,
+            // up to rounding (numeric safety).
+            if rotary.is_none() && distance(program.frame.z, [0., 0., 1.]) > 1e-12 {
+                return Err("the setup's Z axis is tilted, and the machine declares no rotary joints to turn it to the spindle: declare them (Machine.kinematics), or clamp the part with this side up and give the setup an upright frame".into());
             }
         }
         let mut tools = HashSet::new();
@@ -1342,6 +1357,9 @@ impl ProgramValidator {
             probe_legs: Default::default(),
             probed_offsets: vec![],
             radius_set: HashSet::new(),
+            pointing: rotary
+                .map(|rotary| Pointing::new(&program.frame, rotary))
+                .transpose()?,
             summary: ProgramSummary {
                 motions: 0,
                 events: 0,
@@ -1393,6 +1411,7 @@ impl ProgramValidator {
         let mut probe_legs = self.probe_legs.clone();
         let mut probed_offsets = self.probed_offsets.clone();
         let mut radius_set = self.radius_set.clone();
+        let mut pointing = self.pointing.clone();
         let beam_tool = |t: &Option<String>| t.as_ref().is_some_and(|t| self.beams.contains(t));
         let tools = &self.tools;
         let capabilities = self.capabilities.as_ref();
@@ -1438,6 +1457,7 @@ impl ProgramValidator {
                 ));
             }
             let mut in_probe = false;
+            let in_cycle = covered > 0;
             if covered > 0 {
                 if let Some(leg) = probe_legs.pop_front() {
                     // A probing cycle covers exactly the moves it lays out.
@@ -2024,6 +2044,20 @@ impl ProgramValidator {
                             "discontinuous motion start; declare tool-tip reset with a tool change",
                         ));
                     }
+                    // A compensated path and a canned cycle are defined with
+                    // the tool along the axis square to their plane.
+                    if !m.axis.is_fixed() {
+                        if compensation != CompensationSide::Off || compensation_move {
+                            return Err(m_error(
+                                "cutter compensation is on, and it is not defined while the tool axis turns: turn it off before the rotary joints move",
+                            ));
+                        }
+                        if in_cycle {
+                            return Err(m_error(
+                                "the tool axis turns inside a canned cycle: write its moves out",
+                            ));
+                        }
+                    }
                     if compensation != CompensationSide::Off || compensation_move {
                         let (start, end) = (m.curve.start(), m.curve.end());
                         // The plane: set by the move that turns it on (XY when
@@ -2095,13 +2129,28 @@ impl ProgramValidator {
                         }
                         compensation_move = false;
                     }
-                    let curve = m
-                        .curve
-                        .prepare(self.tolerance_mm)
-                        .map_err(|e| m_error(&e))?;
+                    // The tip may stand still while the tool axis turns.
+                    let in_place = !m.axis.is_fixed()
+                        && point_ok(m.curve.start())
+                        && point_ok(m.curve.end())
+                        && distance(m.curve.start(), m.curve.end()) < MIN_LINE_MM;
+                    let length_mm = if in_place {
+                        0.
+                    } else {
+                        m.curve
+                            .prepare(self.tolerance_mm)
+                            .map_err(|e| m_error(&e))?
+                            .length_mm()
+                    };
                     // Numeric safety here; the machine's maximum feed below,
                     // where what makes up the feed can be named.
-                    m.validate_feed(None).map_err(|e| m_error(&e))?;
+                    if let Some(pointing) = &mut pointing {
+                        m.validate_pose_feed(None)
+                            .and_then(|()| pointing.follow(m))
+                            .map_err(|e| m_error(&e))?;
+                    } else {
+                        m.validate_feed(None).map_err(|e| m_error(&e))?;
+                    }
                     if beam_change && m.feed_mm_min.is_none() {
                         return Err(m_error(
                             "the move a beam power change belongs to must be fed: a rapid runs at the machine's own speed",
@@ -2218,7 +2267,7 @@ impl ProgramValidator {
                         }
                     }
                     if m.kind.is_rapid() {
-                        summary.rapid_length_mm += curve.length_mm();
+                        summary.rapid_length_mm += length_mm;
                     } else {
                         if m.kind == MoveKind::Thread && !matches!(m.curve, Curve::Line { .. }) {
                             return Err(m_error("a threading move is a straight line"));
@@ -2268,7 +2317,7 @@ impl ProgramValidator {
                                 return Err(m_error("cutting motion requires running spindle"));
                             }
                         }
-                        summary.fed_length_mm += curve.length_mm();
+                        summary.fed_length_mm += length_mm;
                     }
                     if let Some(c) = capabilities {
                         match m.curve {
@@ -2348,6 +2397,7 @@ impl ProgramValidator {
         self.probe_legs = probe_legs;
         self.probed_offsets = probed_offsets;
         self.radius_set = radius_set;
+        self.pointing = pointing;
         self.summary = summary;
         Ok(())
     }

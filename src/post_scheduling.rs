@@ -2,6 +2,7 @@
 use crate::{
     dynamics::{self, Segment, Settings},
     motion::{Event, MoveKind, Program},
+    pose_lowering::RotaryTrack,
     post_lowering::Mapping,
 };
 use serde::Serialize;
@@ -51,6 +52,8 @@ pub(crate) struct Scheduled {
 pub(crate) struct State {
     pub summary: StreamTiming,
     hash: Sha256,
+    /// The rotary joints at the source event under way, on a machine with any.
+    track: Option<RotaryTrack>,
 }
 fn hash(value: &impl Serialize) -> Result<String, String> {
     Ok(format!(
@@ -71,7 +74,13 @@ impl State {
         let mut prefix = Sha256::new();
         prefix.update(b"camlib-stream-policy-v1\0");
         prefix.update(serde_json::to_vec(header).map_err(|e| e.to_string())?);
+        let track = settings
+            .rotary
+            .as_ref()
+            .map(|rotary| RotaryTrack::new(header, rotary))
+            .transpose()?;
         Ok(Self {
+            track,
             summary: StreamTiming {
                 policy_sha256: hash(&settings)?,
                 settings,
@@ -101,8 +110,13 @@ impl State {
                 motion.feed_mm_min = traverse;
             }
             configured_feed = motion.feed_mm_min;
-            let segment =
-                dynamics::capped_segment(motion, index, tolerance, &self.summary.settings)?;
+            let segment = dynamics::tracked_segment(
+                motion,
+                index,
+                tolerance,
+                &self.summary.settings,
+                self.track.as_ref(),
+            )?;
             if motion.kind == MoveKind::Tap && segment.scheduled_feed_mm_min != motion.feed_mm_min {
                 return Err(format!(
                     "event {index}: the tapping feed is synchronized to the spindle; the machine feed limits would change it"
@@ -120,6 +134,13 @@ impl State {
             configured_feed,
         })
     }
+    /// Moves the rotary joints on by a source event.
+    pub fn follow(&mut self, event: &Event) -> Result<(), String> {
+        if let (Some(track), Event::Motion { motion }) = (&mut self.track, event) {
+            track.advance(motion)?;
+        }
+        Ok(())
+    }
     pub fn complete(&mut self, scheduled: &Scheduled) -> Result<(), String> {
         let source_seconds = match &scheduled.segment {
             Some(s) => dynamics::add_seconds(
@@ -129,6 +150,7 @@ impl State {
             )?,
             None => self.summary.source_exact_stop_seconds,
         };
+        self.follow(&scheduled.authored)?;
         self.hash
             .update(serde_json::to_vec(&scheduled.authored).map_err(|e| e.to_string())?);
         self.summary.authored_prefix_sha256 = format!("{:x}", self.hash.clone().finalize());
@@ -152,7 +174,7 @@ impl State {
         tolerance: f64,
     ) -> Result<Option<FeedAttribution>, String> {
         let time = if let Some(m) = decoded {
-            dynamics::decoded_seconds(m, tolerance, &self.summary.settings)?
+            dynamics::decoded_seconds(m, tolerance, &self.summary.settings, self.track.as_ref())?
         } else {
             0.
         };

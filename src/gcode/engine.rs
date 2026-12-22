@@ -205,6 +205,7 @@ impl Engine {
             compensation_unwritten: false,
             tool_change_tip_within_mm: m.tool_change_tip_within_mm,
             beam_power_delay_s: m.dialect.beam_power_delay_s,
+            rotary: None,
         };
         let (session, first) = IntentChecker::begin_held_with_setup_tolerance(
             header,

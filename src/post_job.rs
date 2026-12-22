@@ -39,7 +39,9 @@ pub struct Input {
     pub manifest: StreamManifest,
     /// The program id (the setup id).
     pub program_id: String,
-    /// The setup's work frame; it must equal the machine's `frame`.
+    /// The setup's work frame; it must equal the machine's `frame`. (Setups
+    /// at other angles go to a machine with rotary axes, which the Python post
+    /// writes.)
     pub frame: WorkFrame,
     /// `camlib.post.Machine.to_dict()`.
     pub machine: Value,
@@ -121,6 +123,16 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     let kinds: Vec<String> = input.accept.clone();
     if let Some(k) = kinds.iter().find(|k| !ACCEPTABLE.contains(&k.as_str())) {
         return Err(format!("accept takes {ACCEPTABLE:?}, not {k:?}"));
+    }
+    if input
+        .machine
+        .get("kinematics")
+        .is_some_and(|k| !k.is_null())
+    {
+        return Err(
+            "machines with rotary axes are not supported by the Rust post yet: post them with the Python post"
+                .into(),
+        );
     }
     let machine = Machine::from_json(input.machine)?;
     let manifest = input.manifest;

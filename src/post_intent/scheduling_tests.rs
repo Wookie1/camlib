@@ -22,6 +22,7 @@ fn fixture(lower: bool, normal: Option<f64>) -> IntentChecker {
         work_to_machine: WorkFrame::identity(),
         feed_quantum_mm_min: 0.001,
         adjust_feeds: true,
+        rotary: None,
     });
     let (mut checker, _) = IntentChecker::begin(&header, settings, &["BEGIN".into()]).unwrap();
     super::normal_limit_tests::initialize(&mut checker, &init, lower);

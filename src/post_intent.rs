@@ -3,7 +3,9 @@
 //! proves nominal geometric agreement under that model, not hardware execution.
 pub use crate::post_scheduling::{FeedAttribution, SchedulingOutput, StreamTiming};
 use crate::{
-    motion::{Capabilities, Curve, Event, Program, ProgramValidator, Vec3, WorkFrame},
+    dynamics::RotaryProgram,
+    motion::{Capabilities, Curve, Event, Motion, Program, ProgramValidator, Vec3, WorkFrame},
+    pose_lowering::{RotaryTrack, pose_deviation},
     post::{Checked, Chunk, Identity, Line, check_chunk_size, curve_difference},
     stock::CancelSignal,
     tool::valid_id,
@@ -57,6 +59,16 @@ pub struct Settings {
     /// point is. None: the controller documents no delay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beam_power_delay_s: Option<f64>,
+    /// The machine's rotary joints (#2). The program's frame may then be at
+    /// any angle in the part, its moves may turn the tool axis, and travel and
+    /// axis speeds are checked on the machine's own joints:
+    /// - `work_to_machine` is not used; the kinematics place the part;
+    /// - `gauge_travel_mm` is the travel of the spindle's gauge point with
+    ///   the rotary joints of the head at zero, which is the travel of the
+    ///   linear joints (their positions plus `Kinematics.gauge_mm`);
+    /// - `tip_travel_mm` is the tip's, where only the table turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary: Option<RotaryProgram>,
 }
 
 #[derive(Serialize)]
@@ -142,6 +154,9 @@ pub struct IntentChecker {
     beam_switched: bool,
     /// Gauge length per program tool, for gauge-line travel.
     gauge_lengths: std::collections::HashMap<String, f64>,
+    /// The rotary joints at the next source and the next decoded event.
+    source_track: Option<RotaryTrack>,
+    decoded_track: Option<RotaryTrack>,
 }
 
 /// The program may certify a wider range than the installed register needs.
@@ -514,7 +529,22 @@ impl IntentChecker {
                 }
             }
         }
-        if settings.gauge_travel_mm.is_some() {
+        if let Some(rotary) = &settings.rotary {
+            // The travel rules below are for an upright spindle over a table
+            // that does not turn; with rotary joints travel is the joints'.
+            if settings.tip_travel_mm.is_some()
+                && let Some(joint) = rotary
+                    .kinematics
+                    .joints
+                    .iter()
+                    .find(|j| j.side == crate::kinematics::Side::Head)
+            {
+                return Err(format!(
+                    "tip_travel_mm bounds the tip of an upright spindle, and rotary joint {} tilts it: declare gauge_travel_mm (the gauge point's travel with the head at zero)",
+                    joint.word
+                ));
+            }
+        } else if settings.gauge_travel_mm.is_some() {
             if settings.work_to_machine.z != [0., 0., 1.] {
                 return Err("gauge_travel_mm needs the work Z axis along machine Z (work_to_machine.z = [0, 0, 1]): the tip is the gauge line lowered by the gauge length along the spindle axis".into());
             }
@@ -545,6 +575,7 @@ impl IntentChecker {
                 || policy.max_normal_accel_mm_s2 != settings.max_normal_accel_mm_s2
                 || policy.max_axis_feed_mm_min != settings.max_axis_feed_mm_min
                 || policy.work_to_machine != settings.work_to_machine
+                || policy.rotary != settings.rotary
             {
                 return Err("scheduling must use the declared machine/frame limits".into());
             }
@@ -573,7 +604,8 @@ impl IntentChecker {
             // sweep `Curve::prepare` accepts (its numeric bound, 1000 turns).
             source_caps.max_sweep_rad = 1000. * std::f64::consts::TAU;
         }
-        let source = ProgramValidator::new(header, Some(&source_caps))?;
+        let rotary = settings.rotary.as_ref();
+        let source = ProgramValidator::for_machine(header, Some(&source_caps), rotary)?;
         let mut decoded_header = header.clone();
         decoded_header.initial_position_mm = settings.decoded_initial_position_mm;
         decoded_header.tolerance_mm = settings.tolerance_mm;
@@ -587,7 +619,11 @@ impl IntentChecker {
         {
             return Err("decoded initial position exceeds output tolerance".into());
         }
-        let decoded = ProgramValidator::new(&decoded_header, Some(&settings.capabilities))?;
+        let decoded =
+            ProgramValidator::for_machine(&decoded_header, Some(&settings.capabilities), rotary)?;
+        let track = rotary
+            .map(|rotary| RotaryTrack::new(header, rotary))
+            .transpose()?;
         let setup_bytes = match setup_tolerance_mm {
             Some(t) => serde_json::to_vec(&(header, &settings, t)),
             None => serde_json::to_vec(&(header, &settings)),
@@ -642,6 +678,8 @@ impl IntentChecker {
                 .iter()
                 .map(|t| (t.id.clone(), t.gauge_length_mm))
                 .collect(),
+            source_track: track.clone(),
+            decoded_track: track,
         };
         state.check_point(header.initial_position_mm, None)?;
         state.check_point(state.settings.decoded_initial_position_mm, None)?;
@@ -670,6 +708,48 @@ impl IntentChecker {
             .ok_or_else(|| format!("gauge-line travel: tool {tool} is not a program tool"))?;
         // The gauge line is the tip raised by the gauge length (G43).
         Ok(Some(crate::travel::Travel::gauge_line(min, max, length)))
+    }
+    /// The linear joints' own travel with `tool` in the spindle, on a machine
+    /// with rotary joints: from the gauge point's, or the tip's its length
+    /// below.
+    fn joint_travel(&self, track: &RotaryTrack, tool: &str) -> Result<Option<[Vec3; 2]>, String> {
+        let below = if self.settings.tip_travel_mm.is_some() {
+            track.gauge_length(tool)?
+        } else {
+            0.
+        };
+        Ok(self
+            .settings
+            .tip_travel_mm
+            .or(self.settings.gauge_travel_mm)
+            .map(|travel| track.joint_travel(travel, below)))
+    }
+    /// The refusal of a decoded position whose linear joints are not inside
+    /// their travel.
+    fn joint_refusal(
+        &self,
+        found: &crate::travel::Outside,
+        track: &RotaryTrack,
+        tool: &str,
+    ) -> String {
+        let (axis, k) = (["X", "Y", "Z"][found.axis], found.axis);
+        let state = if found.certain {
+            format!("{:.3e} mm beyond", found.beyond_mm)
+        } else {
+            "not shown inside".into()
+        };
+        let turned = track
+            .machine()
+            .words()
+            .map(|(k, word)| format!("{word} {:.4}°", track.rotary[k].to_degrees()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "decoded tool {tool} exceeds configured machine travel on machine {axis}: with the rotary joints from {turned} the axis reaches {:.6} mm, {state} its {} limit {:.6} mm. Place the part elsewhere on the machine, use a shorter or longer tool, or take the other rotary angles that give this tool axis",
+            found.machine_mm[k],
+            if found.low { "lower" } else { "upper" },
+            found.limit_mm
+        )
     }
     /// The refusal for a decoded position outside the travel. The decoded
     /// words are what the controller executes, so this is never tolerated,
@@ -718,6 +798,17 @@ impl IntentChecker {
     /// machine's travel, with `tool` in the spindle: the one travel rule
     /// (`crate::travel`), as the plan check (`verification::check_travel`).
     fn check_point(&self, point: Vec3, tool: Option<&str>) -> Result<(), String> {
+        if let Some(track) = &self.decoded_track {
+            // The start pose has no tool, so no length to place the joints by:
+            // it is checked as the start of the first move.
+            if let Some(tool) = tool
+                && let Some(travel) = self.joint_travel(track, tool)?
+                && let Some(found) = track.point_outside(travel, point, tool)?
+            {
+                return Err(self.joint_refusal(&found, track, tool));
+            }
+            return Ok(());
+        }
         let Some(travel) = self.tip_travel(tool)? else {
             return Ok(());
         };
@@ -740,8 +831,13 @@ impl IntentChecker {
         let Some(travel) = self.settings.tip_travel_mm else {
             return Ok(());
         };
+        let turned = self
+            .decoded_track
+            .as_ref()
+            .map(|track| track.tip_frame())
+            .transpose()?;
         check_regroup_travel(
-            &self.settings.work_to_machine,
+            turned.as_ref().unwrap_or(&self.settings.work_to_machine),
             travel,
             previous,
             tool,
@@ -752,8 +848,23 @@ impl IntentChecker {
     }
     /// A decoded move against the machine's travel, in closed form: its
     /// declared ends and, for an arc or helix, where each machine coordinate
-    /// is stationary, in any work frame.
-    fn check_curve(&self, curve: &Curve, tool: &str, wear: Option<f64>) -> Result<(), String> {
+    /// is stationary, in any work frame. On a machine with rotary joints the
+    /// linear joints are checked, over the whole move.
+    fn check_move(&self, motion: &Motion, wear: Option<f64>) -> Result<(), String> {
+        let (curve, tool) = (&motion.curve, motion.tool.as_str());
+        if let Some(track) = &self.decoded_track {
+            if let Some(travel) = self.joint_travel(track, tool)?
+                && let Some(found) = track.outside(
+                    travel,
+                    motion,
+                    self.settings.tolerance_mm,
+                    crate::motion::wear_corner_reach(wear.unwrap_or(0.)),
+                )?
+            {
+                return Err(self.joint_refusal(&found, track, tool));
+            }
+            return Ok(());
+        }
         let Some(travel) = self.tip_travel(Some(tool))? else {
             return Ok(());
         };
@@ -806,6 +917,15 @@ impl IntentChecker {
         } else {
             self.settings.tolerance_mm
         };
+        if !motion.axis.is_fixed() {
+            // A straight tip line: no normal acceleration of the tip.
+            if source {
+                checks.source_feed_curves_checked += 1;
+            } else {
+                checks.decoded_feed_curves_checked += 1;
+            }
+            return Ok(Some(checks));
+        }
         let (acceleration, state) = motion
             .curve
             .prepare(tolerance)?
@@ -855,12 +975,18 @@ impl IntentChecker {
         } else {
             self.settings.tolerance_mm
         };
-        let peaks = motion.curve.prepare(tolerance)?.nominal_axis_feed_limit(
-            feed,
-            &self.settings.work_to_machine,
-            checks.limits_mm_min,
-        )?;
-        for (axis, (peak, state)) in peaks.into_iter().enumerate() {
+        // On a machine with rotary joints `check_joint_rates` holds each
+        // linear joint to its limit.
+        let peaks = if self.settings.rotary.is_some() {
+            None
+        } else {
+            Some(motion.curve.prepare(tolerance)?.nominal_axis_feed_limit(
+                feed,
+                &self.settings.work_to_machine,
+                checks.limits_mm_min,
+            )?)
+        };
+        for (axis, (peak, state)) in peaks.into_iter().flatten().enumerate() {
             if state != crate::motion::AxisFeedState::Within {
                 return Err(axis_feed_refusal(
                     motion,
@@ -925,6 +1051,110 @@ impl IntentChecker {
             feed_words(feed),
             self.settings.tolerance_mm
         ))
+    }
+    /// The rotary counterpart of `checked_axis_feed` (4.3): at its feed the
+    /// move leaves every linear and rotary joint at most its declared rate.
+    /// A decoded move's words are rounded and its feed is the plan's to
+    /// `feed_tolerance_mm_min`: what those may add to a joint's travel and
+    /// speed is allowed it.
+    fn check_joint_rates(&self, event: &Event, source: bool) -> Result<(), String> {
+        let track = if source {
+            &self.source_track
+        } else {
+            &self.decoded_track
+        };
+        let (Some(track), Event::Motion { motion }) = (track, event) else {
+            return Ok(());
+        };
+        let feed = motion.feed_mm_min.or_else(|| {
+            (source && motion.kind.is_rapid())
+                .then_some(self.settings.traverse_feed_mm_min)
+                .flatten()
+        });
+        let Some(feed) = feed else {
+            return Ok(());
+        };
+        let (tolerance, feed, slack_mm, slack_rad) = if source {
+            (self.source_tolerance, feed, 0., 0.)
+        } else {
+            (
+                self.settings.tolerance_mm,
+                feed - self.settings.feed_tolerance_mm_min,
+                2. * self.settings.tolerance_mm,
+                2. * track.axis_tolerance_rad,
+            )
+        };
+        let demand = track.demand(motion, tolerance)?;
+        // With the tip still the feed is not the block's time.
+        if demand.tip_mm <= slack_mm || feed <= 0. {
+            return Ok(());
+        }
+        let seconds = 60. * demand.tip_mm / feed;
+        // On the limit is within it: a feed set by it is on it.
+        let over = |moved: f64, limit: f64| moved > limit * (1. + 1e-9);
+        for (joint, turned) in track
+            .machine()
+            .declared()
+            .joints
+            .iter()
+            .zip(demand.rotary_rad)
+        {
+            if over((turned - slack_rad) / seconds, joint.max_rate_rad_s) {
+                return Err(format!(
+                    "{}, move {}: at {feed} mm/min rotary joint {} turns at {:.3}°/min, faster than it can ({:.3}°/min, max_rate_deg_min): lower the feed, or lower the move for this machine (pose_lowering), which does it block by block",
+                    motion.operation,
+                    motion.id,
+                    joint.word,
+                    (60. * turned / seconds).to_degrees(),
+                    (60. * joint.max_rate_rad_s).to_degrees()
+                ));
+            }
+        }
+        for (axis, (moved, limit)) in demand
+            .linear_mm
+            .iter()
+            .zip(self.settings.max_axis_feed_mm_min.iter().flatten())
+            .enumerate()
+        {
+            if over(60. * (moved - slack_mm) / seconds, *limit) {
+                return Err(format!(
+                    "{}, move {}: at {feed} mm/min the machine's {} axis may have to move at {:.3} mm/min, faster than it can ({limit} mm/min, Machine.max_axis_feed_mm_min): lower the feed",
+                    motion.operation,
+                    motion.id,
+                    ["X", "Y", "Z"][axis],
+                    60. * moved / seconds
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// How far a decoded move is from its source where the tool axis turns in
+    /// either: the tip's bound, with the axis held to its own tolerance.
+    fn turning_deviation(
+        &self,
+        source: &Motion,
+        decoded: &Motion,
+        index: usize,
+    ) -> Result<f64, String> {
+        let (Some(plan), Some(run)) = (&self.source_track, &self.decoded_track) else {
+            return Err(format!(
+                "event {index}: the tool axis turns, and the machine declares no rotary joints"
+            ));
+        };
+        let (tip, axis) = pose_deviation(
+            &plan.pose(source, self.source_tolerance)?,
+            &run.pose(decoded, self.settings.tolerance_mm)?,
+            self.settings.tolerance_mm,
+            run.axis_tolerance_rad,
+        )?;
+        if axis > run.axis_tolerance_rad {
+            return Err(format!(
+                "event {index}: decoded tool axis deviation {:.6}° exceeds the axis tolerance {:.6}°",
+                axis.to_degrees(),
+                run.axis_tolerance_rad.to_degrees()
+            ));
+        }
+        Ok(tip)
     }
     /// `held`: the decoder's reading of each block (`Line::holds_axes`),
     /// empty when it held none.
@@ -1082,6 +1312,7 @@ impl IntentChecker {
         for event in actual {
             self.normal_acceleration = self.checked_normal_acceleration(event, false)?;
             self.axis_feed = self.checked_axis_feed(event, false)?;
+            self.check_joint_rates(event, false)?;
         }
         let mut chunk = self.chunk(Some((expected, index)), lines, held)?;
         // Preserve exactly the decoded control effects, including explicit
@@ -1114,6 +1345,20 @@ impl IntentChecker {
                     ));
                 }
                 self.check_point(point, Some(&a.tool))?;
+                if let (false, Some(plan), Some(run)) =
+                    (a.axis.is_fixed(), &self.source_track, &self.decoded_track)
+                {
+                    // Nothing moved, so nothing may have been meant to turn.
+                    let turns = plan.pose(a, self.source_tolerance)?.piece(0., 1.)?;
+                    let off = crate::kinematics::angle_between(turns.axis, run.axis())
+                        + turns.axis_error_rad;
+                    if off > run.axis_tolerance_rad {
+                        return Err(format!(
+                            "event {index}: the tool axis turns {:.6}° in this move and the post wrote no motion",
+                            off.to_degrees()
+                        ));
+                    }
+                }
                 (None, Some(bound))
             }
             (Event::Motion { motion: a }, [Event::Motion { motion: b }]) => {
@@ -1123,6 +1368,14 @@ impl IntentChecker {
                         .then_some(self.settings.traverse_feed_mm_min)
                         .flatten()
                 });
+                let turning = !a.axis.is_fixed() || !b.axis.is_fixed();
+                // With the tip still there is no feed along it to compare:
+                // the block's time is, which its decoder holds to the plan's.
+                let tip_still = turning && {
+                    let (p, q) = (a.curve.start(), a.curve.end());
+                    (p[0] - q[0]).hypot(p[1] - q[1]).hypot(p[2] - q[2])
+                        <= self.settings.tolerance_mm
+                };
                 if a.id != b.id
                     || a.operation != b.operation
                     || a.tool != b.tool
@@ -1140,6 +1393,7 @@ impl IntentChecker {
                         {
                             false
                         }
+                        (Some(_), Some(_)) if tip_still => false,
                         (Some(x), Some(y)) => (x - y).abs() > self.settings.feed_tolerance_mm_min,
                         (None, None) => false,
                         // A straight controller rapid (inside a canned
@@ -1157,14 +1411,18 @@ impl IntentChecker {
                         index
                     ));
                 }
-                let bound = curve_difference(&a.curve, &b.curve, self.source_tolerance)?;
+                let bound = if turning {
+                    self.turning_deviation(a, b, index)?
+                } else {
+                    curve_difference(&a.curve, &b.curve, self.source_tolerance)?
+                };
                 if bound > self.curve_tolerance(&a.curve) {
                     return Err(format!(
                         "event {}: decoded continuous deviation {bound}mm exceeds output tolerance",
                         index
                     ));
                 }
-                self.check_curve(&b.curve, &b.tool, self.decoded.wear_bound.or(previous_wear))?;
+                self.check_move(b, self.decoded.wear_bound.or(previous_wear))?;
                 self.check_switch(b)?;
                 (Some(b.clone()), Some(bound))
             }
@@ -1372,6 +1630,13 @@ impl IntentChecker {
                 ));
             }
         };
+        if let Some(track) = &mut self.decoded_track {
+            for event in full {
+                if let Event::Motion { motion } = event {
+                    track.advance(motion)?;
+                }
+            }
+        }
         chunk.checked.push(Checked {
             event_index: index,
             line_interval: [start_line, self.line],
@@ -1421,17 +1686,18 @@ impl IntentChecker {
         let mut validator = self.source.clone();
         validator.consume(source)?;
         let mut events = Vec::with_capacity(source.len());
+        let mut scheduling = self.scheduling.clone();
         for (i, event) in source.iter().enumerate() {
             cancelled(cancel)?;
-            events.push(if let Some(policy) = &self.scheduling {
-                policy
-                    .prepare(
-                        event,
-                        self.source.summary.events + i,
-                        self.source_tolerance,
-                        self.settings.traverse_feed_mm_min,
-                    )?
-                    .event
+            events.push(if let Some(policy) = &mut scheduling {
+                let scheduled = policy.prepare(
+                    event,
+                    self.source.summary.events + i,
+                    self.source_tolerance,
+                    self.settings.traverse_feed_mm_min,
+                )?;
+                policy.follow(event)?;
+                scheduled.event
             } else {
                 event.clone()
             });
@@ -1501,8 +1767,10 @@ impl IntentChecker {
             let expected = scheduled.as_ref().map_or(authored, |s| &s.event);
             next.normal_acceleration = next.checked_normal_acceleration(expected, true)?;
             next.axis_feed = next.checked_axis_feed(expected, true)?;
+            next.check_joint_rates(expected, true)?;
             let held = held.get(i).map_or(&[][..], |h| &h[..]);
             let chunk = next.decoded_event(expected, actual, lines, held, first + i)?;
+            next.advance_source(expected)?;
             let hash = format!(
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(authored).map_err(|e| e.to_string())?)
@@ -1528,6 +1796,12 @@ impl IntentChecker {
         cancelled(cancel)?;
         *self = next;
         Ok(output)
+    }
+    fn advance_source(&mut self, event: &Event) -> Result<(), String> {
+        if let (Some(track), Event::Motion { motion }) = (&mut self.source_track, event) {
+            track.advance(motion)?;
+        }
+        Ok(())
     }
     fn output(
         &self,
@@ -1629,6 +1903,11 @@ impl IntentChecker {
         // evade a configured source-curve limit. Do not commit counters yet.
         let normal_acceleration = self.checked_normal_acceleration(&event, true)?;
         let axis_feed = self.checked_axis_feed(&event, true)?;
+        self.check_joint_rates(&event, true)?;
+        let mut source_track = self.source_track.clone();
+        if let (Some(track), Event::Motion { motion }) = (&mut source_track, &event) {
+            track.advance(motion)?;
+        }
         if whole {
             let caps = &self.settings.capabilities;
             let allowed = options.native_arcs
@@ -1707,6 +1986,7 @@ impl IntentChecker {
         cancelled(cancel)?;
         self.pending_scheduled = scheduled;
         self.source = source;
+        self.source_track = source_track;
         self.pending.push_back(pending);
         self.normal_acceleration = normal_acceleration;
         self.axis_feed = axis_feed;
@@ -1834,6 +2114,12 @@ impl IntentChecker {
                             &decoded.curve,
                             next.source_tolerance,
                         )?
+                    } else if !motion.axis.is_fixed() || !decoded.axis.is_fixed() {
+                        // One block of a turning axis, compared pose by pose
+                        // when it was decoded.
+                        chunk.checked[0]
+                            .deviation_bound_mm
+                            .ok_or("a turning move was not compared with its source")?
                     } else {
                         crate::post_lowering::certify_with_limit(
                             motion,
