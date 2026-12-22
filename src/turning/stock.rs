@@ -890,10 +890,9 @@ impl TurnStock {
                 let (low, high) = (a[0].max(b[0]) + INSET, a[1].min(b[1]) - INSET);
                 // As far as the bin's own bound: beyond it nothing stands.
                 let (low, high) = match side {
-                    TurnSide::Outer => (
-                        low.max(cell.outer.lower_mm),
-                        high.min(cell.outer.upper_mm),
-                    ),
+                    TurnSide::Outer => {
+                        (low.max(cell.outer.lower_mm), high.min(cell.outer.upper_mm))
+                    }
                     // (From the axis itself, where the region reaches it.)
                     TurnSide::Inner => (
                         if low <= INSET {
@@ -1780,9 +1779,8 @@ mod tests {
         for ring in s.line_rings(&pass, rn, TurnSide::Outer, 0.) {
             s.record_nose_ring(ring);
         }
-        let at = |pieces: &[[f64; 3]], z: f64| {
-            pieces.iter().find(|p| p[0] <= z && z < p[1]).unwrap()[2]
-        };
+        let at =
+            |pieces: &[[f64; 3]], z: f64| pieces.iter().find(|p| p[0] <= z && z < p[1]).unwrap()[2];
         assert_eq!(at(&s.outer_top(), -20.1), 20.);
         // The face's sweep: its nose by points on the circle, its edge up
         // to `top`, back to where the pass began.
@@ -1838,7 +1836,10 @@ mod tests {
         let mut lip = TurnStock::new(spec()).unwrap();
         lip.apply(&lip.preview(&pass, rn, TurnSide::Outer, 1e-4).unwrap())
             .unwrap();
-        assert!(lip.opened_rings(&swept(19.), TurnSide::Outer, &[]).is_empty());
+        assert!(
+            lip.opened_rings(&swept(19.), TurnSide::Outer, &[])
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1856,9 +1857,8 @@ mod tests {
         s.apply(&s.preview(&pass, rn, TurnSide::Inner, 1e-4).unwrap())
             .unwrap();
         assert!(s.line_rings(&pass, rn, TurnSide::Inner, 0.).is_empty());
-        let at = |pieces: &[[f64; 3]], z: f64| {
-            pieces.iter().find(|p| p[0] <= z && z < p[1]).unwrap()[2]
-        };
+        let at =
+            |pieces: &[[f64; 3]], z: f64| pieces.iter().find(|p| p[0] <= z && z < p[1]).unwrap()[2];
         assert_eq!(at(&s.inner_open(), -20.1), 8.);
         let mut region = vec![[1., 3.], [z - rn, 3.]];
         region.extend((0..=36).map(|k| {

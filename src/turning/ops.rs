@@ -2379,7 +2379,11 @@ impl Planner<'_> {
                     // nose's: highest at one of the step's points).
                     let local: Vec<[f64; 2]> = points
                         .iter()
-                        .flat_map(|c| pose(*c).into_iter().map(move |q| [q[0] - c[0], q[1] - c[1]]))
+                        .flat_map(|c| {
+                            pose(*c)
+                                .into_iter()
+                                .map(move |q| [q[0] - c[0], q[1] - c[1]])
+                        })
                         .collect();
                     super::rub::exposed_fixed(&local, &shields)
                         .iter()
@@ -11222,7 +11226,6 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             );
         }
     }
-    }
 
     #[test]
     fn face_grooving_plunges_axially_inside_the_declared_groove() {
@@ -14234,7 +14237,13 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             let tool = &mut j.tools[0].tool;
             tool.insert = Insert::iso_turning(80., 95., 12., 0.8).unwrap();
             rebuild_holder(tool, 20., 100., 0.);
-            tool.body.as_mut().unwrap().insert.as_mut().unwrap().edge_deg = 5.;
+            tool.body
+                .as_mut()
+                .unwrap()
+                .insert
+                .as_mut()
+                .unwrap()
+                .edge_deg = 5.;
             j
         }
 
@@ -14317,7 +14326,13 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             // The first tool leaves the wall as it cut it: out a tenth both
             // ways at feed, then away along the bar, through what it swept.
             // Straight out from there its nose would run into the overhang.
-            let out = line(2, FIRST, MoveKind::Retract, [16.8, stop], [16.9, stop + 0.1]);
+            let out = line(
+                2,
+                FIRST,
+                MoveKind::Retract,
+                [16.8, stop],
+                [16.9, stop + 0.1],
+            );
             replay.motion(&out).unwrap();
             let there = [16.9, stop + 0.1];
             let mut other = TurnReplay::new(leaning_first()).unwrap();
@@ -14718,7 +14733,10 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 assert_eq!(timed.events, plain.events);
                 assert_eq!(timed.stock.cells(), plain.stock.cells());
                 assert_eq!(timed.stock.nose_rings(), plain.stock.nose_rings());
-                assert!(rub > std::time::Duration::ZERO && rub < whole, "{rub:?} {whole:?}");
+                assert!(
+                    rub > std::time::Duration::ZERO && rub < whole,
+                    "{rub:?} {whole:?}"
+                );
             }
         }
     }

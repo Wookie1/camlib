@@ -15,7 +15,7 @@
 //! tool's material also lies at lower x. The nose circle's centre is the
 //! path's point plus `Family::center`.
 use super::ops::{
-    ControlledPoint, TurnDelta, TurnReplay, TurningJob, hull, regroup_region, found_bore,
+    ControlledPoint, TurnDelta, TurnReplay, TurningJob, found_bore, hull, regroup_region,
     stock_envelope, tool_geometry,
 };
 use super::profile::{Envelope, Seg};

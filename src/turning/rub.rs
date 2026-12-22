@@ -619,11 +619,13 @@ impl Feed {
         // rate it is neared at.
         let near = match self.hole {
             Some(hole) => (hole * hole - off * off).max(0.).sqrt(),
-            None => {
-                range(piece.iter().map(|p| p[1]))[0] + range(centres.iter().map(|c| c[1]))[0]
-            }
+            None => range(piece.iter().map(|p| p[1]))[0] + range(centres.iter().map(|c| c[1]))[0],
         };
-        let advance = self.ways.iter().map(|w| w[0].hypot(w[1])).fold(0., f64::max);
+        let advance = self
+            .ways
+            .iter()
+            .map(|w| w[0].hypot(w[1]))
+            .fold(0., f64::max);
         let near = near - slope[1].abs() * off - slope[0].abs() * advance / TAU;
         let rate = 1. / (TAU * near.max(self.least));
         let halves = if deep[0] < -NOISE && deep[1] > NOISE {
@@ -701,7 +703,9 @@ impl BladeCurve {
     fn side(&self, v: f64, curve: f64) -> f64 {
         let (deep, off) = (self.deep.min(curve), v - curve);
         let level = (curve * curve - deep * deep).max(0.).sqrt();
-        (off * off + curve * curve + 2. * off * level).max(0.).sqrt()
+        (off * off + curve * curve + 2. * off * level)
+            .max(0.)
+            .sqrt()
     }
 
     /// Where a piece of the blade's outline may be by radius, over its whole
@@ -723,7 +727,9 @@ impl BladeCurve {
                     v.min(self.side(v, self.inner)),
                     v.max(self.side(v, self.outer)),
                 ];
-                sides.into_iter().flat_map(move |r| [[u, r], [u - ahead, r]])
+                sides
+                    .into_iter()
+                    .flat_map(move |r| [[u, r], [u - ahead, r]])
             })
             .collect()
     }
@@ -1333,7 +1339,10 @@ mod tests {
             let left = outside_of(end.clone(), &swept);
             for x in points_of(&end) {
                 if !clear(x, 1., guard + margin) {
-                    assert!(left.iter().any(|p| inside(p, x, 1e-7)), "case {case}: {x:?}");
+                    assert!(
+                        left.iter().any(|p| inside(p, x, 1e-7)),
+                        "case {case}: {x:?}"
+                    );
                 }
             }
         }
@@ -1441,14 +1450,7 @@ mod tests {
         /// Whether the face, with the guard `g`, is at x at the share t of
         /// the arc or was before, from the definition: at t and at `steps`
         /// instants before it.
-        fn clear(
-            &self,
-            face: &[P2],
-            g: f64,
-            x: P2,
-            t: f64,
-            steps: usize,
-        ) -> bool {
+        fn clear(&self, face: &[P2], g: f64, x: P2, t: f64, steps: usize) -> bool {
             let last = (t * steps as f64).floor() as usize;
             std::iter::once(t)
                 .chain((0..=last).rev().map(|k| k as f64 / steps as f64))
@@ -1723,9 +1725,8 @@ mod tests {
             // The seat turns the insert about its radial axis: its bottom
             // goes toward +u where the tilt is positive.
             let (sin, cos) = f64::to_radians(tilt).sin_cos();
-            let seated = |x: P2, depth: f64| {
-                [x[0] * cos + depth * sin, x[1], x[0] * sin - depth * cos]
-            };
+            let seated =
+                |x: P2, depth: f64| [x[0] * cos + depth * sin, x[1], x[0] * sin - depth * cos];
             let corners = |depth: f64| tooth(3., depth * slope, up);
             let body: Vec<P3> = [0., thick]
                 .iter()
