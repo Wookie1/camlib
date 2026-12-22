@@ -587,8 +587,13 @@ tolerances `tol_tip`, `tol_axis` the lowering may spend:
    the chord, the middle of the great circle), solve the new pose, and
    recurse on both halves, carrying the joint angles forward so each half
    starts where the last ended.
-4. Stop at a declared depth (24: a block 2⁻²⁴ of the original). A half that
+4. Stop at a declared depth (42: a block 2⁻⁴² of the original, which reaches
+   the half turn of a path that misses the pole by the 1e-9 rad inside which
+   the outer joint is free; 24 stops about 1e-6 rad short of it). A half that
    still fails there is refused, naming the pose.
+5. Join neighbours of one planned block that one block also holds: halving
+   leaves up to twice the blocks the bound needs, and near the pole a ladder
+   of ever shorter ones.
 
 Splitting the plan, not the joint path, is what keeps the result on the
 plan: the new end point is exact, and each half's own bound is evaluated
@@ -684,7 +689,11 @@ the lowest ratio and where. Acceleration: between consecutive blocks joint
 `J`'s rate changes by `|Δ_J/T − Δ'_J/T'|`; the scheduler's junction rule
 (`src/dynamics.rs:384-423`) takes the extra limit that this change be
 reachable within the two blocks at `α_J`, as it already does for the
-tangential acceleration. These are checks of the nominal motion, as
+tangential acceleration: `|Δ_J/T − Δ'_J/T'| ≤ α_J (T + T')/2`. (**Proven**
+to be needed: the two mean rates differ by the acceleration averaged over
+corresponding instants of the two blocks, which are `(T + T')/2` apart on
+average. Taking the whole `T + T'` would let a joint alternate between rates
+it cannot reach.) These are checks of the nominal motion, as
 `src/dynamics.rs:441` says of the existing ones; a controller's own
 look-ahead is not modelled.
 
@@ -1841,8 +1850,9 @@ long way if that is what the numbers say.
   parameterized in such a way that orientation movements close to the
   pole are put through the pole" (`$MC_TRAFO5_POLE_LIMIT`). With it set,
   the control itself changes the tool axis near the pole by up to that
-  limit. The dialect declares the limit; it is added to the axis
-  tolerance of every check of a block that passes within it, and a
+  limit. The dialect declares the limit; the lowering spends it from the
+  axis tolerance of every block that passes within it (a path through the
+  pole itself is where the control would put it, and spends nothing), and a
   declaration of "unknown" refuses blocks near the pole.
 - `TRACYL(d)` cylinder transformation, `TRANSMIT` face transformation,
   both ended by `TRAFOOF`.

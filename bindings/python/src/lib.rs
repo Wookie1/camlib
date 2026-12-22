@@ -2510,6 +2510,100 @@ fn kinematics_linear(
 ) -> PyResult<[f64; 3]> {
     Ok(prepared_kinematics(kinematics_json)?.linear(tip, &rotary_rad, gauge_length_mm))
 }
+/// Planned moves of a turning tool axis as the blocks a controller runs
+/// (`camlib::pose_lowering::lower`): its arguments by name as JSON, the list
+/// of blocks as JSON.
+#[pyfunction]
+#[pyo3(signature = (request_json, cancel=None))]
+fn lower_pose_motions(
+    py: Python<'_>,
+    request_json: &str,
+    cancel: Option<PyRef<'_, PostCancellation>>,
+) -> PyResult<String> {
+    if request_json.len() > 256 * 1024 * 1024 {
+        return Err(PyValueError::new_err("pose lowering input byte cap"));
+    }
+    let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+    py.detach(|| camlib::pose_lowering::lower_json(request_json, &*flag))
+        .map_err(PyValueError::new_err)
+}
+/// The bounds of a block whose joints all move linearly
+/// (`PreparedKinematics::block_bounds`): the tip from its chord (mm), its
+/// speed from the chord's (mm per block), the tool axis from the great circle
+/// (rad), at equal parameter.
+#[pyfunction]
+fn kinematics_block_bounds(
+    kinematics_json: &str,
+    from_mm: [f64; 3],
+    from_rad: [f64; 2],
+    to_mm: [f64; 3],
+    to_rad: [f64; 2],
+    gauge_length_mm: f64,
+) -> PyResult<(f64, f64, f64)> {
+    let at = |linear_mm, rotary_rad| camlib::kinematics::Joints {
+        linear_mm,
+        rotary_rad,
+    };
+    let bound = prepared_kinematics(kinematics_json)?.block_bounds(
+        &at(from_mm, from_rad),
+        &at(to_mm, to_rad),
+        gauge_length_mm,
+    );
+    Ok((bound.tip_mm, bound.tip_speed_mm, bound.axis_rad))
+}
+/// How far rounding a block's words may move the tool at one position of the
+/// joints (`camlib::pose_lowering::check_rounding`), as JSON; refused, naming
+/// the joint and its radius, beyond `tolerance_mm`. `law` is "joints",
+/// "tip_line" or "great_circle".
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn kinematics_rounding(
+    kinematics_json: &str,
+    linear_mm: [f64; 3],
+    rotary_rad: [f64; 2],
+    gauge_length_mm: f64,
+    law: &str,
+    linear_unit_mm: f64,
+    rotary_unit_rad: f64,
+    reach_mm: f64,
+    tolerance_mm: f64,
+) -> PyResult<String> {
+    let law = serde_json::from_value(serde_json::Value::String(law.to_string()))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let bound = camlib::pose_lowering::check_rounding(
+        &prepared_kinematics(kinematics_json)?,
+        &camlib::kinematics::Joints {
+            linear_mm,
+            rotary_rad,
+        },
+        gauge_length_mm,
+        law,
+        linear_unit_mm,
+        rotary_unit_rad,
+        reach_mm,
+        tolerance_mm,
+    )
+    .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&bound).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// A setup's `work_to_machine` with the rotary tables indexed
+/// (`camlib::pose_lowering::indexed_frame`): two work frames as JSON.
+#[pyfunction]
+fn kinematics_indexed_frame(
+    kinematics_json: &str,
+    frame_json: &str,
+    rotary_rad: [f64; 2],
+) -> PyResult<String> {
+    let frame: camlib::motion::WorkFrame =
+        serde_json::from_str(frame_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let placed = camlib::pose_lowering::indexed_frame(
+        &prepared_kinematics(kinematics_json)?,
+        &frame,
+        rotary_rad,
+    )
+    .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&placed).map_err(|e| PyValueError::new_err(e.to_string()))
+}
 #[pyclass]
 #[derive(Clone)]
 struct MotionDecoder {
@@ -3119,6 +3213,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(kinematics_check, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_reach, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_linear, module)?)?;
+    module.add_function(wrap_pyfunction!(lower_pose_motions, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_block_bounds, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_rounding, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_indexed_frame, module)?)?;
     module.add_function(wrap_pyfunction!(css_rpm_bound, module)?)?;
     module.add_function(wrap_pyfunction!(post_job, module)?)?;
     module.add_function(wrap_pyfunction!(post_program, module)?)?;

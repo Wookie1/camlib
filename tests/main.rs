@@ -53,6 +53,7 @@ modules! {
     pocket,
     pocket_top,
     pocket_wall_loop,
+    pose_lowering,
     post_rounding,
     preparation,
     probe,

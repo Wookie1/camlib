@@ -605,6 +605,7 @@ fn timing_settings_beyond_old_caps_accepted_and_invalid_values_name_field() {
         work_to_machine: WorkFrame::identity(),
         feed_quantum_mm_min: 2e3,
         adjust_feeds: true,
+        rotary: None,
     };
     let report = schedule(&p, high.clone(), &|| false).unwrap();
     assert!(report.motion_seconds > 25.);

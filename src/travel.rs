@@ -106,6 +106,9 @@ pub(crate) struct Travel {
     pub max: Vec3,
     /// The Z limits were computed from the gauge line (one rounding each).
     lowered: bool,
+    /// The bound on the evaluation of a position worked out through rotary
+    /// joints (`Travel::joints`); zero without them.
+    chain_mm: f64,
 }
 
 impl Travel {
@@ -115,6 +118,19 @@ impl Travel {
             min,
             max,
             lowered: false,
+            chain_mm: 0.,
+        }
+    }
+    /// The linear joints' own travel, on a machine with rotary joints (2.7 of
+    /// `docs/multi-axis.md`): what is compared with it is the joints'
+    /// positions, evaluated through the machine's rotations to within
+    /// `chain_mm`.
+    pub fn joints(min: Vec3, max: Vec3, chain_mm: f64) -> Self {
+        Self {
+            min,
+            max,
+            lowered: false,
+            chain_mm,
         }
     }
     /// The gauge line's box lowered along machine Z by a tool's gauge length:
@@ -125,6 +141,7 @@ impl Travel {
             min: [min[0], min[1], min[2] - gauge_length_mm],
             max: [max[0], max[1], max[2] - gauge_length_mm],
             lowered: true,
+            chain_mm: 0.,
         }
     }
 }
@@ -297,7 +314,7 @@ fn decide(
             } else {
                 0.
             };
-            let evaluation = transform + derived + calibrated;
+            let evaluation = transform + derived + calibrated + travel.chain_mm;
             let outside = evaluation + nominal.map_or(0., |n| n.outside * length);
             let inside = evaluation + nominal.map_or(0., |n| n.inside * length);
             let found = if near > outside {
@@ -393,6 +410,92 @@ pub(crate) fn axes_outside(travel: &Travel, axes: Vec3) -> Option<Outside> {
         }
     }
     worst
+}
+
+/// Linear joints worked out through the machine's rotations, against their
+/// travel (`Travel::joints`): inside up to the bound on that evaluation.
+/// `fraction` is where along the move they are.
+pub(crate) fn joints_outside(travel: &Travel, fraction: f64, axes: Vec3) -> Option<Outside> {
+    let within = Travel {
+        min: travel.min.map(|v| v - travel.chain_mm),
+        max: travel.max.map(|v| v + travel.chain_mm),
+        ..*travel
+    };
+    axes_outside(&within, axes).map(|found| Outside {
+        fraction,
+        guard_mm: travel.chain_mm,
+        ..found
+    })
+}
+
+/// Numeric safety: a stretch of a turning move that strays less than this
+/// from its ends and is still not shown inside runs along the limit.
+const ALONG_LIMIT_MM: f64 = 1e-6;
+/// A whole move whose linear joints run curves because rotary joints turn
+/// under a straight tip line. `at` gives the joints at a parameter, `speed`
+/// the most any of them moves over a stretch, per unit of the stretch's own
+/// parameter. Every point of a stretch is within half of that of one of its
+/// ends, so the stretch is inside when its ends are by that much; otherwise it
+/// is halved. A point outside is a violation; a stretch that comes to nothing
+/// without either is uncertain.
+pub(crate) fn turning_outside(
+    travel: &Travel,
+    at: impl Fn(f64) -> Result<Vec3, String>,
+    speed: impl Fn([f64; 2]) -> Result<f64, String>,
+) -> Result<Option<Outside>, String> {
+    let ends = [at(0.)?, at(1.)?];
+    for (s, q) in [0., 1.].into_iter().zip(ends) {
+        if let Some(found) = joints_outside(travel, s, q) {
+            return Ok(Some(found));
+        }
+    }
+    let mut open = vec![([0., 1.], ends)];
+    while let Some((s, q)) = open.pop() {
+        let stray = speed(s)? / 2.;
+        // The axis and side with the least room, and that room.
+        let (mut axis, mut low, mut room) = (0, true, f64::INFINITY);
+        for k in 0..3 {
+            for (below, left) in [
+                (true, q[0][k].min(q[1][k]) - travel.min[k]),
+                (false, travel.max[k] - q[0][k].max(q[1][k])),
+            ] {
+                if left < room {
+                    (axis, low, room) = (k, below, left);
+                }
+            }
+        }
+        if room >= stray {
+            continue;
+        }
+        let middle = (s[0] + s[1]) / 2.;
+        let halfway = at(middle)?;
+        if let Some(found) = joints_outside(travel, middle, halfway) {
+            return Ok(Some(found));
+        }
+        if stray <= ALONG_LIMIT_MM || middle <= s[0] || middle >= s[1] {
+            let limit = if low {
+                travel.min[axis]
+            } else {
+                travel.max[axis]
+            };
+            return Ok(Some(Outside {
+                certain: false,
+                fraction: middle,
+                point_mm: halfway,
+                machine_mm: halfway,
+                axis,
+                low,
+                limit_mm: limit,
+                interval_mm: [halfway[axis] - stray, halfway[axis] + stray],
+                beyond_mm: stray - room,
+                guard_mm: travel.chain_mm,
+                nominal_gap_mm: None,
+            }));
+        }
+        open.push(([middle, s[1]], [halfway, q[1]]));
+        open.push(([s[0], middle], [q[0], halfway]));
+    }
+    Ok(None)
 }
 
 /// For a point of the nominal circle of an arc or helix: the move's endpoint

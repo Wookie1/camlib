@@ -70,6 +70,7 @@ fn ordering(max_work: usize) -> camlib::ordering::HoleOrdering {
             work_to_machine: WorkFrame::identity(),
             feed_quantum_mm_min: 0.001,
             adjust_feeds: false,
+            rotary: None,
         },
         max_work,
     }
