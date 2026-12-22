@@ -31,7 +31,7 @@ done = post_setups(setups, machine, post=HaasRotaryPost, decoder=HaasRotaryDecod
 
 | Topic | Choice | Source |
 | --- | --- | --- |
-| Before a turn | `G53 G0 Z`, `G53 G0 X`, `G53 G0 Y`, then the rotary axes | `G53` "will also ignore tool offsets" (p. 344). Rapids move each axis at its own rate (p. 244), so each block has one linear axis |
+| Before a turn | `G53 G0 Z`, `G53 G0 X`, `G53 G0 Y`, then the rotary axes, one in a block | `G53` "will also ignore tool offsets" (p. 344). Rapids move each axis at its own rate (p. 244), so each block has one linear axis |
 | Brakes | `M11`/`M13` before the turn, `M10`/`M12` after | p. 245, where `RotaryJoint.clamp_codes` declares that the program works them |
 | Rotary words | the angle on an endless scale | the manual's own `C960.` turns 960 degrees |
 | Tables, plane mode | `G43 H`, `G254`, X and Y, then Z, ..., `G255` | the work offset turns with the table; all rotary motion is complete before it, X/Y and Z in separate blocks (UMC supplement, p. 21). The offset's B value must be 0 |

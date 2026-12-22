@@ -57,7 +57,7 @@ def tool_table(numbers):
 _START = "camlib program starts here"
 
 
-def interpret(program, tools=(), start=None, *, ini=None, table=None):
+def interpret(program, tools=(), start=None, *, ini=None, table=None, before=""):
     """Canonical commands LinuxCNC's interpreter executes for `program`:
     a list of (name, [arguments as text]). Raises AssertionError with the
     interpreter's message if it rejects a block.
@@ -66,11 +66,12 @@ def interpret(program, tools=(), start=None, *, ini=None, table=None):
     the machine being where its `Machine` declares the tool is when it
     starts (a canned cycle, for one, takes its initial plane from there).
     With `start`, the interpreter is first moved there by one rapid that is
-    not part of the program; what that rapid emits is left out.
+    not part of the program; what that rapid emits is left out. `before`:
+    blocks that set the control up after it (the stored work offset).
     """
     if start is not None:
         x, y, z = start
-        program = f"G21 G90 G0 X{x:.6f} Y{y:.6f} Z{z:.6f}\n({_START})\n" + program
+        program = f"G21 G90 G0 X{x:.6f} Y{y:.6f} Z{z:.6f}\n{before}({_START})\n" + program
     with TemporaryDirectory(prefix="camlib-rs274-") as folder:
         folder = Path(folder)
         (folder / "program.ngc").write_text(program)
@@ -501,3 +502,82 @@ def compare_thermal(test, events, program, start, bounds, *, torch_tool, full_po
             tolerance = bounds[motion["id"]]
             planned.append(dict(curve=motion["curve"], kind=expected, tolerance=tolerance, where=where, state=state))
     return _match(test, planned, _interpreted(program, [torch_tool], start))
+
+
+def interpret_rotary(program, *, tool_length_mm, offset_mm, start, wrapped=()):
+    """Every straight move LinuxCNC's interpreter makes for a program with rotary words, where the machine's axes are: the
+    interpreter has the control's own data, the tool's length in its table and the part's place in the stored work
+    offset G54, and says which of them it applies (SET_G5X_OFFSET, USE_TOOL_LENGTH_OFFSET), so that program position +
+    work offset + tool length offset is the machine position a G53 word names (LinuxCNC G-code reference, "G53 Move in
+    Machine Coordinates").
+
+    `start`: the machine position the program starts from, its rotary axes at 0. `wrapped`: the letters of the rotary
+    axes with `[AXIS_L] WRAPPED_ROTARY = 1` in the configuration. Moves are dicts: `kind` (traverse or feed), `words`
+    (X Y Z as programmed, then A B C), `end` (the machine's X Y Z, then A B C), `seconds` of a feed move (its length
+    over the feed the interpreter set: in millimetres over X Y Z, and in degrees when only rotary axes move, as the
+    interpreter itself measures a G93 block), and the digital `outputs` that are on (M64/M65).
+    """
+    ini = "[TRAJ]\nSPINDLES = 1\nCOORDINATES = X Y Z A B C\nLINEAR_UNITS = mm\n"
+    ini += "".join(f"[AXIS_{letter}]\nWRAPPED_ROTARY = 1\n" for letter in wrapped)
+    x, y, z = offset_mm
+    commands = interpret(
+        program,
+        start=start,
+        ini=ini,
+        table=f"T1 P1 Z{tool_length_mm:.4f} D0\n",
+        before=f"G10 L2 P1 X{x:.6f} Y{y:.6f} Z{z:.6f}\n",
+    )
+    work, length, feed, outputs, moves = (0.0,) * 3, (0.0,) * 3, 0.0, set(), []
+    at = (*map(float, start), 0.0, 0.0, 0.0)
+    for name, args in commands:
+        if name == "SET_G5X_OFFSET":
+            work = tuple(float(a) for a in args[1:4])
+        elif name == "USE_TOOL_LENGTH_OFFSET":
+            length = tuple(float(a) for a in args[0].split())
+        elif name == "SET_FEED_RATE":
+            feed = float(args[0])
+        elif name == "SET_AUX_OUTPUT_BIT":
+            outputs.add(int(args[0]))
+        elif name == "CLEAR_AUX_OUTPUT_BIT":
+            outputs.discard(int(args[0]))
+        elif name == "ARC_FEED":
+            raise AssertionError("interpret_rotary reads straight moves: post without arcs")
+        elif name in ("STRAIGHT_TRAVERSE", "STRAIGHT_FEED"):
+            words = tuple(float(a) for a in args[:6])
+            end = (*(w + o + t for w, o, t in zip(words, work, length)), *words[3:])
+            if max(abs(a - b) for a, b in zip(at, end)) <= 2 * PRINTED_MM:
+                # A block that says where the axes already are.
+                continue
+            fed = name == "STRAIGHT_FEED"
+            run = math.dist(at[:3], end[:3])
+            size = run if run > 2 * PRINTED_MM else math.dist(at[3:], end[3:])
+            moves.append(
+                dict(
+                    kind="feed" if fed else "traverse",
+                    words=words,
+                    end=end,
+                    seconds=60 * size / feed if fed else None,
+                    outputs=frozenset(outputs),
+                )
+            )
+            at = end
+    return moves
+
+
+def compare_rotary(test, done, moves, letters):
+    """Assert that the interpreter's `moves` (`interpret_rotary`) are the blocks camlib's decoder read from the same
+    program: `done`, a `RotaryProgram`, whose blocks hold machine positions, rotary angles and times; `letters`, the
+    rotary joints' words in order. A coordinate the decoder does not know yet (before the first G53) is not compared."""
+    blocks = [b for setup in done.setups for b in setup["blocks"]]
+    test.assertEqual(len(moves), len(blocks))
+    for n, (block, move) in enumerate(zip(blocks, moves)):
+        where = f"block {n + 1} of the decoder: {block}"
+        test.assertEqual(move["kind"], "traverse" if block.rapid else "feed", where)
+        angles = {letter: angle for letter, angle in zip(letters, block.rotary_end)}
+        planned = (*block.end, *(angles.get(letter, 0.0) for letter in "ABC"))
+        for got, want in zip(move["end"], planned):
+            if want is not None:
+                test.assertAlmostEqual(got, want, delta=4 * PRINTED_MM, msg=where)
+        if not block.rapid:
+            # The feed is printed to four decimals, and so are the ends.
+            test.assertAlmostEqual(move["seconds"], block.seconds, delta=1e-3 * block.seconds + 1e-3, msg=where)

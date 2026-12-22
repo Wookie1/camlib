@@ -6,6 +6,7 @@ use camlib::{
     kinematics::{Joints, Kinematics, RotaryJoint, Side},
     machine::*,
     motion::*,
+    post::{AxisMove, Checked, Line},
     stream::StreamManifest,
     tool::{PreparedAssembly, ToolAssembly},
     verification::Status,
@@ -1100,4 +1101,199 @@ fn at_rotary_zero_a_rotary_machine_answers_as_the_plain_one() {
         });
         assert_eq!(plain, rotary);
     }
+}
+
+#[test]
+fn a_program_states_its_own_frame() {
+    // As above: a clamp on the part's -Y side stands beside the head at A 90.
+    // The posting machine's own frame is the part's; the program says it is
+    // written in the tilted setup.
+    let frame = on_its_side();
+    let clamp = body(
+        "clamp",
+        "fixture",
+        Mount::Workpiece,
+        cube([4., -69., -2.], [6., -61., 2.]),
+    );
+    let m = trunnion(FRAC_PI_2, vec![clamp]);
+    let begin = |own: serde_json::Value| {
+        let manifest: StreamManifest = serde_json::from_value(json!({
+            "version": 1, "run": {"id": "r", "revision": "1"},
+            "stock": {"version": 1, "units": "mm", "min_mm": [100, 100, 0],
+                "max_mm": [110, 110, 10], "cell_size_mm": 1, "max_cells": 1000},
+            "tools": [assembly()], "initial_position_mm": [0., 0., 35.],
+            "sweep": camlib::stock::SweepOptions::default()}))
+        .unwrap();
+        let definition = json!({"program_frame": own, "machine": {
+            "frame": WorkFrame::identity(), "work_to_machine": m.work_to_machine, "work_offset": 1,
+            "kinematics": m.kinematics, "tools": [{"tool": "t1", "length_register": 1}]}});
+        Session::new(m.clone(), manifest, &definition, &|| false)
+    };
+    let mut s = begin(json!(frame)).unwrap();
+    let rapid = line(
+        [0., 0., 35.],
+        [10., 0., 35.],
+        MoveKind::Rapid,
+        None,
+        AxisLaw::Fixed,
+    );
+    s.event(rapid, 1, &|| false).unwrap();
+    let r = s.finish(1, &|| false).unwrap();
+    assert_eq!(r.status, Status::Violation, "{r:?}");
+    assert_eq!(r.findings[0].bodies, ["clamp", "head"]);
+    // Without it the start would be somewhere else on the machine.
+    let error = begin(json!(null)).map(|_| ()).unwrap_err();
+    assert!(error.contains("initial machine axes"), "{error}");
+}
+
+/// One posted block and what it was read as.
+fn posted(
+    number: usize,
+    text: &str,
+    motion: Option<Motion>,
+    effects: Vec<Event>,
+    seconds: Option<f64>,
+    axis_move: Option<AxisMove>,
+) -> (Line, Checked) {
+    (
+        Line {
+            number,
+            event_index: Some(number),
+            operation: Some("move".into()),
+            motion_id: motion.as_ref().map(|m| m.id),
+            text: text.into(),
+            holds_axes: false,
+        },
+        Checked {
+            event_index: number,
+            line_interval: [number, number],
+            motion,
+            deviation_bound_mm: None,
+            control_effects: Some(effects),
+            cycle_event_index: None,
+            opens_cycle: false,
+            seconds,
+            axis_move,
+        },
+    )
+}
+
+#[test]
+fn a_fed_turn_with_the_tip_still_is_held_to_its_time() {
+    // The tip is on the table's own axis: A turns 90 degrees and nothing
+    // else moves. The joint takes 1 rad/s, so pi / 2 = 1.5708 s at least.
+    let mut m = trunnion(0., vec![]);
+    m.initial_axes_mm = [0., 0., 25.];
+    let found = |seconds: Option<f64>| {
+        let law = AxisLaw::Joints {
+            from_rad: [0.; 2],
+            to_rad: [FRAC_PI_2, 0.],
+        };
+        let Event::Motion { motion } = line([0.; 3], [0.; 3], MoveKind::Cut, Some(100.), law) else {
+            unreachable!()
+        };
+        let (block, check) = posted(1, "G1 A90 F40", Some(motion), vec![], seconds, None);
+        let mut s = session(&m, &WorkFrame::identity(), [0.; 3]).unwrap();
+        // The height-field stock of this run need not take the move.
+        let _ = s.chunk(&[block], &[check], &|| false);
+        let mut r = s.incomplete("read before the end".into());
+        r.findings.retain(|f| f.kind != "machine_check_incomplete");
+        r.findings
+    };
+    assert_eq!(found(Some(1.6)).len(), 0);
+    assert_eq!(found(Some(FRAC_PI_2)).len(), 0);
+    let fast = found(Some(1.5));
+    assert_eq!(fast.len(), 1, "{fast:?}");
+    assert_eq!((fast[0].kind.as_str(), fast[0].status), ("machine_rate", Status::Violation));
+    assert!(fast[0].detail.contains("90.000° in 1.500000 s"), "{}", fast[0].detail);
+    // No time, no proof.
+    let unknown = found(None);
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    assert_eq!((unknown[0].kind.as_str(), unknown[0].status), ("machine_rate", Status::Uncertain));
+    // A time that is none.
+    let (block, check) = posted(1, "G1 A90", None, vec![], Some(0.), None);
+    let mut s = session(&m, &WorkFrame::identity(), [0.; 3]).unwrap();
+    assert!(s.chunk(&[block], &[check], &|| false).unwrap_err().contains("positive"));
+}
+
+#[test]
+fn the_first_turn_is_checked_before_there_is_a_tool() {
+    // The clamp of the index move above, which swings up beside the head at
+    // Z60 and passes 81 under it from Z150.
+    let clamp = body(
+        "clamp",
+        "fixture",
+        Mount::Workpiece,
+        cube([-1., -69., -2.], [1., -61., 2.]),
+    );
+    let mut m = trunnion(0., vec![clamp]);
+    m.initial_tool = None;
+    let frame = on_its_side();
+    let start = [0., 0., 125.];
+    let go = |linear_mm, rotary_rad| {
+        Some(AxisMove {
+            linear_mm,
+            rotary_rad,
+            independent: false,
+        })
+    };
+    let up = || posted(1, "G53 G0 Z150", None, vec![], None, go([None, None, Some(150.)], [None; 2]));
+    let turn = |n: usize| {
+        let to = go([Some(0.), Some(0.), None], [Some(FRAC_PI_2), None]);
+        posted(n, "G0 A90", None, vec![], None, to)
+    };
+    // Turned where it stands, the clamp meets the head.
+    let mut s = session(&m, &frame, start).unwrap();
+    let (block, check) = turn(1);
+    s.chunk(&[block], &[check], &|| false).unwrap();
+    let r = s.finish(0, &|| false).unwrap();
+    assert_eq!(r.status, Status::Violation, "{r:?}");
+    assert_eq!(r.findings[0].bodies, ["clamp", "head"]);
+
+    // Up first: clear, and the machine then stands where the tool change and
+    // the first move of the tilted setup start.
+    let change = Event::ToolChange {
+        tool: "t1".into(),
+        number: 1,
+        length_register: 1,
+        position_after_mm: start,
+    };
+    let Event::Motion { motion } = line(
+        start,
+        [10., 0., 125.],
+        MoveKind::Rapid,
+        None,
+        AxisLaw::Fixed,
+    ) else {
+        unreachable!()
+    };
+    let (lines, checked): (Vec<_>, Vec<_>) = [
+        up(),
+        turn(2),
+        posted(3, "M6", None, vec![change], None, None),
+        posted(4, "G0 X10", Some(motion), vec![], None, None),
+    ]
+    .into_iter()
+    .unzip();
+    let mut s = session(&m, &frame, start).unwrap();
+    s.chunk(&lines, &checked, &|| false).unwrap();
+    let r = s.finish(1, &|| false).unwrap();
+    assert_eq!(r.status, Status::Clear, "{r:?}");
+    assert_eq!((r.complete, r.tool_changes), (true, 1));
+
+    // Past the joint's travel, and past the Z axis's.
+    m.kinematics.as_mut().unwrap().joints[0].travel_rad = Some([-1., 1.]);
+    let mut s = session(&m, &frame, start).unwrap();
+    let (lines, checked): (Vec<_>, Vec<_>) = [
+        up(),
+        turn(2),
+        posted(3, "G53 G0 Z250", None, vec![], None, go([None, None, Some(250.)], [None; 2])),
+    ]
+    .into_iter()
+    .unzip();
+    s.chunk(&lines, &checked, &|| false).unwrap();
+    let r = s.finish(0, &|| false).unwrap();
+    let beyond: Vec<_> = r.findings.iter().map(|f| f.bodies[0].as_str()).collect();
+    assert_eq!(beyond, ["axis_a", "axis_z"], "{r:?}");
+    assert!(r.findings.iter().all(|f| f.kind == "machine_travel"));
 }

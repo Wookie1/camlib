@@ -4,6 +4,9 @@ docs/linuxcnc-rotary-post.md.
 The post and decoder are camlib's own (``camlib.multiaxis_post.RotaryGCodePost``); this file declares the machine. What
 the words mean was read in LinuxCNC's source and documentation at commit 401819e, as quoted in
 docs/multi-axis-controllers.md, section 4. No controller connection or machine qualification.
+
+The interpreter has no M10 or M11 (src/emc/rs274ngc/interp_array.cc, _ems): a rotary axis's brake is a digital output,
+``RotaryJoint(clamp_codes=('M64 P0', 'M65 P0'))``, or an M code the configuration defines or remaps.
 """
 
 from camlib.multiaxis_post import RotaryGCodeDecoder, RotaryGCodePost, post_setups

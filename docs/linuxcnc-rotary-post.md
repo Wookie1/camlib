@@ -13,6 +13,7 @@ machine, its setups and their modes are declared is in
 | Topic | Choice |
 | --- | --- |
 | Before a turn | `G53 G0 Z`, `G53 G0 X Y`, then `G0 A... C...`. `G53` words are the machine's own position, whatever length offset is active |
+| Brakes | the blocks of `RotaryJoint.clamp_codes`. LinuxCNC's interpreter has no `M10` or `M11`: a brake is a digital output (`"M64 P0"` engages, `"M65 P0"` releases), or a remapped or user-defined M code of the configuration |
 | Setup held at an angle | `G43 H` and the setup in the work offset's coordinates; with an upright spindle arcs and drilling cycles stay whole |
 | Rotary words | the angle as it stands, or, on an axis with `WRAPPED_ROTARY = 1`, within a turn, its sign the way it goes |
 | Rapids | one straight line of X Y Z and A B C, so `G0` is used for traverses |
@@ -35,5 +36,9 @@ the declared gauge lengths.
 - `tool_length_wired=True`: `motion.tooloffset.z` drives the kinematics' tool
   offset pin. Unwired, its tool has length 0.
 
-The rotary programs are not yet run in LinuxCNC's own interpreter as the
-three-axis ones are; the decoder is camlib's reading of its source.
+The rotary programs are run in LinuxCNC's own interpreter in CI as the
+three-axis ones are ([what that shows](posts.md#checked-in-linuxcncs-own-interpreter)):
+explicit positions with their `G53` retracts, work and length offsets, wrapped
+and unwrapped rotary words, `G93` times and the brakes' outputs. The interpreter
+runs no kinematics module, so of a tool centre point pass it shows the words and
+their times, not the module's motion. No machine has run them.

@@ -31,8 +31,9 @@ class RotaryJoint:
     """One rotary joint. ``side`` is ``"work"`` (it carries the workpiece) or ``"head"`` (it carries the tool);
     ``axis`` the unit direction a positive value turns its body about by the right-hand rule, ``point_mm`` a point on
     its axis, both in machine coordinates with every rotary joint at zero. ``travel_deg`` its limits, or
-    ``wraps=True`` when it turns without end. ``clamp_codes`` are the M codes that engage and release its brake,
-    where the program works it. No value has a default that stands in for the machine's."""
+    ``wraps=True`` when it turns without end. ``clamp_codes`` are the codes that engage and release its brake, where the
+    program works it, each a block of its own (``("M10", "M11")``, or ``("M64 P0", "M65 P0")`` for a digital output). No
+    value has a default that stands in for the machine's."""
 
     word: str
     side: str

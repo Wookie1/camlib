@@ -4126,20 +4126,24 @@ clear. That move is part of the setup it leaves: up to the index position, acros
 across and down to the next setup's start. The tool, its holder included, is checked against the stock all the way round,
 and with `crash_model` (the machine's bodies, with the same kinematics) every body against every other, the two that may
 touch named. One joint turns at a time where that is needed to pass, and where the machine's rapids are not declared to
-run on a line. The brake moves are typed events (`camlib.motion.RotaryClamp`).
+run on a line. The brakes are typed events (`camlib.motion.RotaryClamp`).
 
 The checks of a setup are those of any setup, in its own coordinates: a scene's fixtures are where they stand in that
-setup. The machine's own bodies are proven for the index move here, and for the cutting moves by the posted program's
-check against `Machine.crash_model`.
+setup. The machine's own bodies are proven for the index move here, and for every move of the posted program, index moves
+included, by its check against `Machine.crash_model`.
 
 ### Programs
 
 `job.post_nc(setup_id, machine=...)` writes one setup's program. Where the machine turns, `Machine.kinematics` must be the
 ones the setups were planned for. `job.post_program(machine=..., path=..., accept=...)` writes one program for the whole
-job, with the index moves between; it is read back, and what was read is run on the one stock with every setup's checks
-and the comparison with the finished part before the file is released. The machine's bodies are checked by `post_nc`, not
-for the joined program, so it always needs `accept={"unchecked_machine"}`. `job.programs()` gives the planned programs and
-their joint values to a post of your own.
+job, with the index moves and the brakes between; it is read back, and what was read is run on the one stock with every
+setup's checks and the comparison with the finished part, and against the machine's bodies (`Machine.crash_model`) from
+the first block to the last, before the file is released. Without a crash model it needs `accept={"unchecked_machine"}`,
+as `post_nc` does. A tool that stays in the spindle from one setup to the next is not changed again. The program has to
+know where the rotary joints stand as it starts: `Machine.rotary_setup=RotarySetup(start_rotary_deg=...)`, the crash
+model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too, where it then turns them.
+`job.programs()` gives the planned programs to a post of your own, each with a `RotarySetup`: its joint values, its index
+position and the planned way to it (`index_moves`).
 
 Not supported: lathe setups, declared blanks (`InitialStock`) and the regeneration cache on a shared stock.
 

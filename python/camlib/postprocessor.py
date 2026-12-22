@@ -5329,6 +5329,7 @@ class PostEngine:
                     SurfaceSpeed,
                     FeedPerRev,
                     Probe,
+                    RotaryClamp,
                 ),
             )
             else _typed(d)

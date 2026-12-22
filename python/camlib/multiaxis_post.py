@@ -2439,11 +2439,28 @@ class RotaryPostEngine(PostEngine):
             self._pending = None
         self._accept(source, interval, lines, read)
 
+    def _spindle_upright(self):
+        """Whether the spindle is along machine Z, and so the Z word alone runs the tool along itself."""
+        d = self.decoder
+        words_are_joints = self.mode == 'joints' or self.mode == 'plane' and d.table_plane
+        head = [a for j, a in zip(self.kin.joints, d.rot) if j.side == 'head']
+        return words_are_joints and not any(head) and math.dist(_unit(self.kin.tool_axis), (0, 0, 1)) <= _SAME
+
+    def _along_tool(self, source, words):
+        """The words of a move along the setup's Z where the rotary words put the tool a little off it: the hole runs
+        along the tool, by the Z word alone, and the way out is the way in. The rest is within the tolerance."""
+        c, here = source.curve, self.decoder.position
+        if isinstance(c, Arc) or tuple(c.start[:2]) != tuple(c.end[:2]) or not self._spindle_upright():
+            return words
+        unit = 25.4 if self.machine.output_units == 'inch' else 1
+        aside = math.hypot(words[0] - here[0], words[1] - here[1]) + 0.5 * unit * 10**-self.machine.decimals
+        return (here[0], here[1], words[2]) if aside <= self.machine.tolerance_mm / 2 else words
+
     def _straight(self, source, tip, interval):
-        """A straight move written word by word: a tool centre point block with the axis still, or the joints of a
-        tilted head."""
+        """A straight move written word by word: a tool centre point block with the axis still, the joints of a tilted
+        head, or a setup whose angles the rotary words round."""
         d, post = self.decoder, self.post
-        words = self._words_for(tip)
+        words = self._along_tool(source, self._words_for(tip))
         rapid = source.feed_mm_min is None
         if rapid and not self._rapid_runs_straight():
             rapid, source = False, replace(source, feed_mm_min=self._clear_feed())

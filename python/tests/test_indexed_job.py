@@ -281,6 +281,8 @@ class IndexedJob(unittest.TestCase):
             tools,
             rotary.kinematics,
             post.rotary_words(decimals=3, axis_tolerance_deg=0.01, wrapped=(False,), inverse_time_decimals=3),
+            # The table stands at the first setup's angle as the program starts.
+            rotary_setup=camlib.RotarySetup(start_rotary_deg=(0,)),
             **settings,
         )
         with TemporaryDirectory() as directory:

@@ -472,7 +472,9 @@ impl Session {
                     })
                 });
             out.extend(found.map(|f| self.travel_draft(&f)));
-            out.extend(self.rotary_travel(&[c.rotary, turned]));
+            if turned != c.rotary {
+                out.extend(self.rotary_travel(&[c.rotary, turned]));
+            }
         }
         let gauge = match &self.active {
             Some(t) => gauge_error(self.calibration(t)?),
