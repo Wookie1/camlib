@@ -316,10 +316,7 @@ pub(super) fn cut(
             .max_by(|a, b| {
                 let long = |l: &Leg| {
                     (l.span[1] - l.span[0])
-                        * metallic::hypot(
-                            l.to.x - l.from.x,
-                            w.middle * (l.to.turn - l.from.turn),
-                        )
+                        * metallic::hypot(l.to.x - l.from.x, w.middle * (l.to.turn - l.from.turn))
                 };
                 // The first of equals.
                 long(a.1).total_cmp(&long(b.1)).then(b.0.cmp(&a.0))
@@ -410,10 +407,7 @@ fn side_of(ring: &[Stroke], edges: &[Stroke], gap: f64) -> f64 {
             .filter_map(|s| {
                 let (along, _) = direction(s.a, s.b)?;
                 let m = crate::profiles::stroke_point(s, 0.5);
-                let q = [
-                    m[0] - side * gap * along[1],
-                    m[1] + side * gap * along[0],
-                ];
+                let q = [m[0] - side * gap * along[1], m[1] + side * gap * along[0]];
                 edges
                     .iter()
                     .map(|e| crate::profiles::stroke_nearest(e, q, 0.).0)

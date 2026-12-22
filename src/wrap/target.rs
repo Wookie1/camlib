@@ -119,12 +119,7 @@ fn region(name: &str, rings: Vec<Vec<Point>>) -> PlanarRegion {
 fn rectangle(x: [f64; 2], y: [f64; 2]) -> PlanarRegion {
     region(
         "strip",
-        vec![vec![
-            [x[0], y[0]],
-            [x[1], y[0]],
-            [x[1], y[1]],
-            [x[0], y[1]],
-        ]],
+        vec![vec![[x[0], y[0]], [x[1], y[0]], [x[1], y[1]], [x[0], y[1]]]],
     )
 }
 /// The rings of a region, arcs as chords.
@@ -195,7 +190,10 @@ impl<'a> Cut<'a> {
         };
         let shape = &cutter.definition().shape;
         if shape.undercuts() || shape.indexable().is_some() || matches!(shape, CutterShape::Beam) {
-            return refuse(&op.id, "a target needs a milling cutter that does not narrow toward the spindle".into());
+            return refuse(
+                &op.id,
+                "a target needs a milling cutter that does not narrow toward the spindle".into(),
+            );
         }
         let skin = op.radius_mm + op.work.top(op.stock_radius_mm - op.radius_mm);
         let tip = op.radius_mm + floor;
@@ -211,7 +209,10 @@ impl<'a> Cut<'a> {
             super::HeldAt::Floor => tip,
         };
         if open >= held {
-            return refuse(&op.id, "the cutter is wider than the part where the outline is held".into());
+            return refuse(
+                &op.id,
+                "the cutter is wider than the part where the outline is held".into(),
+            );
         }
         // The plane of 7.2 for that width: y is `plane` times the angle.
         let [plane, slant] = super::planning_radius(open.max(1e-6), held);
@@ -274,10 +275,12 @@ impl<'a> Cut<'a> {
                 // A plate round the paths less what the cutter sweeps along
                 // them; and the plate less that is the opening.
                 let far = |k: usize| {
-                    centres.iter().flatten().fold(
-                        [f64::INFINITY, f64::NEG_INFINITY],
-                        |[a, b], p| [a.min(p[k]), b.max(p[k])],
-                    )
+                    centres
+                        .iter()
+                        .flatten()
+                        .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], p| {
+                            [a.min(p[k]), b.max(p[k])]
+                        })
                 };
                 let grown = |[a, b]: [f64; 2]| [a - 2. * open - 1., b + 2. * open + 1.];
                 let plate = rectangle(grown(far(0)), grown(far(1)))
@@ -285,7 +288,9 @@ impl<'a> Cut<'a> {
                     .map_err(named)?;
                 let chains: Vec<(Vec<Point>, f64)> =
                     centres.iter().map(|c| (c.clone(), open)).collect();
-                let left = plate.subtract_chain_sweeps(&chains, cancel).map_err(named)?;
+                let left = plate
+                    .subtract_chain_sweeps(&chains, cancel)
+                    .map_err(named)?;
                 plate
                     .boolean_prepared(left.region(), Boolean::Difference)
                     .map_err(named)?
@@ -476,7 +481,11 @@ impl<'a> Cut<'a> {
                 // A cutter shallower than its own profile has no flank in
                 // the work: its opening is where its profile meets the skin.
                 if r >= self.skin || base >= self.skin {
-                    let skin = if base >= self.skin { [0.; 2] } else { off(base) };
+                    let skin = if base >= self.skin {
+                        [0.; 2]
+                    } else {
+                        off(base)
+                    };
                     return (d, skin, skin, self.skin, true);
                 }
                 (d, off(top), off(base), r, true)
@@ -496,10 +505,7 @@ impl<'a> Cut<'a> {
                 return [p[0] + (s1[0] + s2[0]) / 2., p[1] + (s1[1] + s2[1]) / 2.];
             }
             // z on both lines: n1 z = n1 s1, n2 z = n2 s2, n = (d.y, -d.x).
-            let (c1, c2) = (
-                d1[1] * s1[0] - d1[0] * s1[1],
-                d2[1] * s2[0] - d2[0] * s2[1],
-            );
+            let (c1, c2) = (d1[1] * s1[0] - d1[0] * s1[1], d2[1] * s2[0] - d2[0] * s2[1]);
             let det = -d1[1] * d2[0] + d1[0] * d2[1];
             [
                 p[0] + (-c1 * d2[0] + c2 * d1[0]) / det,
@@ -665,10 +671,7 @@ impl<'a> Mesh<'a> {
         }
         // The floor bends over about the cutter's radius.
         let across = ((reach[1] - reach[0]) / (cut.radius / 4.)).ceil().max(1.) as usize;
-        xs.extend(
-            (1..across)
-                .map(|k| reach[0] + (reach[1] - reach[0]) * k as f64 / across as f64),
-        );
+        xs.extend((1..across).map(|k| reach[0] + (reach[1] - reach[0]) * k as f64 / across as f64));
         xs.sort_by(f64::total_cmp);
         xs.dedup();
         let mut turns: Vec<Vec<f64>> = vec![vec![]; xs.len()];
@@ -778,11 +781,8 @@ impl<'a> Mesh<'a> {
             u[0] * v[1] - u[1] * v[0],
         ];
         let facing = n[0] * out[0] + n[1] * out[1] + n[2] * out[2];
-        self.triangles.push(if facing >= 0. {
-            [a, b, c]
-        } else {
-            [a, c, b]
-        });
+        self.triangles
+            .push(if facing >= 0. { [a, b, c] } else { [a, c, b] });
     }
     /// The number of an angle on a line.
     fn number(&self, line: usize, turn: f64) -> usize {
@@ -938,9 +938,7 @@ impl<'a> Mesh<'a> {
     }
     /// The part of an end face between the axis and two corners on its rim.
     fn end_face(&mut self, line: usize, a: Vec3, b: Vec3) {
-        let centre = self
-            .axis
-            .tip(&Station::on_centre(self.xs[line], 0., 0.));
+        let centre = self.axis.tip(&Station::on_centre(self.xs[line], 0., 0.));
         let e = self.axis.direction();
         self.face([centre, a, b], if line == 0 { e.map(|v| -v) } else { e });
     }
@@ -1008,8 +1006,8 @@ impl<'a> Mesh<'a> {
             let (mut i, mut j) = (0, 0);
             while i + 1 < skin.len() || j + 1 < foot.len() {
                 let (a, b) = self.rung(&skin[i], &foot[j]);
-                let on_skin = j + 1 == foot.len()
-                    || (i + 1 < skin.len() && skin[i + 1].0 <= foot[j + 1].0);
+                let on_skin =
+                    j + 1 == foot.len() || (i + 1 < skin.len() && skin[i + 1].0 <= foot[j + 1].0);
                 let c = if on_skin {
                     i += 1;
                     self.rung(&skin[i], &foot[j]).0
@@ -1025,7 +1023,13 @@ impl<'a> Mesh<'a> {
                 self.face([a, b, c], out);
             }
         }
-        if self.triangles.iter().flatten().flatten().any(|v| !v.is_finite()) {
+        if self
+            .triangles
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|v| !v.is_finite())
+        {
             return refuse(&op.id, "the target's walls could not be built".into());
         }
         Ok(())

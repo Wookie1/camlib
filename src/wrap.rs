@@ -499,7 +499,9 @@ impl WrapPlan {
             ),
             (
                 op.limits.as_ref().is_none_or(Limits::is_empty),
-                format!("{NO_LIMITS}; limits drawn in the unwrapped plane belong to the work itself"),
+                format!(
+                    "{NO_LIMITS}; limits drawn in the unwrapped plane belong to the work itself"
+                ),
             ),
             (
                 numbers.iter().all(|v| v.is_finite() && v.abs() <= 1e6),
@@ -515,7 +517,10 @@ impl WrapPlan {
             ),
             (
                 (1e-4..=0.1).contains(&op.tolerance_mm),
-                format!("tolerance_mm {} must be within 0.0001..0.1", op.tolerance_mm),
+                format!(
+                    "tolerance_mm {} must be within 0.0001..0.1",
+                    op.tolerance_mm
+                ),
             ),
             (
                 clear > op.stock_radius_mm,
@@ -565,9 +570,18 @@ impl WrapPlan {
         let (plane, slant, held) = Self::plane(&op, cutter)?;
         let slack = Self::share(&op);
         let extent = {
-            let mut e = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            let mut e = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
             for s in op.work.strokes().map_err(|e| format!("wrap {id}: {e}"))? {
-                let b = s.curve(0.).prepare(0.01).map_err(|e| format!("wrap {id}: {e}"))?.bounds();
+                let b = s
+                    .curve(0.)
+                    .prepare(0.01)
+                    .map_err(|e| format!("wrap {id}: {e}"))?
+                    .bounds();
                 e = [
                     e[0].min(b.min[0]),
                     e[1].min(b.min[1]),
@@ -582,10 +596,7 @@ impl WrapPlan {
         };
         let scale = plane / op.radius_mm;
         let flat = op.work.scaled(scale, slack, slack)?;
-        let axis = op
-            .axis
-            .prepare()
-            .map_err(|e| format!("wrap {id}: {e}"))?;
+        let axis = op.axis.prepare().map_err(|e| format!("wrap {id}: {e}"))?;
         let writer = Writer::new(
             axis.clone(),
             &op.id,
@@ -626,12 +637,7 @@ impl WrapPlan {
             initial,
             plane,
             chord: slack,
-            extent: [
-                extent[0],
-                extent[1] * scale,
-                extent[2],
-                extent[3] * scale,
-            ],
+            extent: [extent[0], extent[1] * scale, extent[2], extent[3] * scale],
             solid: None,
             inner: None,
             stage: Stage::Start,
@@ -719,9 +725,7 @@ impl WrapPlan {
                     // nearer the axis than the cutter's radius.
                     HeldAt::Surface if floor > radius => floor,
                     HeldAt::Surface => metallic::hypot(floor, radius),
-                    HeldAt::Floor => {
-                        op.radius_mm + op.work.top(op.stock_radius_mm - op.radius_mm)
-                    }
+                    HeldAt::Floor => op.radius_mm + op.work.top(op.stock_radius_mm - op.radius_mm),
                 };
                 let off = wall_deviation(radius, held, other);
                 if let Some(most) = tolerance_mm
@@ -732,7 +736,11 @@ impl WrapPlan {
                         format!(
                             "a cutter on centre leaves walls parallel to itself: held at radius {held:.4} mm they are {:.4} mm {} the radial plane at radius {other:.4} mm, above the {most} mm allowed; use a smaller cutter, or walls=\"radial\" to finish them with the cutter off centre",
                             off.abs(),
-                            if off > 0. { "into the material beyond" } else { "short of" }
+                            if off > 0. {
+                                "into the material beyond"
+                            } else {
+                                "short of"
+                            }
                         ),
                     );
                 }
@@ -779,7 +787,10 @@ impl WrapPlan {
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         if self.stage != Stage::Start {
-            return refuse(&self.op.id, "the stock is read before the first move".into());
+            return refuse(
+                &self.op.id,
+                "the stock is read before the first move".into(),
+            );
         }
         let read = RadialStock::read(stock, &self.axis.placed(frame), cancel)?;
         let clear = self.op.radius_mm + self.op.work.common().clearance_z;
@@ -882,24 +893,27 @@ impl WrapPlan {
             cancel,
         )?);
         if !plan.take_events().is_empty() {
-            return refuse(&self.op.id, "the work has controller events of its own, which a wrapped plan cannot place".into());
+            return refuse(
+                &self.op.id,
+                "the work has controller events of its own, which a wrapped plan cannot place"
+                    .into(),
+            );
         }
         self.report.work = serde_json::to_value(plan.report()).map_err(|e| e.to_string())?;
         self.inner = Some(Inner {
             plan,
             stock,
-            guard: LinkGuard::new(
-                self.flat.limits(),
-                &self.assembly,
-                self.chord.min(0.01),
-            )?,
+            guard: LinkGuard::new(self.flat.limits(), &self.assembly, self.chord.min(0.01))?,
         });
         Ok(())
     }
     /// The next move of the planar plan, committed to the unrolled stock and
     /// written round the axis. False when there is none left.
     fn work(&mut self, cancel: &impl CancelSignal) -> Result<bool, String> {
-        let inner = self.inner.as_mut().ok_or("the wrapped work is not planned")?;
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or("the wrapped work is not planned")?;
         let Some(m) = inner.plan.next_motion_with_stock(&inner.stock, cancel)? else {
             inner.plan.finish_report(cancel)?;
             self.report.work =
@@ -918,7 +932,11 @@ impl WrapPlan {
             .preview_sweep(&self.tool, &m, 1., options, cancel)?;
         inner.stock.apply_delta(&delta)?;
         if !inner.plan.take_events().is_empty() {
-            return refuse(&self.op.id, "the work has controller events of its own, which a wrapped plan cannot place".into());
+            return refuse(
+                &self.op.id,
+                "the work has controller events of its own, which a wrapped plan cannot place"
+                    .into(),
+            );
         }
         let spec = inner.stock.spec();
         let (top, round) = (spec.max_mm[2], [spec.min_mm[1], spec.max_mm[1]]);

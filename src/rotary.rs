@@ -251,7 +251,9 @@ impl Writer {
             return Err("motion ID budget exhausted".into());
         }
         if initial.iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
-            return Err(format!("operation {operation}: start position must be finite"));
+            return Err(format!(
+                "operation {operation}: start position must be finite"
+            ));
         }
         let at = axis
             .upright(initial)
@@ -339,10 +341,7 @@ impl Writer {
     fn take(&mut self, moves: Vec<Motion>, to: &Station) -> Result<(), String> {
         if let Some(last) = moves.last() {
             self.position = last.curve.end();
-            self.next_id = last
-                .id
-                .checked_add(1)
-                .ok_or("motion ID budget exhausted")?;
+            self.next_id = last.id.checked_add(1).ok_or("motion ID budget exhausted")?;
             self.at = *to;
         }
         self.out.extend(moves);
@@ -524,11 +523,7 @@ pub(crate) fn covered_from(cutter: &PreparedCutter, tip: f64, x: f64, turn: f64)
     }
     let over = |r: f64| {
         let across = metallic::hypot(x, r * sin).min(radius);
-        r * cos
-            - tip
-            - cutter
-                .tip_height_at_radius(across)
-                .unwrap_or(f64::INFINITY)
+        r * cos - tip - cutter.tip_height_at_radius(across).unwrap_or(f64::INFINITY)
     };
     if over(low) >= 0. {
         return Some(low);
@@ -662,9 +657,7 @@ impl RadialStock {
                     // The distance from a line is convex: greatest at a
                     // corner.
                     let far = (0..8)
-                        .map(|c| {
-                            axis.locate([xs[c & 1], ys[(c >> 1) & 1], zs[(c >> 2) & 1]])[2]
-                        })
+                        .map(|c| axis.locate([xs[c & 1], ys[(c >> 1) & 1], zs[(c >> 2) & 1]])[2])
                         .fold(0., f64::max);
                     let spread = if r > wide {
                         metallic::asin(wide / r)
@@ -1139,9 +1132,9 @@ impl Shape {
     /// The radial drop of 7.5 (never below the floor).
     fn height(&self, [x, turn]: [f64; 2]) -> Result<f64, String> {
         let base = self.axis.tip(&Station::on_centre(x, turn, 0.));
-        let hit = self
-            .surface
-            .drop(self.tool.cutter(), base, self.axis.outward(turn), self.keep)?;
+        let hit =
+            self.surface
+                .drop(self.tool.cutter(), base, self.axis.outward(turn), self.keep)?;
         Ok(hit.map_or(self.floor, |c| c.lift_mm.max(self.floor)))
     }
     /// No longer than the pass is on the stock.
@@ -1696,7 +1689,8 @@ impl RotaryFinishPlan {
                 let [from, to] = self.passes[self.next];
                 if self.next == 0 {
                     over(&mut self.writer, from, self.op.clearance_radius_mm)?;
-                    self.writer.radial(self.feed_radius, MoveKind::Rapid, None)?;
+                    self.writer
+                        .radial(self.feed_radius, MoveKind::Rapid, None)?;
                     let r = self.shape.height(from)?;
                     self.writer
                         .radial(r, MoveKind::Plunge, Some(self.op.plunge_mm_min))?;
@@ -1734,11 +1728,7 @@ pub(crate) fn clears(id: &str, rapid: f64, reach: f64, what: &str) -> Result<(),
 }
 /// Rapid to above a place: onto the centre at the tool's present height, then
 /// along and round, then down to the clearance.
-pub(crate) fn over(
-    writer: &mut Writer,
-    [x, turn]: [f64; 2],
-    clearance: f64,
-) -> Result<(), String> {
+pub(crate) fn over(writer: &mut Writer, [x, turn]: [f64; 2], clearance: f64) -> Result<(), String> {
     let r = writer.at.r.max(clearance);
     if writer.at.r < r {
         writer.radial(r, MoveKind::Rapid, None)?;
@@ -2258,7 +2248,8 @@ impl RotaryRoughPlan {
                     }
                     let first = self.rows[0].from;
                     over(&mut self.writer, first, self.op.clearance_radius_mm)?;
-                    self.writer.radial(self.feed_radius, MoveKind::Rapid, None)?;
+                    self.writer
+                        .radial(self.feed_radius, MoveKind::Rapid, None)?;
                     self.stage = Stage::Rows;
                     self.next = self.rows.len();
                 }
