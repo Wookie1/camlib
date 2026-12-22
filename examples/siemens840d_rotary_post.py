@@ -273,8 +273,8 @@ class Siemens840DRotaryPost(RotaryPost, GCodePost):
         kin = self.machine.kinematics
         i = self.letters.index(self.rw.option('swivel_reference'))
         axis = _components(_part_axes(kin), e.columns[2])
-        others = [s.rotary_deg[i] for s in kin.reach(tuple(_unit(axis)), e.rotary_deg)]
-        return 1 if any(v < e.rotary_deg[i] - 1e-6 for v in others) else -1
+        now, others = _reference_values(kin, i, axis, e.rotary_deg)
+        return 1 if any(v < now - 1e-6 for v in others) else -1
 
     def on_law(self, law):
         # Both words every time: the pair says the same with MD21104 set
@@ -293,6 +293,16 @@ class Siemens840DRotaryPost(RotaryPost, GCodePost):
         self.cylinder = None
         self.emit('TRAFOOF')
         self._offset()
+
+
+def _reference_values(kin, i, axis, rotary_deg):
+    """The reference axis's present value and those of the pairs of angles that point the tool along ``axis``, a
+    modulo axis within one turn."""
+
+    def shown(v):
+        return round(v, 9) % 360 if kin.joints[i].wraps else v
+
+    return shown(rotary_deg[i]), [shown(s.rotary_deg[i]) for s in kin.reach(tuple(_unit(axis)), tuple(rotary_deg))]
 
 
 def _part_axes(kin):
@@ -471,8 +481,8 @@ class Siemens840DRotaryDecoder(RotaryDecoder, NativeGCodeDecoder):
         direction, step, display = rest[9:12]
         if (retract, state, order, step, display) != (0, 0, _MODE_XYZ, 0, 1) or any(after):
             raise ValueError(
-                'CYCLE800 is read here as a new swivel without retraction, axis by axis X Y Z (_MODE 57), turning about '
-                'the reference point before rotation'
+                'CYCLE800 is read here as a new swivel without retraction, axis by axis X Y Z (_MODE 57), turning '
+                'about the reference point before rotation'
             )
         if direction not in (-1, 1):
             raise ValueError('CYCLE800 _DIR is -1 or 1')
@@ -493,12 +503,12 @@ class Siemens840DRotaryDecoder(RotaryDecoder, NativeGCodeDecoder):
         # higher value of its reference axis; that must be where the axes
         # stand.
         i = self.letters.index(self.rw.option('swivel_reference'))
-        found = [s.rotary_deg[i] for s in self.kin.reach(tuple(_unit(normal)), tuple(self.rot))]
+        now, found = _reference_values(self.kin, i, normal, tuple(self.rot))
         wanted = min(found) if direction == -1 else max(found)
-        if abs(wanted - self.rot[i]) > self.rw.axis_tolerance_deg:
+        if abs(wanted - now) > self.rw.axis_tolerance_deg:
             raise ValueError(
                 f'CYCLE800 with _DIR {direction:g} takes {self.letters[i]} {wanted:g}, and the axis stands at '
-                f'{self.rot[i]:g}: it would turn there'
+                f'{now:g}: it would turn there'
             )
         self.plane_frame = (tuple(v * self.units for v in origin), columns)
         self.enter_mode('plane', comp='tool', keep_offset=True)

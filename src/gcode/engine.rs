@@ -5,6 +5,7 @@
 use super::decode::{Context, Decoder};
 use super::machine::Machine;
 use super::post::{DefaultPost, Hook};
+use super::rotary::Indexed;
 use crate::motion::{Curve, Event, Program};
 use crate::post_intent::{IntentChecker, Output, Settings};
 use crate::stock::CancelSignal;
@@ -37,6 +38,10 @@ pub struct Engine {
     pub arc_output: ArcOutput,
     /// The posting definition recorded with the run (machine, post, decoder).
     pub definition: serde_json::Value,
+    /// The setup held at its angles on a machine with rotary axes: the post
+    /// and the decoder then work in the program's words, everything else in
+    /// the setup's coordinates.
+    indexed: Option<Indexed>,
     finished: bool,
 }
 
@@ -140,7 +145,9 @@ impl Engine {
                     .into(),
             );
         }
-        if header.frame != m.frame {
+        // One machine posts setups at any angle when it has rotary axes to
+        // turn them to.
+        if m.kinematics.is_none() && header.frame != m.frame {
             return Err("program and machine work frame differ".into());
         }
         if header.tools.iter().any(|t| {
@@ -156,7 +163,9 @@ impl Engine {
             .filter(|t| t.cutter.shape == crate::tool::CutterShape::Beam)
             .map(|t| t.id.clone())
             .collect();
-        let mut post = DefaultPost::new(machine.clone());
+        let indexed = Indexed::new(header, m)?;
+        let bare = Indexed::bare(m);
+        let mut post = DefaultPost::new(bare.clone());
         // Cutter radii (a probe's stylus ball): probing cycles are laid out
         // from them, and the decoder reads them back with them.
         post.radii = header
@@ -164,11 +173,13 @@ impl Engine {
             .iter()
             .map(|t| (t.id.clone(), t.cutter.diameter_mm / 2.))
             .collect();
-        let mut decoder = Decoder::new(m, header.initial_position_mm, beams)?;
+        let start = header.initial_position_mm;
+        let start = indexed.as_ref().map_or(start, |i| i.point_to_words(start));
+        let mut decoder = Decoder::new(&bare, start, beams)?;
         decoder.set_probing_tools(&header.tools);
         post.geometry_tolerance_mm = header.tolerance_mm;
         post.setup_tolerance_mm = setup_tolerance_mm;
-        let lines = post.call(
+        let mut lines = post.call(
             Hook::Begin {
                 tolerance_mm: header.tolerance_mm,
             },
@@ -194,22 +205,39 @@ impl Engine {
             traverse_feed_mm_min: m.traverse_feed_mm_min,
             max_normal_accel_mm_s2: m.max_normal_accel_mm_s2,
             max_axis_feed_mm_min: m.max_axis_feed_mm_min,
-            work_to_machine: m.work_to_machine.clone(),
+            work_to_machine: indexed
+                .as_ref()
+                .map_or_else(|| m.work_to_machine.clone(), |i| i.place.clone()),
             tip_travel_mm: m.tip_travel_mm,
             gauge_travel_mm: m.gauge_travel_mm,
             definition: definition.clone(),
             run_id,
-            decoded_initial_position_mm: decoder.position,
+            decoded_initial_position_mm: indexed
+                .as_ref()
+                .map_or(decoder.position, |i| i.point_to_setup(decoder.position)),
             lowering: lowering.clone(),
             motion_scheduling: None,
             compensation_unwritten: false,
             tool_change_tip_within_mm: m.tool_change_tip_within_mm,
         };
+        let mut held = decoder.held.clone();
+        let mut checked = header.clone();
+        if let Some(i) = &indexed {
+            // The index blocks were read back when they were made; they
+            // command every axis they name.
+            lines.extend(i.lines.iter().cloned());
+            if !held.is_empty() {
+                held.resize(lines.len(), false);
+            }
+            // The checker compares in the setup's own coordinates, where the
+            // tool is along +Z and `work_to_machine` says where they are.
+            checked.frame = crate::motion::WorkFrame::identity();
+        }
         let (session, first) = IntentChecker::begin_held_with_setup_tolerance(
-            header,
+            &checked,
             settings,
             &lines,
-            &decoder.held,
+            &held,
             setup_tolerance_mm,
         )?;
         if cancel.is_cancelled() {
@@ -225,15 +253,20 @@ impl Engine {
                 sources: VecDeque::new(),
                 arc_output: ArcOutput::default(),
                 definition,
+                indexed,
                 finished: false,
             },
             first,
         ))
     }
 
-    /// The decoded position, where the controller is.
+    /// The decoded position, where the controller is, in the setup's
+    /// coordinates.
     pub fn position_mm(&self) -> crate::motion::Vec3 {
-        self.decoder.position
+        let words = self.decoder.position;
+        self.indexed
+            .as_ref()
+            .map_or(words, |i| i.point_to_setup(words))
     }
 
     /// Write and decode events (motion ids renumbered after the decoded
@@ -293,8 +326,17 @@ impl Engine {
                 }
                 _ => {}
             }
+            let mut source = original.clone();
+            if let Some(i) = &self.indexed {
+                typed = i.to_words(&typed)?;
+                // An arc lowered to lines may have no plane in the words;
+                // the post asks its source only whether it is a line.
+                if let Ok(mapped) = i.to_words(&source) {
+                    source = mapped;
+                }
+            }
             self.post.position_mm = Some(self.decoder.position);
-            self.post.source_event = Some(original.clone());
+            self.post.source_event = Some(source);
             let placed = self.post.placed();
             let block = self.post.call(Hook::Event(&typed), 8)?;
             let decoded = if let Event::Probe { cycle, covers } = &typed {
@@ -303,6 +345,13 @@ impl Engine {
                 let context = context(&typed);
                 self.decoder.marking_source = matches!(typed, Event::BeamMark { .. });
                 self.decoder.read(&block, context.as_ref())?
+            };
+            let decoded = match &self.indexed {
+                Some(i) => decoded
+                    .iter()
+                    .map(|e| i.to_setup(e))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => decoded,
             };
             if self.decoder.ended || self.decoder.tool_pending {
                 return Err("event ended program or left a partial tool transition".into());
@@ -369,9 +418,17 @@ impl Engine {
         {
             return Some("lines_machine");
         }
+        let written = match &self.indexed {
+            Some(i) => match i.to_words(event) {
+                Ok(Event::Motion { motion }) => motion.curve,
+                // Not in one of the program's planes on the turned table.
+                _ => return Some("lines_machine"),
+            },
+            None => motion.curve.clone(),
+        };
         let mut post = self.post.clone();
         post.position_mm = Some(self.decoder.position);
-        Some(if post.writes_arc(&motion.curve) {
+        Some(if post.writes_arc(&written) {
             "native"
         } else {
             "lines_precision"

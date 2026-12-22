@@ -48,8 +48,8 @@ def rotary_words(
             raise ValueError(f'G254 follows the table; {head[0]} turns the head: use G268')
         if plane_function == 'G254' and b_offset_is_zero is not True:
             raise ValueError(
-                'the B value of the work offset used with G254 must be zero (UMC supplement 2020, p. 21): set it so and '
-                'declare b_offset_is_zero=True'
+                'the B value of the work offset used with G254 must be zero (UMC supplement 2020, p. 21): set it '
+                'so and declare b_offset_is_zero=True'
             )
         settings['plane_function'] = plane_function
     if 'cylindrical' in modes:

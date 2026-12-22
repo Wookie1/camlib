@@ -242,6 +242,16 @@ def post_program(
     )
 
 
+def post_setups(setups, machine, **options):
+    """One checked program from several setups of a part on a machine with
+    rotary axes: ``(program, RotarySetup)`` pairs, each program with its own
+    ``frame`` in the part. See ``camlib.multiaxis_post.post_setups`` and
+    docs/posts.md, "Machines with rotary axes"."""
+    from .multiaxis_post import post_setups as post
+
+    return post(setups, machine, **options)
+
+
 @dataclass(frozen=True)
 class LoweringOptions:
     """Checked conversion of curves to line segments within chord_tolerance_mm.
@@ -269,5 +279,7 @@ from .postprocessor import (  # noqa: E402 (postprocessor imports this module's 
     GCodeDecoder as GCodeDecoder,
     NativeGCodeDecoder as NativeGCodeDecoder,
     PostEngine as PostEngine,
+    RotarySetup as RotarySetup,
+    RotaryWords as RotaryWords,
     stream_program as stream_program,
 )

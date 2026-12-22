@@ -16,6 +16,7 @@ pub mod engine;
 pub mod haas;
 pub mod machine;
 pub mod post;
+pub mod rotary;
 
 pub use engine::{Engine, LoweringOptions};
 pub use machine::{Command, Dialect, Machine, ToolSetting};

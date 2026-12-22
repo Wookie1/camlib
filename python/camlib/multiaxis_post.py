@@ -646,7 +646,8 @@ class RotaryDecoder:
                     words = [given.get(i, v) for i, v in enumerate(words0)]
         else:
             self.unstated -= {d.axes[i] for i in given}
-            if self.unstated and not rapid:
+            # A traverse may state its axes one block after another.
+            if self.unstated and not rapid and (context or {}).get('kind') != 'rapid':
                 raise ValueError(
                     f'NC cuts before {", ".join(sorted(self.unstated))} is stated: the mode gave the position words a '
                     'new meaning, so each axis is written once first'
@@ -681,7 +682,11 @@ class RotaryDecoder:
         seconds = None
         if not rapid:
             if self._known() and None not in before and None not in before_rot:
-                run = math.dist(words0, words) if tip_mode and words is not None else math.dist(before, q)
+                run = math.dist(before, q)
+                if tip_mode:
+                    # The tip's way over the part, whatever the words turn
+                    # with.
+                    run = math.dist(self.tip, self.to_setup(self.kin.pose(q, rot, self._gauge())[0]))
                 turned = [abs(a - b) for a, b in zip(before_rot, rot)]
                 seconds = self.block_seconds(feed, run, turned, tip_mode)
             else:
@@ -702,12 +707,12 @@ class RotaryDecoder:
             raise ValueError('NC feed before its mode (G93 or G94) is selected')
         turned = math.sqrt(sum(v * v for v in turned_deg))
         rate = feed * self.units
+        if turned <= _SAME:
+            return 60 * run_mm / rate
         if self.mode == 'cylindrical':
             if self.rw.option('cylinder_feed') != 'surface':
                 raise ValueError('the feed of this control\'s cylinder mode is not declared: write inverse time (G93)')
             return 60 * math.hypot(run_mm, math.radians(turned) * self.wrap['radius']) / rate
-        if turned <= _SAME:
-            return 60 * run_mm / rate
         if tip_mode and not rw.tool_centre_per_minute:
             raise ValueError('the feed of a turning tool is not declared for G94 on this control: write G93')
         if tip_mode and run_mm > _SAME:
@@ -1007,8 +1012,8 @@ class RotaryDecoder:
         d, f = self.machine.dialect, self.face
         if rapid:
             raise ValueError('NC rapid inside the polar mode: the control takes feed moves only')
-        if self.feed_mode != 'per_minute' or self.comp == 'off':
-            raise ValueError('NC polar move needs feed per minute and the tool length')
+        if self.feed_mode != 'per_minute' or self.comp == 'off' or self.offset is None:
+            raise ValueError('NC polar move needs feed per minute, the tool length and the work offset')
         feed = values.pop(d.feed_word, None)
         if feed is None or feed <= 0:
             raise ValueError('NC motion needs positive explicit feed')
@@ -1533,7 +1538,7 @@ class RotaryPostEngine(PostEngine):
 
     def _begin_setup(self, program, setup, row):
         kin, rw = self.kin, self.rw
-        self.setup, self.program = setup, program
+        self.setup = setup
         name = program.id
         mode = setup.mode or 'joints'
         if mode not in rw.modes:
@@ -1562,8 +1567,10 @@ class RotaryPostEngine(PostEngine):
                     f'along {tuple(round(v, 6) for v in axis)} in the part); leave it out to have it solved'
                 )
         self.angles = tuple(self.post.grid_angle(v) for v in target)
-        self.setups.append(dict(id=name, rotary_deg=self.angles, mode=mode, events=[], blocks=[]))
+        # Leaving the last mode is still the last setup's.
         self._leave(row)
+        self.program = program
+        self.setups.append(dict(id=name, rotary_deg=self.angles, mode=mode, events=[], blocks=[]))
         d.set_setup(program)
         self.entered = False
         self._plan_at = tuple(program.initial_position_mm)
@@ -1711,6 +1718,9 @@ class RotaryPostEngine(PostEngine):
             q = tuple(d.q)
             lines = post.block(post.leave_mode, d.mode, self._control_words())
             self._own(row, lines, q=q, mode='joints')
+        if post.feed_mode == 'inverse':
+            # The turn back to zero was timed.
+            self._own(row, post.block(post.on_feed_mode, 'per_minute'))
 
     def _control_words(self):
         """The gauge point's position in the mode in force with its length offset cancelled."""
