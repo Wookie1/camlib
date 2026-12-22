@@ -5279,11 +5279,10 @@ class PostEngine:
         again = self._slowed(events, originals, written[3])
         if again is None:
             raise refusal
-        self._session.check_cancel(cancel)
-        written = self._format(*again, ranges, cancel, renumber)
         try:
-            return self._accepted(written, check)
+            return self._accepted(self._format(*again, ranges, cancel, renumber), check)
         except ValueError:
+            self._session.check_cancel(cancel)
             raise refusal from None
 
     def _accepted(self, written, check):
@@ -5293,20 +5292,30 @@ class PostEngine:
     def _slowed(self, events, originals, actual):
         """(events, originals) of a refused batch with each move slowed whose rounded words alone broke a feed limit;
         None where there is none."""
-        m = self.machine
-        step = (25.4 if m.output_units == 'inch' else 1) * 10.0**-m.decimals
-        try:
-            feeds = self._session.slower_feeds(_json(events), _json(actual), step)
-        except ValueError:
-            # What was refused stays refused, for its own reason.
-            return None
-        if all(f is None for f in feeds):
+        feeds = self._slower_feeds(events, actual)
+        if feeds is None:
             return None
         slowed = [e if f is None else dict(e, motion=dict(e['motion'], feed_mm_min=f)) for e, f in zip(events, feeds)]
-        if self.lowering is None and not m.schedule_post_feeds:
+        if self.lowering is None and not self.machine.schedule_post_feeds:
             # The hooks are given these themselves (`_format`).
             originals = [o if f is None else replace(o, feed_mm_min=f) for o, f in zip(originals, feeds)]
         return slowed, originals
+
+    def _slower_feeds(self, events, actual):
+        """The feed to write each event at whose words alone broke a feed limit, None for the others; None where there
+        is none at all."""
+        m = self.machine
+        step = (25.4 if m.output_units == 'inch' else 1) * 10.0**-m.decimals
+        try:
+            feeds = [
+                feed
+                for k in range(0, len(events), 64)
+                for feed in self._session.slower_feeds(_json(events[k : k + 64]), _json(actual[k : k + 64]), step)
+            ]
+        except ValueError:
+            # What was refused stays refused, for its own reason.
+            return None
+        return None if all(f is None for f in feeds) else feeds
 
     @staticmethod
     def _checked_chunk(raw, blocks, effects):
@@ -5508,6 +5517,40 @@ class PostEngine:
         del self._sources[: sum(r[1] == 1.0 for r in ranges)]
         return out
 
+    def _write_stretch(self, source, typed, written, cancel, feeds=None):
+        """Write and read one stretch of controller compensation (`_post_stretch`): (post, decoder, blocks, decoded
+        events with every move on the path the controller runs, held blocks). ``feeds``: other feeds than the plan's
+        for some of the events."""
+        curves = iter(written)
+        post = deepcopy(self.post, _machine_memo(self.machine))
+        decoder = self._clone_decoder()
+        decoder.begin_stretch()
+        blocks, read, held = [], [], []
+        for data, original, feed in zip(source, typed, feeds or [None] * len(typed)):
+            self._session.check_cancel(cancel)
+            kind = data['kind']
+            event = replace(original, curve=next(curves)) if kind == 'motion' else original
+            if feed is not None:
+                event = replace(event, feed_mm_min=feed)
+            post.position_mm = decoder.position
+            post.source_event = original
+            post.source_fraction = (0.0, 1.0) if kind == 'motion' else None
+            name = 'on_' + ('motion' if kind == 'motion' else kind)
+            placed = post._placed
+            block = post._call(name, event)
+            if post.machine is not self.machine:
+                raise ValueError('hook changed the machine definition')
+            decoded = decoder.read(block, _context(data))
+            if decoder.ended or decoder.tool_pending:
+                raise ValueError('event ended program or left a partial tool transition')
+            post._hold_placed(name, placed, decoder.held)
+            blocks.append(block)
+            read.append(decoded)
+            held.append(list(decoder.held))
+        path = decoder.end_stretch()
+        actual = [[path[e.index] if isinstance(e, StretchMove) else e for e in r] for r in read]
+        return post, decoder, blocks, actual, held
+
     def _post_stretch(self, first, iterator, cancel):
         """Post one stretch of controller compensation by a whole amount:
         from ``first`` (compensation on) to the move after it turns off.
@@ -5517,7 +5560,10 @@ class PostEngine:
         (``written_path``), the decoder reads the stretch and replays the
         controller's offset (``GCodeDecoder.end_stretch``), and each
         replayed move is checked against its planned one, in checked batches
-        of at most 64 events. A stretch may be of any length."""
+        of at most 64 events. A stretch may be of any length. Where the
+        rounded words alone make a replayed move break a feed limit, the
+        stretch is written again with that move as fast as its replayed path
+        allows (``_checked_format``)."""
         events = [first]
         off = False
         while True:
@@ -5551,32 +5597,19 @@ class PostEngine:
                     'offsets the written arc): post with lowering=LoweringOptions(native_arcs=True) on a machine '
                     'that takes it'
                 )
-        written = iter(written_path([t.curve for t in motions], typed[0].side, typed[0].amount_mm))
-        post = deepcopy(self.post, _machine_memo(self.machine))
-        decoder = self._clone_decoder()
-        decoder.begin_stretch()
-        blocks, read, held = [], [], []
-        for data, original in zip(source, typed):
-            self._session.check_cancel(cancel)
-            kind = data['kind']
-            event = replace(original, curve=next(written)) if kind == 'motion' else original
-            post.position_mm = decoder.position
-            post.source_event = original
-            post.source_fraction = (0.0, 1.0) if kind == 'motion' else None
-            name = 'on_' + ('motion' if kind == 'motion' else kind)
-            placed = post._placed
-            block = post._call(name, event)
-            if post.machine is not self.machine:
-                raise ValueError('hook changed the machine definition')
-            decoded = decoder.read(block, _context(data))
-            if decoder.ended or decoder.tool_pending:
-                raise ValueError('event ended program or left a partial tool transition')
-            post._hold_placed(name, placed, decoder.held)
-            blocks.append(block)
-            read.append(decoded)
-            held.append(list(decoder.held))
-        path = decoder.end_stretch()
-        actual = [[path[e.index] if isinstance(e, StretchMove) else e for e in r] for r in read]
+        written = written_path([t.curve for t in motions], typed[0].side, typed[0].amount_mm)
+        post, decoder, blocks, actual, held = self._write_stretch(source, typed, written, cancel)
+        # A feed per revolution set inside the stretch is not F per minute.
+        feeds = None
+        if not any(isinstance(t, FeedPerRev) for t in typed):
+            feeds = self._slower_feeds(source, [[e.to_dict() for e in a] for a in actual])
+        if feeds is not None:
+            try:
+                post, decoder, blocks, actual, held = self._write_stretch(source, typed, written, cancel, feeds)
+            except ValueError:
+                # Not writable at another feed: refused below as it was
+                # written first, for its own reason.
+                self._session.check_cancel(cancel)
         for start in range(0, len(source), 64):
             self._session.check_cancel(cancel)
             end = min(start + 64, len(source))

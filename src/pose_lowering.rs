@@ -672,6 +672,27 @@ impl Follower {
         };
         self.at_pole(swing, s[1], far, near)
     }
+    /// `bend_mm` of a stretch of a swing the joints start at `from`, the tip
+    /// on a line between `part` meanwhile.
+    fn swing_bend(
+        &self,
+        swing: &Swing,
+        s: [f64; 2],
+        from: [f64; 2],
+        part: &[Vec3; 2],
+        gauge_length_mm: f64,
+    ) -> Result<f64, String> {
+        let start = swing.at(s[0]);
+        let turned = self.wrist.rates(swing, s).iter().sum();
+        bend_mm(&self.machine, gauge_length_mm, turned, |u| {
+            let on = Swing {
+                start,
+                angle: swing.angle * (s[1] - s[0]) * u,
+                ..*swing
+            };
+            Ok((on_line(part, u), self.carry(&on, from)?))
+        })
+    }
     /// The joints at the end of a swing run without stopping: through the
     /// pole the outer joint keeps its angle and the tilt goes on.
     fn carry(&self, swing: &Swing, from: [f64; 2]) -> Result<[f64; 2], String> {
@@ -803,6 +824,52 @@ fn swing_speed(
         )
         // Numeric safety, as in the kinematics' own bound.
         + 1e-9
+}
+
+/// The most the rotary joints turn, together, between two of the places
+/// where `bend_mm` looks (rad).
+const BEND_STEP_RAD: f64 = 0.05;
+
+/// How fast the linear joints' velocity changes over a move at a steady rate,
+/// per unit of its parameter twice: over the square of the move's time it is
+/// the acceleration they need to follow its path (4.3). `at` gives the tip
+/// (part coordinates) and the rotary joints along the move, over which those
+/// turn `turned` in all.
+///
+/// The second difference of the joints' positions over two neighbouring
+/// pieces is the mean of that acceleration over them, weighted to the middle.
+/// Over pieces in which the joints turn at most a twentieth of a radian the
+/// greatest of them is short of the greatest value by less than a thousandth.
+/// A short move has one, its own mean. (Near the outer joint's own axis, where
+/// a turn of over 50 rad per unit is asked for, the pieces are that fiftieth.)
+fn bend_mm(
+    machine: &PreparedKinematics,
+    gauge_length_mm: f64,
+    turned: f64,
+    at: impl Fn(f64) -> Result<(Vec3, [f64; 2]), String>,
+) -> Result<f64, String> {
+    if turned <= SAME_RAD {
+        return Ok(0.);
+    }
+    let parts = (turned.min(50.) / BEND_STEP_RAD - 1e-9).ceil().max(2.);
+    let place = |k: usize| -> Result<Vec3, String> {
+        let (tip, rotary) = at(k as f64 / parts)?;
+        Ok(machine.linear(tip, &rotary, gauge_length_mm))
+    };
+    let (mut a, mut b) = (place(0)?, place(1)?);
+    let mut most = 0f64;
+    for k in 2..=parts as usize {
+        let c = place(k)?;
+        most = most.max(norm(std::array::from_fn(|i| c[i] - 2. * b[i] + a[i])));
+        (a, b) = (b, c);
+    }
+    Ok(most * parts * parts)
+}
+/// `bend_mm` of a tip curve the rotary joints hold still over: the linear
+/// joints run a rigid image of it.
+fn held_bend_mm(path: &PreparedCurve) -> Result<f64, String> {
+    // At a feed of 60 mm/min the acceleration is of 1 mm/s.
+    Ok(path.nominal_normal_acceleration(60.)? * path.length_mm().powi(2))
 }
 
 /// How far the tip goes in the part while every joint runs straight: the
@@ -971,6 +1038,8 @@ struct Draft {
     motion: Motion,
     joints: [Joints; 2],
     demand: JointDemand,
+    /// `bend_mm`; zero where no limit asks for it.
+    bend_mm: f64,
     reposition: bool,
 }
 
@@ -1031,6 +1100,33 @@ impl<C: CancelSignal> Lowering<'_, C> {
     fn seconds(&self, p: &Piece<'_>, s: [f64; 2], rotary: &[[f64; 2]; 2]) -> Result<f64, String> {
         let demand = self.demand(p, s, rotary)?;
         Ok(self.least_seconds(p.motion, &demand, rotary))
+    }
+    /// `bend_mm` of a turning block, where a limit asks for it. A control
+    /// that moves joints runs the linear ones straight.
+    fn bend(
+        &self,
+        p: &Piece<'_>,
+        s: [f64; 2],
+        rotary: &[[f64; 2]; 2],
+        law: BlockLaw,
+    ) -> Result<f64, String> {
+        if self.limits.max_normal_accel_mm_s2.is_none() || law == BlockLaw::Joints {
+            return Ok(0.);
+        }
+        let part = s.map(|s| self.frame.to_design(on_line(&p.tips, s)));
+        if law == BlockLaw::GreatCircle {
+            return self.follow.swing_bend(
+                &p.swing,
+                s,
+                rotary[0],
+                &part,
+                self.gauge_length_mm,
+            );
+        }
+        let turned = (0..2).map(|k| (rotary[1][k] - rotary[0][k]).abs()).sum();
+        bend_mm(&self.follow.machine, self.gauge_length_mm, turned, |u| {
+            Ok((on_line(&part, u), mix(rotary, u)))
+        })
     }
     /// The least time of a block (4.3). Where the tip of a fed one stands
     /// still while the tool turns about it, the feed says nothing of the tip:
@@ -1814,6 +1910,12 @@ impl<C: CancelSignal> Lowering<'_, C> {
             } else {
                 Runs::TipLine
             };
+            let law = if by_joints {
+                BlockLaw::Joints
+            } else {
+                BlockLaw::TipLine
+            };
+            let bend_mm = self.bend(p, [step.s[0]; 2], &rotary, law)?;
             let mut demand = demand_of(
                 &self.follow,
                 self.frame,
@@ -1836,6 +1938,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
                 },
                 joints,
                 demand,
+                bend_mm,
                 reposition: true,
             });
         }
@@ -1854,7 +1957,10 @@ impl<C: CancelSignal> Lowering<'_, C> {
         let mut push = |curve: Curve| -> Result<(), String> {
             let tips = [curve.start(), curve.end()];
             let prepared = curve.prepare(self.options.tip_tolerance_mm)?;
+            // A chord of an arc is held as the arc it stands for.
+            let share = prepared.length_mm() / path.length_mm();
             out.push(Draft {
+                bend_mm: held_bend_mm(path)? * share * share,
                 demand: demand_of(
                     &self.follow,
                     self.frame,
@@ -1958,6 +2064,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
                         }),
                     },
                     joints,
+                    bend_mm: 0.,
                     reposition: false,
                 });
             } else if let Some(path) = &p.fixed {
@@ -1975,6 +2082,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
                     },
                     joints: [0, 1].map(|i| self.joints(tips[i], step.rotary[i])),
                     demand: self.demand(p, step.s, &step.rotary)?,
+                    bend_mm: self.bend(p, step.s, &step.rotary, self.options.law)?,
                     reposition: false,
                 });
             }
@@ -1982,7 +2090,14 @@ impl<C: CancelSignal> Lowering<'_, C> {
         let machine = &self.follow.machine;
         let mut seconds: Vec<f64> = drafts
             .iter()
-            .map(|d| self.least_seconds(&d.motion, &d.demand, &d.joints.map(|j| j.rotary_rad)))
+            .map(|d| {
+                let bend = match self.limits.max_normal_accel_mm_s2 {
+                    Some(limit) => (d.bend_mm / limit).sqrt(),
+                    None => 0.,
+                };
+                self.least_seconds(&d.motion, &d.demand, &d.joints.map(|j| j.rotary_rad))
+                    .max(bend)
+            })
             .collect();
         let turned: Vec<[f64; 2]> = drafts
             .iter()
@@ -2693,6 +2808,31 @@ impl RotaryTrack {
             &self.ends(motion)?,
             &runs,
         )
+    }
+    /// `bend_mm` of a move: over the square of its time, the acceleration
+    /// the linear joints need to follow it at its steady feed. None where
+    /// the move is a straight one of the joints.
+    pub fn bend(&self, motion: &Motion, tolerance_mm: f64) -> Result<f64, String> {
+        if motion.axis.is_fixed() || !matches!(motion.curve, Curve::Line { .. }) {
+            return held_bend_mm(&motion.curve.prepare(tolerance_mm)?);
+        }
+        let ends = self.ends(motion)?;
+        let part = [motion.curve.start(), motion.curve.end()].map(|p| self.frame.to_design(p));
+        let length = self.gauge_length(&motion.tool)?;
+        match motion.axis {
+            AxisLaw::Turn { .. } => {
+                let swing = self.swing(motion)?;
+                self.follow
+                    .swing_bend(&swing, [0., 1.], ends[0], &part, length)
+            }
+            AxisLaw::TipLine { .. } => {
+                let turned = (0..2).map(|k| (ends[1][k] - ends[0][k]).abs()).sum();
+                bend_mm(&self.follow.machine, length, turned, |u| {
+                    Ok((on_line(&part, u), mix(&ends, u)))
+                })
+            }
+            AxisLaw::Fixed | AxisLaw::Joints { .. } => Ok(0.),
+        }
     }
     /// The tool's whole motion in the part.
     pub fn pose(&self, motion: &Motion, tolerance_mm: f64) -> Result<PoseMove, String> {

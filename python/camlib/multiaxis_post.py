@@ -68,6 +68,10 @@ _SAME_TIP_MM = 1e-10
 # clear: the tip's chord then stays within 0.1 % of its distance from the
 # joint's axis, R (1 - cos 2.5 deg).
 _INDEX_STEP_DEG = 5.0
+# The most the rotary joints turn, together, between two of the places where
+# the linear axes' acceleration is taken (radians; the engine's own,
+# pose_lowering.rs `bend_mm`).
+_BEND_STEP_RAD = 0.05
 
 
 def _sub(a, b):
@@ -1177,6 +1181,40 @@ def _curve_length(c):
     return math.hypot(radius * c.sweep_rad, c.end[a] - c.start[a])
 
 
+def _arc_bend(c):
+    """How much an arc or helix bends, run evenly: over the square of its time, its normal acceleration."""
+    u, v, _ = {'xy': (0, 1, 2), 'xz': (2, 0, 1), 'yz': (1, 2, 0)}[c.plane]
+    return math.hypot(c.start[u] - c.center[u], c.start[v] - c.center[v]) * c.sweep_rad**2
+
+
+def _face_bend(c):
+    """The same for the machine axis that runs the radius of a figure on the face (``c``, about the table's axis at X 0,
+    Y 0), the table turning the rest of the way: the second derivative of r. For a line passing ``d`` from the axis it is
+    v^2 d^2 / r^3. For an arc of radius R round a point D from the axis, r^2 = D^2 + R^2 + 2 D R cos t gives
+    (r - (D^2 - R^2)^2 / r^3) / 4 per radian of the arc twice, which only rises with r: the greatest is where the arc is
+    nearest to the axis or farthest from it. An arc round the axis itself is the table's alone."""
+    ax, ay, bx, by = *c.start[:2], *c.end[:2]
+    if not isinstance(c, Arc):
+        length = math.hypot(bx - ax, by - ay)
+        near, _ = _winding(c)
+        if length <= _SAME:
+            return 0.0
+        aside = abs(ax * by - ay * bx) / length
+        return math.inf if near <= _SAME else length**2 * aside**2 / near**3
+    cx, cy = c.center[:2]
+    radius, away = math.hypot(ax - cx, ay - cy), math.hypot(cx, cy)
+    reached = [math.hypot(ax, ay), math.hypot(bx, by)]
+    first = math.atan2(ay - cy, ax - cx)
+    for angle, r in ((math.atan2(cy, cx), away + radius), (math.atan2(-cy, -cx), abs(away - radius))):
+        turns = math.ceil(abs(c.sweep_rad) / math.tau) + 1
+        if any(0 <= (angle - first + n * math.tau) / c.sweep_rad <= 1 for n in range(-turns, turns + 1)):
+            reached.append(r)
+    if min(reached) <= _SAME:
+        return math.inf
+    gap = (away**2 - radius**2) ** 2
+    return c.sweep_rad**2 * max(abs(r - gap / r**3) for r in reached) / 4
+
+
 def _winding(c):
     """(least distance from the face's centre, signed angle swept about it) of a line or arc of the face."""
     if isinstance(c, Arc):
@@ -2163,6 +2201,9 @@ class RotaryPostEngine(PostEngine):
                 post.rotary_word(j.word, a, b) for j, a, b in zip(self.kin.joints, goal, d.rot) if abs(a - b) > _SAME
             ]
             self._next_angles = goal
+            if self.machine.max_normal_accel_mm_s2 is not None:
+                least = max(least, self._bend_seconds(self._from_here(self._written_state(words, tip))))
+                seconds = max(seconds, least)
             room = seconds / least if least > 0 else math.inf
             lines = self._timed_lines(row, words, rotary, seconds, tip, room=room)
             self._own(row, lines, rotary=goal)
@@ -2485,6 +2526,8 @@ class RotaryPostEngine(PostEngine):
             motion = replace(motion, feed_mm_min=m.traverse_feed_mm_min)
         if self.mode == 'polar':
             return self._face_motion(motion)
+        if isinstance(c, Arc):
+            self._hold_bend(motion, _arc_bend(c))
         if post.feed_mode == 'inverse' and not covered:
             row = _Row([])
             self._own(row, post.block(post.on_feed_mode, 'per_minute'))
@@ -2615,7 +2658,10 @@ class RotaryPostEngine(PostEngine):
                 *ends, rot, rot, law, 60.0, False, gauge, curve.start, curve.end, replace(source, curve=curve)
             )
             asked = reached = [v / length for v in self._axis_speeds(planned)]
-            if isinstance(mapped, Arc):
+            if self.mode == 'polar':
+                # Machine X runs the radius: at most as fast as the tip.
+                pass
+            elif isinstance(mapped, Arc):
                 written = self._written_arc(mapped)
                 speeds = self._axis_speeds(replace(planned, motion=replace(source, curve=written)))
                 reached = [v / _curve_length(written) for v in speeds]
@@ -2626,8 +2672,34 @@ class RotaryPostEngine(PostEngine):
             for limit, a, r in zip(m.max_axis_feed_mm_min, asked, reached):
                 if r > 0 and feed * a <= limit * (1 + 1e-6):
                     highest = min(highest, limit / r)
+        if m.max_normal_accel_mm_s2 is not None and length > _SAME:
+            # The plan keeps it (`_hold_bend`), so only its words can be over.
+            bend = 0.0
+            if self.mode == 'polar':
+                written = mapped
+                bend = _face_bend(written)
+            elif isinstance(mapped, Arc):
+                written = self._written_arc(mapped)
+                bend = _arc_bend(written)
+            if 0 < bend < math.inf:
+                highest = min(highest, 60 * _curve_length(written) * math.sqrt(m.max_normal_accel_mm_s2 / bend))
         kept = self._at_most(post.feed_word, min(feed, highest), highest)
         return source if kept == feed else replace(source, feed_mm_min=kept)
+
+    def _hold_bend(self, motion, bend):
+        """A planned move of a fixed axis against ``Machine.max_normal_accel_mm_s2``, before it is cut into
+        chords, which bend nothing."""
+        limit, feed = self.machine.max_normal_accel_mm_s2, motion.feed_mm_min
+        if limit is None or feed is None or not 0 < bend < math.inf:
+            # Through the table's own axis: refused as it is read back.
+            return
+        highest = 60 * _curve_length(motion.curve) * math.sqrt(limit / bend)
+        if feed > highest * (1 + 5e-7):
+            raise ValueError(
+                f'{motion.operation}: at {feed:.6g} mm/min the linear axes need {limit * (feed / highest) ** 2:.6g} '
+                f'mm/s2 to follow the path of move {motion.id}; the machine allows {limit:g} '
+                f'(Machine.max_normal_accel_mm_s2): lower the feed to {math.floor(highest * 10) / 10:g} mm/min'
+            )
 
     def _written_arc(self, mapped):
         """The arc, in the setup's coordinates, that the words for ``mapped`` make: its end and its centre are rounded,
@@ -2761,10 +2833,16 @@ class RotaryPostEngine(PostEngine):
     # The face of a turning part.
 
     def _face_motion(self, motion):
-        d = self.decoder
-        if motion.feed_mm_min is None:
-            motion = replace(motion, feed_mm_min=self._clear_feed())
+        d, limit = self.decoder, self.machine.max_normal_accel_mm_s2
         c = motion.curve
+        bend = 0.0 if limit is None else _face_bend(self._about_axis(c))
+        if motion.feed_mm_min is None:
+            feed = self._clear_feed()
+            if 0 < bend < math.inf:
+                # A traverse has no feed of its own: as fast as the axes go.
+                feed = min(feed, 60 * _curve_length(c) * math.sqrt(limit / bend))
+            motion = replace(motion, feed_mm_min=feed)
+        self._hold_bend(motion, bend)
         if isinstance(c, Arc) and not self._face_arc_fits(c):
             pieces = _chords(c, self._chord)
             for k in range(pieces):
@@ -2781,6 +2859,28 @@ class RotaryPostEngine(PostEngine):
         zero = self.kin.linear((0.0, 0.0, 0.0), self._face_angles, gauge)
         x, y, z = _sub(self.kin.linear(part, self._face_angles, gauge), zero)
         return (x, y * self._face_sense, z)
+
+    def _about_axis(self, c):
+        """A curve of the setup as it lies on the face, about the table's axis."""
+        ends = self._on_face(c.start), self._on_face(c.end)
+        if not isinstance(c, Arc):
+            return Line(*ends)
+        sweep = c.sweep_rad * self._face_sense * self._setup_up()
+        return type(c)(*ends, self._on_face(c.center), sweep, 'xy')
+
+    def _written_face(self, end, offsets, turn):
+        """The line or arc of the face that its words make, from where the program stands."""
+        m, post, here = self.machine, self.post, self.decoder.position
+        unit = 25.4 if m.output_units == 'inch' else 1
+        scale = [2 if self.rw.option(name) == 'diameter' else 1 for name in ('polar_x', 'polar_second')]
+        end = tuple(post.fixed(v * k / unit, m.decimals)[1] * unit / k for v, k in zip(end, (*scale, 1)))
+        if not turn:
+            return Line(here, end)
+        x, y = (post.fixed(v / unit, m.decimals)[1] * unit for v in offsets)
+        ex, ey = end[0] - here[0] - x, end[1] - here[1] - y
+        swept = turn * (math.atan2(y * ex - x * ey, -x * ex - y * ey) * turn % math.tau or math.tau)
+        kind = Arc if end[2] == here[2] else Helix
+        return kind(here, end, (here[0] + x, here[1] + y, here[2]), swept, 'xy')
 
     def _face_arc_fits(self, c):
         """Whether the control takes the arc as it is rounded: its two radii within the dialect's tolerance."""
@@ -2813,7 +2913,7 @@ class RotaryPostEngine(PostEngine):
             center = self._on_face(c.center)
             offsets = (center[0] - d.position[0], center[1] - d.position[1])
             turn = 1 if c.sweep_rad * self._face_sense * self._setup_up() > 0 else -1
-        motion = self._within_limits(motion, c)
+        motion = self._within_limits(motion, c, self._written_face(end, offsets, turn))
         lines = post.block(post.on_face, end, offsets, turn, post.feed_word(motion.feed_mm_min))
         read = d.read(lines, self._context(motion.kind, motion.feed_mm_min))
         self._accept(motion, interval, lines, read)
@@ -2876,6 +2976,8 @@ class RotaryPostEngine(PostEngine):
         limits = dict(max_feed_mm_min=m.max_feed_mm_min, rapid_feed_mm_min=m.rapid_mm_min)
         if m.max_axis_feed_mm_min is not None:
             limits['max_axis_feed_mm_min'] = m.max_axis_feed_mm_min
+        if m.max_normal_accel_mm_s2 is not None:
+            limits['max_normal_accel_mm_s2'] = m.max_normal_accel_mm_s2
         # Half for the lowering; the rest for the words' rounding.
         share = math.radians(rw.axis_tolerance_deg) / 2
         request = dict(
@@ -3179,16 +3281,10 @@ class RotaryPostEngine(PostEngine):
         written, the tip's way there). Rounding both ends makes a block up to a step longer than its plan, and one
         planned at a limit has the time for that. A limit the plan itself breaks asks for nothing here: the program as
         read back is refused."""
-        m, d, gauge = self.machine, self.decoder, self.decoder._gauge()
-        law = self._law()
-
-        def block(a, z, seconds):
-            path = _joints_path(self.kin, a[0], a[1], z[0], z[1], gauge) if law == 'joints' else None
-            return DecodedBlock(a[0], z[0], a[1], z[1], law, seconds, False, gauge, a[2], z[2], None, path_mm=path)
-
+        m = self.machine
         first, at, _ = out.pieces[0]
-        planned = block(self._piece_state(first, at), end, out.seconds)
-        written = block((tuple(d.q), tuple(d.rot), d.tip), self._written_state(words, end[2]), 1.0)
+        planned = self._straight_block(self._piece_state(first, at), end, out.seconds)
+        written = self._from_here(self._written_state(words, end[2]))
         run = planned.run_mm
         if any(b.path_mm is not None for b, _, _ in out.pieces):
             run = sum(b.run_mm * (last - start) for b, start, last in out.pieces)
@@ -3201,7 +3297,73 @@ class RotaryPostEngine(PostEngine):
             for limit, asked, reached in speeds:
                 if asked <= limit * (1 + 1e-6):
                     least = max(least, reached / limit)
+        if m.max_normal_accel_mm_s2 is not None:
+            # The plan was timed by the same measure over pieces of its own,
+            # which are not always these: they agree to a thousandth. That
+            # decides only whether the block is slowed or refused.
+            bend, guard = self._bend(planned)
+            if bend - guard <= m.max_normal_accel_mm_s2 * out.seconds**2 * (1 + 1e-3):
+                least = max(least, self._bend_seconds(written))
         return least, written.run_mm
+
+    def _straight_block(self, a, z, seconds):
+        """A block between two (machine position, rotary degrees, setup tip) by the law in force."""
+        law, gauge = self._law(), self.decoder._gauge()
+        path = _joints_path(self.kin, a[0], a[1], z[0], z[1], gauge) if law == 'joints' else None
+        return DecodedBlock(a[0], z[0], a[1], z[1], law, seconds, False, gauge, a[2], z[2], None, path_mm=path)
+
+    def _from_here(self, end):
+        """The block from where the program stands to ``end``, in one second."""
+        d = self.decoder
+        return self._straight_block((tuple(d.q), tuple(d.rot), d.tip), end, 1.0)
+
+    def _bend_seconds(self, b):
+        """The least time the machine's linear axes leave a block of a turning tool (`_bend`)."""
+        limit = self.machine.max_normal_accel_mm_s2
+        return 0.0 if limit is None else math.sqrt(sum(self._bend(b)) / limit)
+
+    def _bend(self, b):
+        """(how fast the linear axes' velocity changes over a block at its steady rate, the rounding in that): over the
+        square of its time, the acceleration they need to follow it, which ``Machine.max_normal_accel_mm_s2`` holds
+        (docs/multi-axis.md, 4.3). With the rotary joints still it is an arc's own. Where the control moves the joints
+        the linear ones run straight. Where it holds the tip on its line while the joints turn, it is the greatest second
+        difference of their positions over pieces of at most a twentieth of a radian, as the engine's lowering takes
+        it."""
+        c = b.motion.curve if b.motion is not None else None
+        if b.law == 'polar':
+            return _face_bend(self._about_axis(c)), 0.0
+        if isinstance(c, Arc):
+            return _arc_bend(c), 0.0
+        turned = sum(math.radians(abs(z - a)) for a, z in zip(b.rotary_start, b.rotary_end))
+        if b.law == 'joints' or turned <= _SAME:
+            return 0.0, 0.0
+        f, axes = self.program.frame, None
+        if b.law == 'great_circle':
+            axes = [tuple(_unit(self.kin.pose((0.0, 0.0, 0.0), r, 0.0)[1])) for r in (b.rotary_start, b.rotary_end)]
+        parts = max(2, math.ceil(turned / _BEND_STEP_RAD - 1e-9))
+        rot, places = tuple(b.rotary_start), []
+        for k in range(parts + 1):
+            s = k / parts
+            if axes is None or k in (0, parts):
+                rot = _mix(b.rotary_start, b.rotary_end, s)
+            else:
+                # On the great circle: (3.1), the same share of its angle.
+                angle = _between(*axes)
+                aim = axes[0]
+                if angle > _SAME:
+                    p, q = (math.sin(v * angle) / math.sin(angle) for v in (1 - s, s))
+                    aim = tuple(_unit(tuple(p * x + q * y for x, y in zip(*axes))))
+                near = rot
+                found = [o.rotary_deg for o in self.kin.reach(aim, near)]
+                rot = min(found, key=lambda r: sum(abs(x - y) for x, y in zip(r, near)))
+            part = _add(f.origin_mm, _combine(_axes(f), _mix(b.tip_start, b.tip_end, s)))
+            places.append(self.kin.linear(part, rot, b.gauge_length_mm))
+        most = max(
+            math.hypot(*(x - 2 * y + z for x, y, z in zip(*three))) for three in zip(places, places[1:], places[2:])
+        )
+        # Numeric safety: a second difference of positions this large.
+        size = 1000.0 + max(sum(map(abs, p)) for p in places)
+        return most * parts**2, 64 * math.ulp(1.0) * size * parts**2
 
     def _written_state(self, words, tip):
         """(machine position, rotary degrees, setup tip) at the end of a block, by its words as they are written."""
@@ -3338,6 +3500,15 @@ class RotaryPostEngine(PostEngine):
             for name, limit, reached in zip('XYZ', m.max_axis_feed_mm_min, self._axis_speeds(b)):
                 if reached > limit * (1 + 1e-6):
                     raise ValueError(f'the program moves machine {name} at {reached:.6g} mm/min; it reaches {limit:g}')
+        limit = m.max_normal_accel_mm_s2
+        if limit is not None and b.tip_start is not None:
+            bend, guard = self._bend(b)
+            asked = (bend - guard) / b.seconds**2
+            if asked > limit * (1 + 1e-6):
+                raise ValueError(
+                    f'the program needs {asked:.6g} mm/s2 of the linear axes to follow its path at the feed written; '
+                    f'the machine allows {limit:g} (Machine.max_normal_accel_mm_s2)'
+                )
 
     def _axis_speeds(self, b):
         """An upper bound of each linear axis's speed in the block, mm/min."""

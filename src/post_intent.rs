@@ -918,7 +918,8 @@ impl IntentChecker {
             self.settings.tolerance_mm
         };
         if !motion.axis.is_fixed() {
-            // A straight tip line: no normal acceleration of the tip.
+            // A straight tip line: what the linear joints need to follow it
+            // while the rotary ones turn is held in `check_joint_rates`.
             if source {
                 checks.source_feed_curves_checked += 1;
             } else {
@@ -1007,13 +1008,13 @@ impl IntentChecker {
         Ok(Some(checks))
     }
     /// The feed a written move is to run at on a machine without rotary
-    /// joints: its plan's, `feed`. Where the plan keeps every axis within its
-    /// limit and the rounded words, a line's direction or an arc's end and
-    /// centre, would take one over it at that feed, the most that does not.
+    /// joints: its plan's, `feed`. Where the plan keeps an axis's highest
+    /// speed or the highest normal acceleration and the rounded words, a
+    /// line's direction or an arc's end and centre, would not at that feed,
+    /// the most that does. An axis's speed is in proportion to the feed, the
+    /// normal acceleration to its square.
     fn kept_feed(&self, plan: &Motion, feed: f64, written: &Motion) -> Result<f64, String> {
-        let Some(limits) = self.settings.max_axis_feed_mm_min else {
-            return Ok(feed);
-        };
+        use crate::motion::{AxisFeedState, NormalAccelerationState};
         // The spindle sets the feed of a tapped or threaded move.
         if self.settings.rotary.is_some()
             || matches!(
@@ -1023,39 +1024,44 @@ impl IntentChecker {
         {
             return Ok(feed);
         }
-        let frame = &self.settings.work_to_machine;
-        let planned = plan
-            .curve
-            .prepare(self.source_tolerance)?
-            .nominal_axis_feed_limit(feed, frame, limits)?;
-        if planned
-            .iter()
-            .any(|(_, state)| *state != crate::motion::AxisFeedState::Within)
-        {
-            return Ok(feed);
+        let planned = plan.curve.prepare(self.source_tolerance)?;
+        let path = written.curve.prepare(self.settings.tolerance_mm)?;
+        let mut kept = feed;
+        if let Some(limits) = self.settings.max_axis_feed_mm_min {
+            let frame = &self.settings.work_to_machine;
+            let within = planned
+                .nominal_axis_feed_limit(feed, frame, limits)?
+                .iter()
+                .all(|(_, state)| *state == AxisFeedState::Within);
+            let peaks = path.nominal_axis_feed(feed, frame)?;
+            for (peak, limit) in peaks.into_iter().zip(limits) {
+                if within && peak > limit {
+                    kept = kept.min(feed * limit / peak);
+                }
+            }
         }
-        let peaks = written
-            .curve
-            .prepare(self.settings.tolerance_mm)?
-            .nominal_axis_feed(feed, frame)?;
-        Ok(peaks
-            .iter()
-            .zip(limits)
-            .filter(|(peak, limit)| **peak > *limit)
-            .fold(feed, |kept, (peak, limit)| kept.min(feed * limit / peak)))
+        if let Some(limit) = self.settings.max_normal_accel_mm_s2 {
+            let (_, state) = planned.nominal_normal_acceleration_limit(feed, limit)?;
+            let acceleration = path.nominal_normal_acceleration(feed)?;
+            if state == NormalAccelerationState::Within && acceleration > limit {
+                kept = kept.min(feed * (limit / acceleration).sqrt());
+            }
+        }
+        Ok(kept)
     }
     /// For a refused batch, the feed to write each move at whose rounded
-    /// words, and they alone, broke the machine's highest feed or an axis's:
-    /// the most its written curve allows, on a step of the F word
-    /// (`step_mm_min`) under the limit. None for every other event. The
-    /// caller writes the batch again, and it is checked as any other.
+    /// words, and they alone, broke the machine's highest feed, an axis's or
+    /// the highest normal acceleration: the most its written curve allows, on
+    /// a step of the F word (`step_mm_min`) under the limit. None for every
+    /// other event. The caller writes the batch again, and it is checked as
+    /// any other.
     pub fn slower_feeds(
         &self,
         source: &[Event],
         decoded: &[Vec<Event>],
         step_mm_min: f64,
     ) -> Result<Vec<Option<f64>>, String> {
-        use crate::motion::{AxisFeedState, MoveKind};
+        use crate::motion::{AxisFeedState, MoveKind, NormalAccelerationState};
         if source.len() > 64
             || source.len() != decoded.len()
             || !(step_mm_min.is_finite() && step_mm_min > 0.)
@@ -1095,21 +1101,29 @@ impl IntentChecker {
                 out.push(None);
                 continue;
             }
+            let path = written.curve.prepare(self.settings.tolerance_mm)?;
+            let fixed = self.settings.rotary.is_none();
             let axis_over = match self.settings.max_axis_feed_mm_min {
-                Some(limits) if self.settings.rotary.is_none() => written
-                    .curve
-                    .prepare(self.settings.tolerance_mm)?
+                Some(limits) if fixed => path
                     .nominal_axis_feed_limit(read, &self.settings.work_to_machine, limits)?
                     .iter()
                     .any(|(_, state)| *state != AxisFeedState::Within),
                 _ => false,
             };
-            if read <= max && !axis_over {
+            let bend_over = match self.settings.max_normal_accel_mm_s2 {
+                Some(limit) if fixed => {
+                    let (_, state) = path.nominal_normal_acceleration_limit(read, limit)?;
+                    state != NormalAccelerationState::Within
+                }
+                _ => false,
+            };
+            if read <= max && !axis_over && !bend_over {
                 out.push(None);
                 continue;
             }
-            // An axis exactly on its limit is refused as well (#518): a
-            // limit that is itself a step of F is one step too many.
+            // A move exactly on one of these limits is refused as well
+            // (#518): a limit that is itself a step of F is one step too
+            // many.
             let kept = self.kept_feed(plan, feed, written)?;
             let steps = (kept * (1. - 1e-10) / step_mm_min).floor();
             out.push((steps >= 1.).then_some(steps * step_mm_min));
@@ -1233,6 +1247,23 @@ impl IntentChecker {
                     motion.id,
                     ["X", "Y", "Z"][axis],
                     60. * moved / seconds
+                ));
+            }
+        }
+        // A fixed axis is held by `checked_normal_acceleration`; a decoded
+        // move is held to this one's feed and path.
+        if let (true, false, Some(limit)) = (
+            source,
+            motion.axis.is_fixed(),
+            self.settings.max_normal_accel_mm_s2,
+        ) {
+            let asked = track.bend(motion, tolerance)? / (seconds * seconds);
+            if over(asked, limit) {
+                return Err(format!(
+                    "{}, move {}: at {feed} mm/min the linear axes need {asked:.3} mm/s² to follow its path while the tool turns, more than the machine allows ({limit} mm/s², Machine.max_normal_accel_mm_s2): lower the feed below {} mm/min",
+                    motion.operation,
+                    motion.id,
+                    feed_words(feed * (limit / asked).sqrt())
                 ));
             }
         }
@@ -1504,8 +1535,8 @@ impl IntentChecker {
                             false
                         }
                         (Some(_), Some(_)) if tip_still => false,
-                        // Or slower: at what the written curve allows its
-                        // axes, where that is less than the plan's feed.
+                        // Or slower: at what the written curve allows,
+                        // where that is less than the plan's feed.
                         (Some(x), Some(y)) => {
                             let tolerance = self.settings.feed_tolerance_mm_min;
                             (x - y).abs() > tolerance
@@ -2722,6 +2753,34 @@ mod normal_limit_tests {
                 .unwrap()
                 .contains("Boundary")
         );
+    }
+    #[test]
+    fn an_arc_whose_words_make_it_tighter_runs_at_what_they_allow_and_no_slower() {
+        // Radius 2.0004 at 600 mm/min is 49.990 mm/s2; the written radius 2
+        // is 50, over 49.995, and keeps it at 600 sqrt(0.9999) = 599.96999925.
+        let (mut checker, init, _) = fixture(Some(49.995), false);
+        initialize(&mut checker, &init, false);
+        let source = arc(-0.0004, -2.0008, 600.);
+        let feeds = checker
+            .slower_feeds(
+                std::slice::from_ref(&source),
+                &[vec![arc(0., -2., 600.)]],
+                0.001,
+            )
+            .unwrap();
+        let slow = feeds[0].unwrap();
+        assert!((slow - 599.969).abs() < 1e-9, "{slow}");
+        let mut post = |decoded: Event| {
+            checker.consume(
+                std::slice::from_ref(&source),
+                &[vec![decoded]],
+                &[vec!["ARC".into()]],
+                &|| false,
+            )
+        };
+        let e = post(arc(0., -2., 599.)).err().unwrap();
+        assert!(e.contains("tool/feed differs"), "{e}");
+        post(arc(0., -2., slow)).unwrap();
     }
     #[test]
     fn lowering_checks_original_before_chords_and_disabled_limits_preserve_old_wire() {

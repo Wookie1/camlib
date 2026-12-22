@@ -7,7 +7,8 @@ import math
 import re
 import unittest
 
-from camlib.motion import Arc, Helix, Line, Motion, WorkFrame
+from camlib.dynamics import MotionPolicy
+from camlib.motion import Arc, CutterCompensation, Helix, Line, Motion, WorkFrame
 from camlib.post import (
     Machine,
     PostEngine,
@@ -51,6 +52,24 @@ def short_arc(plane):
         m, decimals=2, tolerance_mm=0.01, feed_tolerance_mm_min=0.1, max_axis_feed_mm_min=(960, 5000, 5000)
     )
     return replace(p, events=(*p.events[:3], motion)), machine, line
+
+
+def tight_arc(plane, feed=601.1, **settings):
+    """Half a turn of radius 0.502 on a machine of at most 200 mm/s2 across the path: (program, machine, its line).
+
+    sqrt(200 0.502) = 10.01998 mm/s is 601.199 mm/min. On two decimals the centre is 0.5 away and the end 1: radius
+    0.5, at which 601.1 mm/min is 200.73 mm/s2, and 200 is 10 mm/s, just under 600 mm/min."""
+    p, m = fixture()
+    if plane == 'xy':
+        curve = Arc((5, 0, 3), (6.004, 0, 3), (5.502, 0, 3), -math.pi, 'xy')
+        line = dict(G=2, X=6, Y=0, I=0.5, J=0)
+    else:
+        curve = Arc((5, 0, 3), (6.004, 0, 3), (5.502, 0, 3), math.pi, 'xz')
+        line = dict(G=3, X=6, Z=3, I=0.5, K=0)
+    machine = replace(
+        m, decimals=2, tolerance_mm=0.01, feed_tolerance_mm_min=0.1, max_normal_accel_mm_s2=200, **settings
+    )
+    return replace(p, events=(*p.events[:3], Motion(1, 'pocket', 't1', curve, feed))), machine, line
 
 
 def words_of(line):
@@ -403,6 +422,82 @@ class AxisFeedTest(unittest.TestCase):
             fast = replace(p, events=(*p.events[:3], replace(p.events[3], feed_mm_min=1002)))
             with self.assertRaisesRegex(ValueError, r'pocket: a cutting move .* feeds X at 961\.118 mm/min'):
                 list(post_program(fast, machine))
+
+    def arcs(self, program, machine, **options):
+        text = ''.join(c.text for c in post_program(program, machine, **options))
+        return [words_of(v) for v in text.splitlines() if v.startswith(('G2 ', 'G3 '))]
+
+    def test_an_arc_whose_words_make_it_tighter_is_slowed_to_the_normal_acceleration(self):
+        for plane in ('xy', 'xz'):
+            for lowering in (None, LoweringOptions(native_arcs=True)):
+                for decoder in (GCodeDecoder, NativeGCodeDecoder):
+                    with self.subTest(plane=plane, lowering=lowering, decoder=decoder.__name__):
+                        options = dict(lowering=lowering, decoder=decoder)
+                        program, machine, line = tight_arc(plane)
+                        self.assertEqual(self.arcs(program, machine, **options), [dict(line, F=599.99)])
+                        # 599 mm/min is within it on both: as planned.
+                        program, machine, line = tight_arc(plane, 599)
+                        self.assertEqual(self.arcs(program, machine, **options), [dict(line, F=599)])
+                        # 602 mm/min is 200.53 mm/s2 as planned.
+                        with self.assertRaisesRegex(ValueError, 'source motion 1 nominal normal acceleration 200.5'):
+                            self.arcs(*tight_arc(plane, 602)[:2], **options)
+
+    def test_a_scheduled_arc_is_posted_whatever_its_words_round_to(self):
+        # The scheduler takes 601.199 less its reserve, and one step more: 601.18 with none. With the usual 1 % that is
+        # 595.17, which the tighter written arc keeps too.
+        for reserve, feed in ((0, 599.99), (0.01, 595.17)):
+            with self.subTest(reserve=reserve):
+                program, machine, line = tight_arc(
+                    'xy',
+                    1000,
+                    motion_policy=MotionPolicy(1000, 6000, feed_reserve_fraction=reserve),
+                    schedule_post_feeds=True,
+                )
+                self.assertEqual(self.arcs(program, machine), [dict(line, F=feed)])
+
+    def test_a_move_the_control_offsets_is_slowed_by_the_path_it_runs(self):
+        # The tool's arc of radius 0.502 round (4.498, 3), with 0.3 mm of compensation to its left, the inside: 0.802 is
+        # written, 0.8 on two decimals, and the control runs the tool at 0.5. There 601.1 mm/min is 200.73 mm/s2 (on
+        # the written radius it would be 125), and 200 is just under 600 mm/min. The lines on and off do not bend.
+        p, m = fixture()
+        at = (5.3, 0, 3)
+        machine = replace(
+            m,
+            tools=tuple(replace(t, position_after_mm=at) for t in m.tools),
+            dialect=GCodeDialect.linuxcnc(compensation_amount_word='O'),
+            decimals=2,
+            tolerance_mm=0.01,
+            feed_tolerance_mm_min=0.1,
+            max_normal_accel_mm_s2=200,
+        )
+
+        def posted(feed, **options):
+            half = Arc((5, 3, 3), (3.996, 3, 3), (4.498, 3, 3), math.pi)
+            events = (
+                p.events[0],
+                replace(p.events[1], position_after_mm=at),
+                p.events[2],
+                CutterCompensation('left', amount_mm=0.3),
+                Motion(1, 'pocket', 't1', Line(at, (5, 3, 3)), feed),
+                Motion(2, 'pocket', 't1', half, feed),
+                CutterCompensation('off'),
+                Motion(3, 'pocket', 't1', Line((3.996, 3, 3), (3.696, 0, 3)), feed),
+            )
+            program = replace(p, initial_position_mm=at, events=events)
+            return ''.join(c.text for c in post_program(program, machine, **options)).splitlines()
+
+        for lowering in (None, LoweringOptions(native_arcs=True)):
+            for decoder in (GCodeDecoder, NativeGCodeDecoder):
+                with self.subTest(lowering=lowering, decoder=decoder.__name__):
+                    options = dict(lowering=lowering, decoder=decoder)
+                    for feed, slowed in ((601.1, 599.99), (599, 599)):
+                        lines = posted(feed, **options)
+                        cut = lines[lines.index('G41 O0.3') :]
+                        moves = [words_of(v) for v in cut if v.startswith(('G1 ', 'G3 '))]
+                        self.assertEqual([v['F'] for v in moves], [feed, slowed, feed])
+                        self.assertEqual(moves[1], dict(G=3, X=3.7, Y=3, I=-0.8, J=0, F=slowed))
+                    with self.assertRaisesRegex(ValueError, 'source motion 2 nominal normal acceleration 200.5'):
+                        posted(602, **options)
 
     def test_the_highest_feed_in_inches_is_written_a_step_lower(self):
         # 5000 mm/min is 196.85039 in/min: F196.8504 is 5000.0002, which was refused as above the machine's maximum.
