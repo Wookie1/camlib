@@ -212,7 +212,9 @@ fn a_move_whose_words_are_steeper_runs_at_what_they_allow_and_no_slower() {
     post(&mut checker, &plan, &written(slow)).unwrap();
     // Slower than its words ask is another feed than the plan's.
     let (mut checker, _) = slow_z();
-    let e = post(&mut checker, &plan, &written(most - 0.2)).err().unwrap();
+    let e = post(&mut checker, &plan, &written(most - 0.2))
+        .err()
+        .unwrap();
     assert!(e.contains("tool/feed differs"), "{e}");
     // So is slower with the planned words, which ask for nothing.
     let (mut checker, _) = slow_z();

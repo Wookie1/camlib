@@ -430,9 +430,15 @@ impl Engine {
         if events.len() > 64 {
             return Err("post consume accepts at most 64 events".into());
         }
-        self.checked_format(events, events, false, cancel, |session, (blocks, actual, held)| {
-            session.consume_held(events, actual, blocks, held, cancel)
-        })
+        self.checked_format(
+            events,
+            events,
+            false,
+            cancel,
+            |session, (blocks, actual, held)| {
+                session.consume_held(events, actual, blocks, held, cancel)
+            },
+        )
     }
 
     /// How a lowered source arc/helix is written (`PostEngine._arc_output`).
