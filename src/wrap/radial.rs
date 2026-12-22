@@ -546,8 +546,8 @@ impl Way<'_> {
         // So short a way is beside the walls as its ends are, and one that is
         // not is looked at in four parts at least.
         let short = walls.is_empty() || way <= self.op.tolerance_mm;
-        let looked = HALVINGS - halvings >= 2
-            || way <= (2. * self.w.radius * self.op.tolerance_mm).sqrt();
+        let looked =
+            HALVINGS - halvings >= 2 || way <= (2. * self.w.radius * self.op.tolerance_mm).sqrt();
         let clear = deep <= self.depth.most;
         if clear && (short || halvings == 0) {
             out.push(to);

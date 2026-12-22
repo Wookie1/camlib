@@ -243,7 +243,9 @@ pub(super) fn on_walls(
                 [a, (a + b) / 2., b]
                     .map(|r| wall.between_corners(r))
                     .into_iter()
-                    .fold([1f64, 0f64], |[low, high], [a, b]| [low.min(a), high.max(b)])
+                    .fold([1f64, 0f64], |[low, high], [a, b]| {
+                        [low.min(a), high.max(b)]
+                    })
             };
             let mut open = vec![Patch {
                 r: w.r,
