@@ -242,6 +242,7 @@ impl Path {
                 },
             },
             feed_mm_min: (kind != MoveKind::Rapid).then_some(100.),
+            axis: Default::default(),
         }
     }
 }
