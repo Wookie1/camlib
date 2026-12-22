@@ -149,9 +149,16 @@ class BevelCut:
     the sheet and any part of the torch at every tilt; the low side of the tilted nozzle counts.
 
     At a corner the beam changes direction on a loop in the scrap, the shortest that is proven clear of every part and
-    on the sheet, or leans into an inside corner along the line its two faces meet in. Where there is no room for a
-    loop the cut is refused naming the corner; ``repierce_corners=True`` stops there instead, turns the head above the
-    sheet and pierces again.
+    avoid area and on the sheet, or leans into an inside corner along the line its two faces meet in. Where there is no
+    room for a loop the cut is refused naming the corner; ``repierce_corners=True`` stops there instead, turns the head
+    above the sheet and pierces again. ``corner_loops=False`` stops so at every outside corner, for a rotator whose
+    travel does not allow a loop at each.
+
+    ``head``: ``"free"``, both joints may turn at once wherever it is proven clear; or ``"follows"``, for a control
+    whose rotator follows the path by itself (Hypertherm EDGE Connect, ``examples/bevel_head_post.py``): the head stays
+    square to the path at one tilt round every curve, on leads and on corner loops, which are then arcs, and the tilt
+    changes only along a straight stretch. A lead then needs a radius or runs in line with the edge, and a sharp inside
+    corner between bevels is refused.
 
     A hole cut in several passes needs ``slug``: ``"stays"`` when the piece its first pass cuts free stays where it lies
     (it is pierced again) or ``"falls"`` (the later passes fire in the open hole, which the post must have a word for).
@@ -181,6 +188,8 @@ class BevelCut:
     pierce_clearance_mm: float | None = field(default=None, kw_only=True)
     height_control: str = field(default="off", kw_only=True)
     repierce_corners: bool = field(default=False, kw_only=True)
+    corner_loops: bool = field(default=True, kw_only=True)
+    head: str = field(default="free", kw_only=True)
     slug: str | None = field(default=None, kw_only=True)
     reverse: bool = field(default=False, kw_only=True)
     boundary_tolerance_mm: float = field(default=0.01, kw_only=True)
@@ -197,6 +206,8 @@ class BevelCut:
                 raise ValueError(f'pass_order names faces "land", "top" and "bottom", not {face!r}')
         if self.height_control not in ("off", "straight", "all"):
             raise ValueError(f'height_control must be "off", "straight" or "all", not {self.height_control!r}')
+        if self.head not in ("free", "follows"):
+            raise ValueError(f'head must be "free" or "follows", not {self.head!r}')
         if self.slug not in (None, "stays", "falls"):
             raise ValueError(f'slug must be "stays" or "falls", not {self.slug!r}')
 

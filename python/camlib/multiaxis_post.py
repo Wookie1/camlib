@@ -2668,8 +2668,9 @@ class RotaryPostEngine(PostEngine):
         if row.lines:
             self._rows.append(row)
 
-    def _lower(self, motions):
-        """The engine's lowering of planned moves to blocks this control runs (docs/multi-axis.md, 3.4)."""
+    def _lower(self, motions, start=None):
+        """The engine's lowering of planned moves to blocks this control runs (docs/multi-axis.md, 3.4), from the rotary
+        angles ``start`` (the present ones)."""
         rw, m, d = self.rw, self.machine, self.decoder
         law = 'joints'
         if self.mode == 'tool_centre_point':
@@ -2693,7 +2694,7 @@ class RotaryPostEngine(PostEngine):
             frame=dict(origin_mm=f.origin_mm, x=f.x, y=f.y, z=f.z),
             machine=self.kin.to_dict(),
             gauge_length_mm=gauge,
-            start=[math.radians(v) for v in d.rot] + [0.0] * (2 - len(d.rot)),
+            start=[math.radians(v) for v in start or d.rot] + [0.0] * (2 - len(d.rot)),
             limits=limits,
             options=dict(
                 law=law,

@@ -593,11 +593,15 @@ impl StreamManifest {
                     return Err("a turning setup needs turning stock".into());
                 }
                 // A tilted kerf leans under the sheet's top, which only
-                // tri-dexel stock holds; a straight one needs none of it.
-                if self
-                    .tools
-                    .iter()
-                    .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam))
+                // tri-dexel stock holds; a straight one needs none of it. A
+                // run on a job's shared stock that is given its moves is a
+                // bevel program read back (#19).
+                let read_back = self.indexed.is_some() && self.operations.is_empty();
+                if !read_back
+                    && self
+                        .tools
+                        .iter()
+                        .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam))
                     && !self
                         .operations
                         .iter()

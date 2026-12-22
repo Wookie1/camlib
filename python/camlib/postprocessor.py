@@ -4875,7 +4875,10 @@ class PostEngine:
         if cls is PostEngine and getattr(machine, 'kinematics', None) is not None:
             from .multiaxis_post import RotaryPostEngine
 
-            return object.__new__(RotaryPostEngine)
+            # A post may need more of the engine than the common one does (a
+            # bevel head's beam: examples/bevel_head_post.py).
+            post = args[0] if args else kwargs.get('post')
+            return object.__new__(getattr(post, 'engine_type', RotaryPostEngine))
         return object.__new__(cls)
 
     def __init__(self, machine, post=GCodePost, *, decoder=NativeGCodeDecoder, lowering=None, setup_tolerance_mm=None):

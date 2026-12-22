@@ -27,6 +27,9 @@ const RESIDUAL: f64 = 2e-9;
 /// two rotations at coordinates within ±1e6 mm, far below any tolerance.
 const GUARD_MM: f64 = 1e-9;
 const GUARD_RAD: f64 = 1e-12;
+/// Numeric safety: what the rounding of a turn's sine and cosine leaves
+/// across an axis that comes to +Z, a few units of the last digit.
+const UPRIGHT: f64 = 4. * f64::EPSILON;
 
 fn dot(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -978,7 +981,16 @@ impl PoseMove {
                 about,
                 angle,
                 ..
-            } => rotate(*about, s * angle, *start),
+            } => {
+                let axis = rotate(*about, s * angle, *start);
+                // A move without a turn is along +Z exactly, so one that
+                // comes to +Z ends there and not a rounding beside it.
+                if axis[2] > 0. && metallic::hypot(axis[0], axis[1]) <= UPRIGHT {
+                    [0., 0., 1.]
+                } else {
+                    axis
+                }
+            }
             Law::TipLine {
                 rotary, machine, ..
             } => machine.axis(&between(&rotary[0], &rotary[1], s)),

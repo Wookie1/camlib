@@ -1350,7 +1350,40 @@ or `G64 P_ Q_` with P inside the tolerance.
 - G94 after G93 sets the feed to zero [`interp_convert.cc`, 2255-2262]:
   write F.
 
-### 4.5 No tilted plane, cylinder, polar or C-axis words
+### 4.5 A head-head machine: `5axiskins`
+
+"kinematics for XYZBC 5 axis bridge mill"
+[`src/emc/kinematics/5axiskins.c`, 1-48, 71-122].
+
+- With `L` = the pin `5axiskins.pivot-length` plus the joint W, the pose is
+  `X = JX + L sin B cos C`, `Y = JY + L sin B sin C`, `Z = JZ + L − L cos B`
+  (`fiveaxis_KinematicsForward`, with `s2r(L, C, 180 − B)`).
+- "The direction of the tilt axis is the opposite of the conventional axis
+  direction" (its note 10). **Derived:** the tool's axis is `(−sin B cos C,
+  −sin B sin C, cos B)`: C turns about +Z, B about **−Y**.
+- "pivot_length hal pin must agree with mechanical design ... and augmented
+  with current tool z offset (typ: mechanical_pivot_length +
+  motion.tooloffset.z)" (note 1). **Derived:** with `P` the distance from the
+  gauge line up to the pivot, the pose is the tool's tip with its length added
+  to Z, which `G43` takes off again: X Y Z in the program are the tip.
+- W is required (`REQUIRED_COORDINATES "XYZBCW"`) and lengthens the pivot.
+  **Decoder:** W stands at 0 and is not written; declare it.
+- Type 0, at startup, is `5axiskins` itself unless `sparm=identityfirst`
+  (`switchkinsSetup`). **Decoder:** a program that moves joints first states
+  the identity type before anything else.
+
+**A torch.** "Torch On (output) ... Usually connected to `spindle.0.on`", "Arc OK
+(input) ... Usually connected to one of the motion.digital-<nn> pins for use
+from G-code with M66" [`docs/src/plasma/plasma-cnc-primer.adoc`, "I/O Pins For
+Plasma Controllers"]: `M3 S1`, `M5`, `M66 P_ L3 Q_`. "If the timeout is exceeded,
+the wait is interrupt, and the variable #5399 will be holding the value -1"
+[`docs/src/gcode/m-code.adoc`, M66].
+
+**`G64 P_`**: "the actual path will be no more than P- away from the programmed
+endpoint"; "Set Q to zero to disable the 'Naive CAM Detector'"
+[`docs/src/gcode/g-code.adoc`, G64].
+
+### 4.6 No tilted plane, cylinder, polar or C-axis words
 
 The 2.9 G-code reference (`docs/src/gcode/g-code.adoc`) contains no G68.2,
 G43.4, G53.1, G7.1 or G12.1. The `millturn` simulation shows the shipped
@@ -1483,6 +1516,50 @@ only drawn. The transformation is per machine [HYP, 74].
   supported in bevel cutting on XPR, after `M07` [HYP, 60]; their use is
   the cut chart's.
 
+**The program round a cut.**
+
+| Word | Meaning | Source |
+|---|---|---|
+| `M36 T_`, `M37 T_` | process and station select | [HYP, 14] |
+| `G59 V5xx F_` | selects the cut chart; `V509 F<record>` for XPR | [HYP, 31, 57] |
+| `M07 CHT_ PHT_ PTO_` | XPR: cut height (0.02 to 2 in), pierce height (50 % to 400 % of it, "specified as an absolute value"), pierce time (0.001 to 10 s); "remain in effect until the next M07" | [HYP, 59-60] |
+| `G59 V603`, `V602`, `V601` | Plasma 1 on other supplies: cut height (to 1 in), pierce height factor (50 to 400 %), pierce time (to 9 s) | [HYP, 49] |
+| `M50`, `M51` | disable, enable torch height control | [HYP, 14] |
+| `G91` | incremental; every sample program is, with I J from the arc's start | [HYP, 33-34, 65-66] |
+| `M02` | end of program | [HYP, 12] |
+
+- `M07` starts "an initial height sense (IHS), then retracts to the Transfer
+  Height ... then the torch moves to the Pierce Height for the duration of the
+  Pierce Time" [809340 rev. 5.2, 143]. It touches the plate, so there is no
+  start over an open kerf. After `M08` "the THC raises the torch to the retract
+  height" [the same, 176]. **Decoder:** the program has no Z; the
+  heights are the words', the lift is declared.
+- **Derived:** the lifter moves the head straight up and down. From pierce
+  height to cut height a beam at `φ` moves `Δh tan φ` over the plate.
+- "The G41 (Enable Left Kerf Compensation) or G42 ... must immediately precede
+  the M07" [HYP, 33] is for programs the control offsets. The sample marking
+  program fires without either [HYP, 66]. An XPR loads the kerf from the chart
+  at `M07` [HYP, 57], so a program that carries the beam's own path is written
+  with `G40` and no `G41`.
+- I J in `G90` is **Not stated**: post `G91`.
+- An A word with a rotator word in one block is **Not stated**, and `C_` in a
+  cut is described for tube only [HYP, 76]: post the follower instead.
+- `M90` "Aligns rotator to tangent angle of next cut segment"; `M90-` is for
+  "when not using shortest path motion" [HYP, 68]. **Derived:** `M90` takes the
+  shortest way; which way round for exactly half a turn is **Not stated**.
+- "Two types of corner loops": linear and arc [809340 rev. 5.2, 270]. With the
+  follower on, a corner in the path asks the rotator to jump; on an arc it
+  turns with the path.
+
+**The pivot point.** On an AC head it is "typically located at the tip of the
+torch (or the end of the shield) in many bevel heads"; for one torch it is best
+6.96 mm beyond the shield, which "minimizes process shift". On an ABXYZ head
+adding the cut height to the pivot length moves it to the top of the plate
+[True Bevel technology, white paper 807830 r1, 7-12]. The sign of the angles
+depends on "whether the top angle (V cut) is considered to be positive or
+negative by the bevel head" [the same, 6]. **Decoder:** declare the place and the
+sign.
+
 ---
 
 ## 7. Where the plan is contradicted or completed
@@ -1584,6 +1661,8 @@ PDF page = printed page + n.
 | HYP | Hypertherm EDGE Connect Programmer Reference, 809550 rev. 6.1 | hypertherm.com, fileId HYP171321 | 0 |
 | HYPI | Hypertherm Phoenix 9 Series Installation and Setup Manual, 806410 rev. 11 | hypertherm.com, fileId HYP104318 | 0 |
 | | Hypertherm EDGE Connect Installation and Setup Manual, 809340 rev. 1 | irp-cdn.multiscreensite.com (copy) | 0 |
+| | the same, rev. 5.2 | xnet.hypertherm.com/Xnet/library/download, file HYP171324 | 0 |
+| | Hypertherm True Bevel technology, bevel compensation cut charts, white paper 807830 rev. 1 | hypertherm.com/globalassets/learn-about-cutting/articles/wp_807830r1.pdf | 0 |
 | | WinCNC Users Guide, Controller 3.0, revision 3.14 | wincnc.net | 0 |
 | | LinuxCNC 2.9 source and documentation, commit `401819e` | github.com/LinuxCNC/linuxcnc | |
 

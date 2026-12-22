@@ -759,13 +759,44 @@ held at an angle by a table in the `joints` mode from the same JSON
 (`kinematics`, `rotary_setup`, `rotary_clamp_codes`, `dialect.rotary_words`).
 Heads and the other modes are the Python posts'.
 
+### Bevel heads
+
+`examples/bevel_head_post.py` posts [`BevelCut`](operations.md#plasma-and-laser-bevel-cutting-bevelcut)
+for a torch on a rotator and a tilt. What the words mean is quoted in
+[Multi-axis controllers](multi-axis-controllers.md), sections 4 and 6.
+
+A cut is taken as a whole, from the rapids that bring the torch to it to the
+end of the beam. The head turns to it with the beam off. Where an upright cut
+is followed by a tilted one, the rotator turns on the way along the upright cut;
+a head that would have to turn over one place with the beam on is refused, and
+so is any program read back with its beam on in a rapid or while the head turns
+on the spot.
+
+| | LinuxCNC (`post_linuxcnc_bevel`) | EDGE Connect (`post_edge_connect`) |
+| --- | --- | --- |
+| Head | `five_axis_kins`: C about Z, B the other way than usual, as the module has it | `tilt_rotator`: C about Z, then A, through one point of the torch's line, no transformation |
+| Plan with | either `head` | `head="follows"`, `Lead`s with a radius, `power_percent=100` |
+| `X Y (Z)` | the nozzle, between `M428` and `M429` | the pivot point; no Z: the height is the control's |
+| Rotator | the word `C` | follows the path (`M29`), aligned before each cut (`M90`) from home (`M76`) where its travel asks for it; held (`M28`) while the tilt changes |
+| Pierce | `G4 P` after `M3 S1`, and with `arc_ok` a wait for the arc that aborts | `CHT`, `PHT` and `PTO` on the `M07` line, or `G59 V601`-`V603` |
+| Arcs of a tilted cut | short lines | `G02`/`G03` |
+| Must be declared | the kinematics words, the pivot length and its pin, W at 0, the `G64` blend | which way a positive A leans, the travel C is 0 for, the pivot's place on the beam, the process blocks, the lift after `M08`, how far the nozzle may move along its beam |
+
+EDGE Connect moves the head straight down from the pierce height to the cut
+height, so a tilted beam pierced higher than it cuts comes in from the side:
+`pierce_shift_mm` allows it, and that much more belongs in
+`pierce_clearance_mm`. A nozzle that is not at the pivot point rises or sinks as
+the tilt changes, up to `standoff_tolerance_mm`; the program's points are placed
+so that the beam's line stays the planned one.
+
 ### Writing a post for another control
 
 `camlib.multiaxis_post.RotaryPost` and `RotaryDecoder` are mixed into a
 three-axis post and its decoder (`class MyPost(RotaryPost, MyThreeAxisPost)`).
 The post's hooks write words: `enter_mode` and `leave_mode` (a mode's start and
 end), `on_turn`, `on_rotary_clamp`, `on_machine_move`, `on_straight`,
-`on_feed_mode`, `on_law`, `tip_words`. The decoder's `mode_block` reads the mode words back, from the
+`on_feed_mode`, `on_law`, `tip_words`. A post that needs more of the engine
+names its own (`engine_type`). The decoder's `mode_block` reads the mode words back, from the
 manual and not from the post. `RotaryGCodePost` and `RotaryGCodeDecoder` are
 the pair for a control with explicit positions only.
 
@@ -792,6 +823,7 @@ them against your machine before use:
 | `haas_rotary_post.py` | Haas NGC, rotary axes | [setup notes](haas-rotary-post.md); explicit positions, `G254`, `G268`, `G234`, `G107` |
 | `linuxcnc_rotary_post.py` | LinuxCNC 2.9, rotary axes | [setup notes](linuxcnc-rotary-post.md); explicit positions, tool centre point through switchable kinematics |
 | `centroid_rotary_post.py` | Centroid CNC12 mill, rotary axes | [setup notes](centroid-rotary-post.md); explicit positions, `G43.4` |
+| `bevel_head_post.py` | LinuxCNC 2.9 with `5axiskins`, and Hypertherm EDGE Connect with a tilt-rotator (bevel cutting) | [Bevel heads](#bevel-heads); `M428`, `M3`/`M5`, `G93`; or `M29`, `M90`, `G01 X Y A`, `M07`/`M08` |
 | `qtplasmac_post.py` | LinuxCNC 2.9 QtPlasmaC (plasma) | [setup notes](qtplasmac-post.md) |
 | `centroid_plasma_post.py` | Centroid CNC12 plasma (Acorn THC) | [setup notes](centroid-plasma-post.md) |
 | `wincnc_plasma_post.py` | WinCNC 3.x plasma (WinCNC THC) | [setup notes](wincnc-plasma-post.md) |

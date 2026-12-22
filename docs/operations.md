@@ -4915,11 +4915,14 @@ cut = BevelCut("bevel", torch, parts,
   face. The report's `faces` give the offsets at the top and the bottom.
 - **Outside corners.** The head turns and tilts on a loop in the scrap ("a
   corner loop is used by the CAM software to reposition the bevel head",
-  809340 r1, p. 249): on past the corner, across while it turns, and back
-  before the next edge, or square out of one kerf and into the other,
-  whichever is shorter. The size is found: the smallest whose whole beam,
-  through the whole sheet, is proven clear of every part, with its kerf on
-  the sheet. A pass's own start needs none when it begins at a corner
+  809340 r5.2, p. 270). It leaves the one edge on past the corner, square out
+  of the kerf or between the two, comes to the next edge likewise, each by a
+  size of its own, and the head turns on the stretch across: about the
+  vertical at one tilt, or by the beam's shortest turn. They are all tried
+  from the shortest on, and the first whose whole beam, through the whole
+  sheet, is proven clear of every part and avoid area, with its kerf on the
+  sheet, is cut: so a loop goes past a clamp or a neighbour, or round it. A
+  pass's own start needs none when it begins at a corner
   (`Lead.line(length, 0)`). Corners of up to 10 degrees between edges of one
   bevel, a curve drawn as short lines, are rolled round where that is clear.
 - **Inside corners** have no scrap beyond them. The beam leans, within the
@@ -4930,11 +4933,34 @@ cut = BevelCut("bevel", torch, parts,
   gives every corner's `angle_deg`.
 - **No room for a loop**: the cut is refused naming the corner.
   `repierce_corners=True` stops past the corner instead, turns the head above
-  the sheet and pierces again beside the next edge.
+  the sheet and pierces again beside the next edge. With `corner_loops=False`
+  it does so at every outside corner: for a rotator whose cables do not allow
+  a loop at each.
+- **A head that follows the path**: `head="follows"`, for a control whose
+  rotator keeps square to the path by itself (Hypertherm EDGE Connect). The
+  head then turns only as the path does, at one tilt round every curve: leads
+  need a radius or run in line with the edge, a corner loop is an arc that
+  goes the long way round and crosses its own kerf once (the manual's "arc
+  corner loop"), and the tilt changes on a straight stretch before or after
+  it. A lead's radius on a wide V has to clear the foot of the leaning beam,
+  `thickness * tan(angle)` further out than the cut at the top. A sharp inside
+  corner between bevels is refused: round it in the drawing. Leave it `"free"`
+  on a control that moves both joints as it is told.
 - **Leads and pierces** tilt with the cut they belong to. The pierce keeps
   half the kerf and `pierce_clearance_mm` from every part along its whole
   tilted length, stands on the sheet, and stands on plate that no earlier
-  kerf has opened at any depth: a later pass begins elsewhere, or is refused.
+  kerf has opened at any depth. A later pass of the same edge is therefore
+  pierced beyond the kerf of the pass before it, with its lead-in made longer
+  where it has to be: in fixed order over the lead's shape and the places round
+  the loop, the shortest that is proven clear of every part. It is refused only
+  where none of them ends on whole plate.
+- **Crossing an open kerf.** Such a lead runs over the earlier kerf with the
+  beam on, and there the arc has no plate under it for a moment, where a plasma
+  arc can stretch or go out. A Y bevel's second pass does it twice, on its
+  lead-in and its lead-out, and so does each of a K bevel's later passes. The
+  report's `kerf_crossings` counts these leads; without a lead-out
+  (`lead_out=Lead(0, 0)`) there are half as many, and `pass_order` says which
+  pass goes first.
   In a hole the leads are shortened, or the pierce moved to about the middle,
   where they do not fit; the report's `diagnostics` say so.
 - **Holes in several passes.** The first pass cuts the slug free. `slug` says
@@ -4957,9 +4983,15 @@ cut = BevelCut("bevel", torch, parts,
 Every fed move is proven clear of the finished side faces of every part, by
 the beam's cylinder through the whole sheet, before any motion is produced.
 The sheet is then cut by that cylinder (`docs/multi-axis.md` 5.7, 9.2), so the
-simulated edge has its bevel. The moves are planned with the beam's direction
-on each (`motion["axis"]`) and are lowered and posted by the machine's
-kinematics like any turning axis.
+simulated edge has its bevel.
+
+**Posting.** The moves are planned with the beam's direction on each
+(`motion["axis"]`). `examples/bevel_head_post.py` lowers them to the head's
+joints and writes them for LinuxCNC with `5axiskins` and for Hypertherm EDGE
+Connect, reads the program back from its words, and compares every block's
+nozzle and tilt with the plan ([Posts](posts.md#bevel-heads)). `Job.post_program`
+of a job with a shared stock (`Job(stock=DexelStockSpec(...))`, the head in
+`Setup.rotary`) then cuts the sheet with the program as it was read back.
 
 Not included: leads kept off chosen edges, nesting room for bevels, common
 lines, bridges, micro-joints and chains; a straight sheet's `ThermalCut` has

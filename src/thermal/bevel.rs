@@ -24,9 +24,14 @@
 //! **Corners.** The head cannot change its tilt or its direction on the part.
 //! At an outside corner, and where a face steps back, the cut runs on past
 //! the end of the edge, turns in the scrap and comes back before the next
-//! edge (a "linear corner loop", 809340 r1, p. 249, where a loop too small
-//! clips the corner); the shortest of two shapes that is proven clear is
-//! cut. At an inside corner there is no scrap beyond the corner, and none is
+//! edge (a "linear corner loop", 809340 r5.2, p. 270, where a loop too small
+//! clips the corner). The loop leaves the one edge on past the corner, square
+//! out of the kerf or between the two, comes to the next edge likewise, and
+//! the head turns between; of all of these, in every size, the shortest that
+//! is proven clear of every part, on the sheet and out of the avoid areas is
+//! cut. A head that follows the path (`HeadTurn::Follows`) goes round on an
+//! arc instead (the same page's "arc corner loop").
+//! At an inside corner there is no scrap beyond the corner, and none is
 //! needed: a beam that leans within the plane of the face it cuts stays
 //! against that face along its whole length, so it leans over, on the way
 //! into the corner, to the line the two faces meet in, stands against both
@@ -41,6 +46,7 @@
 use super::{Lead, add, cross, lead_arcs, leads};
 use crate::{
     kinematics::{PoseMove, turn_between},
+    limits::PreparedLimits,
     motion::{AxisLaw, Curve, Event, Motion, MoveKind, Vec3, WorkFrame},
     planar::{Component, ConstructionOptions, PlanarRegion, PreparedRegion},
     pocket::{ResidualStatus, Stroke},
@@ -52,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use shape::{Course, Edge, P2, Plane, Profile};
 use std::{
     collections::VecDeque,
-    f64::consts::{FRAC_PI_4, PI, TAU},
+    f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI, TAU},
 };
 
 mod beam;
@@ -65,6 +71,14 @@ pub use shape::CutFace;
 /// edges of one bevel are a curve drawn as short lines: the beam rolls round
 /// them where that is clear of the part, instead of looping at each.
 const ROLL_RAD: f64 = PI / 18.;
+
+/// The ways a corner loop leaves the one edge and comes to the next, along the
+/// edge and out of its kerf: on past the corner, square out, and between.
+const WAYS: [P2; 3] = [[1., 0.], [0., 1.], [FRAC_1_SQRT_2, FRAC_1_SQRT_2]];
+/// How much a loop's size grows from one try to the next.
+const GROWTH: f64 = 1.5;
+/// Halvings between the last size that failed and the first that is clear.
+const HALVINGS: usize = 6;
 
 /// A bevel's faces. Angles are from the vertical, in degrees; depths and
 /// lands are measured straight down through the sheet.
@@ -165,6 +179,22 @@ pub enum HeightControlOn {
     All,
 }
 
+/// How the head turns while the beam is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadTurn {
+    /// Any way that is proven clear: both joints at once between two edges,
+    /// and leaning into an inside corner.
+    #[default]
+    Free,
+    /// Square to the path and at one tilt round every curve, leads and corner
+    /// loops included; the tilt changes only along a straight stretch. For a
+    /// control whose rotator follows the path by itself (Hypertherm EDGE
+    /// Connect Programmer Reference 809550 r6.1: `M29`, "automatic control of
+    /// C axis", p. 13, and `G01 X Y A`, p. 76).
+    Follows,
+}
+
 /// What becomes of the piece a hole's first pass cuts free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,6 +211,9 @@ fn full_power() -> f64 {
 }
 fn boundary_tolerance() -> f64 {
     0.01
+}
+fn looped() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -233,6 +266,14 @@ pub struct BevelCutOperation {
     /// sheet and pierce again. False: such a corner refuses the cut.
     #[serde(default)]
     pub repierce_corners: bool,
+    /// False: no corner is looped, and the cut stops past every corner the
+    /// beam must turn at, for a rotator without the travel for the loops.
+    /// Needs `repierce_corners`.
+    #[serde(default = "looped")]
+    pub corner_loops: bool,
+    /// How the head may turn while it cuts.
+    #[serde(default)]
+    pub head: HeadTurn,
     /// Needed when a hole is cut in more than one pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<Slug>,
@@ -313,6 +354,10 @@ pub struct BevelCutReport {
     pub pierces: usize,
     /// Passes fired in an open hole instead of pierced (`slug`).
     pub open_starts: usize,
+    /// Leads that run across a kerf cut before them with the beam on, where
+    /// it has no plate under it for a moment: those of the later passes of an
+    /// edge, which is pierced beyond its earlier kerf.
+    pub kerf_crossings: usize,
     /// Loop order: (part index, hole index or None for the outline).
     pub order: Vec<(usize, Option<usize>)>,
     pub faces: Vec<FaceReport>,
@@ -490,8 +535,29 @@ struct Chain {
     open: bool,
 }
 
+/// How the head turns on the stretch across a corner loop, in the order they
+/// are tried.
+#[derive(Clone, Copy)]
+enum Swing {
+    /// About the vertical, its tilt kept, the short way round.
+    Short,
+    /// The beam's shortest turn from the one direction to the other.
+    Direct,
+    /// About the vertical, the long way round.
+    Long,
+}
+/// A place the beam reaches straight from the edge it leaves (or comes
+/// straight to the next edge from), its direction kept, proven clear on the
+/// way: which of `WAYS`, and the size's place in the list.
+struct Aside {
+    way: usize,
+    step: usize,
+    stand: Stand,
+}
+
 struct Planner<'a, C: CancelSignal> {
     op: &'a BevelCutOperation,
+    limits: Option<PreparedLimits>,
     parts: Parts,
     kerfs: Kerfs,
     top: f64,
@@ -509,6 +575,8 @@ struct Planner<'a, C: CancelSignal> {
     torch: Vec<[f64; 2]>,
     sheet: [P2; 2],
     corners: Vec<CornerReport>,
+    /// Leads that run across a kerf cut before them.
+    crossings: usize,
     diagnostics: Vec<String>,
     cancel: &'a C,
 }
@@ -519,6 +587,15 @@ fn unit(v: P2) -> Option<P2> {
 }
 fn dot(a: P2, b: P2) -> f64 {
     a[0] * b[0] + a[1] * b[1]
+}
+/// `p` turned about `center`, counter-clockwise.
+fn turned(p: P2, center: P2, angle: f64) -> P2 {
+    let (sin, cos) = metallic::sincos(angle);
+    let u = [p[0] - center[0], p[1] - center[1]];
+    [
+        center[0] + cos * u[0] - sin * u[1],
+        center[1] + sin * u[0] + cos * u[1],
+    ]
 }
 
 impl<C: CancelSignal> Planner<'_, C> {
@@ -746,11 +823,64 @@ impl<C: CancelSignal> Planner<'_, C> {
         }
         Ok(worst)
     }
+    /// The kerf of a move keeps the machining limits.
+    fn allowed(&self, leg: &Leg) -> Result<bool, String> {
+        match &self.limits {
+            Some(limits) => kept(
+                limits,
+                &self.pose(leg)?,
+                [self.bottom, self.top],
+                self.half,
+                self.cancel,
+            ),
+            None => Ok(true),
+        }
+    }
+    /// A move may be cut in the scrap: on the sheet, within the limits and
+    /// clear of every part.
+    fn all_free(&self, legs: &[Leg]) -> Result<bool, String> {
+        for leg in legs {
+            if self.off(leg)?.is_some() || !self.allowed(leg)? || self.clear(leg)?.is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// A quick look at a move, from its middle out. False: some place of it
+    /// is not clear of a part, and the proof would fail. True says nothing.
+    fn glimpse(&self, leg: &Leg) -> Result<bool, String> {
+        let pose = self.pose(leg)?;
+        for k in [4, 2, 6, 1, 3, 5, 7] {
+            let at = pose.pose(f64::from(k) / 8.)?;
+            let l = (at.tip[2] - self.bottom + self.half) / at.axis[2];
+            let foot: Vec3 = std::array::from_fn(|c| at.tip[c] - l * at.axis[c]);
+            if self.parts.still(at.tip, foot, self.needed).is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// As [`Self::all_free`], where most tries are expected to fail.
+    fn turns_free(&self, legs: &[Leg]) -> Result<bool, String> {
+        for leg in legs.iter().step_by(1 + legs.len() / 16) {
+            if !self.glimpse(leg)? {
+                return Ok(false);
+            }
+        }
+        self.all_free(legs)
+    }
     /// Why a move may not be cut; none when it may.
     fn fault(&self, leg: &Leg, what: &str) -> Result<Option<String>, String> {
         if let Some((at, by)) = self.off(leg)? {
             return Ok(Some(format!(
                 "the {what} leaves the sheet near ({:.3}, {:.3}): its kerf stands {by:.3} mm past the sheet's edge; move the part in or use a larger sheet",
+                at[0], at[1]
+            )));
+        }
+        if !self.allowed(leg)? {
+            let at = leg.curve.start();
+            return Ok(Some(format!(
+                "the {what} near ({:.3}, {:.3}) reaches an avoid area or leaves containment; change the limits or part placement",
                 at[0], at[1]
             )));
         }
@@ -928,6 +1058,12 @@ impl<C: CancelSignal> Planner<'_, C> {
                 through: round,
             }));
         }
+        if self.op.head == HeadTurn::Follows && (pa.plane.slope != 0. || pb.plane.slope != 0.) {
+            return Err(format!(
+                "at the inside corner near ({:.3}, {:.3}) the beam must lean into the corner and out again, which a head that follows the path does not do: round the corner in the drawing, by more than the beam's offset from the edge there, or cut it on a control that turns both joints at once (head=\"free\")",
+                at[0], at[1]
+            ));
+        }
         // An inside corner: the beam's axis comes to stand on the line both
         // faces' paths meet in.
         let mut met = vec![];
@@ -1031,11 +1167,61 @@ impl<C: CancelSignal> Planner<'_, C> {
         Ok(true)
     }
 
+    /// The place `size` from the end of an edge's cut, or `back` before the
+    /// start of the next one's, one of `WAYS` off it.
+    fn aside(end: &End, back: bool, way: usize, size: f64) -> Stand {
+        let [on, out] = WAYS[way];
+        end.stand
+            .moved(end.tangent, if back { -on * size } else { on * size })
+            .moved(end.normal, out * size)
+    }
+    /// The stretch across a corner loop, the head turning as `swing` says;
+    /// none where it cannot turn so.
+    fn swung(&self, a: &Stand, b: &Stand, swing: Swing, feed: f64) -> Option<Vec<Leg>> {
+        let mut legs = self.path(&[*a, *b], feed, Part::Corner).ok()?;
+        if matches!(swing, Swing::Direct) {
+            return Some(legs);
+        }
+        let leg = legs.first_mut()?;
+        let (from, to) = (self.axis(a), self.axis(b));
+        let (p, q) = ([from[0], from[1]], [to[0], to[1]]);
+        // About the vertical only between two directions of one tilt.
+        if (from[2] - to[2]).abs() > 1e-12 || metallic::hypot(p[0], p[1]) < 1e-9 {
+            return None;
+        }
+        let short = shape::bend(p, q);
+        if short.abs() < 1e-9 {
+            return None;
+        }
+        leg.axis = AxisLaw::Turn {
+            start: from,
+            about: [0., 0., 1.],
+            angle_rad: match swing {
+                Swing::Long => short - short.signum() * TAU,
+                _ => short,
+            },
+        };
+        leg.upright = from[2];
+        Some(legs)
+    }
+    /// The sizes a loop is tried in, up to `reach`.
+    fn sizes(&self, reach: f64) -> Vec<f64> {
+        let mut sizes = vec![0.];
+        let mut size = self.half / 4.;
+        while size <= reach {
+            sizes.push(size);
+            size *= GROWTH;
+        }
+        sizes
+    }
+
     /// The shortest way for the beam from the end of one edge's cut to the
-    /// start of the next one's through the scrap: on past the corner and
-    /// back before the next edge, or square out of the one kerf and into the
-    /// other, turning on the stretch between. Every stretch is proven clear
-    /// of every part and on the sheet. None: no such way up to `reach`.
+    /// start of the next one's through the scrap: straight off the one edge
+    /// one of `WAYS`, across while the head turns, and straight to the other
+    /// edge one of them, each side by a size of its own. All of these are
+    /// tried from the shortest on, each proven clear of every part, on the
+    /// sheet and within the limits, so a loop finds its way beside, before or
+    /// round what lies in the scrap. None: there is none up to `reach`.
     fn corner_loop(
         &self,
         end: &End,
@@ -1043,85 +1229,312 @@ impl<C: CancelSignal> Planner<'_, C> {
         reach: f64,
         feed: f64,
     ) -> Result<Option<Vec<Leg>>, String> {
-        let attempt = |on: bool, u: f64, v: f64| -> Result<Option<(Vec<Leg>, f64)>, String> {
-            let (out, back) = if on {
-                (
-                    end.stand.moved(end.tangent, u),
-                    start.stand.moved(start.tangent, -v),
-                )
-            } else {
-                (
-                    end.stand.moved(end.normal, u),
-                    start.stand.moved(start.normal, v),
-                )
-            };
-            let Ok(legs) = self.path(&[end.stand, out, back, start.stand], feed, Part::Corner)
-            else {
-                return Ok(None);
-            };
-            for leg in &legs {
-                if self.off(leg)?.is_some() || self.clear(leg)?.is_err() {
-                    return Ok(None);
+        if self.op.head == HeadTurn::Follows {
+            return self.following_loop(end, start, reach, feed);
+        }
+        let sizes = self.sizes(reach);
+        let ends = [end, start];
+        let mut sides: [Vec<Aside>; 2] = [vec![], vec![]];
+        for (k, side) in sides.iter_mut().enumerate() {
+            side.push(Aside {
+                way: 0,
+                step: 0,
+                stand: ends[k].stand,
+            });
+            for way in 0..WAYS.len() {
+                for (step, &size) in sizes.iter().enumerate().skip(1) {
+                    let stand = Self::aside(ends[k], k == 1, way, size);
+                    let legs = self.path(&[ends[k].stand, stand], feed, Part::Corner)?;
+                    // A longer stretch the same way runs over this one.
+                    if !self.all_free(&legs)? {
+                        break;
+                    }
+                    side.push(Aside { way, step, stand });
                 }
             }
-            let length = legs.iter().map(Leg::length).sum();
-            Ok(Some((legs, length)))
-        };
-        if let Some((legs, _)) = attempt(true, 0., 0.)? {
-            return Ok(Some(legs));
         }
-        let mut best: Option<(Vec<Leg>, f64)> = None;
-        for on in [true, false] {
+        let height = self.op.cut_height_mm;
+        let mut tries: Vec<(f64, usize, usize)> = vec![];
+        for (i, a) in sides[0].iter().enumerate() {
+            let from = self.nozzle(&a.stand, height);
+            for (j, b) in sides[1].iter().enumerate() {
+                let across = distance(from, self.nozzle(&b.stand, height));
+                tries.push((sizes[a.step] + across + sizes[b.step], i, j));
+            }
+        }
+        tries.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        });
+        for (_, i, j) in tries {
             if self.cancel.is_cancelled() {
                 return Err("bevel cut planning cancelled".into());
             }
-            // Both sides alike, or one side alone where the other has no
-            // room.
-            let sides = [[1., 1.], [1., 0.], [0., 1.]];
-            let (mut under, mut over) = (0., self.half / 4.);
-            let mut found = None;
-            while found.is_none() && over <= reach && best.as_ref().is_none_or(|b| over < b.1) {
-                for side in sides {
-                    if let Some(way) = attempt(on, side[0] * over, side[1] * over)? {
-                        found = Some((side, way));
-                        break;
-                    }
-                }
-                if found.is_none() {
-                    (under, over) = (over, over * 1.3);
+            let asides = [&sides[0][i], &sides[1][j]];
+            for swing in [Swing::Short, Swing::Direct, Swing::Long] {
+                let Some(turn) = self.swung(&asides[0].stand, &asides[1].stand, swing, feed) else {
+                    continue;
+                };
+                if self.turns_free(&turn)? {
+                    return self.tightened(ends, asides, swing, &sizes, feed);
                 }
             }
-            let Some((side, mut way)) = found else {
+        }
+        Ok(None)
+    }
+    /// A loop found clear, each side made as short as it stays so: between
+    /// the size found and the one before it.
+    fn tightened(
+        &self,
+        ends: [&End; 2],
+        found: [&Aside; 2],
+        swing: Swing,
+        sizes: &[f64],
+        feed: f64,
+    ) -> Result<Option<Vec<Leg>>, String> {
+        let whole = |size: [f64; 2]| -> Result<Option<Vec<Leg>>, String> {
+            let [out, back] =
+                [0, 1].map(|k| Self::aside(ends[k], k == 1, found[k].way, size[k]));
+            let Some(turn) = self.swung(&out, &back, swing, feed) else {
+                return Ok(None);
+            };
+            if !self.turns_free(&turn)? {
+                return Ok(None);
+            }
+            let mut legs = self.path(&[ends[0].stand, out], feed, Part::Corner)?;
+            legs.extend(turn);
+            legs.extend(self.path(&[back, ends[1].stand], feed, Part::Corner)?);
+            Ok(Some(legs))
+        };
+        let mut size = found.map(|a| sizes[a.step]);
+        let mut best = whole(size)?;
+        for (k, aside) in found.iter().enumerate() {
+            if aside.step == 0 {
+                continue;
+            }
+            let mut under = sizes[aside.step - 1];
+            for _ in 0..HALVINGS {
+                let mut trial = size;
+                trial[k] = (under + size[k]) / 2.;
+                match whole(trial)? {
+                    Some(legs) => (best, size) = (Some(legs), trial),
+                    None => under = trial[k],
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// The beam turned about the vertical through `center` by `sweep`, its
+    /// tilt kept, and where it then stands. Upright, the nozzle runs the arc
+    /// itself; tilted it runs chords, as along a tilted arc of an edge. The
+    /// feed is along the sheet's top, and the nozzle runs another radius.
+    fn swept(
+        &self,
+        from: &Stand,
+        center: P2,
+        sweep: f64,
+        feed: f64,
+        part: Part,
+    ) -> Result<(Vec<Leg>, Stand), String> {
+        let at = |angle: f64| Stand {
+            top: turned(from.top, center, angle),
+            bottom: turned(from.bottom, center, angle),
+        };
+        let far = |p: P2| metallic::hypot(p[0] - center[0], p[1] - center[1]);
+        let height = self.op.cut_height_mm;
+        let nozzle = self.nozzle(from, height);
+        let run = far([nozzle[0], nozzle[1]]);
+        if run < 1e-3 {
+            return Err(format!(
+                "the head would turn about ({:.3}, {:.3}), where its nozzle stands: change the radius there",
+                center[0], center[1]
+            ));
+        }
+        let upright = self.axis(from)[2];
+        let straight = self.axis(from) == [0., 0., 1.];
+        let most = if straight {
+            PI
+        } else {
+            (2. * self.margin / run).sqrt().min(FRAC_PI_4)
+        };
+        let count = (sweep.abs() / most - 1e-9).ceil().max(1.) as usize;
+        let angle = |k: usize| sweep * k as f64 / count as f64;
+        let cut = far(from.top);
+        let feed = if straight || cut < 1e-6 {
+            feed
+        } else {
+            feed * run / cut
+        };
+        let legs = (0..count)
+            .map(|k| {
+                let (a, b) = (at(angle(k)), at(angle(k + 1)));
+                let (start, end) = (self.nozzle(&a, height), self.nozzle(&b, height));
+                let (curve, axis) = if straight {
+                    let arc = Curve::Arc {
+                        start,
+                        end,
+                        center: [center[0], center[1], start[2]],
+                        plane: crate::motion::Plane::Xy,
+                        sweep_rad: sweep / count as f64,
+                    };
+                    (arc, AxisLaw::Fixed)
+                } else {
+                    let turn = AxisLaw::Turn {
+                        start: self.axis(&a),
+                        about: [0., 0., 1.],
+                        angle_rad: sweep / count as f64,
+                    };
+                    (Curve::Line { start, end }, turn)
+                };
+                Leg {
+                    curve,
+                    axis,
+                    feed,
+                    part,
+                    upright,
+                }
+            })
+            .collect();
+        Ok((legs, at(sweep)))
+    }
+
+    /// The corner loop of a head that follows the path: straight on past the
+    /// corner, round on an arc that turns away from the part until it lies in
+    /// line with the next edge, and straight on into that. Two edges of
+    /// different tilts change over on the straight stretch before the arc, or
+    /// on the one after it.
+    fn following_loop(
+        &self,
+        end: &End,
+        start: &End,
+        reach: f64,
+        feed: f64,
+    ) -> Result<Option<Vec<Leg>>, String> {
+        let turn = shape::bend(end.tangent, start.tangent);
+        if turn.abs() <= shape::SMOOTH_RAD || PI - turn.abs() <= shape::SMOOTH_RAD {
+            return Ok(None);
+        }
+        // How far the beam leans over each edge, across it.
+        let lean = |e: &End| {
+            let d = [
+                e.stand.top[0] - e.stand.bottom[0],
+                e.stand.top[1] - e.stand.bottom[1],
+            ];
+            (dot(d, e.tangent).abs() <= 1e-6).then(|| dot(d, e.normal))
+        };
+        let (Some(first), Some(last)) = (lean(end), lean(start)) else {
+            return Ok(None);
+        };
+        let one = (first - last).abs() <= 1e-9;
+        // Where the two cuts' lines at the sheet's top cross: `past` beyond
+        // the end of the one, `before` beyond the start of the other.
+        let gap = [
+            start.stand.top[0] - end.stand.top[0],
+            start.stand.top[1] - end.stand.top[1],
+        ];
+        let det = cross(end.tangent, start.tangent);
+        let (past, before) = (
+            cross(gap, start.tangent) / det,
+            cross(gap, end.tangent) / det,
+        );
+        let least = (-past).max(before).max(0.);
+        let on = |e: &End, along: f64, lean: f64| {
+            let top = add(e.stand.top, e.tangent, along);
+            Stand {
+                top,
+                bottom: add(top, e.normal, -lean),
+            }
+        };
+        let sweep = turn - turn.signum() * TAU;
+        let left = [-end.tangent[1], end.tangent[0]];
+        let attempt = |room: f64| -> Result<Option<Vec<Leg>>, String> {
+            // The arc touches both lines this far from where they cross.
+            let touch = least + room;
+            let radius = touch * metallic::tan((PI - turn.abs()) / 2.);
+            let (run, back) = (past + touch, touch - before);
+            for tilt_first in [true, false] {
+                if one && !tilt_first {
+                    break;
+                }
+                let held = if tilt_first { last } else { first };
+                let begin = on(end, run, held);
+                let center = add(begin.top, left, sweep.signum() * radius);
+                let mut into = vec![end.stand];
+                if !one && tilt_first {
+                    into.push(on(end, run / 2., first));
+                }
+                into.push(begin);
+                let Ok((arc, arrived)) = self.swept(&begin, center, sweep, feed, Part::Corner)
+                else {
+                    continue;
+                };
+                let mut away = vec![arrived];
+                if !tilt_first {
+                    away.push(on(start, -back / 2., last));
+                }
+                away.push(start.stand);
+                let (Ok(mut legs), Ok(out)) = (
+                    self.path(&into, feed, Part::Corner),
+                    self.path(&away, feed, Part::Corner),
+                ) else {
+                    continue;
+                };
+                legs.extend(arc);
+                legs.extend(out);
+                if self.turns_free(&legs)? {
+                    return Ok(Some(legs));
+                }
+            }
+            Ok(None)
+        };
+        let mut under = 0.;
+        for size in self.sizes(reach) {
+            if self.cancel.is_cancelled() {
+                return Err("bevel cut planning cancelled".into());
+            }
+            let Some(mut best) = attempt(size)? else {
+                under = size;
                 continue;
             };
-            for _ in 0..8 {
+            let mut over = size;
+            for _ in 0..HALVINGS {
                 let mid = (under + over) / 2.;
-                match attempt(on, side[0] * mid, side[1] * mid)? {
-                    Some(shorter) => (way, over) = (shorter, mid),
+                match attempt(mid)? {
+                    Some(legs) => (best, over) = (legs, mid),
                     None => under = mid,
                 }
             }
-            // Then either side by itself, while the other stays.
-            let mut size = [side[0] * over, side[1] * over];
-            for k in 0..2 {
-                let (mut under, mut over) = (0., size[k]);
-                for _ in 0..8 {
-                    let mut trial = size;
-                    trial[k] = (under + over) / 2.;
-                    match attempt(on, trial[0], trial[1])? {
-                        Some(shorter) => (way, over) = (shorter, trial[k]),
-                        None => under = trial[k],
-                    }
-                }
-                size[k] = over;
-            }
-            if best.as_ref().is_none_or(|b| way.1 < b.1) {
-                best = Some(way);
-            }
+            return Ok(Some(best));
         }
-        Ok(best.map(|b| b.0))
+        Ok(None)
     }
 
+    /// Whether the head turns with the path here: it follows, and is tilted.
+    fn follows(&self, end: &End) -> bool {
+        self.op.head == HeadTurn::Follows && self.axis(&end.stand) != [0., 0., 1.]
+    }
+    /// Where a lead lies for the point `p` of the beam, which stands at the
+    /// sheet's top or bottom where the lead meets the cut: its far end, the
+    /// end of its arc away from the cut, and the arc's centre.
+    fn lead_at(&self, end: &End, lead: &Lead, out: bool, scrap: f64, p: P2) -> [P2; 3] {
+        let top = end.stand.top;
+        let (far, near, center) = if out {
+            let l = leads::lead_out(top, end.tangent, end.normal, lead);
+            (l.q, l.b, l.center)
+        } else {
+            let l = leads::lead_in(top, end.tangent, end.normal, lead);
+            (l.pierce, l.a, l.center)
+        };
+        if self.follows(end) && lead.radius_mm > 0. {
+            let sweep = scrap * lead.sweep_rad();
+            let at = turned(p, center, if out { sweep } else { -sweep });
+            let on = [at[0] + far[0] - near[0], at[1] + far[1] - near[1]];
+            return [on, at, center];
+        }
+        [far, near, center].map(|q| [q[0] + p[0] - top[0], q[1] + p[1] - top[1]])
+    }
     /// The moves of a lead from the end of a cut, or to its start. The beam
     /// keeps the direction it has there, so the whole of it moves alike.
     fn lead(
@@ -1146,6 +1559,23 @@ impl<C: CancelSignal> Planner<'_, C> {
             let l = leads::lead_in(base.top, end.tangent, end.normal, &lead);
             (l.pierce, l.a, l.center)
         };
+        if self.follows(end) && lead.radius_mm > 0. {
+            // The head turns with the lead's arc: found from the cut back,
+            // and run in the direction of travel.
+            let sweep = scrap * lead.sweep_rad();
+            let turn = if out { sweep } else { -sweep };
+            let (mut arc, other) = self.swept(&base, center, turn, feed, part)?;
+            let last = other
+                .moved([1., 0.], far[0] - near[0])
+                .moved([0., 1.], far[1] - near[1]);
+            if out {
+                arc.extend(self.path(&[other, last], feed, part)?);
+                return Ok((arc, last));
+            }
+            let mut legs = self.path(&[last, other], feed, part)?;
+            legs.extend(self.swept(&other, center, sweep, feed, part)?.0);
+            return Ok((legs, last));
+        }
         let mut arc = vec![];
         if lead.radius_mm > 0. {
             let sweep = scrap * lead.sweep_rad();
@@ -1233,8 +1663,25 @@ impl<C: CancelSignal> Planner<'_, C> {
         feeds: [f64; 2],
         open: bool,
     ) -> Result<Result<Leads, String>, String> {
-        let (lead_in, pierce) = self.lead(ends[0], given[0], false, scrap, feeds[0])?;
-        let (lead_out, _) = self.lead(ends[1], given[1], true, scrap, feeds[1])?;
+        for (k, which) in ["lead-in", "lead-out"].into_iter().enumerate() {
+            let lead = Self::shaped(ends[k], given[k], k == 1);
+            if self.follows(ends[k])
+                && lead.radius_mm == 0.
+                && lead.length_mm > 0.
+                && !lead.in_line()
+            {
+                return Ok(Err(format!(
+                    "a straight {which} at an angle to the edge asks a head that follows the path to turn at once where the two meet: give the lead a radius, so that it runs into the edge (Lead.line_arc), or put it in line with the edge (Lead.line(length, 0))"
+                )));
+            }
+        }
+        let leads = self
+            .lead(ends[0], given[0], false, scrap, feeds[0])
+            .and_then(|a| Ok((a, self.lead(ends[1], given[1], true, scrap, feeds[1])?)));
+        let ((lead_in, pierce), (lead_out, _)) = match leads {
+            Ok(leads) => leads,
+            Err(why) => return Ok(Err(why)),
+        };
         let nozzle = self.nozzle(
             &pierce,
             if open {
@@ -1282,7 +1729,13 @@ impl<C: CancelSignal> Planner<'_, C> {
                 }
             }
         }
-        if !open && !self.kerfs.clear(nozzle, foot, 2. * self.half) {
+        // The beam within the sheet, and half a kerf beyond either face for
+        // the slant of its ends: above that it is over plate it does not cut.
+        let within = [self.top + self.half, self.bottom - self.half].map(|z| -> Vec3 {
+            let l = (nozzle[2] - z) / axis[2];
+            std::array::from_fn(|k| nozzle[k] - l * axis[k])
+        });
+        if !open && !self.kerfs.clear(within[0], within[1], 2. * self.half) {
             return Ok(Err(format!(
                 "the pierce point ({:.3}, {:.3}) stands over a kerf already cut, where there is no whole plate to pierce",
                 pierce.top[0], pierce.top[1]
@@ -1304,28 +1757,26 @@ impl<C: CancelSignal> Planner<'_, C> {
                 Self::shaped(ends[0], given[0], false),
                 Self::shaped(ends[1], given[1], true),
             );
-            let into = leads::lead_in(
-                side(&ends[0].stand),
-                ends[0].tangent,
-                ends[0].normal,
-                &first,
-            );
-            let out = leads::lead_out(side(&ends[1].stand), ends[1].tangent, ends[1].normal, &last);
-            let from = side(&ends[1].stand);
+            let (onto, from) = (side(&ends[0].stand), side(&ends[1].stand));
+            let [fired, near, about] = self.lead_at(ends[0], &first, false, scrap, onto);
+            let [far, off, center] = self.lead_at(ends[1], &last, true, scrap, from);
             let mut pieces = vec![];
-            if last.radius_mm > 0. {
+            let radius = metallic::hypot(from[0] - center[0], from[1] - center[1]);
+            if last.radius_mm > 0. && radius > 1e-6 {
                 pieces.push(leads::Piece::Arc {
-                    c: out.center,
-                    r: last.radius_mm,
-                    from: metallic::atan2(from[1] - out.center[1], from[0] - out.center[0]),
+                    c: center,
+                    r: radius,
+                    from: metallic::atan2(from[1] - center[1], from[0] - center[0]),
                     ccw: scrap > 0.,
                     sweep: last.sweep_rad(),
                 });
             }
-            if last.length_mm > 0. {
+            if last.length_mm > 0.
+                && let Some(d) = unit([far[0] - off[0], far[1] - off[1]])
+            {
                 pieces.push(leads::Piece::Line {
-                    a: out.b,
-                    d: out.dir,
+                    a: off,
+                    d,
                     length: last.length_mm,
                 });
             }
@@ -1333,14 +1784,9 @@ impl<C: CancelSignal> Planner<'_, C> {
                 continue;
             }
             let own = leads::OwnLeadIn {
-                pierce: (!open).then_some(into.pierce),
-                line: (first.length_mm > 0.).then_some((into.pierce, into.a)),
-                arc: (first.radius_mm > 0.).then_some((
-                    into.a,
-                    side(&ends[0].stand),
-                    into.center,
-                    scrap > 0.,
-                )),
+                pierce: (!open).then_some(fired),
+                line: (first.length_mm > 0.).then_some((fired, near)),
+                arc: (first.radius_mm > 0.).then_some((near, onto, about, scrap > 0.)),
             };
             if leads::lead_out_fault(
                 from,
@@ -1522,7 +1968,9 @@ impl<C: CancelSignal> Planner<'_, C> {
             let Some([end, start]) = self.sides(lp, p, k, joint) else {
                 continue;
             };
-            loops[k] = self.corner_loop(&end, &start, reach, a.feed.min(b.feed))?;
+            if self.op.corner_loops {
+                loops[k] = self.corner_loop(&end, &start, reach, a.feed.min(b.feed))?;
+            }
             if loops[k].is_none() {
                 stops.push(k);
             }
@@ -1571,7 +2019,7 @@ impl<C: CancelSignal> Planner<'_, C> {
         {
             let at = joints[k].as_ref().map_or([0.; 2], |j| j.at);
             return Err(format!(
-                "{}: at the corner near ({:.3}, {:.3}) the beam has no room to turn in the scrap: no loop reaching up to {reach_of:.1} mm past it keeps it clear of every part and on the sheet. Leave more scrap there, set repierce_corners=True to stop at such a corner, turn the head and pierce again, or tilt less",
+                "{}: at the corner near ({:.3}, {:.3}) the beam has no room to turn in the scrap: no loop reaching up to {reach_of:.1} mm past it keeps it clear of every part and avoid area and on the sheet. Leave more scrap there, set repierce_corners=True to stop at such a corner, turn the head and pierce again, or tilt less",
                 lp.name(),
                 at[0],
                 at[1]
@@ -1663,13 +2111,34 @@ impl<C: CancelSignal> Planner<'_, C> {
             )
             .map_err(|e| format!("{}: {e}", lp.name()))?;
         }
+        let (sheet, fine) = ([self.bottom, self.top], self.half / 4.);
+        for lead in [Part::LeadIn, Part::LeadOut] {
+            for leg in chain.legs.iter().filter(|l| l.part == lead) {
+                if self.kerfs.crossed(&self.pose(leg)?, sheet, fine)? {
+                    self.crossings += 1;
+                    break;
+                }
+            }
+        }
         for leg in &chain.legs {
             let pose = self.pose(leg)?;
-            self.kerfs.add(&pose, self.bottom, self.half / 4.)?;
+            self.kerfs.add(&pose, sheet, fine)?;
         }
         Ok(())
     }
 
+    /// How much longer than given a lead-in is tried, up to the sheet's size.
+    fn lengths(&self) -> Vec<f64> {
+        let [low, high] = self.sheet;
+        let reach = metallic::hypot(high[0] - low[0], high[1] - low[1]);
+        let mut lengths = vec![];
+        let mut length = 2. * self.half;
+        while length <= reach {
+            lengths.push(length);
+            length *= 1.4;
+        }
+        lengths
+    }
     /// The leads tried in turn: as given; in a hole then ever smaller, and
     /// at last straight in from about its middle with no lead-out.
     fn lead_choices(&self, lp: &Loop) -> Vec<([Lead; 2], &'static str)> {
@@ -1824,6 +2293,45 @@ impl<C: CancelSignal> Planner<'_, C> {
                 }
             }
         }
+        // Beyond the kerfs already cut there is whole plate again: the lead
+        // comes from there, across them, the shortest that fits anywhere
+        // round the loop; at the last without a lead-out.
+        if !open && !self.kerfs.is_empty() {
+            let shapes = [self.op.lead_in, line(90.), line(60.), line(30.), line(0.)];
+            for lead_out in [self.op.lead_out, NO_LEAD] {
+                for more in self.lengths() {
+                    for shape in shapes {
+                        let lead_in = lengthened(shape, more);
+                        for ((ends, legs), edges, skipped) in &traced {
+                            if self.cancel.is_cancelled() {
+                                return Err("bevel cut planning cancelled".into());
+                            }
+                            let fitted = self.fit(
+                                [&ends[0], &ends[1]],
+                                [&lead_in, &lead_out],
+                                lp.edges[0].scrap,
+                                [feed(edges[0]), feed(edges[1])],
+                                open,
+                            )?;
+                            if let Ok(fitted) = fitted {
+                                self.diagnostics.push(format!(
+                                    "{}: pass {} is pierced beyond the kerfs already cut and comes in across them with the beam on: {}{}",
+                                    lp.name(),
+                                    p + 1,
+                                    lead_words(&lead_in),
+                                    if lead_out.length_mm + lead_out.radius_mm > 0. {
+                                        ""
+                                    } else {
+                                        ", and no lead-out"
+                                    }
+                                ));
+                                return Ok((chain(fitted, legs.clone(), open), *skipped));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Err(format!(
             "{}: nowhere on it do the leads fit: {}",
             lp.name(),
@@ -1848,20 +2356,11 @@ impl<C: CancelSignal> Planner<'_, C> {
         let straight = self.op.feed_mm_min;
         let feed = |k: usize| lp.pass(k, p).map_or(straight, |f| f.feed);
         let feeds = [feed(first), feed((first + count - 1) % lp.edges.len())];
-        // As given, then in line with the edge or square to it, as long as
-        // it takes for the pierce to stand on whole plate.
+        // As given, then longer, in line with the edge or square to it, as
+        // long as it takes for the pierce to stand on whole plate.
         let mut into = vec![self.op.lead_in];
-        for angle_deg in [0., 90.] {
-            let mut length_mm = 2. * self.half;
-            for _ in 0..10 {
-                into.push(Lead {
-                    length_mm,
-                    radius_mm: 0.,
-                    sweep_deg: None,
-                    angle_deg: Some(angle_deg),
-                });
-                length_mm *= 1.4;
-            }
+        for shape in [self.op.lead_in, line(0.), line(90.)] {
+            into.extend(self.lengths().into_iter().map(|l| lengthened(shape, l)));
         }
         // Past an outside corner the beam may simply stop: it is off the
         // part there already.
@@ -1883,12 +2382,11 @@ impl<C: CancelSignal> Planner<'_, C> {
                     Ok(fitted) => {
                         if k > 0 {
                             self.diagnostics.push(format!(
-                                "{}: lead_in does not fit at ({:.3}, {:.3}); a straight lead of {:.3} mm at {:.0} degrees is cut there",
+                                "{}: lead_in does not fit at ({:.3}, {:.3}); there it is {}",
                                 lp.name(),
                                 ends[0].stand.top[0],
                                 ends[0].stand.top[1],
-                                lead_in.length_mm,
-                                lead_in.angle_deg.unwrap_or(0.)
+                                lead_words(lead_in)
                             ));
                         }
                         return Ok(chain(fitted, legs, open));
@@ -1916,6 +2414,33 @@ const NO_LEAD: Lead = Lead {
     sweep_deg: None,
     angle_deg: None,
 };
+
+/// A straight lead at an angle to the edge, still without its length.
+fn line(angle_deg: f64) -> Lead {
+    Lead {
+        angle_deg: Some(angle_deg),
+        ..NO_LEAD
+    }
+}
+fn lengthened(lead: Lead, by: f64) -> Lead {
+    Lead {
+        length_mm: lead.length_mm + by,
+        ..lead
+    }
+}
+/// A lead for a person.
+fn lead_words(lead: &Lead) -> String {
+    match lead.angle_deg {
+        Some(angle) => format!(
+            "a straight lead of {:.3} mm at {angle:.0} degrees to the edge",
+            lead.length_mm
+        ),
+        None => format!(
+            "a lead of {:.3} mm straight and {:.3} mm radius",
+            lead.length_mm, lead.radius_mm
+        ),
+    }
+}
 
 fn chain(leads: Leads, cuts: Vec<Leg>, open: bool) -> Chain {
     let mut legs = leads.lead_in;
@@ -2144,6 +2669,10 @@ impl BevelCutPlan {
                     "pierce_clearance_mm must not be negative".into(),
                 ),
                 (
+                    op.corner_loops || op.repierce_corners,
+                    "corner_loops=False stops the cut past every corner the beam must turn at: set repierce_corners=True as well".into(),
+                ),
+                (
                     (0..op.pass_order.len()).all(|k| !op.pass_order[..k].contains(&op.pass_order[k])),
                     "pass_order names a face twice".into(),
                 ),
@@ -2300,8 +2829,15 @@ impl BevelCutPlan {
             );
             loops.push(lp);
         }
+        let limits = op
+            .limits
+            .as_ref()
+            .filter(|l| !l.is_empty())
+            .map(|l| PreparedLimits::new(l, half, op.tolerance_mm))
+            .transpose()?;
         let mut planner =
             Planner {
+                limits,
                 parts: Parts { walls },
                 kerfs: Kerfs::default(),
                 top,
@@ -2322,6 +2858,7 @@ impl BevelCutPlan {
                     [spec.max_mm[0], spec.max_mm[1]],
                 ],
                 corners: vec![],
+                crossings: 0,
                 diagnostics: vec![],
                 op: &op,
                 cancel,
@@ -2490,6 +3027,7 @@ impl BevelCutPlan {
         }
         let Planner {
             corners,
+            crossings,
             diagnostics,
             ..
         } = planner;
@@ -2503,6 +3041,7 @@ impl BevelCutPlan {
             passes,
             pierces,
             open_starts,
+            kerf_crossings: crossings,
             order: order
                 .iter()
                 .map(|&l| (loops[l].part, loops[l].hole))
@@ -2740,6 +3279,73 @@ fn cut_order(
     Ok(order)
 }
 
+/// Whether the kerf of a fed move, at every height of the sheet (`sheet`: its
+/// bottom and top), is proven inside the containment and out of the avoid
+/// areas.
+fn kept(
+    limits: &PreparedLimits,
+    pose: &PoseMove,
+    sheet: [f64; 2],
+    half: f64,
+    cancel: &impl CancelSignal,
+) -> Result<bool, String> {
+    let bottom = sheet[0];
+    // Stretches of the path and of the sheet's depth, each held to the
+    // limits by its middle and how far its corners lie from that.
+    let mut stack = vec![([0., 1.], sheet)];
+    while let Some((s, z)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err("bevel cut planning cancelled".into());
+        }
+        let piece = pose.piece(s[0], s[1])?;
+        let upright = piece.start.axis[2].min(piece.end.axis[2]);
+        let mut corners = [[0.; 2]; 4];
+        for (k, (p, z)) in [
+            (&piece.start, z[0]),
+            (&piece.start, z[1]),
+            (&piece.end, z[0]),
+            (&piece.end, z[1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let l = (p.tip[2] - z) / p.axis[2];
+            corners[k] = [p.tip[0] - l * p.axis[0], p.tip[1] - l * p.axis[1]];
+        }
+        let mid: P2 = std::array::from_fn(|c| corners.iter().map(|p| p[c]).sum::<f64>() / 4.);
+        // As in `Planner::off`: how far a foot strays from its chord.
+        let turn = 2. * piece.axis_error_rad;
+        let drop = piece.start.tip[2].max(piece.end.tip[2]) - bottom;
+        let climb = (piece.end.tip[2] - piece.start.tip[2]).abs();
+        let stray = piece.tip_error_mm
+            + drop * turn * turn / (4. * upright.powi(3))
+            + climb * turn / (4. * upright.powi(2));
+        let spread = corners
+            .iter()
+            .map(|p| metallic::hypot(p[0] - mid[0], p[1] - mid[1]))
+            .fold(0., f64::max);
+        let room = limits.margin(mid, bottom, true)? + half - half / upright;
+        if room >= spread + stray {
+            continue;
+        }
+        if room < -(spread + stray) || spread + stray <= 0.005 {
+            return Ok(false);
+        }
+        let apart = |a: P2, b: P2| metallic::hypot(a[0] - b[0], a[1] - b[1]);
+        let run = apart(corners[2], corners[0]).max(apart(corners[3], corners[1]));
+        if run + stray >= apart(corners[1], corners[0]) {
+            let m = (s[0] + s[1]) / 2.;
+            stack.push(([m, s[1]], z));
+            stack.push(([s[0], m], z));
+        } else {
+            let m = (z[0] + z[1]) / 2.;
+            stack.push((s, [z[0], m]));
+            stack.push((s, [m, z[1]]));
+        }
+    }
+    Ok(true)
+}
+
 /// Every move keeps the machining limits: the kerf, at every depth of the
 /// sheet, inside the containment and out of the avoid areas, and the rapids
 /// as any operation's.
@@ -2753,12 +3359,7 @@ fn within_limits(
     let Some(limits) = op.limits.as_ref().filter(|l| !l.is_empty()) else {
         return Ok(());
     };
-    let refuse = |kind: MoveKind| {
-        format!(
-            "a {kind:?} move reaches an avoid area or leaves containment; change the limits or part placement"
-        )
-    };
-    let straight = crate::limits::PreparedLimits::new(limits, half, op.tolerance_mm)?;
+    let straight = PreparedLimits::new(limits, half, op.tolerance_mm)?;
     for step in steps {
         let Step::Move {
             curve,
@@ -2769,79 +3370,31 @@ fn within_limits(
         else {
             continue;
         };
-        if kind.is_rapid() {
-            if !straight.allows_curve(curve, false)? {
-                return Err(refuse(*kind));
-            }
-            continue;
-        }
-        let motion = Motion {
-            id: 1,
-            operation: op.id.clone(),
-            tool: op.tool.clone(),
-            kind: *kind,
-            curve: curve.clone(),
-            feed_mm_min: *feed,
-            axis: *axis,
+        let allowed = if kind.is_rapid() {
+            straight.allows_curve(curve, false)?
+        } else {
+            let motion = Motion {
+                id: 1,
+                operation: op.id.clone(),
+                tool: op.tool.clone(),
+                kind: *kind,
+                curve: curve.clone(),
+                feed_mm_min: *feed,
+                axis: *axis,
+            };
+            let pose = PoseMove::of(&motion, &WorkFrame::identity(), op.tolerance_mm, None)?;
+            kept(
+                &straight,
+                &pose,
+                [spec.min_mm[2], spec.max_mm[2]],
+                half,
+                cancel,
+            )?
         };
-        let pose = PoseMove::of(&motion, &WorkFrame::identity(), op.tolerance_mm, None)?;
-        // Stretches of the path and of the sheet's depth, each held to the
-        // limits by its middle and how far its corners lie from that.
-        let (bottom, top) = (spec.min_mm[2], spec.max_mm[2]);
-        let mut stack = vec![([0., 1.], [bottom, top])];
-        while let Some((s, z)) = stack.pop() {
-            if cancel.is_cancelled() {
-                return Err("bevel cut planning cancelled".into());
-            }
-            let piece = pose.piece(s[0], s[1])?;
-            let upright = piece.start.axis[2].min(piece.end.axis[2]);
-            let mut corners = [[0.; 2]; 4];
-            for (k, (p, z)) in [
-                (&piece.start, z[0]),
-                (&piece.start, z[1]),
-                (&piece.end, z[0]),
-                (&piece.end, z[1]),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let l = (p.tip[2] - z) / p.axis[2];
-                corners[k] = [p.tip[0] - l * p.axis[0], p.tip[1] - l * p.axis[1]];
-            }
-            let mid: P2 = std::array::from_fn(|c| corners.iter().map(|p| p[c]).sum::<f64>() / 4.);
-            // As in `Planner::off`: how far a foot strays from its chord.
-            let turn = 2. * piece.axis_error_rad;
-            let drop = piece.start.tip[2].max(piece.end.tip[2]) - bottom;
-            let climb = (piece.end.tip[2] - piece.start.tip[2]).abs();
-            let stray = piece.tip_error_mm
-                + drop * turn * turn / (4. * upright.powi(3))
-                + climb * turn / (4. * upright.powi(2));
-            let spread = corners
-                .iter()
-                .map(|p| metallic::hypot(p[0] - mid[0], p[1] - mid[1]))
-                .fold(0., f64::max);
-            let room = straight.margin(mid, bottom, true)? + half - half / upright;
-            if room >= spread + stray {
-                continue;
-            }
-            let run =
-                metallic::hypot(corners[2][0] - corners[0][0], corners[2][1] - corners[0][1]).max(
-                    metallic::hypot(corners[3][0] - corners[1][0], corners[3][1] - corners[1][1]),
-                );
-            let lean =
-                metallic::hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]);
-            if room < -(spread + stray) || spread + stray <= 0.005 {
-                return Err(refuse(*kind));
-            }
-            if run + stray >= lean {
-                let m = (s[0] + s[1]) / 2.;
-                stack.push(([m, s[1]], z));
-                stack.push(([s[0], m], z));
-            } else {
-                let m = (z[0] + z[1]) / 2.;
-                stack.push((s, [z[0], m]));
-                stack.push((s, [m, z[1]]));
-            }
+        if !allowed {
+            return Err(format!(
+                "a {kind:?} move reaches an avoid area or leaves containment; change the limits or part placement"
+            ));
         }
     }
     Ok(())
