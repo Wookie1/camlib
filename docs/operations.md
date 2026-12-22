@@ -2100,8 +2100,9 @@ op = Undercut("t-slot", tool, (TracePath((-8, 10), (TraceLine((38, 10)),)),),
               coolant="flood", tool_number=2, length_register=2)
 ```
 
-Undercut operations, and lollipop and dovetail cutters in any operation,
-need tri-dexel stock (`DexelStockSpec`); a height-field setup refuses them.
+Undercut operations, and lollipop, dovetail and narrowing barrel cutters in
+any operation, need tri-dexel stock (`DexelStockSpec`); a height-field setup
+refuses them.
 The plan proves, on the run's height view, that the columns where the tool
 goes down and up are open for the whole assembly, and refuses otherwise. The
 tri-dexel sweep refuses a move whose neck, shank or holder may touch
@@ -6050,6 +6051,9 @@ work planes waits for #2 and #5.
 ## Tools
 
 `camlib.tools`: `EndMill`, `BallEndMill`, `BullEndMill(corner_radius=...)`,
+`BarrelMill(diameter=, flank_radius=, corner_radius=, widest_height=None)` and
+`TaperedBallEndMill(ball_diameter=, taper_angle=, diameter=None)`
+([below](#barrel-and-tapered-ball-cutters)),
 `Drill(point_angle=118)`, `ChamferMill(angle=90, tip_diameter=0)`,
 `ThreadMill(diameter=, tooth_height=, neck_diameter=, neck_length=)`,
 `Tap(drill_diameter=, thread_length=, shank_diameter=)`,
@@ -6071,6 +6075,33 @@ models a reduced neck above the flutes. A
 the tool sticks out of the holder, the gauge length (spindle gauge line to tip,
 the length offset) and `HolderSection(z_min_mm, z_max_mm, radius_min_mm,
 radius_max_mm)` cone sections above the tip, which the collision checks use.
+
+### Barrel and tapered ball cutters
+
+A **barrel** (circle-segment) cutter finishes a wall or a gentle surface with
+the arc of its flank, whose radius is many times the tool's, so its passes can
+stand far apart for the same scallop. `flank_radius` is that arc's radius,
+`diameter` the cutter where it is widest, `widest_height` how far that is above
+the tip and `corner_radius` the round at the tip, tangent to the flank. Two of
+the forms in makers' catalogues are these numbers:
+
+- the *general* barrel, with a flat tip inside its corner round, whose
+  `flute_length` goes on past `widest_height` and narrows again;
+- the *tangential* barrel, whose tip is a ball: leave `widest_height` out and
+  `corner_radius` is the ball's.
+
+A lens cutter (its large arc under the tip) and a conical barrel (its large
+arc along a taper) are other profiles and are not described by them.
+
+A **tapered ball** cutter is a ball tip tangent to a flank that widens by
+`taper_angle` degrees per side. `diameter` is its widest cut; left out, it is
+where the taper is at `flute_length`, at most the shank's.
+
+Both take part in the stock, the clearance checks and the per-move gouge proof
+with their own profile. They are cutters for a tilted or rotary tool axis:
+the three-axis surface finishing operations refuse them by name, since they
+plan with a ball, flat or bull-nose end. A barrel that narrows above its
+widest height cuts under material and needs tri-dexel stock.
 
 ## Speeds and feeds
 

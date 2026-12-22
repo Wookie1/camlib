@@ -224,7 +224,7 @@ impl UndercutPlan {
                     ),
                 ),
                 (
-                    cutter.shape.undercuts()
+                    cutter.undercuts()
                         || cutter
                             .neck
                             .as_ref()
