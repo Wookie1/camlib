@@ -244,10 +244,10 @@ impl Turned<'_> {
                 let x = self.directions[0];
                 *edge_angle_deg += metallic::atan2(x[1], x[0]).to_degrees();
             }
-            Event::Probe { .. } => {
-                if self.directions[0] != [1., 0., 0.] || (self.point)([0.; 3]) != [0.; 3] {
-                    return Err("a probing cycle corrects the work offset, which places the part with every rotary axis at 0: probe in a setup in the part's own frame with the table at 0".into());
-                }
+            Event::Probe { .. }
+                if self.directions[0] != [1., 0., 0.] || (self.point)([0.; 3]) != [0.; 3] =>
+            {
+                return Err("a probing cycle corrects the work offset, which places the part with every rotary axis at 0: probe in a setup in the part's own frame with the table at 0".into());
             }
             _ => {}
         }
