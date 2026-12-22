@@ -269,6 +269,19 @@ class IndexedJob(unittest.TestCase):
         program = made.post_nc("face1", machine=machine, accept={"unchecked_machine"})
         self.assertRegex(program.text, r"G0?1 .*X45")
         self.assertNotRegex(program.text, r"\bA-?\d")
+        # The setup's own coordinates, so the same words as for a bar cut from the top alone; a machine declared for the
+        # setup's frame says no more than that. Another frame is another setup's machine.
+        top = job(frames=[FACES[0]]).post_nc("face0", machine=machine, accept={"unchecked_machine"})
+        self.assertEqual(program.text, top.text)
+        same = made.post_nc("face1", machine=replace(machine, frame=FACES[2]), accept={"unchecked_machine"})
+        self.assertEqual(same.text, program.text)
+        with self.assertRaisesRegex(ValueError, "setup 'face1' and Machine.frame differ"):
+            made.post_nc("face1", machine=replace(machine, frame=FACES[1]))
+        # The Rust post is given the same: here for the setup the job starts with.
+        source = camlib.post.post_job_input(job(frames=[FACES[2]]), "face0", machine=replace(machine, frame=FACES[2]))
+        self.assertEqual(source["frame"]["z"], (0, 0, 1))
+        self.assertEqual(source["machine"]["frame"]["z"], (0, 0, 1))
+        self.assertEqual(tuple(source["manifest"]["indexed"]["frame"]["z"]), (0, 0, -1))
 
     def test_one_program_turns_the_table_between_the_setups(self):
         rotary = table()

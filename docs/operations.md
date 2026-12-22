@@ -4103,7 +4103,8 @@ the setups before it first; `stock_before=run.results[...]` gives them what thos
 
 ### By hand, or on a rotary table (3+1)
 
-Without `Setup.rotary` the operator turns the part between the setups, and each setup is a program of its own. With it
+Without `Setup.rotary` the operator turns the part between the setups, and each setup is a program of its own, in the
+setup's own coordinates: leave `Machine.frame` out, or give it the setup's frame. With it
 the machine turns the part. Declare its joints as [the machine's kinematics](python.md), with the part placed on it by
 `part_to_machine`:
 
