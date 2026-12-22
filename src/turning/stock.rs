@@ -1066,8 +1066,7 @@ impl TurnStock {
         for (k, r) in rings.iter().enumerate() {
             let first = ((r[0] - self.spec.z_min_mm) / cell).floor().max(0.) as usize;
             let last = (((r[1] - self.spec.z_min_mm) / cell).ceil().max(0.) as usize).min(n);
-            for i in first..last {
-                let c = self.cells[i];
+            for (i, c) in self.cells.iter().enumerate().take(last).skip(first) {
                 let opens = match side {
                     TurnSide::Outer => r[2] < c.outer.upper_mm,
                     TurnSide::Inner => r[3] > c.inner.lower_mm,
