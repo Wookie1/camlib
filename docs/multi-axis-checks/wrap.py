@@ -19,7 +19,9 @@ What would falsify the section:
  W7  planning with the effective wrap radius R / asin(R / r): a point the
      cutter cuts lying outside the planning disc (a gouge), or the planning
      disc reaching more than r (tan(phi) - phi), cos(phi) = sin(t) / t,
-     t = asin(R / r), beyond what the cutter cuts.
+     t = asin(R / r), beyond what the cutter cuts;
+ W8  the wrap mirroring the drawing: the turn from u to v, seen from outside
+     along the radius, not counterclockwise.
 Each check prints PASS or FAIL with its worst margin.
 """
 
@@ -35,9 +37,10 @@ X, Y, Z = np.eye(3)
 
 def wrapped(u, v, r, r_wrap):
     """Unwrapped (axial u, arc length v at the wrap radius) -> work point at
-    radius r, rotary axis along X."""
+    radius r, rotary axis along X, angles from Z toward Y: (u, v, outward) is
+    right-handed, so a drawing is not mirrored."""
     th = v / r_wrap
-    return np.array([u, r * np.cos(th), r * np.sin(th)])
+    return np.array([u, r * np.sin(th), r * np.cos(th)])
 
 
 def w1_line_is_helix():
@@ -55,19 +58,20 @@ def w1_line_is_helix():
         ends = []
         for u, v, r in ((u0, v0, r0), (u1, v1, r1)):
             th = v / r_wrap
-            axis = np.array([0.0, np.cos(th), np.sin(th)])
+            axis = np.array([0.0, np.sin(th), np.cos(th)])
             sols, status = m.inverse(wrapped(u, v, r, r_wrap), axis, length)
             assert status == "ok" and len(sols) == 1
             ends.append(sols[0])
         (q0, a0), (q1, a1) = ends
-        a1 = a0 + (v0 - v1) / r_wrap if abs((a1 - a0) - (v0 - v1) / r_wrap) > 1e-9 else a1
+        # This table turns about +X, so its joint is the angle.
+        a1 = a0 + (v1 - v0) / r_wrap if abs((a1 - a0) - (v1 - v0) / r_wrap) > 1e-9 else a1
         for s in np.linspace(0.0, 1.0, 101):
             w, axis = m.forward(q0 + s * (q1 - q0), a0 + s * (a1 - a0), length)
             v, r = v0 + s * (v1 - v0), r0 + s * (r1 - r0)
             want = wrapped(u0 + s * (u1 - u0), v, r, r_wrap)
             worst_tip = max(worst_tip, np.linalg.norm(w - want))
             th = v / r_wrap
-            worst_axis = max(worst_axis, np.linalg.norm(axis - np.array([0.0, np.cos(th), np.sin(th)])))
+            worst_axis = max(worst_axis, np.linalg.norm(axis - np.array([0.0, np.sin(th), np.cos(th)])))
         if abs(q0[1]) > 1e-9 or abs(q1[1]) > 1e-9:
             worst_tip = np.inf  # on centre means Y = 0 at both ends
     return report(
@@ -161,8 +165,8 @@ def w5_offset_cutter():
         th = rng.uniform(-np.pi, np.pi)
         x = rng.uniform(-50, 50)
         length = rng.uniform(30.0, 120.0)
-        radial = np.array([0.0, np.cos(th), np.sin(th)])
-        normal = np.array([0.0, -np.sin(th), np.cos(th)])  # of the radial plane
+        radial = np.array([0.0, np.sin(th), np.cos(th)])
+        normal = np.array([0.0, np.cos(th), -np.sin(th)])  # of the radial plane
         tip = np.array([x, 0.0, 0.0]) + r_floor * radial + R * normal
         sols, status = m.inverse(tip, radial, length)
         q, ang = sols[0]
@@ -236,6 +240,26 @@ def w7_effective_radius():
     )
 
 
+def w8_not_mirrored():
+    worst = np.inf
+    for _ in range(2000):
+        r_wrap = rng.uniform(5.0, 80.0)
+        u, v = rng.uniform(-60, 60, size=2)
+        r = r_wrap - rng.uniform(0, 3.0)
+        h = 1e-4
+        p = wrapped(u, v, r, r_wrap)
+        along = (wrapped(u + h, v, r, r_wrap) - p) / h
+        round_ = (wrapped(u, v + h, r, r_wrap) - p) / h
+        out = (wrapped(u, v, r + h, r_wrap) - p) / h
+        # The triple product is the area ratio r / r_wrap with its sign.
+        worst = min(worst, np.cross(along, round_) @ out / (r / r_wrap))
+    return report(
+        "W8 the wrapped plane read from outside",
+        abs(worst - 1.0) < 1e-3,
+        f"least (u x v) . outward over r / r_wrap {worst:.6f} (-1 would be mirrored)",
+    )
+
+
 if __name__ == "__main__":
     results = [
         w1_line_is_helix(),
@@ -245,6 +269,7 @@ if __name__ == "__main__":
         w5_offset_cutter(),
         w6_axial_pass_cusp(),
         w7_effective_radius(),
+        w8_not_mirrored(),
     ]
     print("ALL PASS" if all(results) else "SOME FAILED")
     sys.exit(0 if all(results) else 1)
