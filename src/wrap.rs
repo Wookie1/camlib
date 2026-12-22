@@ -846,6 +846,20 @@ impl WrapPlan {
                 );
             }
         }
+        // The plan's stock ends where the run's own does over this work, not
+        // where the bar is widest somewhere else: a groove on a turned
+        // diameter is as deep as it is drawn, however wide the bar was. It
+        // holds the drawing's own top all the same. Work whose stock is all
+        // gone keeps the stated radius.
+        if let Some(solid) = &self.solid {
+            let highest = solid.highest_within(
+                [min[0], max[0]],
+                [min[1] / self.plane, max[1] / self.plane],
+            ) - self.op.radius_mm;
+            if highest > self.op.work.floor().unwrap_or(min[2]) {
+                max[2] = max[2].min(highest.max(self.op.work.top(highest)));
+            }
+        }
         // As fine as the run's own stock, up to four million cells.
         let area = (max[0] - min[0]) * (max[1] - min[1]);
         let cell = cell.max((area / 4e6).sqrt());
