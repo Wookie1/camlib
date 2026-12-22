@@ -4,6 +4,7 @@ trunnion in tool centre point mode, posted, read back, and the program as read b
 What was cut is worked out here from the program's own words: every decoded block gives two sets of rotary angles and a
 straight tip line, and ``Kinematics.pose``, which only runs joints forward, gives the tool's axis between them."""
 
+from dataclasses import replace
 import importlib.util
 import math
 import os
@@ -11,9 +12,12 @@ from pathlib import Path
 import unittest
 
 import camlib
+from camlib.export import material_status
+from camlib.material import Options, SurfaceTarget
 from camlib.motion import AxisJoints, Line, Motion
 from camlib.multiaxis_post import post_setups
-from camlib.verification import StockContactOptions, StreamChecks
+from camlib.simulation import Simulation, VerificationUpdate
+from camlib.verification import MaterialCheck, StockContactOptions, StreamChecks
 from support import multiaxis_parts as parts
 from support import swarf
 
@@ -248,6 +252,47 @@ class FiveAxisJob(unittest.TestCase):
         # More than the part's own tolerance, so the moves needed it.
         self.assertGreater(allowed["moves"], 0)
         self.assertIn("operation wall is certified", program.material["detail"])
+
+    def test_a_material_check_of_the_wall_allows_the_same(self):
+        # The part as a surface seen from above, in a run of the one setup: again no deeper than 0.025 mm anywhere but
+        # on the wall, where the moves go 0.0389 in.
+        job = swarf_job()
+        target = SurfaceTarget("block", "1", wall_block(), 0)
+        checks = replace(CHECKS, material=(MaterialCheck(target, options=Options(gouge_tolerance_mm=0.025)),))
+        with Simulation(
+            job.stock,
+            job.setups[0].tools,
+            revision="1",
+            initial_position_mm=job.setups[0].initial_position_mm,
+            operations=(job.setups[0].operations[0].operation,),
+            verification=checks,
+            executable=os.environ.get("CAMLIB_TEST_ENGINE"),
+        ) as sim:
+            updates = [u for u in sim.run_operations() if isinstance(u, VerificationUpdate)]
+        (check,) = [u.check for u in updates if u.kind == "material"]
+        proof = check["sweep_proof"]
+        self.assertEqual(proof["unproven_moves"], 0, proof)
+        (allowed,) = proof["certified"]
+        self.assertEqual((allowed["operation"], allowed["wall_tolerance_mm"]), ("wall", 0.06))
+        self.assertGreater(allowed["certified_mm"], OVERCUT * 0.99)
+        self.assertGreater(allowed["moves"], 0)
+        self.assertEqual(material_status(check["report"], proof), "clear", (check["report"], proof))
+
+    def test_the_checks_of_a_job_are_told_of_every_swarf_wall_cut_so_far(self):
+        job = swarf_job()
+        first = job.setups[0]
+        # The same wall seen by a second setup whose zero is 5 mm along it.
+        frame = camlib.WorkFrame((5, 0, 0))
+        wall = replace(first.operations[0].operation, id="again")
+        second = replace(first, id="again", operations=(camlib.OperationNode(wall, sources=()),), frame=frame)
+        told = [s.config["verification"]["swarf"] for s in replace(job, setups=(first, second)).compile().setups]
+        named = [[(w["operation"]["id"], w.get("earlier", False), w["frame"]["origin_mm"]) for w in t] for t in told]
+        self.assertEqual(
+            named, [[("wall", False, [0, 0, 0])], [("wall", True, [0, 0, 0]), ("again", False, [5, 0, 0])]]
+        )
+        # The part it was planned against is no matter of the certificate.
+        self.assertNotIn("part", told[0][0]["operation"])
+        self.assertEqual(told[0][0]["tool"]["id"], first.tools[0].id)
 
     def test_a_dome_is_left_with_the_scallop_of_its_rows(self):
         job = dome_job()
