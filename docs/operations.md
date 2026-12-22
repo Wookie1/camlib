@@ -3552,6 +3552,155 @@ about an eighth of the time, with about a third of the contour points.
 On a 51,200-triangle dome, contours agreed with OpenCamLib's waterline and kept
 0.003 to 0.010 mm normal clearance to the true surface.
 
+## Five-axis finishing: `MultiaxisFinish`, `MultiaxisContour`
+
+A cutter led over a surface, or along an edge, while the tool's axis turns.
+You say where the cutter touches the part (`passes=`), which way the tool
+points there (`axis=`) and how far apart the passes are. camlib sets the
+cutter on every contact, keeps the cutter, neck, shank and holder off the
+part, smooths the axis for the machine and proves every move. The
+mathematics, with every derivation, is [multi-axis.md](multi-axis.md),
+section 8.
+
+```python
+from camlib import (DexelStockSpec, GeodesicPasses, MultiaxisFinish,
+                    SurfaceAxis, SurfaceMesh)
+
+finish = MultiaxisFinish(
+    "dome", tool, SurfaceMesh(facets, surface_error_mm=0.002),
+    GeodesicPasses(),                  # inward from the surface's edge
+    SurfaceAxis(lead_deg=15),
+    clearance_z_mm=60,
+    scallop_height_mm=0.005,
+    part=rest_of_the_part,             # and any clamp to keep off
+    clearance_mm=1, retract_mm=2,
+    avoid_tilt_deg=30, max_deviation_deg=3,
+    feed_mm_min=1500, plunge_mm_min=400, spindle_rpm=12000,
+    tool_number=3, length_register=3, coolant="flood",
+)
+```
+
+It needs tri-dexel stock (`DexelStockSpec`) and a post that drives rotary
+axes. In a `Setup` with `rotary=` the operation is smoothed for that
+machine. Machining limits (avoid areas, containment) are two-dimensional and
+do not apply to a tool that leans: put clamps into `part`.
+
+### The surface
+
+`surface` holds the faces to finish, their facets counterclockwise seen from
+outside the material. Facets that disagree about the outside are refused.
+A mesh's own normals jump from facet to facet, and a tool axis taken from
+them would jump too, so the normal used is that of the smooth surface the
+mesh stands for: averaged round each corner without crossing a crease and
+interpolated between. `surface_error_mm` decides what a crease is, an edge
+that bends more than a smooth surface within that error could. **Declare the
+error your tessellation has.** A mesh declared exact is finished as the
+polyhedron it is, with the tool swinging at every edge.
+
+`part` is everything else the tool must not touch.
+
+### Choosing the axis
+
+| `axis=` | The tool | Use it for |
+| --- | --- | --- |
+| `SurfaceAxis(lead_deg, tilt_deg)` | leans from the surface's normal: `lead_deg` toward the feed, `tilt_deg` to its left | open surfaces: domes, blades, moulds without deep walls |
+| `FixedAxis(axis)` | one direction | areas one tilted setup reaches; the smoothest motion there is |
+| `PointAxis(point, lean="toward")` | runs through a point above | cavities and ports reached through an opening: the point in the opening |
+| `PointAxis(point, lean="away")` | points at a point inside | bosses and domes |
+| `CurveAxis(points, lean=...)` | runs through the nearest point of a curve | long slots (the curve over the middle), blades (the camber line) |
+| `InterpolatedAxis(guides)` | takes given directions at given points and blends between | what the others do not fit: one guide wherever the tool has to pass something |
+
+**Lead.** With the tool along the normal a ball touches at its tip, where it
+does not turn: the cutting speed there is zero. Leaning by an angle `a` moves
+the contact out to the radius `R sin a`, so the speed is
+`2 pi n R sin a`: a quarter of the cutter's nominal speed at 15 degrees,
+a third at 20. Lead also decides which side cuts. A positive lead leans the
+spindle forward and drags the tip; a negative one pushes it. With a flat or
+bull-nose cutter lead is what makes it fit the surface: across the feed the
+cutter's curvature is `sin a / R` (flat) or `sin a / (R - r + r sin a)` (bull
+nose, corner `r`), so the smaller the lead, the flatter the cutter and the
+wider the passes, until its heel digs into a hollow part. Take the least lead
+that keeps `sin a / R` above the curvature of the hollowest place across and
+along the feed, and some to spare.
+
+**Tilt.** Tilt does the same across the feed. Use it to keep the tool clear
+of a wall beside the pass, and to lay a barrel cutter on its flank: a barrel
+touches with its flank arc only between the angles its profile covers
+(for a flank radius `F`, widest at height `h` above the tip, contact at height
+`z` needs a tilt whose cosine is `(h - z) / F`). At a smaller tilt it cuts
+with its corner, which leaves the scallops of a small ball.
+
+**Staying clear.** `avoid_tilt_deg` allows the tool to be turned from the
+field's axis where the assembly would touch the part. It is turned by the
+least angle that clears, found by trying 16 directions in 2 degree rings and
+narrowing each that works, and the turn is spread over the contacts beside
+it. Allow what the job needs: a collision that needs more is reported with
+its place, not cut. A field that already leans the right way needs no turning
+and gives a steadier motion.
+
+**Smoothing.** `max_deviation_deg` lets smoothing move the axis by that much
+from where the field (and turning away) put it. On a known machine it is done
+in the rotary joints, until their declared rates and accelerations hold at
+the programmed feed; elsewhere until the axis turns no faster than
+`max_turn_deg_mm` along the path. What a limit still exceeds within the
+allowance is met by the feed when the program is lowered for the machine
+(`steps_left_to_the_feed` in the report counts it). Near the direction where
+the tool stands along the outer rotary axis that joint has to swing far for
+a small change of the tool: a few degrees of allowance there save most of
+the slowing down, and a field a few degrees off that direction avoids it.
+
+### Choosing the passes
+
+| `passes=` | Contact path |
+| --- | --- |
+| `ParallelPasses(angle_deg)` | rows, the surface's cuts by parallel planes; `across=` for planes of any direction. A face square to that direction is refused: no row runs over it |
+| `GeodesicPasses(...)` | constant distance along the surface: inward from its edge, or outward from a seed point or curve |
+| `MorphPasses(from_mm, to_mm)` | evenly from one guide curve on the surface to another |
+| `FlowPasses(curves)` | the curves you give; `flow_curves(face, stepover_mm=...)` makes a CadQuery face's own parameter lines |
+
+`stepover_mm` is measured along the surface. `scallop_height_mm` sets it from
+the curvature of the gap the cutter leaves, the cutter's and the part's
+together, so a barrel or a leading bull nose gets the wide passes it earns;
+rows vary with the surface, the evenly spaced patterns take the least anywhere.
+It is a planning rule, second order in the pass distance. What the surface
+keeps is measured by comparing the stock with the part.
+
+### What is proven, and what is left
+
+- Every cutting, plunge and retract move is proven against the part for the
+  whole assembly while the axis turns (8.4): the cutter stays within
+  `path_error_mm` of the mesh, the neck, shank and holder `clearance_mm` off
+  it. A move that is not proven is cut finer until it is.
+- A pass is cut only if the tool can come to its ends and leave them
+  straight along its axis.
+- Between passes the tool backs off by `retract_mm` and goes straight over
+  where that is proven clear of the part and of all stock that may remain.
+  Otherwise it leaves the box holding both and turns outside it.
+- `feed_mm_min` is the most the tip moves at, and the most the contact moves
+  over the part at: where the axis swings about a tip that hardly moves, the
+  feed is lowered in proportion.
+- A place no allowed axis can cut refuses the operation, with the place and
+  the reason. `unreachable="leave"` finishes the rest and reports how many
+  places, how many millimetres of pass and the first one. An inside corner
+  tighter than the cutter is such a place: the cutter goes from the last
+  contact on one side to the first on the other.
+- `rest_threshold_mm` cuts only where the stock may still stand more than
+  that above the finished surface. The stock is known to its cells, and rest
+  thinner than a cell's rise on a slope is not seen.
+
+A drill, a chamfer mill, a dovetail and an indexable cutter have no round or
+rim to set on a surface and are refused. A cutter that does not cut at its
+centre is refused where its centre would come down in stock.
+
+### Along an edge: `MultiaxisContour`
+
+`MultiaxisContour(..., curves=...)` leads the cutter along curves on
+`surface`, the face being cut, with the same axes, proofs and refusals. The
+normal is that face's. On a sharp edge to be broken there is none between the
+two faces, so give it: `ContactCurve(points, normals)` with the direction
+halfway between them. With `rest_threshold_mm` it cleans the inside corners a
+larger cutter left.
+
 ## Supplied toolpath: `SuppliedToolpath`
 
 A toolpath planned somewhere else (another CAM system, a fork of camlib, your

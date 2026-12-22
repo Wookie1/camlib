@@ -226,6 +226,24 @@ _EXPORTS = {
     **dict.fromkeys(
         ("perfect_mondrian_rectangles", "perfect_mondrian_paths", "mondrian_trace", "mondrian_mark"), "mondrian"
     ),
+    **dict.fromkeys(
+        (
+            "MultiaxisFinish",
+            "MultiaxisContour",
+            "SurfaceAxis",
+            "FixedAxis",
+            "PointAxis",
+            "CurveAxis",
+            "InterpolatedAxis",
+            "ParallelPasses",
+            "GeodesicPasses",
+            "MorphPasses",
+            "FlowPasses",
+            "ContactCurve",
+            "flow_curves",
+        ),
+        "multiaxis",
+    ),
     "WorkFrame": "motion",
     "AxisTurn": "motion",
     "AxisJoints": "motion",

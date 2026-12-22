@@ -395,6 +395,11 @@ class Job:
             for entry in nodes:
                 node = entry if isinstance(entry, OperationNode) else OperationNode(entry)
                 definition = _plain(node.operation)
+                rotary = getattr(setup, 'rotary', None)
+                if rotary is not None:
+                    from .multiaxis import on_machine
+
+                    definition = on_machine(definition, rotary.kinematics, frame)
                 id = _identifier(definition['id'])
                 from .limits import merged
 

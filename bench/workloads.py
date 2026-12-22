@@ -1373,6 +1373,11 @@ def _lathe_bar_over_size():
     )()
 
 
+def _multiaxis(name):
+    """A five-axis finishing part (#6), its operation and its tri-dexel stock."""
+    return lambda: _options(getattr(_support("multiaxis_parts"), name)())
+
+
 WORKLOADS = (
     Workload(
         "indexable-facing",
@@ -2227,6 +2232,27 @@ WORKLOADS = (
         "First chucking from a bar well over the largest diameter: the finish feeds out up the wall roughing left",
         {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
         _lathe_bar_over_size,
+    ),
+    Workload(
+        "multiaxis-dome",
+        "multiaxis",
+        "Constant-stepover passes over a dome with a ball leading 15 degrees",
+        {"finish": ("MultiaxisFinish", 6)},
+        _multiaxis("dome_job"),
+    ),
+    Workload(
+        "multiaxis-blade",
+        "multiaxis",
+        "Rows by scallop height along a twisted blade side with a leading bull-nose cutter, its axis smoothed",
+        {"finish": ("MultiaxisFinish", 6)},
+        _multiaxis("blade_job"),
+    ),
+    Workload(
+        "multiaxis-cavity",
+        "multiaxis",
+        "A trench floor under a high wall the tool leans away from to keep its holder clear",
+        {"finish": ("MultiaxisFinish", 6)},
+        _multiaxis("cavity_job"),
     ),
 )
 

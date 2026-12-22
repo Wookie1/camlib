@@ -266,6 +266,20 @@ def _engagement(run):
     return records, time.perf_counter() - started
 
 
+def _tip_seconds(program):
+    """{total, per operation} seconds of the tip along its path at the programmed feeds, rapids at the benchmark's
+    rate: no acceleration, no rotary joint."""
+    from camlib.motion import Motion
+    from camlib.simulation import curve_length
+
+    per_op = defaultdict(float)
+    for m in program.events:
+        if isinstance(m, Motion):
+            seconds = curve_length(m.to_dict()["motion"]["curve"]) / (m.feed_mm_min or RAPID_MM_MIN) * 60
+            per_op[m.operation] += seconds
+    return dict(total=sum(per_op.values()), per_op=per_op)
+
+
 def measure(name, repeat):
     workload = BY_NAME[name]
     runs = [_run_once(workload) for _ in range(repeat)]
@@ -280,7 +294,10 @@ def measure(name, repeat):
     from camlib.post import LoweringOptions, post_program
 
     timing = {}
-    for junction in ("exact_stop", "tangent"):
+    if workload.family == "multiaxis":
+        # The benchmark machine has no rotary joints to schedule a turning tool for: the tip's path at its feeds.
+        timing = dict.fromkeys(("exact_stop", "tangent"), _tip_seconds(program))
+    for junction in () if timing else ("exact_stop", "tangent"):
         m = replace(machine, motion_policy=replace(machine.motion_policy, junction_mode=junction))
         report = schedule(program, m, adjust_feeds=False).report
         per_op = defaultdict(float)
