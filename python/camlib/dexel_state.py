@@ -15,6 +15,11 @@ field cannot. ``heights`` is the run's height view: per Z ray, the top of
 the certain material that starts at the stock bottom and the top of the
 possible material, a valid height-field bound of the same material that
 planners and height-field checks read.
+
+In a job whose setups share one stock (``camlib.Job(stock=...)``) the stock,
+its rays, ``heights`` and ``compare_solid`` are in the part's coordinates,
+whatever setup the run is of; motions and ``position`` are in the setup's
+(``setup_frame`` places them in the part).
 """
 
 from __future__ import annotations
@@ -184,6 +189,29 @@ class DexelStockState(DexelView):
     def view_spec(self):
         """The height view's stock specification (the Z rays' cells)."""
         return dict(self._grid["view"])
+
+    @property
+    def tool_axis(self):
+        """Which way the tool points (tip toward spindle) at the cursor, in the setup's coordinates."""
+        return self._receiver.tool_axis
+
+    @property
+    def setup_frame(self):
+        """The ``WorkFrame`` that places the run's motions in the stock's coordinates."""
+        from .motion import WorkFrame
+
+        indexed = self._manifest.get("indexed")
+        if indexed is None:
+            return WorkFrame()
+        return WorkFrame(**{k: tuple(v) for k, v in indexed["frame"].items()})
+
+    def carried(self):
+        """This stock as the job's next setup starts with it, to the last bit (a run's
+        ``indexed["stock_before"]``)."""
+        try:
+            return json.loads(self._receiver.carried_json())
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
 
     @property
     def controls(self):

@@ -107,6 +107,8 @@ def describe(result):
         return f"{detail.get('kind', 'machine check')} {' / '.join(detail['bodies'])}: {detail.get('detail', '')}"
     detail = detail.get("finding", detail)
     text = f"{detail.get('kind', 'finding')} {detail.get('object_id', '(no object)')}"
+    if detail.get("kind") == "part_gouge":
+        return f"{text}: {detail['detail']}"
     if detail.get("kind") == "machine_travel":
         # Where, by how much, and (when the finding states it) which axis and limit (#489).
         if detail.get("detail"):
@@ -364,6 +366,6 @@ def unchecked(verification, *, turning=False):
         missing.append("scene")
     if not config.get("stock_contact"):
         missing.append("stock_contact")
-    if not config.get("material"):
+    if not config.get("material") and not config.get("solid"):
         missing.append("material")
     return tuple(missing)

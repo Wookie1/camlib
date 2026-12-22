@@ -1,6 +1,7 @@
 //! Owned operation artifacts: typed motion/deltas, freshly bound output frames.
 //! See docs/python.md; no verification findings or old frames cached.
 use crate::{
+    indexed::IndexStep,
     motion::{Event, Motion, Vec3},
     operation::OperationPlan,
     pocket::Operation,
@@ -746,6 +747,7 @@ fn uncached<C: CancelSignal>(
             producer.change_tool(operation.tool())?;
             active = Some(operation.tool());
         }
+        producer.refresh_setup_view(cancel)?;
         let tool = manifest
             .tools
             .iter()
@@ -853,12 +855,17 @@ fn uncached<C: CancelSignal>(
         send(&start)?;
         send(&producer.finish_material_verification(cancel)?)?;
     }
+    if let Some(part) = producer.finish_solid_verification(cancel)? {
+        send(&part)?;
+    }
     send(&producer.finish(DEFAULT_FRAME_LIMIT)?)?;
     Ok(())
 }
 /// The run's own moves after operation `index`'s last, before its end: the
-/// stated retract before a tool change in place (#374) and, after the last
-/// operation, the moves to the stated end position (#378). Each is an ordinary
+/// turn that stands the tool up again after an operation that left it tilted,
+/// the stated retract before a tool change in place (#374) and, after the last
+/// operation, the moves to the stated end position (#378) or those that turn
+/// the machine to the job's next setup (#3). Each is an ordinary
 /// motion of that operation and takes the path of every planned move: the
 /// operation's avoid areas, the configured checks, the stock sweep and its
 /// frames. They are never part of the operation's cache entry, since they
@@ -869,11 +876,18 @@ fn after_operation<C: CancelSignal>(
     cancel: &C,
     send: &mut impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let manifest = producer.manifest();
-    let op = manifest
+    let op = producer
+        .manifest()
         .operations
         .get(index)
-        .ok_or("operation index missing")?;
+        .ok_or("operation index missing")?
+        .clone();
+    if let Some(motion) = producer.stand_up(op.id(), op.tool())? {
+        let what = "standing the tool up along the setup's +Z";
+        push_between(producer, &op, what, motion, true, cancel, send)?;
+    }
+    let manifest = producer.manifest();
+    let last = index + 1 == manifest.operations.len();
     let mut moves = vec![];
     if let Some(next) = manifest.operations.get(index + 1)
         && let Some(motion) = producer.tool_change_retract(op.id(), op.tool(), next.tool())?
@@ -887,40 +901,92 @@ fn after_operation<C: CancelSignal>(
             motion,
         ));
     }
-    if index + 1 == manifest.operations.len() {
+    if last {
         for motion in producer.end_position_moves(op.id(), op.tool())? {
             let (start, end) = (motion.curve.start(), motion.curve.end());
             let axis = if start[2] == end[2] { "XY" } else { "Z" };
             moves.push((format!("the end position's {axis} move"), motion));
         }
     }
-    if moves.is_empty() {
+    for (what, motion) in moves {
+        push_between(producer, &op, &what, motion, false, cancel, send)?;
+    }
+    if !last {
         return Ok(());
     }
-    let tool = manifest
-        .tools
-        .iter()
-        .find(|t| t.id == op.tool())
-        .ok_or("operation tool missing")?;
-    let guard = crate::limits::LinkGuard::new(op.limits(), tool, manifest.sweep.tolerance_mm)?;
-    for (what, motion) in moves {
-        let named = |e: String| {
-            format!(
-                "{what} (a rapid from {:?} to {:?}): {e}",
-                motion.curve.start(),
-                motion.curve.end()
-            )
-        };
-        if let Some(g) = &guard {
+    // Planned and proven whole before the first of them is made. What
+    // follows the "index" stage belongs to the way to the next setup.
+    let steps = producer.index_steps(op.id(), op.tool(), cancel)?;
+    if let Some(next) = producer
+        .manifest()
+        .indexed
+        .as_ref()
+        .and_then(|s| s.next.as_ref())
+        && !steps.is_empty()
+    {
+        send(&encode_operation_control(
+            producer.manifest(),
+            &OperationControl::<Value> {
+                operation: op.id(),
+                completed: producer.completed(),
+                stage: "index",
+                events: vec![],
+                report: Some(json!({ "setup": next.setup })),
+            },
+            DEFAULT_FRAME_LIMIT,
+        )?)?;
+    }
+    for step in steps {
+        match step {
+            IndexStep::Move { what, motion } => {
+                push_between(producer, &op, &what, *motion, false, cancel, send)?;
+            }
+            IndexStep::Events(events) => send_events(producer, &op, events, send)?,
+        }
+    }
+    Ok(())
+}
+/// Check, commit and send one of the run's own moves. `prove`: refuse it when
+/// it is not shown clear of the stock, whatever checks are configured (a move
+/// no person stated).
+fn push_between<C: CancelSignal>(
+    producer: &mut StreamProducer,
+    op: &Operation,
+    what: &str,
+    motion: Motion,
+    prove: bool,
+    cancel: &C,
+    send: &mut impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let (start, end) = (motion.curve.start(), motion.curve.end());
+    let named = |e: String| format!("{what} (a rapid from {start:?} to {end:?}): {e}");
+    // An avoid area says where an upright tool may not go; a turning tool is
+    // held to the fixtures' own bodies.
+    if motion.axis.is_fixed() {
+        let manifest = producer.manifest();
+        let tool = manifest
+            .tools
+            .iter()
+            .find(|t| t.id == op.tool())
+            .ok_or("operation tool missing")?;
+        if let Some(g) =
+            crate::limits::LinkGuard::new(op.limits(), tool, manifest.sweep.tolerance_mm)?
+        {
             g.check(&motion).map_err(named)?;
         }
-        let (chunk, check) = producer
-            .push_checked_motion(motion.clone(), DEFAULT_FRAME_LIMIT, cancel)
-            .map_err(named)?;
-        send(&chunk)?;
-        if let Some(check) = check {
-            send(&check)?;
-        }
+    }
+    if prove && !producer.proves_clear(&motion, cancel).map_err(named)? {
+        return Err(named(format!(
+            "it is not shown clear of the stock: end operation {} higher above it",
+            op.id()
+        )));
+    }
+    let (chunk, check) = producer
+        .push_checked_motion(motion, DEFAULT_FRAME_LIMIT, cancel)
+        .map_err(named)?;
+    send(&chunk)?;
+    if let Some(check) = check {
+        send(&check)?;
     }
     Ok(())
 }

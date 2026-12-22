@@ -4,7 +4,8 @@
 use crate::{
     dexel::{DexelDelta, DexelStock, DexelStockSpec, Ray, RayChange, Spans},
     engagement::ClearedSweep,
-    motion::{Curve, Event, Motion, MoveKind, Plane, Vec3},
+    indexed::{Bored, IndexStep, IndexedSetup},
+    motion::{AxisLaw, Curve, Event, Motion, MoveKind, Plane, Vec3},
     operation::OperationReport,
     pocket::Operation,
     stock::{
@@ -253,6 +254,10 @@ pub struct StreamManifest {
     /// `gauge_z_mm`, then at rapid to `xy_mm` when given. None: the run ends
     /// where its last operation stopped (no end move is ever assumed).
     pub end_position: Option<GaugePose>,
+    /// A setup of a job whose tri-dexel stock is shared (`crate::indexed`):
+    /// the stock is in the part's coordinates, where this places the setup's.
+    /// None: the stock's coordinates are the program's.
+    pub indexed: Option<IndexedSetup>,
 }
 /// The machine's tool-change pose, in work coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -368,9 +373,12 @@ impl StreamManifest {
         if self.rapid_retracts
             && !declared_feed
             && motion.kind == MoveKind::Retract
+            && motion.axis.is_fixed()
             && matches!(motion.curve, Curve::Line { start, end }
                 if start[0] == end[0] && start[1] == end[1] && end[2] > start[2]
-                    && stock.departs_clear(&motion.tool, start)
+                    // A stock cut from other sides is no height field: the
+                    // bounds alone show the lift clear there.
+                    && (self.indexed.is_some() || stock.departs_clear(&motion.tool, start))
                     && self.retract_bounds_clear(&motion.tool, start, stock))
         {
             motion.kind = MoveKind::Rapid;
@@ -421,6 +429,22 @@ impl StreamManifest {
             .iter()
             .find(|t| t.id == op.tool())
             .and_then(|t| crate::lift::Lifts::new(t, self.sweep.tolerance_mm))
+            .map(|l| {
+                if self.indexed.is_some() {
+                    l.by_bounds_only()
+                } else {
+                    l
+                }
+            })
+    }
+    /// The height field planners and height-field checks read, in the
+    /// program's coordinates: the stock's own, or the setup's view of a
+    /// shared stock.
+    pub fn view_spec(&self) -> Result<StockSpec, String> {
+        match &self.indexed {
+            Some(setup) => Ok(setup.view.clone()),
+            None => self.stock.view(),
+        }
     }
     /// The tip position after changing to `tool` at `position`, or None when
     /// the manifest declares no tool-change pose (the tip stays put).
@@ -602,6 +626,21 @@ impl StreamManifest {
             }
         }
         self.sweep.validate()?;
+        if let Some(setup) = &self.indexed {
+            let RunStockSpec::Dexel(spec) = &self.stock else {
+                return Err("setups share a tri-dexel stock (DexelStockSpec): a height field cannot be cut from several sides".into());
+            };
+            setup.validate(spec)?;
+            if setup.start_axis.is_some() && !self.operations.is_empty() {
+                return Err("an operation run starts with the tool along the setup's +Z: start_axis is for a run that is given its moves, whose first ones turn the machine to the setup".into());
+            }
+            if setup.next.is_some() && (self.version != 1 || self.operations.is_empty()) {
+                return Err("the move that turns the machine to the next setup is planned after the last operation of an operation run; a run that is given its moves makes its own".into());
+            }
+            if setup.next.is_some() && self.end_position.is_some() {
+                return Err("an end position is where a program ends; this setup ends at the next one's start, by way of its index_position_mm: give the end position to the job's last setup".into());
+            }
+        }
         let finite = |v: &f64| v.is_finite() && v.abs() <= 1e6;
         if let Some(pose) = &self.tool_change
             && (self.version != 1
@@ -724,6 +763,12 @@ impl StreamManifest {
         }
         if let Some(config) = &self.verification {
             config.validate(&self.operations)?;
+            if let Some(part) = &config.solid {
+                let RunStockSpec::Dexel(spec) = &self.stock else {
+                    return Err("the finished part (SolidCheck) is compared with tri-dexel stock (DexelStockSpec); a height-field run compares its stock with a MaterialCheck".into());
+                };
+                part.validate(spec)?;
+            }
         }
         for index in 0..self.operations.len() {
             crate::holes::preparation_report(
@@ -916,12 +961,19 @@ struct CheckpointFields {
     /// the manifest's tools, `NO_TOOL` for none yet, or None for a
     /// checkpoint that does not record it (written before #168).
     spindle: Option<u32>,
+    /// The tool axis at the checkpoint's position, in the program's
+    /// coordinates (+Z where the checkpoint records none).
+    axis: Vec3,
     controls: Option<ControlState>,
 }
-/// A checkpoint's flags byte: it has a last motion ID, and it records the
-/// spindle tool (a u32 after the cell count and any control state).
+/// A checkpoint's flags byte: it has a last motion ID, it records the
+/// spindle tool (a u32 after the cell count and any control state), and it
+/// records a tool axis other than +Z (three f64 after that; tri-dexel runs).
 const HAS_LAST: u8 = 1;
 const HAS_SPINDLE: u8 = 2;
+const HAS_AXIS: u8 = 4;
+/// The tool axis of every three-axis move.
+const UP: Vec3 = [0., 0., 1.];
 /// The recorded spindle tool of a run that has not moved a tool yet.
 const NO_TOOL: u32 = u32::MAX;
 impl CheckpointFields {
@@ -929,7 +981,9 @@ impl CheckpointFields {
         let sequence = body.u64()?;
         let position = body.vec3()?;
         let flags = body.u8()?;
-        if flags > (HAS_LAST | HAS_SPINDLE) {
+        if flags > (HAS_LAST | HAS_SPINDLE | HAS_AXIS)
+            || flags & HAS_AXIS != 0 && manifest.stock.dexel().is_none()
+        {
             return Err("invalid stock checkpoint cursor/shape/position".into());
         }
         Ok(Self {
@@ -948,6 +1002,11 @@ impl CheckpointFields {
                 Some(body.u32()?)
             } else {
                 None
+            },
+            axis: if flags & HAS_AXIS != 0 {
+                body.vec3()?
+            } else {
+                UP
             },
         })
     }
@@ -983,8 +1042,11 @@ impl CheckpointFields {
                     && cell_bytes.is_multiple_of(8)
             }
         };
+        let square: f64 = self.axis.iter().map(|v| v * v).sum();
         if self.generation != self.sequence
             || !point_valid(self.position)
+            || !square.is_finite()
+            || (square - 1.).abs() > 1e-9
             || self.has_last > 1
             || (self.has_last == 0) != (self.sequence == 0)
             || !shape
@@ -1030,6 +1092,16 @@ pub struct StreamProducer {
     change_note: Option<String>,
     /// That change was made where the old tool stopped and lowered the tip.
     change_lowered: bool,
+    /// The setup's height view of a shared stock, in the setup's
+    /// coordinates (`crate::indexed`), cut by its own moves; None where the
+    /// stock's own view is the setup's, and in query workers.
+    setup_view: Option<Box<Stock>>,
+    /// The view missed a move its kernel could not follow (it is still an
+    /// upper bound): it is taken from the stock again before the next
+    /// operation.
+    setup_view_behind: bool,
+    /// What this setup's cuts along the tool axis have emptied.
+    bored: Bored,
 }
 #[derive(Clone)]
 pub struct StreamReceiver {
@@ -1056,6 +1128,8 @@ pub struct StreamReceiver {
     /// The per-move proof states a producer checkpoint kept (#108), until
     /// a producer restored from it takes them.
     restored_proofs: Option<Vec<Vec<u8>>>,
+    /// The tool axis at `position`, in the program's coordinates.
+    axis: Vec3,
 }
 impl StreamProducer {
     pub fn new(manifest: StreamManifest) -> Result<Self, String> {
@@ -1105,17 +1179,27 @@ impl StreamProducer {
     }
     fn from_state(mut state: StreamReceiver, read_only: bool) -> Result<Self, String> {
         let proofs = state.restored_proofs.take();
-        if !read_only
-            && state
-                .manifest
-                .verification
-                .as_ref()
-                .is_some_and(|c| c.stock_contact.is_some())
-        {
-            state
-                .stock
-                .height_mut()?
-                .enable_contact_queries(&std::sync::atomic::AtomicBool::new(false))?;
+        let contact = state
+            .manifest
+            .verification
+            .as_ref()
+            .is_some_and(|c| c.stock_contact.is_some());
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let setup_view = match (&state.manifest.indexed, &state.stock) {
+            (Some(setup), RunStock::Dexel(stock))
+                if !read_only && !setup.upright(stock.spec()) =>
+            {
+                Some(Box::new(setup.view_of(
+                    stock,
+                    state.sequence,
+                    contact,
+                    &never,
+                )?))
+            }
+            _ => None,
+        };
+        if !read_only && contact && setup_view.is_none() {
+            state.stock.height_mut()?.enable_contact_queries(&never)?;
         }
         let tools = state
             .manifest
@@ -1149,20 +1233,43 @@ impl StreamProducer {
             spindle_tool: None,
             change_note: None,
             change_lowered: false,
+            setup_view,
+            setup_view_behind: false,
+            bored: Bored::default(),
         })
     }
-    /// The committed height-field stock (milling and thermal runs).
+    /// The committed height-field stock (milling and thermal runs), or the
+    /// setup's height view of a shared stock, in the setup's coordinates.
     pub fn stock(&self) -> Result<&Stock, String> {
-        self.state.stock.height()
+        match &self.setup_view {
+            Some(view) => Ok(view),
+            None => self.state.stock(),
+        }
+    }
+    /// Before an operation is planned: take the setup's view from the shared
+    /// stock again when a move left it behind.
+    pub(crate) fn refresh_setup_view(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
+        if !self.setup_view_behind {
+            return Ok(());
+        }
+        if let (Some(setup), Some(view)) = (&self.state.manifest.indexed, &mut self.setup_view) {
+            **view = setup.view_refreshed(view, self.state.stock.dexel()?, cancel)?;
+        }
+        self.setup_view_behind = false;
+        Ok(())
+    }
+    /// The tool axis at the current position, in the program's coordinates.
+    pub fn tool_axis(&self) -> Vec3 {
+        self.state.axis
     }
     /// Prepare the native evolving-stock hierarchy for an independent
     /// decoded-program machine check, without configuring a second tracker.
     pub fn enable_contact_queries(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        self.state
-            .stock
-            .height_mut()?
-            .enable_contact_queries(cancel)
-            .map(|_| ())
+        let view: &mut Stock = match &mut self.setup_view {
+            Some(view) => view,
+            None => self.state.stock.height_mut()?,
+        };
+        view.enable_contact_queries(cancel).map(|_| ())
     }
     pub fn run_stock(&self) -> &RunStock {
         &self.state.stock
@@ -1551,6 +1658,94 @@ impl StreamProducer {
         }
         Ok(moves)
     }
+    /// Between two operations: the rapid that stands the tool up along the
+    /// setup's +Z again, about its tip, after an operation that left it
+    /// tilted. None: it stands so. An ordinary motion of that operation,
+    /// which the caller checks and commits like any other.
+    pub(crate) fn stand_up(&self, operation: &str, tool: &str) -> Result<Option<Motion>, String> {
+        if crate::indexed::same_axis(self.state.axis, UP) {
+            return Ok(None);
+        }
+        let position = self.state.position;
+        Ok(Some(Motion {
+            id: self
+                .state
+                .sequence
+                .checked_add(1)
+                .ok_or("motion ID overflow")?,
+            operation: operation.into(),
+            tool: tool.into(),
+            kind: MoveKind::Rapid,
+            feed_mm_min: None,
+            curve: Curve::Line {
+                start: position,
+                end: position,
+            },
+            axis: crate::kinematics::turn_between(self.state.axis, UP).map_err(|e| {
+                format!("operation {operation} leaves the tool pointing down: {e}")
+            })?,
+        }))
+    }
+    /// Whether the stock's rays show the whole assembly clear along
+    /// `motion` (a tri-dexel run).
+    pub(crate) fn proves_clear(
+        &self,
+        motion: &Motion,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let manifest = &self.state.manifest;
+        let tool = self.tools.get(&motion.tool).ok_or("stream tool missing")?;
+        let pose = crate::indexed::stock_pose(
+            manifest.indexed.as_ref(),
+            tool.definition(),
+            motion,
+            manifest.sweep.tolerance_mm,
+        )?;
+        self.state
+            .stock
+            .dexel()?
+            .proves_clear_pose(tool, &pose, manifest.sweep, cancel)
+    }
+    /// The moves that turn the machine to the job's next setup, each proven
+    /// clear (`IndexedSetup::index_steps`), with consecutive ids; none when
+    /// no setup follows on this machine.
+    pub(crate) fn index_steps(
+        &self,
+        operation: &str,
+        tool: &str,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<IndexStep>, String> {
+        let Some(setup) = &self.state.manifest.indexed else {
+            return Ok(vec![]);
+        };
+        setup.index_steps(
+            operation,
+            self.tools.get(tool).ok_or("stream tool missing")?,
+            self.state.position,
+            self.state
+                .sequence
+                .checked_add(1)
+                .ok_or("motion ID overflow")?,
+            self.state.stock.dexel()?,
+            self.state.manifest.sweep,
+            cancel,
+        )
+    }
+    /// The run's check against the finished part (`SolidCheck`), at its end;
+    /// None when none is configured.
+    pub fn finish_solid_verification(
+        &mut self,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.writable()?;
+        if self.state.finished {
+            return Err("stream already finished".into());
+        }
+        let Some(checks) = &mut self.checks else {
+            return Ok(None);
+        };
+        checks.solid(&self.state.stock, self.state.sequence, cancel)
+    }
     /// Both frames are prepared before stock commits. Publish the chunk first,
     /// then its optional passive check record before producing another motion.
     pub fn push_checked_motion(
@@ -1754,10 +1949,14 @@ impl StreamProducer {
         cancel: &impl CancelSignal,
     ) -> Result<Vec<u8>, String> {
         self.writable()?;
+        let stock: &Stock = match &self.setup_view {
+            Some(view) => view,
+            None => self.state.stock.height()?,
+        };
         self.checks
             .as_mut()
             .ok_or("run has no verification configuration")?
-            .material(self.state.stock.height()?, self.state.sequence, cancel)
+            .material(stock, self.state.sequence, cancel)
     }
     /// Commit one planned lathe move with the stock change its planner
     /// computed (and checked). Returns the committed frame.
@@ -1826,6 +2025,9 @@ impl StreamProducer {
         limit: usize,
         cancel: &impl CancelSignal,
     ) -> Result<PreparedMotionFrames, String> {
+        if self.state.manifest.indexed.is_some() || !motion.axis.is_fixed() {
+            return self.push_placed_motion(motion, limit, cancel);
+        }
         self.state.check_motion(&motion)?;
         let completed = self
             .state
@@ -1838,6 +2040,7 @@ impl StreamProducer {
             checks.motion_with(
                 self.state.stock.height()?,
                 Some(self.state.stock.dexel()?),
+                None,
                 tool,
                 &motion,
                 completed,
@@ -1887,6 +2090,134 @@ impl StreamProducer {
         }
         Ok((bytes, report, None, Default::default()))
     }
+    /// A tri-dexel move whose program is placed in the stock by its setup,
+    /// or whose tool axis turns: swept and checked where the stock is
+    /// (`crate::indexed`), and in the setup's own coordinates against what is
+    /// given there.
+    fn push_placed_motion(
+        &mut self,
+        motion: Motion,
+        limit: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<PreparedMotionFrames, String> {
+        self.state.check_motion(&motion)?;
+        let completed = self
+            .state
+            .sequence
+            .checked_add(1)
+            .ok_or("stream cursor exhausted")?;
+        let tool = self.tools.get(&motion.tool).ok_or("stream tool missing")?;
+        let manifest = &self.state.manifest;
+        let setup = manifest.indexed.as_ref();
+        let options = manifest.sweep;
+        let stock = self.state.stock.dexel()?;
+        if let Some(setup) = setup {
+            setup.check_travel(tool.definition(), &motion, options.tolerance_mm)?;
+        }
+        let view: &Stock = match &self.setup_view {
+            Some(view) => view,
+            None => self.state.stock.height()?,
+        };
+        // The sweep comes before the checks: it admits a cutting move only
+        // with its neck, shank and holder proven clear, which is what stock
+        // contact asks of one. A move that removes nothing goes through it
+        // too: the stock keeps records of a setup's moves.
+        let delta = crate::indexed::sweep(setup, stock, tool, &motion, 1., options, cancel)?;
+        let report = if let Some(checks) = &mut self.checks {
+            checks.ready_for_motion()?;
+            let definition = tool.definition();
+            let in_stock =
+                crate::indexed::stock_pose(setup, definition, &motion, options.tolerance_mm)?;
+            let in_setup =
+                crate::indexed::setup_pose(setup, definition, &motion, options.tolerance_mm)?;
+            let bored = &self.bored;
+            let ceiling = view.spec().max_mm[2];
+            // Off the stock's +Z the sweep admits an air move with the whole
+            // assembly shown clear too.
+            let admitted = motion.kind.cuts()
+                || motion.kind == MoveKind::Air && self.setup_view.is_some();
+            let clear = || -> Result<bool, String> {
+                if admitted {
+                    return Ok(true);
+                }
+                bored.clear(tool, &motion, ceiling, options.tolerance_mm, |m| {
+                    let pose =
+                        crate::indexed::stock_pose(setup, definition, m, options.tolerance_mm)?;
+                    stock.proves_clear_pose(tool, &pose, options, cancel)
+                })
+            };
+            checks.motion_with(
+                view,
+                Some(stock),
+                Some(crate::stream_verification::Placed {
+                    in_stock: &in_stock,
+                    in_setup: &in_setup,
+                    clear: &clear,
+                }),
+                tool,
+                &motion,
+                completed,
+                cancel,
+            )?
+        } else {
+            None
+        };
+        if let Some(bytes) = &report {
+            check_size(bytes.len() - HEADER, limit)?;
+        }
+        let next_tracker = if let (Some(checks), Some(bytes)) = (&self.checks, &report) {
+            let mut tracker = checks.tracker.clone();
+            tracker.accept(bytes, completed, Some(&motion))?;
+            Some(tracker)
+        } else {
+            None
+        };
+        let bytes = encode_dexel_chunk(
+            manifest,
+            &self.state.identity,
+            self.state.sequence,
+            self.state.control_cursor(),
+            &motion,
+            delta.changes(),
+            limit,
+        )?;
+        // The view follows the setup's own moves by the height-field kernel,
+        // which lowers a cell only where the cutter clears all of it. A move
+        // it does not take (material above the cutting part, an undercut, a
+        // turning axis) leaves the view as it is, still an upper bound.
+        let mut behind = false;
+        let seen = match &self.setup_view {
+            None => None,
+            Some(view) if !motion.kind.cuts() => Some(view.wire_delta(&motion, 1., vec![])),
+            Some(view) => Some(match view.preview_sweep(tool, &motion, 1., options, cancel) {
+                Ok(seen) => seen,
+                Err(e) if cancel.is_cancelled() => return Err(e),
+                Err(_) => {
+                    behind = true;
+                    view.wire_delta(&motion, 1., vec![])
+                }
+            }),
+        };
+        if cancel.is_cancelled() {
+            return Err("stream production cancelled; no prefix committed".into());
+        }
+        let chunk = DexelMotionChunk {
+            sequence: self.state.sequence,
+            control_cursor: self.state.control_cursor(),
+            motion: motion.clone(),
+            changes: vec![],
+        };
+        self.state.commit_dexel_chunk(chunk, Some(&delta))?;
+        if let (Some(view), Some(seen)) = (&mut self.setup_view, &seen) {
+            view.apply_delta(seen)?;
+        }
+        self.setup_view_behind |= behind;
+        self.bored.record(&motion);
+        if let Some(tracker) = next_tracker {
+            self.checks.as_mut().unwrap().tracker = tracker;
+        }
+        Ok((bytes, report, None, Default::default()))
+    }
     fn push_unchecked_motion(
         &mut self,
         motion: Motion,
@@ -1930,13 +2261,25 @@ impl StreamProducer {
 impl StreamReceiver {
     pub fn new(manifest: StreamManifest) -> Result<Self, String> {
         manifest.validate()?;
-        let stock = match (&manifest.stock, &manifest.initial_stock) {
-            (RunStockSpec::Height(spec), Some(initial)) => {
+        let carried = manifest
+            .indexed
+            .as_ref()
+            .and_then(|s| s.stock_before.as_ref());
+        let stock = match (&manifest.stock, &manifest.initial_stock, carried) {
+            (RunStockSpec::Height(spec), Some(initial), _) => {
                 RunStock::Height(Box::new(Stock::from_initial(spec.clone(), initial)?))
+            }
+            (RunStockSpec::Dexel(spec), _, Some(before)) => {
+                RunStock::Dexel(Box::new(before.restore(spec)?))
             }
             _ => manifest.stock.initial_stock(&|| false)?,
         };
         let identity = identity_bytes(&manifest)?;
+        let axis = manifest
+            .indexed
+            .as_ref()
+            .and_then(|s| s.start_axis)
+            .unwrap_or(UP);
         Ok(Self {
             position: manifest.initial_position_mm,
             controls: (manifest.version == 2).then(ControlState::default),
@@ -1951,11 +2294,21 @@ impl StreamReceiver {
             placed_tool: None,
             restored_from_checkpoint: false,
             restored_proofs: None,
+            axis,
         })
     }
     /// The committed height-field stock (milling and thermal runs).
     pub fn stock(&self) -> Result<&Stock, String> {
+        if let (Some(setup), RunStock::Dexel(stock)) = (&self.manifest.indexed, &self.stock)
+            && !setup.upright(stock.spec())
+        {
+            return Err("the setup's height view of a shared stock is its producer's; read the stock itself (run_stock().dexel()), in the part's coordinates".into());
+        }
         self.stock.height()
+    }
+    /// The tool axis at the current position, in the program's coordinates.
+    pub fn tool_axis(&self) -> Vec3 {
+        self.axis
     }
     pub fn run_stock(&self) -> &RunStock {
         &self.stock
@@ -2026,6 +2379,7 @@ impl StreamReceiver {
             .checked_add(1)
             .ok_or("stream cursor exhausted")?;
         self.check_motion(&chunk.motion)?;
+        let [_, axis] = crate::indexed::axis_ends(self.manifest.indexed.as_ref(), &chunk.motion)?;
         if chunk.motion.kind.is_rapid() && !chunk.changes.is_empty() {
             return Err("a rapid removes no stock".into());
         }
@@ -2044,6 +2398,7 @@ impl StreamReceiver {
             }
             None => stock.apply_changes(&chunk.motion, 1., &chunk.changes)?,
         }
+        self.axis = axis;
         self.sequence = to_complete;
         self.position = chunk.motion.curve.end();
         self.last_motion_id = Some(chunk.motion.id);
@@ -2126,8 +2481,27 @@ impl StreamReceiver {
                 "stream motion has invalid attribution, continuity or non-increasing ID".into(),
             );
         }
-        motion.curve.prepare(self.manifest.sweep.tolerance_mm)?;
-        motion.validate_feed(None)?;
+        if matches!(self.stock, RunStock::Dexel(_)) {
+            motion.validate_pose_feed(None)?;
+            // The tool points where the last move left it: a jump of its
+            // axis is a turn nobody planned, swept or checked.
+            let [from, _] = crate::indexed::axis_ends(self.manifest.indexed.as_ref(), motion)?;
+            if !crate::indexed::same_axis(from, self.axis) {
+                return Err(format!(
+                    "motion {} of operation {} starts with the tool along {from:?}, but the move before it ended along {:?} (setup coordinates): plan the turn between them as a move",
+                    motion.id, motion.operation, self.axis
+                ));
+            }
+        } else {
+            motion.validate_feed(None)?;
+        }
+        if motion.axis.is_fixed() {
+            motion.curve.prepare(self.manifest.sweep.tolerance_mm)?;
+        } else if !point_valid(motion.curve.start()) || !point_valid(motion.curve.end()) {
+            // A tool that only turns stands still at its tip, so its line may
+            // have no length.
+            return Err("motion endpoints must be finite, within ±1e6 mm".into());
+        }
         if let Some(controls) = &self.controls {
             controls.check_motion(motion)?;
         }
@@ -2174,7 +2548,13 @@ impl StreamReceiver {
         Ok(self
             .manifest
             .tool_change_tip(&motion.tool, self.position, self.last_tool.as_deref())?
-            .is_some_and(|tip| tip == start))
+            .is_some_and(|tip| {
+                // A program read back on a rotary machine has its poses from
+                // the machine's joints: the same place up to their rounding.
+                tip == start
+                    || self.manifest.indexed.is_some()
+                        && (0..3).all(|k| (tip[k] - start[k]).abs() <= 1e-6)
+            }))
     }
     fn commit_chunk(&mut self, chunk: MotionChunk) -> Result<Motion, String> {
         check_chunk_header(&self.manifest, &chunk)?;
@@ -2233,7 +2613,8 @@ impl StreamReceiver {
         put_u8(
             &mut body,
             (u8::from(self.last_motion_id.is_some()) * HAS_LAST)
-                | (u8::from(recorded.is_some()) * HAS_SPINDLE),
+                | (u8::from(recorded.is_some()) * HAS_SPINDLE)
+                | (u8::from(self.axis != UP) * HAS_AXIS),
         );
         put_u64(&mut body, self.last_motion_id.unwrap_or(0));
         match &self.stock {
@@ -2284,6 +2665,9 @@ impl StreamReceiver {
                 }
                 if let Some(t) = recorded {
                     put_u32(&mut body, t);
+                }
+                if self.axis != UP {
+                    put_vec3(&mut body, self.axis);
                 }
                 let bytes = stock.grid().total_rays() * 8 + stock.intervals() * 16;
                 check_size(body.len() + bytes, limit)?;
@@ -2357,6 +2741,7 @@ impl StreamReceiver {
             placed_tool: None,
             restored_from_checkpoint: true,
             restored_proofs: None,
+            axis: UP,
         })
     }
     fn from_checkpoint_dexel(
@@ -2397,6 +2782,7 @@ impl StreamReceiver {
             // checkpoints carry none): the history before it is unseen.
             restored_from_checkpoint: true,
             restored_proofs: None,
+            axis: fields.axis,
         })
     }
     /// A single retained file, parsed into final cell storage in bounded blocks.
@@ -2535,6 +2921,7 @@ impl StreamReceiver {
             placed_tool: None,
             restored_from_checkpoint: true,
             restored_proofs,
+            axis: UP,
         })
     }
     /// A lathe move's first `fraction` from the stock at its start (the
@@ -2629,8 +3016,19 @@ impl StreamReceiver {
             .ok_or("partial tool missing")?
             .prepare()?;
         let stock = self.stock.dexel()?;
-        let delta = stock.preview_sweep(&tool, next, fraction, self.manifest.sweep, cancel)?;
         let mut shown = stock.clone();
+        if self.manifest.indexed.is_some() && !next.kind.cuts() {
+            return Ok(shown);
+        }
+        let delta = crate::indexed::sweep(
+            self.manifest.indexed.as_ref(),
+            stock,
+            &tool,
+            next,
+            fraction,
+            self.manifest.sweep,
+            cancel,
+        )?;
         shown.apply_delta(&delta)?;
         Ok(shown)
     }
@@ -3659,14 +4057,20 @@ fn put_motion(out: &mut Vec<u8>, m: &Motion) -> Result<(), String> {
     );
     put_u8(out, u8::from(m.feed_mm_min.is_some()));
     put_f64(out, m.feed_mm_min.unwrap_or(0.));
-    put_u8(
-        out,
-        match m.curve {
-            Curve::Line { .. } => 0,
-            Curve::Arc { .. } => 1,
-            Curve::Helix { .. } => 2,
-        },
-    );
+    // The curve's kind in the low bits, the axis law's above them: a fixed
+    // axis is zero there, so a three-axis move's bytes are what they were.
+    let law = match m.axis {
+        AxisLaw::Fixed => 0,
+        AxisLaw::Turn { .. } => 1,
+        AxisLaw::TipLine { .. } => 2,
+        AxisLaw::Joints { .. } => 3,
+    };
+    let curve = match m.curve {
+        Curve::Line { .. } => 0,
+        Curve::Arc { .. } => 1,
+        Curve::Helix { .. } => 2,
+    };
+    put_u8(out, curve | (law << AXIS_LAW_SHIFT));
     put_vec3(out, m.curve.start());
     put_vec3(out, m.curve.end());
     if let Curve::Arc {
@@ -3693,8 +4097,27 @@ fn put_motion(out: &mut Vec<u8>, m: &Motion) -> Result<(), String> {
         );
         put_f64(out, sweep_rad);
     }
+    match m.axis {
+        AxisLaw::Fixed => {}
+        AxisLaw::Turn {
+            start,
+            about,
+            angle_rad,
+        } => {
+            put_vec3(out, start);
+            put_vec3(out, about);
+            put_f64(out, angle_rad);
+        }
+        AxisLaw::TipLine { from_rad, to_rad } | AxisLaw::Joints { from_rad, to_rad } => {
+            for v in from_rad.into_iter().chain(to_rad) {
+                put_f64(out, v);
+            }
+        }
+    }
     Ok(())
 }
+/// Where the axis law stands in a motion's curve byte.
+const AXIS_LAW_SHIFT: u8 = 4;
 struct Decoder<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -3816,7 +4239,11 @@ impl<'a> Decoder<'a> {
             return Err("invalid binary feed flag/value".into());
         }
         let feed_mm_min = (feed_flag == 1).then_some(feed);
-        let curve_kind = self.u8()?;
+        let curve_byte = self.u8()?;
+        let (curve_kind, law) = (
+            curve_byte & ((1 << AXIS_LAW_SHIFT) - 1),
+            curve_byte >> AXIS_LAW_SHIFT,
+        );
         let start = self.vec3()?;
         let end = self.vec3()?;
         let curve = match curve_kind {
@@ -3850,6 +4277,24 @@ impl<'a> Decoder<'a> {
             }
             _ => return Err("invalid binary curve kind".into()),
         };
+        let axis = match law {
+            0 => AxisLaw::Fixed,
+            1 => AxisLaw::Turn {
+                start: self.vec3()?,
+                about: self.vec3()?,
+                angle_rad: self.f64()?,
+            },
+            2 | 3 => {
+                let from_rad = [self.f64()?, self.f64()?];
+                let to_rad = [self.f64()?, self.f64()?];
+                if law == 2 {
+                    AxisLaw::TipLine { from_rad, to_rad }
+                } else {
+                    AxisLaw::Joints { from_rad, to_rad }
+                }
+            }
+            _ => return Err("invalid binary tool axis law".into()),
+        };
         Ok(Motion {
             id,
             operation,
@@ -3857,7 +4302,7 @@ impl<'a> Decoder<'a> {
             kind,
             curve,
             feed_mm_min,
-            axis: Default::default(),
+            axis,
         })
     }
 }

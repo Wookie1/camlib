@@ -28,13 +28,16 @@ pub fn enclose_blank(
     cancel: &impl CancelSignal,
 ) -> Result<InitialStock, String> {
     let declaration = &request.declaration;
-    if request.source_enclosure != "top_down_outer"
+    // The blank's closed outer surface whichever way up it lies: what stands
+    // under it is unknown, so no material is certain, only bounded above.
+    let any_way_up = request.source_enclosure == "outer_solid";
+    if !(any_way_up || request.source_enclosure == "top_down_outer")
         || !declaration.bounds.is_empty()
         || !request.tolerance_mm.is_finite()
         || !(1e-7..=0.01).contains(&request.tolerance_mm)
         || !(1..=1_000_000_000).contains(&request.max_work)
     {
-        return Err("blank enclosure needs empty bounds, top_down_outer premise, finite error and explicit work/tolerance limits".into());
+        return Err("blank enclosure needs empty bounds, top_down_outer (or, for a blank lying another way up, outer_solid) premise, finite error and explicit work/tolerance limits".into());
     }
     // Validate the original placement error independently: a negative value
     // must never cancel positive mesh error and then be overwritten in output.
@@ -121,7 +124,7 @@ pub fn enclose_blank(
                 )?
                 .ok_or("blank enclosure work limit; no declaration committed")?;
             result.bounds.push(HeightBounds {
-                lower_mm: if e == 0. {
+                lower_mm: if e == 0. && !any_way_up {
                     b[0]
                 } else {
                     request.stock.min_mm[2]

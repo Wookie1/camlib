@@ -175,6 +175,42 @@ class MaterialCheck:
 
 
 @dataclass(frozen=True)
+class SolidCheck:
+    """The finished part for a run on tri-dexel stock: ``surface``, a closed ``camlib.SurfaceMesh`` in the stock's own
+    coordinates (a job's part frame).
+
+    Every move is proven not to cut the part deeper than ``gouge_tolerance_mm`` (``tolerance_mm`` when None), whichever
+    way the tool points, and its neck, shank and holder to stay ``clearance_mm`` off it. At the end the finished stock
+    is compared with the part to ``tolerance_mm``, undercuts included. The run's last verification record (kind
+    ``"solid"``) holds both. ``Job(part=...)`` takes one for the whole job."""
+
+    id: str
+    revision: str
+    surface: object
+    tolerance_mm: float
+    gouge_tolerance_mm: float | None = None
+    clearance_mm: float = 0.0
+    # Work limit of one move's proof; a move that needs more stays unproven.
+    max_tests: int = 1_000_000
+
+    def to_dict(self, *, compare=True, history_proven=True):
+        """``compare``: this run leaves the finished part. ``history_proven``: every move of the setups before was
+        proven too."""
+        surface = self.surface.to_dict() if hasattr(self.surface, "to_dict") else self.surface
+        return dict(
+            id=self.id,
+            revision=self.revision,
+            surface=surface,
+            tolerance_mm=self.tolerance_mm,
+            gouge_tolerance_mm=self.tolerance_mm if self.gouge_tolerance_mm is None else self.gouge_tolerance_mm,
+            clearance_mm=self.clearance_mm,
+            max_tests=self.max_tests,
+            compare=compare,
+            history_proven=history_proven,
+        )
+
+
+@dataclass(frozen=True)
 class StreamChecks:
     """Immutable inputs for partial streamed geometry/material checking."""
 
@@ -182,6 +218,7 @@ class StreamChecks:
     options: Options = Options()
     material: tuple = ()
     stock_contact: StockContactOptions | None = None
+    solid: SolidCheck | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "material", _finite(self.material, "material checks"))
@@ -193,6 +230,8 @@ class StreamChecks:
         )
         if self.stock_contact is not None:
             result["stock_contact"] = asdict(self.stock_contact)
+        if self.solid is not None:
+            result["solid"] = self.solid.to_dict()
         return result
 
 

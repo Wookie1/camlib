@@ -77,6 +77,7 @@ pub mod geometry;
 pub mod grbl;
 mod heights;
 pub mod holes;
+pub mod indexed;
 mod interval;
 pub mod kinematics;
 mod lift;

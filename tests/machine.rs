@@ -51,6 +51,7 @@ fn manifest() -> StreamManifest {
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
     }
 }
 fn box_(lo: Vec3, hi: Vec3) -> Solid {

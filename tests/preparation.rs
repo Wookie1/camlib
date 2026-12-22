@@ -53,6 +53,21 @@ fn blank_encloses_whole_cells_not_centre_samples() {
     assert!(centre.upper_mm - centre.lower_mm > 0.38);
 }
 #[test]
+fn a_blank_another_way_up_is_bounded_above_only() {
+    // The same surface as an outer solid: the tops are the same cell by cell,
+    // and nothing is claimed under them.
+    let upright = enclose_blank(&request(), &|| false).unwrap();
+    let mut r = request();
+    r.source_enclosure = "outer_solid".into();
+    let any = enclose_blank(&r, &|| false).unwrap();
+    assert!(upright.bounds.iter().any(|b| b.lower_mm > 0.));
+    for (a, b) in upright.bounds.iter().zip(&any.bounds) {
+        assert_eq!((b.lower_mm, b.upper_mm), (0., a.upper_mm));
+    }
+    r.source_enclosure = "closed_mesh".into();
+    assert!(enclose_blank(&r, &|| false).is_err());
+}
+#[test]
 fn blank_error_is_outer_and_refuses_clipping_or_partial_work() {
     let mut r = request();
     r.declaration.uncertainty_mm = 0.1;

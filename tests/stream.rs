@@ -8,6 +8,7 @@ fn manifest() -> StreamManifest {
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
         version: 1,
         run: RunIdentity {
             id: "run-1".into(),
@@ -714,6 +715,7 @@ fn checked_manifest() -> StreamManifest {
     let mut m = manifest();
     m.verification = Some(Config {
         stock_contact: None,
+        solid: None,
         scene: Some(SceneCheck {
             scene: verification::Scene {
                 version: 1,

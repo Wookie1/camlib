@@ -316,6 +316,9 @@ fn run() -> Result<(), String> {
                     send(&start)?;
                     send(&producer.finish_material_verification(&cancel)?)?;
                 }
+                if let Some(solid) = producer.finish_solid_verification(&cancel)? {
+                    send(&solid)?;
+                }
                 send(&producer.finish(DEFAULT_FRAME_LIMIT)?)?;
                 return Ok(());
             }

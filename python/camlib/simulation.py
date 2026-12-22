@@ -776,9 +776,11 @@ class _Decoder:
         operation, tool = self.string(128), self.string(128)
         kind = self.number("<B")
         feed_flag, feed = self.unpack("<Bd")
-        curve_kind = self.number("<B")
+        # The curve's kind in the low four bits, the tool axis law's above
+        # them (src/stream.rs).
+        law, curve_kind = divmod(self.number("<B"), 16)
         start, end = self.unpack("<3d"), self.unpack("<3d")
-        if kind >= len(_MOVE_KINDS) or curve_kind > 2 or feed_flag > 1 or (not feed_flag and feed != 0):
+        if kind >= len(_MOVE_KINDS) or curve_kind > 2 or law > 3 or feed_flag > 1 or (not feed_flag and feed != 0):
             raise ProtocolError("invalid motion/curve/feed discriminator")
         curve = {"kind": ("line", "arc", "helix")[curve_kind], "start": start, "end": end}
         if curve_kind:
@@ -787,7 +789,7 @@ class _Decoder:
             if plane > 2:
                 raise ProtocolError("invalid arc plane")
             curve.update(center=center, plane=("xy", "xz", "yz")[plane], sweep_rad=sweep)
-        return {
+        motion = {
             "id": identifier,
             "operation": operation,
             "tool": tool,
@@ -795,6 +797,14 @@ class _Decoder:
             "feed_mm_min": feed if feed_flag else None,
             "curve": curve,
         }
+        # As a motion's written form: no axis for one that stays along +Z.
+        if law == 1:
+            start, about = self.unpack("<3d"), self.unpack("<3d")
+            motion["axis"] = {"law": "turn", "start": start, "about": about, "angle_rad": self.number("<d")}
+        elif law:
+            from_rad, to_rad = self.unpack("<2d"), self.unpack("<2d")
+            motion["axis"] = {"law": "tip_line" if law == 2 else "joints", "from_rad": from_rad, "to_rad": to_rad}
+        return motion
 
 
 def _point(point):
@@ -857,6 +867,22 @@ def checked_length(curve):
     center = curve["center"]
     radius = math.hypot(start[u] - center[u], start[v] - center[v])
     return math.hypot(radius * curve["sweep_rad"], end[w] - start[w])
+
+
+def motion_seconds(motion, rate_mm_min, joints=()):
+    """Nominal time of a move: its tip path at ``rate_mm_min``, or the turn of its slowest rotary joint at that joint's
+    declared rate (``joints``: the machine's, as a manifest holds them), whichever takes longer."""
+    seconds = checked_length(motion["curve"]) / rate_mm_min * 60
+    axis = motion.get("axis")
+    if axis is not None and axis["law"] in ("joints", "tip_line"):
+        turns = zip(axis["from_rad"], axis["to_rad"], joints)
+        seconds = max([seconds, *(abs(b - a) / joint["max_rate_rad_s"] for a, b, joint in turns)])
+    return seconds
+
+
+def rotary_joints(manifest):
+    """The rotary joints of a run's machine, as its manifest declares them."""
+    return (((manifest.get("indexed") or {}).get("machine") or {}).get("kinematics") or {}).get("joints", ())
 
 
 def curve_position(curve, fraction):
@@ -989,7 +1015,7 @@ class VerificationUpdate:
 
     @property
     def kind(self):
-        """The check's kind: motion, material_started or material."""
+        """The check's kind: motion, material_started, material or solid (the finished part, ``SolidCheck``)."""
         return self._kind_status[0] if self._kind_status else self.check["kind"]
 
     @property
@@ -1012,6 +1038,8 @@ class VerificationUpdate:
     def status(self):
         if self._kind_status:
             return self._kind_status[1]
+        if self.check["kind"] == "solid":
+            return self.check["report"]["status"]
         if self.check["kind"] != "motion":
             return None
         statuses = [r["status"] for r in (self.check.get("report"), self.check.get("stock_contact")) if r]
@@ -1020,7 +1048,21 @@ class VerificationUpdate:
         return "violation" if "violation" in statuses else "uncertain" if "uncertain" in statuses else "clear"
 
     def findings(self):
-        """Localized motion findings from each configured independent checker."""
+        """Localized motion findings from each configured independent checker, and what the check against the finished
+        part found."""
+        if self.check["kind"] == "solid":
+            report = self.check["report"]
+            if report["status"] != "clear":
+                yield dict(
+                    kind="part_gouge",
+                    object_id=report["target_id"],
+                    status=report["status"],
+                    detail=report["detail"],
+                    source="solid",
+                    moves=report["moves"],
+                    solid=report["solid"],
+                )
+            return
         if self.check["kind"] != "motion":
             return
         if report := self.check.get("report"):
@@ -1901,6 +1943,7 @@ def simulation_manifest(
     turning=None,
     initial_stock=None,
     end_position=None,
+    indexed=None,
 ):
     """The JSON stream manifest a ``Simulation`` sends to ``cam-sim-stream``
     (also the setup manifest of a ``camlib.post.post_job`` input)."""
@@ -1934,6 +1977,9 @@ def simulation_manifest(
                 "an end position is a milling spindle's gauge Z and XY"
             )
         manifest["end_position"] = end_position.to_dict() if hasattr(end_position, "to_dict") else dict(end_position)
+    if indexed is not None:
+        # A setup of a job on a shared stock (camlib.Job(stock=...)).
+        manifest["indexed"] = dict(indexed)
     if turning is not None:
         # A lathe run: its turning setup plans and checks every move.
         if operations or verification is not None or tool_change is not None:
@@ -1973,6 +2019,7 @@ class Simulation:
         turning=None,
         initial_stock=None,
         end_position=None,
+        indexed=None,
         _on_spawn=None,
     ):
         manifest = simulation_manifest(
@@ -1990,6 +2037,7 @@ class Simulation:
             turning=turning,
             initial_stock=initial_stock,
             end_position=end_position,
+            indexed=indexed,
         )
         self._regeneration = regeneration
         self.executable = _executable("cam-sim-stream", executable)
@@ -2426,6 +2474,11 @@ class Simulation:
                         or not data["events"]
                     ):
                         raise ProtocolError("operation events order mismatch")
+                elif data["stage"] == "index":
+                    # What follows in this operation turns the machine to the
+                    # job's next setup.
+                    if active is None or data["operation"] != active or not isinstance(data["report"], dict):
+                        raise ProtocolError("index stage order mismatch")
                 else:
                     raise ProtocolError("unknown operation control stage")
                 yield OperationUpdate(

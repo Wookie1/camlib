@@ -1,11 +1,14 @@
 //! Optional manifest-bound, cursor-attributed partial verification. Reports are
 //! passive metadata: accepting one never changes stock or the playback cursor.
 use crate::{
+    dexel::{DexelStockSpec, SolidAssessment, SolidReport},
+    kinematics::PoseMove,
     material,
-    motion::Motion,
+    motion::{Motion, Vec3},
     pocket::Operation,
     stock::{CancelSignal, Stock},
-    stream::{DEFAULT_FRAME_LIMIT, RunIdentity, StreamManifest},
+    stream::{DEFAULT_FRAME_LIMIT, RunIdentity, RunStock, StreamManifest},
+    surface::oblique::{ObliqueSurface, PoseClearance},
     tool::PreparedAssembly,
     verification,
 };
@@ -28,6 +31,231 @@ pub struct MaterialCheck<G = crate::surface::SurfaceMesh> {
     #[serde(default)]
     pub options: material::Options,
 }
+/// The finished part as a closed mesh in the stock's coordinates, for a run
+/// on tri-dexel stock (#3, #5; `docs/multi-axis.md` 6.1, 8.4). Every move is
+/// proven not to cut it deeper than `gouge_tolerance_mm`, whichever way the
+/// tool points; and where the run leaves the finished part (the last setup of
+/// a job), its stock is compared with it, undercuts included.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolidCheck<G = crate::surface::SurfaceMesh> {
+    pub id: String,
+    pub revision: String,
+    pub surface: G,
+    /// Allowed distance of the finished stock from the part, either way.
+    pub tolerance_mm: f64,
+    /// Allowed depth of a cut into the part.
+    pub gouge_tolerance_mm: f64,
+    /// Distance the neck, shank and holder keep from the part.
+    pub clearance_mm: f64,
+    /// Work limit of one move's proof.
+    pub max_tests: usize,
+    /// The stock after this run is the finished part.
+    pub compare: bool,
+    /// Every move of the setups before was proven too: then a finished stock
+    /// whose rays alone cannot decide a gouge is decided by the moves.
+    pub history_proven: bool,
+}
+impl SolidCheck {
+    pub(crate) fn validate(&self, stock: &DexelStockSpec) -> Result<(), String> {
+        let error = self.surface.surface_error_mm;
+        if !crate::tool::valid_id(&self.id)
+            || self.revision.is_empty()
+            || self.revision.len() > 512
+            || self.surface.triangles.is_empty()
+            || !(0.0..=0.1).contains(&error)
+            || !(1e-7..=1.).contains(&self.tolerance_mm)
+            || !(1e-7..=1.).contains(&self.gouge_tolerance_mm)
+            || !(0.0..=100.).contains(&self.clearance_mm)
+            || self.max_tests == 0
+        {
+            return Err("the finished part needs an id and revision, facets, a surface error in [0, 0.1] mm, tolerances in [1e-7, 1] mm, a clearance in [0, 100] mm and a work limit".into());
+        }
+        if self.gouge_tolerance_mm <= error {
+            return Err(format!(
+                "part {}: a gouge tolerance of {} mm leaves nothing above the mesh's own error of {error} mm: state a larger one, or mesh the part finer",
+                self.id, self.gouge_tolerance_mm
+            ));
+        }
+        // The part's frame and the stock's are one: a part outside the stock
+        // is placed wrong (#546).
+        let room = self.tolerance_mm + error;
+        if let Some(p) = self
+            .surface
+            .triangles
+            .iter()
+            .flatten()
+            .find(|p| (0..3).any(|k| !(stock.min_mm[k] - room..=stock.max_mm[k] + room).contains(&p[k])))
+        {
+            return Err(format!(
+                "part {} does not lie within the stock: it reaches ({:.3}, {:.3}, {:.3}), the stock is {:?} to {:?} (both in the part's coordinates): check the stock's box against the part",
+                self.id, p[0], p[1], p[2], stock.min_mm, stock.max_mm
+            ));
+        }
+        Ok(())
+    }
+}
+/// What a run's moves were proven to do to the finished part.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartMoves {
+    /// The first move seen follows this cursor (not zero in a run resumed
+    /// from a checkpoint: the moves before it are unseen).
+    pub from_completed: u64,
+    pub proven: u64,
+    /// Not shown clear of the part; not shown to cut it either.
+    pub unproven: u64,
+    /// Shown to cut deeper than the tolerance.
+    pub gouges: u64,
+    /// The first moves that are not proven, in stream order.
+    pub findings: Vec<PartMove>,
+}
+/// One move not proven against the finished part, where its proof stopped.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartMove {
+    /// The move's stream cursor.
+    pub cursor: u64,
+    pub motion: u64,
+    pub operation: String,
+    pub tool: String,
+    /// How far along the move.
+    pub fraction: f64,
+    /// For a gouge: how deep, and where on the part (stock coordinates).
+    pub depth_mm: Option<f64>,
+    pub point_mm: Option<Vec3>,
+    pub reason: String,
+}
+/// A run's check against the finished part.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartReport {
+    pub target_id: String,
+    pub target_revision: String,
+    pub target_sha256: String,
+    pub status: verification::Status,
+    /// The status in an operator's words.
+    pub detail: String,
+    /// As configured: the setups before were proven too.
+    pub history_proven: bool,
+    pub moves: PartMoves,
+    /// The finished stock against the part, at the end of the job.
+    pub solid: Option<SolidReport>,
+}
+impl PartReport {
+    fn new(check: &SolidCheck, sha256: &str, moves: PartMoves, solid: Option<SolidReport>) -> Self {
+        let (status, detail) = part_status(check, &moves, solid.as_ref());
+        Self {
+            target_id: check.id.clone(),
+            target_revision: check.revision.clone(),
+            target_sha256: sha256.into(),
+            status,
+            detail,
+            history_proven: check.history_proven,
+            moves,
+            solid,
+        }
+    }
+}
+/// The most unproven moves a report lists; its counts have them all.
+const PART_FINDINGS: usize = 64;
+/// Work limit of one turning move's proof against a material target in the
+/// setup's coordinates, as the fixed-axis proof's.
+const TURNING_TESTS: usize = 1_000_000;
+
+/// A definite gouge is a violation. The stock within tolerance decides the
+/// whole job; short of that, moves all proven do. Material left over is
+/// reported, not refused, as in the height-field check.
+fn part_status(
+    check: &SolidCheck,
+    moves: &PartMoves,
+    solid: Option<&SolidReport>,
+) -> (verification::Status, String) {
+    use verification::Status;
+    let first = |gouge: bool| {
+        moves
+            .findings
+            .iter()
+            .find(|f| f.depth_mm.is_some() == gouge)
+            .map_or(String::new(), |f| {
+                format!(
+                    " (first move {}, operation {}: {})",
+                    f.cursor, f.operation, f.reason
+                )
+            })
+    };
+    if moves.gouges > 0 {
+        return (
+            Status::Violation,
+            format!(
+                "{} move(s) cut part {} deeper than {} mm{}",
+                moves.gouges,
+                check.id,
+                check.gouge_tolerance_mm,
+                first(true)
+            ),
+        );
+    }
+    if let Some(g) = solid.map(|s| &s.gouge)
+        && g.assessment == SolidAssessment::DefiniteExcess
+    {
+        return (
+            Status::Violation,
+            format!(
+                "the finished stock is cut into part {} by {:.4} mm at {:?}",
+                check.id,
+                g.witness_depth_mm.unwrap_or_default(),
+                g.witness_mm.unwrap_or_default()
+            ),
+        );
+    }
+    let seen = moves.unproven == 0 && moves.from_completed == 0;
+    match solid {
+        Some(s) if s.gouge.assessment == SolidAssessment::WithinTolerance => (
+            Status::Clear,
+            format!(
+                "the finished stock is nowhere cut into part {} by more than {} mm",
+                check.id, check.tolerance_mm
+            ),
+        ),
+        Some(_) if seen && check.history_proven => (
+            Status::Clear,
+            format!(
+                "every move of the job is proven not to cut part {} deeper than {} mm",
+                check.id, check.gouge_tolerance_mm
+            ),
+        ),
+        None if seen => (
+            Status::Clear,
+            format!(
+                "every move of the setup is proven not to cut part {} deeper than {} mm",
+                check.id, check.gouge_tolerance_mm
+            ),
+        ),
+        _ => {
+            let unseen = if moves.unproven > 0 {
+                format!("{} move(s) of this run are not proven{}", moves.unproven, first(false))
+            } else if moves.from_completed > 0 {
+                "the run was resumed, and the moves before are unseen".into()
+            } else {
+                "moves of the setups before are not proven".into()
+            };
+            let stock = if solid.is_some() {
+                format!(
+                    "the finished stock's grid does not decide {} mm, and ",
+                    check.tolerance_mm
+                )
+            } else {
+                String::new()
+            };
+            (
+                Status::Uncertain,
+                format!("part {} is not shown uncut: {stock}{unseen}", check.id),
+            )
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(bound(deserialize = "G: Deserialize<'de>"))]
@@ -37,6 +265,8 @@ pub struct Config<G = crate::surface::SurfaceMesh> {
     pub material: Vec<MaterialCheck<G>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stock_contact: Option<crate::stock_contact::Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solid: Option<SolidCheck<G>>,
 }
 impl<G> Config<G> {
     pub(crate) fn map_geometry<H, E>(
@@ -57,12 +287,28 @@ impl<G> Config<G> {
                     })
                 })
                 .collect::<Result<_, E>>()?,
+            solid: self
+                .solid
+                .map(|s| {
+                    Ok::<_, E>(SolidCheck {
+                        id: s.id,
+                        revision: s.revision,
+                        surface: f(s.surface)?,
+                        tolerance_mm: s.tolerance_mm,
+                        gouge_tolerance_mm: s.gouge_tolerance_mm,
+                        clearance_mm: s.clearance_mm,
+                        max_tests: s.max_tests,
+                        compare: s.compare,
+                        history_proven: s.history_proven,
+                    })
+                })
+                .transpose()?,
         })
     }
 }
 impl Config {
     pub fn validate(&self, operations: &[Operation]) -> Result<(), String> {
-        if !self.motion_checks() && self.material.is_empty() {
+        if !self.motion_checks() && self.material.is_empty() && self.solid.is_none() {
             return Err("verification needs configured checks".into());
         }
         if let Some(scene) = &self.scene {
@@ -146,6 +392,8 @@ pub enum Check {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sweep_proof: Option<material::SweepProofReport>,
     },
+    /// The run against the finished part, at its end (`SolidCheck`).
+    Solid { report: Box<PartReport> },
 }
 /// The internally tagged form, decoded without buffering: records are
 /// written with "kind" first, so the variant is known before its fields,
@@ -272,9 +520,27 @@ impl<'de> Deserialize<'de> for Check {
                             sweep_proof: proof,
                         })
                     }
+                    "solid" => {
+                        let mut report = None;
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            once(&key)?;
+                            match key.as_ref() {
+                                "report" => report = Some(map.next_value()?),
+                                other => {
+                                    return Err(A::Error::unknown_field(
+                                        other,
+                                        &["kind", "report"],
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(Check::Solid {
+                            report: report.ok_or_else(|| A::Error::missing_field("report"))?,
+                        })
+                    }
                     other => Err(A::Error::unknown_variant(
                         other,
-                        &["motion", "material_started", "material"],
+                        &["motion", "material_started", "material", "solid"],
                     )),
                 }
             }
@@ -328,6 +594,7 @@ pub struct Binding {
     tool_sha256: HashMap<String, String>,
     target_sha256: Vec<String>,
     proof_source_error_mm: Vec<f64>,
+    solid_sha256: Option<String>,
     raw_stock: bool,
     r_plane_operations: HashMap<String, ()>,
 }
@@ -374,7 +641,12 @@ impl Binding {
                     }
                 })
                 .collect(),
-            raw_stock: manifest.initial_stock.is_none(),
+            solid_sha256: config
+                .solid
+                .as_ref()
+                .map(verification::identity)
+                .transpose()?,
+            raw_stock: raw_stock(manifest),
             r_plane_operations: manifest
                 .operations
                 .iter()
@@ -387,7 +659,7 @@ impl Binding {
                 .collect(),
             config,
             run: manifest.run.clone(),
-            stock: manifest.stock.view()?,
+            stock: manifest.view_spec()?,
             manifest_sha256: format!("{:x}", sha2::Sha256::digest(manifest.canonical_bytes()?)),
             identity: crate::stream::identity_bytes(manifest)?,
         })
@@ -744,11 +1016,54 @@ impl Binding {
                     return Err("material verification source, cursor or coverage mismatch".into());
                 }
             }
+            Check::Solid { report: r } => {
+                let c = self
+                    .config
+                    .solid
+                    .as_ref()
+                    .ok_or("unconfigured check against the finished part")?;
+                let m = &r.moves;
+                let counted = [m.proven, m.unproven, m.gouges]
+                    .into_iter()
+                    .try_fold(m.from_completed, u64::checked_add);
+                if self.solid_sha256.as_ref() != Some(&r.target_sha256)
+                    || r.target_id != c.id
+                    || r.target_revision != c.revision
+                    || r.solid.is_some() != c.compare
+                    || r.history_proven != c.history_proven
+                    || r.solid.as_ref().is_some_and(|s| {
+                        s.tolerance_mm != c.tolerance_mm
+                            || s.surface_error_mm != c.surface.surface_error_mm
+                    })
+                    || counted != Some(completed)
+                    || m.findings.len()
+                        != usize::try_from(m.unproven + m.gouges)
+                            .map_or(PART_FINDINGS, |n| n.min(PART_FINDINGS))
+                    || m.findings.iter().any(|f| {
+                        f.cursor <= m.from_completed
+                            || f.cursor > completed
+                            || !(0. ..=1.).contains(&f.fraction)
+                    })
+                    || part_status(c, m, r.solid.as_ref()) != (r.status, r.detail.clone())
+                {
+                    return Err("finished-part check source, cursor or coverage mismatch".into());
+                }
+            }
         }
         Ok(record)
     }
 }
 use sha2::Digest;
+
+/// The run starts from its whole raw stock, so its own moves are all that
+/// was ever cut.
+fn raw_stock(manifest: &StreamManifest) -> bool {
+    manifest.initial_stock.is_none()
+        && manifest
+            .indexed
+            .as_ref()
+            .is_none_or(|s| s.stock_before.is_none())
+}
 
 #[derive(Clone)]
 pub struct Tracker {
@@ -756,6 +1071,7 @@ pub struct Tracker {
     pub progress: Progress,
     pending: Option<(usize, u64)>,
     done: Vec<usize>,
+    solid_done: bool,
 }
 impl Tracker {
     pub fn new(binding: Arc<Binding>, completed: u64) -> Self {
@@ -768,6 +1084,7 @@ impl Tracker {
             },
             pending: None,
             done: Vec::new(),
+            solid_done: false,
         }
     }
     /// Transactional metadata receipt; failed records preserve coverage state.
@@ -780,10 +1097,12 @@ impl Tracker {
         let r = self.binding.decode(bytes, completed, motion)?;
         let mut expected = self.progress.clone();
         let mut pending = self.pending;
+        let mut solid_done = self.solid_done;
         let mut finished = None;
         match &r.check {
             Check::Motion { .. } => {
                 if pending.is_some()
+                    || solid_done
                     || completed
                         != expected
                             .through_completed
@@ -828,12 +1147,27 @@ impl Tracker {
                 pending = None;
                 finished = Some(i);
             }
+            Check::Solid { .. } => {
+                if pending.is_some()
+                    || solid_done
+                    || self.binding.config.motion_checks()
+                        && expected.through_completed != completed
+                {
+                    return Err(
+                        "repeated check against the finished part, or unchecked motion prefix"
+                            .into(),
+                    );
+                }
+                expected.records += 1;
+                solid_done = true;
+            }
         }
         if r.progress != expected {
             return Err("missing/repeated/out-of-order verification progress".into());
         }
         self.progress = expected;
         self.pending = pending;
+        self.solid_done = solid_done;
         if let Some(i) = finished {
             self.done.push(i);
         }
@@ -842,6 +1176,7 @@ impl Tracker {
     pub fn finish(&self, completed: u64) -> Result<(), String> {
         if self.pending.is_some()
             || self.done.len() != self.binding.config.material.len()
+            || self.solid_done != self.binding.config.solid.is_some()
             || self.binding.config.motion_checks() && self.progress.through_completed != completed
         {
             return Err("verification incomplete at run end".into());
@@ -850,12 +1185,147 @@ impl Tracker {
     }
 }
 
+/// A move placed in a shared stock by its setup, or whose tool axis turns:
+/// its whole motion where the stock is and in the setup's own coordinates.
+pub(crate) struct Placed<'a> {
+    pub in_stock: &'a PoseMove,
+    pub in_setup: &'a PoseMove,
+    /// Shows the assembly parts that may not touch stock clear of it, from
+    /// the stock itself. False: not shown.
+    pub clear: &'a dyn Fn() -> Result<bool, String>,
+}
+
+/// The running proof of a run's moves against the finished part.
+struct PartProof {
+    surface: ObliqueSurface,
+    moves: PartMoves,
+    /// The counts before the move being made, to restore should it fail.
+    before: Option<PartMoves>,
+}
+impl PartProof {
+    fn motion(
+        &mut self,
+        check: &SolidCheck,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        pose: &PoseMove,
+        completed: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        self.before = Some(self.moves.clone());
+        let found = self.surface.check_move(
+            tool,
+            pose,
+            check.gouge_tolerance_mm,
+            check.clearance_mm,
+            check.max_tests,
+            cancel,
+        )?;
+        let (fraction, depth_mm, point_mm, reason) = match found {
+            PoseClearance::Clear => {
+                self.moves.proven += 1;
+                return Ok(());
+            }
+            PoseClearance::Gouge {
+                at,
+                depth_mm,
+                point,
+            } => {
+                self.moves.gouges += 1;
+                let reason = format!(
+                    "it cuts {depth_mm:.4} mm deep at ({:.3}, {:.3}, {:.3})",
+                    point[0], point[1], point[2]
+                );
+                (at, Some(depth_mm), Some(point), reason)
+            }
+            PoseClearance::Unproven { at, reason } => {
+                self.moves.unproven += 1;
+                (at, None, None, reason)
+            }
+        };
+        if self.moves.findings.len() < PART_FINDINGS {
+            self.moves.findings.push(PartMove {
+                cursor: completed,
+                motion: motion.id,
+                operation: motion.operation.clone(),
+                tool: motion.tool.clone(),
+                fraction: fraction.clamp(0., 1.),
+                depth_mm,
+                point_mm,
+                reason,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Stock contact of a move whose tool axis turns: `clear` says whether the
+/// stock's rays show the checked parts clear of possible material. The
+/// height view is no witness here, so what is not shown is uncertain.
+fn turning_contact(
+    stock: &Stock,
+    motion: &Motion,
+    digests: &crate::stock_contact::Digests,
+    clear: bool,
+) -> Result<crate::stock_contact::Report, String> {
+    use verification::{Finding, FindingKind, Status};
+    let spec = stock.spec();
+    let (nx, ny, _) = spec.grid()?;
+    let findings = if clear {
+        vec![]
+    } else {
+        vec![crate::stock_contact::ContactFinding {
+            finding: Finding {
+                status: Status::Uncertain,
+                kind: FindingKind::StockContact,
+                object_id: "stock".into(),
+                part: None,
+                holder_section: None,
+                fraction_interval: [0., 1.],
+                witness: None,
+                detail: "No grid of the stock's rays shows the turning tool clear of possible material".into(),
+            },
+            cell_range: [0, 0, nx, ny],
+            solid_lower_mm: spec.min_mm[2],
+            possible_upper_mm: spec.max_mm[2],
+            contact_point_mm: None,
+            obstruction_top_mm: None,
+            lowest_tip_z_mm: None,
+            max_clear_radius_mm: None,
+        }]
+    };
+    Ok(crate::stock_contact::Report {
+        algorithm: "continuous_stock_contact_v1".into(),
+        stock: spec.clone(),
+        pre_generation: stock.generation(),
+        options_sha256: digests.options.clone(),
+        tool_sha256: digests.tool.clone(),
+        motion_sha256: digests.motion.clone(),
+        motion_id: motion.id,
+        operation: motion.operation.clone(),
+        tool: motion.tool.clone(),
+        scope: crate::stock_contact::scope(motion.kind).into(),
+        status: if clear {
+            Status::Clear
+        } else {
+            Status::Uncertain
+        },
+        fully_examined: true,
+        findings,
+        stats: Default::default(),
+        numerical_policy: "The tool's whole motion against the stock's rays: clear when one grid shows the swept assembly misses possible material, uncertain otherwise".into(),
+    })
+}
+
 pub(crate) struct Runtime {
     wear_by_operation: HashMap<String, f64>,
     scene: Option<verification::PreparedScene>,
     targets: Vec<material::PreparedMaterial>,
     /// Per surface target: every motion proven against it (#72).
     proofs: Vec<Option<material::SweepProof>>,
+    /// Per surface target: its facets for a turning tool, once one moves.
+    turning: Vec<Option<ObliqueSurface>>,
+    part: Option<PartProof>,
     /// The stream's curve tolerance (validated every motion already).
     sweep_tolerance_mm: f64,
     sweep_options: crate::stock::SweepOptions,
@@ -892,7 +1362,7 @@ impl Runtime {
                     t,
                     c.options,
                     &binding.stock,
-                    !restored && completed == 0 && manifest.initial_stock.is_none(),
+                    !restored && completed == 0 && binding.raw_stock,
                     &never,
                 )
                 .map(Some),
@@ -900,7 +1370,7 @@ impl Runtime {
                     t,
                     c.options,
                     &binding.stock,
-                    !restored && completed == 0 && manifest.initial_stock.is_none(),
+                    !restored && completed == 0 && binding.raw_stock,
                 )
                 .map(Some),
             })
@@ -928,6 +1398,22 @@ impl Runtime {
                 .iter()
                 .map(|c| c.target.prepare(c.options))
                 .collect::<Result<_, _>>()?,
+            turning: binding.config.material.iter().map(|_| None).collect(),
+            part: binding
+                .config
+                .solid
+                .as_ref()
+                .map(|c| {
+                    Ok::<_, String>(PartProof {
+                        surface: ObliqueSurface::new(&c.surface, &never)?,
+                        moves: PartMoves {
+                            from_completed: completed,
+                            ..PartMoves::default()
+                        },
+                        before: None,
+                    })
+                })
+                .transpose()?,
             proofs,
             sweep_tolerance_mm: manifest.sweep.tolerance_mm,
             sweep_options: manifest.sweep,
@@ -999,17 +1485,21 @@ impl Runtime {
         completed: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.motion_with(stock, None, tool, motion, completed, cancel)
+        self.motion_with(stock, None, None, tool, motion, completed, cancel)
     }
     /// As `motion`; with `dexel`, a tri-dexel run's stock decides stock
     /// contact the height view leaves uncertain when its rays prove the
     /// whole assembly's sweep clear of possible material
     /// (`DexelStock::proves_clear`). A violation (certain material touched,
-    /// read from the height view) is never changed.
+    /// read from the height view) is never changed. `placed`: the move's
+    /// motion where the stock is, for a setup on a shared stock and for a
+    /// turning tool axis.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn motion_with(
         &mut self,
         stock: &Stock,
         dexel: Option<&crate::dexel::DexelStock>,
+        placed: Option<Placed<'_>>,
         tool: &PreparedAssembly,
         motion: &Motion,
         completed: u64,
@@ -1019,8 +1509,51 @@ impl Runtime {
         for proof in self.proofs.iter_mut().flatten() {
             proof.begin_motion(completed);
         }
-        for proof in self.proofs.iter_mut().flatten() {
-            proof.motion(tool, motion, tolerance, cancel)?;
+        for (i, proof) in self.proofs.iter_mut().enumerate() {
+            let Some(proof) = proof else { continue };
+            if motion.axis.is_fixed() {
+                proof.motion(tool, motion, tolerance, cancel)?;
+                continue;
+            }
+            // The same claim for a tool that turns (`docs/multi-axis.md`
+            // 8.4), against the target's facets.
+            let placed = placed.as_ref().ok_or(TURNING)?;
+            let c = &self.tracker.binding.config.material[i];
+            let gouge = c.options.gouge_tolerance();
+            let found = match &c.target {
+                material::Definition::Surface(t) if gouge > t.surface.surface_error_mm => {
+                    if self.turning[i].is_none() {
+                        self.turning[i] = Some(ObliqueSurface::new(&t.surface, cancel)?);
+                    }
+                    let surface = self.turning[i].as_ref().ok_or(TURNING)?;
+                    surface.check_move(tool, placed.in_setup, gouge, 0., TURNING_TESTS, cancel)?
+                }
+                _ => PoseClearance::Unproven {
+                    at: 0.,
+                    reason: String::new(),
+                },
+            };
+            let at = match found {
+                PoseClearance::Clear => None,
+                PoseClearance::Gouge { at, .. } | PoseClearance::Unproven { at, .. } => {
+                    Some(placed.in_setup.pose(at.clamp(0., 1.))?.tip)
+                }
+            };
+            proof.turning(tool, motion, at);
+        }
+        if let (Some(part), Some(check)) = (
+            &mut self.part,
+            self.tracker.binding.config.solid.as_ref(),
+        ) {
+            let own;
+            let pose = match &placed {
+                Some(p) => p.in_stock,
+                None => {
+                    own = crate::indexed::stock_pose(None, tool.definition(), motion, tolerance)?;
+                    &own
+                }
+            };
+            part.motion(check, tool, motion, pose, completed, cancel)?;
         }
         if !self.tracker.binding.config.motion_checks() {
             return Ok(None);
@@ -1037,6 +1570,17 @@ impl Runtime {
             .scene
             .as_ref()
             .map(|scene| {
+                if !motion.axis.is_fixed() {
+                    let pose = placed.as_ref().ok_or(TURNING)?.in_setup;
+                    return scene.verify_pose_digested(
+                        tool,
+                        motion,
+                        pose,
+                        tool_sha256,
+                        &motion_sha256,
+                        cancel,
+                    );
+                }
                 scene.verify_motion_digested(
                     tool,
                     motion,
@@ -1060,10 +1604,25 @@ impl Runtime {
                     tool: tool_sha256.clone(),
                     motion: motion_sha256.clone(),
                 };
+                if !motion.axis.is_fixed() {
+                    let clear = (placed.as_ref().ok_or(TURNING)?.clear)()?;
+                    return turning_contact(stock, motion, &digests, clear);
+                }
                 let mut report = crate::stock_contact::check_digested(
                     stock, tool, motion, options, &digests, cancel,
                 )?;
-                if let Some(d) = dexel
+                if let Some(p) = &placed {
+                    if report.status == verification::Status::Uncertain && (p.clear)()? {
+                        report.status = verification::Status::Clear;
+                        report.findings.clear();
+                        report.fully_examined = true;
+                        report.stats.unexamined_parts = 0;
+                        report.stats.work_exhausted = false;
+                        report.numerical_policy.push_str(
+                            "; contact the setup's height view leaves uncertain decided clear by the shared stock (its rays, the sweep's own admission, or the path of the tool's own cut)",
+                        );
+                    }
+                } else if let Some(d) = dexel
                     && report.status == verification::Status::Uncertain
                     && d.proves_clear(tool, motion, self.sweep_options, cancel)?
                 {
@@ -1094,6 +1653,48 @@ impl Runtime {
         for proof in self.proofs.iter_mut().flatten() {
             proof.finish_motion(commit);
         }
+        if let Some(part) = &mut self.part
+            && let Some(before) = part.before.take()
+            && !commit
+        {
+            part.moves = before;
+        }
+    }
+    /// The run against the finished part, once every move is made.
+    pub fn solid(
+        &mut self,
+        stock: &RunStock,
+        completed: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let b = &self.tracker.binding;
+        let (Some(part), Some(check), Some(sha256)) =
+            (&self.part, &b.config.solid, &b.solid_sha256)
+        else {
+            return Ok(None);
+        };
+        let compared = if check.compare {
+            Some(stock.dexel()?.compare_solid(
+                &check.surface.triangles,
+                check.surface.surface_error_mm,
+                check.tolerance_mm,
+                cancel,
+            )?)
+        } else {
+            None
+        };
+        let report = PartReport::new(check, sha256, part.moves.clone(), compared);
+        let mut progress = self.tracker.progress.clone();
+        progress.records += 1;
+        let bytes = self.encode(&Record {
+            completed,
+            progress,
+            check: Check::Solid {
+                report: Box::new(report),
+            },
+        })?;
+        self.tracker.accept(&bytes, completed, None)?;
+        Ok(Some(bytes))
     }
     fn encode(&self, record: &Record) -> Result<Vec<u8>, String> {
         crate::stream::encode_verification(
@@ -1188,6 +1789,8 @@ impl Runtime {
         Ok(bytes)
     }
 }
+
+const TURNING: &str = "a move whose tool axis turns is checked on tri-dexel stock only";
 
 #[cfg(test)]
 mod check_decoding_tests {
