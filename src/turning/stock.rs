@@ -14,8 +14,10 @@
 //! gone. For an outside tool it is, wherever the insert's edge is or has
 //! been above the nose; where the edge leans back from the nose (a side
 //! angle past 90 degrees), the bar still hangs over the nose where a pass
-//! stopped, and the bin keeps its old bound (`TurnStock::hold_up`). An
-//! inside (boring) tool is the mirror image (radius negated).
+//! stopped, and the bin keeps its old bound, what was cleared under the
+//! overhang beside it, until a later cut takes the overhang too
+//! (`TurnStock::hold_up`). An inside (boring) tool is the mirror image
+//! (radius negated).
 use crate::{
     dexel::{
         DexelGrid, DexelModel, DexelStock, DexelStockSpec, Ray, RayChange, Spans, intersect,
@@ -96,7 +98,7 @@ pub struct TurnStock {
     /// Disjoint annuli cut by a face groove, including grooves open to the OD.
     rings: Vec<[f64; 4]>,
     /// Partial-bin sweeps of the cutting face above the cell's lower OD (beside
-    /// the wall a move stopped at, and beside an overhang it left there), or
+    /// the wall a move stopped at, and beside and under an overhang it left), or
     /// within its bore's upper radius. These refine clearance inside the
     /// bin; its radius bounds already enclose the cut. Carried with the
     /// cells everywhere the stock goes (a move's recorded change, a
@@ -948,62 +950,105 @@ impl TurnStock {
     /// That overhang was missing from the stock, and whatever reached it
     /// next was admitted.
     ///
-    /// So a bin keeps its new bound only where the regions `swept` on this
-    /// step hold the bin's whole length, one on top of the other, from that
-    /// bound up to the old one (in a bore: down to it). Each region is
-    /// convex: it holds, over the whole bin, the radii it has at both of the
-    /// bin's ends. Every other bin gets its old bound (`before`) back, and
-    /// is returned: what was opened beside the overhang is recorded within
-    /// it (`opened_rings`).
+    /// So a bin is lowered from its old bound (`before`; in a bore: raised)
+    /// only through regions that hold its whole length, each going on from
+    /// what is open already: those `swept` on this step, and what earlier
+    /// steps cleared under an overhang. Each region is convex: it holds,
+    /// over the whole bin, the radii it has at both of the bin's ends. A bin
+    /// left with an overhang is returned: what was opened beside that is
+    /// recorded within it (`opened_rings`), and here what this step cleared
+    /// under it, over the bin's whole length. The overhang goes with a later
+    /// cut, and the bin is then as low as all of them left it: a shoulder
+    /// faced up to a corner the nose rolls round is cleared by two moves,
+    /// neither of which reaches through the bar's surface from its root.
     pub(crate) fn hold_up(
         &mut self,
         before: &[TurnCell],
         side: TurnSide,
         swept: &[Swept],
     ) -> Vec<usize> {
-        // Mirrored for a bore: the surface is then highest at the old bound
-        // on both sides.
+        // Mirrored for a bore: material is then below what is open on both
+        // sides.
         let up = |c: &TurnCell| match side {
             TurnSide::Outer => c.outer.upper_mm,
             TurnSide::Inner => -c.inner.lower_mm,
         };
+        let mirrored = |[low, high]: [f64; 2]| match side {
+            TurnSide::Outer => [low, high],
+            TurnSide::Inner => [-high, -low],
+        };
         let mut held = vec![];
+        let mut under = vec![];
         for (i, was) in before.iter().enumerate().take(self.cells.len()) {
             let (old, new) = (up(was), up(&self.cells[i]));
             if new >= old {
                 continue;
             }
             let [za, zb] = self.bin(i);
-            let spans: Vec<[f64; 2]> = swept
+            let mut spans: Vec<[f64; 2]> = swept
                 .iter()
                 .filter_map(|region| {
                     let (a, b) = (region.column(za)?, region.column(zb)?);
-                    let both = [a[0].max(b[0]), a[1].min(b[1])];
-                    Some(match side {
-                        TurnSide::Outer => both,
-                        TurnSide::Inner => [-both[1], -both[0]],
-                    })
+                    Some([a[0].max(b[0]), a[1].min(b[1])])
                 })
+                .chain(
+                    self.nose_rings
+                        .iter()
+                        .filter(|r| r[0] <= za && r[1] >= zb)
+                        .map(|r| [r[2], r[3]]),
+                )
+                .filter(|s| s[1] > s[0])
+                .map(mirrored)
                 .collect();
-            let mut at = new;
-            while at < old - HAIR {
-                let next = spans
-                    .iter()
-                    .filter(|s| s[0] <= at + HAIR && s[1] > at + HAIR)
-                    .map(|s| s[1])
-                    .fold(at, f64::max);
-                if next == at {
+            // Highest first: once one does not reach what is open, no later
+            // one does.
+            spans.sort_by(|a, b| b[1].total_cmp(&a[1]));
+            let reaches = |s: &[f64; 2], top: f64| s[1] >= top - HAIR;
+            let mut top = old;
+            for s in spans.iter().filter(|s| s[0] < old) {
+                if !reaches(s, top) {
                     break;
                 }
-                at = next;
+                top = top.min(s[0]);
             }
-            if at < old - HAIR {
-                match side {
-                    TurnSide::Outer => self.cells[i].outer.upper_mm = was.outer.upper_mm,
-                    TurnSide::Inner => self.cells[i].inner.lower_mm = was.inner.lower_mm,
+            let cell = &mut self.cells[i];
+            match side {
+                TurnSide::Outer => {
+                    top = top.max(cell.inner.lower_mm);
+                    cell.outer.upper_mm = top;
+                    cell.outer.lower_mm = cell.outer.lower_mm.min(top);
                 }
-                held.push(i);
+                TurnSide::Inner => {
+                    top = top.max(-cell.outer.upper_mm);
+                    cell.inner.lower_mm = if top == old { was.inner.lower_mm } else { -top };
+                    cell.inner.upper_mm = cell.inner.upper_mm.max(cell.inner.lower_mm);
+                }
             }
+            if top <= new + HAIR {
+                continue;
+            }
+            held.push(i);
+            // The rest of the spans, those that touch as one.
+            let mut free: Vec<[f64; 2]> = vec![];
+            for s in spans.iter().filter(|s| !reaches(s, top)) {
+                match free.last_mut() {
+                    Some(last) if s[1] >= last[0] - HAIR => last[0] = last[0].min(s[0]),
+                    _ => free.push(*s),
+                }
+            }
+            let (least, most) = match side {
+                TurnSide::Outer => (cell.outer.lower_mm.max(0.), cell.outer.upper_mm),
+                TurnSide::Inner => (0., cell.inner.upper_mm),
+            };
+            for [low, high] in free.into_iter().map(mirrored) {
+                let (low, high) = (low.max(least), high.min(most));
+                if low < high {
+                    under.push([za, zb, low, high]);
+                }
+            }
+        }
+        for ring in under {
+            self.record_nose_ring(ring);
         }
         held
     }
@@ -2062,6 +2107,62 @@ mod tests {
             let moved = region(5.).into_iter().map(|p| [p[0] - 0.3, p[1]]);
             swept.push(Swept::Region(moved.collect()));
             assert!(!s.hold_up(&before, side, &swept).contains(&60));
+        }
+    }
+
+    #[test]
+    fn a_bin_two_moves_clear_under_a_lip_and_through_it_is_as_low_as_both_left_it() {
+        // Outside an r 20 bar is cut from r 11 to 15 under a lip, over the
+        // bins from z -20 to -18, then the lip from r 15 out (or 15.01). In a
+        // bore of r 8: from r 12 to 16, then from r 12 in (or 11.99).
+        let tube = TurnStockSpec {
+            bore_radius_mm: 8.,
+            ..spec()
+        };
+        let band = |r: [f64; 2]| vec![[-20., r[0]], [-18., r[0]], [-18., r[1]], [-20., r[1]]];
+        for (side, spec, first, wall, lip, floor) in [
+            (TurnSide::Outer, spec(), [11., 15.], 20., [15., 25.], 11.),
+            (
+                TurnSide::Outer,
+                spec(),
+                [11., 15.],
+                20.,
+                [15.01, 25.],
+                15.01,
+            ),
+            (TurnSide::Inner, tube.clone(), [12., 16.], 8., [5., 12.], 16.),
+            (TurnSide::Inner, tube, [12., 16.], 8., [5., 11.99], 11.99),
+        ] {
+            let mut s = TurnStock::new(spec).unwrap();
+            let mut cut = |r: [f64; 2]| {
+                let before = s.clone();
+                let region = band(r);
+                s.apply(&s.preview_polygon(&region, side, 0.)).unwrap();
+                let held = s.hold_up(before.cells(), side, &[Swept::Region(region)]);
+                // What the step records says the same to whoever applies it.
+                let mut told = before.clone();
+                let rings = &s.nose_rings()[before.nose_rings().len()..];
+                told.apply_with_nose(&before.changes_to(&s), &[], rings)
+                    .unwrap();
+                assert_eq!(told.cells(), s.cells());
+                let at = |s: &TurnStock, z: f64| {
+                    let surface = match side {
+                        TurnSide::Outer => s.outer_top(),
+                        TurnSide::Inner => s.inner_open(),
+                    };
+                    surface.iter().find(|p| p[0] <= z && z < p[1]).unwrap()[2]
+                };
+                (held, at(&told, -19.9), at(&told, -20.1))
+            };
+            // The lip stands over the first cut, in every bin of it.
+            let (held, over, beside) = cut(first);
+            assert_eq!((over, beside), (wall, wall), "{side:?}");
+            assert_eq!(held, [60, 61, 62, 63], "{side:?}");
+            // Cut through down to the first, all is open to its floor; a
+            // hundredth short of it a ring that wide stands over it.
+            let (held, over, beside) = cut(lip);
+            assert_eq!((over, beside), (floor, wall), "{side:?} {lip:?}");
+            assert!(held.is_empty(), "{side:?} {lip:?} {held:?}");
         }
     }
 

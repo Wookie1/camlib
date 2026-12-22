@@ -290,7 +290,8 @@ class TurningSetupTolerancePostingTest(unittest.TestCase):
         r34 = 14 - 3 * (34 / 75)
         r36 = 14 - 3 * (36 / 75)
         profile = ((0, 0, 0), (14, 0, 0), (r34, -34, -1.0), (r36, -36, 0), (11, -75, 0))
-        insert = camlib.TurningInsert.iso_code("CNMG120404", approach_angle_deg=95)
+        # (The same outline as a CNMG120404, whose straight sides rub on a flat seat: C has 7 degrees of clearance.)
+        insert = camlib.TurningInsert.iso_code("CCMT120404", approach_angle_deg=95)
         holder = camlib.TurningHolder.rectangle(
             insert=insert,
             nose_radius_mm=0.4,

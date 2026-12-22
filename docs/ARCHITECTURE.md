@@ -189,11 +189,12 @@ can say clear, violation or uncertain honestly.
   where it covers the bin only in part, #509 and #252: a wall a rounding short
   of a bin boundary leaves only its sliver at full height, and a pass that
   stops inside a bin leaves the bin's old surface only beyond its front).
-  A move's previews lower a bin to the bottom of the cut; it stays lowered
-  only where the face swept the bin's whole length through to the old surface
+  A move's previews lower a bin to the bottom of the cut; it is kept lowered
+  only as far down from the old surface as the face, on this move and earlier
+  ones, swept the bin's whole length
   (`TurnStock::hold_up`). An edge past square leaves the bar hanging over the
   nose where a pass stopped: that bin keeps its old bound, and the records
-  hold what was opened beside the overhang.
+  hold what was opened beside and under the overhang, for the cut that takes it.
   Those partial-bin records are rectangles inside the space the certain part
   of the cutting face swept (`TurnStock::line_rings`, `opened_rings`; along an
   arc, inside the sweep along its chord of the face drawn in by the sagitta),

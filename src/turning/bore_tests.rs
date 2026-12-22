@@ -175,6 +175,21 @@ fn a_bore_through_the_part_is_bored_out_through_its_back_face() {
             assert!((c.inner.upper_mm - 12.5).abs() < 1e-3, "{z0}: {c:?}");
         }
     }
+    // The insert is behind its leading edge, which leans back 5 degrees, all
+    // the way across the axis: nothing of it is in the r 9 wall in front of
+    // the nose. (It was taken to reach the axis right at the nose's front,
+    // and refused for that sheet.) On a seat with 15 degrees of positive rake
+    // it truly is: its underside, 4.13 mm down, is turned 4.13 tan 15° =
+    // 1.11 mm ahead about that edge, of which the 7 degrees of clearance take
+    // back 0.51.
+    let mut raked = job.clone();
+    let body = raked.tools[1].tool.body.as_mut().unwrap();
+    body.insert.as_mut().unwrap().rake_deg = 15.;
+    let err = planned(&raked).err().unwrap();
+    assert!(
+        err.starts_with("bore_rough: the insert's body below its cutting face would rub the stock"),
+        "{err}"
+    );
     // A blind bore with its bottom 1 mm in front of the back face is solid
     // there: boring to the back face is still refused for reaching into
     // the part (the insert, or here the bar behind it, below its bottom).

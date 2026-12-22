@@ -53,7 +53,16 @@ def turning_tool(id, *, insert, side, **values):
 
 
 CNMG_I = camlib.TurningInsert.iso_code("CNMG120408", holder="PCLNR2525M12")
-CNMG = turning_tool("cnmg", insert=CNMG_I, side="outer", hand="right", holder=holder(CNMG_I, 0.8, width=25, length=150))
+# (A negative insert: its clearance is its seat's, -6 and -6 degrees on a P-clamp holder. On the flat seat the test
+# body declares, its straight sides rub.)
+CNMG = turning_tool(
+    "cnmg",
+    insert=CNMG_I,
+    side="outer",
+    hand="right",
+    holder=holder(CNMG_I, 0.8, width=25, length=150),
+    seat=camlib.TurningSeat(-6, -6),
+)
 
 
 def motions(setup, operation):

@@ -192,7 +192,7 @@
      "bar_axis_y_mm": 0.0,
      "insert": {
       "insert_thickness_mm": 5.13,
-      "insert_clearance_deg": 0.0,
+      "insert_clearance_deg": 5.0,
       "rake_deg": 0.0,
       "inclination_deg": 0.0,
       "edge_deg": 5.0,
@@ -347,7 +347,7 @@
      "bar_axis_y_mm": 0.0,
      "insert": {
       "insert_thickness_mm": 7.13,
-      "insert_clearance_deg": 0.0,
+      "insert_clearance_deg": 5.0,
       "rake_deg": 0.0,
       "inclination_deg": 0.0,
       "edge_deg": 3.0,
