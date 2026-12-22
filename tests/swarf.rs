@@ -362,8 +362,9 @@ fn a_twisted_wall_is_certified_against_a_search() {
     agrees(&paraboloid(31, 0.12), &flat, &cylinder(6.), 1., 0.01077);
     // The same from the other side: the wall is its own mirror image.
     agrees(&paraboloid(31, 0.12), &flat, &cylinder(6.), -1., 0.01077);
-    // S2: 0.00569 mm on the wall between two arcs.
-    agrees(&between_arcs(61), &flat, &cylinder(6.), 1., 0.00569);
+    // S2: 0.00569 mm on the wall between two arcs. In 60 strips it is 0.0069:
+    // the cutter's way is in chords then, and so are the normals at the ends.
+    agrees(&between_arcs(241), &flat, &cylinder(6.), 1., 0.00569);
 }
 
 #[test]
@@ -389,7 +390,7 @@ fn a_tapered_cutter_is_certified_against_a_search() {
     let r = tip(20.);
     agrees(&paraboloid(31, 0.12), &taper(r), &cone(r, half), 1., 0.01134);
     let r = tip(0.5 * (30f64.powi(2) + 15f64.powi(2) + 60.).sqrt());
-    agrees(&between_arcs(61), &taper(r), &cone(r, half), 1., 0.00414);
+    agrees(&between_arcs(241), &taper(r), &cone(r, half), 1., 0.00414);
 }
 
 #[test]
@@ -954,10 +955,12 @@ fn a_face_of_the_part_gives_its_own_rulings() {
     // Climb with the material on the right: along -x with the tool at -y.
     assert!(cut[0][0].tip[0] > cut[0][cut[0].len() - 1].tip[0]);
 
-    // A bulge of 0.5 mm half way up in the middle of the wall is not ruled.
+    // A bulge of 0.5 mm half way up in the middle of a flat wall is not ruled:
+    // every line from its foot to its head is in the plane. (On the twisted
+    // wall it nearly is: a line that runs d further along at the head than at
+    // the foot is 0.1 d v (1 - v) off the wall, and 20 mm of that is 0.5.)
     let bulged = |s: f64, v: f64| {
-        let p = at(s, v);
-        [p[0], p[1] - 0.5 * (PI * s).sin() * 4. * v * (1. - v), p[2]]
+        [-20. + 40. * s, -0.5 * (PI * s).sin() * 4. * v * (1. - v), 30. * v]
     };
     let mut op = operation(vec![face(grid(40, 16, bulged), 0.02)]);
     op.side = None;
