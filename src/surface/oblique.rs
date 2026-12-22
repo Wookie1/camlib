@@ -171,11 +171,7 @@ pub enum PoseClearance {
     /// `depth_mm` inside the tool: beyond the gouge tolerance and the mesh's
     /// error for the cutting part, beyond the mesh's error for the neck,
     /// shank and holder. The tool must move back by at least that much.
-    Gouge {
-        at: f64,
-        depth_mm: f64,
-        point: Vec3,
-    },
+    Gouge { at: f64, depth_mm: f64, point: Vec3 },
     /// Not proven from the fraction `at` on, and why.
     Unproven { at: f64, reason: String },
 }
@@ -257,7 +253,9 @@ impl Builder<'_> {
             return Ok(());
         }
         let axis = (0..3)
-            .max_by(|&i, &j| (middle[1][i] - middle[0][i]).total_cmp(&(middle[1][j] - middle[0][j])))
+            .max_by(|&i, &j| {
+                (middle[1][i] - middle[0][i]).total_cmp(&(middle[1][j] - middle[0][j]))
+            })
             .unwrap_or(0);
         let half = range.len() / 2;
         let centers = &self.centers;

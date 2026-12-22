@@ -477,20 +477,15 @@ impl Solid {
                     }
                     let half = ((a.radius - side) * (a.radius + side)).max(0.).sqrt();
                     let t = onward(b.to);
-                    let from_center = [
-                        side * b.to[0] - half * t[0],
-                        side * b.to[1] - half * t[1],
-                    ];
+                    let from_center = [side * b.to[0] - half * t[0], side * b.to[1] - half * t[1]];
                     let n = from_center.map(|v| v / a.radius);
                     if turn(a.from, n) <= 0. {
                         return None;
                     }
                     out.rounds[i].to = n;
                     out.rounds[i + 1].from = n;
-                    out.rounds[i + 1].center = [
-                        a.center[0] + from_center[0],
-                        a.center[1] + from_center[1],
-                    ];
+                    out.rounds[i + 1].center =
+                        [a.center[0] + from_center[0], a.center[1] + from_center[1]];
                 }
                 (false, true) => {
                     let side = moved_in(was_a.center, a.from) - dot(b.center, a.from);
@@ -508,10 +503,8 @@ impl Solid {
                         return None;
                     }
                     out.rounds[i].to = n;
-                    out.rounds[i].center = [
-                        b.center[0] + from_center[0],
-                        b.center[1] + from_center[1],
-                    ];
+                    out.rounds[i].center =
+                        [b.center[0] + from_center[0], b.center[1] + from_center[1]];
                     out.rounds[i + 1].from = n;
                 }
                 (true, true) => return None,
@@ -640,10 +633,7 @@ pub(super) fn cutting_solid(
             tip_diameter_mm, ..
         } => {
             let flank = cone_normal(slope);
-            cone(
-                Round::sharp([tip_diameter_mm / 2., 0.], DOWN, flank),
-                flank,
-            )
+            cone(Round::sharp([tip_diameter_mm / 2., 0.], DOWN, flank), flank)
         }
         CutterShape::Lollipop => {
             let v = top - radius;

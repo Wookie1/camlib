@@ -486,9 +486,10 @@ pub(crate) fn enclosing_end(cutter: &crate::tool::Cutter) -> Option<[f64; 2]> {
     let radius = cutter.diameter_mm / 2.;
     match cutter.shape {
         CutterShape::Ball => Some([radius, radius]),
-        CutterShape::Bull { corner_radius_mm } | CutterShape::Barrel { corner_radius_mm, .. } => {
-            Some([radius, corner_radius_mm])
-        }
+        CutterShape::Bull { corner_radius_mm }
+        | CutterShape::Barrel {
+            corner_radius_mm, ..
+        } => Some([radius, corner_radius_mm]),
         CutterShape::TaperedBall { ball_radius_mm, .. } => Some([ball_radius_mm; 2]),
         _ => None,
     }

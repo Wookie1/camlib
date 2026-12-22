@@ -663,8 +663,7 @@ impl DexelStock {
         let (view_changes, _) = self.validate(&changes)?;
         // A cutter that narrows toward the spindle leaves material above its
         // widest section in its footprint: never a height-field move.
-        let buried =
-            undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().undercuts();
+        let buried = undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().undercuts();
         let view = self.view.derived_delta(
             tool,
             motion,
