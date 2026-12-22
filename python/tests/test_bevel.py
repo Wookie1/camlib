@@ -823,6 +823,11 @@ class EdgeConnectBevel(unittest.TestCase):
                 following_on = line == "M29"
             if k in tilting:
                 self.assertFalse(following_on)
+        # The pivot is 4 mm down the beam and the nozzle is planned 4 mm up it, so the control holds the nozzle where the
+        # plan has it. The tilt is planned in six steps of its tangent, tan 30 / 6 each; the widest turns 5.50 degrees,
+        # over which the planned nozzle runs up to 4 (1 - cos 2.75) = 0.0046 mm inside its circle. In one move of 30
+        # degrees it would be 0.136 mm.
+        self.assertLess(done.report["max_standoff_deviation_mm"], 0.005)
         # Height control over the straight sides alone.
         self.assertIn("M51", lines)
         self.assertEqual(lines.count("M51"), lines.count("M50") - 1)

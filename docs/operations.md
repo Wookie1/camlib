@@ -4975,7 +4975,9 @@ cut = BevelCut("bevel", torch, parts,
   need a radius or run in line with the edge, a corner loop is an arc that
   goes the long way round and crosses its own kerf once (the manual's "arc
   corner loop"), and the tilt changes on a straight stretch before or after
-  it, at least as long as `thickness` times the change of the angle's tangent. A
+  it, at least as long as `thickness` times the change of the angle's tangent, in
+  steps that keep the nozzle `cut_height_mm` up the beam within half of
+  `boundary_tolerance_mm`. A
   lead's radius on a wide V has to clear the foot of the leaning beam,
   `thickness * tan(angle)` further out than the cut at the top. A sharp inside
   corner between bevels is refused: round it in the drawing. Leave it `"free"`

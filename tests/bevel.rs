@@ -1443,8 +1443,10 @@ fn a_following_head_changes_its_tilt_along_a_straight_stretch() {
     follows(&motions);
     // Never over one place of the plate: the way at the sheet's top is at
     // least as long as the change swings the beam's foot across below, for the
-    // V and the A side 10 (tan 30 + tan 20) = 9.413 mm.
-    let mut most = 0_f64;
+    // V and the A side 10 (tan 30 + tan 20) = 9.413 mm. Each stretch: the moves
+    // that follow one another, and the swing of them all.
+    let mut stretches: Vec<(usize, f64)> = vec![];
+    let mut on = false;
     for m in motions.iter().filter(|m| !m.kind.is_rapid()) {
         let lean = |s: f64| {
             let (top, bottom) = (foot(m, s, 10.), foot(m, s, 0.));
@@ -1452,26 +1454,42 @@ fn a_following_head_changes_its_tilt_along_a_straight_stretch() {
         };
         let (a, b) = (lean(0.), lean(1.));
         if (a[0].hypot(a[1]) - b[0].hypot(b[1])).abs() < 1e-9 {
+            on = false;
             continue;
         }
         let swing = (b[0] - a[0]).hypot(b[1] - a[1]);
         let (from, to) = (foot(m, 0., 10.), foot(m, 1., 10.));
         let run = (to[0] - from[0]).hypot(to[1] - from[1]);
         assert!(run >= swing - 1e-6, "move {}: {run} for {swing}", m.id);
-        most = most.max(swing);
+        // The nozzle stays 4 mm up the beam from the sheet's top, within half
+        // of boundary_tolerance_mm: a control that holds the head at one
+        // height, its tilt about the beam's foot, has it at 4 mm all the way.
+        // In one straight move from upright to 30 degrees it would sink by
+        // 4 (1 - cos 15) = 0.136 mm.
+        for k in 0..=8 {
+            let s = f64::from(k) / 8.;
+            let (tip, top) = (pose(m).pose(s).unwrap().tip, foot(m, s, 10.));
+            let up = (tip[0] - top[0]).hypot(tip[1] - top[1]).hypot(tip[2] - 10.);
+            assert!((up - 4.).abs() <= 0.005, "move {}: {up} mm up the beam", m.id);
+        }
+        if !on {
+            stretches.push((0, 0.));
+        }
+        on = true;
+        let stretch = stretches.last_mut().unwrap();
+        stretch.0 += 1;
+        stretch.1 += swing;
     }
+    let most = stretches.iter().map(|s| s.1).fold(0., f64::max);
     assert!((most - 10. * (TAN30 + 0.363_970_234)).abs() < 1e-6, "{most}");
     assert_eq!(plan.report().corners.len(), 4);
-    let tilting = motions
-        .iter()
-        .filter(|m| {
-            let p = pose(m);
-            !m.kind.is_rapid()
-                && (p.pose(0.).unwrap().axis[2] - p.pose(1.).unwrap().axis[2]).abs() > 1e-9
-        })
-        .count();
-    // Three corners change it: V to A, A to straight, straight to V.
-    assert_eq!(tilting, 3);
+    // Three corners change it: V to A, A to straight, straight to V, each on
+    // one stretch. 4 mm up, a chord is 0.005 mm inside its circle at a turn of
+    // sqrt(8 x 0.005 / 4) = 0.1: 0.9413, 0.3640 and 0.5774 of the tangent take
+    // 10, 4 and 6 moves.
+    let mut counts: Vec<usize> = stretches.iter().map(|s| s.0).collect();
+    counts.sort_unstable();
+    assert_eq!(counts, [4, 6, 10]);
 }
 
 #[test]

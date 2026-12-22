@@ -713,10 +713,12 @@ look-ahead is not modelled.
 
 Rules that follow, each **Proven** from the quoted definition:
 
-- **Inverse time.** `F = F_tip / l` per minute for a block of tip length
-  `l`: then `T = l / F_tip`. It is written on every block (required by
-  LinuxCNC, Haas and Centroid) from the *decoded* length of the rounded
-  block, so the time is right for the words the controller reads. The
+- **Inverse time.** `F = 1 / T` with the planned time of the block,
+  `T = l / F_tip` for a planned tip length `l`, or longer where a joint's
+  rate asks for it. It is written on every block (required by LinuxCNC,
+  Haas and Centroid) and says the time whatever the position words round
+  to. A joint that the plan turns at its greatest rate has the time for the
+  turn its rounded words ask, up to one step of the word more. The
   dialect declares the largest F (Haas: 45000) and a block shorter than
   `F_tip / F_max` is merged or, if it cannot be, refused by name.
 - **Tool-centre-point mode, `G94`.** `F = F_tip`: the controlled point is
@@ -724,6 +726,10 @@ Rules that follow, each **Proven** from the quoted definition:
   the definition for LinuxCNC (the programmed XYZ are work coordinates
   under tool-centre-point kinematics) and stated for Haas; for Siemens it
   holds when the path group is the geometry axes (`FGROUP()` default).
+  A block that turns no joint is written so, whatever its words round to.
+  One that turns a joint is written for its planned time, as with inverse
+  time: `F = l' / T`, `l'` the length between the *rounded* points, which
+  is the one the control times.
 - **No tool-centre-point mode, LinuxCNC `G94`.** If the block moves X, Y or
   Z: `F = |Δq| / T`, the speed of the linear joints; else
   `F = √(Σ Δ_J²) / T` in degrees per minute (reading "pseudo-cartesian" as
@@ -736,9 +742,14 @@ Rules that follow, each **Proven** from the quoted definition:
   as inverse time or as a rotary-only block.
 
 What is checked: for every decoded block, the time its F word gives under
-the controller's rule against the planned time (the existing
-`feed_tolerance_mm_min`, applied to `l/T`), and the joint rates and
-accelerations of 4.3 against the declared limits.
+the controller's rule against the planned time, or against `l' / F_tip`
+where no joint turns. Under each rule above a block's time and its F are
+inversely proportional, so the F that would be exact is `F` times the one
+time over the other, and the written one may differ from it by its own
+rounding alone: half a step in feed per minute, a step down in inverse time
+(`RotaryPost.feed_rounding`); the speed it gives must also be within
+`feed_tolerance_mm_min`. The joint rates and accelerations of 4.3 are held to
+the declared limits.
 
 ---
 

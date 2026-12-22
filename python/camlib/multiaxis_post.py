@@ -144,6 +144,8 @@ class DecodedBlock:
     independent: bool = False
     # How far the tip went, where that is more than from end to end.
     path_mm: float | None = None
+    # The F word of a straight feed block, as it was read.
+    feed_word: float | None = None
 
     @property
     def run_mm(self):
@@ -289,6 +291,7 @@ class RotaryDecoder:
         self.unstated = frozenset()
         self.tip = None
         self.blocks = []
+        self._fed = None
         self._cols = None
         self._per_minute = None
         if self.feed_mode is None:
@@ -646,6 +649,7 @@ class RotaryDecoder:
         feed = None if rapid else values.pop(d.feed_word, None)
         if not rapid and (feed is None or feed <= 0):
             raise ValueError('NC motion needs positive explicit feed')
+        self._fed = feed
         given = {}
         for i, axis in enumerate(d.axes):
             if axis in values:
@@ -775,6 +779,7 @@ class RotaryDecoder:
     def _commit(self, before, before_rot, law, seconds, rapid, context, words=None, independent=False, curve=None):
         """The block just read, as a move of the tool in the setup's coordinates."""
         tip0 = self.tip
+        fed, self._fed = self._fed, None
         if None not in (*before, *before_rot) and all(
             abs(a - b) <= _SAME for a, b in zip((*before, *before_rot), (*self.q, *self.rot))
         ):
@@ -816,6 +821,7 @@ class RotaryDecoder:
                 motion,
                 independent,
                 path,
+                fed,
             )
         )
         return [] if motion is None else [motion]
@@ -1373,6 +1379,14 @@ class RotaryPost:
         """Inverse time, never faster than asked: rounded down."""
         text, value = self.fixed(per_unit, self.rw.inverse_time_decimals, ROUND_FLOOR)
         return self.machine.dialect.feed_word + text, value
+
+    def feed_rounding(self, mode):
+        """How far (below, above) the value asked for an F word of this post may be, in its own units: inverse time is
+        rounded down, feed per minute to the nearest. A post that writes F on other decimals says so here."""
+        if mode == 'inverse':
+            return 10.0**-self.rw.inverse_time_decimals, 0.0
+        half = 0.5 * 10.0**-self.machine.decimals
+        return half, half
 
     # The unwrapped surface and the face.
 
@@ -2148,7 +2162,7 @@ class RotaryPostEngine(PostEngine):
                 post.rotary_word(j.word, a, b) for j, a, b in zip(self.kin.joints, goal, d.rot) if abs(a - b) > _SAME
             ]
             self._next_angles = goal
-            lines = self._timed_lines(row, words, rotary, seconds, math.dist(tip, d.tip))
+            lines = self._timed_lines(row, words, rotary, seconds, tip)
             self._own(row, lines, rotary=goal)
             if math.dist(d.tip, tip) > self.machine.tolerance_mm:
                 raise ValueError('the turn in the tool centre point mode does not keep the tool where it stands')
@@ -2173,18 +2187,25 @@ class RotaryPostEngine(PostEngine):
 
     # Straight blocks with a time.
 
-    def _timed_lines(self, row, words, rotary, seconds, run):
-        """A G1 block that takes ``seconds``: by inverse time where the control has it, else by its feed rule."""
+    def _timed_lines(self, row, words, rotary, seconds, tip, speed=None):
+        """A G1 block to ``tip`` that takes ``seconds``: by inverse time where the control has it, else by its feed rule
+        from the way between the words as they are written, which is the way the control times. ``speed``: of a block
+        that turns no joint, whose F is that speed whatever the words round to."""
         post, rw, d = self.post, self.rw, self.decoder
         letters = (0, 1, 2)
         turned = bool(rotary)
         if self.mode == 'cylindrical':
             letters = self._surface_axes(words)
-            words = [words[i] for i in letters]
-        if self._surface_feed():
+        planned, words = words, [words[i] for i in letters]
+        written = self._written(letters, words)
+        along = math.dist(written, [d.position[i] for i in letters])
+        if speed is not None:
+            if post.feed_mode != 'per_minute':
+                self._own(row, post.block(post.on_feed_mode, 'per_minute'))
+            feed = post.feed_word(speed)
+        elif self._surface_feed():
             # F is the speed on the surface the words unwrap.
             turn = math.radians(sum(abs(a - b) for a, b in zip(self._next_angles, d.rot)))
-            along = math.dist(words, [d.position[i] for i in letters])
             feed = post.feed_word(60 * math.hypot(along, turn * post.cylinder['radius']) / seconds)
         elif turned and rw.inverse_time is not None:
             if post.feed_mode != 'inverse':
@@ -2197,8 +2218,33 @@ class RotaryPostEngine(PostEngine):
         else:
             if post.feed_mode != 'per_minute':
                 self._own(row, post.block(post.on_feed_mode, 'per_minute'))
-            feed = self._per_minute_word(words, rotary, seconds, run, d)
+            if self.mode == 'tool_centre_point':
+                along = math.dist(self._written_tip(tip, planned, written), d.tip)
+            feed = self._per_minute_word(along, rotary, seconds, d)
         return post.block(post.on_straight, False, letters, list(words), tuple(rotary), feed)
+
+    def _written(self, letters, values):
+        """Positions as the control reads them from the words they are written in."""
+        d = self.machine.dialect
+        names = [d.axes[i] for i in letters]
+        unit = 25.4 if self.machine.output_units == 'inch' else 1
+        out = []
+        for i, name, word in zip(letters, names, self.post.words(names, list(values))):
+            value = float(word[len(name) :]) * unit
+            out.append(value / 2 if i == 0 and d.x_diameter else value)
+        return out
+
+    def _written_tip(self, tip, words, written):
+        """Where the tip is (setup coordinates) by tool centre point words ``written`` for ``words``, which say
+        ``tip``. The words are the tip in turned axes: their difference is as long as the tip's."""
+        rotary, gauge, frame = self._next_angles, self.decoder._gauge(), _axes(self.program.frame)
+        zero = self.post.tip_words((0.0, 0.0, 0.0), rotary, gauge)
+        off = _sub(written, words)
+        part = [
+            _dot(_sub(self.post.tip_words(e, rotary, gauge), zero), off)
+            for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        ]
+        return _add(tip, _components(frame, part))
 
     def _surface_feed(self):
         return self.mode == 'cylindrical' and self.rw.option('cylinder_feed') == 'surface'
@@ -2214,10 +2260,9 @@ class RotaryPostEngine(PostEngine):
                 )
         return axes
 
-    def _per_minute_word(self, words, rotary, seconds, run, d):
+    def _per_minute_word(self, length, rotary, seconds, d):
         post, rw = self.post, self.rw
         tip_mode = self.mode == 'tool_centre_point'
-        length = run if tip_mode else math.dist(words, d.position)
         if not rotary:
             return post.feed_word(60 * length / seconds)
         if tip_mode and not rw.tool_centre_per_minute or not tip_mode and rw.per_minute is None:
@@ -2954,17 +2999,25 @@ class RotaryPostEngine(PostEngine):
             rotary = [word] if turning else []
         words = self._words_for(tip, q if self._law() == 'joints' else None, goal)
         least = 0.5 * 10**-m.decimals * (25.4 if m.output_units == 'inch' else 1)
-        if not turning and max(abs(a - b) for a, b in zip(words, d.position)) < least:
+        if not turning and max(abs(a - b) for a, b in zip(words, d.position)) <= least * (1 + 1e-6):
             # Less than a word can say: the next block starts from here, and
             # is held to the plan from where the program stands.
             return
+        seconds = self._seconds(out, turning)
+        # A block that turns nothing, in the plan and in its words, is fed at
+        # its speed, as every move of a fixed axis is; one that turns, by time.
+        still = not turning and all(
+            abs(x - y) <= _SAME for b, _, _ in out.pieces for x, y in zip(b.joints[0][1], b.joints[1][1])
+        )
+        run = sum(b.run_mm * (last - first) for b, first, last in out.pieces)
+        speed = 60 * run / out.seconds if still and run > _SAME else None
         start = (tuple(d.q), tuple(d.rot), d.tip)
         rapid = motion.kind == 'rapid' and motion.feed_mm_min is None and self._rapid_runs_straight()
         row = _Row([])
         if rapid:
             lines = post.block(post.on_straight, True, (0, 1, 2), list(words), tuple(rotary), None)
         else:
-            lines = self._timed_lines(row, words, rotary, out.seconds, math.dist(tip, d.tip))
+            lines = self._timed_lines(row, words, rotary, seconds, tip, speed)
         if row.lines:
             self._rows.append(row)
         read = d.read(lines, self._context(motion.kind, motion.feed_mm_min))
@@ -2994,11 +3047,21 @@ class RotaryPostEngine(PostEngine):
             return
         decoded = d.blocks[-1]
         if not rapid:
-            self._check_time(motion, out, decoded)
+            self._check_time(motion, seconds, speed, decoded)
         self._motion_id += 1
         found = replace(read[0], id=self._motion_id)
         self.setups[-1]['events'].append(found)
         self._rows.append(_Row(lines, motion=found, deviation=gap, seconds=decoded.seconds))
+
+    def _seconds(self, out, turning):
+        """The time a block is written for: the plan's. A joint the plan turns at its greatest rate turns up to one
+        step of its word farther once both ends are rounded, and has the time for that."""
+        seconds = out.seconds
+        for j, a, b in turning:
+            need, step = (60 * v / j.max_rate_deg_min for v in (abs(a - b), 10.0**-self.rw.decimals))
+            if need <= out.seconds + step * (1 + 1e-6):
+                seconds = max(seconds, need)
+        return seconds
 
     def _law_gap(self, out, start, end):
         """How far the law the control runs may be from the law the plan's motion states, between equal ends."""
@@ -3060,28 +3123,26 @@ class RotaryPostEngine(PostEngine):
     def letters(self):
         return self.post.letters
 
-    def _check_time(self, motion, out, decoded):
-        """The time the F word gives against the plan's."""
+    def _check_time(self, motion, seconds, speed, decoded):
+        """The F word against the plan: a block that turns no joint runs at the planned ``speed``, one that turns takes
+        the planned ``seconds``. The rounding of the position words is in the way F was worked out from, so all that is
+        left to allow is the rounding of F itself, inverse time or not (a block's time and its F are inverse to each
+        other in every rule of 4.4)."""
         run = decoded.run_mm
-        m, rw = self.machine, self.rw
+        if speed is not None:
+            seconds = 60 * run / speed
+        below, above = self.post.feed_rounding(self.decoder.feed_mode)
+        asked = decoded.feed_word * decoded.seconds / seconds
+        # The way was worked out from the words, and again from the joints.
+        same = asked * (1e-9 + (_SAME_TIP_MM / run if run > _SAME else 0.0))
+        right = -above - same <= asked - decoded.feed_word <= below + same
+        text = f'{motion.operation}: the F word gives the block {decoded.seconds:.6g} s, the plan {seconds:.6g} s'
         if run > _SAME and motion.kind != 'rapid':
-            planned = 60 * run / out.seconds
-            read = 60 * run / decoded.seconds
-            slack = m.feed_tolerance_mm_min
-            if abs(read - planned) > slack:
-                raise ValueError(
-                    f'{motion.operation}: the F word gives the block {decoded.seconds:.6g} s, the plan '
-                    f'{out.seconds:.6g} s: the tool would feed at {read:.6g} mm/min, not {planned:.6g}'
-                )
-            return
-        word = 0.01
-        if rw.inverse_time is not None:
-            unit = 60.0 if rw.inverse_time == 'minutes' else 1.0
-            word += 10.0**-rw.inverse_time_decimals * out.seconds / unit
-        if abs(decoded.seconds - out.seconds) > word * out.seconds:
-            raise ValueError(
-                f'{motion.operation}: the F word gives the block {decoded.seconds:.6g} s, the plan {out.seconds:.6g} s'
-            )
+            planned, read = 60 * run / seconds, 60 * run / decoded.seconds
+            if not right or abs(read - planned) > self.machine.feed_tolerance_mm_min:
+                raise ValueError(f'{text}: the tool would feed at {read:.6g} mm/min, not {planned:.6g}')
+        elif not right:
+            raise ValueError(text)
 
     # What the machine may do.
 

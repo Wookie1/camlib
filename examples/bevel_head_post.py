@@ -1724,8 +1724,10 @@ class EdgeConnectEngine(BevelEngine):
         worst[0] += bend
         self._hold_beam(*worst)
         speed = 60 * s.length() / s.seconds
+        # F is the point's speed, whatever its words round to: what is left is
+        # the rounding of F.
         word = 0.5 * 10.0**-self.machine.decimals * self.rule.unit
-        if abs(speed - item.speed) > self.machine.feed_tolerance_mm_min + word:
+        if abs(speed - item.speed) > word + 1e-9 * item.speed:
             raise ValueError(f'{self._operation}: the program cuts at {speed:.6g} mm/min, the plan at {item.speed:.6g}')
 
 

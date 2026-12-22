@@ -1512,6 +1512,12 @@ only drawn. The transformation is per machine [HYP, 74].
   Installation and Setup, 809340 rev. 1, 249]: the plan's corner loops
   are what the maker expects. The tilt changes on the loop, or with the
   arc off.
+- No word moves the height during a cut: `G00 Z T`, the only Z word, is
+  "Manual mode only" [HYP, 9], and the cut height is set before or by `M07`
+  [HYP, 49, 59]. **Derived:** the pivot stays at one height while `A` changes.
+  "The A angle is reached at the end of the segment" [HYP, 76], so a change can
+  be spread over several segments, each with its own `A`; they place the pivot
+  in X and Y and do not change its height.
 - Height control on a tilted torch: only V600 and V607 are named as
   supported in bevel cutting on XPR, after `M07` [HYP, 60]; their use is
   the cut chart's.
