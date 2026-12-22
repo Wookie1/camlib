@@ -233,6 +233,17 @@ impl Leg {
     }
 }
 
+/// The pass round one ring of walls, at full depth.
+pub(super) struct Pass {
+    /// Beside the wall, where it is entered and left.
+    pub lead: Station,
+    /// On the wall, where it starts and ends.
+    pub start: Station,
+    /// The places it goes through from there, each a straight joint move from
+    /// the one before, the start again last.
+    pub round: Vec<Station>,
+}
+
 /// The pass, written.
 pub(super) fn cut(
     op: &WrapOperation,
@@ -241,8 +252,34 @@ pub(super) fn cut(
     clear: f64,
     cancel: &impl CancelSignal,
 ) -> Result<(), String> {
+    let feed = Some(op.work.common().feed);
+    let plunge = Some(op.work.common().plunge);
+    for pass in passes(op, cutter, cancel)? {
+        if writer.at.r < clear {
+            writer.radial(clear, MoveKind::Rapid, None)?;
+        }
+        writer.rapid(Station {
+            r: clear,
+            ..pass.lead
+        })?;
+        writer.go(pass.lead, MoveKind::Plunge, plunge)?;
+        writer.go(pass.start, MoveKind::Lead, feed)?;
+        for place in pass.round {
+            writer.go(place, MoveKind::Cut, feed)?;
+        }
+        writer.go(pass.lead, MoveKind::Lead, feed)?;
+        writer.radial(clear, MoveKind::Retract, feed)?;
+    }
+    Ok(())
+}
+/// The passes round every ring of the work's walls; none for parallel ones.
+pub(super) fn passes(
+    op: &WrapOperation,
+    cutter: &PreparedCutter,
+    cancel: &impl CancelSignal,
+) -> Result<Vec<Pass>, String> {
     let Walls::Radial { lead_mm, .. } = op.walls else {
-        return Ok(());
+        return Ok(vec![]);
     };
     let half = deviation(op, cutter)?;
     let w = wall(op, cutter)?;
@@ -297,10 +334,9 @@ pub(super) fn cut(
             "the cutter fits nowhere beside the walls; use a smaller one".into(),
         );
     }
-    let feed = op.work.common().feed;
-    let plunge = op.work.common().plunge;
     // Into a wall by no more than its own twist gives, and the path's error.
     let into = 2. * half + op.tolerance_mm / 2.;
+    let mut out = vec![];
     for ring in &loops {
         if cancel.is_cancelled() {
             return Err("radial walls cancelled".into());
@@ -329,10 +365,10 @@ pub(super) fn cut(
         let start = legs[0].at((legs[0].span[0] + legs[0].span[1]) / 2.);
         // Out from the wall: along the axis and beside the radius, the way
         // the cutter stands off it.
-        let out = off_wall(&legs[0], &w, side);
+        let off = off_wall(&legs[0], &w, side);
         let lead = Station {
-            x: start.x + lead_mm * out[0],
-            side: start.side + lead_mm * out[1],
+            x: start.x + lead_mm * off[0],
+            side: start.side + lead_mm * off[1],
             ..start
         };
         if intrusion(&lead, &edges, &w) > 0. {
@@ -344,46 +380,32 @@ pub(super) fn cut(
                 ),
             );
         }
-        if writer.at.r < clear {
-            writer.radial(clear, MoveKind::Rapid, None)?;
-        }
-        writer.rapid(Station { r: clear, ..lead })?;
-        writer.go(lead, MoveKind::Plunge, Some(plunge))?;
-        writer.go(start, MoveKind::Lead, Some(feed))?;
-        writer.go(legs[0].at(legs[0].span[1]), MoveKind::Cut, Some(feed))?;
+        let mut round = vec![legs[0].at(legs[0].span[1])];
         for leg in &legs[1..] {
-            join(op, writer, leg.at(leg.span[0]), &edges, &w, into, feed)?;
-            writer.go(leg.at(leg.span[1]), MoveKind::Cut, Some(feed))?;
+            let to = leg.at(leg.span[0]);
+            join(op, round.last().unwrap_or(&start), &to, &edges, &w, into)?;
+            round.extend([to, leg.at(leg.span[1])]);
         }
-        join(
-            op,
-            writer,
-            legs[0].at(legs[0].span[0]),
-            &edges,
-            &w,
-            into,
-            feed,
-        )?;
-        writer.go(start, MoveKind::Cut, Some(feed))?;
-        writer.go(lead, MoveKind::Lead, Some(feed))?;
-        writer.radial(clear, MoveKind::Retract, Some(feed))?;
+        let to = legs[0].at(legs[0].span[0]);
+        join(op, round.last().unwrap_or(&start), &to, &edges, &w, into)?;
+        round.extend([to, start]);
+        out.push(Pass { lead, start, round });
     }
-    Ok(())
+    Ok(out)
 }
-/// One move from the end of a leg to the next, checked on its way: past an
-/// inside corner the cutter turns from the one wall's radius to the other's.
+/// The one move from the end of a leg to the next is checked on its way:
+/// past an inside corner the cutter turns from the one wall's radius to the
+/// other's.
 fn join(
     op: &WrapOperation,
-    writer: &mut Writer,
-    to: Station,
+    from: &Station,
+    to: &Station,
     edges: &[Stroke],
     w: &Wall,
     into: f64,
-    feed: f64,
 ) -> Result<(), String> {
-    let from = writer.at;
     for k in 1..8 {
-        let s = from.toward(&to, f64::from(k) / 8.);
+        let s = from.toward(to, f64::from(k) / 8.);
         let deep = intrusion(&s, edges, w);
         if deep > into {
             return refuse(
@@ -396,7 +418,7 @@ fn join(
             );
         }
     }
-    writer.go(to, MoveKind::Cut, Some(feed))
+    Ok(())
 }
 
 /// The side of the travel the wall is on: 1 to the left, -1 to the right.

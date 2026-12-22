@@ -4,15 +4,17 @@
 //! wrap or stock code decides what is right.
 use camlib::{
     dexel::*,
+    dynamics::RotaryLimits,
     kinematics::{Kinematics, PoseMove, RotaryJoint, Side},
     motion::*,
     operation::OperationPlan,
     pocket::Operation,
+    pose_lowering::{BlockLaw, LoweredBlock, LoweringOptions, lower},
     rotary::straight_runs,
     stock::*,
     surface::SurfaceMesh,
     tool::*,
-    wrap::{WrapOperation, target},
+    wrap::{WrapOperation, target, target_after},
 };
 use serde_json::{Value, json};
 use std::{
@@ -319,6 +321,69 @@ fn engraving_keeps_its_depth_and_reads_the_right_way_round() {
 }
 
 #[test]
+fn a_letter_reads_forwards_from_outside() {
+    // An F 8 high, engraved 0.2 deep: its stem from (4, 2) up to (4, 10), its
+    // long arm at the top to (9, 10), its short one to (7.5, 6.5). Mirrored
+    // either way it is no F.
+    let line = |from: [f64; 2], to: [f64; 2]| json!({ "start_mm": from, "segments": [{ "kind": "line", "end_mm": to }] });
+    let letter = json!([
+        line([4., 2.], [4., 10.]),
+        line([4., 10.], [9., 10.]),
+        line([4., 6.5], [7.5, 6.5]),
+    ]);
+    // The tip is 19.8 from the axis at the angle y / 20 from +Z. With the
+    // axis along +X the angle grows toward +Y, along -X toward -Y: for (9,
+    // 10) that is 0.5 rad, 19.8 (sin, cos) = (9.492626, 17.376135); for the
+    // foot of the stem 0.1 rad and for the short arm's end 0.325.
+    let ends = [
+        ([4., 2.], [4., 1.976702, 19.701082]),
+        ([9., 10.], [9., 9.492626, 17.376135]),
+        ([7.5, 6.5], [7.5, 6.322314, 18.763484]),
+    ];
+    for way in [1., -1.] {
+        let mut op = wrap(trace(letter.clone(), -0.2), parallel());
+        op.axis.direction = [way, 0., 0.];
+        let (moves, _) = plan(op, &tool(CutterShape::Ball, 1.)).unwrap();
+        let cut = places(&moves, |k| k == MoveKind::Cut, 0.2);
+        for (drawn, [x, y, z]) in ends {
+            let at = [way * x, way * y, z];
+            let near = cut
+                .iter()
+                .map(|p| (0..3).map(|i| (p.tip[i] - at[i]).powi(2)).sum::<f64>().sqrt())
+                .fold(f64::INFINITY, f64::min);
+            assert!(near < 2e-6, "{way} {drawn:?}: {near}");
+        }
+        // As someone outside sees it who stands before the letter's middle
+        // (y = 6, 0.3 rad) with the axis' direction to the right: up is then
+        // the direction that with "to the right" makes a right-handed pair
+        // whose normal points at them.
+        let (sin, cos) = 0.3f64.sin_cos();
+        let (right, toward) = ([way, 0., 0.], [0., way * sin, cos]);
+        let up = [
+            toward[1] * right[2] - toward[2] * right[1],
+            toward[2] * right[0] - toward[0] * right[2],
+            toward[0] * right[1] - toward[1] * right[0],
+        ];
+        let seen = |p: &Place| -> [f64; 2] {
+            [right, up].map(|d| (0..3).map(|i| p.tip[i] * d[i]).sum())
+        };
+        // Top right the long arm, 19.8 sin(0.2) = 3.9337 above the middle;
+        // the short one, 0.4950 above it, ends sooner; below only the stem.
+        let farthest = |low: f64, high: f64| {
+            cut.iter()
+                .map(seen)
+                .filter(|p| (low..high).contains(&p[1]))
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        assert!((farthest(3.9, 4.) - 9.).abs() < 1e-6);
+        assert!((farthest(0.45, 0.55) - 7.5).abs() < 1e-6);
+        assert!((farthest(-4., 0.4) - 4.).abs() < 1e-6);
+        assert!(cut.iter().map(seen).all(|p| p[0] > 4. - 1e-9 && p[1].abs() < 3.94));
+    }
+}
+
+#[test]
 fn work_across_the_far_side_is_the_same_work_turned() {
     // Half a turn on: across the angle where a wrapped angle would jump.
     let cutter = tool(CutterShape::Ball, 1.);
@@ -415,6 +480,106 @@ fn a_straight_line_goes_round_three_times_as_one_move_of_the_joints() {
         let off = (0..3).map(|i| (truth.tip[i] - p.tip[i]).powi(2)).sum::<f64>().sqrt();
         assert!(off <= 0.001 + 1e-9, "piece {k}: {off}");
     }
+}
+
+fn lowered(moves: &[Motion], tip_tolerance_mm: f64) -> Vec<LoweredBlock> {
+    lower(
+        moves,
+        &WorkFrame::identity(),
+        &fourth_axis(),
+        70.,
+        [0.; 2],
+        &RotaryLimits {
+            max_feed_mm_min: 5000.,
+            rapid_feed_mm_min: None,
+            max_axis_feed_mm_min: None,
+        },
+        &LoweringOptions {
+            law: BlockLaw::Joints,
+            tip_tolerance_mm,
+            axis_tolerance_rad: 1e-4,
+            pole_limit_rad: 0.,
+            reposition_rate_share: 1.,
+        },
+        &|| false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn each_straight_segment_is_one_block_on_a_machine_with_one_rotary_joint() {
+    // Along, three turns of a screw, once round, and back slantwise, 1 mm
+    // deep: the tip 19 from the axis. y is arc length at 20.
+    let round = TAU * R;
+    let corners = [
+        [5., 0.],
+        [17., 0.],
+        [5., 3. * round],
+        [5., 4. * round],
+        [9., 3.9 * round],
+    ];
+    let paths = json!([{ "start_mm": corners[0], "segments": corners[1..]
+        .iter()
+        .map(|p| json!({ "kind": "line", "end_mm": p }))
+        .collect::<Vec<_>>() }]);
+    let (moves, _) = plan(
+        wrap(trace(paths, -1.), parallel()),
+        &tool(CutterShape::Flat, 3.),
+    )
+    .unwrap();
+    let planned = moves.iter().filter(|m| m.kind == MoveKind::Cut).count();
+    assert!(planned > 300, "{planned}");
+    let blocks = lowered(&moves, 0.002);
+    let cut: Vec<_> = blocks
+        .iter()
+        .filter(|b| b.motion.kind == MoveKind::Cut)
+        .collect();
+    assert_eq!(cut.len(), 4);
+    // The rapids and the plunge are straight moves of the joints as well:
+    // onto the centre line, over the work, down to it; up, and back over.
+    assert!(blocks.len() <= 20, "{}", blocks.len());
+    for (b, ends) in cut.iter().zip(corners.windows(2)) {
+        let (from, to) = (ends[0], ends[1]);
+        // The way over the part at radius 19, and its time at 400 mm/min.
+        let turned = (to[1] - from[1]) / R;
+        let way = (to[0] - from[0]).hypot(19. * turned);
+        assert!((b.path_mm - way).abs() < 2e-4 * way, "{} {way}", b.path_mm);
+        assert!((b.seconds - 60. * way / 400.).abs() < 1e-3 * b.seconds);
+        assert_eq!(b.motion.feed_mm_min, Some(400.));
+        // The table turns about -X, so the part's angle, from +Z to +Y,
+        // comes under the tool when the joint has turned by its negative.
+        let [a, z] = b.joints.map(|j| j.rotary_rad[0]);
+        assert!((z - a + turned).abs() < 1e-9, "{a} {z} {turned}");
+        // The joints run straight between the block's ends: undone by hand,
+        // the tip is on the drawn line wrapped at 19 all the way.
+        for k in 0..=200 {
+            let s = f64::from(k) / 200.;
+            let q: Vec3 = std::array::from_fn(|i| {
+                let [p, q] = b.joints.map(|j| j.linear_mm[i]);
+                p + s * (q - p)
+            });
+            let (sin, cos) = (a + s * (z - a)).sin_cos();
+            // The tip is 70 below the gauge point; the table's turn undone.
+            let (y, h) = (q[1], q[2] - 70.);
+            let tip = [q[0], y * cos - h * sin, y * sin + h * cos];
+            let want = on_bar(
+                from[0] + s * (to[0] - from[0]),
+                (from[1] + s * (to[1] - from[1])) / R,
+                19.,
+            );
+            for i in 0..3 {
+                assert!((tip[i] - want[i]).abs() < 2e-3, "{tip:?} {want:?}");
+            }
+        }
+    }
+    // Once round ends where it began, and is no less a move for that.
+    let ring = &cut[2].motion;
+    let (p, q) = (ring.curve.start(), ring.curve.end());
+    assert!((0..3).all(|i| (p[i] - q[i]).abs() < 1e-9), "{p:?} {q:?}");
+    // A lowering held to less than the plan's own chords joins none of them
+    // rather than leave its tolerance.
+    let fine = lowered(&moves, 0.0002);
+    assert!(fine.len() > planned, "{}", fine.len());
 }
 
 #[test]
@@ -747,6 +912,319 @@ fn the_stock_a_wrapped_pocket_leaves_is_its_target() {
     assert_ne!(after.residual.assessment, SolidAssessment::DefiniteExcess);
     let before = compare(&whole);
     assert_eq!(before.residual.assessment, SolidAssessment::DefiniteExcess);
+}
+
+/// How deep a point is in a pointed cutter with its point at the tip: the
+/// least distance to its flank (`slope` of radius per height) and its side.
+fn depth_in_point(p: &Place, q: Vec3, slope: f64, tip: f64, radius: f64) -> f64 {
+    let d: Vec3 = std::array::from_fn(|i| q[i] - p.tip[i]);
+    let h: f64 = (0..3).map(|i| d[i] * p.axis[i]).sum();
+    let across = (d.iter().map(|v| v * v).sum::<f64>() - h * h).max(0.).sqrt();
+    let flank = (tip + slope * h - across) / (1. + slope * slope).sqrt();
+    h.min(flank).min(radius - across)
+}
+/// Whether a point is inside a closed mesh, by the facets a ray crosses.
+fn inside(mesh: &SurfaceMesh, p: Vec3) -> bool {
+    let cross = |a: Vec3, b: Vec3| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: Vec3, b: Vec3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub = |a: Vec3, b: Vec3| -> Vec3 { std::array::from_fn(|i| a[i] - b[i]) };
+    // Along no axis of anything here.
+    let way = [0.3123, 0.7341, 0.6031];
+    let hits = mesh
+        .triangles
+        .iter()
+        .filter(|[a, b, c]| {
+            let (u, v) = (sub(*b, *a), sub(*c, *a));
+            let n = cross(way, v);
+            let size = dot(u, n);
+            if size.abs() < 1e-14 {
+                return false;
+            }
+            let from = sub(p, *a);
+            let s = dot(from, n) / size;
+            let m = cross(from, u);
+            let t = dot(way, m) / size;
+            (0. ..=1.).contains(&s) && t >= 0. && s + t <= 1. && dot(v, m) / size > 0.
+        })
+        .count();
+    hits % 2 == 1
+}
+/// The mesh against the cutter at every place the plan takes it to: points
+/// about them that are cut are not in it, points of the bar that are left
+/// are. `depth`: how deep a point is in the cutter at a place.
+fn holds_what_is_left(
+    mesh: &SurfaceMesh,
+    moves: &[Motion],
+    x_mm: [f64; 2],
+    radius: f64,
+    depth: impl Fn(&Place, Vec3) -> f64,
+) {
+    closed_volume(mesh);
+    let cut: Vec<Place> = places(moves, |k| k != MoveKind::Rapid, 0.05)
+        .into_iter()
+        .filter(|p| p.tip[1].hypot(p.tip[2]) < R)
+        .collect();
+    // Between two places a point may be deeper by half their distance; the
+    // plan's own tolerance is 0.004.
+    let slack = mesh.surface_error_mm + 0.03;
+    let mut seed = 20261222u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 52) as f64 - 1.
+    };
+    let mut seen = [0; 2];
+    for _ in 0..500 {
+        let at = &cut[((next() + 1.) / 2. * cut.len() as f64) as usize % cut.len()];
+        let q = on_bar(
+            at.tip[0] + 1.3 * radius * next(),
+            turn(at.tip) + 1.3 * radius * next() / 18.,
+            18.6 + 1.6 * next(),
+        );
+        let r = q[1].hypot(q[2]);
+        if q[0] < x_mm[0] + slack || q[0] > x_mm[1] - slack || r > R - slack {
+            continue;
+        }
+        let deepest = cut.iter().map(|p| depth(p, q)).fold(f64::NEG_INFINITY, f64::max);
+        if deepest.abs() <= slack {
+            continue;
+        }
+        assert_eq!(inside(mesh, q), deepest < 0., "{q:?}: {deepest}");
+        seen[usize::from(deepest < 0.)] += 1;
+    }
+    assert!(seen[0] > 40 && seen[1] > 40, "{seen:?}");
+}
+/// The stock the plan leaves is its target, and the bar before it is not.
+fn is_the_stocks_target(mesh: &SurfaceMesh, tool: &ToolAssembly, moves: &[Motion], length: f64) {
+    let prepared = tool.prepare().unwrap();
+    let whole = bar(length, R, 0.5);
+    let mut stock = whole.clone();
+    for m in moves.iter().filter(|m| m.kind.cuts()) {
+        let pose = PoseMove::of(m, &WorkFrame::identity(), 1e-3, None).unwrap();
+        let delta = stock
+            .preview_sweep_pose(&prepared, m, &pose, 1., SweepOptions::default(), &|| false)
+            .unwrap();
+        stock.apply_delta(&delta).unwrap();
+    }
+    let compare = |s: &DexelStock| {
+        s.compare_solid(&mesh.triangles, mesh.surface_error_mm, 1., &|| false)
+            .unwrap()
+    };
+    let after = compare(&stock);
+    assert_eq!(after.gouge.assessment, SolidAssessment::WithinTolerance);
+    assert_ne!(after.residual.assessment, SolidAssessment::DefiniteExcess);
+    let before = compare(&whole);
+    assert_eq!(before.residual.assessment, SolidAssessment::DefiniteExcess);
+}
+fn contour(region: Value, floor: f64) -> Value {
+    json!({
+        "kind": "contour", "region": region, "boundaries": "outer", "floor_z_mm": floor,
+        "stepdown_mm": 3., "radial_allowance_mm": 0., "bottom_allowance_mm": 0.,
+        "boundary_tolerance_mm": 0.01, "reverse": false, "lead_in_mm": 1., "lead_out_mm": 1.,
+    })
+}
+
+#[test]
+fn a_wrapped_contour_leaves_its_kerf_its_leads_and_its_tabs() {
+    // Round a boss 7 along by 8 round, 2.5 deep, with a 3 mm cutter: the kerf
+    // is a cutter wide, with a lead beside it, and what is beyond stays.
+    let region = polygon(&[&[[5., -4.], [12., -4.], [12., 4.], [5., 4.]]]);
+    let mill = tool(CutterShape::Flat, 3.);
+    let ends = [0., 17.];
+    let op = wrap(contour(region.clone(), -2.5), parallel());
+    let mesh = target(&op, &mill, ends, 0.04, &|| false).unwrap();
+    assert_eq!(mesh.surface_error_mm, 0.04);
+    let (moves, _) = plan(op, &mill).unwrap();
+    holds_what_is_left(&mesh, &moves, ends, 1.5, |p, q| depth_in(p, q, 1.5));
+    is_the_stocks_target(&mesh, &mill, &moves, ends[1]);
+    // The boss stands, its walls where they were drawn at the surface: 4 / 20
+    // of a radian. The kerf's other side is 3 mm on, and the bar goes on.
+    let there = |x: f64, y: f64, r: f64| inside(&mesh, on_bar(x, y / R, r));
+    assert!(there(8., 3.9, 19.9) && there(5.1, 0., 18.) && there(8., 0., 19.9));
+    assert!(!there(8., 4.1, 19.9) && !there(8., 6.9, 19.) && !there(4.9, 0., 18.));
+    assert!(there(8., 7.2, 19.) && there(1.8, 0., 19.) && there(8., 5.5, 17.4));
+    // With two tabs, 1.2 high and 2 wide at their top, something of the kerf
+    // stays: a tab holds at least that box, the kerf's 3 mm wide.
+    let mut tabbed = contour(region, -2.5);
+    tabbed["tabs"] = json!({
+        "count": 2, "spacing_mm": null, "width_mm": 2., "height_mm": 1.2, "shape": "triangle",
+    });
+    let op = wrap(tabbed, parallel());
+    let held = target(&op, &mill, ends, 0.04, &|| false).unwrap();
+    let (moves, _) = plan(op, &mill).unwrap();
+    holds_what_is_left(&held, &moves, ends, 1.5, |p, q| depth_in(p, q, 1.5));
+    let more = closed_volume(&held) - closed_volume(&mesh);
+    assert!(more > 2. * 1.1 * 2. * 2.8, "{more}");
+}
+
+#[test]
+fn a_wrapped_chamfer_leaves_its_bevel_and_after_a_pocket_the_pockets_edge() {
+    // A 90 degree cone with a 1 mm tip, 2 mm of tip clearance, a bevel 0.5
+    // wide: the tip is 0.5 + 2 = 2.5 mm out from the edge and, one for one,
+    // 2.5 deep; at the surface the cone is 3 mm in radius.
+    let mill = tool(
+        CutterShape::Chamfer {
+            included_angle_rad: PI / 2.,
+            tip_diameter_mm: 1.,
+        },
+        8.,
+    );
+    let region = polygon(&[&[[6., -4.], [13., -4.], [13., 4.], [6., 4.]]]);
+    let chamfer = |region: Value, boundaries: &str| {
+        json!({
+            "kind": "chamfer", "region": region, "boundaries": boundaries, "top_z_mm": 0.,
+            "width_mm": 0.5, "tip_clearance_mm": 2., "width_step_mm": null,
+            "boundary_tolerance_mm": 0.01, "reverse": false, "lead_in_mm": 0., "lead_out_mm": 0.,
+        })
+    };
+    let ends = [0., 19.];
+    let op = wrap(chamfer(region, "outer"), parallel());
+    let mesh = target(&op, &mill, ends, 0.04, &|| false).unwrap();
+    let (moves, _) = plan(op, &mill).unwrap();
+    holds_what_is_left(&mesh, &moves, ends, 3., |p, q| {
+        depth_in_point(p, q, 1., 0.5, 4.)
+    });
+    is_the_stocks_target(&mesh, &mill, &moves, ends[1]);
+    // The bevel on the edge that runs round, at x 6: from 0.5 inside it at
+    // the surface to 0.5 under the surface at the edge itself.
+    let there = |x: f64, r: f64| inside(&mesh, on_bar(x, 0., r));
+    assert!(there(6.3, 19.7) && !there(6.3, 19.9) && there(6.55, 19.9));
+    // Round the edge of a pocket that is there already. Alone the cone cuts
+    // a groove along it; with the pocket the bevel is all that is new.
+    let pocketed = polygon(&[&[[4., -6.], [15., -6.], [15., 6.], [4., 6.]]]);
+    let hole = polygon(&[
+        &[[-20., -30.], [40., -30.], [40., 30.], [-20., 30.]],
+        &[[4., -6.], [4., 6.], [15., 6.], [15., -6.]],
+    ]);
+    let flat = tool(CutterShape::Flat, 4.);
+    let first = wrap(pocket(pocketed, -3.), parallel());
+    let edge = wrap(chamfer(hole, "holes"), parallel());
+    let pocket_only = target(&first, &flat, ends, 0.04, &|| false).unwrap();
+    let both = target_after(
+        &edge,
+        &mill,
+        &[(first, flat)],
+        ends,
+        0.04,
+        &|| false,
+    )
+    .unwrap();
+    closed_volume(&both);
+    let there = |mesh: &SurfaceMesh, x: f64, r: f64| inside(mesh, on_bar(x, 0., r));
+    // The pocket's floor at 17 and its wall at x 4, under a bevel of 0.5.
+    assert!(!there(&both, 9., 17.2) && there(&both, 9., 16.9));
+    assert!(there(&both, 3.9, 19.) && !there(&both, 4.1, 19.));
+    assert!(there(&pocket_only, 3.8, 19.9) && !there(&both, 3.8, 19.9));
+    assert!(there(&both, 3.4, 19.9) && there(&both, 3.8, 19.6));
+}
+
+#[test]
+fn a_wrapped_v_carve_leaves_the_valley_worked_by_hand() {
+    // A slot 8 along by 1.6 round, carved with a sharp 90 degree point. Its
+    // middle line is 0.8 deep: the tip 19.2 from the axis over angle 0, and
+    // the valley's sides there the planes z = 19.2 + |y|. They meet the bar
+    // where 2 y^2 + 38.4 y + 19.2^2 = 400: y = 0.78460, short of 0.8.
+    let mill = tool(
+        CutterShape::Chamfer {
+            included_angle_rad: PI / 2.,
+            tip_diameter_mm: 0.,
+        },
+        6.,
+    );
+    let region = polygon(&[&[[4., -0.8], [12., -0.8], [12., 0.8], [4., 0.8]]]);
+    let carve = json!({
+        "kind": "v_carve", "region": region, "top_z_mm": 0., "sample_mm": 0.1,
+    });
+    let op = wrap(carve, parallel());
+    let ends = [0., 16.];
+    let mesh = target(&op, &mill, ends, 0.03, &|| false).unwrap();
+    let (moves, report) = plan(op, &mill).unwrap();
+    // What the report says a cone keeps back at its full width: 3 mm of
+    // radius reach a with 20 (sin a + 1 - cos a) = 3, a = 0.140595, so
+    // 3 - 20 a = 0.18809.
+    let short = report["oblique_wall_stock_mm"].as_f64().unwrap();
+    assert!((short - 0.18809).abs() < 1e-5, "{short}");
+    let mut sides = 0;
+    for p in mesh.triangles.iter().flatten() {
+        if p[0] < 5.5 || p[0] > 10.5 || p[2] < 0. {
+            continue;
+        }
+        let r = p[1].hypot(p[2]);
+        if r < 20. - 0.05 {
+            assert!((p[2] - 19.2 - p[1].abs()).abs() < 0.03 * 2f64.sqrt(), "{p:?}");
+            sides += 1;
+        }
+    }
+    assert!(sides > 10, "{sides}");
+    // 19.9 from the axis the sides are where 2 y^2 + 38.4 y + 19.2^2 =
+    // 19.9^2: y = 0.6881.
+    for y in [0.6881, -0.6881f64] {
+        let at = |y: f64| inside(&mesh, [8., y, (19.9f64.powi(2) - y * y).sqrt()]);
+        assert!(at(y + 0.06 * y.signum()) && !at(y - 0.06 * y.signum()), "{y}");
+    }
+    // The carve runs up into the four corners; everywhere by brute force.
+    holds_what_is_left(&mesh, &moves, ends, 0.8, |p, q| {
+        depth_in_point(p, q, 1., 0., 3.)
+    });
+}
+
+#[test]
+fn radial_walls_have_the_drawing_swept_along_radii_as_their_target() {
+    // 12 mm round (+-0.3 rad) by 10 along, 3 deep, 6 mm cutter.
+    let region = polygon(&[&[[3., -6.], [13., -6.], [13., 6.], [3., 6.]]]);
+    let walls = json!({ "kind": "radial", "tolerance_mm": 0.01, "lead_mm": 1. });
+    let mill = tool(CutterShape::Flat, 6.);
+    let ends = [0., 16.];
+    let op = wrap(pocket(region.clone(), -3.), walls);
+    let mesh = target(&op, &mill, ends, 0.04, &|| false).unwrap();
+    let (moves, _) = plan(op, &mill).unwrap();
+    holds_what_is_left(&mesh, &moves, ends, 3., |p, q| depth_in(p, q, 3.));
+    is_the_stocks_target(&mesh, &mill, &moves, ends[1]);
+    // The walls along the bar are the planes through the axis at 0.3 rad
+    // from the foot to the head, where parallel ones held at the surface
+    // would lean 0.42 mm under them (7.3).
+    for p in mesh.triangles.iter().flatten() {
+        let r = p[1].hypot(p[2]);
+        if p[0] > 6.5 && p[0] < 9.5 && r > 17.3 && r < 19.95 && p[2] > 0. {
+            assert!((turn(*p).abs() - 0.3).abs() * r < 0.05, "{p:?}");
+        }
+    }
+    let there = |x: f64, turn: f64, r: f64| inside(&mesh, on_bar(x, turn, r));
+    for r in [17.2, 18.5, 19.9] {
+        let near = 0.06 / r;
+        assert!(there(8., 0.3 + near, r) && !there(8., 0.3 - near, r), "{r}");
+        assert!(there(2.94, 0., r) && !there(3.06, 0., r), "{r}");
+    }
+    // Under it the floor, 17 from the axis below the cutter's centres.
+    assert!(there(8., 0., 16.95) && !there(8., 0., 17.05));
+    // A pass that has no room to come to the wall has no target either.
+    let refused = wrap(
+        pocket(region, -3.),
+        json!({ "kind": "radial", "tolerance_mm": 0.01, "lead_mm": 30. }),
+    );
+    let e = target(&refused, &mill, ends, 0.04, &|| false).unwrap_err();
+    assert!(e.contains("lead_mm"), "{e}");
+}
+
+#[test]
+fn a_trace_that_meets_itself_round_the_bar_still_has_a_target() {
+    // A screw of 1.6 turns whose lead is less than its cutter is wide, so
+    // that the second turn runs into the first: 4 along a turn, 6 mm cutter,
+    // 2 deep.
+    let paths = json!([{ "start_mm": [6., 0.], "segments": [
+        { "kind": "line", "end_mm": [12.4, 1.6 * TAU * R] },
+    ]}]);
+    let mill = tool(CutterShape::Flat, 6.);
+    let ends = [0., 19.];
+    let op = wrap(trace(paths, -2.), parallel());
+    let mesh = target(&op, &mill, ends, 0.05, &|| false).unwrap();
+    let (moves, _) = plan(op, &mill).unwrap();
+    holds_what_is_left(&mesh, &moves, ends, 3., |p, q| depth_in(p, q, 3.));
 }
 
 #[test]

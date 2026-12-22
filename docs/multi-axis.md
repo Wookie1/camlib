@@ -1216,11 +1216,21 @@ the rotary axis as work X for the formulas; the engine uses the declared
 
 The unwrapped plane has coordinates `(u, v)`: `u` along the axis, `v` arc
 length at the wrap radius `ρ_w`. A point at depth `d` is at radius
-`r = ρ_w − d`, angle `v/ρ_w`:
+`r = ρ_w − d`, angle `v/ρ_w` from the direction angles are measured from
+(work Z here):
 
-    W(u, v, r) = ( u,  r cos(v/ρ_w),  r sin(v/ρ_w) )
+    W(u, v, r) = ( u,  r sin(v/ρ_w),  r cos(v/ρ_w) )
 
 and the tool on centre has its axis along the radius there.
+
+The map keeps the hand of the drawing. At `v = 0`, where `r = ρ_w`, its
+derivatives along `u`, `v` and `r` are work X, Y and Z: `u`, `v` and
+outward are right-handed there, and so everywhere, for a turn about X
+carries the three along together. Someone outside the part with `u` to
+their right sees `v` go up, so text reads as it was drawn and a cutter
+climbs where it climbs in the plane. (Angles thus grow *against* the
+right-hand rule about `e`. With the sine and the cosine exchanged the
+drawing comes out mirrored.)
 
 > **Proven.** A straight segment of the unwrapped plane, with the depth
 > linear along it, is run exactly by linearly interpolated X, Z and rotary
@@ -1228,15 +1238,21 @@ and the tool on centre has its axis along the radius there.
 > axis is radial throughout.
 
 Proof. On centre, (2.3) gives tip radius equal to Z less the tool length,
-angle equal to minus the rotary joint plus a constant, and axial position
-X. `u`, `v` and `r` are linear along the segment, so X, the joint and Z
-are. This is law P4, and in work coordinates it is a helix whose radius
+and axial position X. A table that a positive joint value `φ` turns about
+`+e` by the right-hand rule brings the radius at angle `φ` under the tool
+(`t = Rot(e, −φ) k0 = (0, sin φ, cos φ)`): the angle is the joint plus a
+constant; for one that turns about `−e`, as the standard's A axis does
+(positive is the tool's turn as the work sees it), it is minus the joint.
+`u`, `v` and `r` are linear along the segment, so X, the joint and Z are. This is law P4, and in work coordinates it is a helix whose radius
 changes linearly. `wrap.py` W1 runs it through the general inverse and
 forward kinematics, assuming neither Y = 0 nor the joint's sign: tip off
 the wrapped line by at most 5.1e-14 mm.
 
 So wrapped work without a controller mode needs no linearisation of
-straight moves at all. An arc of the plan is either written natively under
+straight moves at all, and each is one block however far it goes round
+(`src/pose_lowering.rs`, on a machine with one rotary joint; a whole turn
+ends where it began and is still a block, with its feed along the path and
+not from end to end). An arc of the plan is either written natively under
 the controller's cylindrical mapping (10.4) or lowered to chords in the
 plane; a chord error `e` in the plane is at most `e` on the cylinder at any
 radius up to `ρ_w`, because the wrap never stretches there (W2: largest
@@ -1306,6 +1322,11 @@ Both kinds of wall are delivered:
   solid an on-centre cutter makes, which the operation builds as its
   target: the wrapped region swept along the tool direction, not along
   radii. This is what engraving, shallow pockets and keyways want.
+  Where that solid has no closed form (leads and tabs, a carve of changing
+  depth, walls finished off centre, work that laps itself) it is a mesh
+  proven against the cutter at every place it goes (`src/wrap/envelope.rs`:
+  each facet is outside the cutter less the tolerance at every place, and
+  within the tolerance of it at one).
 - **Radial walls** (`walls="radial"`). The wall is a ruled surface whose
   rulings are radii. A cylindrical cutter whose axis is parallel to the
   ruling and `R` off it along the wall's normal has its flank on the
@@ -1960,7 +1981,7 @@ making it, and a test whose answer is known.
 | V-4 | Stock after a move bounds the truth | receivers re-check every ray change (existing); volume bounds against closed forms | a flat cutter fed along its own oblique axis: `π R² L`; a ball whose centre is fixed while its axis swings: the ball's volume plus the shank's sweep; an on-centre flat cutter turned once round a bar: `π (ρ² − r²) · 2R`; `sweep.py` V1-V4 |
 | V-5 | No move cuts the part deeper than the tolerance | the per-move proof (8.4) on the decoded motion; `compare_solid` on the final stock, which uses no toolpath code | a ball finishing a sphere with lead 15°: stock within tolerance of the sphere and scallops by 8.3's exact form; a ball in a cone with the axis through the apex |
 | V-6 | The stated swarf deviation is the cut's | (8.7) with a certified minimum, and separately the stock against the wall by `compare_solid` | a hyperbolic paraboloid: `swarf.py` S1-S4; a plane wall and a cylinder wall (deviation zero) |
-| V-7 | A wrapped cut is where the plane said | the decoder's wrap (7.1) and the stock against the wrapped target | a straight groove along and round a bar: floor radius, width, (7.3) and (7.4) to the stock's bounds; `wrap.py` W1-W7 |
+| V-7 | A wrapped cut is where the plane said | the decoder's wrap (7.1) and the stock against the wrapped target | a straight groove along and round a bar: floor radius, width, (7.3) and (7.4) to the stock's bounds; `wrap.py` W1-W8 |
 | V-8 | An index or reposition move touches nothing | Lemma 3 in the machine check on the decoded program; 5.7 against the stock | a box on a table turning beside a fixed post: first contact at the angle where the box's corner circle meets the post, clear below it and refused above |
 | V-9 | The feed words give the planned times, and no joint exceeds its limit | the decoder's time from the F word by the controller's rule (4.4), against the plan; rates from decoded joints | a pure table rotation of 90° at inverse time `F2`: 30 s, 3°/s; a tool-centre-point block with the tip 100 mm from the axis |
 | V-10 | The setup's view bounds the stock | the view rule (6.1) against the rays directly, in tests | a sphere of stock seen from random directions: every column's upper bound at or above the sphere's height there |
@@ -2175,7 +2196,7 @@ below are the scripts' own output.
   over-reach 0.01137 mm for R 3 at r 20; W4 worst difference 8.9e-06 mm
   (grid), examples 0.4561 mm and 0.001000 mm; W5 2.1e-14 mm, end span
   1.5407 mm; W6 2.9e-11; W7 0 gouging points, excess/bound 1.000000,
-  0.00439 mm for R 3 at r 20.
+  0.00439 mm for R 3 at r 20; W8 1.0000 (the map as it is in 7.1).
 
 **`contact.py`** (section 8.1-8.3)
 

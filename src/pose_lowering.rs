@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     f64::consts::{FRAC_PI_2, PI, TAU},
+    ops::Range,
 };
 
 /// Numeric safety: nearer than this (rad) the tool axis is on the outer
@@ -182,9 +183,14 @@ impl LoweringOptions {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LoweredBlock {
     /// In setup coordinates, with the id of the planned motion it is part of
-    /// (several blocks may share one) and the feed the block may have.
+    /// (several blocks may share one; one that stands for a chain of planned
+    /// motions has the first one's) and the feed the block may have.
     pub motion: Motion,
     pub joints: [Joints; 2],
+    /// How far the tip goes over the part: what the feed is a feed along.
+    /// Under law P4 round a rotary joint it is more than the way from end to
+    /// end, which for a whole turn is none.
+    pub path_mm: f64,
     /// The least time the block takes: at its feed, or in place at the
     /// joints' rates.
     pub seconds: f64,
@@ -799,6 +805,46 @@ fn swing_speed(
         + 1e-9
 }
 
+/// How far the tip goes in the part while every joint runs straight: the
+/// chord, but for a block that takes a rotary joint far round, as one that
+/// stands for a chain of planned moves does (`Lowering::chained`; it needs a
+/// machine with one rotary joint). There it is added up over chords of at
+/// most a twentieth of a radian: short by a ten thousandth of it at most
+/// (`1 - sin(x) / x` at half that angle).
+fn joint_path_mm(
+    machine: &PreparedKinematics,
+    ends: &[Joints; 2],
+    gauge_length_mm: f64,
+    chord: f64,
+) -> f64 {
+    let turn = (ends[1].rotary_rad[0] - ends[0].rotary_rad[0]).abs();
+    let parts = (turn / 0.05).ceil();
+    if machine.rotary() != 1 || parts <= 1. || !parts.is_finite() {
+        return chord;
+    }
+    let mut last = machine.forward(&ends[0], gauge_length_mm).tip;
+    let mut length = 0.;
+    for k in 1..=parts as u64 {
+        let at = machine
+            .forward(&joints_between(ends, k as f64 / parts), gauge_length_mm)
+            .tip;
+        length += norm(sub(at, last));
+        last = at;
+    }
+    length
+}
+/// Every joint a share of the way, its ends exactly.
+fn joints_between(ends: &[Joints; 2], s: f64) -> Joints {
+    Joints {
+        linear_mm: on_line(&ends.map(|j| j.linear_mm), s),
+        rotary_rad: if s == 0. {
+            ends[0].rotary_rad
+        } else {
+            mix(&ends.map(|j| j.rotary_rad), s)
+        },
+    }
+}
+
 /// What a move asks of the machine (4.2), by the law it runs.
 enum Runs<'a> {
     /// The rotary joints hold: the linear ones run a rigid image of the curve.
@@ -817,7 +863,7 @@ fn demand_of(
 ) -> Result<JointDemand, String> {
     let machine = &follow.machine;
     let part = tips.map(|p| frame.to_design(p));
-    let chord = norm(sub(tips[1], tips[0]));
+    let mut tip_mm = norm(sub(tips[1], tips[0]));
     let mut turned: [f64; 2] = std::array::from_fn(|k| (rotary[1][k] - rotary[0][k]).abs());
     let linear_mm = match runs {
         Runs::Held(path) => {
@@ -832,8 +878,12 @@ fn demand_of(
             });
         }
         Runs::Joints => {
-            let q = [0, 1].map(|i| machine.linear(part[i], &rotary[i], gauge_length_mm));
-            std::array::from_fn(|i| (q[1][i] - q[0][i]).abs())
+            let ends = [0, 1].map(|i| Joints {
+                linear_mm: machine.linear(part[i], &rotary[i], gauge_length_mm),
+                rotary_rad: rotary[i],
+            });
+            tip_mm = joint_path_mm(machine, &ends, gauge_length_mm, tip_mm);
+            std::array::from_fn(|i| (ends[1].linear_mm[i] - ends[0].linear_mm[i]).abs())
         }
         Runs::TipLine => {
             let pose = |i: usize| Pose {
@@ -853,7 +903,7 @@ fn demand_of(
         }
     };
     Ok(JointDemand {
-        tip_mm: chord,
+        tip_mm,
         rotary_rad: turned,
         linear_mm,
     })
@@ -875,10 +925,12 @@ impl Piece<'_> {
         self.motion.kind.is_rapid() && self.motion.feed_mm_min.is_none()
     }
 }
-/// A stretch of a piece between two sets of rotary values.
+/// A stretch of a piece between two sets of rotary values, or the whole of
+/// the pieces from `piece` to `through`, one straight joint move.
 #[derive(Clone, Copy, Debug)]
 struct Step {
     piece: usize,
+    through: usize,
     s: [f64; 2],
     rotary: [[f64; 2]; 2],
     reposition: bool,
@@ -929,6 +981,10 @@ struct Lowering<'a, C> {
     limits: &'a RotaryLimits,
     options: &'a LoweringOptions,
     pieces: Vec<Piece<'a>>,
+    /// The pieces that are one straight joint move together, in order and
+    /// all of them (`rotary::straight_runs`). Empty where the controller or
+    /// the machine runs no such move.
+    chains: Vec<Range<usize>>,
     cancel: &'a C,
 }
 impl<C: CancelSignal> Lowering<'_, C> {
@@ -1029,6 +1085,14 @@ impl<C: CancelSignal> Lowering<'_, C> {
         Ok(0.)
     }
 
+    /// Whether a planned axis turns about the one joint that tilts the tool.
+    /// The joint running straight then turns it at a constant rate about the
+    /// same line as the plan: where they agree at both ends they agree.
+    fn turns_with_joint(&self, swing: &Swing) -> bool {
+        matches!(&self.follow.wrist, Wrist::One { axis, .. }
+            if norm(cross(*axis, swing.about)) <= AT_POLE)
+    }
+
     /// Whether one block between these joints holds its plan (3.4, step 1).
     fn fits(&self, piece: usize, s: [f64; 2], rotary: &[[f64; 2]; 2]) -> Result<bool, String> {
         let p = &self.pieces[piece];
@@ -1049,7 +1113,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
             return Ok(false);
         }
         let by_joints = law == BlockLaw::Joints || p.free_rapid();
-        if by_joints || law == BlockLaw::TipLine {
+        if (by_joints || law == BlockLaw::TipLine) && !self.turns_with_joint(&p.swing) {
             // (3.6) against the plan itself: the joints' axis and the plan's
             // agree at the ends, and their second derivatives are at most
             // the square of the turned angles and turn^2 times the radius of
@@ -1119,6 +1183,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
         if self.fits(piece, s, &rotary)? {
             out.push(Step {
                 piece,
+                through: piece,
                 s,
                 rotary,
                 reposition: false,
@@ -1541,6 +1606,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
                 for (piece, stretch) in &group.stretches {
                     out.push(Step {
                         piece: *piece,
+                        through: *piece,
                         s: stretch.s,
                         rotary: [at; 2],
                         reposition: false,
@@ -1558,6 +1624,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
                 to[*outer] = enter[*outer];
                 out.push(Step {
                     piece: *piece,
+                    through: *piece,
                     s: [stretch.s[0]; 2],
                     rotary: [at, to],
                     reposition: true,
@@ -1602,7 +1669,84 @@ impl<C: CancelSignal> Lowering<'_, C> {
             }
             out.push(step);
         }
-        Ok(out)
+        if self.chains.is_empty() {
+            return Ok(out);
+        }
+        // A planner writes a straight move round a rotary axis as a chain of
+        // moves (`crate::rotary`); by 7.1 the joints run it in one block.
+        let mut steps = out.as_slice();
+        let mut joined = Vec::with_capacity(steps.len());
+        for chain in &self.chains {
+            let (own, rest) = steps.split_at(steps.partition_point(|s| s.piece < chain.end));
+            self.chained(chain.clone(), own, &mut joined)?;
+            steps = rest;
+        }
+        Ok(joined)
+    }
+    /// The blocks of a chain: one where that holds the plan, else those of
+    /// its two halves. `own`: its pieces' own.
+    fn chained(
+        &self,
+        chain: Range<usize>,
+        own: &[Step],
+        out: &mut Vec<Step>,
+    ) -> Result<(), String> {
+        cancelled(self.cancel)?;
+        let (Some(first), Some(last)) = (own.first(), own.last()) else {
+            return Ok(());
+        };
+        if chain.len() == 1 {
+            out.extend_from_slice(own);
+            return Ok(());
+        }
+        let rotary = [first.rotary[0], last.rotary[1]];
+        if self.chain_fits(chain.clone(), &rotary) {
+            out.push(Step {
+                piece: chain.start,
+                through: chain.end - 1,
+                s: [0., 1.],
+                rotary,
+                reposition: false,
+            });
+            return Ok(());
+        }
+        let middle = chain.start + chain.len() / 2;
+        let (before, after) = own.split_at(own.partition_point(|s| s.piece < middle));
+        self.chained(chain.start..middle, before, out)?;
+        self.chained(middle..chain.end, after, out)
+    }
+    /// The joints at the two ends of a chain.
+    fn chain_ends(&self, chain: &Range<usize>, rotary: &[[f64; 2]; 2]) -> [Joints; 2] {
+        [
+            self.joints(self.pieces[chain.start].tips[0], rotary[0]),
+            self.joints(self.pieces[chain.end - 1].tips[1], rotary[1]),
+        ]
+    }
+    /// `fits` for one block over a chain, whose pieces are equal shares of
+    /// it: over each piece the block's share is held to that piece's own tip
+    /// line and tool axis. It does not meet the plan at the piece's ends to
+    /// begin with, so how far it is off there counts too.
+    fn chain_fits(&self, chain: Range<usize>, rotary: &[[f64; 2]; 2]) -> bool {
+        let machine = &self.follow.machine;
+        let ends = self.chain_ends(&chain, rotary);
+        let count = chain.len() as f64;
+        self.pieces[chain].iter().enumerate().all(|(k, p)| {
+            let share = [k, k + 1].map(|k| joints_between(&ends, k as f64 / count));
+            let (mut tip, mut axis) = (0f64, 0f64);
+            for (joints, (at, s)) in share.iter().zip(p.tips.iter().zip([0., 1.])) {
+                let pose = machine.forward(joints, self.gauge_length_mm);
+                tip = tip.max(norm(sub(pose.tip, self.frame.to_design(*at))));
+                axis = axis.max(angle_between(pose.axis, p.swing.at(s)));
+            }
+            // As in `fits`: the joints' tip against its chord (3.4). The axis
+            // needs no more than its ends: a chain turns about the joint.
+            self.turns_with_joint(&p.swing)
+                && tip + machine
+                    .block_bounds(&share[0], &share[1], self.gauge_length_mm)
+                    .tip_mm
+                    <= self.options.tip_tolerance_mm
+                && axis <= self.options.axis_tolerance_rad
+        })
     }
 
     fn axis_law(&self, p: &Piece<'_>, s: [f64; 2], rotary: [[f64; 2]; 2], still: bool) -> AxisLaw {
@@ -1789,6 +1933,32 @@ impl<C: CancelSignal> Lowering<'_, C> {
             let p = &self.pieces[step.piece];
             if step.reposition {
                 self.reposition(step, &mut drafts)?;
+            } else if step.through > step.piece {
+                let chain = step.piece..step.through + 1;
+                let joints = self.chain_ends(&chain, &step.rotary);
+                let run = &self.pieces[chain];
+                drafts.push(Draft {
+                    motion: Motion {
+                        curve: Curve::Line {
+                            start: p.tips[0],
+                            end: self.pieces[step.through].tips[1],
+                        },
+                        axis: self.axis_law(p, step.s, step.rotary, false),
+                        ..p.motion.clone()
+                    },
+                    // The feed is along the planned path, not from end to end.
+                    demand: JointDemand {
+                        tip_mm: run.iter().map(|p| norm(sub(p.tips[1], p.tips[0]))).sum(),
+                        rotary_rad: std::array::from_fn(|k| {
+                            (step.rotary[1][k] - step.rotary[0][k]).abs()
+                        }),
+                        linear_mm: std::array::from_fn(|i| {
+                            (joints[1].linear_mm[i] - joints[0].linear_mm[i]).abs()
+                        }),
+                    },
+                    joints,
+                    reposition: false,
+                });
             } else if let Some(path) = &p.fixed {
                 self.held(path, step, &mut drafts)?;
             } else {
@@ -1846,6 +2016,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
                 Ok(LoweredBlock {
                     motion,
                     joints: d.joints,
+                    path_mm: d.demand.tip_mm,
                     seconds,
                     limited,
                     reposition: d.reposition,
@@ -1864,6 +2035,9 @@ impl<C: CancelSignal> Lowering<'_, C> {
 /// joints follow the axis one way only. At the pole the path goes on through
 /// it with the tilt changing sign, or turns the outer joint in place; the
 /// least time over the whole path decides, within every joint's travel.
+///
+/// On a machine with one rotary joint, under law P4, a chain of motions that
+/// is one straight joint move (7.1, `rotary::straight_runs`) is one block.
 #[allow(clippy::too_many_arguments)]
 pub fn lower(
     motions: &[Motion],
@@ -1940,16 +2114,23 @@ pub fn lower(
             fixed,
         });
     }
-    let lowering = Lowering {
+    let mut lowering = Lowering {
         follow: Follower::new(machine),
         frame,
         gauge_length_mm,
         limits,
         options,
         pieces,
+        chains: vec![],
         cancel,
     };
     let steps = lowering.choose(start)?;
+    // Only a controller that moves joints runs a straight joint move in a
+    // block, and round one axis only one rotary joint is.
+    if options.law == BlockLaw::Joints && machine.rotary() == 1 {
+        lowering.chains =
+            crate::rotary::straight_runs(motions, frame, machine, gauge_length_mm)?;
+    }
     let steps = lowering.join(steps)?;
     lowering.blocks(&steps)
 }

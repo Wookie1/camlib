@@ -3838,10 +3838,18 @@ so, over the axis. Rapids run at the clearance and approach along the radius;
 a retract is straight out along the tool.
 
 A straight move of the drawing is a straight move of the machine's linear axes
-and its rotary joint. It is written as a chain of moves with a straight tip
+and its rotary joint. It is planned as a chain of moves with a straight tip
 line and a turning tool axis, cut so finely that the tip is within a quarter of
-`tolerance_mm` of it, at equal steps of the joints, from which
-`rotary::straight_runs` (Rust) finds the one move again.
+`tolerance_mm` of it, at equal steps of the joints. A post for a machine with
+one rotary joint writes it as **one block**, however far round it goes: the
+lowering finds the chain again (`rotary::straight_runs` in Rust), and writes
+the block only where it holds the whole chain within the post's own tolerance,
+piece by piece. Its feed is along the path over the part, not from end to end:
+a whole turn ends where it began and still takes its time. In tool centre
+point mode, and with two rotary joints, the pieces stay.
+
+In a job whose setups share one stock, a setup turned round the part reads that
+stock where the part has it, whichever way the setup lies.
 
 Avoid areas and containments of the setup are regions of its XY plane and say
 nothing of a tool that turns: they are refused on these operations. Limits
@@ -3870,7 +3878,10 @@ whole turn; there is no seam.
   planned at the smaller radius the report gives as `planning_radius_mm`. Walls
   along and round the part are exact; slanted ones keep at most
   `oblique_wall_stock_mm`. A pointed cutter's cone needs no such correction and
-  the drawing is used as it is.
+  the drawing is used as it is: it reaches less far round than along, so a
+  groove along the part is narrower than drawn, by `oblique_wall_stock_mm` at
+  the cutter's full width (0.188 mm for 3 mm of radius at 90 degrees on a 40 mm
+  bar) and by next to nothing at an engraving's.
 - **Walls.** A cutter over the axis leaves walls parallel to itself, not along
   radii. `ParallelWalls(held_at="surface")` (the default) holds the outline at
   `radius_mm`, `held_at="floor"` at the floor; the report's
@@ -3886,11 +3897,28 @@ whole turn; there is no seam.
   it is refused with the number.
 - **Floors.** Every place the cutter's centre passes over is at the drawn
   depth. A flat end leaves a flat beside walls that run along the axis.
-- `Wrap.target(x_mm)` is the solid a pocket or a trace leaves of a round bar,
-  as a closed mesh with its stated error, built from the drawing and the cutter
-  and not from the path: check the stock against it with
-  `DexelStockState.compare_solid`. A contour, a chamfer and a V-carve leave
-  what depends on the stock round them: check those against the part's model.
+- **`Wrap.target(x_mm, error_mm=0.02, after=())`** is the solid the work leaves
+  of a round bar between two ends, as a closed mesh with its stated error:
+  check the stock against it with `DexelStockState.compare_solid`. It is in the
+  setup's coordinates, the stock in the part's. `after=(slot, ...)` names the
+  wrapped works done before, for one target of them all: the pocket whose edge
+  is chamfered, say.
+  - A pocket and a trace with parallel walls come from the drawing and the
+    cutter, not from the path. The stated error adds up the chords of the
+    outline, what the shortened plane leaves on slanted walls, the corners
+    between walls and the floor's facets.
+  - A contour (its kerf, leads and tabs), a chamfer, a V-carve and radial walls
+    have no closed form: where the cutter goes depends on places the drawing
+    does not give. Those come from the plan and are first held to the drawing:
+    a plan that cuts into what the drawing keeps, or stays off an edge the
+    cutter fits against, by more than its tolerances is refused with the place
+    and the amount. The mesh is then proven, facet by facet, against every
+    place of the cutter: nothing of it is where a cutter reached by more than
+    three quarters of `error_mm`, and nothing is missing that no cutter came
+    near. The rest of `error_mm`, which the mesh states, is for chords. Of a
+    ridge sharper than the cutter's own point, or a fin thinner than the
+    error, the very crest may be missing.
+  - A smaller `error_mm` takes more facets, about in inverse proportion.
 - What the plan would run at rapid, or as proven air, through its own cuts is
   fed: a flat end leaves the floor of a level in facets.
 

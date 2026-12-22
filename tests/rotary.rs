@@ -7,11 +7,16 @@ use camlib::{
     motion::*,
     operation::OperationPlan,
     pocket::Operation,
+    regeneration,
     stock::*,
+    stream::*,
     tool::*,
 };
 use serde_json::{Value, json};
-use std::f64::consts::{PI, TAU};
+use std::{
+    f64::consts::{PI, TAU},
+    sync::atomic::AtomicBool,
+};
 
 fn tool(shape: CutterShape, diameter: f64) -> ToolAssembly {
     ToolAssembly {
@@ -403,6 +408,135 @@ fn roughing_cuts_the_stock_that_is_left() {
     low["stock_radius_mm"] = json!(15.);
     let e = plan(serde_json::from_value(low).unwrap(), &flat, Some(&stock)).unwrap_err();
     assert!(e.contains("stock_radius_mm"), "{e}");
+}
+
+/// One operation run on a whole box of stock in a setup of a shared job. The
+/// box is 24 across the setup's Y and 32 along its Z, whatever `frame` makes
+/// of that in the part: the stock is the part's.
+fn run_in(frame: &WorkFrame, box_mm: [Vec3; 2], operation: &Operation) -> (Vec<Motion>, Value, DexelStock) {
+    let never = AtomicBool::new(false);
+    let m: StreamManifest = serde_json::from_value(json!({
+        "version": 1, "run": { "id": "run", "revision": "1" },
+        "stock": { "version": 1, "units": "mm", "model": "tri_dexel", "min_mm": box_mm[0], "max_mm": box_mm[1],
+            "cell_size_mm": 1., "max_rays": 1_000_000, "max_intervals": 10_000_000 },
+        "tools": [tool(CutterShape::Flat, 6.)], "operations": [operation],
+        "initial_position_mm": [0., 0., 40.], "sweep": SweepOptions::default(),
+        "indexed": { "frame": frame, "view": { "version": 1, "units": "mm", "min_mm": [0., -12., -16.],
+            "max_mm": [18., 12., 16.], "cell_size_mm": 1., "max_cells": 1_000_000 } },
+    }))
+    .unwrap();
+    let mut producer = StreamProducer::new(m.clone()).unwrap();
+    let mut receiver = StreamReceiver::new(m.clone()).unwrap();
+    let (mut motions, mut report) = (vec![], Value::Null);
+    regeneration::run_uncached(&mut producer, &never, |bytes| {
+        match u16::from_le_bytes([bytes[10], bytes[11]]) {
+            11 => motions.push(receiver.accept(bytes, DEFAULT_FRAME_LIMIT)?),
+            7 => {
+                let control = decode_operation_control(&m, bytes, DEFAULT_FRAME_LIMIT)?;
+                if control["stage"] == "end" {
+                    report = control["report"].clone();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .unwrap();
+    (motions, report, producer.run_stock().dexel().unwrap().clone())
+}
+
+#[test]
+fn work_in_a_turned_setup_reads_the_stock_where_the_part_has_it() {
+    // The setup turned a quarter about the bar: its Z is the part's -Y and
+    // its Y the part's Z, so its point (x, y, z) is the part's (x, -z, y).
+    // The same box in the setup, 24 wide and 32 high, is 32 by 24 in the
+    // part. Read as if the setup were not turned it would lie on its side:
+    // 12 from the axis under the tool where it is 16.
+    let turned = WorkFrame {
+        origin_mm: [0.; 3],
+        x: [1., 0., 0.],
+        y: [0., 0., 1.],
+        z: [0., -1., 0.],
+    };
+    let boxes = [
+        (WorkFrame::identity(), [[0., -12., -16.], [18., 12., 16.]]),
+        (turned, [[0., -16., -12.], [18., 16., 12.]]),
+    ];
+    let axis = json!({ "point_mm": [0., 0., 0.], "direction": [1., 0., 0.], "zero": [0., 0., 1.] });
+    let cutting = json!({
+        "id": "r", "tool": "t", "feed_mm_min": 500., "plunge_mm_min": 100., "spindle_rpm": 6000.,
+        "work_offset": 1, "tool_number": 1, "length_register": 1, "coolant": "off", "clearance_z_mm": 5.,
+        "tolerance_mm": 1e-5,
+    });
+    let mut pocket = json!({
+        "kind": "pocket", "top_z_mm": 0., "floor_z_mm": -7., "stepdown_mm": 3.5, "stepover_mm": 3.,
+        "radial_allowance_mm": 0., "bottom_allowance_mm": 0.,
+        "region": { "version": 1, "units": "mm", "name": "p", "boundary_error_mm": 0., "components": [{
+            "outer": { "vertices": [[4., -5., 0.], [14., -5., 0.], [14., 5., 0.], [4., 5., 0.]] }, "holes": [],
+        }] },
+    });
+    for (key, value) in cutting.as_object().unwrap() {
+        pocket[key] = value.clone();
+    }
+    let wrapped: Operation = serde_json::from_value(json!({
+        "kind": "wrap", "id": "r", "tool": "t", "work": pocket, "axis": axis, "radius_mm": 20.,
+        "stock_radius_mm": 20., "tolerance_mm": 0.02,
+        "walls": { "kind": "parallel", "held_at": "surface" },
+    }))
+    .unwrap();
+    // From over the top round to the side: the first level, at 14, meets the
+    // box above, 16 high, and not at its side, 12 from the axis.
+    let roughed = operation(
+        "rotary_rough",
+        prism(&[[-7., 7.], [7., 7.], [7., -7.], [-7., -7.]], 18., 0.),
+        json!({
+            "rows": "along", "x_mm": [0., 18.], "turn_rad": [-1.2, 1.9], "stepover_mm": 3., "stepdown_mm": 6.,
+            "stock_radius_mm": 20., "allowance_mm": 0.3, "tolerance_mm": 0.05,
+        }),
+    );
+    for (what, op) in [("wrapped pocket", wrapped), ("rotary roughing", roughed)] {
+        let [(plain, first, left), (motions, second, right)] =
+            boxes.clone().map(|(frame, size)| run_in(&frame, size, &op));
+        assert_eq!(first["stock_read"], json!(true), "{what}");
+        assert_eq!(second["stock_read"], json!(true), "{what}");
+        assert!(plain.iter().filter(|m| m.kind == MoveKind::Cut).count() > 4);
+        // In the setup's own coordinates it is the same work, move by move.
+        assert_eq!(plain.len(), motions.len(), "{what}");
+        for (a, b) in plain.iter().zip(&motions) {
+            assert_eq!((a.kind, a.feed_mm_min), (b.kind, b.feed_mm_min), "{what} {}", a.id);
+            for (p, q) in [(a.curve.start(), b.curve.start()), (a.curve.end(), b.curve.end())] {
+                assert!((0..3).all(|i| (p[i] - q[i]).abs() < 1e-7), "{what} {}: {p:?} {q:?}", a.id);
+            }
+        }
+        // And it takes as much from the part, where the part is.
+        let (a, b) = (left.volume(), right.volume());
+        assert!(a.removed_lower_mm3 > 50., "{what}: {a:?}");
+        for (p, q) in [
+            (a.removed_lower_mm3, b.removed_lower_mm3),
+            (a.removed_upper_mm3, b.removed_upper_mm3),
+        ] {
+            assert!((p - q).abs() < 0.02 * q, "{what}: {p} {q}");
+        }
+        // The rays along the bar: what the first box has at (y, z) the
+        // second has at the part's (-z, y). Places well inside what is cut or
+        // left, where the two sweeps' own bounds decide nothing.
+        let along = |stock: &DexelStock, y: f64, z: f64| -> f64 {
+            let (spec, grid) = (stock.spec(), stock.grid());
+            let cell = |w: usize, at: f64| ((at - spec.min_mm[w]) / grid.step_mm[w]).floor() as usize;
+            stock.rays(0)[cell(2, z) * grid.cells[1] + cell(1, y)]
+                .possible
+                .as_slice()
+                .iter()
+                .map(|s| s[1] - s[0])
+                .sum()
+        };
+        for y in [-10.5, 0.5, 2.5, 10.5] {
+            for z in [-15.5, 0.5, 5.5, 14.5, 15.5] {
+                let (p, q) = (along(&left, y, z), along(&right, -z, y));
+                assert!((p - q).abs() < 0.1, "{what} at {y} {z}: {p} {q}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -778,8 +778,12 @@ fn uncached<C: CancelSignal>(
             }
         })?;
         if let Some(solid) = producer.solid_stock() {
-            // This run's stock is in the operations' own coordinates.
-            plan.read_solid(solid, &crate::motion::WorkFrame::identity(), cancel)?;
+            // The stock is the part's: a setup of a job that shares it is
+            // placed there (`crate::indexed`), any other run's coordinates
+            // are the stock's own.
+            let own = crate::motion::WorkFrame::identity();
+            let frame = manifest.indexed.as_ref().map_or(&own, |setup| &setup.frame);
+            plan.read_solid(solid, frame, cancel)?;
         }
         meter.report(plan.progress())?;
         send(&encode_operation_control(

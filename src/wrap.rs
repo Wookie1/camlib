@@ -55,9 +55,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
+mod centres;
+mod envelope;
 mod radial;
 mod target;
-pub use target::target;
+pub use target::{target, target_after};
 
 /// The work, in the unwrapped plane (z = 0 on the wrap radius).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -393,6 +395,22 @@ fn scaled_region(r: &PlanarRegion, scale: f64, chord: f64) -> PlanarRegion {
 pub fn wall_deviation(radius: f64, held: f64, at: f64) -> f64 {
     at * metallic::sin(metallic::asin(radius / at) - metallic::asin(radius / held))
 }
+/// How much less far round than its half width `width` at radius `r` a cone of
+/// slope `slope` (radius per height) on centre there cuts: up to the angle
+/// `a` with `width = r (sin a + slope (1 - cos a))`, so by `width - r a`.
+pub fn cone_shortfall(width: f64, r: f64, slope: f64) -> f64 {
+    let (mut low, mut high) = (0., width / r);
+    for _ in 0..60 {
+        let a = (low + high) / 2.;
+        let (sin, cos) = metallic::sincos(a);
+        if r * (sin + slope * (1. - cos)) < width {
+            low = a;
+        } else {
+            high = a;
+        }
+    }
+    width - r * low
+}
 /// (7.2): the radius the plane's y is planned at, so that a cutter of radius
 /// `radius`, on centre at `r`, cuts nothing outside the planner's disc; and
 /// the most it leaves on a wall that runs neither along the axis nor round.
@@ -421,7 +439,9 @@ pub struct WrapReport {
     /// Radial walls: the most the pass is off the drawn wall.
     pub wall_deviation_mm: Option<f64>,
     /// The most material left on walls that run neither along the axis nor
-    /// round it, beyond the work's own allowances.
+    /// round it, beyond the work's own allowances. Under a pointed cutter,
+    /// which is planned as drawn: beside all but the walls that run round the
+    /// part, most beside those along the axis, at its full width.
     pub oblique_wall_stock_mm: f64,
     pub path_error_mm: f64,
     /// The least and greatest angle of the drawing (rad).
@@ -569,31 +589,7 @@ impl WrapPlan {
         }
         let (plane, slant, held) = Self::plane(&op, cutter)?;
         let slack = Self::share(&op);
-        let extent = {
-            let mut e = [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ];
-            for s in op.work.strokes().map_err(|e| format!("wrap {id}: {e}"))? {
-                let b = s
-                    .curve(0.)
-                    .prepare(0.01)
-                    .map_err(|e| format!("wrap {id}: {e}"))?
-                    .bounds();
-                e = [
-                    e[0].min(b.min[0]),
-                    e[1].min(b.min[1]),
-                    e[2].max(b.max[0]),
-                    e[3].max(b.max[1]),
-                ];
-            }
-            if !e.iter().all(|v| v.is_finite()) {
-                return refuse(&id, "the work has no drawing".into());
-            }
-            e
-        };
+        let extent = centres::extent(&op)?;
         let scale = plane / op.radius_mm;
         let flat = op.work.scaled(scale, slack, slack)?;
         let axis = op.axis.prepare().map_err(|e| format!("wrap {id}: {e}"))?;
@@ -685,7 +681,8 @@ impl WrapPlan {
         } = cutter.definition().shape
             && metallic::asin((radius / held).min(1.)) <= metallic::tan(included_angle_rad / 2.)
         {
-            return Ok((surface, 0., held));
+            let slope = metallic::tan(included_angle_rad / 2.);
+            return Ok((surface, cone_shortfall(radius, held, slope), held));
         }
         if radius >= held {
             return refuse(

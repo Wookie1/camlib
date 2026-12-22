@@ -148,17 +148,28 @@ class Wrap:
             result["stock_x_mm"] = [float(v) for v in self.stock_x_mm]
         return result
 
-    def target(self, x_mm, error_mm=0.02):
-        """The solid the work leaves of a round bar between ``x_mm`` (its two ends along the axis), as a
-        ``SurfaceMesh`` in the setup's coordinates with its stated error: parallel walls and the floor as this cutter
-        makes them on centre. For a pocket or a trace; built from the drawing and the cutter, not from the path, so
-        the stock may be checked against it (``DexelStockState.compare_solid``)."""
-        tool = self.tool
-        if isinstance(tool, str):
+    def _with_tool(self):
+        if isinstance(self.tool, str):
             raise ValueError("a target needs the work's tool itself, not only its id")
+        return json.dumps(self.to_dict()), json.dumps(self.tool.to_dict())
+
+    def target(self, x_mm, error_mm=0.02, after=()):
+        """The solid the work leaves of a round bar between ``x_mm`` (its two ends along the axis), as a
+        ``SurfaceMesh`` in the setup's coordinates with its stated error: walls and floors as this cutter makes them.
+        ``after``: the ``Wrap`` works done to the bar before this one, round the same axis (the pocket whose edge this
+        chamfers).
+
+        A pocket and a trace are built from the drawing and the cutter, not from the path. What a contour, a chamfer or
+        a V-carve leaves, and radial walls, depend on places the drawing does not give (leads, tabs, the carve's own
+        depths): those are taken from the plan, held to the drawing both ways, and the mesh is proven against every one
+        of them. So the stock may be checked against it (``DexelStockState.compare_solid``, in the part's
+        coordinates)."""
         mesh = json.loads(
             native.wrap_target(
-                json.dumps(self.to_dict()), json.dumps(tool.to_dict()), [float(v) for v in x_mm], float(error_mm)
+                *self._with_tool(),
+                [float(v) for v in x_mm],
+                float(error_mm),
+                [work._with_tool() for work in after],
             )
         )
         if "triangles" in mesh:

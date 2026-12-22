@@ -2547,23 +2547,41 @@ fn replay_controller_offset(
         .map_err(PyValueError::new_err)?;
     serde_json::to_string(&replay).map_err(|e| PyValueError::new_err(e.to_string()))
 }
-/// The solid a wrapped pocket or trace leaves of a round bar
-/// (`camlib::wrap::target`), as a surface mesh in JSON.
+/// The solid wrapped work leaves of a round bar, after the works of `before`
+/// (`camlib::wrap::target_after`), as a surface mesh in JSON. Each work is
+/// its operation and its tool, both as JSON.
 #[pyfunction]
+#[pyo3(signature = (operation_json, tool_json, x_mm, error_mm, before=None))]
 fn wrap_target(
+    py: Python<'_>,
     operation_json: &str,
     tool_json: &str,
     x_mm: [f64; 2],
     error_mm: f64,
+    before: Option<Vec<(String, String)>>,
 ) -> PyResult<String> {
     let fail = |e: serde_json::Error| PyValueError::new_err(e.to_string());
-    let operation: camlib::pocket::Operation =
-        serde_json::from_str(operation_json).map_err(fail)?;
-    let tool: camlib::tool::ToolAssembly = serde_json::from_str(tool_json).map_err(fail)?;
-    let camlib::pocket::Operation::Wrap(operation) = operation else {
-        return Err(PyValueError::new_err("a wrap target needs a Wrap"));
+    type Work = (camlib::wrap::WrapOperation, camlib::tool::ToolAssembly);
+    let work = |operation: &str, tool: &str| -> PyResult<Work> {
+        let operation: camlib::pocket::Operation =
+            serde_json::from_str(operation).map_err(fail)?;
+        let tool: camlib::tool::ToolAssembly = serde_json::from_str(tool).map_err(fail)?;
+        match operation {
+            camlib::pocket::Operation::Wrap(operation) => Ok((operation, tool)),
+            _ => Err(PyValueError::new_err("a wrap target needs a Wrap")),
+        }
     };
-    let mesh = camlib::wrap::target(&operation, &tool, x_mm, error_mm, &AtomicBool::new(false))
+    let (operation, tool) = work(operation_json, tool_json)?;
+    let before = before
+        .unwrap_or_default()
+        .iter()
+        .map(|(operation, tool)| work(operation, tool))
+        .collect::<PyResult<Vec<_>>>()?;
+    let mesh = py
+        .detach(|| {
+            let never = AtomicBool::new(false);
+            camlib::wrap::target_after(&operation, &tool, &before, x_mm, error_mm, &never)
+        })
         .map_err(PyValueError::new_err)?;
     serde_json::to_string(&mesh).map_err(fail)
 }
