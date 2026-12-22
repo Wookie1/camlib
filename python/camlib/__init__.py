@@ -185,6 +185,7 @@ _EXPORTS = {
         ("Machine", "ToolSetting", "LoweringOptions", "GCodeDialect", "GCodePost", "NativeGCodeDecoder", "post_events"),
         "post",
     ),
+    **dict.fromkeys(("RotaryWords", "RotarySetup", "post_setups"), "post"),
     **dict.fromkeys(
         ("StreamChecks", "StockContactOptions", "Scene", "Prism", "MaterialCheck", "MachineLimits", "SolidCheck"),
         "verification",

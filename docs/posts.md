@@ -630,6 +630,125 @@ controller's moves, and each is checked against the planned motion it covers.
 Pass it with `job.post(..., post=MyShopPost)`. See
 [`examples/python_post.py`](../examples/python_post.py).
 
+## Machines with rotary axes
+
+A machine with one or two rotary axes, in the table or the head, is declared
+with `Machine(kinematics=camlib.Kinematics(...))` and a dialect that says how
+its control reads rotary words, `GCodeDialect(rotary_words=RotaryWords(...))`.
+The example posts build both from the control's settings
+(`<control>.rotary_words(...)`, `<control>.define_machine(...)`). What each
+control's words mean is quoted from its manual in
+[Multi-axis controllers](multi-axis-controllers.md); the mathematics is in
+[Multi-axis machining](multi-axis.md).
+
+`post_setups` writes one program from several setups of a part:
+
+```python
+from camlib import Kinematics, RotaryJoint
+from camlib.motion import WorkFrame
+from camlib.post import RotarySetup
+from linuxcnc_rotary_post import define_machine, post_linuxcnc, rotary_words
+
+trunnion = Kinematics(
+    (
+        # Which way a positive word turns the part, and a point on the axis (machine mm).
+        RotaryJoint("A", "work", (-1, 0, 0), (0, 10, -50), 3000, travel_deg=(-30, 120)),
+        RotaryJoint("C", "work", (0, 0, -1), (5, 0, 0), 6000, wraps=True),
+    ),
+    part_to_machine=WorkFrame((15, 20, -10)),
+)
+words = rotary_words(decimals=3, axis_tolerance_deg=0.01, wrapped=(False, True), inverse_time_decimals=4)
+machine = define_machine("My trunnion mill", tool_settings, trunnion, words, **declared)
+
+done = post_linuxcnc(
+    [
+        (top, RotarySetup(start_rotary_deg=(0, 0), index_position_mm=(0, 0, 200))),
+        (front, RotarySetup(index_position_mm=(0, 0, 200))),
+    ],
+    machine,
+)
+done.text    # the program
+done.setups  # each setup's decoded moves, in its own coordinates, and its joint blocks
+done.report  # the largest tip and axis errors, the time, the premises it relies on
+```
+
+Each `Program` keeps its own coordinates, and `Program.frame` places them in
+the part with its Z along the tool. `Job.post_program` does the same for a
+job's setups and runs the program, as read back, on their shared stock.
+
+**Where the work offset is.** The stored work offset (`G54`) is the place of
+the part's origin on the machine with every rotary axis at 0, its axes along
+the machine's: `Kinematics.part_to_machine`. The program never changes it, and
+the rotary axes' own offsets are 0. `ToolSetting.position_after_mm` is what the
+control shows after the tool change, in those coordinates.
+
+**Turning the machine.** Before the rotary axes move, the spindle goes to
+`RotarySetup.index_position_mm`, machine X, Y and Z in `G53` words, Z first; a
+setup that has to turn and names no such place is refused. It must be clear of
+the part, the fixture and the machine for the whole turn: `Job(stock=...)`
+proves that against the stock (see [Operations](operations.md#several-setups-on-one-stock)). With
+`rotary_deg` left out the post takes the first angles that point the tool along
+the setup's Z. Brakes (`RotaryJoint.clamp_codes`) are released for the turn and
+engaged for a setup that holds its angles.
+
+**The modes** (`RotarySetup.mode`):
+
+| Mode | What the words are | Use |
+| --- | --- | --- |
+| `joints` | the machine's own X, Y, Z and the rotary angles, worked out from the declared axis centres. When the part is moved on the table the program is posted again | every control |
+| `plane` | the setup's own coordinates on a tilted plane the control knows (`G68.2`, `CYCLE800`, `G268`), or the work offset carried round with the table (`G254`); arcs and drilling cycles stay whole | a tilted setup |
+| `tool_centre_point` | the tip on the part, with the angles; the control moves X, Y and Z to keep it there (`G43.4`, `TRAORI`, `G234`, switched kinematics) | a tool that turns while it cuts |
+| `cylindrical` | the wall of a cylinder unrolled (`G7.1`, `TRACYL`, `G107`) | wrapped work on one table |
+| `polar` | a face, with the turning axis as its second direction (`G12.1`, `TRANSMIT`) | milling on a lathe face |
+
+Left out, a setup is posted in `plane` where the dialect has it (in
+`tool_centre_point` when its tool turns while it cuts), else in `joints`.
+
+**Tool length.** `G43` acts along machine Z, which is right only while the
+spindle is upright. With a tilted head the plane and tool centre point modes
+apply the length along the tool. A head machine without either may carry the
+length in the program's own coordinates (`RotaryWords(length_in_program=True)`):
+that program fits only the declared gauge lengths, and `report["premises"]`
+says so.
+
+**A tool that turns while it cuts** is lowered to straight blocks by
+`native.lower_pose_motions`, by the law the control follows between two block
+ends, so that tip and axis stay within `Machine.tolerance_mm` and
+`RotaryWords.axis_tolerance_deg` over the whole block, and every joint within
+its rate. Blocks that turn an axis are timed with `G93` where the control has
+it, and otherwise by the control's own rule for `F`.
+
+**What is checked.** The decoder has the program's text and the declared
+machine alone. It keeps the control's modes, reads each rotary word by the
+control's rule (as it stands, within a turn by the sign, by the shorter way, or
+by `ACP`/`ACN`), and gets the tip and the axis from `Kinematics.pose`, which
+runs joints forward and never solves for them. Every block's tip, axis, travel,
+axis rates and time are compared with the plan over the whole block, the
+rounding of the words included. A rotary word that would wind the table a turn
+too far, a cancel left out, a plane still active at `M30` and a wrong `G93` time
+are each refused. As in three axes this proves the program against the declared
+machine, not the declaration: axis directions, centres and settings have to be
+those of the machine that runs it.
+
+A program for a turning tool is not run in LinuxCNC's own interpreter
+([below](#checked-in-linuxcncs-own-interpreter)), and `schedule_post_feeds` is
+for three axes.
+
+**In Rust** the Haas NGC and Carvera posts, and the default post, write setups
+held at an angle by a table in the `joints` mode from the same JSON
+(`kinematics`, `rotary_setup`, `rotary_clamp_codes`, `dialect.rotary_words`).
+Heads and the other modes are the Python posts'.
+
+### Writing a post for another control
+
+`camlib.multiaxis_post.RotaryPost` and `RotaryDecoder` are mixed into a
+three-axis post and its decoder (`class MyPost(RotaryPost, MyThreeAxisPost)`).
+The post's hooks write words: `enter_mode` and `leave_mode` (a mode's start and
+end), `on_turn`, `on_machine_move`, `on_straight`, `on_feed_mode`, `on_law`,
+`tip_words`. The decoder's `mode_block` reads the mode words back, from the
+manual and not from the post. `RotaryGCodePost` and `RotaryGCodeDecoder` are
+the pair for a control with explicit positions only.
+
 ## Controller examples
 
 These are ordinary Python files in [`examples/`](../examples). Each targets one
@@ -648,6 +767,11 @@ them against your machine before use:
 | `siemens808d_post.py` | SINUMERIK 808D native | [setup notes](siemens808d-post.md); CYCLE84 rigid tapping in both hands with the declared spindle premises |
 | `siemens808d_iso_post.py` | SINUMERIK 808D ISO mode | [setup notes](siemens808d-iso-post.md); G84/G74 rigid tapping with the declared GUD settings |
 | `centroid_post.py` | Centroid CNC12 mill (Acorn, Oak, ...) | [setup notes](centroid-post.md) |
+| `fanuc_30i_rotary_post.py` | FANUC 30i/31i/32i-B, 0i-F, rotary axes | [setup notes](fanuc-rotary-post.md); explicit positions, `G68.2`+`G53.1`, `G43.4`, `G7.1`, `G12.1` |
+| `siemens840d_rotary_post.py` | SINUMERIK 840D sl, 828D, ONE, rotary axes | [setup notes](siemens-rotary-post.md); explicit positions, `CYCLE800`, `TRAORI`, `TRACYL`, `TRANSMIT` |
+| `haas_rotary_post.py` | Haas NGC, rotary axes | [setup notes](haas-rotary-post.md); explicit positions, `G254`, `G268`, `G234`, `G107` |
+| `linuxcnc_rotary_post.py` | LinuxCNC 2.9, rotary axes | [setup notes](linuxcnc-rotary-post.md); explicit positions, tool centre point through switchable kinematics |
+| `centroid_rotary_post.py` | Centroid CNC12 mill, rotary axes | [setup notes](centroid-rotary-post.md); explicit positions, `G43.4` |
 | `qtplasmac_post.py` | LinuxCNC 2.9 QtPlasmaC (plasma) | [setup notes](qtplasmac-post.md) |
 | `centroid_plasma_post.py` | Centroid CNC12 plasma (Acorn THC) | [setup notes](centroid-plasma-post.md) |
 | `wincnc_plasma_post.py` | WinCNC 3.x plasma (WinCNC THC) | [setup notes](wincnc-plasma-post.md) |
@@ -786,7 +910,8 @@ The machine and its dialect cross as JSON: `Machine.to_dict()`, the same form
 a posted run records as its `definition["machine"]`, with the #116
 `crash_model` inside. Every field is required, except the optional settings
 `to_dict()` leaves out when unset (`max_normal_accel_mm_s2`,
-`max_axis_feed_mm_min`, `motion_policy`, `schedule_post_feeds`, `crash_model`, `controller`).
+`max_axis_feed_mm_min`, `motion_policy`, `schedule_post_feeds`, `crash_model`, `controller`, and
+`kinematics`, `rotary_setup`, `rotary_clamp_codes` of a [machine with rotary axes](#machines-with-rotary-axes)).
 A JSON machine is checked with the Python rules and messages.
 
 | Entry point | What it does |

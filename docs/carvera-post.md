@@ -74,7 +74,25 @@ and Makera's [Carvera.cps](https://github.com/MakeraInc/CarveraProfiles/blob/mai
   explicitly. G4 P is seconds; the firmware docs state no maximum dwell, so
   `dwell_max_s` is unset by default and G4 dwells are refused by name unless
   declared on `define_machine`. No M0/M1, compensation, probing, tapping, beam,
-  vacuum, rotary axes or undocumented path-control words are declared.
+  vacuum or undocumented path-control words are declared.
+
+## Setups at an angle (A axis)
+
+With `kinematics` in the machine JSON (one table joint, `A`) the Rust post
+turns the table once, `G53 G0 Z`, `G53 G0 X Y`, `G0 A`, and writes the setup in
+the stored work offset's coordinates; see
+[Machines with rotary axes](posts.md#machines-with-rotary-axes). The Community
+firmware's
+[Robot.cpp](https://github.com/Carvera-Community/Carvera_Community_Firmware/blob/master/src/modules/robot/Robot.cpp)
+(`process_move`) takes the A word in G90 as an absolute angle on an endless
+scale, not folded into a turn: `target[A_AXIS]` is the word plus the A values of
+the work offset, less G92, plus the tool offset. Declare
+`rotary_words.reading = "linear"`. The setup premise `unmodified_coordinates`
+then also says those A values are 0. Which way a positive A turns the part is
+the machine's: state it in the joint's `axis`. `G53` is read there as machine
+coordinates without the work or tool offset, so `index_position_mm` is the
+linear axes' own position. The retract at machine Z-3 before `M6` and `M30` is
+as below. Turning A while cutting is not posted.
 
 ## Setup premises and retract contract
 

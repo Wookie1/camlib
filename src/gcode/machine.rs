@@ -5,8 +5,8 @@
 //! JSON machine states everything the Python one does; only the optional
 //! settings a posted definition leaves out when unset may be left out
 //! (`max_normal_accel_mm_s2`, `max_axis_feed_mm_min`, `motion_policy`,
-//! `schedule_post_feeds`, `crash_model`). The checks are those of the Python
-//! dataclasses, with the same messages.
+//! `schedule_post_feeds`, `crash_model`, `kinematics`). The checks are those
+//! of the Python dataclasses, with the same messages.
 use crate::motion::{Capabilities, Plane, Vec3, WorkFrame};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -123,6 +123,10 @@ pub struct Dialect {
     #[serde(deserialize_with = "present")]
     pub probe_fast_feed_mm_min: Option<f64>,
     pub probe_switching: bool,
+    /// How the control reads the words of the machine's rotary axes. Left out
+    /// when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_words: Option<super::rotary::RotaryWords>,
 }
 
 /// One entry of the machine tool table (`camlib.post.ToolSetting`).
@@ -230,6 +234,19 @@ pub struct Machine {
     /// at `decimals`, as every word. Left out when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_lead_decimals: Option<u32>,
+    /// The rotary axes, with the part placed at `part_to_machine`: the stored
+    /// work offset is at the part's origin there. `frame` and
+    /// `work_to_machine` are then not read. Left out when unset, as are the
+    /// two below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinematics: Option<crate::kinematics::Kinematics>,
+    /// How the setup being posted uses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_setup: Option<super::rotary::RotarySetup>,
+    /// The M codes that engage and release each rotary axis's brake, by its
+    /// word.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rotary_clamp_codes: std::collections::BTreeMap<String, [String; 2]>,
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -820,6 +837,7 @@ impl Machine {
                     .into(),
             );
         }
+        super::rotary::validate(self)?;
         if let Some(controller) = &self.controller {
             controller.validate(self)?;
         }
