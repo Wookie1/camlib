@@ -250,7 +250,9 @@ can say clear, violation or uncertain honestly.
   removes the cutting part's sweep conservatively per ray (outer interval
   from certain, inner from possible) and refuses a move whose neck, shank or
   holder may meet possible material unless one grid proves that sweep
-  empty. A tool along no stock axis, or one whose axis turns, takes the
+  empty. In a straight feed down the tool's own axis a part thinner than the
+  cutter follows it into the bore the move itself makes, so only the place it
+  starts from has to be shown empty (`Profile::following`). A tool along no stock axis, or one whose axis turns, takes the
   general kernel (`src/dexel/pose.rs`; `docs/multi-axis.md`, section 5): each
   piece of the move is a convex body on a chord, met by each ray in closed
   form, grown and shrunk by what the piece leaves out; a piece is halved for

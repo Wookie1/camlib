@@ -308,6 +308,37 @@ impl<'a> Profile<'a> {
             reach,
         })
     }
+    /// For a straight feed down the tool's own axis: the parts that follow
+    /// the cutting part down the bore it makes, and those that do not.
+    ///
+    /// The cutting part reaches past the radius `r` over one interval of
+    /// heights, up to some `top` above the tip. As it comes down from tip
+    /// height `a` to `b` that interval sweeps everything within `r` of the
+    /// axis from `b` + its foot to `a + top`. A part of radius `r` stands
+    /// above `top` all the way, so it only meets what this very move has just
+    /// emptied, but for what is above `a + top`: the place it stands in as
+    /// the move begins, from `top` up. So the first list is what has to be
+    /// clear with the tip at the start, and the second over the whole move.
+    ///
+    /// `aside`: how much wider than a part the bore has to be, for the errors
+    /// of the path. None: no part is that much thinner than the cutter.
+    pub(super) fn following(&self, aside: f64) -> Option<[Vec<Piece>; 2]> {
+        if self.tool.cutter().indexable().is_some() {
+            return None;
+        }
+        let (mut at_start, mut beside) = (vec![], vec![]);
+        for p in &self.pieces {
+            let r = p.r[0].max(p.r[1]);
+            match self.covered(r + aside) {
+                Some([_, top]) => at_start.push(Piece {
+                    h: [top, p.h[1]],
+                    r: [r; 2],
+                }),
+                None => beside.push(*p),
+            }
+        }
+        (!at_start.is_empty()).then_some([at_start, beside])
+    }
     /// Heights of the cutting part whose radius reaches `rho`.
     fn covered(&self, rho: f64) -> Option<[f64; 2]> {
         self.tool.cutter().heights_at_radius(rho.max(0.))
@@ -872,8 +903,39 @@ impl DexelStock {
         })
     }
 
+    /// Whether a straight feed down the tool's own axis takes its neck only
+    /// into the bore it cuts itself (`Profile::following`), and the rays show
+    /// the rest of the assembly clear: a boring bar in a hole that the cells
+    /// of the stock are too coarse to show it clear in.
+    fn follows_its_cut(
+        kernel: &mut Kernel,
+        profile: &Profile,
+        chords: &[Chord],
+        motion: &Motion,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let (Curve::Line { .. }, Some(first), Some(last)) =
+            (&motion.curve, chords.first(), chords.last())
+        else {
+            return Ok(false);
+        };
+        let (a, b) = (first.a, last.b);
+        if b[2] >= a[2] {
+            return Ok(false);
+        }
+        let error = chords.iter().map(|c| c.e).fold(kernel.guard, f64::max);
+        let aside = metallic::hypot(b[0] - a[0], b[1] - a[1]) + 2. * error;
+        let Some([at_start, beside]) = profile.following(aside) else {
+            return Ok(false);
+        };
+        let start = [Chord { a, b: a, e: error }];
+        Ok(Self::grid_clear(kernel, &at_start, &start, cancel)?
+            && (beside.is_empty() || Self::grid_clear(kernel, &beside, chords, cancel)?))
+    }
+
     /// The neck, shank and holder must not meet possible material: proven
-    /// when one grid shows their sweep empty, or by the height view's native
+    /// when one grid shows their sweep empty, by the move's own bore
+    /// (`follows_its_cut`), or by the height view's native
     /// proof that the same path was cleared before (off +Z, the setup's).
     #[allow(clippy::too_many_arguments)]
     fn prove_clearance(
@@ -887,7 +949,8 @@ impl DexelStock {
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         let before = kernel.visits;
-        let clear = Self::grid_clear(kernel, &profile.pieces, chords, cancel)?;
+        let clear = Self::grid_clear(kernel, &profile.pieces, chords, cancel)?
+            || Self::follows_its_cut(kernel, profile, chords, motion, cancel)?;
         stats.clearance_rays = kernel.visits - before;
         if clear {
             return Ok(());

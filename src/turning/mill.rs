@@ -54,7 +54,7 @@ use crate::{
     },
     operation::OperationPlan,
     pocket::Operation,
-    stock::{CancelSignal, Stock, StockSpec, SweepOptions},
+    stock::{CancelSignal, HeightBounds, Stock, StockSpec, SweepOptions},
     surface::SurfaceMesh,
     tool::ToolAssembly,
 };
@@ -1581,7 +1581,44 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             Lay::Radial => self.check.held_frame(Station::Radial),
             Lay::Face { angle, .. } => check::turned_frame(angle),
         };
-        solid.setup_view(&spec, &frame, self.cancel)
+        // The rays bound the stock by their cells, whose corners stand out
+        // of a round bar by up to a cell's diagonal where C is not at a
+        // quarter turn. All of it is inside the turned body too, so each
+        // column ends at the lower of the two, and the box at the body's top.
+        let tall = StockSpec {
+            max_mm: [
+                max_mm[0],
+                max_mm[1],
+                metallic::hypot(high[0], high[1]).max(max_mm[2]) + step[0],
+            ],
+            ..spec.clone()
+        };
+        let seen = solid.setup_view(&tall, &frame, self.cancel)?;
+        let [nx, _] = seen.dimensions();
+        let widths = seen.cell_widths_mm();
+        let cells = seen
+            .cells()
+            .iter()
+            .enumerate()
+            .map(|(index, h)| {
+                let cell = |k: usize, i: usize| {
+                    let at = min_mm[k] + i as f64 * widths[k];
+                    [at, at + widths[k]]
+                };
+                let top = match seat.lay {
+                    Lay::Face { .. } => front,
+                    Lay::Radial | Lay::Round(_) => {
+                        body_top(&tops, cell(0, index % nx), cell(1, index / nx))
+                    }
+                };
+                let upper_mm = h.upper_mm.min(top).clamp(min_mm[2], max_mm[2]);
+                HeightBounds {
+                    lower_mm: h.lower_mm.min(upper_mm),
+                    upper_mm,
+                }
+            })
+            .collect();
+        Stock::from_initial_cells(spec, cells)
     }
 
     /// Plans one of the engine's planar operations here and lowers its moves,
@@ -2283,6 +2320,22 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
     }
 }
 
+/// The highest a body of revolution stands over a cell of a plan on the
+/// diameter: `across` the spindle's centre line and `along` the spindle.
+/// `tops` are its [z0, z1, radius] (`TurnStock::outer_top`). A circle of
+/// radius r is sqrt(r^2 - d^2) high at the distance d from its middle.
+fn body_top(tops: &[[f64; 3]], across: [f64; 2], along: [f64; 2]) -> f64 {
+    let near = if across[0] <= 0. && across[1] >= 0. {
+        0.
+    } else {
+        across[0].abs().min(across[1].abs())
+    };
+    tops.iter()
+        .filter(|t| t[2] >= near && t[0] < along[1] + SAME && t[1] > along[0] - SAME)
+        // One place up: the root of a square may round below its side.
+        .map(|t| ((t[2] - near) * (t[2] + near)).sqrt().next_up())
+        .fold(f64::NEG_INFINITY, f64::max)
+}
 /// The operation as fine boring, when it is that.
 fn fine_bored(op: &MillTurnOperation) -> Option<&ReamingOperation> {
     match op {

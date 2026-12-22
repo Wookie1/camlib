@@ -3128,7 +3128,8 @@ impl StreamReceiver {
     }
     /// [`Self::preview_dexel`] of the next committed move. A lathe tool's cut
     /// in a mill-turn run is no milling sweep: what its frame took away is
-    /// shown gone as far as the insert has come.
+    /// shown gone as far as the insert has come. A move of such a run that
+    /// took nothing shows the stock as it is.
     pub fn preview_chunk(
         &self,
         next: &DexelMotionChunk,
@@ -3138,7 +3139,7 @@ impl StreamReceiver {
         let Some(job) = self
             .manifest
             .mill_turn()
-            .filter(|job| job.turns_with(&next.motion.tool))
+            .filter(|job| next.changes.is_empty() || job.turns_with(&next.motion.tool))
         else {
             return self.preview_dexel(&next.motion, fraction, cancel);
         };
