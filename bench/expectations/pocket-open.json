@@ -3,9 +3,9 @@
   "operations": {
     "open": {
       "air_cut_mm": 157.33,
-      "cut_mm": 1149.321,
-      "cycle_seconds_exact_stop": 132.128,
-      "cycle_seconds_tangent": 132.128,
+      "cut_mm": 1149.322,
+      "cycle_seconds_exact_stop": 132.129,
+      "cycle_seconds_tangent": 132.129,
       "link_mm": 23.332,
       "moves": 42,
       "plunges": 4,
@@ -15,8 +15,8 @@
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 132.128,
-    "cycle_seconds_tangent": 132.128,
+    "cycle_seconds_exact_stop": 132.129,
+    "cycle_seconds_tangent": 132.129,
     "material": null,
     "moves": 42,
     "post_error": null,

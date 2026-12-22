@@ -15,7 +15,7 @@
     },
     "rough": {
       "air_cut_mm": 12.0,
-      "cut_mm": 891.254,
+      "cut_mm": 891.256,
       "cycle_seconds_exact_stop": 107.276,
       "cycle_seconds_tangent": 107.276,
       "link_mm": 47.272,

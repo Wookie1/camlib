@@ -3,20 +3,20 @@
   "operations": {
     "clear-pocket": {
       "air_cut_mm": 990.808,
-      "cut_mm": 71212.346,
-      "cycle_seconds_exact_stop": 7614.083,
-      "cycle_seconds_tangent": 7613.763,
+      "cut_mm": 71212.513,
+      "cycle_seconds_exact_stop": 7614.099,
+      "cycle_seconds_tangent": 7613.779,
       "link_mm": 1596.001,
       "moves": 8128,
       "plunges": 128,
-      "rapid_mm": 4040.308,
+      "rapid_mm": 4040.311,
       "removed_mm3": 8698.869,
       "retracts": 256
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 7614.083,
-    "cycle_seconds_tangent": 7613.763,
+    "cycle_seconds_exact_stop": 7614.099,
+    "cycle_seconds_tangent": 7613.779,
     "material": {
       "leftover_mm3": [
         3.84,
