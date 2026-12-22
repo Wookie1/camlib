@@ -7,12 +7,14 @@
 //! the material: a cut lowers outer bounds or raises inner bounds.
 //!
 //! A tool nose (a circle of radius `rn` about the nose center) moving along a
-//! line sweeps a capsule in the (r, z) half-plane. For an outside tool all
-//! material at a radius above the capsule's lower boundary within its z span
-//! is removed by the insert or would hit the insert or holder, which the
-//! contact checks report separately. The capsule's lower boundary is a convex
-//! function of z, so its maximum over a bin is at the bin's ends and its
-//! minimum at its lowest point or an end: the bounds are updated exactly. An
+//! line sweeps a capsule in the (r, z) half-plane. The capsule's lower
+//! boundary is a convex function of z, so its maximum over a bin is at the
+//! bin's ends and its minimum at its lowest point or an end: the previews
+//! give both bounds exactly, as if all material above that boundary were
+//! gone. For an outside tool it is, wherever the insert's edge is or has
+//! been above the nose; where the edge leans back from the nose (a side
+//! angle past 90 degrees), the bar still hangs over the nose where a pass
+//! stopped, and the bin keeps its old bound (`TurnStock::hold_up`). An
 //! inside (boring) tool is the mirror image (radius negated).
 use crate::motion::{Curve, Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -86,7 +88,8 @@ pub struct TurnStock {
     generation: u64,
     /// Disjoint annuli cut by a face groove, including grooves open to the OD.
     rings: Vec<[f64; 4]>,
-    /// Partial-bin sweeps of the cutting face above the cell's lower OD, or
+    /// Partial-bin sweeps of the cutting face above the cell's lower OD (beside
+    /// the wall a move stopped at, and beside an overhang it left there), or
     /// within its bore's upper radius. These refine clearance inside the
     /// bin; its radius bounds already enclose the cut. Carried with the
     /// cells everywhere the stock goes (a move's recorded change, a
@@ -228,6 +231,99 @@ fn column(polygon: &[[f64; 2]], c: f64) -> Option<[f64; 2]> {
         out = Some(out.map_or([a, b], |o| [o[0].min(a), o[1].max(b)]));
     }
     out
+}
+
+/// Rounding of the swept regions' corners (mm): regions this close touch.
+const HAIR: f64 = 1e-9;
+
+/// Space the cutting face certainly swept on one step (`TurnStock::hold_up`).
+pub(crate) enum Swept {
+    /// A nose: the ends (r, z) of the line its centre moved along, and the
+    /// radius about it.
+    Nose([f64; 2], [f64; 2], f64),
+    /// A convex region of (z, r) points.
+    Region(Vec<[f64; 2]>),
+}
+
+impl Swept {
+    /// Its lowest and highest radius at z (None: it does not reach it).
+    fn column(&self, z: f64) -> Option<[f64; 2]> {
+        match self {
+            Swept::Nose(a, b, rn) => {
+                let low = capsule_min_r(*a, *b, *rn, z)?;
+                let high = -capsule_min_r([-a[0], a[1]], [-b[0], b[1]], *rn, z)?;
+                Some([low, high])
+            }
+            Swept::Region(points) => {
+                let (lo, hi) = points
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| {
+                        (l.min(p[0]), h.max(p[0]))
+                    });
+                (z >= lo - HAIR && z <= hi + HAIR)
+                    .then(|| column(points, z.clamp(lo, hi)))
+                    .flatten()
+            }
+        }
+    }
+}
+
+/// A straight piece of a path: its ends (r, z), and how far the path may be
+/// off it.
+type PathPiece = ([f64; 2], [f64; 2], f64);
+
+/// The straight pieces of a nose centre's path along `curve` (an XZ line or
+/// arc, x = radius), its points (r, z), each with how far the path may be
+/// off it: a chord of an arc strays by its sagitta, and `slack` is the
+/// caller's (`TurnStock::preview_within`).
+fn path_pieces(curve: &Curve, tolerance: f64, slack: f64) -> Result<Vec<PathPiece>, String> {
+    let rz = |p: Vec3| [p[0], p[2]];
+    match *curve {
+        Curve::Line { start, end } => Ok(vec![(rz(start), rz(end), slack)]),
+        Curve::Arc {
+            start,
+            center,
+            plane: Plane::Xz,
+            sweep_rad,
+            ..
+        } => {
+            // XZ arcs (G18): angles from +Z toward +X.
+            let c = rz(center);
+            let s = rz(start);
+            let radius = (s[0] - c[0]).hypot(s[1] - c[1]);
+            let a0 = (s[0] - c[0]).atan2(s[1] - c[1]);
+            // Chords within `tolerance` of the arc: a chord over the
+            // angle θ strays r(1 - cos(θ/2)) <= rθ²/8.
+            let n = ((sweep_rad.abs() * (radius / (8. * tolerance.max(1e-6))).sqrt()).ceil()
+                as usize)
+                // A multi-turn arc must not collapse to a chord whose
+                // cosine-based sagitta aliases one or more full circles.
+                .max((sweep_rad.abs() / std::f64::consts::PI).ceil() as usize)
+                .clamp(1, 4096);
+            let sag = radius * (1. - (sweep_rad.abs() / (2. * n as f64)).cos()) + slack;
+            let point = |k: usize| {
+                let a = a0 + sweep_rad * k as f64 / n as f64;
+                [c[0] + radius * a.sin(), c[1] + radius * a.cos()]
+            };
+            Ok((0..n).map(|k| (point(k), point(k + 1), sag)).collect())
+        }
+        _ => Err("turning moves are lines and arcs in the XZ plane".into()),
+    }
+}
+
+/// What a nose of radius `rn` certainly sweeps along `curve`: the pieces
+/// `TurnStock::preview_within` lowers a bin's bound by.
+pub(crate) fn swept_by_nose(
+    curve: &Curve,
+    rn: f64,
+    tolerance: f64,
+    slack: f64,
+) -> Result<Vec<Swept>, String> {
+    Ok(path_pieces(curve, tolerance, slack)?
+        .into_iter()
+        .filter(|(.., off)| *off <= rn)
+        .map(|(a, b, off)| Swept::Nose(a, b, rn - off))
+        .collect())
 }
 
 impl TurnStock {
@@ -705,11 +801,24 @@ impl TurnStock {
     /// corners are, and it is convex), in steps under its curved end: at
     /// most `STEPS` a bin, between corners of the region. Only those that
     /// open the bin's surface as it is known now (`surface`): material the
-    /// region did not reach still stands beyond it.
-    pub(crate) fn region_rings(&self, region: &[[f64; 2]], side: TurnSide) -> Vec<[f64; 4]> {
+    /// region did not reach still stands beyond it. The same in the bins
+    /// `held`, which keep their old bound though the region spans them
+    /// (`hold_up`): beside the overhang it left there, the bin is open.
+    pub(crate) fn opened_rings(
+        &self,
+        region: &[[f64; 2]],
+        side: TurnSide,
+        held: &[usize],
+    ) -> Vec<[f64; 4]> {
         const STEPS: usize = 8;
         // Kept a hair inside the region, whose corners are rounded values.
         const INSET: f64 = 1e-9;
+        // Where an edge comes through the bin's surface, a step begins: at
+        // a radius this far beyond it (so the step is through it for
+        // certain), at a z on this grid (so that the step is the same
+        // whatever else of the edge the region has).
+        const BEYOND: f64 = 1e-4;
+        const GRID: f64 = 1e6;
         if region.len() < 3 || !region.iter().flatten().all(|v| v.is_finite()) {
             return vec![];
         }
@@ -721,16 +830,18 @@ impl TurnStock {
         if hi <= self.spec.z_min_mm || lo >= self.spec.z_max_mm {
             return vec![];
         }
-        let mut ends = vec![self.bin_index(lo)];
-        if self.bin_index(hi) != ends[0] {
-            ends.push(self.bin_index(hi));
-        }
+        let ends = [self.bin_index(lo), self.bin_index(hi)];
+        let mut bins = ends.to_vec();
+        bins.extend(held.iter().filter(|i| (ends[0]..ends[1]).contains(*i)));
+        bins.sort_unstable();
+        bins.dedup();
         let mut rings = vec![];
-        for i in ends {
+        for i in bins {
             let [za, zb] = self.bin(i);
             let (p, q) = (za.max(lo + INSET), zb.min(hi - INSET));
-            // Spanned whole: the cell's bounds already hold it.
-            if q <= p || (p == za && q == zb) {
+            // Spanned whole, and no overhang left in it: the cell's bounds
+            // already hold it.
+            if q <= p || (p == za && q == zb && !held.contains(&i)) {
                 continue;
             }
             let cell = self.cells[i];
@@ -747,20 +858,42 @@ impl TurnStock {
             cuts.dedup();
             let last = cuts.len() - 1;
             let steps = last.min(STEPS);
-            for k in 0..steps {
-                let (s, t) = (cuts[k * last / steps], cuts[(k + 1) * last / steps]);
+            let mut picked: Vec<f64> = (0..=steps).map(|k| cuts[k * last / steps]).collect();
+            let level = match side {
+                TurnSide::Outer => cell.outer.upper_mm + BEYOND,
+                TurnSide::Inner => cell.inner.lower_mm - BEYOND,
+            };
+            for (k, a) in region.iter().enumerate() {
+                let b = region[(k + 1) % region.len()];
+                if (a[1] - level) * (b[1] - level) < 0. {
+                    let z = a[0] + (level - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                    let z = (z * GRID).round() / GRID;
+                    if z > p && z < q {
+                        picked.push(z);
+                    }
+                }
+            }
+            picked.sort_by(f64::total_cmp);
+            picked.dedup();
+            for w in picked.windows(2) {
+                let (s, t) = (w[0], w[1]);
                 let (Some(a), Some(b)) = (column(region, s), column(region, t)) else {
                     continue;
                 };
                 let (low, high) = (a[0].max(b[0]) + INSET, a[1].min(b[1]) - INSET);
+                // As far as the bin's own bound: beyond it nothing stands.
                 let (low, high) = match side {
                     TurnSide::Outer => (
                         low.max(cell.outer.lower_mm),
-                        high.min(self.spec.outer_radius_mm),
+                        high.min(cell.outer.upper_mm),
                     ),
                     // (From the axis itself, where the region reaches it.)
                     TurnSide::Inner => (
-                        if low <= INSET { 0. } else { low },
+                        if low <= INSET {
+                            0.
+                        } else {
+                            low.max(cell.inner.lower_mm)
+                        },
                         high.min(cell.inner.upper_mm),
                     ),
                 };
@@ -778,6 +911,76 @@ impl TurnStock {
             }
         }
         rings
+    }
+
+    /// Give back to each bin what a step's cutting face did not clear in it.
+    ///
+    /// The previews lower a bin's bound to the bottom of what the face
+    /// swept, as if everything above that were gone. It is, but for what an
+    /// edge past square leaves: a major edge at a 95 degree side angle leans
+    /// back from the nose, so where the nose spans a bin in front of it the
+    /// bar still hangs over the nose, against the wall the pass stopped at.
+    /// That overhang was missing from the stock, and whatever reached it
+    /// next was admitted.
+    ///
+    /// So a bin keeps its new bound only where the regions `swept` on this
+    /// step hold the bin's whole length, one on top of the other, from that
+    /// bound up to the old one (in a bore: down to it). Each region is
+    /// convex: it holds, over the whole bin, the radii it has at both of the
+    /// bin's ends. Every other bin gets its old bound (`before`) back, and
+    /// is returned: what was opened beside the overhang is recorded within
+    /// it (`opened_rings`).
+    pub(crate) fn hold_up(
+        &mut self,
+        before: &[TurnCell],
+        side: TurnSide,
+        swept: &[Swept],
+    ) -> Vec<usize> {
+        // Mirrored for a bore: the surface is then highest at the old bound
+        // on both sides.
+        let up = |c: &TurnCell| match side {
+            TurnSide::Outer => c.outer.upper_mm,
+            TurnSide::Inner => -c.inner.lower_mm,
+        };
+        let mut held = vec![];
+        for (i, was) in before.iter().enumerate().take(self.cells.len()) {
+            let (old, new) = (up(was), up(&self.cells[i]));
+            if new >= old {
+                continue;
+            }
+            let [za, zb] = self.bin(i);
+            let spans: Vec<[f64; 2]> = swept
+                .iter()
+                .filter_map(|region| {
+                    let (a, b) = (region.column(za)?, region.column(zb)?);
+                    let both = [a[0].max(b[0]), a[1].min(b[1])];
+                    Some(match side {
+                        TurnSide::Outer => both,
+                        TurnSide::Inner => [-both[1], -both[0]],
+                    })
+                })
+                .collect();
+            let mut at = new;
+            while at < old - HAIR {
+                let next = spans
+                    .iter()
+                    .filter(|s| s[0] <= at + HAIR && s[1] > at + HAIR)
+                    .map(|s| s[1])
+                    .fold(at, f64::max);
+                if next == at {
+                    break;
+                }
+                at = next;
+            }
+            if at < old - HAIR {
+                match side {
+                    TurnSide::Outer => self.cells[i].outer.upper_mm = was.outer.upper_mm,
+                    TurnSide::Inner => self.cells[i].inner.lower_mm = was.inner.lower_mm,
+                }
+                held.push(i);
+            }
+        }
+        held
     }
 
     /// The removed rings that meet bin `i`.
@@ -845,7 +1048,7 @@ impl TurnStock {
     /// where a bin holds none); inside, the radius the bore is certainly
     /// open to (`OPEN` where a bin holds no material). A bin's bound, opened
     /// within the bin where removed rings reach on from it (`line_rings`,
-    /// `region_rings`).
+    /// `opened_rings`).
     fn surface(&self, side: TurnSide) -> Vec<[f64; 3]> {
         let mut pieces = vec![];
         let n = self.cells.len();
@@ -1025,44 +1228,10 @@ impl TurnStock {
         if !(slack.is_finite() && slack >= 0.) {
             return Err("path slack must be finite and not negative".into());
         }
-        let rz = |p: Vec3| [p[0], p[2]];
-        // Segments with the swept radius used for each bound: a chord of an
-        // arc strays by its sagitta, so the solid (lower) bound uses the
-        // grown radius and the removal (upper) bound the shrunk one.
-        let mut segments: Vec<([f64; 2], [f64; 2], f64)> = vec![];
-        match *curve {
-            Curve::Line { start, end } => segments.push((rz(start), rz(end), slack)),
-            Curve::Arc {
-                start,
-                center,
-                plane: Plane::Xz,
-                sweep_rad,
-                ..
-            } => {
-                // XZ arcs (G18): angles from +Z toward +X.
-                let c = rz(center);
-                let s = rz(start);
-                let radius = (s[0] - c[0]).hypot(s[1] - c[1]);
-                let a0 = (s[0] - c[0]).atan2(s[1] - c[1]);
-                // Chords within `tolerance` of the arc: a chord over the
-                // angle θ strays r(1 - cos(θ/2)) <= rθ²/8.
-                let n = ((sweep_rad.abs() * (radius / (8. * tolerance.max(1e-6))).sqrt()).ceil()
-                    as usize)
-                    // A multi-turn arc must not collapse to a chord whose
-                    // cosine-based sagitta aliases one or more full circles.
-                    .max((sweep_rad.abs() / std::f64::consts::PI).ceil() as usize)
-                    .clamp(1, 4096);
-                let sag = radius * (1. - (sweep_rad.abs() / (2. * n as f64)).cos()) + slack;
-                let point = |k: usize| {
-                    let a = a0 + sweep_rad * k as f64 / n as f64;
-                    [c[0] + radius * a.sin(), c[1] + radius * a.cos()]
-                };
-                for k in 0..n {
-                    segments.push((point(k), point(k + 1), sag));
-                }
-            }
-            _ => return Err("turning moves are lines and arcs in the XZ plane".into()),
-        }
+        // Each with the swept radius used for each bound: the solid (lower)
+        // bound uses the radius grown by how far the path may be off the
+        // piece, the removal (upper) bound the shrunk one.
+        let segments = path_pieces(curve, tolerance, slack)?;
         let flip = |p: [f64; 2]| match side {
             TurnSide::Outer => p,
             TurnSide::Inner => [-p[0], p[1]],
@@ -1331,7 +1500,7 @@ mod tests {
             region.extend([[1., r - rn], [1., top]]);
             region
         };
-        let rings = s.region_rings(&swept(28.), TurnSide::Outer);
+        let rings = s.opened_rings(&swept(28.), TurnSide::Outer, &[]);
         assert!(!rings.is_empty() && rings.len() <= 8, "{rings:?}");
         // Independent of the rings' construction: the pass cut (z, r) where
         // it is behind the edge and above the centre, or in the nose.
@@ -1370,11 +1539,11 @@ mod tests {
         assert!(top.windows(2).all(|w| w[0][1] == w[1][0]));
         // Said again it adds nothing; and an edge that ends at r 19, under
         // the surface, leaves a lip standing: nothing is cleared up to it.
-        assert!(s.region_rings(&swept(28.), TurnSide::Outer).is_empty());
+        assert!(s.opened_rings(&swept(28.), TurnSide::Outer, &[]).is_empty());
         let mut lip = TurnStock::new(spec()).unwrap();
         lip.apply(&lip.preview(&pass, rn, TurnSide::Outer, 1e-4).unwrap())
             .unwrap();
-        assert!(lip.region_rings(&swept(19.), TurnSide::Outer).is_empty());
+        assert!(lip.opened_rings(&swept(19.), TurnSide::Outer, &[]).is_empty());
     }
 
     #[test]
@@ -1402,7 +1571,7 @@ mod tests {
             [z - rn * a.cos(), r + rn * a.sin()]
         }));
         region.push([1., r + rn]);
-        let rings = s.region_rings(&region, TurnSide::Inner);
+        let rings = s.opened_rings(&region, TurnSide::Inner, &[]);
         assert!(!rings.is_empty() && rings.len() <= 8, "{rings:?}");
         s.apply_with_nose(&[], &[], &rings).unwrap();
         let open = s.inner_open();
@@ -1436,7 +1605,7 @@ mod tests {
         .unwrap();
         thin.apply(&thin.preview(&pass, rn, TurnSide::Inner, 1e-4).unwrap())
             .unwrap();
-        for ring in thin.region_rings(&region, TurnSide::Inner) {
+        for ring in thin.opened_rings(&region, TurnSide::Inner, &[]) {
             thin.record_nose_ring(ring);
         }
         assert_eq!(at(&thin.inner_open(), -20.01), TurnStock::OPEN);
@@ -1446,11 +1615,115 @@ mod tests {
         let mut solid = TurnStock::new(spec()).unwrap();
         solid.apply(&solid.drill(-20.2, 5., 3.)).unwrap();
         let section = [[-20.2, 0.], [-17.2, 5.], [0., 5.], [0., 0.]];
-        let rings = solid.region_rings(&section, TurnSide::Inner);
+        let rings = solid.opened_rings(&section, TurnSide::Inner, &[]);
         solid.apply_with_nose(&[], &[], &rings).unwrap();
         let open = solid.inner_open();
         assert_eq!(at(&open, -20.3), 0.);
         assert!((0.24..=0.317).contains(&at(&open, -20.01)), "{open:?}");
+    }
+
+    #[test]
+    fn an_edge_past_square_leaves_its_overhang_standing() {
+        // A pass stopped with its nose's front on the bin boundary at z -20.
+        // Its edge leans back 5 degrees from the nose (a 95 degree side
+        // angle), so at the height h above the nose centre the bar stands up
+        // to z -20.0030 + h tan 5° (outside: a nose of 0.8 at r 16.8 in an
+        // r 20 bar; in a bore: a nose of 0.4 at r 9.6 in a tube of r 8).
+        // The nose reaches all of the bin [-20, -19.5], and the preview
+        // takes all above it as gone.
+        let (cos, tan) = (5f64.to_radians().cos(), 5f64.to_radians().tan());
+        let tube = TurnStockSpec {
+            bore_radius_mm: 8.,
+            ..spec()
+        };
+        for (side, spec, k, r, rn, wall, top) in [
+            (TurnSide::Outer, spec(), 1., 16.8, 0.8, 20., 11.),
+            (TurnSide::Inner, tube, -1., 9.6, 0.4, 8., 6.),
+        ] {
+            // (A hair past the boundary, so the nose does reach it in floats.)
+            let z = -20. + rn - 1e-6;
+            let pass = line([r, 1.], [r, z]);
+            // The face's sweep: the edge up to `top` (leaning, or square to
+            // the axis), the nose by points on its circle, back to the start.
+            let region = |lean: f64| {
+                let (cos, tan) = (lean.to_radians().cos(), lean.to_radians().tan());
+                let mut out = vec![[z - rn / cos + top * tan, r + k * top]];
+                out.extend((0..=38).map(|i| {
+                    let a = (-lean + (90. + lean) * i as f64 / 38.).to_radians();
+                    [z - rn * a.cos(), r - k * rn * a.sin()]
+                }));
+                out.extend([[1., r - k * rn], [1., r + k * top]]);
+                out
+            };
+            let bound = |c: &TurnCell| match side {
+                TurnSide::Outer => c.outer.upper_mm,
+                TurnSide::Inner => c.inner.lower_mm,
+            };
+            let stopped = |lean: f64| {
+                let mut s = TurnStock::new(spec.clone()).unwrap();
+                let before = s.cells().to_vec();
+                s.apply(&s.preview(&pass, rn, side, 1e-4).unwrap()).unwrap();
+                assert!((bound(&s.cells()[60]) - r).abs() < 2e-3, "{side:?}");
+                let mut swept = swept_by_nose(&pass, rn, 1e-4, 0.).unwrap();
+                swept.push(Swept::Region(region(lean)));
+                let held = s.hold_up(&before, side, &swept);
+                (s, held)
+            };
+            // Square to the axis, the edge cleared the bin to the surface.
+            let (s, held) = stopped(0.);
+            assert!(held.is_empty(), "{side:?} {held:?}");
+            assert!((bound(&s.cells()[60]) - r).abs() < 2e-3);
+            // Past square, that bin alone keeps the old surface: in the next
+            // one the edge is through it (h tan 5° is at most 0.28).
+            let (mut s, held) = stopped(5.);
+            assert_eq!(held, [60], "{side:?}");
+            assert_eq!(s.bin(60), [-20., -19.5]);
+            assert_eq!(bound(&s.cells()[60]), wall);
+            let rings = s.opened_rings(&region(5.), side, &held);
+            assert!(!rings.is_empty() && rings.len() <= 10, "{rings:?}");
+            // Independent of the rings' construction: everywhere in them the
+            // edge or the nose has been.
+            let edge = |h: f64| z - rn / cos + h * tan;
+            for [p, q, low, high] in &rings {
+                for i in 0..=10 {
+                    for j in 0..=10 {
+                        let (u, v) = (
+                            p + (q - p) * i as f64 / 10.,
+                            low + (high - low) * j as f64 / 10.,
+                        );
+                        let h = k * (v - r);
+                        let cut = (h >= rn * tan * cos && u >= edge(h) - 1e-9)
+                            || (u - z).hypot(h) <= rn
+                            || (u >= z && h >= -rn);
+                        assert!(cut, "{side:?} {u} {v} in {rings:?}");
+                    }
+                }
+            }
+            s.apply_with_nose(&[], &[], &rings).unwrap();
+            // The overhang stands as far as the edge left it at the surface,
+            // and beside it the bin is open to the nose.
+            let surface = match side {
+                TurnSide::Outer => s.outer_top(),
+                TurnSide::Inner => s.inner_open(),
+            };
+            let at = |z: f64| surface.iter().find(|p| p[0] <= z && z < p[1]).unwrap()[2];
+            let lip = edge(k * (wall - r));
+            assert!(lip > -19.9 && lip < -19.7, "{lip}");
+            for u in [-20.4, -19.9999, lip - 1e-4] {
+                assert_eq!(at(u), wall, "{side:?} {u}");
+            }
+            for u in [lip + 1e-4, -19.6, -19.51] {
+                assert!(k * (r - at(u)) > 0., "{side:?} {u} {}", at(u));
+            }
+            // Later, a face 0.3 farther on clears the overhang with the rest.
+            let before = s.cells().to_vec();
+            let on = line([r, 1.], [r, z - 0.3]);
+            s.apply(&s.preview(&on, rn, side, 1e-4).unwrap()).unwrap();
+            let mut swept = swept_by_nose(&on, rn, 1e-4, 0.).unwrap();
+            let moved = region(5.).into_iter().map(|p| [p[0] - 0.3, p[1]]);
+            swept.push(Swept::Region(moved.collect()));
+            assert!(!s.hold_up(&before, side, &swept).contains(&60));
+        }
     }
 
     #[test]

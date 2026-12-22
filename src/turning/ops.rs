@@ -16,7 +16,7 @@
 use super::{
     chucking::{self, ChuckGrip, Piece},
     profile::{Envelope, Seg, TurnProfile},
-    stock::{TurnChange, TurnSide, TurnStock, TurnStockSpec},
+    stock::{Swept, TurnChange, TurnSide, TurnStock, TurnStockSpec, swept_by_nose},
     tool::{Hand, TurningTool},
 };
 use crate::{
@@ -977,26 +977,21 @@ fn bins_envelope(stock: &TurnStock) -> Envelope {
     })
 }
 
-/// The stock's certainly open bore (inner lower bound) over z, for tools
-/// working on the axis. Where the stock is gone the bore is unbounded.
-fn stock_bore(stock: &TurnStock) -> Envelope {
-    runs(stock, |c| {
-        if c.outer.upper_mm <= c.inner.lower_mm {
-            TurnStock::OPEN
-        } else {
-            c.inner.lower_mm
-        }
-    })
-}
-
-/// The stock's bore as a cutting move finds it (#252): where an earlier cut
-/// ended inside a bin, open as far as that cut certainly opened it.
-/// (`stock_bore`, which rapids are held to, keeps the whole bin at its
-/// least radius: the room a bar's exit is planned in is measured with
-/// rapids, #493, and stays what it was.)
+/// The stock's certainly open bore over z, for tools working on the axis:
+/// each bin's inner lower bound, or, where an earlier cut ended inside a bin
+/// or left an overhang in it, as far as that cut certainly opened it (#252).
+/// Where the stock is gone the bore is unbounded. (Rapids were held to the
+/// bins alone: with an overhang known, its whole bin would count as not
+/// bored at all, and a bar that has just bored it could not leave.)
 fn found_bore(stock: &TurnStock) -> Envelope {
     if stock.rings().is_empty() && stock.nose_rings().is_empty() {
-        return stock_bore(stock);
+        return runs(stock, |c| {
+            if c.outer.upper_mm <= c.inner.lower_mm {
+                TurnStock::OPEN
+            } else {
+                c.inner.lower_mm
+            }
+        });
     }
     steps_envelope(&stock.inner_open())
 }
@@ -1146,6 +1141,10 @@ pub(crate) struct ToolGeom {
     /// Convex parts of the cutting face that are certainly there, exactly
     /// (`certain_faces`): what a cut certainly removes inside a stock bin.
     certain: Vec<Vec<[f64; 2]>>,
+    /// Where the holder's seat puts the unit u and the unit v of the cutting
+    /// face as drawn, (u, v, y), the nose center kept (`body::seated_axes`):
+    /// the plane the face is seated in, which a thread's groove is cut in.
+    seat: [[f64; 3]; 2],
     /// A solid boring bar (#114): its catalogue minimum bore diameter and
     /// maximum bore depth, premises every move is held to.
     solid_bar: Option<[f64; 2]>,
@@ -1507,8 +1506,21 @@ pub(crate) fn tool_geometry(
         }
         _ => true,
     };
+    // The seat's images of the drawing's x and z, (x, z, y), as those of u
+    // and v: v is x and u is z, each mirrored as `map` mirrors them. (A face
+    // grooving blade, whose frame differs, has no thread to cut.)
+    let seat = if axial {
+        [[1., 0., 0.], [0., 1., 0.]]
+    } else {
+        let [x, z] = super::body::seated_axes(t, &shape.insert);
+        [
+            [z[1], s * m * z[0], s * z[2]],
+            [s * m * x[1], x[0], m * x[2]],
+        ]
+    };
     let mut geom = ToolGeom {
         id: t.id.clone(),
+        seat,
         back,
         edges,
         possible,
@@ -1803,23 +1815,59 @@ impl Planner<'_> {
         let mut after = self.stock.clone();
         let mut touches = false;
         // What the cutting face keeps clear of stock while it cuts
-        // (`rub.rs`): where it is and has been, and from there toward the
-        // open side (outward outside, toward the axis in a bore).
-        let shields: Vec<super::rub::Shield> = if kind == MoveKind::Rapid {
-            vec![]
-        } else {
-            let open = if tool.inner { [0., -1.] } else { [0., 1.] };
-            cutting_face(tool)
-                .iter()
-                .filter_map(|face| super::rub::Shield::new(face, open, self.guard))
-                .collect()
+        // (`rub.rs`): where it is and has been. (A face grooving blade's
+        // groove is not in the stock the checks find: it counts as closed
+        // outward, as `rub.rs` says.)
+        let faces = cutting_face(tool);
+        let shields: Vec<super::rub::Shield> = faces
+            .iter()
+            .filter_map(|face| {
+                super::rub::Shield::new(face, tool.axial.then_some([0., 1.]), self.guard)
+            })
+            .collect();
+        // What the cutting move just before a rapid swept: clear for it,
+        // however much of it the bins cannot say (the space under an
+        // overhang the move left, #252). Not of a threading pass, which
+        // leaves its crests. (Asked by `beside_stock`: the bins alone.)
+        let last_swept: Vec<_> = match self.last_cut {
+            Some((a, b))
+                if kind == MoveKind::Rapid
+                    && self.last_thread.is_none()
+                    && self.asking.is_none()
+                    && !tool.axial =>
+            {
+                shields
+                    .iter()
+                    .map(|s| s.swept(a, [b[0] - a[0], b[1] - a[1]]))
+                    .collect()
+            }
+            _ => vec![],
         };
         // A threading pass: the share of it made in one turn of the spindle
-        // (`feed` is per turn, along the move), or None where its lead is
-        // not known.
-        let turn = feed
-            .filter(|f| kind == MoveKind::Thread && *f > 0.)
-            .map(|f| f / (to[0] - from[0]).hypot(to[1] - from[1]));
+        // (`feed` is per turn, along the move), and the groove it cuts.
+        let turn = if kind == MoveKind::Thread {
+            let turn = feed
+                .map(|f| f / (to[0] - from[0]).hypot(to[1] - from[1]))
+                .filter(|turn| turn.is_finite() && *turn > 0.);
+            if turn.is_none() {
+                return Err(format!(
+                    "{op}: this threading pass has no lead, so the groove it cuts and the tool's clearance in it are not known: it must run along Z and belong to one of the setup's threading operations (its pitch and starts give the lead)"
+                ));
+            }
+            turn
+        } else {
+            None
+        };
+        let thread = turn.map(|turn| {
+            super::rub::Thread::new(
+                &faces,
+                &tool.seat,
+                [from, [to[0] - from[0], to[1] - from[1]]],
+                turn,
+                tool.inner,
+                self.guard,
+            )
+        });
         // A solid boring bar's catalogue premises (#114). Its maximum bore
         // depth: the head's front end goes no deeper than that behind the
         // front of the stock that is left.
@@ -2130,14 +2178,14 @@ impl Planner<'_> {
             // of the step, against the stock as it is at that instant
             // (#220; `rub.rs` states the condition and its closed form): a
             // piece may be where the step found stock only while it is in
-            // the space the face has swept by then (on a threading pass:
-            // under the face, or in the groove it cut whole turns before).
-            // What is exposed otherwise must be out of the stock the step
-            // found: the heel beside or ahead of the edge, a head leading
-            // the insert, a bar's far side before the cut has opened the
-            // bore there. How far a piece (its 3D vertices; `swept`: its
-            // image over the whole step) reaches into that stock while
-            // exposed:
+            // the space the face has swept by then (on a threading pass: in
+            // the groove it has cut, as it climbs). What is exposed
+            // otherwise must be out of the stock the step found: the heel
+            // beside or ahead of the edge, a head leading the insert or
+            // over its nose in front of an edge that leans back, a bar's
+            // far side before the cut has opened the bore there. How far a
+            // piece (its 3D vertices; `swept`: its image over the whole
+            // step) reaches into that stock while exposed:
             let bowed = match points[..] {
                 [p, corner, q, ..] => super::rub::ArcPiece::new(p, corner, q, step.sag, step.slack),
                 _ => None,
@@ -2147,25 +2195,14 @@ impl Planner<'_> {
                 if whole <= 0. {
                     return whole;
                 }
-                let pose = |c: [f64; 2]| {
-                    piece
-                        .iter()
-                        .map(|p| {
-                            let v = c[1] + p[1];
-                            [c[0] + p[0], if tool.inner { v.hypot(p[2]) } else { v }]
-                        })
-                        .collect::<Vec<_>>()
-                };
-                // The piece in the tool's frame at any of its poses (a
-                // point's image relative to the nose is a convex function
-                // of the nose's radius: highest at one of the step's
-                // points).
-                let local = || {
-                    points
-                        .iter()
-                        .flat_map(|c| pose(*c).into_iter().map(|q| [q[0] - c[0], q[1] - c[1]]))
-                        .collect::<Vec<_>>()
-                };
+                if let Some(thread) = &thread {
+                    return thread.rub(piece, &into);
+                }
+                // Every radius the piece is at, not its image alone: a point
+                // off the centre plane is farther out than it looks, and an
+                // overhang may stand on either side of it.
+                let across = super::rub::crosses_axis(piece, points);
+                let pose = |c: [f64; 2]| super::rub::radii(piece, c, tool.inner, across);
                 let worst = |parts: &[Vec<[f64; 2]>]| {
                     parts
                         .iter()
@@ -2173,36 +2210,28 @@ impl Planner<'_> {
                         .fold(f64::NEG_INFINITY, f64::max)
                 };
                 if let [a, b] = points[..] {
-                    // Outside, and in a bore at one radius, the image moves
-                    // as it is.
                     let by = [b[0] - a[0], b[1] - a[1]];
                     let start = hull(pose(a));
-                    let end = if !tool.inner || by[1] == 0. {
-                        start.iter().map(|p| [p[0] + by[0], p[1] + by[1]]).collect()
+                    // At one radius the image moves as it is.
+                    let end = if by[1] == 0. {
+                        start.iter().map(|p| [p[0] + by[0], p[1]]).collect()
                     } else {
                         hull(pose(b))
                     };
-                    // A thread's crests stay where the insert has passed.
-                    let trailing = kind != MoveKind::Thread;
-                    let parts = super::rub::exposed_line(&start, &end, &shields, a, by, trailing);
-                    let rub = worst(&parts);
-                    if trailing || rub <= 0. {
-                        return rub;
-                    }
-                    // Its groove, whole turns back (#252). Both hold all
-                    // that is exposed: the piece rubs only if it does by
-                    // both.
-                    let (Some(turn), Some(lag)) = (turn, turn_lag(piece, points)) else {
-                        return rub;
-                    };
-                    let groove = super::rub::exposed_thread(&local(), &shields, a, by, turn, lag);
-                    return rub.min(worst(&groove));
+                    return worst(&super::rub::exposed_line(&start, &end, &shields, a, by));
                 }
                 // An arc piece: what of the piece is never under the face
                 // where the face is, carried along the step; and of each
                 // such part that reaches the stock, only while the face's
-                // sweep along the arc has not come by (#252).
-                super::rub::exposed_fixed(&local(), &shields)
+                // sweep along the arc has not come by (#252). The piece is
+                // taken in the tool's frame at any of its poses (a point's
+                // radius relative to the nose is a convex function of the
+                // nose's: highest at one of the step's points).
+                let local: Vec<[f64; 2]> = points
+                    .iter()
+                    .flat_map(|c| pose(*c).into_iter().map(move |q| [q[0] - c[0], q[1] - c[1]]))
+                    .collect();
+                super::rub::exposed_fixed(&local, &shields)
                     .iter()
                     .map(|part| {
                         let rub = into(&carried(part, points));
@@ -2231,6 +2260,10 @@ impl Planner<'_> {
                 };
                 let shift = |p: [f64; 2]| [p[0] + tool.blade, p[1]];
                 let mut sweeps = step.curves.clone();
+                // The bins as the step finds them, and what its cutting face
+                // certainly sweeps (`hold_up`, below).
+                let before = after.cells().to_vec();
+                let mut cleared: Vec<Swept> = vec![];
                 if tool.blade != 0. {
                     sweeps.push(line(shift(from), shift(to)));
                     sweeps.push(line(from, shift(from)));
@@ -2294,6 +2327,12 @@ impl Planner<'_> {
                     // exactly, and each straight side's parallelogram,
                     // exactly.
                     for c in sweeps {
+                        cleared.extend(swept_by_nose(
+                            &c,
+                            tool.rn,
+                            self.job.tolerance_mm,
+                            step.slack,
+                        )?);
                         let changes = after.preview_within(
                             &c,
                             tool.rn,
@@ -2333,6 +2372,7 @@ impl Planner<'_> {
                         after.apply(&changes)?;
                         if let Some(band) = certain_band(e, points, step.sag, step.slack) {
                             let changes = after.preview_polygon(&band, side, 0.);
+                            cleared.push(Swept::Region(band));
                             after.apply(&changes)?;
                         }
                     }
@@ -2343,6 +2383,12 @@ impl Planner<'_> {
                         TurnSide::Outer
                     };
                     for c in sweeps {
+                        cleared.extend(swept_by_nose(
+                            &c,
+                            tool.rn,
+                            self.job.tolerance_mm,
+                            step.slack,
+                        )?);
                         let changes = after.preview_within(
                             &c,
                             tool.rn,
@@ -2358,10 +2404,16 @@ impl Planner<'_> {
                         }
                     }
                 }
-                // Where the whole face covers a bin in part, what it
-                // certainly cleared there (#252): the next step's checks
-                // find it, however this step ended. (A face groove's rings
-                // are exact already; a thread leaves its crests.)
+                // The previews take everything beyond the bottom of the cut
+                // as gone. Where the face did not reach through to the
+                // surface over a whole bin (an edge past square leaves the
+                // bar hanging over the nose where the step stopped), the bin
+                // keeps its old bound (#252, `hold_up`); and where the face
+                // covers a bin in part, or beside such an overhang, what it
+                // certainly cleared there: the next step's checks find it,
+                // however this step ended. (A drill opens the whole core; a
+                // face groove's rings are exact already; a thread leaves its
+                // crests.)
                 if !tool.axial && kind != MoveKind::Thread {
                     let _lap = self.rub_time.as_deref().map(Lap::start);
                     let side = if tool.inner {
@@ -2369,9 +2421,20 @@ impl Planner<'_> {
                     } else {
                         TurnSide::Outer
                     };
-                    for region in certain_sweeps(&tool.certain, step) {
-                        for r in after.region_rings(&region, side) {
-                            after.record_nose_ring(r);
+                    let regions = certain_sweeps(&tool.certain, step);
+                    let held = if tool.drill.is_some() {
+                        vec![]
+                    } else {
+                        cleared.extend(regions.iter().cloned().map(Swept::Region));
+                        after.hold_up(&before, side, &cleared)
+                    };
+                    // Of an insert that is not convex the nose and each edge
+                    // are regions of their own: one opens onto another.
+                    for _ in 0..regions.len() {
+                        for region in &regions {
+                            for r in after.opened_rings(region, side, &held) {
+                                after.record_nose_ring(r);
+                            }
                         }
                     }
                 }
@@ -2385,11 +2448,7 @@ impl Planner<'_> {
             // there, beside the nose, however exactly its face is known
             // (#509 keeps it in the move checks).
             let left = if tool.inner {
-                if kind == MoveKind::Rapid {
-                    stock_bore(&after)
-                } else {
-                    found_bore(&after)
-                }
+                found_bore(&after)
             } else if self.asking.is_some() {
                 bins_envelope(&after)
             } else {
@@ -2504,14 +2563,42 @@ impl Planner<'_> {
                             "a thinner or more positive insert, or a different seat",
                         )
                     };
+                    // A thread's groove climbs: by how much at the nose's
+                    // edge, which the seat can follow.
+                    let climb = match turn {
+                        Some(turn) => {
+                            let lead = (turn * (to[0] - from[0])).abs();
+                            let edge = if tool.inner { tool.rn } else { -tool.rn };
+                            let around = std::f64::consts::TAU * (from[1].min(to[1]) + edge);
+                            format!(
+                                "; the thread climbs {lead:.3} mm a turn, {:.2} degrees at its root: use an insert with more clearance on its flanks than that leaves them, or a seat that tilts the insert by that angle, so that it leans with the thread",
+                                metallic::atan2(lead, around).to_degrees()
+                            )
+                        }
+                        None => String::new(),
+                    };
                     return Err(format!(
-                        "{op}: {what} would rub the stock ({body_rub:.4} mm into stock the cutting edge has not cut away at that moment, measured in the stock as this move finds it) moving to r {:.3}, z {:.3}; it needs more clearance here ({fix}){note}{size}",
+                        "{op}: {what} would rub the stock ({body_rub:.4} mm into stock the cutting edge has not cut away at that moment, measured in the stock as this move finds it) moving to r {:.3}, z {:.3}; it needs more clearance here ({fix}){climb}{note}{size}",
                         to[1], to[0]
                     ));
                 }
             }
-            // (Only a rapid must not touch the stock.)
-            touches |= kind == MoveKind::Rapid && insert.iter().any(|piece| into_left(piece) > 0.);
+            // (Only a rapid must not touch the stock: what the last cut's
+            // face has not swept of where the insert goes.)
+            touches |= kind == MoveKind::Rapid
+                && tool.insert_body.iter().zip(&insert).any(|(piece, swept)| {
+                    if into_left(swept) <= 0. {
+                        return false;
+                    }
+                    let across = super::rub::crosses_axis(piece, points);
+                    let everywhere = points
+                        .iter()
+                        .flat_map(|c| super::rub::radii(piece, *c, tool.inner, across))
+                        .collect();
+                    super::rub::outside_of(hull(everywhere), &last_swept)
+                        .iter()
+                        .any(|part| into_left(part) > 0.)
+                });
         }
         // A rapid straight back along the last cutting move's line (out of a
         // groove or plunge) passes only through space that move's insert
@@ -2836,28 +2923,6 @@ fn certain_sweeps(faces: &[Vec<[f64; 2]>], step: &Step) -> Vec<Vec<[f64; 2]>> {
         }
     }
     out
-}
-
-/// The part of a turn of the spindle since the material at a tool piece
-/// last met the cutting face, as a range over the piece's points (u, v, y)
-/// and the nose centers `points` of a threading pass (`rub.rs`): the work
-/// turns down past the face, so what is below it (y < 0) met it that angle
-/// ago, and what is above has yet to meet it again. The angle is greatest
-/// and least at a corner of the piece. None: a point of the piece is not in
-/// front of the spindle axis.
-fn turn_lag(piece: &[[f64; 3]], points: &[[f64; 2]]) -> Option<[f64; 2]> {
-    let mut lag = [f64::INFINITY, f64::NEG_INFINITY];
-    for p in piece {
-        for c in points {
-            let v = c[1] + p[1];
-            if v <= 0. {
-                return None;
-            }
-            let g = -metallic::atan2(p[2], v) / std::f64::consts::TAU;
-            lag = [lag[0].min(g), lag[1].max(g)];
-        }
-    }
-    (lag[0] <= lag[1]).then_some(lag)
 }
 
 /// Chain points of an offset path (arcs as chords within `sag`, pushed
@@ -4870,6 +4935,8 @@ impl<'a> TurnSession<'a> {
             let old = planner.emitted;
             planner.position = [tip[1] - geom.tip[0], tip[0] - geom.tip[1]];
             planner.emitted = tip;
+            // What the old tool's last cut swept says nothing of this one.
+            planner.last_cut = None;
             if let (Some(bound), Some(previous)) = (job.tool_change.tip_within(), previous) {
                 // The carriage kept within a stated bound (#421): the new
                 // tool is somewhere in the box about where the old one
@@ -5302,15 +5369,15 @@ impl<'a> TurnSession<'a> {
                         let pos = planner.position;
                         if !behind.moves.is_empty() {
                             // Behind the rise: out to the safe radius over it
-                            // before going back to where the passes start.
-                            planner.emit(
-                                &geom,
-                                &id,
-                                [pos[0], pos[1].max(safe_r)],
-                                MoveKind::Rapid,
-                                None,
-                                report,
-                            )?;
+                            // before going back to where the passes start. At
+                            // feed where a rapid would touch the stock: the
+                            // wall the pass stopped at hangs over the nose by
+                            // as much as the edge leans back (#252), and the
+                            // nose takes that on its way out.
+                            let out = [pos[0], pos[1].max(safe_r)];
+                            if !rapid_if_clear(planner, &geom, &id, out, report)? {
+                                planner.emit(&geom, &id, out, MoveKind::Retract, feed, report)?;
+                            }
                         }
                         let pos = planner.position;
                         planner.emit(&geom, &id, [begin, pos[1]], MoveKind::Rapid, None, report)?;
@@ -7437,7 +7504,10 @@ impl TurnReplay {
             over: vec![],
             next_id: motion.id,
             guard: self.job.tolerance_mm,
-            last_cut: self.last_cut,
+            // (A cut of another tool swept nothing for this one.)
+            last_cut: self
+                .last_cut
+                .filter(|_| matches!(&self.last, Some((tool, _)) if *tool == motion.tool)),
             last_thread: self.last_thread,
             spindle: Spin::Rpm(0.),
             rub_time: None,
@@ -13039,7 +13109,11 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
     /// What an earlier sweep of the cutting face cleared is known to the
     /// checks of the rest of the tool (#252): inside a stock bin a move
     /// ended in, along an arc piece, and in a thread's groove. Each case was
-    /// refused though clear; each has a near twin that truly rubs.
+    /// refused though clear; each has a near twin that truly rubs. And what
+    /// none of them cleared is not taken as clear: the bar over the nose in
+    /// front of an edge that leans back, and a thread's groove under the
+    /// tooth as if it ran square to the axis. Those cases were admitted
+    /// though they rub; each has a near twin that is clear.
     mod earlier_sweeps {
         use super::*;
         use crate::stream::{
@@ -13648,6 +13722,421 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                     "{behind}: {error}"
                 );
             }
+        }
+
+        /// The edge of a 95 degree insert (nose `rn`, its centre at z `z`):
+        /// where it is at the height `h` above the nose centre.
+        fn leaning_edge(z: f64, rn: f64, h: f64) -> f64 {
+            let lean = 5f64.to_radians();
+            z - rn / lean.cos() + h * lean.tan()
+        }
+
+        /// #252: the space over the nose, in front of an edge that leans
+        /// back from it, was counted as cut. A holder's head there runs into
+        /// the bar on the pass itself.
+        #[test]
+        fn a_head_over_the_nose_in_front_of_a_leaning_edge_meets_the_bar() {
+            let with = |ahead: f64| {
+                let mut j = plain_rough();
+                j.tools[0].tool.holder = head_ahead(ahead, 1.);
+                j
+            };
+            // The first pass: the nose centre at r 18.8 along the r 20 bar.
+            let mut high = with(0.75);
+            high.tools[0].tool.holder = head_ahead(0.75, 6.);
+            let (stock, from, to) = first_pass(&high, "rough");
+            assert!((from[1] - 18.8).abs() < 1e-9);
+            // Independent of the checks: the head's front corner, 1 to 1.2
+            // above the nose centre, against the bar in front of the edge at
+            // instants of the pass. At 0.75 ahead it is behind the nose's
+            // front (0.8) and in front of the edge above it; at 0.6 it is
+            // behind both.
+            let met = |ahead: f64| {
+                let mut met = 0;
+                for k in 1..40 {
+                    let z = from[0] + (to[0] - from[0]) * k as f64 / 40.;
+                    for h in [1.02, 1.1, 1.18] {
+                        let uncut = -ahead < leaning_edge(0., 0.8, h) - 1e-3;
+                        let bar = in_material(&stock, z - ahead, from[1] + h, 0.01);
+                        met += usize::from(uncut && bar);
+                    }
+                }
+                met
+            };
+            assert!(met(0.75) > 60 && met(0.6) == 0);
+            let error = plan_err(&with(0.75));
+            assert!(
+                error.contains(
+                    "rough: the holder would hit stock the cutting edge has not yet cut away"
+                ),
+                "{error}"
+            );
+            plan(&with(0.6)).unwrap();
+        }
+
+        /// Two tools as `two_tools`, the first with a 95 degree approach: its
+        /// edge leans back from the nose.
+        fn leaning_first() -> TurningJob {
+            let mut j = two_tools();
+            let tool = &mut j.tools[0].tool;
+            tool.insert = Insert::iso_turning(80., 95., 12., 0.8).unwrap();
+            rebuild_holder(tool, 20., 100., 0.);
+            tool.body.as_mut().unwrap().insert.as_mut().unwrap().edge_deg = 5.;
+            j
+        }
+
+        /// #252: what that edge left over the nose where the first pass
+        /// stopped was not in the stock: a second tool's heel ran into it,
+        /// admitted.
+        #[test]
+        fn a_heel_is_held_to_the_overhang_an_earlier_pass_left() {
+            // The first pass stops with its nose's front at z -20.01, its
+            // edge at z -20.013 there and -19.733 at the bar's r 20. The
+            // second follows 0.5 farther out, its heel's front 1.1934 ahead
+            // of its nose centre.
+            let stop = -19.21;
+            let first = line(1, FIRST, MoveKind::Cut, [16.8, 4.], [16.8, stop]);
+            let second = |heel: f64| {
+                let z = heel + 1.1934;
+                line(2, SECOND, MoveKind::Cut, [17.3, 4.], [17.3, z])
+            };
+            // From the definition: how many of the heel's points are, at
+            // instants of the second pass, in the bar less what the first
+            // tool's face swept.
+            let body = body_points(0.8, 9., RAKED);
+            let meets = |heel: f64, square: bool| {
+                let mut met = 0;
+                for k in 0..=80 {
+                    let c = heel + 1.1934 + 0.05 * k as f64;
+                    for p in &body {
+                        let (u, radius) = (c + p[1], (17.3 + p[0]).hypot(p[2]));
+                        if u >= 0. || radius >= 20. {
+                            continue;
+                        }
+                        let h = radius - 16.8;
+                        let edge = if square {
+                            stop - 0.8
+                        } else {
+                            leaning_edge(stop, 0.8, h)
+                        };
+                        let cut = (h >= 0.8 * 5f64.to_radians().sin() && u >= edge)
+                            || (h >= -0.8 && u >= stop)
+                            || (u - stop).hypot(h) <= 0.8;
+                        met += usize::from(!cut);
+                    }
+                }
+                met
+            };
+            let (clear, rubs) = (-19.65, -19.85);
+            assert_eq!(meets(clear, false), 0);
+            assert!(meets(rubs, false) > 30, "{}", meets(rubs, false));
+            assert_eq!(meets(rubs, true), 0);
+            let offered = |j: &TurningJob, heel: f64| {
+                let mut replay = TurnReplay::new(j.clone()).unwrap();
+                replay.motion(&first)?;
+                replay.motion(&second(heel))
+            };
+            offered(&leaning_first(), clear).unwrap();
+            let error = offered(&leaning_first(), rubs).unwrap_err();
+            assert!(
+                error.contains(
+                    "second: the insert's body below its cutting face would rub the stock"
+                ),
+                "{error}"
+            );
+            // Behind a square edge the same place is clear.
+            offered(&two_tools(), rubs).unwrap();
+
+            // The bins the overhang is in keep the bar's radius, the next
+            // one does not, and beside the overhang they are open.
+            let mut replay = TurnReplay::new(leaning_first()).unwrap();
+            replay.motion(&first).unwrap();
+            let stock = replay.stock.clone().unwrap();
+            for (z, held) in [(-20.1, true), (-19.9, true), (-19.6, true), (-19.4, false)] {
+                let c = stock.cells()[((z + 60.) / 0.25) as usize];
+                assert_eq!(c.outer.upper_mm == 20., held, "{z} {c:?}");
+            }
+            for p in stock.outer_top() {
+                if p[0] >= leaning_edge(stop, 0.8, 3.2) + 1e-4 && p[1] <= 0. {
+                    assert!(p[2] < 16.8, "{p:?}");
+                }
+            }
+            // The first tool leaves the wall as it cut it: out a tenth both
+            // ways at feed, then away along the bar, through what it swept.
+            // Straight out from there its nose would run into the overhang.
+            let out = line(2, FIRST, MoveKind::Retract, [16.8, stop], [16.9, stop + 0.1]);
+            replay.motion(&out).unwrap();
+            let there = [16.9, stop + 0.1];
+            let mut other = TurnReplay::new(leaning_first()).unwrap();
+            other.motion(&first).unwrap();
+            other.motion(&out).unwrap();
+            replay
+                .motion(&line(3, FIRST, MoveKind::Rapid, there, [16.9, 4.]))
+                .unwrap();
+            let error = other
+                .motion(&line(3, FIRST, MoveKind::Rapid, there, [30., stop + 0.1]))
+                .unwrap_err();
+            assert!(error.contains("a rapid would touch the stock"), "{error}");
+        }
+
+        /// The same in a bore, where the overhang stands toward the axis.
+        #[test]
+        fn a_boring_heel_is_held_to_the_overhang_an_earlier_pass_left() {
+            // A tube of r 8 bored at nose centre r 9.6 (nose 0.4, a 95
+            // degree approach) up to z -20.01; its edge is at z -19.872 at
+            // the tube's hole. Then a heel 0.6149 ahead of its nose centre,
+            // 0.3 nearer the axis.
+            let (flat, raked) = ((1.5, 11., 0.), (1.5, 11., 20.));
+            let mut j = bore_job();
+            j.controlled_point = ControlledPoint::NoseCenter;
+            j.bore = Some(TurnProfile {
+                points: vec![[11., 0., 0.], [11., -35., 0.]],
+            });
+            let mut leaning = square("flat", (6., 0.4), TurnSide::Inner, flat);
+            leaning.tool.insert = Insert::iso_turning(80., 95., 6., 0.4).unwrap();
+            let body = leaning.tool.body.as_mut().unwrap();
+            body.insert.as_mut().unwrap().edge_deg = 5.;
+            let mut second = square("raked", (6., 0.4), TurnSide::Inner, raked);
+            (second.number, second.offset) = (2, 2);
+            j.tools = vec![leaning, second];
+            j.operations.clear();
+            let stop = -19.61;
+            let first = line(1, FIRST, MoveKind::Cut, [9.6, 1.], [9.6, stop]);
+            let follow = |heel: f64| {
+                let z = heel + 0.6149;
+                line(2, SECOND, MoveKind::Cut, [9.3, 1.], [9.3, z])
+            };
+            let body = body_points(0.4, 4., raked);
+            let meets = |heel: f64| {
+                let mut met = 0;
+                for k in 0..=40 {
+                    let c = heel + 0.6149 + 0.05 * k as f64;
+                    for p in &body {
+                        let (u, radius) = (c + p[1], (9.3 - p[0]).hypot(p[2]));
+                        if u >= 0. || radius <= 8. {
+                            continue;
+                        }
+                        let h = 9.6 - radius;
+                        let cut = (h >= 0.4 * 5f64.to_radians().sin()
+                            && u >= leaning_edge(stop, 0.4, h))
+                            || (h >= -0.4 && u >= stop)
+                            || (u - stop).hypot(h) <= 0.4;
+                        met += usize::from(!cut);
+                    }
+                }
+                met
+            };
+            let (clear, rubs) = (-19.8, -19.95);
+            assert_eq!(meets(clear), 0);
+            assert!(meets(rubs) > 20, "{}", meets(rubs));
+            let offered = |heel: f64| {
+                let mut replay = TurnReplay::new(j.clone()).unwrap();
+                replay.motion(&first)?;
+                replay.motion(&follow(heel))
+            };
+            offered(clear).unwrap();
+            let error = offered(rubs).unwrap_err();
+            assert!(error.contains("would rub the stock"), "{error}");
+        }
+
+        /// A 60 degree threading insert (nose 0.1) and a thread 1.6 deep
+        /// with three starts at a pitch of 4, over the 30 mm of a bar of
+        /// r 15, or (`inside`) of a tube of r 10: 12 mm a turn, 8.11 degrees
+        /// at its root. `clearance`: the insert's below its flanks;
+        /// `inclination`: its seat's, about the radial axis.
+        fn three_starts(inside: bool, clearance: f64, inclination: f64) -> TurningJob {
+            let mut j = job();
+            j.controlled_point = ControlledPoint::NoseCenter;
+            (j.stock.z_min_mm, j.stock.z_max_mm) = (-30., 0.);
+            j.chuck_z_mm = -60.;
+            let radius = if inside { 18. } else { 15. };
+            j.part.points = vec![[0., 0., 0.], [radius, 0., 0.], [radius, -30., 0.]];
+            let (side, tooth, [width, length, offset], major_radius_mm) = if inside {
+                j.stock.bore_radius_mm = 10.;
+                j.bore = Some(TurnProfile {
+                    points: vec![[10., 0., 0.], [10., -30., 0.]],
+                });
+                (TurnSide::Inner, 2., [6., 80., 3.], 11.6)
+            } else {
+                j.stock.outer_radius_mm = 15.;
+                (TurnSide::Outer, 3., [16., 60., 0.], 15.)
+            };
+            let insert = Insert::Thread {
+                profile_angle_deg: 60.,
+                depth_mm: tooth,
+            };
+            let mut tool = test_tool(
+                "thread60".into(),
+                insert,
+                0.1,
+                side,
+                Hand::Right,
+                width,
+                length,
+                offset,
+            );
+            let body = tool.body.as_mut().unwrap().insert.as_mut().unwrap();
+            (body.insert_clearance_deg, body.inclination_deg) = (clearance, inclination);
+            j.tools = vec![TurnToolSetting {
+                tool,
+                number: 1,
+                offset: 1,
+                carriage_to_tip_mm: None,
+            }];
+            j.operations = vec![TurnOperation::Thread {
+                id: "thread".into(),
+                tool: "thread60".into(),
+                z_start_mm: 0.,
+                z_end_mm: -30.,
+                major_radius_mm,
+                pitch_mm: 4.,
+                depth_mm: 1.6,
+                passes: 1,
+                infeed_angle_deg: 0.,
+                spring_passes: 0,
+                rpm: 200.,
+                surface_speed_m_min: None,
+                starts: 3,
+                alternate_flanks: false,
+                end_major_radius_mm: None,
+            }];
+            j
+        }
+
+        /// How far outside the tooth the worst of the material beside that
+        /// insert's flanks came through the plane of its face, from the
+        /// definition, in the middle of a pass toward `dir` along z: points
+        /// of the flanks at every depth below the face, where they are in
+        /// the bar, each turned back round the axis at its own radius, the
+        /// tool back 12 mm for each turn, until it is in that plane.
+        fn flank_misses(inside: bool, dir: f64, clearance: f64, inclination: f64) -> f64 {
+            let (tan30, cos30) = (3f64.sqrt() / 3., 3f64.sqrt() / 2.);
+            // From the nose centre away from the tip: outward outside.
+            let up: f64 = if inside { -1. } else { 1. };
+            let (nose, crest, thick): (f64, f64, f64) = if inside {
+                (11.5, 10., 1.5)
+            } else {
+                (13.5, 15., 3.)
+            };
+            // The seat turns z and y about the radial axis (`InsertBody`:
+            // a negative inclination lowers the nose, `edge_deg` 90).
+            let (sin, cos) = (-inclination).to_radians().sin_cos();
+            let mut worst = f64::NEG_INFINITY;
+            for i in 0..=30 {
+                let depth = thick * i as f64 / 30.;
+                // What the clearance leaves of the 0.1 nose there: the
+                // flanks are that far from its centre.
+                let left = 0.1 - depth * clearance.to_radians().tan();
+                for k in 0..=60 {
+                    let h = -0.1 + 0.03 * k as f64;
+                    let half = if left > 0. && h < -left / 2. {
+                        (left * left - h * h).max(0.).sqrt()
+                    } else {
+                        h * tan30 + left / cos30
+                    };
+                    if half < 0. || (left > 0. && h < -left) {
+                        continue;
+                    }
+                    for x in [-half, half] {
+                        let (z, y) = (x * cos + depth * sin, x * sin - depth * cos);
+                        let v = nose + up * h;
+                        let r = v.hypot(y);
+                        let free = if inside { r <= crest } else { r >= crest };
+                        if free {
+                            continue;
+                        }
+                        let back = |angle: f64| {
+                            let (s, c) = angle.sin_cos();
+                            let z = z + dir * 12. * angle / std::f64::consts::TAU;
+                            [z, v * c - y * s, y * c + v * s]
+                        };
+                        let (mut low, mut high) = (0., 1.);
+                        for _ in 0..60 {
+                            let angle = (low + high) / 2.;
+                            let [z, _, y] = back(angle);
+                            // Still below the plane the face is seated in?
+                            if y < z * sin / cos {
+                                low = angle;
+                            } else {
+                                high = angle;
+                            }
+                        }
+                        let [z, v, _] = back(high);
+                        let (x, h) = ((z / cos).abs(), up * (v - nose));
+                        worst = worst.max(if h < -x * tan30 {
+                            x.hypot(h) - 0.1
+                        } else {
+                            x * cos30 - h / 2. - 0.1
+                        });
+                    }
+                }
+            }
+            worst
+        }
+
+        /// #252: the insert's body under its face was counted as clear on a
+        /// threading pass, as if the groove ran square to the axis. The
+        /// groove climbs with the lead, into the flank under the leading
+        /// edge.
+        #[test]
+        fn a_threading_inserts_flank_is_held_to_the_groove_as_it_climbs() {
+            for (inside, dir, clearance, inclination, rubs) in [
+                (false, -1., 2., 0., true),
+                (false, -1., 12., 0., false),
+                (false, -1., 2., -8.11, false),
+                (false, 1., 2., 0., true),
+                (false, 1., 12., 0., false),
+                (false, 1., 2., 8.11, false),
+                (false, 1., 2., -8.11, true),
+                (true, -1., 4., 0., true),
+                (true, -1., 15., 0., false),
+                (true, 1., 4., 0., true),
+                (true, 1., 15., 0., false),
+            ] {
+                let case = (inside, dir, clearance, inclination);
+                let misses = flank_misses(inside, dir, clearance, inclination);
+                if rubs {
+                    assert!(misses > 0.02, "{case:?} {misses}");
+                } else {
+                    assert!(misses < 1e-9, "{case:?} {misses}");
+                }
+                // Toward the chuck and away from it (a left-hand thread by
+                // the same spindle), from in front of the bar's end, all
+                // along it and out behind the other.
+                let r = if inside { 11.5 } else { 13.5 };
+                let by = ("thread", "thread60");
+                let (a, b) = ([r, -15. - 29. * dir], [r, -15. + 29. * dir]);
+                let pass = line(1, by, MoveKind::Thread, a, b);
+                let mut replay =
+                    TurnReplay::new(three_starts(inside, clearance, inclination)).unwrap();
+                match replay.motion(&pass) {
+                    Ok(_) => assert!(!rubs, "{case:?}"),
+                    Err(error) => assert!(
+                        rubs && error.contains(
+                            "thread: the insert's body below its cutting face would rub the stock"
+                        ),
+                        "{case:?}: {error}"
+                    ),
+                }
+            }
+            // Planned: every start's pass, refused with the angle to give
+            // the insert, and made with it, or with the clearance for it.
+            let error = plan_err(&three_starts(false, 2., 0.));
+            assert!(
+                error.contains("would rub the stock")
+                    && error.contains("the thread climbs 12.000 mm a turn, 8.11 degrees"),
+                "{error}"
+            );
+            for (clearance, inclination) in [(12., 0.), (2., -8.11)] {
+                let plan = plan(&three_starts(false, clearance, inclination)).unwrap();
+                assert_eq!(plan.reports[0].passes, 3);
+            }
+            // The usual single start is far from it.
+            let mut single = three_starts(false, 3., 0.);
+            if let Some(TurnOperation::Thread { starts, .. }) = single.operations.last_mut() {
+                *starts = 1;
+            }
+            assert_eq!(plan(&single).unwrap().reports[0].passes, 1);
         }
 
         #[test]
