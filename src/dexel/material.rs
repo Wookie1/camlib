@@ -681,9 +681,8 @@ mod tests {
             report.unwrap().gouge.assessment
         };
         // 0.3 mm certified into a wall across `axis` at `at`.
-        let wall = |axis: usize, at: f64, into: f64| {
-            move |p: Vec3| [(p[axis] - at).abs() - into; 2]
-        };
+        let wall =
+            |axis: usize, at: f64, into: f64| move |p: Vec3| [(p[axis] - at).abs() - into; 2];
         let plain = stock.compare_solid(&part, 0., 0.1, &never).unwrap();
         assert_eq!(plain.gouge.assessment, SolidAssessment::DefiniteExcess);
         assert_eq!(
@@ -699,13 +698,8 @@ mod tests {
         assert_eq!(assessed(&wall(1, 0., 0.3)), SolidAssessment::DefiniteExcess);
         // Material left is held to the part all the same.
         let residual = |beyond: Beyond<'_>| {
-            let report = stock.compare_certified(
-                &block([2., 0., 0.], [10.; 3]),
-                0.,
-                0.1,
-                beyond,
-                &never,
-            );
+            let report =
+                stock.compare_certified(&block([2., 0., 0.], [10.; 3]), 0., 0.1, beyond, &never);
             report.unwrap().residual.assessment
         };
         assert_eq!(residual(&wall(0, 2., 1.)), SolidAssessment::DefiniteExcess);

@@ -1444,7 +1444,11 @@ impl PartProof {
                 setup,
                 tool,
                 pose,
-                (check.gouge_tolerance_mm, check.clearance_mm, check.max_tests),
+                (
+                    check.gouge_tolerance_mm,
+                    check.clearance_mm,
+                    check.max_tests,
+                ),
                 cancel,
             )?
         {

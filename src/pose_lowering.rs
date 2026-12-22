@@ -980,12 +980,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
     /// still while the tool turns about it, the feed says nothing of the tip:
     /// the tool's gauge point is held to it, the point farthest from the tip,
     /// so that no part of the cutter outruns the programmed feed.
-    fn least_seconds(
-        &self,
-        motion: &Motion,
-        demand: &JointDemand,
-        rotary: &[[f64; 2]; 2],
-    ) -> f64 {
+    fn least_seconds(&self, motion: &Motion, demand: &JointDemand, rotary: &[[f64; 2]; 2]) -> f64 {
         let least = self.limits.least_seconds(
             demand,
             motion.feed_mm_min,

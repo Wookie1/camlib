@@ -815,7 +815,9 @@ impl PartPiece<'_> {
         let mut check = Check {
             pose,
             fixed: pose.fixed_axis(),
-            guard: surface.guard(start.tip).max(surface.guard(pose.pose(1.)?.tip)),
+            guard: surface
+                .guard(start.tip)
+                .max(surface.guard(pose.pose(1.)?.tip)),
             tests: 0,
             max_tests,
             cancel,
@@ -875,7 +877,9 @@ impl PartPiece<'_> {
         // small share of the work, so that a close one costs little.
         let spent = check.tests;
         check.max_tests = max_tests.min(spent.saturating_add(256));
-        let whole = surface.prove(&blunt("holder", around), &mut check)?.is_none();
+        let whole = surface
+            .prove(&blunt("holder", around), &mut check)?
+            .is_none();
         (check.tests, check.max_tests) = (spent, max_tests);
         if !whole {
             for part in parts {
