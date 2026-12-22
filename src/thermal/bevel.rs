@@ -354,9 +354,11 @@ pub struct BevelCutReport {
     pub pierces: usize,
     /// Passes fired in an open hole instead of pierced (`slug`).
     pub open_starts: usize,
-    /// Leads that run across a kerf cut before them with the beam on, where
-    /// it has no plate under it for a moment: those of the later passes of an
-    /// edge, which is pierced beyond its earlier kerf.
+    /// How often the beam, on, runs across a kerf of an earlier firing, where
+    /// it has no plate under it for a moment: a later pass of an edge on its
+    /// leads, and at the corners, where it runs on past the part and comes
+    /// back. Of each firing, at the face of the sheet, top or bottom, where
+    /// it crosses more often.
     pub kerf_crossings: usize,
     /// Loop order: (part index, hole index or None for the outline).
     pub order: Vec<(usize, Option<usize>)>,
@@ -575,7 +577,7 @@ struct Planner<'a, C: CancelSignal> {
     torch: Vec<[f64; 2]>,
     sheet: [P2; 2],
     corners: Vec<CornerReport>,
-    /// Leads that run across a kerf cut before them.
+    /// How often the beam has run across a kerf cut before.
     crossings: usize,
     diagnostics: Vec<String>,
     cancel: &'a C,
@@ -1435,6 +1437,20 @@ impl<C: CancelSignal> Planner<'_, C> {
             cross(gap, end.tangent) / det,
         );
         let least = (-past).max(before).max(0.);
+        // The arc touches both lines this far, or more, from where they
+        // cross. Where the tilt changes it does so over half of one of the
+        // straight stretches: that is at least as long as the change swings
+        // the beam's foot across under the sheet, so the head never tilts
+        // over one place of the plate, whose point the control is told.
+        let swing = (first - last).abs();
+        let orders = if one {
+            vec![(true, least)]
+        } else {
+            vec![
+                (true, least.max(2. * swing - past)),
+                (false, least.max(2. * swing + before)),
+            ]
+        };
         let on = |e: &End, along: f64, lean: f64| {
             let top = add(e.stand.top, e.tangent, along);
             Stand {
@@ -1444,14 +1460,12 @@ impl<C: CancelSignal> Planner<'_, C> {
         };
         let sweep = turn - turn.signum() * TAU;
         let left = [-end.tangent[1], end.tangent[0]];
-        let attempt = |room: f64| -> Result<Option<Vec<Leg>>, String> {
-            // The arc touches both lines this far from where they cross.
-            let touch = least + room;
+        let attempt = |touch: f64| -> Result<Option<Vec<Leg>>, String> {
             let radius = touch * metallic::tan((PI - turn.abs()) / 2.);
             let (run, back) = (past + touch, touch - before);
-            for tilt_first in [true, false] {
-                if one && !tilt_first {
-                    break;
+            for &(tilt_first, from) in &orders {
+                if touch < from - 1e-9 {
+                    continue;
                 }
                 let held = if tilt_first { last } else { first };
                 let begin = on(end, run, held);
@@ -1484,8 +1498,11 @@ impl<C: CancelSignal> Planner<'_, C> {
             }
             Ok(None)
         };
-        let mut under = 0.;
-        for size in self.sizes(reach) {
+        let mut places: Vec<f64> = self.sizes(reach).into_iter().map(|s| least + s).collect();
+        places.extend(orders.iter().map(|o| o.1));
+        places.sort_by(f64::total_cmp);
+        let mut under = least;
+        for size in places {
             if self.cancel.is_cancelled() {
                 return Err("bevel cut planning cancelled".into());
             }
@@ -2107,19 +2124,38 @@ impl<C: CancelSignal> Planner<'_, C> {
             .map_err(|e| format!("{}: {e}", lp.name()))?;
         }
         let (sheet, fine) = ([self.bottom, self.top], self.half / 4.);
-        for lead in [Part::LeadIn, Part::LeadOut] {
-            for leg in chain.legs.iter().filter(|l| l.part == lead) {
-                if self.kerfs.crossed(&self.pose(leg)?, sheet, fine)? {
-                    self.crossings += 1;
-                    break;
-                }
-            }
-        }
+        let track = [
+            self.track(&chain.legs, self.top)?,
+            self.track(&chain.legs, self.bottom)?,
+        ];
+        self.crossings += self.kerfs.crossings(&track);
         for leg in &chain.legs {
             let pose = self.pose(leg)?;
             self.kerfs.add(&pose, sheet, fine)?;
         }
+        self.kerfs.keep(track);
         Ok(())
+    }
+    /// Where the beam's axis runs over the level `z`, in short lines.
+    fn track(&self, legs: &[Leg], z: f64) -> Result<Vec<P2>, String> {
+        let mut track: Vec<P2> = vec![];
+        for leg in legs {
+            let turn = match (&leg.curve, &leg.axis) {
+                (Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. }, _) => *sweep_rad,
+                (_, AxisLaw::Turn { angle_rad, .. }) => *angle_rad,
+                _ => 0.,
+            };
+            // Only what crosses what is read from it: a twentieth of a
+            // radian a line is as good as the curve.
+            let count = (turn.abs() / 0.05).ceil().max(1.) as usize;
+            let pose = self.pose(leg)?;
+            for k in usize::from(!track.is_empty())..=count {
+                let p = pose.pose(k as f64 / count as f64)?;
+                let l = (p.tip[2] - z) / p.axis[2];
+                track.push([p.tip[0] - l * p.axis[0], p.tip[1] - l * p.axis[1]]);
+            }
+        }
+        Ok(track)
     }
 
     /// How much longer than given a lead-in is tried, up to the sheet's size.

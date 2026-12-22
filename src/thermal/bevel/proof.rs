@@ -339,11 +339,43 @@ fn swept(pose: &PoseMove, sheet: [f64; 2], fine: f64) -> Result<Vec<([Vec3; 4], 
     Ok(found)
 }
 
+/// How often two paths of short lines cross. A point on a line counts to its
+/// left, so a path through a corner of the other crosses it once.
+fn met(a: &[P2], b: &[P2]) -> usize {
+    let left = |p: P2, q: P2, r: P2| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]) >= 0.
+    };
+    let extent = |t: &[P2], k: usize| {
+        t.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |e, p| {
+            [e[0].min(p[k]), e[1].max(p[k])]
+        })
+    };
+    let apart = |k: usize| {
+        let (u, v) = (extent(a, k), extent(b, k));
+        u[0] > v[1] || v[0] > u[1]
+    };
+    if apart(0) || apart(1) {
+        return 0;
+    }
+    a.windows(2)
+        .map(|s| {
+            b.windows(2)
+                .filter(|t| {
+                    left(s[0], s[1], t[0]) != left(s[0], s[1], t[1])
+                        && left(t[0], t[1], s[0]) != left(t[0], t[1], s[1])
+                })
+                .count()
+        })
+        .sum()
+}
+
 /// The kerfs already cut, as the hulls of their beams' axes within the
 /// sheet: where there may be no plate left to pierce.
 #[derive(Default)]
 pub(super) struct Kerfs {
     hulls: Vec<([Vec3; 4], f64)>,
+    /// Where each firing's axis ran, at the sheet's top and at its bottom.
+    tracks: Vec<[Vec<P2>; 2]>,
 }
 impl Kerfs {
     pub fn is_empty(&self) -> bool {
@@ -354,19 +386,22 @@ impl Kerfs {
         self.hulls.extend(swept(pose, sheet, fine)?);
         Ok(())
     }
-    /// Whether a move runs across a kerf: the two axes meet in the sheet.
-    pub fn crossed(&self, pose: &PoseMove, sheet: [f64; 2], fine: f64) -> Result<bool, String> {
-        for (points, error) in swept(pose, sheet, fine)? {
-            let own = bounds(&points);
-            for (kerf, more) in &self.hulls {
-                let (low, high) = bounds(kerf);
-                let room = error + more + 1e-9;
-                if !apart(&own, &low, &high, room) && separation(&points, kerf).0 <= room {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+    /// The whole way of a firing just cut, at the sheet's top and bottom.
+    pub fn keep(&mut self, track: [Vec<P2>; 2]) {
+        self.tracks.push(track);
+    }
+    /// How often a firing runs across the kerfs before it, at the face of the
+    /// sheet where that is more often. (A tilted pass runs along the kerf of
+    /// the one before it all the way, the one above the other: at neither face
+    /// does it cross it there.)
+    pub fn crossings(&self, track: &[Vec<P2>; 2]) -> usize {
+        let at = |face: usize| -> usize {
+            self.tracks
+                .iter()
+                .map(|t| met(&t[face], &track[face]))
+                .sum()
+        };
+        at(0).max(at(1))
     }
     /// No kerf's axis comes within `needed` of the beam from `a` to `b`, the
     /// part of it that is in the sheet.
@@ -382,7 +417,21 @@ impl Kerfs {
 
 #[cfg(test)]
 mod tests {
-    use super::separation;
+    use super::{met, separation};
+
+    #[test]
+    fn paths_cross_as_often_as_drawn() {
+        let zigzag = [[0., 0.], [2., 2.], [4., 0.], [6., 2.]];
+        assert_eq!(met(&zigzag, &[[0., 1.], [6., 1.]]), 3);
+        assert_eq!(met(&zigzag, &[[0., 3.], [6., 3.]]), 0);
+        // Beside its end, and through a corner of a straight path: once.
+        assert_eq!(met(&zigzag, &[[0., 1.], [0.5, 1.]]), 0);
+        let straight = [[0., 0.], [1., 0.], [2., 0.]];
+        assert_eq!(met(&straight, &[[1., -1.], [1., 1.]]), 1);
+        assert_eq!(met(&[[1., 1.], [1., -1.]], &straight), 1);
+        // Along each other they do not cross.
+        assert_eq!(met(&straight, &[[0., 0.5], [2., 0.5]]), 0);
+    }
 
     #[test]
     fn the_distance_between_hulls_is_the_hand_worked_one() {

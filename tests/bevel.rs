@@ -349,6 +349,56 @@ fn the_beam_is_never_inside_the_part_on_a_corner_loop() {
     }
 }
 
+/// How often the second firing's beam runs across the path of the first, at
+/// the face of the sheet where it does so more often: both paths from the
+/// moves, in short lines, every pair solved for where the two meet.
+fn crossings(events: &[Event]) -> usize {
+    let mut fired: Vec<Vec<Motion>> = vec![];
+    let mut on = false;
+    for e in events {
+        match e {
+            Event::Beam { power_percent } => {
+                on = *power_percent > 0.;
+                if on {
+                    fired.push(vec![]);
+                }
+            }
+            Event::Motion { motion } if on && motion.kind != MoveKind::Plunge => {
+                fired.last_mut().unwrap().push(motion.clone());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(fired.len(), 2);
+    let path = |moves: &[Motion], z: f64| -> Vec<[f64; 2]> {
+        let mut out: Vec<[f64; 2]> = moves
+            .iter()
+            .flat_map(|m| (0..40_i32).map(move |k| foot(m, f64::from(k) / 40., z)))
+            .collect();
+        out.push(foot(moves.last().unwrap(), 1., z));
+        out
+    };
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let count = |z: f64| {
+        let (first, second) = (path(&fired[0], z), path(&fired[1], z));
+        let mut found = 0;
+        for a in first.windows(2) {
+            for b in second.windows(2) {
+                let r = [a[1][0] - a[0][0], a[1][1] - a[0][1]];
+                let s = [b[1][0] - b[0][0], b[1][1] - b[0][1]];
+                let d = [b[0][0] - a[0][0], b[0][1] - a[0][1]];
+                let det = cross(r, s);
+                let (u, v) = (cross(d, s) / det, cross(d, r) / det);
+                found += usize::from(
+                    det.abs() > 1e-14 && (0. ..1.).contains(&u) && (0. ..1.).contains(&v),
+                );
+            }
+        }
+        found
+    };
+    count(0.).max(count(10.))
+}
+
 #[test]
 fn a_y_bevel_keeps_its_land() {
     let bevels = serde_json::json!([{
@@ -373,9 +423,15 @@ fn a_y_bevel_keeps_its_land() {
         // The part: straight up to 3 mm, then in by tan 30 for each mm.
         never_inside(&motions, |p, z| in_rect(p, -(z - 3.).max(0.) * TAN30));
         assert_eq!((plan.report().passes, plan.report().pierces), (2, 2));
-        // The second pass is pierced beyond the first one's kerf: its lead-in
-        // and its lead-out run across that, the first pass's across none.
-        assert_eq!(plan.report().kerf_crossings, 2);
+        // The land's beam runs 0.755 mm outside the drawing, the bevel's at
+        // the top 7 tan 30 - 0.755 / cos 30 = 3.170 mm inside it, and both on
+        // past a corner by 3 tan 30 + 0.0058 = 1.738 mm, the land's rolling
+        // round it at 0.755 mm instead. So at the top the bevel's path leaves
+        // over the land's beyond each corner and comes back over it: twice a
+        // corner, whichever is cut first.
+        let crossed = plan.report().kerf_crossings;
+        assert_eq!(crossed, crossings(&events));
+        assert!(crossed >= 8, "{crossed}");
         // Where the two cuts' faces cross, on the side at y = 25: the least
         // distance of each pass's beam from it at the bottom and at the top.
         let reach = |tilted: bool, z: f64| {
@@ -402,43 +458,106 @@ fn a_y_bevel_keeps_its_land() {
     }
 }
 
-#[test]
-fn a_later_pass_is_pierced_beyond_the_kerf_of_the_first() {
-    // Leads of 1 mm: the first pass has room for its pierce, the second would
-    // stand over the first one's kerf.
-    let bevels = serde_json::json!([{
+/// The first fed move of the second firing.
+fn second_start(events: &[Event]) -> Motion {
+    let mut fired = 0;
+    for e in events {
+        match e {
+            Event::Beam { power_percent } if *power_percent > 0. => fired += 1,
+            Event::Motion { motion } if fired == 2 => return motion.clone(),
+            _ => {}
+        }
+    }
+    panic!("fired {fired} times");
+}
+fn y_top(angle_deg: f64) -> serde_json::Value {
+    serde_json::json!([{
         "on": {"kind": "outlines"},
-        "bevel": {"shape": {"kind": "y_top", "angle_deg": 30., "land_mm": 3.}, "drawn": "land", "feed_mm_min": 900.}
-    }]);
-    let extra = serde_json::json!({
+        "bevel": {"shape": {"kind": "y_top", "angle_deg": angle_deg, "land_mm": 3.},
+                  "drawn": "land", "feed_mm_min": 900.}
+    }])
+}
+/// Leads of 1 mm: enough for the first pass of an edge, and over its kerf for
+/// the second.
+fn short_leads() -> serde_json::Value {
+    serde_json::json!({
         "pass_order": ["land", "top"], "pierce_clearance_mm": 0.2,
         "lead_in": {"length_mm": 0., "radius_mm": 1.}, "lead_out": {"length_mm": 0., "radius_mm": 0.}
-    });
-    let op = operation(part(rect(30., 25., 90., 65.)), bevels, extra);
-    let (events, plan) = run(op, &sheet(120., 90.), [0., 0., 40.]).unwrap();
+    })
+}
+
+#[test]
+fn a_later_pass_is_pierced_beyond_the_kerf_of_the_first() {
+    // A disc has no corner to come in by. Its land is cut 20.755 mm from the
+    // middle. The bevel at 35 degrees, tan 0.700208, cos 0.819152, runs
+    // 0.755 / cos = 0.92169 mm off a face that is 7 tan = 4.90145 mm inside the
+    // drawing at the top: 3.97976 mm inside, and 10 tan further out at the
+    // bottom.
+    let op = operation(part(circle([60., 50.], 20.)), y_top(35.), short_leads());
+    let (events, plan) = run(op, &sheet(120., 100.), [0., 0., 40.]).unwrap();
     let motions = moves(&events);
     joined(&motions);
-    never_inside(&motions, |p, z| in_rect(p, -(z - 3.).max(0.) * TAN30));
+    let from = |p: [f64; 2]| (p[0] - 60.).hypot(p[1] - 50.);
+    never_inside(&motions, |p, z| 20. - (z - 3.).max(0.) * 0.700_207_538 - from(p));
     let report = plan.report();
+    // In over the land's kerf once, and no lead-out: 1 crossing.
     assert_eq!((report.passes, report.pierces, report.kerf_crossings), (2, 2, 1));
+    assert_eq!(crossings(&events), 1);
+    // The lengths tried are 1.5, 2.1, 2.94, 4.116 and 5.762 mm. With the
+    // radius of 1 the pierce stands at the top 4.116 + 1 - 3.980 - 0.755 =
+    // 0.381 mm outside the land's axis with the fourth, too near, and 2.028 mm
+    // with the fifth.
     let said: Vec<_> = report
         .diagnostics
         .iter()
         .filter(|d| d.contains("pass 2") && d.contains("beyond the kerfs already cut"))
         .collect();
     assert_eq!(said.len(), 1, "{:?}", report.diagnostics);
-    // The land's kerf runs 0.75 + 0.005 mm outside the rectangle, 1.5 mm
-    // wide: the second pierce, as wide, is whole where the two axes are 1.5 mm
-    // apart, at every depth.
-    let second = motions
-        .iter()
-        .filter(|m| !m.kind.is_rapid())
-        .find(|m| pose(m).pose(0.).unwrap().axis[2] < 0.9)
-        .unwrap();
+    assert!(said[0].contains("5.762 mm straight and 1.000 mm radius"), "{}", said[0]);
+    // Whole plate: the two axes, of beams 1.5 mm wide, are that far apart at
+    // every depth.
+    let start = second_start(&events);
     for z in [0., 5., 10.] {
-        let out = -in_rect(foot(second, 0., z), 0.755);
+        let out = from(foot(&start, 0., z)) - 20.755;
         assert!(out >= 1.5, "{out} mm from the first kerf at {z}");
     }
+}
+
+#[test]
+fn a_later_pass_may_come_in_past_a_corner() {
+    // On a rectangle the given lead of 1 mm does without more. The bevel's face
+    // carried on to the sheet's bottom stands 3 tan 30 = 1.7321 mm outside the
+    // drawing, so the pass begins 1.7321 + 0.0058 = 1.7378 mm before the corner
+    // in line with its edge, in the scrap, and is pierced 1 mm before that:
+    // 2.7378 mm from the corner, where the land's axis, which rolls round it at
+    // 0.755 mm, is 1.9828 mm away. The kerfs are 1.5 mm wide: whole plate.
+    let op = operation(part(rect(30., 25., 90., 65.)), y_top(30.), short_leads());
+    let (events, plan) = run(op, &sheet(120., 90.), [0., 0., 40.]).unwrap();
+    let motions = moves(&events);
+    joined(&motions);
+    never_inside(&motions, |p, z| in_rect(p, -(z - 3.).max(0.) * TAN30));
+    let report = plan.report();
+    assert_eq!((report.passes, report.pierces), (2, 2));
+    assert!(
+        !report.diagnostics.iter().any(|d| d.contains("beyond the kerfs already cut")),
+        "{:?}",
+        report.diagnostics
+    );
+    let start = second_start(&events);
+    let out = |z: f64| {
+        let p = foot(&start, 0., z);
+        let past = [(30. - p[0]).max(p[0] - 90.).max(0.), (25. - p[1]).max(p[1] - 65.).max(0.)];
+        past[0].hypot(past[1]) - 0.755
+    };
+    assert!((out(10.) - 1.982_8).abs() < 1e-3, "{}", out(10.));
+    for z in [0., 5., 10.] {
+        assert!(out(z) >= 1.5, "{} mm from the first kerf at {z}", out(z));
+    }
+    // It still runs over the land's kerf: on the cut itself on the way in and
+    // on the way out at that corner, and twice or more at each of the other
+    // three.
+    assert_eq!(report.kerf_crossings, crossings(&events));
+    assert!(report.kerf_crossings >= 8, "{}", report.kerf_crossings);
 }
 
 #[test]
@@ -1322,6 +1441,26 @@ fn a_following_head_changes_its_tilt_along_a_straight_stretch() {
         in_plate(p, [d * TAN30, 0., d * TAN30, -d * 0.363_970_234])
     });
     follows(&motions);
+    // Never over one place of the plate: the way at the sheet's top is at
+    // least as long as the change swings the beam's foot across below, for the
+    // V and the A side 10 (tan 30 + tan 20) = 9.413 mm.
+    let mut most = 0_f64;
+    for m in motions.iter().filter(|m| !m.kind.is_rapid()) {
+        let lean = |s: f64| {
+            let (top, bottom) = (foot(m, s, 10.), foot(m, s, 0.));
+            [bottom[0] - top[0], bottom[1] - top[1]]
+        };
+        let (a, b) = (lean(0.), lean(1.));
+        if (a[0].hypot(a[1]) - b[0].hypot(b[1])).abs() < 1e-9 {
+            continue;
+        }
+        let swing = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let (from, to) = (foot(m, 0., 10.), foot(m, 1., 10.));
+        let run = (to[0] - from[0]).hypot(to[1] - from[1]);
+        assert!(run >= swing - 1e-6, "move {}: {run} for {swing}", m.id);
+        most = most.max(swing);
+    }
+    assert!((most - 10. * (TAN30 + 0.363_970_234)).abs() < 1e-6, "{most}");
     assert_eq!(plan.report().corners.len(), 4);
     let tilting = motions
         .iter()

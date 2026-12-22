@@ -4972,7 +4972,8 @@ cut = BevelCut("bevel", torch, parts,
   need a radius or run in line with the edge, a corner loop is an arc that
   goes the long way round and crosses its own kerf once (the manual's "arc
   corner loop"), and the tilt changes on a straight stretch before or after
-  it. A lead's radius on a wide V has to clear the foot of the leaning beam,
+  it, at least as long as `thickness` times the change of the angle's tangent. A
+  lead's radius on a wide V has to clear the foot of the leaning beam,
   `thickness * tan(angle)` further out than the cut at the top. A sharp inside
   corner between bevels is refused: round it in the drawing. Leave it `"free"`
   on a control that moves both joints as it is told.
@@ -4984,15 +4985,16 @@ cut = BevelCut("bevel", torch, parts,
   where it has to be: in fixed order over the lead's shape and the places round
   the loop, the shortest that is proven clear of every part. It is refused only
   where none of them ends on whole plate.
-- **Crossing an open kerf.** Such a lead runs over the earlier kerf with the
-  beam on, and there the arc has no plate under it for a moment, where a plasma
-  arc can stretch or go out. A Y bevel's second pass does it twice, on its
-  lead-in and its lead-out, and so does each of a K bevel's later passes. The
-  report's `kerf_crossings` counts these leads; without a lead-out
-  (`lead_out=Lead(0, 0)`) there are half as many, and `pass_order` says which
-  pass goes first.
   In a hole the leads are shortened, or the pierce moved to about the middle,
   where they do not fit; the report's `diagnostics` say so.
+- **Crossing an open kerf.** A later pass runs over the earlier kerf with the
+  beam on, and there the arc has no plate under it for a moment, where a plasma
+  arc can stretch or go out: once on its way in, once on its way out, and at
+  every sharp corner at least twice, as it runs on past the part and comes back.
+  Pierced past a corner, it crosses on the cut itself and not on its lead. The
+  report's `kerf_crossings` counts them all, for each firing at the face of the
+  sheet where there are more; without a lead-out (`lead_out=Lead(0, 0)`) there
+  is one less on an edge, and `pass_order` says which pass goes first.
 - **Holes in several passes.** The first pass cuts the slug free. `slug` says
   what your table does with it: `"stays"` (the later passes pierce it) or
   `"falls"` (they fire in the open hole with `BeamStart`, which only some
