@@ -34,7 +34,6 @@ from .motion import (
     Cycle,
     CutterCompensation,
     SpindleOrient,
-    RotaryClamp,
     Beam,
     BeamMark,
     BeamStart,

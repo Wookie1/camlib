@@ -325,9 +325,7 @@ def lathe(on, start, stations=STATIONS, first="cnmg", offsets=None):
             options=crash.MachineCheckOptions(1e-5, 0.05, 20_000_000, 16, camlib.StockContactOptions()),
             kinematics=on.kinematics("radial"),
         ),
-        Turret(
-            axis=(0, 0, 1), point_mm=(0, 0, 0), stations_deg={tool: angle for tool, (_, angle) in stations.items()}
-        ),
+        Turret(axis=(0, 0, 1), point_mm=(0, 0, 0), stations_deg={tool: angle for tool, (_, angle) in stations.items()}),
     )
 
 
