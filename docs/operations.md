@@ -5355,7 +5355,11 @@ P-clamp holder is `TurningSeat(-6, -6)`. Negative rake tilts the face up away
 from the edge and negative inclination makes the nose the lowest point of the
 major edge; together they back both flanks of a negative insert off the work.
 The other sign of either puts a flank into the stock, and the cut is refused
-as a rub.
+as a rub. So is an ordinary cut along the work with a negative insert (ISO
+clearance letter N) declared on a flat seat, `TurningSeat(0, 0)`: with no
+clearance of its own its straight sides rub by the feed alone, 0.011 mm at
+0.25 mm a turn, 5 mm below the edge at radius 18. Declare the seat its holder
+has.
 
 A lathe setup's `tolerance_mm` is what every move may be into the part, the
 posted program's moves included: `Job.post` reads the program back and checks
@@ -5993,7 +5997,8 @@ roughing setup its allowance.
     lies wholly inside the space the face swept (in steps under its curved
     end, on the refusing side) and is credited only where it reaches the
     surface: the overhang, and the space under it, count as stock for the
-    body, the holder and rapids until a later cut takes it. (A rapid that
+    body, the holder and rapids until a later cut takes it; the bin is then
+    as low as the cuts together left it. (A rapid that
     leaves the wall straight after a cut may pass through what that cut
     swept.) For example, when inch rounding leaves a groove wall 0.001 mm
     inside a bin, the shoulder keeps its full height at that wall (#509).

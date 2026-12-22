@@ -111,9 +111,13 @@
 //! 3 mm below the face at r 16, that is 0.0075 mm: more than the guard at
 //! ordinary feeds. So every point must be clear with that much added ahead of
 //! it, along the move. The share of a turn is taken from the least v the
-//! piece has (in a bore: the least its part in the stock has), so it is
-//! linear in s, and the hull of the piece's points with those ahead of them
-//! holds every point's. What is above the plane, a clamp over the face, was
+//! piece has, so it is linear in s, and the hull of the piece's points with
+//! those ahead of them holds every point's. (In a bore the insert or the bar
+//! may reach to the axis and past it, where there is no stock. There a piece
+//! is taken in parts, each half as far from the axis as the last, down to
+//! the hole's radius (`Feed::bands`); and what is past the axis is held to
+//! half a turn of the feed: that wall was cut no longer ago.) What is above
+//! the plane, a clamp over the face, was
 //! last cut up to a whole turn before: it must be a whole feed behind the
 //! edge. Two bounds take the place of the count:
 //!
@@ -542,25 +546,21 @@ fn over(a: Range, b: Range) -> Range {
     times(a, [1. / b[1], 1. / b[0]])
 }
 
-/// Whether a piece of the tool, its points (u, v, y) from the nose centre,
-/// reaches across the spindle axis with the nose centre at any of `centres`.
-pub(crate) fn crosses_axis(piece: &[P3], centres: &[P2]) -> bool {
-    range(piece.iter().map(|p| p[1]))[0] + range(centres.iter().map(|c| c[1]))[0] < 0.
-}
-
 /// Where a convex piece of the tool may be by radius, its points (u, v, y)
 /// from the nose centre at `c`: points (u, r) whose hull holds (u, √(v² +
 /// y²)) of every point of it. A point's radius is at least its v and at
 /// most what the radii of the piece's corners span (it is a convex
-/// function), so every corner's v and radius are enough; in a bore a piece
-/// `across` the axis comes down to radius 0.
-pub(crate) fn radii(piece: &[P3], c: P2, inner: bool, across: bool) -> Vec<P2> {
+/// function), so every corner's v and radius are enough. (A boring bar or
+/// its insert reaches across the axis. Its corners there keep their v, on
+/// the axis's other side: taken to radius 0 instead, the points of the front
+/// at the wall and at the axis spanned a sheet square to the axis, in front
+/// of a leading edge that leans back, and the hole there counted as rubbed.)
+pub(crate) fn radii(piece: &[P3], c: P2) -> Vec<P2> {
     piece
         .iter()
         .flat_map(|p| {
             let (u, v) = (c[0] + p[0], c[1] + p[1]);
-            let low = if inner && across { 0. } else { v };
-            [[u, v.hypot(p[2])], [u, low]]
+            [[u, v.hypot(p[2])], [u, v]]
         })
         .collect()
 }
@@ -581,7 +581,8 @@ pub(crate) struct Feed {
     /// The advance in one turn of the spindle, along each direction the move
     /// has over the step. Empty: none known.
     pub(crate) ways: Vec<P2>,
-    /// In a bore: the least radius of the hole the step finds.
+    /// In a bore: the least radius of the hole the step finds, where the
+    /// tool can be.
     pub(crate) hole: Option<f64>,
     /// The nearest to the axis the advance is counted for: closer in, as if
     /// there.
@@ -591,6 +592,14 @@ pub(crate) struct Feed {
 /// A part of a tool piece: its points (u, v, y) from the nose centre, each
 /// with how far ahead of it the feed moves what it must keep clear of.
 pub(crate) type Lagging = Vec<(P3, Vec<P2>)>;
+
+/// How many times nearer the axis, by halves, a piece in a bore is taken in
+/// parts (`Feed::bands`).
+const MOST_BANDS: usize = 5;
+
+/// A part of a piece, how near the axis it can be, and whether it is on the
+/// far side of it from the nose.
+type Band = (Vec<P3>, f64, bool);
 
 impl Feed {
     /// A convex piece in the parts below and above the plane the face is
@@ -614,42 +623,38 @@ impl Feed {
             .collect();
         let deep = range(whole.iter().map(|p| p[2]));
         let off = piece.iter().map(|p| p[2].abs()).fold(0., f64::max);
-        // The least place along the plane of anything beside the piece that
-        // is in the stock, less what the tilt of the plane takes off the
-        // rate it is neared at.
-        let near = match self.hole {
-            Some(hole) => (hole * hole - off * off).max(0.).sqrt(),
-            None => range(piece.iter().map(|p| p[1]))[0] + range(centres.iter().map(|c| c[1]))[0],
+        let halves = if deep[0] < -NOISE && deep[1] > NOISE {
+            Vec::from(cut(&whole, 2, 0.))
+        } else {
+            vec![whole]
         };
         let advance = self
             .ways
             .iter()
             .map(|w| w[0].hypot(w[1]))
             .fold(0., f64::max);
-        let near = near - slope[1].abs() * off - slope[0].abs() * advance / TAU;
-        let rate = 1. / (TAU * near.max(self.least));
-        let halves = if deep[0] < -NOISE && deep[1] > NOISE {
-            Vec::from(cut(&whole, 2, 0.))
-        } else {
-            vec![whole]
-        };
+        // What the tilt of the plane takes off the rate it is neared at.
+        let tilt = slope[1].abs() * off + slope[0].abs() * advance / TAU;
         halves
             .into_iter()
-            .map(|half| {
-                let depths = range(half.iter().map(|p| p[2]));
+            .flat_map(|half| self.bands(half, centres, off))
+            .map(|(part, near, far)| {
+                let rate = 1. / (TAU * (near - tilt).max(self.least));
+                let depths = range(part.iter().map(|p| p[2]));
+                let above = depths[0] < -NOISE;
                 let turns = |depth: f64| {
-                    if depths[0] < -NOISE {
+                    if above {
                         // Above the plane: cut a whole turn ago at most.
                         1.
-                    } else if !insert && depths[1] * rate > 0.5 {
-                        // Below it: no more than half a turn.
+                    } else if far || (!insert && depths[1] * rate > 0.5) {
+                        // Below it: no more than half a turn (and nearly
+                        // that on the far side of the axis).
                         0.5
                     } else {
                         depth.max(0.) * rate
                     }
                 };
-                let above = depths[0] < -NOISE;
-                half.iter()
+                part.iter()
                     .map(|p| {
                         let share = turns(p[2]);
                         let ahead = |way: &P2| {
@@ -665,14 +670,45 @@ impl Feed {
             })
             .collect()
     }
+
+    /// A piece in parts by how near the axis what stands beside them can be,
+    /// along the plane. Outside: as near as its lowest point. In a bore a
+    /// piece may lie across the axis, and only the part beside the wall is
+    /// near any stock; what is beside a point is no nearer the axis than
+    /// that point, nor than the hole. Where the hole is not open yet (the
+    /// solid behind a drilled one) the parts say it alone: the whole insert
+    /// was held to the feed as if it cut within a nose radius of the axis.
+    fn bands(&self, piece: Vec<P3>, centres: &[P2], off: f64) -> Vec<Band> {
+        let centre = range(centres.iter().map(|c| c[1]));
+        let reach = plus(range(piece.iter().map(|p| p[1])), centre);
+        let Some(hole) = self.hole else {
+            return vec![(piece, reach[0], false)];
+        };
+        let least = (hole * hole - off * off).max(0.).sqrt();
+        let [far, mut rest] = cut(&piece, 1, -least - centre[1]);
+        let mut out = vec![(far, least, true)];
+        let mut level = reach[1] / 2.;
+        for _ in 0..MOST_BANDS {
+            if level <= least.max(self.least) {
+                break;
+            }
+            let [low, wall] = cut(&rest, 1, level - centre[0]);
+            out.push((wall, level, false));
+            rest = low;
+            level /= 2.;
+        }
+        out.push((rest, least, false));
+        out.retain(|(part, ..)| !part.is_empty());
+        out
+    }
 }
 
 /// `radii` of a part with the feed counted: each point, and each ahead of
 /// it.
-pub(crate) fn lagging_radii(part: &Lagging, c: P2, inner: bool, across: bool) -> Vec<P2> {
+pub(crate) fn lagging_radii(part: &Lagging, c: P2) -> Vec<P2> {
     part.iter()
         .flat_map(|(p, ahead)| {
-            let at = radii(std::slice::from_ref(p), c, inner, across);
+            let at = radii(std::slice::from_ref(p), c);
             let moved: Vec<P2> = ahead
                 .iter()
                 .flat_map(|d| at.iter().map(move |q| [q[0] + d[0], q[1] + d[1]]))
@@ -710,26 +746,25 @@ impl BladeCurve {
 
     /// Where a piece of the blade's outline may be by radius, over its whole
     /// height, with its nose centre at `c`: points (u, r) whose hull holds
-    /// it. `feed`: the advance toward -u in one turn.
+    /// it. `feed`: the advance toward -u in one turn, which the blade's
+    /// front recedes from as it goes down, by its clearance. (Both are
+    /// proportional to the depth and a side's bend grows with its square, so
+    /// at every depth a point is between its places on the face and at the
+    /// bottom, bent or not.)
     pub(crate) fn radii(&self, piece: &[P3], c: P2, feed: f64) -> Vec<P2> {
         let near = range(piece.iter().map(|p| c[1] + p[1]))[0].max(feed);
-        let ahead = if feed > 0. {
-            (self.deep * (feed / (TAU * near) - self.front)).max(0.)
-        } else {
-            0.
-        };
+        let share = if feed > 0. { feed / (TAU * near) } else { 0. };
+        let back = self.deep * (self.front - share);
         piece
             .iter()
             .flat_map(|p| {
                 let (u, v) = (c[0] + p[0], c[1] + p[1]);
-                let sides = [
+                let below = [
                     v,
                     v.min(self.side(v, self.inner)),
                     v.max(self.side(v, self.outer)),
                 ];
-                sides
-                    .into_iter()
-                    .flat_map(move |r| [[u, r], [u - ahead, r]])
+                std::iter::once([u, v]).chain(below.map(|r| [u + back, r]))
             })
             .collect()
     }
@@ -766,7 +801,6 @@ pub(crate) struct Thread {
     /// The plane the face is seated in: y = slope · (u, v) from the nose
     /// centre.
     slope: P2,
-    inner: bool,
     guard: f64,
 }
 
@@ -798,7 +832,6 @@ impl Thread {
         seat: &[P3; 2],
         path: [P2; 2],
         turn: f64,
-        inner: bool,
         guard: f64,
     ) -> Self {
         let [e, f] = seat;
@@ -818,7 +851,6 @@ impl Thread {
             turn,
             shields,
             slope: seat_slope(seat),
-            inner,
             guard,
         }
     }
@@ -875,14 +907,9 @@ impl Thread {
     /// and it is out of the stock until then.
     fn cell(&self, cell: &[P3], into: &dyn Fn(&[P2]) -> f64) -> f64 {
         let piece: Vec<P3> = cell.iter().map(|p| [p[0], p[1], self.across(p)]).collect();
-        let across = crosses_axis(&piece, &[self.place(0.), self.place(1.)]);
         let until = |t: f64| {
             let ends = [self.place(0.), self.place(t)];
-            into(&hull(
-                ends.iter()
-                    .flat_map(|c| radii(&piece, *c, self.inner, across))
-                    .collect(),
-            ))
+            into(&hull(ends.iter().flat_map(|c| radii(&piece, *c)).collect()))
         };
         let mut least = until(1.);
         let above = cell.iter().any(|p| p[2] < -NOISE);
@@ -1654,7 +1681,7 @@ mod tests {
         let faces = [tooth(1.5, 0., 1.).to_vec()];
         let pass = |length: f64| {
             let path = [[0., 100.], [-length, 0.]];
-            Thread::new(&faces, &LEVEL, path, 3. / length, false, 1e-3)
+            Thread::new(&faces, &LEVEL, path, 3. / length, 1e-3)
         };
         // A finger 0.2 wide, 0.8 to 1.2 above the tip, about u; the stock
         // stands at every radius below u = `to`. Whether it rubs.
@@ -1737,7 +1764,7 @@ mod tests {
             // which stands beyond u = 0.
             let path = [[-2. * hand * lead, nose], [5. * hand * lead, 0.]];
             let faces = [corners(0.).to_vec()];
-            let thread = Thread::new(&faces, &seat, path, 0.2, inside, 1e-3);
+            let thread = Thread::new(&faces, &seat, path, 0.2, 1e-3);
             let into = |p: &[P2]| {
                 let reach = range(p.iter().map(|p| hand * p[0]))[1];
                 let r = range(p.iter().map(|p| p[1]));
@@ -1809,6 +1836,89 @@ mod tests {
                 assert!(exposed_fixed(&flat, &square).is_empty(), "{case:?}");
             }
             assert_eq!(thread.rub(&body, &into) > 0., rubs, "{case:?}");
+        }
+    }
+
+    /// A boring insert that reaches across the axis is held, wherever it is
+    /// beside stock, to at least the part of a turn since that met the face,
+    /// and at the wall to no more than twice it. It was held all over to what cuts a
+    /// nose radius from the axis when the hole did not go on behind the cut.
+    #[test]
+    fn a_boring_insert_is_held_to_the_feed_by_where_each_part_of_it_is() {
+        // From r 9, the wall, across the axis to 3 beyond it; 3 thick.
+        let piece: Vec<P3> = [[0., 0.], [1., 0.], [1., -12.], [0., -12.]]
+            .iter()
+            .flat_map(|p| [[p[0], p[1], 0.], [p[0], p[1], -3.]])
+            .collect();
+        let feed = Feed {
+            ways: vec![[-0.3, 0.]],
+            hole: Some(0.),
+            least: 0.4,
+        };
+        let parts = feed.lagging(&piece, &LEVEL, &[[0., 9.]], true);
+        let mut covered: Vec<Range> = vec![];
+        for part in &parts {
+            covered.push(range(part.iter().map(|(p, _)| 9. + p[1])));
+            for (p, ahead) in part {
+                let (r, y) = (9. + p[1], p[2]);
+                assert_eq!((ahead.len(), ahead[0][1]), (1, 0.));
+                let turns = ahead[0][0] / -0.3;
+                // The way round to the face, from the definition; not asked
+                // within the nose radius of the axis.
+                let way = f64::atan2(-y, r) / TAU;
+                assert!(way <= turns + 1e-12 || r.abs() < 0.4, "{p:?} {turns}");
+                if r > 4.5 + 1e-9 {
+                    // At the wall 0.053 of a turn; no more than twice that.
+                    assert!(turns <= 0.107 * -y / 3. + 1e-12, "{p:?} {turns}");
+                }
+            }
+        }
+        // The parts are the whole piece, end to end.
+        covered.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert!((covered[0][0] + 3.).abs() < 1e-12, "{covered:?}");
+        assert!((covered[covered.len() - 1][1] - 9.).abs() < 1e-12);
+        assert!(covered.windows(2).all(|w| w[1][0] <= w[0][1] + 1e-12));
+        // In a hole that is open all the way the wall's parts alone matter:
+        // no part there is nearer the axis than the hole.
+        let open = Feed {
+            hole: Some(8.),
+            ..feed
+        };
+        for part in open.lagging(&piece, &LEVEL, &[[0., 9.]], true) {
+            for (p, ahead) in part {
+                let turns = ahead[0][0] / -0.3;
+                let most = 3. / (TAU * 7.4);
+                assert!(turns <= most + 1e-3, "{p:?} {turns}");
+            }
+        }
+    }
+
+    /// Where a piece crosses the axis its image is its own edge continued,
+    /// not a sheet from its front at the wall down to the axis.
+    #[test]
+    fn a_piece_across_the_axis_is_no_farther_forward_than_its_edge() {
+        // A leading edge leaning back 5 degrees, from r 9 to 3 past the axis.
+        let lean = 5f64.to_radians().tan();
+        let edge = |r: f64| (9. - r) * lean;
+        let piece = [[edge(9.), 0., 0.], [edge(-3.), -12., 0.], [4., 0., 0.]];
+        let image = hull(radii(&piece, [0., 9.]));
+        for i in 0..=120 {
+            let r = 9. - 0.1 * i as f64;
+            let ahead = [edge(r) - 1e-6, r];
+            let inside = (0..image.len()).all(|k| {
+                let (a, b) = (image[k], image[(k + 1) % image.len()]);
+                (b[0] - a[0]) * (ahead[1] - a[1]) >= (b[1] - a[1]) * (ahead[0] - a[0])
+            });
+            assert!(!inside, "r {r}: {image:?}");
+        }
+        // Every point of it is in the image at its radius: past the axis too.
+        for r in [8., 3., 0., -1., -3.] {
+            let at = [edge(r), f64::abs(r)];
+            let inside = (0..image.len()).all(|k| {
+                let (a, b) = (image[k], image[(k + 1) % image.len()]);
+                (b[0] - a[0]) * (at[1] - a[1]) - (b[1] - a[1]) * (at[0] - a[0]) >= -1e-9
+            });
+            assert!(inside, "r {r}: {image:?}");
         }
     }
 

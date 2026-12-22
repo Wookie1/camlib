@@ -1022,6 +1022,12 @@ fn a_front_bound_behind_stock_not_turned_is_refused_by_name_before_any_move() {
         "{error}"
     );
     // Partly turned in front (to z -10): the stock still standing is named.
+    // The pass at r 21.3 stops with its nose centre at z -10 and its nose at
+    // z -10.8; its edge leans back 5 degrees from there, so at the bar's r
+    // 22.5, 1.2 mm above the centre, it has cut to z -10 - 0.8 / cos 5° +
+    // 1.2 tan 5° = -10.698 only. The bar stands at 22.5 over the nose in the
+    // quarter millimetre from z -10.75 to -10.5. (That was not kept, and z
+    // -10.75 named, until #252.)
     let error = planned(&collar(json!([
         face(),
         between(rough(), None, Some(-10.)),
@@ -1031,7 +1037,7 @@ fn a_front_bound_behind_stock_not_turned_is_refused_by_name_before_any_move() {
     .unwrap();
     assert!(
         error.starts_with("rough30: the roughing pass at radius 21.300")
-            && error.contains("stands up to radius 22.500 between z -20 and z -10.75,"),
+            && error.contains("stands up to radius 22.500 between z -20 and z -10.5,"),
         "{error}"
     );
     // Roughed in front first, as the refusal says: the same operation plans,

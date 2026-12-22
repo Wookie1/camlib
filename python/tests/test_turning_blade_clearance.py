@@ -123,7 +123,7 @@ class FaceGrooveSideTest(unittest.TestCase):
         # No clearance at the front: at 0.03 mm a turn the work 3 mm below the edge, at r 4, was cut 3 / (2 pi 4) of a
         # turn before: 0.0036 mm higher than the edge is now, 0.0029 at r 5. (Planned until #252, which counts the feed.)
         self.assertGreater(0.03 * 3 / (math.tau * 5), 2e-3)
-        with self.assertRaisesRegex(Exception, "would rub the stock .* the blade's front flank, 0 degrees"):
+        with self.assertRaisesRegex(Exception, "would rub the stock .*, 0 degrees of clearance"):
             face_groove(**per_side(0, (0, 15))).plan()
         # The same angles the other way round: the outer side is named.
         with self.assertRaisesRegex(Exception, "the blade's outer side flank, 0 degrees of clearance") as refused:
