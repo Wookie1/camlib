@@ -167,11 +167,21 @@ fn normals(rulings: &[(Vec3, Vec3)]) -> Vec<Vec3> {
     let middle = |i: usize| mix(rulings[i].0, rulings[i].1, 0.5);
     (0..rulings.len())
         .map(|i| {
-            let (a, b) = (i.saturating_sub(1), (i + 1).min(rulings.len() - 1));
-            unit(cross(
-                sub(middle(b), middle(a)),
-                sub(rulings[i].1, rulings[i].0),
-            ))
+            // At an end the way through three rulings, so that it is the
+            // wall's own there and not that of half a strip further on.
+            let last = rulings.len() - 1;
+            let through = |a: usize, b: usize, c: usize| -> Vec3 {
+                let [a, b, c] = [a, b, c].map(middle);
+                std::array::from_fn(|k| 4. * b[k] - 3. * a[k] - c[k])
+            };
+            let way = if i == 0 {
+                through(0, 1, 2)
+            } else if i == last {
+                through(last, last - 1, last - 2).map(|v| -v)
+            } else {
+                sub(middle(i + 1), middle(i - 1))
+            };
+            unit(cross(way, sub(rulings[i].1, rulings[i].0)))
         })
         .collect()
 }
@@ -362,8 +372,8 @@ fn a_twisted_wall_is_certified_against_a_search() {
     agrees(&paraboloid(31, 0.12), &flat, &cylinder(6.), 1., 0.01077);
     // The same from the other side: the wall is its own mirror image.
     agrees(&paraboloid(31, 0.12), &flat, &cylinder(6.), -1., 0.01077);
-    // S2: 0.00569 mm on the wall between two arcs. In 60 strips it is 0.0069:
-    // the cutter's way is in chords then, and so are the normals at the ends.
+    // S2: 0.00569 mm on the wall between two arcs. In 60 strips it is 0.0065:
+    // the cutter's way is in chords then.
     agrees(&between_arcs(241), &flat, &cylinder(6.), 1., 0.00569);
 }
 
