@@ -785,6 +785,9 @@ pub struct PoseMove {
     /// The law's own coordinates (the program's, or for a law of the joints
     /// the part's) placed in the coordinates poses are given in.
     frame: WorkFrame,
+    /// How far along the tool's axis from the law's tip the point given as
+    /// the tip is ([`PoseMove::from_tip`]).
+    from_tip_mm: f64,
 }
 #[derive(Clone, Debug)]
 enum Law {
@@ -881,6 +884,7 @@ impl PoseMove {
                         machine: Box::new(machine.clone()),
                     },
                     frame: WorkFrame::identity(),
+                    from_tip_mm: 0.,
                 });
             }
             AxisLaw::Joints { from_rad, to_rad } => {
@@ -896,13 +900,25 @@ impl PoseMove {
                         machine: Box::new(machine.clone()),
                     },
                     frame: WorkFrame::identity(),
+                    from_tip_mm: 0.,
                 });
             }
         };
         Ok(Self {
             law,
             frame: frame.clone(),
+            from_tip_mm: 0.,
         })
+    }
+
+    /// The same motion told of another point of the tool's axis: the one
+    /// `distance_mm` from the tip toward the spindle (negative: beyond the
+    /// tip). A beam cuts beyond its nozzle, so its cylinder's own tip is
+    /// there.
+    pub fn from_tip(&self, distance_mm: f64) -> Self {
+        let mut moved = self.clone();
+        moved.from_tip_mm += distance_mm;
+        moved
     }
 
     /// The same motion in the coordinates that `frame` places its present
@@ -918,6 +934,7 @@ impl PoseMove {
                 y: place(self.frame.y),
                 z: place(self.frame.z),
             },
+            from_tip_mm: self.from_tip_mm,
         })
     }
 
@@ -976,9 +993,15 @@ impl PoseMove {
             return Err("motion fraction must be finite, in [0,1]".into());
         }
         let axis = sub(self.frame.to_design(self.own_axis(s)), self.frame.origin_mm);
+        let axis = unit(axis).ok_or("a tool axis must be a unit vector")?;
+        let tip = self.frame.to_design(self.own_tip(s)?);
         Ok(Pose {
-            tip: self.frame.to_design(self.own_tip(s)?),
-            axis: unit(axis).ok_or("a tool axis must be a unit vector")?,
+            tip: if self.from_tip_mm == 0. {
+                tip
+            } else {
+                along(tip, axis, self.from_tip_mm)
+            },
+            axis,
         })
     }
 
@@ -1015,7 +1038,9 @@ impl PoseMove {
             start,
             end,
             axis,
-            tip_error_mm: tip_error + GUARD_MM,
+            // A point off the law's tip strays from its own chord as a point
+            // of the axis does (5.2).
+            tip_error_mm: tip_error + self.from_tip_mm.abs() * turn * turn / 8. + GUARD_MM,
             axis_error_rad: turn / 2. + GUARD_RAD,
             axis_bow: turn * turn / 8. + GUARD_RAD,
         })

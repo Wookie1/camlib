@@ -177,6 +177,7 @@ _EXPORTS = {
         ),
         "simulation",
     ),
+    **dict.fromkeys(("BevelCut", "Bevel", "BevelOn"), "bevel"),
     **dict.fromkeys(("Player", "Cursor", "RecordedRun"), "playback"),
     "DexelStockState": "dexel_state",
     **dict.fromkeys(("Limits", "AvoidArea"), "limits"),

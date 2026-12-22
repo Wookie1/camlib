@@ -1186,6 +1186,27 @@ def _plasma_common_line():
     return _options(t.job(t.cut(count=4)))
 
 
+def _plasma_bevel():
+    """A plate with a 30 degree V bevel all round, its corners looped (#19), on tri-dexel stock."""
+    import test_bevel as t
+
+    return _options(t.job(cell=1))
+
+
+def _plasma_bevel_post(program, machine):
+    """The machine a tilted torch runs on: a rotator about the vertical and a tilt, their axes meeting over the gauge
+    point."""
+    import camlib
+
+    head = camlib.Kinematics(
+        (
+            camlib.RotaryJoint("C", "head", (0, 0, 1), (0, 0, 200), max_rate_deg_min=20000, wraps=True),
+            camlib.RotaryJoint("B", "head", (0, 1, 0), (0, 0, 200), max_rate_deg_min=20000, travel_deg=(-60, 60)),
+        )
+    )
+    return dict(machine=replace(machine, kinematics=head))
+
+
 def _plasma_edge_starts():
     from test_thermal import wincnc_edge_start_job
 
@@ -2173,6 +2194,14 @@ WORKLOADS = (
         {"plasma": ("ThermalCut edge starts", 306)},
         _plasma_edge_starts,
         posting=_plasma_edge_post,
+    ),
+    Workload(
+        "plasma-bevel",
+        "thermal",
+        "A plate with a 30 degree V bevel all round, its four corners turned in loops, on tri-dexel stock",
+        {"bevel": ("BevelCut", 19)},
+        _plasma_bevel,
+        posting=_plasma_bevel_post,
     ),
     Workload(
         "lathe-shaft",

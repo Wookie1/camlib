@@ -252,7 +252,7 @@ impl<'a> Profile<'a> {
         let c = &def.cutter;
         if matches!(c.shape, CutterShape::Beam) {
             return Err(
-                "dexel stock models milling cutters; plasma and laser runs use height-field stock"
+                "a beam has no cutter profile: tri-dexel stock sweeps it as a cylinder below its nozzle (thermal::bevel::beam_sweep)"
                     .into(),
             );
         }
@@ -641,6 +641,25 @@ impl DexelStock {
                 self.view
                     .preview_sweep(tool, motion, fraction, options, cancel)?;
             }
+        }
+        if matches!(tool.cutter().definition().shape, CutterShape::Beam) {
+            // A beam cuts below its nozzle, which a cutter's profile does not
+            // describe: it is swept as the cylinder it is (#19).
+            if axis != Axis::PosZ {
+                return Err(
+                    "a straight-down beam runs along the stock's +Z; a tilted one is swept by its pose"
+                        .into(),
+                );
+            }
+            let pose = crate::kinematics::PoseMove::of(
+                motion,
+                &crate::motion::WorkFrame::identity(),
+                options.tolerance_mm,
+                None,
+            )?;
+            return crate::thermal::bevel::beam_sweep(
+                self, tool, motion, &pose, fraction, options, cancel,
+            );
         }
         let profile = Profile::new(tool)?;
         let mut stats = DexelSweepStats::default();

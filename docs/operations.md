@@ -4614,7 +4614,8 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
 Every lead and kerf path is proven not to touch any part, and every pierce
 crater to stay clear of them, before any motion is produced. The simulated
 sheet is cut through wherever the kerf passes. Not modeled: tipped-up parts
-after they are cut free (plan travel heights accordingly) and bevel cutting.
+after they are cut free (plan travel heights accordingly). Bevelled edges are
+[`BevelCut`](#plasma-and-laser-bevel-cutting-bevelcut)'s.
 
 ### Common-line cutting
 
@@ -4837,6 +4838,108 @@ independently decodes the sequence, and keeps ordinary pierces distinct.
 Other supplied posts refuse an edge start unless they implement and check
 a documented controller sequence. Issue #306 also tracks the separate
 scribe work.
+
+## Plasma and laser bevel cutting: `BevelCut`
+
+Weld preparations cut by tilting the torch: V, A, Y, X and K bevels on chosen
+edges of sheet parts, on a machine whose head turns and tilts
+(`Kinematics`: a rotator, then a tilt). The setup's stock is
+`DexelStockSpec`, because a tilted kerf leans under the sheet's top.
+
+```python
+from camlib import Bevel, BevelCut, BevelOn
+
+cut = BevelCut("bevel", torch, parts,
+               bevels=(BevelOn.outlines(Bevel.y_top(30, land_mm=3, drawn="land", feed_mm_min=1400)),
+                       BevelOn.edges([(60, 25)], None)),      # this edge stays straight
+               pass_order=("top", "land"),
+               feed_mm_min=1900, cut_height_mm=6, pierce_height_mm=9, travel_height_mm=40,
+               plunge_mm_min=1000, torch_clearance_mm=1, pierce_delay_s=0.4, power_percent=100,
+               lead_in=camlib.Lead(6, 4), lead_out=camlib.Lead(4, 4),
+               tool_number=1, length_register=1)
+```
+
+- **Shapes** (the usual names: Hypertherm, EDGE Connect Installation and
+  Setup Manual 809340 r1, "Types of bevel cuts", pp. 247-248, and "Plasma
+  Bevel Cutting FAQs"). Angles are from the vertical, depths and lands
+  straight down through the sheet. `Bevel.v`: the top edge cut back through
+  the whole sheet, so the part is widest at the bottom. `Bevel.a`: the bottom
+  edge cut back. `Bevel.y_top`, `Bevel.y_bottom`: the same down to, or up to,
+  a vertical land. `Bevel.x`: both, to a knife edge `top_depth_mm` below the
+  top. `Bevel.k`: both, to a land.
+- **The drawn size** is on the face `drawn` names: the sheet's `"top"` or
+  `"bottom"`, or the `"land"` (the knife edge of a bevel without one). The
+  other face stands `depth * tan(angle)` from it.
+- **Which edges**: `BevelOn.all`, `outlines`, `holes`, `loop(bevel, part,
+  hole)` or `edges(points, bevel)`, each point on one edge. Later entries take
+  edges from earlier ones, and `None` is a straight cut. Lines in line with
+  each other, and arcs of one circle, are one edge.
+- **Passes.** Each face is one pass, in `pass_order`, which an edge with more
+  than one face needs. There is no default, since the order shows on the part
+  (809340 r1, p. 250: a land cut first can leave the edge above it rounded).
+  A part is cut free by its outline's first pass and cut on where it lies.
+- **Cutting data.** A beam tilted by `a` goes through `thickness / cos(a)` of
+  plate; `Bevel.beam_through_mm(thickness)` and the report's
+  `beam_through_mm` give it. Take the kerf, heights and the bevel's own
+  `feed_mm_min` for that thickness. The feed is along the sheet's top: on an
+  arc the nozzle, on another radius, is given the feed that makes it so.
+- **The kerf in three dimensions.** The tool's `kerf_width` is square to the
+  beam. Across the edge it is `kerf / cos(a)` at both faces of the sheet, and
+  the beam's axis runs `(kerf / 2 + allowance) / cos(a)` off the finished
+  face, on arcs (where it sweeps a cone) as on lines. The allowance is the
+  parts' `boundary_error_mm` and half `boundary_tolerance_mm`, square to the
+  face. The report's `faces` give the offsets at the top and the bottom.
+- **Outside corners.** The head turns and tilts on a loop in the scrap ("a
+  corner loop is used by the CAM software to reposition the bevel head",
+  809340 r1, p. 249): on past the corner, across while it turns, and back
+  before the next edge, or square out of one kerf and into the other,
+  whichever is shorter. The size is found: the smallest whose whole beam,
+  through the whole sheet, is proven clear of every part, with its kerf on
+  the sheet. A pass's own start needs none when it begins at a corner
+  (`Lead.line(length, 0)`). Corners of up to 10 degrees between edges of one
+  bevel, a curve drawn as short lines, are rolled round where that is clear.
+- **Inside corners** have no scrap beyond them. The beam leans, within the
+  face it is cutting, until it stands along the line the two faces meet in,
+  and leans back along the next face, so both are cut to the corner at every
+  depth but for the kerf's own rounding. For two 30 degree bevels at a square
+  corner that line leans 39.2 degrees; the head must reach it, and the report
+  gives every corner's `angle_deg`.
+- **No room for a loop**: the cut is refused naming the corner.
+  `repierce_corners=True` stops past the corner instead, turns the head above
+  the sheet and pierces again beside the next edge.
+- **Leads and pierces** tilt with the cut they belong to. The pierce keeps
+  half the kerf and `pierce_clearance_mm` from every part along its whole
+  tilted length, stands on the sheet, and stands on plate that no earlier
+  kerf has opened at any depth: a later pass begins elsewhere, or is refused.
+  In a hole the leads are shortened, or the pierce moved to about the middle,
+  where they do not fit; the report's `diagnostics` say so.
+- **Holes in several passes.** The first pass cuts the slug free. `slug` says
+  what your table does with it: `"stays"` (the later passes pierce it) or
+  `"falls"` (they fire in the open hole with `BeamStart`, which only some
+  posts have a word for). There is no default.
+- **The torch above the sheet.** `cut_height_mm` and `pierce_height_mm` are
+  along the beam. Tilted, the nozzle's low side comes down: a nozzle 20 mm
+  across at 30 degrees reaches 5 mm lower than its centre. The gap from every
+  part of the declared nozzle and body to the sheet is at least
+  `torch_clearance_mm`, while cutting, piercing and turning at
+  `travel_height_mm`, or the cut is refused with the height that clears it.
+  What an earlier pass has cut away is taken to be still there.
+- **Height control** is `"off"` unless set: `"straight"` turns it on over the
+  cuts whose beam is vertical, `"all"` over tilted ones too. A control that
+  follows the arc voltage moves the torch along Z, which shifts a tilted cut
+  sideways: use `"all"` only where the controller's manual documents height
+  control for bevels (EDGE Connect does: 809340 r1, p. 134).
+
+Every fed move is proven clear of the finished side faces of every part, by
+the beam's cylinder through the whole sheet, before any motion is produced.
+The sheet is then cut by that cylinder (`docs/multi-axis.md` 5.7, 9.2), so the
+simulated edge has its bevel. The moves are planned with the beam's direction
+on each (`motion["axis"]`) and are lowered and posted by the machine's
+kinematics like any turning axis.
+
+Not included: leads kept off chosen edges, nesting room for bevels, common
+lines, bridges, micro-joints and chains; a straight sheet's `ThermalCut` has
+them and may cut other parts of the same sheet in the same run.
 
 ## Plasma and laser marking: `ThermalMark`
 

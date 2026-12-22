@@ -47,6 +47,7 @@ pub enum OperationReport<'a> {
     VCarve(&'a crate::vcarve::VCarveReport),
     ThermalCut(&'a crate::thermal::ThermalCutReport),
     ThermalMark(&'a crate::thermal_mark::ThermalMarkReport),
+    BevelCut(&'a crate::thermal::bevel::BevelCutReport),
     Probe(&'a crate::probe::ProbeReport),
     SuppliedToolpath(&'a crate::supplied::SuppliedToolpathReport),
     Swarf(&'a crate::multiaxis::swarf::SwarfReport),
@@ -79,6 +80,7 @@ pub enum OperationPlan {
     VCarve(Box<crate::vcarve::VCarvePlan>),
     ThermalCut(Box<crate::thermal::ThermalCutPlan>),
     ThermalMark(Box<crate::thermal_mark::ThermalMarkPlan>),
+    BevelCut(Box<crate::thermal::bevel::BevelCutPlan>),
     Probe(Box<crate::probe::ProbePlan>),
     /// The caller's own moves, run unchanged (#157).
     SuppliedToolpath(Box<crate::supplied::SuppliedToolpathPlan>),
@@ -358,6 +360,7 @@ impl OperationPlan {
             | Self::Multiaxis(_)
             | Self::ThermalCut(_)
             | Self::ThermalMark(_)
+            | Self::BevelCut(_)
             | Self::Probe(_)
             | Self::SuppliedToolpath(_)
             | Self::Swarf(_)
@@ -456,6 +459,11 @@ impl OperationPlan {
             Operation::ThermalCut(p) => Ok(Self::ThermalCut(Box::new(
                 crate::thermal::ThermalCutPlan::prepare(p, tool, stock, initial, first_id, cancel)?,
             ))),
+            Operation::BevelCut(p) => Ok(Self::BevelCut(Box::new(
+                crate::thermal::bevel::BevelCutPlan::prepare(
+                    *p, tool, stock, initial, first_id, cancel,
+                )?,
+            ))),
             Operation::ThermalMark(p) => Err(format!(
                 "thermal mark {}: marking is planned against the stock (its parts must not be cut yet); use OperationPlan::prepare_with_stock",
                 p.id
@@ -503,6 +511,7 @@ impl OperationPlan {
             Self::VCarve(p) => OperationReport::VCarve(p.report()),
             Self::ThermalCut(p) => OperationReport::ThermalCut(p.report()),
             Self::ThermalMark(p) => OperationReport::ThermalMark(p.report()),
+            Self::BevelCut(p) => OperationReport::BevelCut(p.report()),
             Self::Probe(p) => OperationReport::Probe(p.report()),
             Self::SuppliedToolpath(p) => OperationReport::SuppliedToolpath(p.report()),
             Self::Swarf(p) => OperationReport::Swarf(p.report()),
@@ -553,6 +562,7 @@ impl OperationPlan {
             Self::VCarve(p) => p.prefix_events(),
             Self::ThermalCut(p) => p.prefix_events(),
             Self::ThermalMark(p) => p.prefix_events(),
+            Self::BevelCut(p) => p.prefix_events(),
             Self::Probe(p) => p.prefix_events(),
             Self::SuppliedToolpath(p) => p.prefix_events(),
             Self::Swarf(p) => p.prefix_events(),
@@ -585,6 +595,7 @@ impl OperationPlan {
             Self::VCarve(p) => p.suffix_events(),
             Self::ThermalCut(p) => p.suffix_events(),
             Self::ThermalMark(p) => p.suffix_events(),
+            Self::BevelCut(p) => p.suffix_events(),
             Self::Probe(p) => p.suffix_events(),
             Self::SuppliedToolpath(p) => p.suffix_events(),
             Self::Swarf(p) => p.suffix_events(),
@@ -621,6 +632,7 @@ impl OperationPlan {
             Self::VCarve(p) => p.next_motion_with_stock(stock, cancel),
             Self::ThermalCut(p) => p.next_motion_with_stock(stock, cancel),
             Self::ThermalMark(p) => p.next_motion_with_stock(stock, cancel),
+            Self::BevelCut(p) => p.next_motion_with_stock(stock, cancel),
             Self::Probe(p) => p.next_motion_with_stock(stock, cancel),
             Self::SuppliedToolpath(p) => p.next_motion_with_stock(stock, cancel),
             Self::Swarf(p) => p.next_motion_with_stock(stock, cancel),
@@ -656,6 +668,7 @@ impl OperationPlan {
             Self::Contour(p) => p.take_events(),
             Self::ThermalCut(p) => p.take_events(),
             Self::ThermalMark(p) => p.take_events(),
+            Self::BevelCut(p) => p.take_events(),
             Self::Probe(p) => p.take_events(),
             _ => vec![],
         }
@@ -687,6 +700,7 @@ impl OperationPlan {
             Self::VCarve(p) => p.finish_report(cancel),
             Self::ThermalCut(p) => p.finish_report(cancel),
             Self::ThermalMark(p) => p.finish_report(cancel),
+            Self::BevelCut(p) => p.finish_report(cancel),
             Self::Probe(p) => p.finish_report(cancel),
             Self::SuppliedToolpath(p) => p.finish_report(cancel),
             Self::Swarf(p) => p.finish_report(cancel),
