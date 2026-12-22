@@ -799,7 +799,8 @@ class TurningTool:
       for an ``InsertOutline`` not built by ``TurningInsert`` (grooving,
       threading and face grooving inserts know theirs).
     - ``curved_for_diameter_mm``: a face grooving blade curved to follow
-      the groove, its maker's (min, max) diameter range; without it the
+      the groove, its maker's (min, max) diameter range for the first cut
+      (its inner wall at least, its outer wall at most); without it the
       blade is checked as straight.
     - the holder's ``y_mm`` (and a ``Bar``'s ``axis_y_mm``), or the holder
       as its maker's model: ``Holder.from_model(ToolModel(...))`` (#110).
@@ -1396,7 +1397,11 @@ class TurnThread:
     times the starts, and each start's passes begin one pitch further out
     along Z (the cut starts at the same spindle angle, so each groove is
     one start's share of a turn round from the last). ``passes`` and
-    ``spring_passes`` are each start's.
+    ``spring_passes`` are each start's. The insert's body is held to the
+    groove as it climbs with that lead (#252): on a lead steep for its
+    diameter a pass is refused where the insert's flank would rub, naming the
+    angle; more flank clearance, or a seat tilted by that angle
+    (``TurningSeat``'s ``inclination_deg``), clears it.
 
     ``alternate_flanks`` (#54) steps the passes down the two flanks in
     turn, by ``infeed_angle_deg``, so both edges of the insert wear alike
@@ -1463,7 +1468,10 @@ class TurnFaceGroove:
     """Face grooving with a ``FaceGrooveInsert`` tool: axial plunges across a
     groove declared in ``TurningJob.face_grooves`` (same radii and bottom),
     overlapping by ``overlap_mm``, in pecks of ``peck_mm`` if set. The blade
-    is checked to stay inside the declared groove below the face."""
+    is checked to stay inside the declared groove below the face, and clear
+    of the ring standing beside each plunge: they go from the inner wall
+    outward where that is clear, else from the outer wall inward, or from the
+    largest plunge a curved blade fits."""
 
     id: str
     tool: str

@@ -13,7 +13,9 @@ must take its least, and camlib then refuses grooves the real blade clears.
   sides 3 plans, with the same moves.
 - A straight face grooving blade in a ring groove r 4..7: its outer side
   reaches out below the centre plane, and needs atan((7 - √(7² - 3²)) / 3) =
-  12.7 degrees whatever the front and the inner side have.
+  12.7 degrees whatever the front and the inner side have. In a plunge that
+  is not at the wall it stands in the ring outside it: the plunges are
+  ordered so that it does not (#252).
 """
 
 import json
@@ -91,6 +93,12 @@ def face_groove(**clearance):
     )
 
 
+def plunge_radii(lathe_job):
+    """The radii of a face groove's plunges (the blade's inner side), in the order they are cut."""
+    radii = [round(e.curve.end[0], 6) for e in lathe_job.plan().program.events if getattr(e, "kind", None) == "plunge"]
+    return [r for k, r in enumerate(radii) if k == 0 or r != radii[k - 1]]
+
+
 class InsideGrooveTest(unittest.TestCase):
     def test_the_issues_blade_plans_with_its_front_and_side_clearance(self):
         uniform = inside_groove(insert_clearance_deg=10).plan()
@@ -111,7 +119,12 @@ class FaceGrooveSideTest(unittest.TestCase):
         needed = math.degrees(math.atan((7 - math.sqrt(7**2 - 3**2)) / 3))
         self.assertAlmostEqual(needed, 12.7, places=1)
         # (inner side, outer side): the outer side's own 15 degrees plans.
-        self.assertEqual(len(face_groove(**per_side(0, (0, 15))).plan().reports), 1)
+        self.assertEqual(len(face_groove(**per_side(1, (1, 15))).plan().reports), 1)
+        # No clearance at the front: at 0.03 mm a turn the work 3 mm below the edge, at r 4, was cut 3 / (2 pi 4) of a
+        # turn before: 0.0036 mm higher than the edge is now, 0.0029 at r 5. (Planned until #252, which counts the feed.)
+        self.assertGreater(0.03 * 3 / (math.tau * 5), 2e-3)
+        with self.assertRaisesRegex(Exception, "would rub the stock .* the blade's front flank, 0 degrees"):
+            face_groove(**per_side(0, (0, 15))).plan()
         # The same angles the other way round: the outer side is named.
         with self.assertRaisesRegex(Exception, "the blade's outer side flank, 0 degrees of clearance") as refused:
             face_groove(**per_side(0, (15, 0))).plan()
@@ -124,6 +137,42 @@ class FaceGrooveSideTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "outer side flank, 12 degrees"):
             face_groove(insert_clearance_deg=12).plan()
         self.assertTrue(face_groove(insert_clearance_deg=13).plan())
+
+    def test_the_first_plunge_is_the_one_the_outer_side_clears(self):
+        # #252: 13 degrees below the outer side clear the groove's wall at r 7. In the inner plunge, r 4 to 6, the side
+        # is at sqrt((6 - 3 tan 13)^2 + 3^2) = 6.097 3 mm below its edge: 0.097 mm in the ring that stands outside it
+        # until the outer plunge is cut. The plunges go from the outer wall inward.
+        def side(r):
+            return max(math.hypot(r - d / 100 * math.tan(math.radians(13)), d / 100) for d in range(301))
+
+        self.assertAlmostEqual(side(6), 6.0966, places=4)
+        self.assertLessEqual(side(7), 7)
+        self.assertEqual(plunge_radii(face_groove(insert_clearance_deg=13)), [5, 4])
+
+    def test_a_curved_blade_starts_where_its_curve_fits(self):
+        # A blade curved for a first groove within these diameters: its outer side follows the outer wall of the least
+        # one, 2 mm wide, its inner side the inner wall of the greatest.
+        def beside(diameters, order):
+            """How far the sides are in material, at every depth, when the plunges are cut in this order."""
+            outer, inner = diameters[0] / 2 + 2, diameters[1] / 2 - 2
+            worst = 0
+            for k, r in enumerate(order):
+                for d in range(301):
+                    y = d / 100
+                    for v, a in ((r, inner), (r + 2, outer)):
+                        at = math.hypot(v - a + math.sqrt(a * a - y * y), y)
+                        worst = max(worst, min(max(q - at, at - q - 2, 0) for q in order[: k + 1]))
+            return worst
+
+        for diameters, order in (((8, 14), [4, 5]), ((10, 14), [5, 4]), ((8, 12), [4, 5])):
+            with self.subTest(diameters=diameters):
+                self.assertLess(beside(diameters, order), 1e-9)
+                self.assertEqual(plunge_radii(face_groove(curved_for_diameter_mm=diameters)), order)
+        self.assertGreater(beside((10, 14), [4, 5]), 0.1)
+        with self.assertRaisesRegex(
+            Exception, "outside the curved blade's range.* least first diameter it can cut is 12 mm .* greatest 14 mm"
+        ):
+            face_groove(curved_for_diameter_mm=(12, 14)).plan()
 
 
 class DeclarationTest(unittest.TestCase):

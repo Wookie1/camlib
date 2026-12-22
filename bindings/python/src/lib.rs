@@ -550,6 +550,24 @@ fn turn_stock_carried(stock: &str, reversed: bool, z_shift_mm: f64) -> PyResult<
     serde_json::to_string(&spec).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+/// Plan a lathe run's operations (its manifest, as JSON) here, and say how
+/// long that took and how much of it the rub checks were
+/// (`camlib::turning::ops::plan_timed`), in seconds: (plan, rub checks). For
+/// the benchmark (`bench/run.py`); nothing else of the plan is returned.
+#[pyfunction]
+fn turn_plan_seconds(manifest: &str) -> PyResult<(f64, f64)> {
+    let m = turn_manifest(manifest)?;
+    let (Some(turning), Some(spec)) = (m.turning.as_ref(), m.stock.turn()) else {
+        return Err(PyValueError::new_err("not a lathe run"));
+    };
+    let p = m.initial_position_mm;
+    let job = turning.job(&m.run.id, spec, [p[0], p[2]]);
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let (_, rub) = camlib::turning::ops::plan_timed(&job, &never).map_err(PyValueError::new_err)?;
+    Ok((started.elapsed().as_secs_f64(), rub.as_secs_f64()))
+}
+
 /// An ISO-style turning insert outline (`Insert::iso_turning`), as JSON.
 #[pyfunction]
 fn turning_iso_insert(
@@ -3357,6 +3375,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(apply_delta, module)?)?;
     module.add_function(wrap_pyfunction!(turn_proxy_tools, module)?)?;
     module.add_function(wrap_pyfunction!(turn_stock_carried, module)?)?;
+    module.add_function(wrap_pyfunction!(turn_plan_seconds, module)?)?;
     module.add_function(wrap_pyfunction!(turning_iso_insert, module)?)?;
     module.add_function(wrap_pyfunction!(turning_taper_section, module)?)?;
     module.add_function(wrap_pyfunction!(turning_insert_range, module)?)?;

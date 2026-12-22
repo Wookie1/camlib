@@ -15,7 +15,7 @@
 //! tool's material also lies at lower x. The nose circle's centre is the
 //! path's point plus `Family::center`.
 use super::ops::{
-    ControlledPoint, TurnDelta, TurnReplay, TurningJob, hull, regroup_region, stock_bore,
+    ControlledPoint, TurnDelta, TurnReplay, TurningJob, hull, regroup_region, found_bore,
     stock_envelope, tool_geometry,
 };
 use super::profile::{Envelope, Seg};
@@ -2062,7 +2062,7 @@ impl RangeReplay {
 
     fn envelope(family: &Family, stock: &TurnStock) -> Envelope {
         if family.inner {
-            stock_bore(stock)
+            found_bore(stock)
         } else {
             stock_envelope(stock)
         }
