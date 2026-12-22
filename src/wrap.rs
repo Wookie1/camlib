@@ -437,13 +437,17 @@ pub struct WrapReport {
     pub walls: &'static str,
     /// Parallel walls: how far they are off the radial plane through their
     /// edge at the other end of the wall (7.3), positive into the material.
-    /// Radial walls: the most the pass is off the drawn wall.
+    /// Radial walls: the most the pass is off the drawn wall, but for its
+    /// corners.
     pub wall_deviation_mm: Option<f64>,
     /// The most material left on walls that run neither along the axis nor
     /// round it, beyond the work's own allowances. Under a pointed cutter,
     /// which is planned as drawn: beside all but the walls that run round the
     /// part, most beside those along the axis, at its full width.
     pub oblique_wall_stock_mm: f64,
+    /// Radial walls, once they are cut: the most that stays in their inside
+    /// corners, from the corner to the cutter (its own radius stays).
+    pub wall_corner_stock_mm: Option<f64>,
     pub path_error_mm: f64,
     /// The least and greatest angle of the drawing (rad).
     pub turn_rad: [f64; 2],
@@ -618,6 +622,7 @@ impl WrapPlan {
             },
             wall_deviation_mm: deviation,
             oblique_wall_stock_mm: slant,
+            wall_corner_stock_mm: None,
             path_error_mm: op.tolerance_mm,
             turn_rad: [extent[1] / op.radius_mm, extent[3] / op.radius_mm],
             stock_read: false,
@@ -1013,13 +1018,18 @@ impl WrapPlan {
                     }
                 }
                 Stage::Walls => {
-                    radial::cut(
+                    let left = radial::cut(
                         &self.op,
                         self.tool.cutter(),
                         &mut self.writer,
                         clear,
                         cancel,
                     )?;
+                    self.report.wall_corner_stock_mm = Some(left.corners);
+                    // Round an inside arc the cutter is held off by the walls
+                    // on either side, which are along other radii than it is.
+                    let off = &mut self.report.wall_deviation_mm;
+                    *off = off.map(|off| off.max(left.arcs));
                     Stage::Home
                 }
                 Stage::Home => {

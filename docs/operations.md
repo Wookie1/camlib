@@ -3893,8 +3893,11 @@ whole turn; there is no seam.
   axis, its side on each wall's own radius (a flat end mill; `Pocket`,
   `AdaptivePocket` and `Contour`). Walls along and round the part are then
   exact. A slanted wall twists, and the pass is off it by up to
-  `wall_deviation_mm`, half too much and half too little; beyond the tolerance
-  it is refused with the number.
+  `wall_deviation_mm`, half too much and half too little; so is one along an
+  inside arc hardly wider than the cutter, which stands a little off it. Beyond
+  the tolerance either is refused with the number. In an inside corner the pass
+  comes to touch both walls and leaves the cutter's own radius
+  (`wall_corner_stock_mm`, from the corner to the cutter).
 - **Floors.** Every place the cutter's centre passes over is at the drawn
   depth. A flat end leaves a flat beside walls that run along the axis.
 - **`Wrap.target(x_mm, error_mm=0.02, after=())`** is the solid the work leaves

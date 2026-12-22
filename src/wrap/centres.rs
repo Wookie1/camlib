@@ -446,7 +446,7 @@ fn edge<'a>(
         let off = radial::deviation(op, cutter)?;
         out.at = vec![floor, (floor + top) / 2., top];
         out.short += 2. * off + out.off * (top / floor - 1.);
-        out.past += 2. * off;
+        out.past += off;
     } else if out.at.is_empty() {
         // Where the flank is at its full width: the flat end is a plane, and
         // its rim is this far from the axis.
@@ -544,6 +544,14 @@ fn hold_to_drawing(
             let out = [-side * ahead[1] / size, side * ahead[0] / size];
             let q = [p[0] + edge.off * out[0], p[1] + edge.off * out[1]];
             if q[0] <= x_mm[0] || q[0] >= x_mm[1] {
+                continue;
+            }
+            // An edge let into the part ends where it meets that of the next
+            // outline: at a corner what is nearer to that one goes with it.
+            if strokes
+                .iter()
+                .any(|o| crate::profiles::stroke_nearest(o, q, 0.).0 < -edge.off - chord)
+            {
                 continue;
             }
             // Whether the cutter fits against the edge here, clear of the

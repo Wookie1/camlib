@@ -627,6 +627,40 @@ fn radial_walls_are_finished_off_centre() {
     }
     // Walls along and round the bar do not twist.
     assert_eq!(report["wall_deviation_mm"].as_f64().unwrap(), 0.);
+    // The cutter comes to touch both walls of a corner, 3 from each, and
+    // leaves its own radius there: 3 (sqrt(2) - 1) = 1.242641.
+    let stays = report["wall_corner_stock_mm"].as_f64().unwrap();
+    assert!((stays - 1.242641).abs() < 0.002, "{stays}");
+}
+
+#[test]
+fn a_radial_wall_round_an_arc_is_as_far_off_as_it_says() {
+    // A slot 8 wide with a round end of 4, a cutter of 3: beside the arc it is
+    // parallel to one radius of the bar and the walls on either side are along
+    // others, so it goes round clear of them and stays off by some.
+    let region = json!({
+        "version": 1, "units": "mm", "name": "slot", "boundary_error_mm": 0.,
+        "components": [{ "outer": { "vertices":
+            [[4., -4., 0.], [12., -4., 1.], [12., 4., 0.], [4., 4., 0.]] }, "holes": [] }],
+    });
+    let walls = json!({ "kind": "radial", "tolerance_mm": 0.02, "lead_mm": 0.5 });
+    let (moves, report) =
+        plan(wrap(pocket(region, -3.), walls), &tool(CutterShape::Flat, 6.)).unwrap();
+    let stated = report["wall_deviation_mm"].as_f64().unwrap();
+    assert!(stated > 0. && stated < 0.02, "{stated}");
+    let cut = places(&moves, MoveKind::cuts, 0.1);
+    for k in -8..=8 {
+        let (sin, cos) = (f64::from(k) / 6.).sin_cos();
+        for r in [17.3, 18.5, 19.95] {
+            let q = on_bar(12. + 4. * cos, 4. * sin / R, r);
+            let deepest = cut
+                .iter()
+                .map(|p| depth_in(p, q, 3.))
+                .fold(f64::NEG_INFINITY, f64::max);
+            // The path's error is 0.004.
+            assert!(deepest.abs() <= stated + 0.004, "{k} {r}: {deepest} {stated}");
+        }
+    }
 }
 
 #[test]
@@ -992,7 +1026,13 @@ fn holds_what_is_left(
         (seed >> 11) as f64 / (1u64 << 52) as f64 - 1.
     };
     let mut seen = [0; 2];
-    for _ in 0..500 {
+    // 500 places, and on until enough of them were of either kind: a carve
+    // 1.6 wide and 0.8 deep is a twentieth of what they are spread over (23
+    // of the first 453 that count).
+    for k in 0..10_000 {
+        if k >= 500 && seen.iter().all(|n| *n > 40) {
+            break;
+        }
         let at = &cut[((next() + 1.) / 2. * cut.len() as f64) as usize % cut.len()];
         let q = on_bar(
             at.tip[0] + 1.3 * radius * next(),

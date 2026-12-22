@@ -1334,6 +1334,15 @@ Both kinds of wall are delivered:
   deviation. The cutter's flat end is then not at one radius (it spans `r`
   to `√(r² + 4R²)`: 1.5407 mm for `R` = 4, `r` = 20), so radial walls are a
   finishing pass after the floor is cut on centre.
+  At an inside corner the cutter beside the one wall and beside the other
+  stands parallel to two radii. For a wall round the axis and one along it at
+  angle `θ_w` it touches both all the way between them where
+  `s(θ) = R − r_f tan(θ_w − θ)` beside its radius, `r_f` the foot's: from
+  `s = 0` to `s = R`, a concave curve. A straight move between the ends cuts
+  the wall (`R` = 3, `r_f` = 17: 0.0115 mm in the middle), so the pass follows
+  the curve in pieces that are clear, and the corner keeps the cutter's radius
+  (`wall_corner_stock_mm`). An arc the cutter is inside of is a row of such
+  corners, small ones: what stays there is counted in `wall_deviation_mm`.
 
 ### 7.4 Floors
 
