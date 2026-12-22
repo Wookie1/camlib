@@ -15,7 +15,7 @@
 //! tool's material also lies at lower x. The nose circle's centre is the
 //! path's point plus `Family::center`.
 use super::ops::{
-    ControlledPoint, TurnDelta, TurnOperation, TurnReplay, TurningJob, hull, regroup_region,
+    ControlledPoint, TurnDelta, TurnReplay, TurningJob, feed_a_turn, hull, regroup_region,
     tool_geometry,
 };
 use super::profile::{Envelope, Seg};
@@ -568,23 +568,6 @@ impl Lag {
             .fold(0., f64::max)
             * self.feed
             * self.share
-    }
-}
-
-/// The greatest feed per turn an insert's operation cuts at (mm).
-fn feed_of(op: &TurnOperation) -> f64 {
-    match op {
-        TurnOperation::Face {
-            feed_mm_rev,
-            finish_feed_mm_rev,
-            ..
-        } => feed_mm_rev.max(finish_feed_mm_rev.unwrap_or(0.)),
-        TurnOperation::Rough { feed_mm_rev, .. }
-        | TurnOperation::Finish { feed_mm_rev, .. }
-        | TurnOperation::BoreRough { feed_mm_rev, .. }
-        | TurnOperation::BoreFinish { feed_mm_rev, .. } => *feed_mm_rev,
-        // Not an outline insert's.
-        _ => 0.,
     }
 }
 
@@ -2384,21 +2367,11 @@ impl RangeReplay {
         }
     }
 
-    /// The most material the stock can have, on the tool's side: outside with
-    /// what is recorded inside a bin, in a bore by the bins alone.
+    /// The most material the stock can have, on the tool's side, with what is
+    /// recorded inside a bin.
     fn envelope(family: &Family, stock: &TurnStock) -> Envelope {
-        let steps: Vec<[f64; 3]> = if family.inner {
-            stock
-                .cells()
-                .iter()
-                .enumerate()
-                .map(|(i, cell)| {
-                    let [a, b] = stock.bin(i);
-                    // Where nothing is left the hole has no wall.
-                    let gone = cell.outer.upper_mm <= cell.inner.lower_mm;
-                    [a, b, if gone { 1e6 } else { cell.inner.lower_mm }]
-                })
-                .collect()
+        let steps = if family.inner {
+            stock.inner_open()
         } else {
             stock.outer_top()
         };
@@ -2903,7 +2876,7 @@ impl RangeReplay {
     /// How far ahead the feed of the operation `op` moves what the body must
     /// be clear of, on a cut between two places of the drawn nose centre
     /// (along `arc`: its centre and sweep) whose x and z stay within `extent`.
-    /// A move of no operation of the setup has no feed that is known.
+    /// A move of no operation of the setup: the greatest feed any of them has.
     fn lag(
         &self,
         family: &Family,
@@ -2912,12 +2885,7 @@ impl RangeReplay {
         arc: Option<(P2, f64)>,
         [centers, along]: [P2; 2],
     ) -> Lag {
-        let feed = self
-            .job
-            .operations
-            .iter()
-            .find(|o| o.id() == op)
-            .map_or(0., feed_of);
+        let feed = feed_a_turn(&self.job.operations, op);
         let by = sub(to, from);
         let length = norm(by);
         let ways = match arc {

@@ -126,7 +126,7 @@
 //!   what stands is the core every cut to the centre leaves: not refused;
 //! - within a nose radius of the axis (or a feed, the greater) the share is
 //!   taken as there. (A given move that belongs to no operation of the setup
-//!   has no feed that is known, and is held without it.)
+//!   is held to the greatest feed any of them states.)
 //!
 //! A face grooving blade plunges into the face, where the stock's outer
 //! radius says nothing of the ring beside it: the bins keep the surface over

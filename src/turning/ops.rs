@@ -1601,6 +1601,15 @@ pub(crate) fn tool_geometry(
     Ok(geom)
 }
 
+/// The feed per turn (mm) a move of `operation` may cut at: that operation's
+/// greatest, or, for a move that belongs to none, the greatest of them all.
+pub(super) fn feed_a_turn(operations: &[TurnOperation], operation: &str) -> f64 {
+    match operations.iter().find(|o| o.id() == operation) {
+        Some(own) => greatest_feed(own),
+        None => operations.iter().map(greatest_feed).fold(0., f64::max),
+    }
+}
+
 /// The greatest feed per turn an operation cuts at (mm). A threading pass's
 /// lead is its own (`Thread`): none here.
 fn greatest_feed(op: &TurnOperation) -> f64 {
@@ -1906,16 +1915,12 @@ impl Planner<'_> {
         };
         // Any other cut advances by its operation's feed in a turn (`Feed`):
         // at its greatest, so that a program read back is held to what its
-        // plan was. A given move of no operation of the setup has none that
-        // is known, and is held as if it had none.
+        // plan was. A given move of no operation of the setup is held to the
+        // greatest feed any of them states.
         let advance = if matches!(kind, MoveKind::Rapid | MoveKind::Thread) {
             0.
         } else {
-            self.job
-                .operations
-                .iter()
-                .find(|o| o.id() == op)
-                .map_or(0., greatest_feed)
+            feed_a_turn(&self.job.operations, op)
         };
         // A threading pass: the share of it made in one turn of the spindle
         // (`feed` is per turn, along the move), and the groove it cuts.

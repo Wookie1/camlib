@@ -57,7 +57,7 @@ Do not add these. Open an issue to discuss first if you believe one is needed.
 - **No rotary axis that is not declared.** A machine's rotary joints come from its
   owner (`camlib.Kinematics`: directions, centres, travel, rates), and a joint's
   letter says nothing about which way it turns. The mathematics is in
-  [docs/multi-axis.md](docs/multi-axis.md); a change to it is derived there first.
+  [docs/multi-axis.md](docs/multi-axis.md).
   What a tilted or turning tool cannot do yet is refused, never approximated by
   the upright case.
 
