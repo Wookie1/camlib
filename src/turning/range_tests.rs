@@ -777,6 +777,29 @@ fn program() -> (TurningJob, Vec<Motion>, super::stock::TurnStock) {
         feeds(json!({"kind": "finish", "id": "finish", "feed_mm_rev": 0.1})),
     ]);
     wire["controlled_point"] = json!("tip");
+    planned(wire)
+}
+
+/// A tube bored out to a shoulder with a 45 degree chamfer.
+fn bore_program() -> (TurningJob, Vec<Motion>, super::stock::TurnStock) {
+    let bore = [
+        [13., 0., 0.],
+        [13., -12., 0.],
+        [11., -14., 0.],
+        [11., -40., 0.],
+    ];
+    let mut wire = serde_json::to_value(BAR.job(0.4, [0., 0.], &bore)).unwrap();
+    wire["operations"] = json!([
+        {"kind": "bore_rough", "id": "rough", "tool": "t", "rpm": 1000.0, "z_end_mm": -30.0,
+         "depth_of_cut_mm": 1.5, "allowance_mm": 0.3, "feed_mm_rev": 0.2},
+        {"kind": "bore_finish", "id": "finish", "tool": "t", "rpm": 1200.0, "z_end_mm": -30.0,
+         "feed_mm_rev": 0.1},
+    ]);
+    planned(wire)
+}
+
+/// A job's plan: its moves in order, and the stock they leave.
+fn planned(wire: Value) -> (TurningJob, Vec<Motion>, super::stock::TurnStock) {
     let job: TurningJob = serde_json::from_value(wire).unwrap();
     let plan = super::ops::plan(&job, &AtomicBool::new(false)).unwrap();
     let motions = plan
@@ -810,21 +833,9 @@ fn a_range_of_no_width_is_the_ordinary_replay_byte_for_byte() {
     assert_eq!(ranged.stock().nose_rings(), planned.nose_rings());
 }
 
-#[test]
-fn a_whole_program_keeps_its_bounds_from_move_to_move() {
-    let (job, motions, planned) = program();
-    // Half a micron: nothing the setup's tolerance does not allow.
-    let close = ranges(range([0.7995, 0.8005], Some([[0., 0.]; 2]), true));
-    let (report, _) = bounds(&job, &motions, &close).unwrap();
-    let findings: Vec<_> = report.moves.iter().flat_map(|m| &m.findings).collect();
-    assert!(report.admitted, "{findings:?}");
-    // A tenth and half a degree: no false rubbing, contact or holder report
-    // in the whole program, and the drawn insert's stock within the bounds.
-    let wide = ranges(range([0.7, 0.9], Some([[-0.5, 0.5]; 2]), true));
-    let (report, stock) = bounds(&job, &motions, &wide).unwrap();
-    assert!(!report.admitted);
-    assert_eq!(report.moves.len(), motions.len());
-    for bounds in &report.moves {
+/// No false rubbing, contact or holder report on any move.
+fn keeps_clear(moves: &[MoveBounds]) {
+    for bounds in moves {
         for reach in [
             bounds.rub_mm,
             bounds.holder_rub_mm,
@@ -835,6 +846,25 @@ fn a_whole_program_keeps_its_bounds_from_move_to_move() {
         }
         assert!(bounds.holder_clearance_mm.is_none_or(|c| c > 0.));
     }
+}
+
+#[test]
+fn a_whole_program_keeps_its_bounds_from_move_to_move() {
+    let (job, motions, planned) = program();
+    // Half a micron: nothing the setup's tolerance does not allow.
+    let close = ranges(range([0.7995, 0.8005], Some([[0., 0.]; 2]), true));
+    let (report, _) = bounds(&job, &motions, &close).unwrap();
+    let findings: Vec<_> = report.moves.iter().flat_map(|m| &m.findings).collect();
+    assert!(report.admitted, "{findings:?}");
+    // A tenth and half a degree: nothing falsely reported in the whole
+    // program, and the drawn insert's stock within the bounds. On the axis
+    // the insert 3 mm below the face is 3 mm out: backing off the face, and
+    // going in to it and out along it, it is still behind its own edge.
+    let wide = ranges(range([0.7, 0.9], Some([[-0.5, 0.5]; 2]), true));
+    let (report, stock) = bounds(&job, &motions, &wide).unwrap();
+    assert!(!report.admitted);
+    assert_eq!(report.moves.len(), motions.len());
+    keeps_clear(&report.moves);
     for (cell, exact) in stock.cells().iter().zip(planned.cells()) {
         assert!(cell.outer.lower_mm <= exact.outer.upper_mm + 1e-9);
         assert!(cell.outer.upper_mm >= exact.outer.lower_mm - 1e-9);
@@ -859,6 +889,52 @@ fn a_whole_program_keeps_its_bounds_from_move_to_move() {
         wire["ranges"]["t"]["sides"]["major_deg"],
         json!([-0.5, 0.5])
     );
+}
+
+#[test]
+fn a_whole_bore_keeps_clear_from_move_to_move() {
+    let (job, motions, planned) = bore_program();
+    // In, roughing and its retracts, the finish over the chamfer and round
+    // the shoulder's corner, and off.
+    let finish = |kind: MoveKind| {
+        let of = |m: &&Motion| m.operation == "finish" && m.kind == kind;
+        motions.iter().filter(of).count()
+    };
+    assert!(finish(MoveKind::Cut) >= 4 && finish(MoveKind::Retract) == 1);
+    let wide = ranges(range([0.3, 0.5], Some([[-0.5, 0.5]; 2]), true));
+    let (report, stock) = bounds(&job, &motions, &wide).unwrap();
+    assert_eq!(report.moves.len(), motions.len());
+    keeps_clear(&report.moves);
+    for (cell, exact) in stock.cells().iter().zip(planned.cells()) {
+        assert!(cell.inner.lower_mm <= exact.inner.upper_mm + 1e-9);
+        assert!(cell.inner.upper_mm >= exact.inner.lower_mm - 1e-9);
+    }
+}
+
+#[test]
+fn a_heel_that_leads_its_edge_is_reported_in_a_whole_program() {
+    // The same programs with the inserts raked 15 degrees: 3 mm below the
+    // face the heel is 3 tan 15 = 0.80 mm ahead of the edge and its 7
+    // degrees take off 0.37 (in the bore, 1.5 mm below, 0.40 and 0.29). So
+    // on the first rough pass it is in all the pass takes: r 20 to 18, and
+    // the hole from r 9 to 10.5.
+    let programs = [(PLAIN, program(), 2.), (BAR, bore_program(), 1.5)];
+    for (tool, (mut job, motions, _), depth) in programs {
+        let drawn = tool.size()[0];
+        let raked = Tool { rake: 15., ..tool };
+        job.tools = serde_json::from_value(json!([raked.json(drawn, [0., 0.])])).unwrap();
+        let limits = range([drawn - 0.1, drawn + 0.1], Some([[-0.5, 0.5]; 2]), true);
+        let mut replay = RangeReplay::new(job, &ranges(limits)).unwrap();
+        let first = |m: &Motion| m.operation == "rough" && m.kind == MoveKind::Cut;
+        let at = motions.iter().position(first).unwrap();
+        for motion in &motions[..at] {
+            replay.motion(motion).unwrap();
+        }
+        let bounds = replay.motion(&motions[at]).unwrap();
+        let rub = bounds.rub_mm.unwrap();
+        assert!((rub - depth).abs() < 0.01, "{rub} {depth}");
+        assert!(bounds.findings.iter().any(|f| f.contains("can rub stock")));
+    }
 }
 
 #[test]
