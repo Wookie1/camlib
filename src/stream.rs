@@ -437,6 +437,10 @@ impl StreamManifest {
                 }
             })
     }
+    /// The job of a mill-turn run (`crate::turning::mill`).
+    pub fn mill_turn(&self) -> Option<&crate::turning::mill::MillTurnJob> {
+        self.indexed.as_ref().and_then(|s| s.mill_turn.as_deref())
+    }
     /// The height field planners and height-field checks read, in the
     /// program's coordinates: the stock's own, or the setup's view of a
     /// shared stock.
@@ -655,6 +659,9 @@ impl StreamManifest {
                 return Err("setups share a tri-dexel stock (DexelStockSpec): a height field cannot be cut from several sides".into());
             };
             setup.validate(spec)?;
+            if let Some(job) = &setup.mill_turn {
+                job.check_manifest(self)?;
+            }
             if setup.start_axis.is_some() && !self.operations.is_empty() {
                 return Err("an operation run starts with the tool along the setup's +Z: start_axis is for a run that is given its moves, whose first ones turn the machine to the setup".into());
             }
@@ -2051,6 +2058,43 @@ impl StreamProducer {
         }
         pushed
     }
+    /// Commit one move of a mill-turn run with the rays it changed: its
+    /// planner (`crate::turning::mill`) has cut its own stock, turning and
+    /// milling, and this one follows it ray by ray.
+    pub(crate) fn push_ray_changes(
+        &mut self,
+        motion: Motion,
+        changes: Vec<RayChange>,
+        limit: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<u8>, String> {
+        self.writable()?;
+        if self.state.manifest.mill_turn().is_none() {
+            return Err("only a mill-turn run is given its stock changes".into());
+        }
+        let bytes = encode_dexel_chunk(
+            &self.state.manifest,
+            &self.state.identity,
+            self.state.sequence,
+            None,
+            &motion,
+            &changes,
+            limit,
+        )?;
+        if cancel.is_cancelled() {
+            return Err("stream production cancelled; no prefix committed".into());
+        }
+        self.state.commit_dexel_chunk(
+            DexelMotionChunk {
+                sequence: self.state.sequence,
+                control_cursor: None,
+                motion,
+                changes,
+            },
+            None,
+        )?;
+        Ok(bytes)
+    }
     /// A tri-dexel move: checks on the height view (as a height-field run),
     /// then the dexel kernel's change, committed with its native view records.
     fn push_dexel_motion(
@@ -2308,7 +2352,10 @@ impl StreamReceiver {
             (RunStockSpec::Dexel(spec), _, Some(before)) => {
                 RunStock::Dexel(Box::new(before.restore(spec)?))
             }
-            _ => manifest.stock.initial_stock(&|| false)?,
+            _ => match manifest.mill_turn() {
+                Some(job) => RunStock::Dexel(Box::new(job.starting_stock(&|| false)?)),
+                None => manifest.stock.initial_stock(&|| false)?,
+            },
         };
         let identity = identity_bytes(&manifest)?;
         let axis = manifest
@@ -2522,7 +2569,11 @@ impl StreamReceiver {
             // The tool points where the last move left it: a jump of its
             // axis is a turn nobody planned, swept or checked.
             let [from, _] = crate::indexed::axis_ends(self.manifest.indexed.as_ref(), motion)?;
-            if !crate::indexed::same_axis(from, self.axis) {
+            // On a lathe's turret the next tool stands as its own station
+            // has it; `tool_change_start` holds where that is.
+            let indexed = self.manifest.mill_turn().is_some()
+                && self.last_tool.as_deref() != Some(motion.tool.as_str());
+            if !indexed && !crate::indexed::same_axis(from, self.axis) {
                 return Err(format!(
                     "motion {} of operation {} starts with the tool along {from:?}, but the move before it ended along {:?} (setup coordinates): plan the turn between them as a move",
                     motion.id, motion.operation, self.axis
@@ -2571,6 +2622,9 @@ impl StreamReceiver {
             return Ok(false);
         }
         let start = motion.curve.start();
+        if let Some(job) = self.manifest.mill_turn() {
+            return Ok(job.parked(start));
+        }
         if !self.last_tool_known
             && (self.manifest.tool_change_in_place() || self.manifest.tool_change_carriage_kept())
         {
@@ -3066,6 +3120,28 @@ impl StreamReceiver {
             cancel,
         )?;
         shown.apply_delta(&delta)?;
+        Ok(shown)
+    }
+    /// [`Self::preview_dexel`] of the next committed move. A lathe tool's cut
+    /// in a mill-turn run is no milling sweep: what its frame took away is
+    /// shown gone as far as the insert has come.
+    pub fn preview_chunk(
+        &self,
+        next: &DexelMotionChunk,
+        fraction: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<DexelStock, String> {
+        let Some(job) = self
+            .manifest
+            .mill_turn()
+            .filter(|job| job.turns_with(&next.motion.tool))
+        else {
+            return self.preview_dexel(&next.motion, fraction, cancel);
+        };
+        self.check_motion(&next.motion)?;
+        let mut shown = self.stock.dexel()?.clone();
+        let changes = job.turned_so_far(&shown, &next.motion, &next.changes, fraction)?;
+        shown.apply_changes(&next.motion, fraction, &changes)?;
         Ok(shown)
     }
     /// Reconstruct this cursor's next move prefix from move-start stock. The

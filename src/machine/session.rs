@@ -217,47 +217,7 @@ impl Session {
                     .iter()
                     .find(|s| s.tool.id == t.id)
                     .ok_or("turning tool missing")?;
-                let geometry =
-                    crate::turning::ops::tool_geometry(&setting.tool, turning.controlled_point)?;
-                let special = setting
-                    .tool
-                    .body
-                    .as_ref()
-                    .and_then(|b| b.insert.as_ref())
-                    .filter(|b| b.curved_for_diameter_mm.is_some());
-                for (i, pieces) in [geometry.insert_body, geometry.holder_body]
-                    .into_iter()
-                    .enumerate()
-                {
-                    for piece in pieces {
-                        let mut lo = [f64::INFINITY; 3];
-                        let mut hi = [f64::NEG_INFINITY; 3];
-                        for v in piece {
-                            let v = [v[1] - geometry.tip[1], v[2], v[0] - geometry.tip[0]];
-                            for k in 0..3 {
-                                lo[k] = lo[k].min(v[k]);
-                                hi[k] = hi[k].max(v[k]);
-                            }
-                        }
-                        if i == 0 {
-                            if let crate::turning::tool::Insert::Drill { diameter_mm, .. } =
-                                setting.tool.insert
-                            {
-                                lo[0] = -diameter_mm / 2.;
-                                hi[0] = diameter_mm / 2.;
-                                lo[1] = -diameter_mm / 2.;
-                                hi[1] = diameter_mm / 2.;
-                            }
-                            if special.is_some() {
-                                return Err(format!(
-                                    "curved face-grooving tool {} needs complete ToolCalibration.body_solids: its axisymmetric stock envelope cannot locate the physical body in 3D",
-                                    t.id
-                                ));
-                            }
-                        }
-                        shapes.push(Shape::aabb(lo, hi));
-                    }
-                }
+                shapes = super::lathe::turning_shapes(&setting.tool, turning.controlled_point)?;
             } else {
                 if c.gauge_offset_min_mm[0] != 0.
                     || c.gauge_offset_max_mm[0] != 0.

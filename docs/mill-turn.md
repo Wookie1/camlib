@@ -9,7 +9,7 @@ mathematics is [Multi-axis machining](multi-axis.md), 9.1.
 ```python
 import camlib
 from camlib.millturn import (
-    CAxis, CentrelinePasses, Face, LatheAxes, LiveTool, Mill, MillTurnJob, Radial, bolt_circle,
+    CAxis, CentrelinePasses, CrashModel, Face, LatheAxes, LiveTool, Mill, MillTurnJob, Radial, bolt_circle,
 )
 
 axes = LatheAxes(
@@ -29,9 +29,13 @@ job = MillTurnJob(
         camlib.TurnFinish(...),
     ),
     initial_position_mm=(80, 50), axes=axes, cell_size_mm=0.25, tolerance_mm=0.005,
+    tool_change_position_mm=(120, 80),
+    crash_model=CrashModel(lathe, turret),   # the machine itself
 )
 plan = job.plan()                  # every move checked and cut from the stock
 program = plan.post(machine)       # written, read back and run again
+program.export("shaft.nc")
+run = job.record(revision="1")     # the same run, streamed for an application
 ```
 
 ## Coordinates and angles
@@ -69,6 +73,23 @@ not count as stock above the work.
   needs Y), or `CentrelinePasses` where the flat is narrower than its cutter.
 - **Keyways**: `CentrelinePasses` with a cutter as wide as the keyway; a
   `Pocket` or `TrochoidalSlot` at `Radial` with Y otherwise.
+- **Tapped holes on the face**: `Tapping` at `Face`, both hands, as on the
+  diameter.
+- **Fine bored holes**: `Reaming(fine_bore=FineBore(shift_mm, edge_angle_deg))`
+  with a `BoringBar`. The live spindle stops at an angle, the bar shifts off
+  the wall and comes out by rapid. `edge_angle_deg` is where the bar's edge
+  points then, in the operation's plane as the tool stands: on the diameter 90
+  is along the spindle, on the face 0 is along the lathe's X. Without a Y axis
+  only those two (and their opposites) leave the bar on the centre line. On the
+  face by C and X each bore is brought under the tool by C and bored with C
+  held, so the edge points along X at every one of them.
+- **Work wrapped round the diameter**: `camlib.Wrap` at `Round`, its axis
+  `SpindleAxis()`:
+
+  ```python
+  drawn = camlib.Trace("mark", engraver, paths, top_z_mm=0, depth_z_mm=-0.2, ...)
+  Mill(camlib.Wrap(drawn, SpindleAxis(), radius_mm=15, stock_radius_mm=20), Round())
+  ```
 - **Face pockets, contours, engraving**: `Pocket`, `Contour`, `Trace`,
   `VCarve` at `Face`.
 
@@ -116,27 +137,110 @@ back from a posted program:
 - a rapid is proven to touch no stock; a cut's shank and holder too;
 - a polar path does not cross the spindle's centre line.
 
-Other tools on the turret are not modelled. Every tool is parked at
-`initial_position_mm` for its change and for an index, so choose a position
-that clears the work with the longest of them.
+## Where tools are changed
+
+The program starts and ends at `initial_position_mm`. Every tool is parked at
+`tool_change_position_mm` for its change, for an index of C and for the change
+between turning and milling; without it that is the start position too. The
+first tool is mounted at the start, goes out to the change position, and the
+last one comes back. These moves are `travel` events of the program: rapids
+with everything stopped, along one axis at a time where the machine's rapids
+are independent, and proven to touch neither the stock (wherever the spindle
+stopped) nor a body.
+
+A new tool's tip is not where the last one's was, since its offsets are its
+own. The program therefore says its X and Z in full after every tool change,
+and the decoder refuses one that does not.
+
+## The declared machine
+
+`crash_model=CrashModel(model, turret)` checks every move, index and tool
+change against the lathe itself, as planned and again as posted.
+
+`model` is a `camlib.machine.MachineModel` ([crash checking](machine.md)) with
+`process="turning"` and `kinematics=axes.kinematics("radial")`: C, the one
+rotary joint, turns the part and every body mounted with `RotaryMount("C")`.
+Mount the chuck and its jaws so, give the jaws their real shape, and declare
+the tailstock, a steady rest and the enclosure `"fixed"`. Its `tools` calibrate
+**every** tool of the job, turning and live: `gauge_offset_*_mm` is the
+turret's reference point from the tool's tip, in the lathe's X (a radius), Y
+and Z.
+
+`Turret(axis, point_mm, stations_deg)` is how the turret indexes: the line it
+turns about (in the model's coordinates with every axis at zero) and the angle
+it stands at with each tool at work. camlib puts every tool of the job on it in
+its own shape, live tools as their assemblies and lathe tools as their inserts
+and holders, so all of them are where they are beside the one that cuts. Bodies
+of the components `turret` and `other_tools` mounted on the `"head"` turn with
+it. A turret that also holds tools this job does not use must say so: declare
+them as an `other_tools` body, or explain in `absent_components` that there are
+none. Without a `turret` the tools stand side by side on the cross slide.
+
+What is proven, by [Lemma 3](multi-axis.md#58-holder-head-table-and-fixtures):
+
+- over every move, each pair of bodies on different carriers, and each body and
+  the part as it is then, are apart throughout. While C positions the work the
+  chuck, the jaws and the part turn as C does; while the spindle turns they are
+  taken at every angle;
+- at a tool change the turret passes every angle on its way, whichever way it
+  goes, where the machine stands, and the new tool then comes from where its
+  own offsets put it;
+- the axes stay inside the model's travel over the calibration interval.
+
+A refusal names the two and where: `rough (move 12): tool drill would hit the
+part at X 113.4 ...`. The tool at work against the part is the cutting kernels'
+to check. What stands on one carrier (two tools of the turret, the jaws and the
+chuck) is not compared with itself.
+
+`tool_change_routes`, `program_end_route_mm` and `indexed_solids` belong to
+other jobs' models and are refused here: the program states these moves, and
+the index is checked as the turn it is. A turret that first lifts off its
+coupling along its axis needs that much room in its bodies.
+
+`PostedMillTurn.export(path)` writes the file. Without a `crash_model` it
+refuses unless `accept={"unchecked_machine"}`.
+
+## Showing a run
+
+`job.record(revision=...)` plans the job in a process of its own and streams it:
+a `RecordedRun` like any other, for `Player`, `cancel()`, `save()` and
+`RecordedRun.open`. Its stock is tri-dexel from the first move: the bar as rays,
+from which turning and milling take alike.
+
+- Moves are in the part's coordinates. A live tool's move is a line of the
+  lathe's joints (`axis` law `joints`, C first), so the tool goes round the
+  part; a turn of more than a quarter, and an arc of a radial tool, come in
+  pieces. A lathe tool is shown at C 0, since the work turns.
+- Each move carries the rays it changed. Between two moves a live tool's cut is
+  swept by its own kernel, and a lathe tool's is shown gone as far as the insert
+  has come.
+- Operation records tell tool changes, the spindle (the live one while a live
+  tool is mounted), the brake as `rotary_clamp` of C, coolant and dwells.
+
+The program itself comes from `job.plan()`, which plans the same moves.
 
 ## Posting
 
 `MillTurnMachine` subclasses in `examples/` hold a control's words:
 
-| Post | C axis | Face | Diameter with C turning | Live tapping |
-|---|---|---|---|---|
-| `linuxcnc_millturn_post.py` | the configuration's own blocks (`to_c_axis`, `to_turning`), `G93` for C with another axis | `joints`, `indexed` | `joints` | `G33.1 ... $n` |
-| `haas_millturn_post.py` | `M154`/`M155`, or none where the control does it by itself; brake `M14`/`M15` | `polar` (`G112`), `indexed`; holes with `joints` | `cylindrical` (`G107`) | `G195`/`G196`, `G95`/`G186` |
+| Post | C axis | Face | Diameter with C turning | Live tapping | Fine boring |
+|---|---|---|---|---|---|
+| `linuxcnc_millturn_post.py` | the configuration's own blocks (`to_c_axis`, `to_turning`), `G93` for C with another axis | `joints`, `indexed` | `joints` | `G33.1 ... $n` | `M19 R Q $n` and its moves |
+| `haas_millturn_post.py` | `M154`/`M155`, or none where the control does it by itself; brake `M14`/`M15` | `polar` (`G112`), `indexed`; holes with `joints` | `cylindrical` (`G107`) | `G195`/`G196`, `G95`/`G186` | `M219` and its moves |
 
 Their sources, by page, and what each manual leaves open are in the files and
-in [Multi-axis controllers](multi-axis-controllers.md). Three things to know:
+in [Multi-axis controllers](multi-axis-controllers.md). Four things to know:
 
 - In `G112` a Haas lathe reads X as a radius, elsewhere as a diameter.
 - The Haas manual does not say which way a positive Y turns C under `G107`:
   `cylinder_y_positive` has no default, and the machine must show it.
 - LinuxCNC configurations differ in the words that change between the spindle
   and the C axis; those have no default either.
+- Neither control has a cycle that shifts a stopped bar with a live tool (`G76`
+  is a threading cycle on both), so fine boring is written as its moves. Where
+  the edge points when the live spindle stops depends on how the bar is set in
+  its holder: `live_orient=(angle word, edge direction)` declares it, without a
+  default.
 
 A program is released only when three checks agree: each planned event is what
 the dialect's decoder reads from its blocks; every move ends where it was
@@ -145,10 +249,8 @@ engine; and the program as read runs through every check above from the bar.
 
 ## Not covered
 
-- Tool changes other than at the start position (`TurnToolChange` modes that
-  keep the carriage where it is).
+- `TurnToolChange` modes of the turning setup: a mill-turn job has one place
+  for every change.
 - Cutter compensation in the control (`compensation="wear"`) for live tools;
   turning operations keep theirs.
-- Fine boring with a live tool: no control here is declared to stop a live
-  spindle at an angle.
 - A sub-spindle, and a second turret.

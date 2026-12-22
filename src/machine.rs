@@ -6,8 +6,10 @@
 //! machine's kinematics declare (`rotary`, #3). Tool changers are not part of
 //! that chain: they need caller-declared complete swept envelopes.
 mod geometry;
+mod lathe;
 mod rotary;
 mod session;
+pub(crate) use lathe::{Lathe, LathePath, LatheStock, LatheTool, WorkSpindle};
 pub use rotary::{JointContact, JointMoveReport};
 pub use session::Session;
 

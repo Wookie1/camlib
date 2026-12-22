@@ -21,6 +21,7 @@ use crate::{
     stock::{CancelSignal, Stock, StockSnapshot, StockSpec, SweepOptions},
     tool::{PreparedAssembly, ToolAssembly, valid_id},
     travel::{ArcGap, Calibration, Travel, curve_calibrated},
+    turning::mill::MillTurnJob,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
@@ -239,6 +240,12 @@ pub struct IndexedSetup {
     /// moves turn the machine from the setup before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_axis: Option<Vec3>,
+    /// A mill-turn run (`crate::turning::mill`): the job it plans, turning
+    /// and milling on one stock. The frame is the part's own, the stock
+    /// starts as the job's bar, and a law of the joints is told in the
+    /// lathe's X, Y, Z and C with the tool on its station.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mill_turn: Option<Arc<MillTurnJob>>,
 }
 
 /// A direction of the part in the frame of the linear slides, with the work
@@ -430,6 +437,21 @@ impl RotaryMachine {
 }
 
 impl IndexedSetup {
+    /// The kinematics a law of the joints is told in for `tool`, and the
+    /// gauge length it counts the tool by. None: the setup has no machine.
+    fn joints_of(
+        &self,
+        tool: &str,
+        gauge_length_mm: f64,
+    ) -> Result<Option<(PreparedKinematics, f64)>, String> {
+        if let Some(job) = &self.mill_turn {
+            return Ok(Some((job.tool_kinematics(tool)?, 0.)));
+        }
+        self.machine
+            .as_ref()
+            .map(|m| Ok((m.kinematics.prepare()?, gauge_length_mm)))
+            .transpose()
+    }
     /// Whether the setup's coordinates and grid are the stock's own, so the
     /// stock's height view is the setup's.
     pub(crate) fn upright(&self, stock: &DexelStockSpec) -> bool {
@@ -438,6 +460,15 @@ impl IndexedSetup {
     pub(crate) fn validate(&self, stock: &DexelStockSpec) -> Result<(), String> {
         self.frame.validate()?;
         self.view.grid()?;
+        if self.mill_turn.is_some()
+            && (!self.upright(stock)
+                || self.stock_before.is_some()
+                || self.machine.is_some()
+                || self.next.is_some()
+                || self.start_axis.is_some())
+        {
+            return Err("a mill-turn run is in the part's own coordinates, from its job's bar on its job's lathe: it states no other frame, stock, machine or next setup".into());
+        }
         if let Some(a) = self.start_axis {
             let square = dot(a, a);
             if !square.is_finite() || (square - 1.).abs() > 1e-9 {
@@ -868,19 +899,18 @@ pub(crate) fn stock_pose(
     tolerance_mm: f64,
 ) -> Result<PoseMove, String> {
     // Only a law of the joints needs the machine.
-    let machine = match motion.axis {
-        AxisLaw::TipLine { .. } | AxisLaw::Joints { .. } => setup
-            .and_then(|s| s.machine.as_ref())
-            .map(|m| m.kinematics.prepare())
-            .transpose()?,
-        AxisLaw::Fixed | AxisLaw::Turn { .. } => None,
+    let machine = match (motion.axis, setup) {
+        (AxisLaw::TipLine { .. } | AxisLaw::Joints { .. }, Some(s)) => {
+            s.joints_of(&tool.id, tool.gauge_length_mm)?
+        }
+        _ => None,
     };
     let plain = WorkFrame::identity();
     PoseMove::of(
         motion,
         setup.map_or(&plain, |s| &s.frame),
         tolerance_mm,
-        machine.as_ref().map(|m| (m, tool.gauge_length_mm)),
+        machine.as_ref().map(|(m, gauge)| (m, *gauge)),
     )
 }
 /// The tool's motion in the setup's own coordinates.
@@ -919,16 +949,17 @@ pub(crate) fn axis_ends(
             angle_rad,
         } => Ok([start, rotate(about, angle_rad, start)]),
         AxisLaw::TipLine { from_rad, to_rad } | AxisLaw::Joints { from_rad, to_rad } => {
-            let setup = setup
-                .and_then(|s| s.machine.as_ref().map(|m| (s, m)))
-                .ok_or_else(|| {
-                    format!(
-                        "motion {}: a move of the rotary joints needs the setup's machine kinematics",
-                        motion.id
-                    )
-                })?;
-            let machine = setup.1.kinematics.prepare()?;
-            Ok([from_rad, to_rad].map(|r| direction_into_setup(&setup.0.frame, machine.axis(&r))))
+            let of = match setup {
+                Some(s) => s.joints_of(&motion.tool, 0.)?.map(|(m, _)| (&s.frame, m)),
+                None => None,
+            };
+            let (frame, machine) = of.ok_or_else(|| {
+                format!(
+                    "motion {}: a move of the rotary joints needs the setup's machine kinematics",
+                    motion.id
+                )
+            })?;
+            Ok([from_rad, to_rad].map(|r| direction_into_setup(frame, machine.axis(&r))))
         }
     }
 }
@@ -1349,14 +1380,18 @@ impl Bored {
             .as_ref()
             .map_or(cutter.diameter_mm, |n| n.diameter_mm)
             / 2.;
-        let highest = start[2].max(end[2]);
+        let (lowest, highest) = (start[2].min(end[2]), start[2].max(end[2]));
         Ok(crate::verification::parts(tool)?.iter().all(|p| {
             let r = if p.kind == crate::verification::ToolPart::Cutter {
                 bar
             } else {
                 p.radius.max_over(p.min, p.max)
             };
-            r + offset <= radius - guard && (highest + p.max <= emptied || ceiling_mm <= emptied)
+            // A shank or holder that stays above the stock is wider than the
+            // bore and touches nothing.
+            lowest + p.min >= ceiling_mm + guard
+                || r + offset <= radius - guard
+                    && (highest + p.max <= emptied || ceiling_mm <= emptied)
         }))
     }
 }

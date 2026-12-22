@@ -144,7 +144,9 @@ class RecordedRun:
         self._cancel = threading.Event()
         # A lathe run's operations are its turning setup's; given motions
         # (a posted program read back) are replayed on its stock instead.
-        self._operations = bool(operations) or turning is not None and motions is None
+        # A mill-turn run's are its job's (camlib.millturn).
+        mill_turned = (indexed or {}).get("mill_turn") is not None
+        self._operations = bool(operations) or (turning is not None or mill_turned) and motions is None
         self._source = iter(()) if motions is None else iter(motions)
         self._available, self._checkpoint_count, self._bytes = 0, 0, 0
         self._control_bytes = 0

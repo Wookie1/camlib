@@ -253,7 +253,9 @@ fn run() -> Result<(), String> {
             Command::Operations { cache, progress_ms } => {
                 if query
                     || producer.as_ref().ok_or("producer unavailable")?.completed() != 0
-                    || manifest.operations.is_empty() && manifest.turning.is_none()
+                    || manifest.operations.is_empty()
+                        && manifest.turning.is_none()
+                        && manifest.mill_turn().is_none()
                 {
                     return Err("operations require an unstarted writable run with manifest-bound operations".into());
                 }
@@ -268,6 +270,14 @@ fn run() -> Result<(), String> {
                                 std::time::Duration::from_millis(ms),
                             ),
                         },
+                        send,
+                    )?;
+                    return Ok(());
+                }
+                if manifest.mill_turn().is_some() {
+                    camlib::regeneration::run_mill_turn(
+                        producer.as_mut().ok_or("producer unavailable")?,
+                        &cancel,
                         send,
                     )?;
                     return Ok(());

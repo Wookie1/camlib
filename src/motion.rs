@@ -706,16 +706,27 @@ impl Motion {
         if !standing && !matches!(self.curve, Curve::Line { .. }) {
             return refuse("a move whose tool axis turns has a straight tip line");
         }
-        let turning_kind = matches!(
-            self.kind,
+        // A tool that stands along one direction, whatever it is, may also be
+        // tapped with, or shifted with its spindle stopped.
+        let held = match &self.axis {
+            AxisLaw::Fixed => true,
+            AxisLaw::Turn { angle_rad, .. } => *angle_rad == 0.,
+            AxisLaw::TipLine { from_rad, to_rad } | AxisLaw::Joints { from_rad, to_rad } => {
+                from_rad == to_rad
+            }
+        };
+        let may = match self.kind {
             MoveKind::Rapid
-                | MoveKind::Cut
-                | MoveKind::Plunge
-                | MoveKind::Lead
-                | MoveKind::Link
-                | MoveKind::Retract
-        );
-        if !standing && !turning_kind {
+            | MoveKind::Cut
+            | MoveKind::Plunge
+            | MoveKind::Lead
+            | MoveKind::Link
+            | MoveKind::Retract => true,
+            MoveKind::Tap | MoveKind::Shift => held,
+            // Rotary joints that stand still, as a program is read back.
+            _ => standing,
+        };
+        if !may {
             return refuse(
                 "the tool axis stays fixed during an air, tapping, threading, probing, marking or oriented move",
             );

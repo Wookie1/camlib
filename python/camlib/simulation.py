@@ -880,8 +880,15 @@ def motion_seconds(motion, rate_mm_min, joints=()):
     return seconds
 
 
+def _mill_turn(manifest):
+    """The job of a mill-turn run (camlib.millturn), or None."""
+    return (manifest.get("indexed") or {}).get("mill_turn")
+
+
 def rotary_joints(manifest):
     """The rotary joints of a run's machine, as its manifest declares them."""
+    if (job := _mill_turn(manifest)) is not None:
+        return (job["machine"]["c"],)
     return (((manifest.get("indexed") or {}).get("machine") or {}).get("kinematics") or {}).get("joints", ())
 
 
@@ -2327,6 +2334,8 @@ class Simulation:
         self._ready()
         manifest = self.state.manifest
         definitions = manifest.get("operations") or manifest.get("turning", {}).get("operations", ())
+        if (job := _mill_turn(manifest)) is not None:
+            definitions = [entry["operation"] for entry in job["operations"]]
         if not definitions or self.state.completed:
             raise SimulationError("native operations require a new manifest-bound operation run")
         command = {"command": "operations"}

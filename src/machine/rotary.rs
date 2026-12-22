@@ -197,6 +197,21 @@ impl Rig {
             prepared: Some(prepared),
         })
     }
+    /// A head side joint more, which turns whatever [`Rig::spindle`] then
+    /// carries: a turret, indexed about the unit vector `axis` through
+    /// `point`. The solver of tool axes knows nothing of it, so it may be
+    /// parallel to a joint of the work.
+    pub fn with_turret(mut self, axis: Vec3, point: Vec3) -> Self {
+        self.turns.push(Turn {
+            word: "turret".into(),
+            side: Side::Head,
+            axis,
+            point,
+            travel: None,
+            rate: f64::INFINITY,
+        });
+        self
+    }
     pub fn mount(&self, mount: Mount) -> Carrier {
         let on = |side, joints| Carrier {
             side: Some(side),
@@ -394,7 +409,7 @@ pub(super) fn between(a: &Vec3, b: &Vec3, s: f64) -> Vec3 {
 
 /// Coordinates whose Z is the unit vector `z`. A tool is a body of
 /// revolution, so which way its X points is not seen.
-fn along(z: Vec3) -> Rigid {
+pub(super) fn along(z: Vec3) -> Rigid {
     if z == [0., 0., 1.] {
         return Rigid::identity();
     }
@@ -475,6 +490,14 @@ impl<'a> Track<'a> {
         track.params = 1;
         track.path = Some((position, speed));
         track
+    }
+    /// The rotary joint `k` anywhere on its circle, whatever the others do.
+    pub fn round(mut self, k: usize) -> Self {
+        self.from[3 + k] = 0.;
+        self.to[3 + k] = TAU;
+        self.on[3 + k] = self.params;
+        self.params += 1;
+        self
     }
     /// The same move while the work side joints turn without stopping, as a
     /// lathe's spindle does while it turns.
@@ -587,6 +610,32 @@ impl StockTree {
                     out.push(Cell {
                         lo: [-r, -r, z0],
                         hi: [r, r, z1],
+                        certain: None,
+                    });
+                }
+            },
+            cancel,
+        )
+    }
+    /// [`StockTree::turn`] nearer to round: the body in strips across Y, each
+    /// as wide as the circle is in it.
+    pub fn round(stock: &TurnStock, cancel: &impl CancelSignal) -> Result<Self, String> {
+        const STRIPS: usize = 32;
+        Self::build(
+            [stock.cells().len(), STRIPS],
+            &|i: usize, j: usize, out: &mut Vec<Cell>| {
+                let c = stock.cells()[i];
+                let r = c.outer.upper_mm;
+                if r > c.inner.lower_mm {
+                    let edge = |j: usize| r * (2. * j as f64 / STRIPS as f64 - 1.);
+                    let (y0, y1) = (edge(j), edge(j + 1));
+                    // STRIPS is even: no strip has the axis inside it.
+                    let near = y0.abs().min(y1.abs());
+                    let x = (r * r - near * near).max(0.).sqrt().next_up();
+                    let [z0, z1] = stock.bin(i);
+                    out.push(Cell {
+                        lo: [-x, y0, z0],
+                        hi: [x, y1, z1],
                         certain: None,
                     });
                 }

@@ -710,10 +710,16 @@ pub fn run_with_progress(
     mut send: impl FnMut(&[u8]) -> Result<(), String> + Send,
 ) -> Result<(), String> {
     let lathe = producer.manifest().turning.as_ref();
-    let operations = lathe.map_or(producer.manifest().operations.len(), |t| t.operations.len());
-    let lathe = lathe.is_some();
+    let mill_turned = producer.manifest().mill_turn();
+    let operations = match (lathe, mill_turned) {
+        (Some(t), _) => t.operations.len(),
+        (None, Some(job)) => job.operations.len(),
+        (None, None) => producer.manifest().operations.len(),
+    };
+    let (lathe, mill_turned) = (lathe.is_some(), mill_turned.is_some());
     let meter = Meter::new(producer.manifest(), operations, progress, &mut send)?;
     meter.run(|| match cache {
+        _ if mill_turned => mill_turn(producer, cancel, &meter),
         _ if lathe => turning(producer, cancel, &meter),
         Some(cache) => cached(producer, cache, cancel, &meter),
         None => uncached(producer, cancel, &meter),
@@ -1406,6 +1412,92 @@ fn turning<C: CancelSignal>(
     }
     send(&producer.finish(DEFAULT_FRAME_LIMIT)?)?;
     Ok(())
+}
+
+/// A mill-turn run (`crate::turning::mill`): planned, checked and cut from
+/// one stock move by move, each streamed as it is made.
+pub fn run_mill_turn(
+    producer: &mut StreamProducer,
+    cancel: &impl CancelSignal,
+    mut send: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    mill_turn(producer, cancel, &Meter::plain(&mut send))
+}
+fn mill_turn<C: CancelSignal>(
+    producer: &mut StreamProducer,
+    cancel: &C,
+    meter: &Meter<'_>,
+) -> Result<(), String> {
+    producer.writable()?;
+    if producer.completed() != 0 {
+        return Err("a mill-turn run starts unstarted".into());
+    }
+    let manifest = producer.manifest().clone();
+    let job = manifest.mill_turn().ok_or("a mill-turn run needs its job")?;
+    let mut frames = MillTurnFrames {
+        producer: &mut *producer,
+        cancel,
+        meter,
+        operation: String::new(),
+        motions: 0,
+    };
+    crate::turning::mill::follow(job, cancel, &mut frames)?;
+    meter.send(&producer.finish(DEFAULT_FRAME_LIMIT)?)
+}
+/// The frames of a mill-turn run as its planner makes the moves.
+struct MillTurnFrames<'a, 'm, C: CancelSignal> {
+    producer: &'a mut StreamProducer,
+    cancel: &'a C,
+    meter: &'a Meter<'m>,
+    operation: String,
+    motions: u64,
+}
+impl<C: CancelSignal> MillTurnFrames<'_, '_, C> {
+    fn control(&self, stage: &str, events: Vec<Event>, report: Value) -> Result<(), String> {
+        let stats = json!({"cache_hit": false, "planned_motions": self.motions, "saved": false});
+        control_turn(
+            self.producer,
+            &self.operation,
+            stage,
+            events,
+            report,
+            &stats,
+            &mut |bytes: &[u8]| self.meter.send(bytes),
+        )
+    }
+}
+impl<C: CancelSignal> crate::turning::mill::Follower for MillTurnFrames<'_, '_, C> {
+    fn begin(&mut self, operation: &str, index: usize) -> Result<(), String> {
+        self.meter.begin(operation, index)?;
+        self.operation = operation.into();
+        self.motions = 0;
+        self.control("begin", vec![], json!({}))
+    }
+    fn event(&mut self, event: Event) -> Result<(), String> {
+        self.control("events", vec![event], Value::Null)
+    }
+    fn motion(
+        &mut self,
+        motion: Motion,
+        changes: Vec<crate::dexel::RayChange>,
+    ) -> Result<(), String> {
+        self.motions += 1;
+        let frame = self.producer.push_ray_changes(
+            motion,
+            changes,
+            DEFAULT_FRAME_LIMIT,
+            self.cancel,
+        )?;
+        self.meter.send(&frame)
+    }
+    fn end(&mut self, mut report: Value) -> Result<(), String> {
+        // An operation that estimates what it leaves says so itself.
+        if report.get("geometric_residual_status").is_none() {
+            report["geometric_residual_status"] = json!("unknown");
+        }
+        self.meter.end()?;
+        self.control("end", vec![], report)
+    }
 }
 fn control_turn(
     producer: &StreamProducer,

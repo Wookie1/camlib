@@ -94,7 +94,8 @@ that turned the axes by another declaration would be checked against a machine
 that does not exist. A route (`before_index_mm`, `program_end_route_mm`) moves
 the linear axes only; the rotary joints stay where the program left them. A
 lathe model (`process="turning"`) with a C joint also checks milling setups with
-its live tools. In its turning setups the work side joint is the spindle, and
+its live tools, and with its turret a whole mill-turn program
+([the declared machine](mill-turn.md#the-declared-machine)). In its turning setups the work side joint is the spindle, and
 bodies mounted on it are checked at every angle, since it turns.
 
 Mills must declare a spindle/head, column, table and enclosure, or explicitly
