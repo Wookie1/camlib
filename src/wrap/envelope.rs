@@ -1069,7 +1069,7 @@ pub(super) fn left(
             // Its widest cubes first: a facet is as good as they are.
             let level = |i: &u32| division.cubes[*i as usize].level;
             let widest = facet.iter().map(level).max();
-            open.extend(facet.iter().filter(|i| Some(level(*i)) == widest).copied());
+            open.extend(facet.iter().filter(|i| Some(level(i)) == widest).copied());
         }
         if open.is_empty() {
             if facets.is_empty() {
