@@ -2046,7 +2046,10 @@ mod tests {
         assert!(top.windows(2).all(|w| w[0][1] == w[1][0]));
         // Said again it adds nothing; and an edge that ends at r 19, under
         // the surface, leaves a lip standing: nothing is cleared up to it.
-        assert!(s.opened_rings(&swept(28.).into(), TurnSide::Outer, &[]).is_empty());
+        assert!(
+            s.opened_rings(&swept(28.).into(), TurnSide::Outer, &[])
+                .is_empty()
+        );
         let mut lip = TurnStock::new(spec()).unwrap();
         lip.apply(&lip.preview(&pass, rn, TurnSide::Outer, 1e-4).unwrap())
             .unwrap();

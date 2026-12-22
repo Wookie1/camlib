@@ -1115,7 +1115,10 @@ fn shortened(
             [b, a]
         };
         let share = (apart(near, far) / apart(a, b)).min(1.);
-        edges.push([a, [a[0] + share * (b[0] - a[0]), a[1] + share * (b[1] - a[1])]]);
+        edges.push([
+            a,
+            [a[0] + share * (b[0] - a[0]), a[1] + share * (b[1] - a[1])],
+        ]);
         lines.push([a, b]);
     }
     lines.extend(rest);

@@ -14973,9 +14973,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                     assert_eq!(regions.len(), 1);
                     let points = regions[0].points();
                     let n = points.len() as f64;
-                    let middle = points.iter().fold([0., 0.], |m, p| {
-                        [m[0] + p[0] / n, m[1] + p[1] / n]
-                    });
+                    let middle = points
+                        .iter()
+                        .fold([0., 0.], |m, p| [m[0] + p[0] / n, m[1] + p[1] / n]);
                     for p in points {
                         for x in [*p, [(p[0] + middle[0]) / 2., (p[1] + middle[1]) / 2.]] {
                             let swept = poses
