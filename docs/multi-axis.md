@@ -730,7 +730,8 @@ Rules that follow, each **Proven** from the quoted definition:
   holds when the path group is the geometry axes (`FGROUP()` default).
   A block that turns no joint is written so, whatever its words round to,
   and slower only where they would take an axis beyond its speed. So is a
-  move whose tool axis is fixed.
+  move whose tool axis is fixed, a line by its rounded end and an arc by its
+  rounded end and centre.
   One that turns a joint is written for its planned time, as with inverse
   time: `F = l' / T`, `l'` the length between the *rounded* points, which
   is the one the control times.

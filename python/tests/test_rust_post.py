@@ -515,6 +515,23 @@ class RustPostEventsTest(unittest.TestCase):
         self.assertEqual(rust["program"], python)
         return rust["program"]
 
+    def test_moves_whose_words_break_a_feed_limit_are_slowed_alike(self):
+        # The numbers are worked in test_axis_feed.
+        from test_axis_feed import short_arc
+        from test_post import fixture
+
+        for plane in ("xy", "xz"):
+            program, machine, _ = short_arc(plane)
+            for lowering in (None, LoweringOptions(native_arcs=True)):
+                with self.subTest(plane=plane, lowering=lowering):
+                    self.assertIn("F999.99", self.assert_same(program, machine, lowering))
+        p, m = fixture()
+        machine = replace(
+            m, output_units="inch", decimals=4, tolerance_mm=0.01, feed_tolerance_mm_min=0.1, max_feed_mm_min=5000
+        )
+        program = replace(p, events=(*p.events[:3], replace(p.events[4], feed_mm_min=5000)))
+        self.assertIn("F196.8503", self.assert_same(program, machine))
+
     def test_controls_stops_coolant_and_dwell(self):
         from test_post import fixture
 

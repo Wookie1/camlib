@@ -1123,6 +1123,36 @@ class ToolCentrePoint(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f'moves machine X at .* it reaches {limit}'):
                     posted(1.01 * feed)
 
+    def test_a_short_arc_at_an_axis_limit_in_g17_and_g18(self):
+        # Radius 0.5 round (0.3, -0.4) from the start: (-0.3, 0.4) from the centre to (-0.14136, 0.4796). X's part of
+        # the speed is the other way's distance over the radius, at most 0.4796 / 0.5 = 0.9592: X at its 960 mm/min is
+        # 960 / 0.9592 = 1000.834 along the arc. On two decimals the end is (0.16, 0.08), (-0.14, 0.48) from the centre:
+        # 0.96, at which 1000.83 would run X at 960.8. The written arc is fed at 960 / 0.96 = 1000.
+        other = 0.4796
+        along = -math.sqrt(0.25 - other**2)
+        turn = math.atan2(0.4, -0.3) - math.atan2(other, along)
+        level = Arc((0, 0, 20), (0.3 + along, other - 0.4, 20), (0.3, -0.4, 20), -turn, 'xy')
+        upright = Arc((0, 0, 20), (0.3 + along, 0, 19.6 + other), (0.3, 0, 19.6), turn, 'xz')
+        machine = lathe_or_mill(one_axis(), words(wrapped=(False,)), decimals=2, max_axis_feed_mm_min=(960, 5000, 5000))
+        for curve, plane, line in (
+            (level, 'G17', dict(G=2, X=0.16, Y=0.08, I=0.3, J=-0.4)),
+            (upright, 'G18', dict(G=3, X=0.16, Z=20.08, I=0.3, K=-0.4)),
+        ):
+            with self.subTest(plane=plane):
+
+                def posted(feed, curve=curve):
+                    moves = (move(1, (0, 0, 40), (0, 0, 20)), Motion(2, 'face', 't1', curve, feed, 'cut'))
+                    p = program('arc', WorkFrame(), moves, start=(0, 0, 40))
+                    return post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+
+                lines = posted(960 / 0.9592).lines
+                arcs = [k for k, v in enumerate(lines) if v.startswith(('G2 ', 'G3 '))]
+                self.assertEqual([numbers(lines[k]) for k in arcs], [dict(line, F=1000)])
+                planes = [v for v in lines[: arcs[0]] if v in ('G17', 'G18', 'G19')]
+                self.assertEqual(planes[-1], plane)
+                with self.assertRaisesRegex(ValueError, 'moves machine X at .* it reaches 960'):
+                    posted(1.01 * 960 / 0.9592)
+
     def test_the_highest_feed_in_inches(self):
         # 5000 mm/min is 196.85039 in/min: F196.8504 is 5000.0002, over it.
         machine = lathe_or_mill(

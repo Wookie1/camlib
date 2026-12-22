@@ -182,3 +182,45 @@ fn a_feed_on_the_limit_is_refused_as_too_close_to_show_within() {
     );
     assert!(e.ends_with("below 2286 mm/min"), "{e}");
 }
+
+#[test]
+fn a_move_whose_words_are_steeper_runs_at_what_they_allow_and_no_slower() {
+    // Z falls 5 over 1 of X, and over the 0.992 that is written: Z's part of
+    // the feed is 5 / sqrt(26) = 0.98058, then 5 / sqrt(0.992^2 + 25) =
+    // 0.98088. A plan with Z at 2285.95 is fed at 2331.22; its words may be
+    // fed at 2286 / 0.98088 = 2330.55 at most.
+    let part = |x: f64| 5. / x.hypot(5.);
+    let planned = 2285.95 / part(1.);
+    let most = 2286. / part(0.992);
+    let plan = moving(MoveKind::Plunge, [3., 0., 0.], planned);
+    let written = |feed: f64| moving(MoveKind::Plunge, [2.992, 0., 0.], feed);
+    let (mut checker, _) = slow_z();
+    let e = post(&mut checker, &plan, &written(planned)).err().unwrap();
+    assert!(e.starts_with("face: as the post wrote it"), "{e}");
+    let feeds = checker
+        .slower_feeds(
+            std::slice::from_ref(&plan),
+            &[vec![written(planned)]],
+            0.001,
+        )
+        .unwrap();
+    let slow = feeds[0].unwrap();
+    assert!(
+        slow < most && most - slow <= 0.001 + 1e-6,
+        "{slow} of {most}"
+    );
+    post(&mut checker, &plan, &written(slow)).unwrap();
+    // Slower than its words ask is another feed than the plan's.
+    let (mut checker, _) = slow_z();
+    let e = post(&mut checker, &plan, &written(most - 0.2)).err().unwrap();
+    assert!(e.contains("tool/feed differs"), "{e}");
+    // So is slower with the planned words, which ask for nothing.
+    let (mut checker, _) = slow_z();
+    let slower = moving(MoveKind::Plunge, [3., 0., 0.], planned - 0.2);
+    let e = post(&mut checker, &plan, &slower).err().unwrap();
+    assert!(e.contains("tool/feed differs"), "{e}");
+    let feeds = checker
+        .slower_feeds(std::slice::from_ref(&plan), &[vec![plan.clone()]], 0.001)
+        .unwrap();
+    assert_eq!(feeds, [None]);
+}

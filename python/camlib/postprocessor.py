@@ -5262,6 +5262,52 @@ class PostEngine:
             i += 1
         return post, decoder, blocks, actual, tuple(effects), held
 
+    def _checked_format(self, events, originals, ranges, cancel, check, renumber=False, refusal=None):
+        """Write a batch and ``check(actual, blocks, held)`` it: (post, decoder, chunk). ``refusal``: what the native
+        batch of the default post already refused it for. Where it is refused for words that, rounded, broke a feed
+        limit the plan keeps, those moves are written once more, as fast as their words allow
+        (``IntentSession.slower_feeds``), and checked again. A batch that passes is written as it always was."""
+        try:
+            written = self._format(events, originals, ranges, cancel, renumber)
+        except ValueError as error:
+            raise refusal or error
+        if refusal is None:
+            try:
+                return self._accepted(written, check)
+            except ValueError as error:
+                refusal = error
+        again = self._slowed(events, originals, written[3])
+        if again is None:
+            raise refusal
+        self._session.check_cancel(cancel)
+        written = self._format(*again, ranges, cancel, renumber)
+        try:
+            return self._accepted(written, check)
+        except ValueError:
+            raise refusal from None
+
+    def _accepted(self, written, check):
+        post, decoder, blocks, actual, effects, held = written
+        return post, decoder, self._checked_chunk(check(actual, blocks, held), blocks, effects)
+
+    def _slowed(self, events, originals, actual):
+        """(events, originals) of a refused batch with each move slowed whose rounded words alone broke a feed limit;
+        None where there is none."""
+        m = self.machine
+        step = (25.4 if m.output_units == 'inch' else 1) * 10.0**-m.decimals
+        try:
+            feeds = self._session.slower_feeds(_json(events), _json(actual), step)
+        except ValueError:
+            # What was refused stays refused, for its own reason.
+            return None
+        if all(f is None for f in feeds):
+            return None
+        slowed = [e if f is None else dict(e, motion=dict(e['motion'], feed_mm_min=f)) for e, f in zip(events, feeds)]
+        if self.lowering is None and not m.schedule_post_feeds:
+            # The hooks are given these themselves (`_format`).
+            originals = [o if f is None else replace(o, feed_mm_min=f) for o, f in zip(originals, feeds)]
+        return slowed, originals
+
     @staticmethod
     def _checked_chunk(raw, blocks, effects):
         # Called only after native validation/commit. Snapshot from the exact event
@@ -5284,6 +5330,7 @@ class PostEngine:
         source = [_event_data(e) for e in events]
         fast = self._default_motions(self.post, self.decoder)
         d = self.decoder
+        refusal = None
         if (
             fast is not None
             and source
@@ -5298,17 +5345,21 @@ class PostEngine:
             d.validate_initialized()
             if d.active is None or d.length is None or d.offset is None or d.tool_pending:
                 raise ValueError('NC motion with unknown attribution/tool/length/offset')
-            raw, position, plane, placed = self._session.consume_default(
-                _json(source), fast, d.position, d.units, d.plane, d.active.tool, tuple(self.post._placed), cancel
-            )
-            d.position, d.plane = tuple(position), plane
-            self.post._placed = tuple(placed)
-            if plane is not None:
-                d.ready.add('plane')
-                # As in _format_default: the post's plane follows the batch.
-                self.post._plane = plane
-            self.post._operation = source[-1]['motion']['operation']
-            return Chunk(raw)
+            try:
+                raw, position, plane, placed = self._session.consume_default(
+                    _json(source), fast, d.position, d.units, d.plane, d.active.tool, tuple(self.post._placed), cancel
+                )
+            except ValueError as error:
+                refusal = error
+            else:
+                d.position, d.plane = tuple(position), plane
+                self.post._placed = tuple(placed)
+                if plane is not None:
+                    d.ready.add('plane')
+                    # As in _format_default: the post's plane follows the batch.
+                    self.post._plane = plane
+                self.post._operation = source[-1]['motion']['operation']
+                return Chunk(raw)
         originals = [
             e
             if isinstance(
@@ -5343,13 +5394,15 @@ class PostEngine:
             if self.machine.schedule_post_feeds
             else source
         )
-        post, decoder, blocks, actual, effects, held = self._format(
-            prepared, originals, [(0.0, 1.0)] * len(source), cancel
-        )
-        out = self._checked_chunk(
-            self._session.consume(_json(source), _json(actual), _json(blocks), cancel, _held_blocks_json(held)),
-            blocks,
-            effects,
+        post, decoder, out = self._checked_format(
+            prepared,
+            originals,
+            [(0.0, 1.0)] * len(source),
+            cancel,
+            lambda actual, blocks, held: self._session.consume(
+                _json(source), _json(actual), _json(blocks), cancel, _held_blocks_json(held)
+            ),
+            refusal=refusal,
         )
         self.post = post
         self.decoder = decoder
@@ -5439,13 +5492,15 @@ class PostEngine:
         preview = json.loads(self._session.preview(max_segments, cancel))
         events = [p['event'] for p in preview]
         ranges = [p['source_fraction_interval'] for p in preview]
-        post, decoder, blocks, actual, effects, held = self._format(
-            events, [self._sources[p['source']] for p in preview], ranges, cancel, renumber=True
-        )
-        out = self._checked_chunk(
-            self._session.check_lowered(_json(ranges), _json(actual), _json(blocks), cancel, _held_blocks_json(held)),
-            blocks,
-            effects,
+        post, decoder, out = self._checked_format(
+            events,
+            [self._sources[p['source']] for p in preview],
+            ranges,
+            cancel,
+            lambda actual, blocks, held: self._session.check_lowered(
+                _json(ranges), _json(actual), _json(blocks), cancel, _held_blocks_json(held)
+            ),
+            renumber=True,
         )
         self.post = post
         self.decoder = decoder

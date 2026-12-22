@@ -164,7 +164,10 @@ impl Engine {
             .map(|t| t.id.clone())
             .collect();
         let indexed = Indexed::new(header, m)?;
-        let bare = Indexed::bare(m);
+        let mut bare = Indexed::bare(m);
+        // Neither the post nor the decoder reads the machine's bodies, and
+        // both are copied for every batch (`checked_format`).
+        bare.crash_model = None;
         let mut post = DefaultPost::new(bare.clone());
         // Cutter radii (a probe's stylus ball): probing cycles are laid out
         // from them, and the decoder reads them back with them.
@@ -376,6 +379,42 @@ impl Engine {
         Ok((blocks, actual, held))
     }
 
+    /// `PostEngine._checked_format`: write a batch and `check` it. Where it
+    /// is refused for words that, rounded, broke a feed limit the plan keeps,
+    /// those moves are written once more, as fast as their words allow
+    /// (`IntentChecker::slower_feeds`), and checked again.
+    fn checked_format(
+        &mut self,
+        events: &[Event],
+        originals: &[Event],
+        renumber: bool,
+        cancel: &impl CancelSignal,
+        check: impl Fn(&mut IntentChecker, &Formatted) -> Result<Output, String>,
+    ) -> Result<Output, String> {
+        let before = (self.post.clone(), self.decoder.clone());
+        let written = self.format(events, originals, renumber, cancel)?;
+        let refusal = match check(&mut self.session, &written) {
+            Ok(out) => return Ok(out),
+            Err(e) => e,
+        };
+        let step = self.machine.unit() * 10f64.powi(-(self.machine.decimals as i32));
+        let Ok(feeds) = self.session.slower_feeds(events, &written.1, step) else {
+            return Err(refusal);
+        };
+        if feeds.iter().all(Option::is_none) {
+            return Err(refusal);
+        }
+        let mut slowed = events.to_vec();
+        for (event, feed) in slowed.iter_mut().zip(feeds) {
+            if let (Event::Motion { motion }, Some(_)) = (event, feed) {
+                motion.feed_mm_min = feed;
+            }
+        }
+        (self.post, self.decoder) = before;
+        let written = self.format(&slowed, originals, renumber, cancel)?;
+        check(&mut self.session, &written).map_err(|_| refusal)
+    }
+
     /// `PostEngine.consume` (direct mode): at most 64 events, one chunk.
     pub fn consume(
         &mut self,
@@ -391,9 +430,9 @@ impl Engine {
         if events.len() > 64 {
             return Err("post consume accepts at most 64 events".into());
         }
-        let (blocks, actual, held) = self.format(events, events, false, cancel)?;
-        self.session
-            .consume_held(events, &actual, &blocks, &held, cancel)
+        self.checked_format(events, events, false, cancel, |session, (blocks, actual, held)| {
+            session.consume_held(events, actual, blocks, held, cancel)
+        })
     }
 
     /// How a lowered source arc/helix is written (`PostEngine._arc_output`).
@@ -473,10 +512,15 @@ impl Engine {
                     .ok_or("lowered segment without its source")
             })
             .collect::<Result<_, _>>()?;
-        let (blocks, actual, held) = self.format(&events, &originals, true, cancel)?;
-        let out = self
-            .session
-            .check_lowered_held(&ranges, &actual, &blocks, &held, cancel)?;
+        let out = self.checked_format(
+            &events,
+            &originals,
+            true,
+            cancel,
+            |session, (blocks, actual, held)| {
+                session.check_lowered_held(&ranges, actual, blocks, held, cancel)
+            },
+        )?;
         // Sources whose last segment was in this batch are complete.
         for _ in 0..ranges.iter().filter(|r| r[1] == 1.).count() {
             self.sources.pop_front();

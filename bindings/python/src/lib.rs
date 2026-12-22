@@ -2114,6 +2114,26 @@ impl IntentSession {
             .map_err(PyValueError::new_err)?;
         Ok(PyBytes::new(py, &bytes))
     }
+    /// The feeds to write a refused batch's moves at whose rounded words
+    /// alone broke a feed limit (`IntentChecker::slower_feeds`), one entry
+    /// per event.
+    fn slower_feeds(
+        &self,
+        py: Python<'_>,
+        events_json: &str,
+        decoded_json: &str,
+        step_mm_min: f64,
+    ) -> PyResult<Vec<Option<f64>>> {
+        if events_json.len() > 512 * 1024 || decoded_json.len() > 512 * 1024 {
+            return Err(PyValueError::new_err("slower feeds input byte cap"));
+        }
+        let events: Vec<camlib::motion::Event> =
+            serde_json::from_str(events_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let decoded: Vec<Vec<camlib::motion::Event>> =
+            serde_json::from_str(decoded_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        py.detach(|| self.state.slower_feeds(&events, &decoded, step_mm_min))
+            .map_err(PyValueError::new_err)
+    }
     #[pyo3(signature=(event_json,cancel=None,whole=false))]
     fn start(
         &mut self,
