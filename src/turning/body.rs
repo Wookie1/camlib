@@ -315,7 +315,7 @@ fn erode_convex(polygon: &[[f64; 2]], d: f64) -> Option<Vec<[f64; 2]>> {
 
 /// A convex polygon with side i (from vertex i to the next) moved inward
 /// by `d[i]`.
-fn erode_convex_by(polygon: &[[f64; 2]], d: &[f64]) -> Option<Vec<[f64; 2]>> {
+pub(super) fn erode_convex_by(polygon: &[[f64; 2]], d: &[f64]) -> Option<Vec<[f64; 2]>> {
     let n = polygon.len();
     let area2: f64 = (0..n)
         .map(|i| {
@@ -1601,6 +1601,21 @@ mod tests {
         }
     }
 
+    /// The unit direction across the major edge `e` into the insert whose
+    /// face is `poly` (nose center at the origin), as `InsertBody` means it:
+    /// the edge is tangent to the nose, so beyond it the insert reaches only
+    /// its nose radius from the nose center, and farther on its own side.
+    fn across(poly: &[[f64; 2]], e: [f64; 2]) -> [f64; 2] {
+        let q = [-e[1], e[0]];
+        let (mut ahead, mut behind) = (0f64, 0f64);
+        for p in poly {
+            let d = q[0] * p[0] + q[1] * p[1];
+            ahead = ahead.max(d);
+            behind = behind.max(-d);
+        }
+        if ahead >= behind { q } else { [-q[0], -q[1]] }
+    }
+
     /// Independent oracle: dense points of the insert body, built directly
     /// from the face polygon (sampled inside), the taper and the rotation,
     /// not from the pieces' vertices.
@@ -1634,13 +1649,7 @@ mod tests {
             })
         };
         let e = [b.edge_deg.to_radians().cos(), b.edge_deg.to_radians().sin()];
-        let c = poly
-            .iter()
-            .fold([0., 0.], |c, p| [c[0] + p[0], c[1] + p[1]]);
-        let mut q = [-e[1], e[0]];
-        if q[0] * c[0] + q[1] * c[1] < 0. {
-            q = [-q[0], -q[1]];
-        }
+        let q = across(poly, e);
         // The rotation that raises the edge away from the nose is by the
         // inclination's negative.
         let l = -b.inclination_deg.to_radians();
@@ -1775,6 +1784,50 @@ mod tests {
                     hull_max - oracle_max < 0.25,
                     "{rake} {incl} {offset}: {hull_max} {oracle_max}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_oracle_seats_a_wedge_as_the_checks_do() {
+        // #252: the oracle took the side of the vertices' mean, the formula
+        // #220 corrected in the code. The wedge insert's own construction
+        // says where it lies from its major edge (5 degrees from +x): round
+        // by its 80 degrees, so across the edge is 95 degrees from +x.
+        let e = [5f64.to_radians().cos(), 5f64.to_radians().sin()];
+        let into = [95f64.to_radians().cos(), 95f64.to_radians().sin()];
+        for rn in [0.4, 0.8, 1.6] {
+            let insert = Insert::iso_turning(80., 95., 12., rn).unwrap();
+            let t = tool(insert, rn, TurnSide::Outer, body(3., 7., 0., 0., 5.));
+            let poly = t.shape().unwrap().insert;
+            let q = across(&poly, e);
+            assert!((q[0] - into[0]).hypot(q[1] - into[1]) < 1e-12, "{rn} {q:?}");
+            // Its nose arc's fifty vertices pull their mean to the other
+            // side: with s = 100 degrees of arc about 225 degrees, their
+            // sum is about 45 rn across the arc, -29 rn along q, against
+            // the far corners' 11.8 (and -0.8 rn).
+            if rn > 0.5 {
+                let mean: f64 = poly.iter().map(|p| into[0] * p[0] + into[1] * p[1]).sum();
+                assert!(mean < -5., "{rn}: {mean}");
+            }
+            // Seated with a rake (the direction decides which way it
+            // turns), every point of the oracle's body is in the pieces',
+            // in every direction, and they are no larger.
+            for rake in [-6., 12.] {
+                let t = tool(
+                    t.insert.clone(),
+                    rn,
+                    TurnSide::Outer,
+                    body(3., 7., rake, 0., 5.),
+                );
+                let (pieces, _) = body_pieces(&t).unwrap();
+                let points = oracle_points(&t);
+                assert!(points.len() > 1_000);
+                for n in directions() {
+                    let (hull, truth) = (support(&pieces[0], n), support(&points, n));
+                    assert!(truth <= hull + 1e-9, "{rn} {rake} {n:?}: {truth} {hull}");
+                    assert!(hull - truth < 0.7, "{rn} {rake} {n:?}: {truth} {hull}");
+                }
             }
         }
     }
