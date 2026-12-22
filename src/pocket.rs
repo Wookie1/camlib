@@ -61,6 +61,8 @@ pub enum Operation<G = crate::surface::SurfaceMesh> {
     Probe(crate::probe::ProbeOperation),
     /// The caller's own moves, run unchanged (#157).
     SuppliedToolpath(crate::supplied::SuppliedToolpathOperation),
+    /// Ruled walls cut with the side of a cutter whose axis turns (#6).
+    Swarf(crate::multiaxis::swarf::SwarfOperation<G>),
 }
 impl<G> Operation<G> {
     /// Hole operations whose retract feed is a declared process parameter
@@ -106,6 +108,7 @@ impl<G> Operation<G> {
             Self::ThermalMark(op) => Operation::ThermalMark(op),
             Self::Probe(op) => Operation::Probe(op),
             Self::SuppliedToolpath(op) => Operation::SuppliedToolpath(op),
+            Self::Swarf(op) => Operation::Swarf(op.map_geometry(f)?),
         })
     }
 }
@@ -142,6 +145,7 @@ impl Operation {
             Self::ThermalMark(p) => &p.id,
             Self::Probe(p) => &p.id,
             Self::SuppliedToolpath(p) => &p.id,
+            Self::Swarf(p) => &p.id,
         }
     }
     pub fn tool(&self) -> &str {
@@ -169,6 +173,7 @@ impl Operation {
             Self::ThermalMark(p) => &p.tool,
             Self::Probe(p) => &p.tool,
             Self::SuppliedToolpath(p) => &p.tool,
+            Self::Swarf(p) => &p.tool,
         }
     }
     /// The operation's machining limits, if any.
@@ -197,6 +202,7 @@ impl Operation {
             Self::ThermalMark(p) => p.limits.as_ref(),
             Self::Probe(p) => p.limits.as_ref(),
             Self::SuppliedToolpath(p) => p.limits.as_ref(),
+            Self::Swarf(_) => None,
         }
         .filter(|l| !l.is_empty())
     }
@@ -225,6 +231,7 @@ impl Operation {
             Self::ThermalMark(p) => p.work_offset,
             Self::Probe(p) => p.work_offset,
             Self::SuppliedToolpath(p) => p.work_offset,
+            Self::Swarf(p) => p.work_offset,
         }
     }
 }

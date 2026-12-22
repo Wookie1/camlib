@@ -2111,6 +2111,105 @@ part with `DexelStockState.compare_solid` (a closed mesh of the part); the
 stream's material stages compare the height view, which cannot hold an
 undercut.
 
+## Swarf milling: `Swarf`
+
+Required: `walls`, `direction`, `wall_tolerance_mm`, `lead_radius_mm`,
+`clearance_z_mm`, `gouge_tolerance_mm`, `holder_clearance_mm`, `approach_mm`,
+and for guide walls `side`. A ruled wall is cut in one pass with the side of
+the cutter, the tool's axis following the wall's rulings. The mathematics is
+in [multi-axis.md](multi-axis.md), 8.6.
+
+```python
+from camlib import DexelStockSpec, FloorEnd, GuideWall, Swarf
+from camlib.motion import Line
+
+wall = GuideWall(foot=(Line((0, 0, 0), (40, 0, 0)),),
+                 head=(Line((0, -1.2, 16), (40, 1.2, 16)),))
+op = Swarf("wall", tool, (wall,), side="right", direction="climb",
+           wall_tolerance_mm=0.02, lead_radius_mm=3, clearance_z_mm=30,
+           end=FloorEnd((0, 0, 0), clearance_mm=0.05), part=part_mesh,
+           gouge_tolerance_mm=0.01, holder_clearance_mm=0.5, approach_mm=2,
+           feed_mm_min=600, plunge_mm_min=300, spindle_rpm=8000,
+           coolant="flood", tool_number=1, length_register=1)
+```
+
+**Walls.** `GuideWall(foot, head, pairing, error_mm)` runs between two guide
+curves, the head toward the spindle. A guide is a sequence of
+`camlib.motion` lines, arcs and helices, or of points whose chords are within
+`error_mm` of the curve that is meant. `pairing="segments"` joins equal
+shares of equal segments, `"length"` equal shares of the whole length.
+`FaceWall(surface, ruled_tolerance_mm, up)` is a face of the part as a mesh
+with its triangles facing out of the material: the rulings are found on it,
+and a face further than `ruled_tolerance_mm` from the ruled surface that fits
+it best is refused with that distance. It needs four corners, or two edges
+when it closes on itself; `up` (default +Z) is about the way the tool stands.
+
+Several walls are one pass when each begins at the ruling where the one
+before it ends. Round an outside corner the cutter rolls about the corner's
+ruling. At an inside corner it stops where it touches both walls; the corner
+keeps the cutter's own radius, and the report lists it (`inside_corners`,
+with the most that stands before the ruling). Walls that end where they
+begin are cut all round, starting in the middle of a wall.
+
+`side` is where the tool is, `"left"` or `"right"`, seen from the head and
+looking along the guides. `direction` is `"climb"` (the material on the
+tool's right) or `"conventional"`, for a clockwise spindle.
+
+**Cutters.** Flat, bull-nose, ball, tapered (`ChamferMill` with a small
+angle) and tapered-ball end mills cut with their straight flank. Drills,
+barrel cutters and undercut cutters are refused.
+
+**Placement.** Where the rulings of a wall twist, a straight flank cannot lie
+on all of the wall. `fit="middle"` sets the cutter square to the middle of
+the wall: nothing is left and the foot and head are cut into. `"balanced"`
+moves it out by half of that. `"best"` (the default) also turns the axis on
+every ruling so that the largest deviation is least. No placement is worse
+than the one before it.
+
+The report's `deviation_mm` holds the least and the greatest distance of the
+cut from the wall, negative into the part. It is a bound proven between the
+samples, for the moves as planned, with the error of the guides or of the
+face included (`wall_error_mm`, `ruled_error_mm`). Above `wall_tolerance_mm`
+the operation is refused with the number. The deviation falls with the
+cutter's diameter and with the square of the height cut in one pass; several
+depths only help with flutes no longer than one of them, because longer ones
+cut into the wall above. The certificate is for the planned moves: a post
+that runs them through rotary joints adds its own axis tolerance.
+
+**The cutter's end.** `end=FootEnd(below_mm=0)` holds the tip that far below
+the wall's foot, measured up the tool's axis (negative: above it).
+`end=FloorEnd(point_mm, normal, clearance_mm)` holds the cutter's lowest point
+over a plane: the far edge of a tilted flat end is lower than its contact with
+the wall. What the flank does not reach over the foot (a corner radius, a
+ball, a raised end) is reported as `uncut_foot_mm`.
+
+**Depths.** A wall higher than the flutes reach, or than `depth_mm`, is cut in
+depths of one height, the topmost first. `allowance_mm` leaves stock on the
+wall; deviations are then from the wall with it.
+
+**Leads and links.** The cutter comes onto the wall and leaves it on an arc of
+`lead_radius_mm` through `lead_angle_deg` (at most 90), tangent to the cut, so
+it neither stops nor turns on the wall. On a closed wall the arc also follows
+the wall. A lead that cuts deeper than the tolerance is refused. Down to the
+lead and back up the tool moves along its own axis, at feed inside the stock's
+box; it travels over the stock at `approach_mm` or more from the box, turning
+its axis there, and starts and ends upright at or above `clearance_z_mm`.
+`feed_mm_min` is the speed of the faster end of the flutes: where the axis
+turns the tip's feed is lower.
+
+**Proof.** Every move is proven against `part` (a `SurfaceMesh`; without it,
+against the walls alone). The cutting part may come `gouge_tolerance_mm` into
+it; on the wall itself, and nowhere else, the certified deviation is added.
+The neck, shank and holder keep `holder_clearance_mm`. A move that comes
+deeper refuses the operation, naming the place. A move whose proof runs out
+of work is counted (`unproven_moves`, `first_unproven`) and left to the run's
+own checks.
+
+A wall whose tool stands upright runs like any three-axis operation. Any
+other needs tri-dexel stock (`DexelStockSpec`) and a machine with the rotary
+joints. Avoid areas and containment do not apply to a tilted tool and are
+refused.
+
 ## Chamfer: `Chamfer`
 
 Required: `region`, `top_z_mm`, `width_mm`, `clearance_z_mm`. Chamfers the
