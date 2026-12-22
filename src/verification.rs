@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1453,6 +1453,9 @@ fn check_body<C: CancelSignal>(
     }))
 }
 
+/// The stretches kept waiting by `check_body_pose`, some 200 kB of them.
+const MAX_OPEN_STRETCHES: usize = 4096;
+
 /// One tool part against one prism while the tool's axis turns
 /// (`docs/multi-axis.md` 5.2): `pose` in the scene's coordinates.
 ///
@@ -1463,6 +1466,11 @@ fn check_body<C: CancelSignal>(
 /// round it the part is a disc square to the axis, which reaches `r` sideways
 /// and `r sin t` up and down, `t` the tilt. A stretch is clear when the prism
 /// is farther than that in height, across, or straight; else it is halved.
+///
+/// The widest stretches are looked at first: a real overlap lasts a while and
+/// shows its witness there, long before the instant of first contact, which no
+/// halving decides, is closed in on. The order changes nothing of what a clear
+/// move takes.
 fn check_body_pose<C: CancelSignal>(
     body: &Body,
     part: &Part,
@@ -1493,10 +1501,17 @@ fn check_body_pose<C: CancelSignal>(
         witness,
         detail: detail.into(),
     };
-    let mut stack = vec![([0., 1.], [part.min, part.max])];
+    let mut open = VecDeque::from([([0., 1.], [part.min, part.max])]);
     let mut uncertain: Option<([f64; 2], &str)> = None;
-    while let Some((span, heights)) = stack.pop() {
-        work.stats.max_stack_nodes = work.stats.max_stack_nodes.max(stack.len() + 1);
+    // Past this many the last ones are finished first, which bounds the memory.
+    let mut widest_first = true;
+    while let Some((span, heights)) = if widest_first {
+        open.pop_front()
+    } else {
+        open.pop_back()
+    } {
+        work.stats.max_stack_nodes = work.stats.max_stack_nodes.max(open.len() + 1);
+        widest_first &= open.len() < MAX_OPEN_STRETCHES;
         if !work.charge(body.segments)? {
             uncertain.get_or_insert((span, "Work budget exhausted; interval remains unchecked"));
             break;
@@ -1581,12 +1596,17 @@ fn check_body_pose<C: CancelSignal>(
                 span,
                 "Contact/uncertainty remains within resolution; cannot establish separation",
             ));
+            if widest_first {
+                // Every wider stretch has been looked at and none overlaps
+                // for certain.
+                break;
+            }
         } else if shift >= half {
-            stack.push(([s, span[1]], heights));
-            stack.push(([span[0], s], heights));
+            open.push_back(([span[0], s], heights));
+            open.push_back(([s, span[1]], heights));
         } else {
-            stack.push((span, [h, h1]));
-            stack.push((span, [h0, h]));
+            open.push_back((span, [h0, h]));
+            open.push_back((span, [h, h1]));
         }
     }
     Ok(uncertain.map(|(span, why)| finding(Status::Uncertain, span, None, why)))

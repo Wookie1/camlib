@@ -1216,9 +1216,10 @@ impl Bored {
                     .get(&(motion.tool.clone(), **cell))
                     .is_some_and(|bores| bores.iter().any(|bore| Self::at(bore, a)))
             });
-            // The first cell is where a new one is kept; every search of a
-            // place within `GUARD_MM` of this one looks there too.
-            let cell = *known.unwrap_or(&cells[0]);
+            // A new one is kept in its own cell: every search of a place
+            // within `GUARD_MM` of this one looks there too.
+            let own = [a[0], a[1]].map(|v| (v / CELL_MM).floor() as i64);
+            let cell = *known.unwrap_or(&own);
             let bores = self.cuts.entry((motion.tool.clone(), cell)).or_default();
             match bores.iter_mut().find(|bore| Self::at(bore, a)) {
                 Some(bore) => {
