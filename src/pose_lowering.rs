@@ -616,7 +616,14 @@ impl Follower {
         let Wrist::Two { outer, .. } = &self.wrist else {
             return Err("internal error: only two rotary joints have a pole".into());
         };
-        let found = self.solve(swing.at(pole), 0, near)?;
+        // Whichever solution: at the pole the two have one inner joint.
+        let axis = swing.at(pole);
+        let found = self
+            .machine
+            .solve_axis(axis, near)?
+            .first()
+            .map(|s| s.rotary_rad)
+            .ok_or_else(|| self.machine.unreachable(axis))?;
         let mut out: [f64; 2] = std::array::from_fn(|k| nearest(found[k], near[k]));
         out[*outer] = far.map_or(near[*outer], |f| 2. * near[*outer] - f[*outer]);
         Ok(out)
