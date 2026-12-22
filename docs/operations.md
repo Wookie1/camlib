@@ -884,8 +884,15 @@ refused with its location: export the mesh with shared edge vertices
     radii); this is an analytic line certificate, not an angular tolerance
     or an endpoint check. Curved strokes still need the ordinary whole-stroke
     query to settle.
-    This needs an entry that allows a helix or a ramp; with
-    `StockEdgeEntry(helix=None)` the operation stops and names the place. Its
+    This needs an entry that allows a helix or a ramp. With
+    `StockEdgeEntry(helix=None)` a pass that has cut something ends before
+    the stroke (`pass_ends_unproven`), and what is left is cut from another
+    start: a pass that runs into the mouth between two walls that close in
+    has often no proven way on where one that starts beside the remainder
+    has. When no stroke is proven from a start either, the operation stops
+    and names the place, unless less is left there than one step of a pass
+    at half the declared width takes: that is left, and `diagnostics` says
+    where and how much. Its
     message says the material *may be* confined, because what it names is a
     stroke the proof could not settle: a proven bound is what shows
     confinement. A stroke whose bound the wider query leaves unresolved is
