@@ -298,7 +298,7 @@ fn a_v_bevel_on_a_rectangle_has_its_two_contours_s_tan_30_apart() {
         }
     }
     let report = plan.report();
-    assert_eq!((report.passes, report.pierces), (1, 1));
+    assert_eq!((report.passes, report.pierces, report.kerf_crossings), (1, 1, 0));
     assert_eq!(report.faces.len(), 1);
     let face = &report.faces[0];
     assert_eq!((face.edges, face.pass, face.face), (4, 0, CutFace::Top));
@@ -373,6 +373,9 @@ fn a_y_bevel_keeps_its_land() {
         // The part: straight up to 3 mm, then in by tan 30 for each mm.
         never_inside(&motions, |p, z| in_rect(p, -(z - 3.).max(0.) * TAN30));
         assert_eq!((plan.report().passes, plan.report().pierces), (2, 2));
+        // The second pass is pierced beyond the first one's kerf: its lead-in
+        // and its lead-out run across that, the first pass's across none.
+        assert_eq!(plan.report().kerf_crossings, 2);
         // Where the two cuts' faces cross, on the side at y = 25: the least
         // distance of each pass's beam from it at the bottom and at the top.
         let reach = |tilted: bool, z: f64| {
@@ -396,6 +399,45 @@ fn a_y_bevel_keeps_its_land() {
         // tan 30 = 0.00134 mm: the land is 3 mm to within that.
         let shift = (KEPT / COS30 - KEPT) / TAN30;
         assert!((height - 3. - shift).abs() < 1e-5, "land {height}");
+    }
+}
+
+#[test]
+fn a_later_pass_is_pierced_beyond_the_kerf_of_the_first() {
+    // Leads of 1 mm: the first pass has room for its pierce, the second would
+    // stand over the first one's kerf.
+    let bevels = serde_json::json!([{
+        "on": {"kind": "outlines"},
+        "bevel": {"shape": {"kind": "y_top", "angle_deg": 30., "land_mm": 3.}, "drawn": "land", "feed_mm_min": 900.}
+    }]);
+    let extra = serde_json::json!({
+        "pass_order": ["land", "top"], "pierce_clearance_mm": 0.2,
+        "lead_in": {"length_mm": 0., "radius_mm": 1.}, "lead_out": {"length_mm": 0., "radius_mm": 0.}
+    });
+    let op = operation(part(rect(30., 25., 90., 65.)), bevels, extra);
+    let (events, plan) = run(op, &sheet(120., 90.), [0., 0., 40.]).unwrap();
+    let motions = moves(&events);
+    joined(&motions);
+    never_inside(&motions, |p, z| in_rect(p, -(z - 3.).max(0.) * TAN30));
+    let report = plan.report();
+    assert_eq!((report.passes, report.pierces, report.kerf_crossings), (2, 2, 1));
+    let said: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.contains("pass 2") && d.contains("beyond the kerfs already cut"))
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", report.diagnostics);
+    // The land's kerf runs 0.75 + 0.005 mm outside the rectangle, 1.5 mm
+    // wide: the second pierce, as wide, is whole where the two axes are 1.5 mm
+    // apart, at every depth.
+    let second = motions
+        .iter()
+        .filter(|m| !m.kind.is_rapid())
+        .find(|m| pose(m).pose(0.).unwrap().axis[2] < 0.9)
+        .unwrap();
+    for z in [0., 5., 10.] {
+        let out = -in_rect(foot(second, 0., z), 0.755);
+        assert!(out >= 1.5, "{out} mm from the first kerf at {z}");
     }
 }
 
@@ -836,6 +878,34 @@ fn the_simulated_edge_has_its_bevel_at_the_top_and_the_bottom() {
 }
 
 #[test]
+fn a_turn_that_comes_back_to_the_vertical_ends_on_it() {
+    // From every lean and side, and only there: a tilt of a millionth of a
+    // degree is still one.
+    for k in 0..72 {
+        for tilt in [1e-3, 0.2, PI / 6., PI / 4., 1.2_f64] {
+            let (s, c) = (TAU * f64::from(k) / 72.).sin_cos();
+            let from = [tilt.sin() * c, tilt.sin() * s, tilt.cos()];
+            let axis = camlib::kinematics::turn_between(from, [0., 0., 1.]).unwrap();
+            let up = pose(&Motion {
+                id: 1,
+                operation: "o".into(),
+                tool: "t".into(),
+                kind: MoveKind::Cut,
+                curve: Curve::Line {
+                    start: [0., 0., 5.],
+                    end: [3., 0., 5.],
+                },
+                feed_mm_min: Some(100.),
+                axis,
+            });
+            assert_eq!(up.pose(1.).unwrap().axis, [0., 0., 1.], "{k} {tilt}");
+            let near = up.pose(1. - 1e-8 / tilt).unwrap().axis;
+            assert!((near[0].hypot(near[1]) - 1e-8).abs() < 1e-12, "{near:?}");
+        }
+    }
+}
+
+#[test]
 fn a_pose_told_of_another_point_of_the_axis_is_the_same_motion() {
     let turn = Motion {
         id: 1,
@@ -971,5 +1041,344 @@ fn a_run_takes_a_bevel_on_tri_dexel_stock_only() {
     manifest(dexel.clone(), vec![operation]).unwrap();
     // A beam with nothing to bevel still belongs on a height field.
     let refused = manifest(dexel, vec![]).unwrap_err();
+    assert!(refused.contains("height-field stock"), "{refused}");
+}
+
+/// Where the beam's axis is at the height `z`, `s` along a move.
+fn foot(m: &Motion, s: f64, z: f64) -> [f64; 2] {
+    let p = pose(m).pose(s).unwrap();
+    let l = (p.tip[2] - z) / p.axis[2];
+    [p.tip[0] - l * p.axis[0], p.tip[1] - l * p.axis[1]]
+}
+/// Whether any fed move's beam comes inside a rectangle at any height.
+fn enters(motions: &[Motion], low: [f64; 2], high: [f64; 2]) -> bool {
+    let mut found = false;
+    for m in motions.iter().filter(|m| !m.kind.is_rapid()) {
+        over_beam(m, 24, 48, &DEPTHS, |p, _| {
+            found |= (0..2).all(|k| p[k] > low[k] && p[k] < high[k]);
+        });
+    }
+    found
+}
+/// The length of the loop at a corner as drawn.
+fn loop_at(plan: &BevelCutPlan, at: [f64; 2]) -> f64 {
+    let found: Vec<_> = plan
+        .report()
+        .corners
+        .iter()
+        .filter(|c| (c.at_mm[0] - at[0]).hypot(c.at_mm[1] - at[1]) < 1e-6)
+        .collect();
+    assert_eq!(found.len(), 1, "{at:?}");
+    assert_eq!(found[0].kind, CornerKind::Loop);
+    found[0].length_mm
+}
+
+#[test]
+fn a_corner_loop_finds_its_way_past_an_avoid_area() {
+    let cut = |extra: serde_json::Value| {
+        let op = operation(part(rect(30., 25., 90., 65.)), v30("top"), extra);
+        run(op, &sheet(125., 95.), [0., 0., 40.]).unwrap()
+    };
+    let (events, plan) = cut(serde_json::json!({}));
+    let motions = moves(&events);
+    // The part's corner at the bottom is 10 tan 30 = 5.7735 mm out both ways.
+    let corner = [90. + 10. * TAN30, 65. + 10. * TAN30];
+    let far = |p: [f64; 2]| (p[0] - corner[0]).hypot(p[1] - corner[1]);
+    // The stretch the head turns on there, and where its beam leaves the
+    // sheet halfway. A clamp 1 mm square, its near corner 1.3 - 0.7071 =
+    // 0.593 mm further out on the diagonal: nearer than half the 1.5 mm kerf.
+    let middle = motions
+        .iter()
+        .filter(|m| {
+            m.kind == MoveKind::Cut
+                && matches!(m.axis, AxisLaw::Turn { angle_rad, .. } if angle_rad != 0.)
+        })
+        .map(|m| foot(m, 0.5, 0.))
+        .min_by(|a, b| far(*a).total_cmp(&far(*b)))
+        .unwrap();
+    let center = middle.map(|v| v + 1.3 * 0.5_f64.sqrt());
+    let (low, high) = (center.map(|v| v - 0.5), center.map(|v| v + 0.5));
+    assert!(enters(&motions, low, high), "the clamp is in no loop's way");
+    let clamp = part(rect(low[0], low[1], high[0], high[1]));
+    // 2 mm above the sheet's top at 10: every cut is below it, no rapid is.
+    let extra = serde_json::json!({"limits": {"avoid": [{"region": clamp, "top_z_mm": 12.}]}});
+    let (events, beside) = cut(extra);
+    let motions = moves(&events);
+    joined(&motions);
+    never_inside(&motions, |p, z| in_rect(p, (10. - z) * TAN30));
+    assert!(!enters(&motions, low, high));
+    assert_eq!(beside.report().corners.len(), 4);
+    // The way past it is longer; the other three corners do not change.
+    let (short, long) = (loop_at(&plan, [90., 65.]), loop_at(&beside, [90., 65.]));
+    assert!(long > short + 1e-3, "{long} is not longer than {short}");
+    for at in [[30., 25.], [90., 25.], [30., 65.]] {
+        assert_eq!(loop_at(&plan, at), loop_at(&beside, at));
+    }
+}
+
+#[test]
+fn a_corner_loop_finds_its_way_past_another_part() {
+    // A plate 10 mm square whose corner is (98.3 - 95.774) sqrt 2 = 3.57 mm
+    // from the bevelled one's at the sheet's bottom: the beam, 1.73 mm wide
+    // there, goes between them or round.
+    let plate = |x0: f64, y0: f64, x1: f64, y1: f64| Component {
+        outer: rect(x0, y0, x1, y1),
+        holes: vec![],
+    };
+    let parts = region(vec![plate(30., 25., 90., 65.), plate(98.3, 73.3, 108.3, 83.3)]);
+    let bevels = serde_json::json!([{
+        "on": {"kind": "loop", "part": 0},
+        "bevel": {"shape": {"kind": "v", "angle_deg": 30.}, "drawn": "top", "feed_mm_min": 900.}
+    }]);
+    let (events, plan) = run(
+        operation(parts, bevels, serde_json::json!({})),
+        &sheet(180., 160.),
+        [0., 0., 40.],
+    )
+    .unwrap();
+    let motions = moves(&events);
+    joined(&motions);
+    never_inside(&motions, |p, z| {
+        let other = (p[0] - 98.3).min(108.3 - p[0]).min(p[1] - 73.3).min(83.3 - p[1]);
+        in_rect(p, (10. - z) * TAN30).max(other)
+    });
+    assert!(loop_at(&plan, [90., 65.]) > 0.);
+}
+
+#[test]
+fn a_corner_loop_is_no_longer_than_it_has_to_be() {
+    // With nothing in its way the head turns on the way straight from the end
+    // of one edge to the start of the next, or nearly: a loop is at least that
+    // long. The nozzle ends the one edge over the bottom corner's end, 5.7735
+    // + 0.005 / cos 30 = 5.7793 mm past the drawn corner along it, and across
+    // it (0.755 / cos 30) - 4 sin 30 = -1.1282 mm: the two places are
+    // (5.7793 + 1.1282) sqrt 2 = 9.7687 mm apart.
+    let op = operation(part(rect(30., 25., 90., 65.)), v30("top"), serde_json::json!({}));
+    let (_, plan) = run(op, &sheet(125., 95.), [0., 0., 40.]).unwrap();
+    for c in &plan.report().corners {
+        assert!(c.length_mm > 9.768 && c.length_mm < 2. * 9.769, "{c:?}");
+    }
+}
+
+#[test]
+fn a_whole_cut_stops_at_its_corners_and_turns_the_head_with_the_beam_off() {
+    let shape = || part(rect(30., 25., 90., 65.));
+    let refused = run(
+        operation(shape(), v30("top"), serde_json::json!({"corner_loops": false})),
+        &sheet(125., 95.),
+        [0., 0., 40.],
+    )
+    .err()
+    .unwrap();
+    assert!(refused.contains("repierce_corners"), "{refused}");
+    let extra = serde_json::json!({"corner_loops": false, "repierce_corners": true});
+    let op = operation(shape(), v30("top"), extra);
+    let (events, plan) = run(op, &sheet(125., 95.), [0., 0., 35.]).unwrap();
+    let motions = moves(&events);
+    joined(&motions);
+    never_inside(&motions, |p, z| in_rect(p, (10. - z) * TAN30));
+    // One firing for each side, each with its pierce delay.
+    assert_eq!((plan.report().pierces, plan.report().passes), (4, 1));
+    let corners = &plan.report().corners;
+    assert_eq!(corners.len(), 4);
+    assert!(corners.iter().all(|c| c.kind == CornerKind::Repierced));
+    let (mut on, mut fired, mut turned) = (false, 0, 0);
+    let mut dwelt = true;
+    for e in &events {
+        match e {
+            Event::Beam { power_percent } => {
+                assert_ne!(on, *power_percent > 0., "fired twice, or stopped twice");
+                on = *power_percent > 0.;
+                fired += usize::from(on);
+                dwelt = !on;
+            }
+            Event::Dwell { .. } => dwelt = on,
+            Event::Motion { motion } => {
+                assert_eq!(on, !motion.kind.is_rapid());
+                assert!(dwelt, "move {} before the pierce is through", motion.id);
+                let p = pose(motion);
+                if !p.fixed_axis() {
+                    // Only with the beam off, 25 mm over the sheet's top.
+                    assert!(!on && motion.kind.is_rapid());
+                    assert_eq!((motion.curve.start()[2], motion.curve.end()[2]), (35., 35.));
+                    turned += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    // To the first cut, between them, and upright again after the last.
+    assert!(!on && fired == 4 && turned == 5, "{fired} fired, {turned} turns");
+    // Every side is cut from beyond the one end of its face at the bottom to
+    // beyond the other: the beam's axis there runs past both corners.
+    let o = 10. * TAN30;
+    for (across, line, out) in [(1, 25., -1.), (0, 90., 1.), (1, 65., 1.), (0, 30., -1.)] {
+        let along = 1 - across;
+        let ends = [[30. - o, 90. + o], [25. - o, 65. + o]][along];
+        let cut = motions.iter().any(|m| {
+            let (a, b) = (foot(m, 0., 0.), foot(m, 1., 0.));
+            let on_side = |p: [f64; 2]| ((p[across] - line) * out - o - 0.755 / COS30).abs() < 1e-6;
+            m.kind == MoveKind::Cut
+                && on_side(a)
+                && on_side(b)
+                && a[along].min(b[along]) <= ends[0]
+                && a[along].max(b[along]) >= ends[1]
+        });
+        assert!(cut, "no cut the whole length of the side at {line}");
+    }
+}
+
+/// A 60 x 40 mm plate with room round it for leads and loops of a head that
+/// follows its path.
+fn followed(bevels: serde_json::Value, extra: serde_json::Value) -> Result<(Vec<Event>, BevelCutPlan), String> {
+    let mut all = serde_json::json!({
+        "head": "follows", "lead_in": {"length_mm": 4., "radius_mm": 8.},
+        "lead_out": {"length_mm": 3., "radius_mm": 8.}
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        all[k] = v.clone();
+    }
+    run(
+        operation(part(rect(50., 45., 110., 85.)), bevels, all),
+        &sheet(170., 140.),
+        [0., 0., 35.],
+    )
+}
+/// How deep a point is in that plate, its sides standing `o` out: left,
+/// right, bottom and top.
+fn in_plate(p: [f64; 2], o: [f64; 4]) -> f64 {
+    (p[0] - 50. + o[0])
+        .min(110. + o[1] - p[0])
+        .min(p[1] - 45. + o[2])
+        .min(85. + o[3] - p[1])
+}
+/// Every fed move leans square to its path, and turns only with it or tilts
+/// only along it.
+fn follows(motions: &[Motion]) {
+    for m in motions.iter().filter(|m| !m.kind.is_rapid() && m.kind != MoveKind::Plunge) {
+        let p = pose(m);
+        let [a, b, c] = [0., 0.5, 1.].map(|s| p.pose(s).unwrap());
+        if [&a, &b, &c].iter().all(|p| p.axis[2] == 1.) {
+            continue;
+        }
+        // The cut's own way: where the beam meets the sheet's top.
+        let (from, to) = (foot(m, 0., 10.), foot(m, 1., 10.));
+        let way = [to[0] - from[0], to[1] - from[1]];
+        let run = way[0].hypot(way[1]);
+        assert!(run > 0.);
+        let along = |v: Vec3| (v[0] * way[0] + v[1] * way[1]) / run;
+        assert!(along(b.axis).abs() < 1e-9, "move {} leans along its path", m.id);
+        let tilts = (a.axis[2] - c.axis[2]).abs() > 1e-9;
+        if tilts {
+            assert!(along(a.axis).abs() < 1e-9 && along(c.axis).abs() < 1e-9);
+        } else {
+            assert!((b.axis[2] - a.axis[2]).abs() < 1e-12, "move {}", m.id);
+        }
+    }
+}
+
+#[test]
+fn a_head_that_follows_its_path_keeps_one_tilt_square_to_it() {
+    let (events, plan) = followed(v30("top"), serde_json::json!({})).unwrap();
+    let motions = moves(&events);
+    joined(&motions);
+    never_inside(&motions, |p, z| in_plate(p, [(10. - z) * TAN30; 4]));
+    follows(&motions);
+    // Every fed move is tilted 30 degrees, corners and leads included.
+    for m in motions.iter().filter(|m| !m.kind.is_rapid()) {
+        assert!((pose(m).pose(0.3).unwrap().axis[2] - COS30).abs() < 1e-12);
+    }
+    let report = plan.report();
+    assert_eq!(report.corners.len(), 4);
+    assert!(report.corners.iter().all(|c| c.kind == CornerKind::Loop));
+    assert!(report.corners.iter().all(|c| (c.angle_deg - 30.).abs() < 1e-9));
+    // At a corner of 90 degrees the path turns the other 270.
+    let turn: f64 = motions
+        .iter()
+        .filter(|m| m.kind == MoveKind::Cut)
+        .map(|m| match m.axis {
+            AxisLaw::Turn { angle_rad, about, .. } => angle_rad * about[2],
+            _ => 0.,
+        })
+        .sum();
+    assert!((turn.abs() - 4. * 1.5 * PI).abs() < 1e-9, "{turn}");
+}
+
+#[test]
+fn a_following_head_changes_its_tilt_along_a_straight_stretch() {
+    // Two sides V at 30 degrees, one A at 20, one straight.
+    let bevels = serde_json::json!([
+        {"on": {"kind": "edges", "points_mm": [[80., 45.], [50., 65.]]},
+         "bevel": {"shape": {"kind": "v", "angle_deg": 30.}, "drawn": "top", "feed_mm_min": 900.}},
+        {"on": {"kind": "edges", "points_mm": [[80., 85.]]},
+         "bevel": {"shape": {"kind": "a", "angle_deg": 20.}, "drawn": "top", "feed_mm_min": 900.}}
+    ]);
+    let (events, plan) = followed(bevels, serde_json::json!({})).unwrap();
+    let motions = moves(&events);
+    joined(&motions);
+    // The V sides stand out below, the A side goes in: tan 20 = 0.363970.
+    never_inside(&motions, |p, z| {
+        let d = 10. - z;
+        in_plate(p, [d * TAN30, 0., d * TAN30, -d * 0.363_970_234])
+    });
+    follows(&motions);
+    assert_eq!(plan.report().corners.len(), 4);
+    let tilting = motions
+        .iter()
+        .filter(|m| {
+            let p = pose(m);
+            !m.kind.is_rapid()
+                && (p.pose(0.).unwrap().axis[2] - p.pose(1.).unwrap().axis[2]).abs() > 1e-9
+        })
+        .count();
+    // Three corners change it: V to A, A to straight, straight to V.
+    assert_eq!(tilting, 3);
+}
+
+#[test]
+fn what_a_following_head_cannot_do_is_said() {
+    let square = serde_json::json!({"lead_in": {"length_mm": 4., "radius_mm": 0., "angle_deg": 90.}});
+    let refused = followed(v30("top"), square).err().unwrap();
+    assert!(refused.contains("give the lead a radius"), "{refused}");
+    // An L: its inside corner at (50, 50).
+    let shape = [[30., 30.], [90., 30.], [90., 50.], [50., 50.], [50., 90.], [30., 90.]];
+    let op = operation(
+        part(polygon(&shape)),
+        v30("top"),
+        serde_json::json!({"head": "follows", "lead_in": {"length_mm": 4., "radius_mm": 8.}}),
+    );
+    let refused = run(op, &sheet(150., 150.), [0., 0., 40.]).err().unwrap();
+    assert!(
+        refused.contains("(50.000, 50.000)") && refused.contains("round the corner"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_bevel_program_read_back_runs_on_a_jobs_shared_stock() {
+    // The moves a program was read as have no operation with them: a run that
+    // is given its moves takes a beam on tri-dexel stock only as the read back
+    // program of a job, which places its setup on the shared stock.
+    let manifest = |indexed: bool| {
+        let mut value = serde_json::json!({
+            "version": 1, "run": {"id": "run", "revision": "1"},
+            "stock": {
+                "version": 1, "units": "mm", "model": "tri_dexel", "min_mm": [0., 0., 0.],
+                "max_mm": [120., 90., 10.], "cell_size_mm": 2., "max_rays": 1 << 20, "max_intervals": 1 << 22
+            },
+            "sweep": SweepOptions::default(), "tools": [torch()], "operations": [],
+            "initial_position_mm": [0., 0., 40.]
+        });
+        if indexed {
+            value["indexed"] = serde_json::json!({
+                "frame": WorkFrame::identity(), "view": sheet(120., 90.)
+            });
+        }
+        serde_json::from_value::<camlib::stream::StreamManifest>(value)
+            .unwrap()
+            .validate()
+    };
+    manifest(true).unwrap();
+    let refused = manifest(false).unwrap_err();
     assert!(refused.contains("height-field stock"), "{refused}");
 }

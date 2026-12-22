@@ -311,6 +311,34 @@ impl Parts {
     }
 }
 
+/// The hulls of a beam's axis over a move, within the sheet (`sheet`: its
+/// bottom and top), and the error of each.
+fn swept(pose: &PoseMove, sheet: [f64; 2], fine: f64) -> Result<Vec<([Vec3; 4], f64)>, String> {
+    let mut found = vec![];
+    let mut stack = vec![[0., 1.]];
+    while let Some(s) = stack.pop() {
+        let piece = pose.piece(s[0], s[1])?;
+        let upright = piece.start.axis[2].min(piece.end.axis[2]).max(0.01);
+        let (a, b) = (piece.start.tip[2], piece.end.tip[2]);
+        // Along the beam it is no shorter to the sheet than straight down:
+        // the hull begins at its top or a little above, not at the nozzle,
+        // which stands over other plate than its beam cuts.
+        let depth = [
+            (a.min(b) - sheet[1]).max(0.),
+            (a.max(b) - sheet[0]) / upright,
+        ];
+        let (points, error) = hull(&piece, depth);
+        if error > fine {
+            let m = (s[0] + s[1]) / 2.;
+            stack.push([m, s[1]]);
+            stack.push([s[0], m]);
+        } else {
+            found.push((points, error));
+        }
+    }
+    Ok(found)
+}
+
 /// The kerfs already cut, as the hulls of their beams' axes within the
 /// sheet: where there may be no plate left to pierce.
 #[derive(Default)]
@@ -318,25 +346,30 @@ pub(super) struct Kerfs {
     hulls: Vec<([Vec3; 4], f64)>,
 }
 impl Kerfs {
-    /// A move just cut, its axis between the heights `floor` and the nozzle.
-    pub fn add(&mut self, pose: &PoseMove, floor: f64, fine: f64) -> Result<(), String> {
-        let mut stack = vec![[0., 1.]];
-        while let Some(s) = stack.pop() {
-            let piece = pose.piece(s[0], s[1])?;
-            let upright = piece.start.axis[2].min(piece.end.axis[2]).max(0.01);
-            let length = (piece.start.tip[2].max(piece.end.tip[2]) - floor) / upright;
-            let (points, error) = hull(&piece, [0., length]);
-            if error > fine {
-                let m = (s[0] + s[1]) / 2.;
-                stack.push([m, s[1]]);
-                stack.push([s[0], m]);
-            } else {
-                self.hulls.push((points, error));
-            }
-        }
+    pub fn is_empty(&self) -> bool {
+        self.hulls.is_empty()
+    }
+    /// A move just cut.
+    pub fn add(&mut self, pose: &PoseMove, sheet: [f64; 2], fine: f64) -> Result<(), String> {
+        self.hulls.extend(swept(pose, sheet, fine)?);
         Ok(())
     }
-    /// No kerf's axis comes within `needed` of the beam from `a` to `b`.
+    /// Whether a move runs across a kerf: the two axes meet in the sheet.
+    pub fn crossed(&self, pose: &PoseMove, sheet: [f64; 2], fine: f64) -> Result<bool, String> {
+        for (points, error) in swept(pose, sheet, fine)? {
+            let own = bounds(&points);
+            for (kerf, more) in &self.hulls {
+                let (low, high) = bounds(kerf);
+                let room = error + more + 1e-9;
+                if !apart(&own, &low, &high, room) && separation(&points, kerf).0 <= room {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// No kerf's axis comes within `needed` of the beam from `a` to `b`, the
+    /// part of it that is in the sheet.
     pub fn clear(&self, a: Vec3, b: Vec3, needed: f64) -> bool {
         let own = bounds(&[a, b]);
         self.hulls.iter().all(|(points, error)| {
