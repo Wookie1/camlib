@@ -358,6 +358,178 @@ def thread_lead_ratio(dialect, start, end):
     )
 
 
+# What a rotary program's XYZ words may mean (docs/multi-axis.md, 10.1): the
+# joints themselves; the tool centre point in coordinates that turn with the
+# table; a plane the program states; the unwrapped surface of a cylinder; the
+# Cartesian face of a turning part.
+ROTARY_MODES = ('joints', 'tool_centre_point', 'plane', 'cylindrical', 'polar')
+# How a control reads a rotary word (docs/multi-axis-controllers.md):
+# 'linear', the angle on an endless scale (Haas "C960."; LinuxCNC; FANUC ROA =
+# 0); 'wrapped_signed', the angle within a turn, reached in the direction of
+# the word's sign (LinuxCNC [AXIS_L] WRAPPED_ROTARY = 1, interp_find.cc
+# unwrap_rotary); 'shortest', the angle within a turn, reached the shorter way
+# (FANUC parameter 1008: ROA = 1, RAB = 0); 'modulo', the angle within a turn
+# with a word for the direction (Siemens ACP and ACN).
+ROTARY_READINGS = ('linear', 'wrapped_signed', 'shortest', 'modulo')
+
+
+@dataclass(frozen=True)
+class RotaryWords:
+    """How a control reads rotary words, and the modes a program for it may use (#2).
+
+    Every value is a premise of the control and its settings, from its manual: a word whose reading is not declared is
+    not written, and is refused when read. ``control`` holds what one maker's control needs beyond these, as the
+    example posts name it (``examples/*_rotary_post.py``).
+    """
+
+    # Decimals of a rotary word (degrees), and how far the posted tool axis
+    # may be from the planned one: the angle's own Machine.tolerance_mm.
+    decimals: int
+    axis_tolerance_deg: float
+    # One of ROTARY_READINGS, or one for each joint in the kinematics' order.
+    reading: str | tuple
+    # Of ROTARY_MODES, those this program may use.
+    modes: tuple = ('joints',)
+    # What a G0 does: 'linear', every axis arrives together (LinuxCNC; FANUC
+    # LRP = 1); 'independent', each at its own rate ("the axes arrive at the
+    # programmed position at different times", Haas 96-8210, p. 244).
+    # Independent rapids move one axis at a time, or are written as G1.
+    rapids: str = field(kw_only=True)
+    # How the tool's axis moves inside a tool centre point block: 'joints'
+    # (the rotary axes linearly) or 'great_circle'.
+    tool_centre_law: str | None = None
+    # How far the control lets the tip leave its line in that mode (FANUC
+    # parameter 19752): counted in every such block's deviation.
+    tool_centre_deviation_mm: float = 0
+    # The mode is entered (and left) with every rotary joint at zero.
+    tool_centre_at_zero: bool = False
+    # A G0 in the mode keeps the tip on its line.
+    tool_centre_rapids: bool = False
+    # Near the singular direction the control changes the axis's law
+    # (Siemens $MC_TRAFO5_POLE_LIMIT); no great circle is written there.
+    pole_limit_deg: float | None = None
+    # G93: 'minutes' (F = 1 / minutes) or 'seconds' (Centroid parameter 56
+    # bit 3), its largest F and the decimals of that word. None: not used.
+    inverse_time: str | None = None
+    inverse_time_max: float | None = None
+    inverse_time_decimals: int | None = None
+    # The length G94 divides by F when a rotary axis moves outside the tool
+    # centre point mode: 'linear_axes' (X Y Z alone; degrees when only rotary
+    # axes move: LinuxCNC) or 'root_sum' (millimetres and degrees in one root:
+    # FANUC). None: not known, and such a block needs inverse time.
+    per_minute: str | None = None
+    # G94 under the tool centre point mode is the tip's speed.
+    tool_centre_per_minute: bool = False
+    # A machine with a rotary axis in the head and neither a tool centre
+    # point nor a plane function may carry the tool length in its words: the
+    # program then fits only the gauge lengths it was posted for.
+    length_in_program: bool = False
+    # Most axes that may move in one block (Siemens 828D: 4).
+    max_axes: int | None = None
+    # (name, value) pairs of the control's own declarations.
+    control: tuple = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, 'modes', tuple(self.modes))
+        pairs = self.control.items() if hasattr(self.control, 'items') else self.control
+        object.__setattr__(self, 'control', tuple(sorted((str(k), v) for k, v in pairs)))
+        if type(self.decimals) is not int or not 0 <= self.decimals <= 9:
+            raise ValueError('rotary_words decimals must be a whole number from 0 to 9')
+        if not (math.isfinite(self.axis_tolerance_deg) and 0 < self.axis_tolerance_deg <= 1):
+            raise ValueError('rotary_words axis_tolerance_deg must be above 0 and at most 1 degree')
+        if 0.5 * 10**-self.decimals > self.axis_tolerance_deg:
+            raise ValueError('the rounding of a rotary word exceeds axis_tolerance_deg; increase decimals or tolerance')
+        if not isinstance(self.reading, str):
+            object.__setattr__(self, 'reading', tuple(self.reading))
+        readings = (self.reading,) if isinstance(self.reading, str) else self.reading
+        if not readings or any(r not in ROTARY_READINGS for r in readings):
+            raise ValueError(
+                f'rotary_words reading must be one of {", ".join(ROTARY_READINGS)}, or one of them for each joint'
+            )
+        if not self.modes or len(set(self.modes)) != len(self.modes) or not set(self.modes) <= set(ROTARY_MODES):
+            raise ValueError(f'rotary_words modes are distinct values from {", ".join(ROTARY_MODES)}')
+        if self.rapids not in ('linear', 'independent'):
+            raise ValueError("rotary_words rapids must be 'linear' or 'independent'")
+        if ('tool_centre_point' in self.modes) != (self.tool_centre_law is not None):
+            raise ValueError(
+                "declare tool_centre_law with the 'tool_centre_point' mode, and only with it: 'joints' or "
+                "'great_circle', how the control moves the tool's axis inside a block"
+            )
+        if self.tool_centre_law not in (None, 'joints', 'great_circle'):
+            raise ValueError("tool_centre_law must be 'joints' or 'great_circle'")
+        if not (math.isfinite(self.tool_centre_deviation_mm) and self.tool_centre_deviation_mm >= 0):
+            raise ValueError('tool_centre_deviation_mm must be finite and not negative')
+        pole = self.pole_limit_deg
+        if pole is not None and not (math.isfinite(pole) and 0 <= pole < 90):
+            raise ValueError('pole_limit_deg must be from 0 to below 90')
+        if self.inverse_time not in (None, 'minutes', 'seconds'):
+            raise ValueError("inverse_time must be 'minutes', 'seconds' or None")
+        if (self.inverse_time is None) != (self.inverse_time_max is None) or (self.inverse_time is None) != (
+            self.inverse_time_decimals is None
+        ):
+            raise ValueError('declare inverse_time together with its largest F (inverse_time_max) and its decimals')
+        if self.inverse_time is not None and not (
+            math.isfinite(self.inverse_time_max)
+            and self.inverse_time_max > 0
+            and type(self.inverse_time_decimals) is int
+            and 0 <= self.inverse_time_decimals <= 9
+        ):
+            raise ValueError('inverse_time_max must be positive and inverse_time_decimals a whole number from 0 to 9')
+        if self.per_minute not in (None, 'linear_axes', 'root_sum'):
+            raise ValueError("per_minute must be 'linear_axes', 'root_sum' or None")
+        if self.max_axes is not None and (type(self.max_axes) is not int or not 1 <= self.max_axes <= 5):
+            raise ValueError('max_axes must be a whole number from 1 to 5')
+
+    def reading_of(self, joint):
+        """How the word of the ``joint``-th rotary joint is read."""
+        return self.reading if isinstance(self.reading, str) else self.reading[joint]
+
+    def declared(self, name, why):
+        """The control's own setting ``name``, refused by name when it is not declared."""
+        for key, value in self.control:
+            if key == name:
+                return value
+        raise ValueError(f'declare {name} in rotary_words control: {why}')
+
+    def option(self, name, default=None):
+        return next((value for key, value in self.control if key == name), default)
+
+
+@dataclass(frozen=True)
+class RotarySetup:
+    """How one setup is posted on a machine with rotary axes.
+
+    ``rotary_deg`` are the joints the setup is indexed to, in the kinematics' order; None takes the first solution of
+    ``Kinematics.reach`` for the setup's tool axis. ``start_rotary_deg`` is where the joints stand when the program
+    starts: a premise, needed when the control turns relative to where it is. ``index_position_mm`` are the machine
+    X, Y, Z the spindle goes to before the joints turn; None when nothing has to turn. ``mode`` is one of the
+    dialect's modes. ``cylinder_radius_mm`` is the wrap radius of the cylindrical mode.
+    """
+
+    rotary_deg: tuple | None = None
+    start_rotary_deg: tuple | None = None
+    index_position_mm: tuple | None = None
+    mode: str | None = None
+    cylinder_radius_mm: float | None = None
+
+    def __post_init__(self):
+        for name, count in (('rotary_deg', None), ('start_rotary_deg', None), ('index_position_mm', 3)):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            value = tuple(float(v) for v in value)
+            if not all(math.isfinite(v) for v in value) or count is not None and len(value) != count:
+                raise ValueError(f'{name} must be finite numbers' + (f', {count} of them' if count else ''))
+            object.__setattr__(self, name, value)
+        if self.mode is not None and self.mode not in ROTARY_MODES:
+            raise ValueError(f'setup mode must be one of {", ".join(ROTARY_MODES)}')
+        if (self.mode == 'cylindrical') != (self.cylinder_radius_mm is not None) or (
+            self.cylinder_radius_mm is not None
+            and not (math.isfinite(self.cylinder_radius_mm) and self.cylinder_radius_mm > 0)
+        ):
+            raise ValueError("the 'cylindrical' mode needs its cylinder_radius_mm, a positive radius, and only it does")
+
+
 @dataclass(frozen=True)
 class GCodeDialect:
     """Declared word semantics, independent of any brand/profile name.
@@ -508,8 +680,13 @@ class GCodeDialect:
     # Inspection Plus: whether each cycle is wrapped in the probe on/off
     # macros O9832/O9833 (installations that switch the probe on).
     probe_switching: bool = False
+    # Rotary words (A, B, C: the words of the machine's Kinematics) and the
+    # modes that go with them; None: the control moves three linear axes.
+    rotary_words: RotaryWords | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
+        if self.rotary_words is not None and not isinstance(self.rotary_words, RotaryWords):
+            raise TypeError('rotary_words must be camlib.post.RotaryWords')
         for key in ('commands', 'work_offsets', 'axes', 'centers', 'fixed_modes'):
             values = tuple(islice(iter(getattr(self, key)), 129))
             if len(values) > 128:
@@ -832,8 +1009,70 @@ class Machine:
     # (G32)", Table 3.2 (a) "Ranges of lead sizes that can be specified",
     # p. 25). None: the lead is written at `decimals`, as every word.
     thread_lead_decimals: int | None = field(default=None, kw_only=True)
+    # The rotary joints (camlib.Kinematics), with the part's own coordinates
+    # placed at its part_to_machine: the stored work offset is at the part's
+    # origin there, its axes along the machine's. With it the machine posts
+    # programs in any frame of the part (frame and work_to_machine are not
+    # read), travel is gauge_travel_mm, and a tool table's position_after_mm
+    # is the tip as the control shows it, from the work offset along the
+    # machine's axes.
+    kinematics: object | None = field(default=None, kw_only=True)
+    # How the setup being posted uses them; None: every value unset.
+    rotary_setup: RotarySetup | None = field(default=None, kw_only=True)
+
+    def _check_kinematics(self):
+        from .kinematics import Kinematics
+
+        if self.kinematics is None:
+            if self.rotary_setup is not None:
+                raise ValueError('rotary_setup needs the machine\'s kinematics (camlib.Kinematics)')
+            return
+        if not isinstance(self.kinematics, Kinematics):
+            raise TypeError('kinematics must be camlib.Kinematics')
+        if self.rotary_setup is not None and not isinstance(self.rotary_setup, RotarySetup):
+            raise TypeError('rotary_setup must be camlib.post.RotarySetup')
+        rw = self.dialect.rotary_words
+        if rw is None:
+            raise ValueError(
+                'a machine with rotary axes needs its dialect to say how the control reads their words: '
+                'GCodeDialect(rotary_words=RotaryWords(...))'
+            )
+        words = [j.word for j in self.kinematics.joints]
+        if not isinstance(rw.reading, str) and len(rw.reading) != len(words):
+            raise ValueError(f'rotary_words reading needs one entry for each of the {len(words)} rotary joints')
+        d = self.dialect
+        used = (*d.axes, *d.centers, d.tool_word, d.length_word, d.feed_word, d.speed_word)
+        if any(w in used for w in words):
+            raise ValueError(f'the rotary words {", ".join(words)} already have another meaning in this dialect')
+        frame = self.work_to_machine
+        if (tuple(frame.origin_mm), tuple(frame.x), tuple(frame.y), tuple(frame.z)) != (
+            (0, 0, 0),
+            (1, 0, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+        ):
+            raise ValueError(
+                'a machine with rotary axes places the part with Kinematics.part_to_machine: leave work_to_machine out'
+            )
+        if self.tip_travel_mm is not None:
+            raise ValueError(
+                'tip_travel_mm is one box of tip positions, which a turning table or head has not: declare the '
+                "machine's own axis travel, gauge_travel_mm"
+            )
+        if self.tool_change_position_mode == 'preserve_carriage':
+            raise ValueError('preserve_carriage is a lathe turret without rotary kinematics')
+        if self.schedule_post_feeds:
+            raise ValueError(
+                'schedule_post_feeds is three-axis: with rotary axes the lowering holds every block to the joint limits'
+            )
+        if rw.rapids == 'independent' and self.traverse_feed_mm_min is None:
+            raise ValueError(
+                'declare traverse_feed_mm_min: this control\'s rapids move each axis at its own rate, so a traverse '
+                'along a straight line is written as a feed move'
+            )
 
     def __post_init__(self):
+        self._check_kinematics()
         if self.dialect.beam_mark == 'mode' and not {'mark_mode', 'cut_mode'} <= {
             c.effect for c in self.dialect.commands
         }:
@@ -1107,9 +1346,19 @@ class Machine:
             'gauge_travel_mm',
             'tool_change_tip_within_mm',
             'thread_lead_decimals',
+            'kinematics',
+            'rotary_setup',
         ):
             if data[key] is None:
                 data.pop(key)
+        if self.kinematics is not None:
+            # The engine's form of the joints; the brakes' codes beside it.
+            data['kinematics'] = self.kinematics.to_dict()
+            clamps = {j.word: list(j.clamp_codes) for j in self.kinematics.joints if j.clamp_codes is not None}
+            if clamps:
+                data['rotary_clamp_codes'] = clamps
+        if data['dialect']['rotary_words'] is None:
+            data['dialect'].pop('rotary_words')
         if self.crash_model is not None:
             # The model's own form, which leaves its unset options out (#561).
             data['crash_model'] = self.crash_model.to_dict()
@@ -4355,7 +4604,17 @@ class PostEngine:
     ``min(machine.tolerance_mm, setup_tolerance_mm)`` without changing
     ``machine.tolerance_mm`` for position matching, output comparison or other
     machine checks.
+
+    A machine with rotary axes (``Machine.kinematics``) gets ``camlib.multiaxis_post.RotaryPostEngine``: the same
+    lifecycle, with the tool's tip and axis compared.
     """
+
+    def __new__(cls, machine=None, *args, **kwargs):
+        if cls is PostEngine and getattr(machine, 'kinematics', None) is not None:
+            from .multiaxis_post import RotaryPostEngine
+
+            return object.__new__(RotaryPostEngine)
+        return object.__new__(cls)
 
     def __init__(self, machine, post=GCodePost, *, decoder=NativeGCodeDecoder, lowering=None, setup_tolerance_mm=None):
         self.machine = machine
