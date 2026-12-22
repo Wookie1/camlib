@@ -486,11 +486,27 @@ pub(super) fn passes(
         let mut round = vec![legs[0].at(legs[0].span[1])];
         for leg in &legs[1..] {
             let from = *round.last().unwrap_or(&start);
-            turn(op, [from, leg.at(leg.span[0])], &edges, &w, &depth, HALVINGS, &mut round)?;
+            turn(
+                op,
+                [from, leg.at(leg.span[0])],
+                &edges,
+                &w,
+                &depth,
+                HALVINGS,
+                &mut round,
+            )?;
             round.push(leg.at(leg.span[1]));
         }
         let from = *round.last().unwrap_or(&start);
-        turn(op, [from, legs[0].at(legs[0].span[0])], &edges, &w, &depth, HALVINGS, &mut round)?;
+        turn(
+            op,
+            [from, legs[0].at(legs[0].span[0])],
+            &edges,
+            &w,
+            &depth,
+            HALVINGS,
+            &mut round,
+        )?;
         round.push(start);
         out.push(Pass {
             lead,
@@ -789,9 +805,9 @@ fn draw_back(
         w.middle * (leg.to.turn - leg.from.turn),
     );
     let count = (4. * length / w.radius).ceil().clamp(1., 1e4) as usize;
-    if (1..count).any(|k| {
-        deep(span[0] + (span[1] - span[0]) * k as f64 / count as f64) > depth.most
-    }) {
+    if (1..count)
+        .any(|k| deep(span[0] + (span[1] - span[0]) * k as f64 / count as f64) > depth.most)
+    {
         return cannot(leg);
     }
     leg.span = span;
