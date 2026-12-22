@@ -11455,7 +11455,11 @@ mod tests {
             })
             .collect();
         plan.emit_cuts(&pts[..=4]).unwrap();
-        assert!(plan.prove(&stock, 0, 0, false, &NeverCancelled).unwrap().is_none());
+        assert!(
+            plan.prove(&stock, 0, 0, false, &NeverCancelled)
+                .unwrap()
+                .is_none()
+        );
         let first = plan.pending.clone();
         let report = serde_json::to_value(&plan.report).unwrap();
         let tail = plan.points_of_last(&pts[..=4]);
@@ -11475,16 +11479,26 @@ mod tests {
         let across = plan.emit_across(&stock, &tail, &pts[4..], 0, 1, &NeverCancelled);
         assert_eq!(across, Ok(Some(pts.clone())));
         assert_eq!(plan.pending.len(), 1);
-        let Curve::Arc { center, sweep_rad, .. } = plan.pending[0].0 else {
+        let Curve::Arc {
+            center, sweep_rad, ..
+        } = plan.pending[0].0
+        else {
             panic!("{:?}", plan.pending[0])
         };
         assert!((center[0] - 7.5).hypot(center[1] - 7.5) < 1e-9);
         assert!((sweep_rad - 2. * PI / 3.).abs() < 1e-9, "{sweep_rad}");
         // One stroke queued, certified and proven, and one arc.
         let r = &plan.report;
-        assert_eq!((r.arcs, r.certified_strokes, r.engagement_proved_strokes), (1, 1, 1));
+        assert_eq!(
+            (r.arcs, r.certified_strokes, r.engagement_proved_strokes),
+            (1, 1, 1)
+        );
         // A stretch that turns off at the joint is a stroke of its own.
-        let corner = [pts[8], [pts[8][0], pts[8][1] - 0.3], [pts[8][0], pts[8][1] - 0.6]];
+        let corner = [
+            pts[8],
+            [pts[8][0], pts[8][1] - 0.3],
+            [pts[8][0], pts[8][1] - 0.6],
+        ];
         let tail = plan.points_of_last(&pts);
         let across = plan.emit_across(&stock, &tail, &corner, 0, 1, &NeverCancelled);
         assert_eq!(across, Ok(None));
@@ -11498,16 +11512,17 @@ mod tests {
         // moves follow in four to six; halving each jump until one held, and
         // stopping there, made eight and nine of it.
         let (plan, _) = strip_along_the_wall();
-        for (a, b, most) in [
-            ([18.5, 7.], [6.2, 20.2], 6),
-            ([20., 8.8], [8.8, 20.], 7),
-        ] {
+        for (a, b, most) in [([18.5, 7.], [6.2, 20.2], 6), ([20., 8.8], [8.8, 20.], 7)] {
             let link = plan
                 .routed_link(a, b, 18. * plan.r, &NeverCancelled)
                 .unwrap()
                 .unwrap();
             let legs = link.waypoints.len();
-            assert!((2..=most).contains(&legs), "{legs} legs: {:?}", link.waypoints);
+            assert!(
+                (2..=most).contains(&legs),
+                "{legs} legs: {:?}",
+                link.waypoints
+            );
         }
     }
 
