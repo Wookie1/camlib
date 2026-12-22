@@ -341,23 +341,29 @@ fn a_square_bar_is_roughed_in_levels_and_finished() {
     }
     // Entered down a ramp, none steeper than it was allowed.
     let (moves, report) = plan(rough(json!({ "ramp_angle_rad": 0.1 })), &flat, None).unwrap();
-    let (mut ramps, mut plunges) = (0, 0);
+    let (mut ramps, mut straight) = (0, 0);
     for m in moves.iter().filter(|m| m.kind == MoveKind::Plunge) {
         let (a, b) = (m.curve.start(), m.curve.end());
         let (ra, rb) = (a[1].hypot(a[2]), b[1].hypot(b[2]));
         let along: f64 = (0..3).map(|i| (b[i] - a[i]).powi(2)).sum::<f64>().sqrt();
-        if ra <= 15. + 1e-6 && ra - rb > 1e-6 {
-            if (ra - rb) / along <= 0.1f64.sin() + 2e-3 {
-                ramps += 1;
-            } else {
-                plunges += 1;
-            }
+        // No entry comes nearer the square than a cut may.
+        let least = over_square(b[1].atan2(b[2]), 4., 0.3);
+        assert!(rb >= least - 1e-3, "{:?}: {rb} {least}", m.curve);
+        if ra > 15. + 1e-6 {
+            // From the feed radius: a ramp starts at the stock's top.
+            straight += usize::from(rb < 15. - 0.02);
+        } else if ra - rb > 1e-6 {
+            // Also where the row under the ramp climbs. At the first level
+            // the ramp is 1.5 / tan 0.1 / 2 = 7.475 long either way, and the
+            // row climbs to a corner after 13.5 x 0.461 = 6.22 of that.
+            assert!((ra - rb) / along <= 0.1f64.sin() + 2e-3, "{:?}", m.curve);
+            ramps += 1;
         }
     }
     // Straight down only where the report says so: at the last level, where
     // the cutter's end already climbs with the face it rides on.
-    assert!(ramps > 0);
-    assert!(plunges as u64 <= report["plunged_entries"].as_u64().unwrap());
+    assert!(ramps > 0 && straight > 0, "{ramps} {straight}");
+    assert_eq!(report["plunged_entries"], json!(straight));
     // Finished: on the square as near as the cutter gets, and never in it.
     let finish = operation(
         "rotary_finish",

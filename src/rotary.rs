@@ -2116,15 +2116,14 @@ impl RotaryRoughPlan {
         if let Some(angle) = self.op.ramp_angle_rad
             && drop > self.op.tolerance_mm
         {
-            // Lengths along the stretch, at the tip.
+            // Lengths over the stretch, square to the tool: what the row
+            // itself climbs is no way to come down on. No longer than the
+            // tool goes, which is never nearer the axis than the row.
             let mut far = vec![0.];
             for pair in stretch.windows(2) {
                 let d = metallic::hypot(
-                    metallic::hypot(
-                        pair[1].x - pair[0].x,
-                        pair[0].r.min(pair[1].r) * (pair[1].turn - pair[0].turn),
-                    ),
-                    pair[1].r - pair[0].r,
+                    pair[1].x - pair[0].x,
+                    pair[0].r.min(pair[1].r) * (pair[1].turn - pair[0].turn),
                 );
                 far.push(far[far.len() - 1] + d);
             }
@@ -2136,6 +2135,7 @@ impl RotaryRoughPlan {
                 .zip(&far)
                 .take_while(|(s, l)| s.r <= first.r + **l * fall + 1e-9)
                 .count();
+            let (stretch, far) = (&stretch[..room], &far[..room]);
             let total = far[room - 1];
             if total <= self.op.tolerance_mm {
                 self.report.plunged_entries += 1;
@@ -2154,11 +2154,17 @@ impl RotaryRoughPlan {
                 ));
             }
             self.writer.radial(top, MoveKind::Plunge, plunge)?;
-            let leg = run / (2. * pairs);
+            let leg = (run / (2. * pairs)).min(total);
             let at = |l: f64| {
-                let k = far.partition_point(|f| *f <= l).clamp(1, far.len() - 1);
+                let past = far.partition_point(|f| *f <= l);
+                let k = past.clamp(1, far.len() - 1);
                 let share = (l - far[k - 1]) / (far[k] - far[k - 1]).max(1e-12);
-                stretch[k - 1].toward(&stretch[k], share.clamp(0., 1.))
+                let mut place = stretch[k - 1].toward(&stretch[k], share.clamp(0., 1.));
+                // Where the row goes along the tool, over the top of it.
+                for s in &stretch[far.partition_point(|f| *f < l)..past] {
+                    place.r = place.r.max(s.r);
+                }
+                place
             };
             let mut stops: Vec<f64> = far.iter().copied().filter(|f| *f < leg).collect();
             stops.push(leg);
