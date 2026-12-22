@@ -8359,8 +8359,12 @@ mod tests {
                 .filter(|m| m.kind == MoveKind::Cut)
                 .map(|m| &m.curve)
                 .collect();
+            // The level: the 14 mm floor and the guard above it (64 of the
+            // operation's 0.01 um tolerances).
+            let level = report["layers"][0]["tip_z_mm"].as_f64().unwrap();
+            assert!((14. ..14.001).contains(&level), "{level}");
             for cut in &cuts {
-                assert_eq!([cut.start()[2], cut.end()[2]], [14., 14.]);
+                assert_eq!([cut.start()[2], cut.end()[2]], [level, level]);
             }
             let mut checked = 0;
             for j in 0..180 {
@@ -8452,6 +8456,9 @@ mod tests {
         force_where(ends_before_the_channel, UnresolvedReason::Resolution);
         let mut cuts = 0;
         let mut refusals = 0;
+        // Passes that ended within two steps (0.75 mm each) of the ground.
+        let mut stopped = 0;
+        let mut last_cut: Option<Vec3> = None;
         for _ in 0..4000 {
             match plan.next_motion_with_stock(&stock, &NeverCancelled) {
                 Err(e) => {
@@ -8468,7 +8475,15 @@ mod tests {
                             || !ends_before_the_channel(&motion),
                         "published a stroke no bound was found for: {motion:?}"
                     );
-                    cuts += usize::from(motion.kind == MoveKind::Cut);
+                    if motion.kind == MoveKind::Cut {
+                        cuts += 1;
+                        last_cut = Some(motion.curve.end());
+                    } else if let Some([x, y, _]) = last_cut.take() {
+                        let off = [56. - x, x - 84., -10. - y, y - 20.]
+                            .into_iter()
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        stopped += usize::from((0. ..1.5).contains(&off));
+                    }
                     let delta = stock
                         .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
                         .unwrap();
@@ -8480,12 +8495,7 @@ mod tests {
         force(None);
         assert_eq!(refusals, 3);
         assert!(cuts > 100, "{cuts} cuts before the refusal");
-        let report = serde_json::to_value(plan.report()).unwrap();
-        let clearing = &report["layers"][0]["clearing"];
-        assert!(
-            clearing["pass_ends_unproven"].as_u64().unwrap() > 0,
-            "{clearing}"
-        );
+        assert!(stopped > 3, "{stopped} passes ended before the ground");
     }
 
     /// A level refused because neither query settled a stroke's contact says
@@ -8498,9 +8508,15 @@ mod tests {
         force(Some((UnresolvedReason::Resolution, UnresolvedReason::Work)));
         let error = plan_refusal(&plate_with_bosses_manifest().to_string(), 1500);
         force(None);
+        // The level the refusal names is the 14 mm floor and its guard.
+        let (_, level) = error.split_once("roughing layer 0 at Z").expect(&error);
+        let level: f64 = level.split(',').next().unwrap().parse().unwrap();
+        assert!((14. ..14.001).contains(&level), "{level}");
+        let at_level =
+            format!("onwards at Z{level:.3} is not proven: the query within the limit stopped (");
         for part in [
             "engagement_front: the contact angle of the stroke from (",
-            "at Z14.000 is not proven: the query within the limit stopped",
+            at_level.as_str(),
             // The forced report of `Resolution`, counters and all.
             "nodes 19, support tests 23, index visits 29, depth 2) and the wider query within \
              180 degrees stopped too (",
