@@ -361,7 +361,8 @@ impl StreamManifest {
     ///   where it starts (`retract_bounds_clear`, #430).
     ///
     /// Otherwise it stays at feed, as planned. The stock-contact check, when
-    /// enabled, verifies it again.
+    /// enabled, verifies it again. A tool that does not stand along the
+    /// program's +Z is `StreamProducer::leave_along_tool`'s.
     /// `declared_feed`: the operation declares its retract feed (hole
     /// cycles feeding out); those retracts are kept as planned.
     pub fn retract_policy(
@@ -1744,6 +1745,83 @@ impl StreamProducer {
             .stock
             .dexel()?
             .proves_clear_pose(tool, &pose, manifest.sweep, cancel)
+    }
+    /// With `rapid_retracts`, a retract straight out along the tool of an
+    /// operation whose tool leans or turns, as the run makes it: a rapid from
+    /// where the stock's rays show the way out clear, and fed until there
+    /// (`crate::lift::out_along_tool`). It stays as planned
+    /// - where the way out is not shown clear;
+    /// - where the machine's rapids move each axis at its own rate, or it does
+    ///   not say, and more than one of them moves: no line describes the way
+    ///   then (`IndexedSetup::runs_straight`).
+    ///
+    /// Two moves take one id more than the plan gave
+    /// (`OperationPlan::retract_split`).
+    pub(crate) fn leave_along_tool(
+        &self,
+        op: &Operation,
+        motion: Motion,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<Motion>, String> {
+        let manifest = &self.state.manifest;
+        // A swarf cut may go into its own wall by its tolerance. The checks
+        // allow that of its fed moves alone, so a rapid keeps off the stock
+        // it left by as much.
+        let into_mm = match op {
+            Operation::Swarf(s) => s.wall_tolerance_mm,
+            Operation::Wrap(_)
+            | Operation::RotaryRough(_)
+            | Operation::RotaryFinish(_)
+            | Operation::MultiaxisFinish(_)
+            | Operation::MultiaxisContour(_) => 0.,
+            _ => return Ok(vec![motion]),
+        };
+        let standing = match motion.axis {
+            AxisLaw::Fixed => true,
+            AxisLaw::Turn { angle_rad, .. } => angle_rad == 0.,
+            AxisLaw::TipLine { .. } | AxisLaw::Joints { .. } => false,
+        };
+        let setup = manifest.indexed.as_ref();
+        let options = SweepOptions {
+            tolerance_mm: manifest
+                .sweep
+                .tolerance_mm
+                .max(crate::lift::READ_BACK_MM)
+                .max(into_mm),
+            ..manifest.sweep
+        };
+        let RunStock::Dexel(stock) = &self.state.stock else {
+            return Ok(vec![motion]);
+        };
+        let (start, end) = (motion.curve.start(), motion.curve.end());
+        // A wall tolerance beyond what the rays may be asked with proves
+        // nothing here.
+        if !manifest.rapid_retracts
+            || motion.kind != MoveKind::Retract
+            || !standing
+            || options.validate().is_err()
+        {
+            return Ok(vec![motion]);
+        }
+        let [axis, _] = crate::indexed::axis_ends(setup, &motion)?;
+        if !crate::lift::straight_out(start, end, axis)
+            || setup.is_some_and(|s| !s.runs_straight(axis))
+        {
+            return Ok(vec![motion]);
+        }
+        let tool = self.tools.get(&motion.tool).ok_or("stream tool missing")?;
+        crate::lift::out_along_tool(motion, stock.spec().cell_size_mm, |m| {
+            let pose = crate::indexed::stock_pose(
+                setup,
+                tool.definition(),
+                m,
+                manifest.sweep.tolerance_mm,
+            )?;
+            match stock.proves_clear_pose(tool, &pose, options, cancel) {
+                Err(e) if cancel.is_cancelled() => Err(e),
+                shown => Ok(shown.unwrap_or(false)),
+            }
+        })
     }
     /// The moves that turn the machine to the job's next setup, each proven
     /// clear (`IndexedSetup::index_steps`), with consecutive ids; none when
@@ -4581,6 +4659,137 @@ mod tests {
             wire.stock().unwrap().snapshot(),
             native.stock().unwrap().snapshot()
         );
+    }
+
+    /// Tools that lean by 30 degrees to +Y, on a block whose top is Z 0. `h`
+    /// is how far a tip is out along the tool from that face. Across a tool, in
+    /// its plane of lean, the face climbs along it: at `l` to the high side it
+    /// is at h = l tan 30.
+    #[test]
+    fn a_leaning_tool_is_fed_from_under_what_stands_above_it() {
+        let tool = |id: &str, diameter: f64, length: f64, shank: f64| {
+            serde_json::json!({"id": id, "cutter": {"id": id, "name": id, "shape": {"kind": "flat"},
+                "diameter_mm": diameter, "cutting_length_mm": length, "overall_length_mm": 60.,
+                "shank_diameter_mm": shank, "flutes": 2, "center_cutting": true, "material": "carbide", "neck": null},
+                "stickout_mm": 45., "gauge_length_mm": 70.,
+                "holders": [{"z_min_mm": 45., "z_max_mm": 70., "radius_min_mm": 8., "radius_max_mm": 8.}]})
+        };
+        let manifest: StreamManifest = serde_json::from_value(serde_json::json!({
+            "version": 1, "run": {"id": "run", "revision": "1"},
+            "stock": {"version": 1, "units": "mm", "model": "tri_dexel", "min_mm": [-20., -20., -20.],
+                "max_mm": [20., 20., 0.], "cell_size_mm": 0.5, "max_rays": 1_000_000, "max_intervals": 10_000_000},
+            "tools": [tool("slot", 8., 20., 8.), tool("pin", 4., 20., 4.), tool("tee", 14., 3., 4.)],
+            "initial_position_mm": [0., 0., 60.], "sweep": SweepOptions::default(), "rapid_retracts": true,
+        }))
+        .unwrap();
+        // Only which operation it is counts here.
+        let op: Operation = serde_json::from_value(serde_json::json!({
+            "kind": "wrap", "id": "op", "tool": "slot", "radius_mm": 20., "stock_radius_mm": 20., "tolerance_mm": 0.02,
+            "axis": {"point_mm": [0., 0., 0.], "direction": [1., 0., 0.], "zero": [0., 0., 1.]},
+            "walls": {"kind": "parallel", "held_at": "surface"},
+            "work": {"kind": "pocket", "id": "op", "tool": "slot", "top_z_mm": 0., "floor_z_mm": -7.,
+                "stepdown_mm": 3.5, "stepover_mm": 3., "radial_allowance_mm": 0., "bottom_allowance_mm": 0.,
+                "feed_mm_min": 500., "plunge_mm_min": 100., "spindle_rpm": 6000., "work_offset": 1,
+                "tool_number": 1, "length_register": 1, "coolant": "off", "clearance_z_mm": 5., "tolerance_mm": 1e-5,
+                "region": {"version": 1, "units": "mm", "name": "p", "boundary_error_mm": 0., "components": [{
+                    "outer": {"vertices": [[4., -5., 0.], [14., -5., 0.], [14., 5., 0.], [4., 5., 0.]]},
+                    "holes": []}]}},
+        }))
+        .unwrap();
+        let (sin, cos) = (0.5, 0.75f64.sqrt());
+        let place = |x: f64, h: f64| -> Vec3 { [x, h * sin, h * cos] };
+        let turn = |start: Vec3, angle_rad: f64| AxisLaw::Turn {
+            start,
+            about: [-1., 0., 0.],
+            angle_rad,
+        };
+        let never = || false;
+        let mut p = StreamProducer::new(manifest).unwrap();
+        let mut id = 0;
+        let mut made = |p: &StreamProducer, tool: &str, kind: MoveKind, end: Vec3| {
+            id += 1;
+            Motion {
+                id,
+                operation: "op".into(),
+                tool: tool.into(),
+                kind,
+                curve: Curve::Line {
+                    start: p.position(),
+                    end,
+                },
+                feed_mm_min: (kind != MoveKind::Rapid).then_some(500.),
+                axis: if id == 1 {
+                    turn([0., 0., 1.], std::f64::consts::FRAC_PI_6)
+                } else {
+                    turn([0., sin, cos], 0.)
+                },
+            }
+        };
+        let out = |m: &Motion| m.curve.start()[1] / sin;
+        let tan = sin / cos;
+        // A slot 8 wide and 8 deep along X, from X -12 to 12. At its end the
+        // tool is between the walls until its end is level with the higher
+        // one's top, at l = 4: 2.309 out.
+        for (kind, end) in [
+            (MoveKind::Rapid, place(-12., 40.)),
+            (MoveKind::Rapid, place(-12., 10.)),
+            (MoveKind::Plunge, place(-12., -8.)),
+            (MoveKind::Cut, place(12., -8.)),
+        ] {
+            let m = made(&p, "slot", kind, end);
+            p.push_motion(m, DEFAULT_FRAME_LIMIT, &never).unwrap();
+        }
+        let planned = made(&p, "slot", MoveKind::Retract, place(12., 10.));
+        let moves = p.leave_along_tool(&op, planned.clone(), &never).unwrap();
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert_eq!(moves[1].kind, MoveKind::Rapid);
+        // A cell further, and the search's quarter of one and what the rays
+        // do not tell on top: a cell and a half at most.
+        let level = 4. * tan + 0.5;
+        let from = out(&moves[1]);
+        assert!((level - 1e-6..level + 0.9).contains(&from), "{moves:?}");
+        p.push_motion(planned, DEFAULT_FRAME_LIMIT, &never).unwrap();
+        // A 4 mm tool in the middle of the slot, 2 mm off its walls and 1.5
+        // over its floor: nothing stands above it, and all of it is a rapid.
+        for (kind, end) in [
+            (MoveKind::Rapid, place(9., 10.)),
+            (MoveKind::Plunge, place(9., -6.5)),
+        ] {
+            let m = made(&p, "pin", kind, end);
+            p.push_motion(m, DEFAULT_FRAME_LIMIT, &never).unwrap();
+        }
+        let planned = made(&p, "pin", MoveKind::Retract, place(9., 10.));
+        let moves = p.leave_along_tool(&op, planned.clone(), &never).unwrap();
+        assert!(moves.len() == 1 && moves[0].commits(&planned), "{moves:?}");
+        assert_eq!(moves[0].kind, MoveKind::Rapid);
+        p.push_motion(planned, DEFAULT_FRAME_LIMIT, &never).unwrap();
+        // A cutter 14 wide and 3 high on a 4 mm shank, along the slot's floor
+        // from X 0 to 9: over its rim, from 4 to 7 either side, stands the
+        // block. On its way out it is under that until its end is over the
+        // ledge's top at l = 7, 4.041 out.
+        for (kind, end) in [
+            (MoveKind::Rapid, place(0., 10.)),
+            (MoveKind::Plunge, place(0., -8.)),
+            (MoveKind::Cut, place(9., -8.)),
+        ] {
+            let m = made(&p, "tee", kind, end);
+            p.push_motion(m, DEFAULT_FRAME_LIMIT, &never).unwrap();
+        }
+        // Planned to end under the ledge's top, it is fed all the way.
+        let under = made(&p, "tee", MoveKind::Retract, place(9., 4.));
+        let moves = p.leave_along_tool(&op, under.clone(), &never).unwrap();
+        assert_eq!(moves, [under]);
+        // Planned further, it is fed until it is out from under it.
+        let planned = made(&p, "tee", MoveKind::Retract, place(9., 10.));
+        let moves = p.leave_along_tool(&op, planned.clone(), &never).unwrap();
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        let level = 7. * tan + 0.5;
+        let from = out(&moves[1]);
+        assert!((level - 1e-6..level + 0.9).contains(&from), "{moves:?}");
+        // Not asked for, the retract is fed as planned.
+        p.state.manifest.rapid_retracts = false;
+        let moves = p.leave_along_tool(&op, planned.clone(), &never).unwrap();
+        assert_eq!(moves, [planned]);
     }
 
     #[test]

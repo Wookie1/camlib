@@ -1606,6 +1606,14 @@ impl MultiaxisPlan {
         self.report.geometric_residual_status = ResidualStatus::Unknown;
         Ok(())
     }
+    /// The run made two moves of the retract handed out last.
+    pub(crate) fn retract_split(&mut self) -> Result<(), String> {
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("motion ID budget exhausted")?;
+        Ok(())
+    }
 
     fn push(&mut self, kind: MoveKind, to: Pose, feed: Option<f64>) {
         self.queue.push_back(Draft {

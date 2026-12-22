@@ -1301,6 +1301,53 @@ fn a_runs_checks_allow_the_certified_cut_on_the_wall() {
 }
 
 #[test]
+fn the_tool_leaves_a_swarf_wall_at_rapid_once_it_is_clear() {
+    // The stock is 30 high. Past the wall's end the tool leans, by about
+    // atan(20 LEAN / 30) = 11.31 degrees, so the lowest point of its end is
+    // about 5 sin 11.31 = 0.98 under the tip. The plan draws it back until that
+    // point is 6 mm over the stock.
+    let lowest = |tip: Vec3, m: &Motion| {
+        let AxisLaw::Turn { start, .. } = m.axis else {
+            panic!("{m:?}");
+        };
+        assert!((start[2] - 11.31f64.to_radians().cos()).abs() < 0.01, "{m:?}");
+        tip[2] - 5. * start[0].hypot(start[1])
+    };
+    let mut m = checked_run(twisted_block());
+    let Operation::Swarf(op) = &mut m.operations[0] else {
+        panic!("a swarf operation");
+    };
+    op.approach_mm = 6.;
+    let [fed, split] = [false, true].map(|rapid| {
+        m.rapid_retracts = rapid;
+        let (moves, report) = part_report(&m);
+        assert_eq!(report.status, Status::Clear, "{report:?}");
+        assert_eq!((report.moves.gouges, report.moves.unproven), (0, 0), "{report:?}");
+        assert!((1..).zip(&moves).all(|(id, m)| m.id == id));
+        moves
+    });
+    let last = |moves: &[Motion]| moves.iter().rposition(|m| m.kind == MoveKind::Lead).unwrap();
+    let (a, b) = (last(&fed), last(&split));
+    assert_eq!(fed[..=a], split[..=b]);
+    // Fed in one move unless it is asked for.
+    let out = &fed[a + 1];
+    assert_eq!((out.kind, out.feed_mm_min), (MoveKind::Retract, Some(500.)));
+    assert!((lowest(out.curve.end(), out) - 36.).abs() < 1e-6, "{out:?}");
+    // Asked for, fed no further than the stock's top, a cell beyond it, a
+    // quarter by the search and a cell's half diagonal by the rays.
+    let rapid = split[b + 1..].iter().find(|m| m.kind == MoveKind::Rapid).unwrap();
+    let from = lowest(rapid.curve.start(), rapid);
+    assert!(from <= 30. + 1. + 0.25 + 0.75, "{rapid:?}");
+    assert_eq!(rapid.curve.end(), out.curve.end());
+    let way = sub(rapid.curve.end(), rapid.curve.start());
+    assert!(way[2] > 3.5, "{rapid:?}");
+    let AxisLaw::Turn { start, .. } = rapid.axis else {
+        panic!("{rapid:?}");
+    };
+    assert!(norm(cross(unit(way), start)) < 1e-9, "{rapid:?}");
+}
+
+#[test]
 fn a_gouge_as_deep_anywhere_else_is_still_one() {
     // The same piece as high over Z 0 as the cut into the wall is deep. Left
     // of the middle the tool leans away from the wall, so the lowest point of

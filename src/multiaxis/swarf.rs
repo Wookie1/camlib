@@ -607,6 +607,8 @@ pub struct SwarfPlan {
     events: [Event; 4],
     pending: VecDeque<Motion>,
     report: SwarfReport,
+    /// The first move not proven, by its id, and why.
+    unproven: Option<(u64, String)>,
     done: bool,
 }
 
@@ -791,7 +793,8 @@ impl SwarfPlan {
             moves_emitted: 0,
             machining_scope: "the wall over uncut_foot_mm and outside its inside corners, within the certified deviation; every move proven against the part (or against the walls alone, without one) but those counted unproven, which the run's own checks decide",
         };
-        prove(&op, &tool, &laid, &motions, &mut report, cancel)?;
+        let unproven = prove(&op, &tool, &laid, &motions, &mut report, cancel)?;
+        report.first_unproven = unproven.as_ref().map(named_move);
         Ok(Self {
             events: [
                 Event::WorkOffset {
@@ -813,6 +816,7 @@ impl SwarfPlan {
             tool: op.tool,
             pending: motions.into(),
             report,
+            unproven,
             done: false,
         })
     }
@@ -842,6 +846,22 @@ impl SwarfPlan {
             ));
         }
         self.report.geometric_residual_status = ResidualStatus::Unknown;
+        Ok(())
+    }
+    /// The run made two moves of the retract handed out last: those to come
+    /// have ids one higher.
+    pub(crate) fn retract_split(&mut self) -> Result<(), String> {
+        let next = self.pending.front().map(|m| m.id);
+        for m in &mut self.pending {
+            m.id = m.id.checked_add(1).ok_or("motion ID budget exhausted")?;
+        }
+        if let Some(first) = &mut self.unproven
+            && next.is_some_and(|next| first.0 >= next)
+        {
+            first.0 += 1;
+            self.report.first_unproven = Some(named_move(first));
+        }
+        self.report.moves_emitted += 1;
         Ok(())
     }
     /// The next move. The whole cut is planned and proven beforehand; what
@@ -1227,8 +1247,12 @@ fn into_wall(op: &SwarfOperation, laid: &Laid) -> f64 {
     (-laid.deviation[0] - op.allowance_mm).clamp(0., op.wall_tolerance_mm)
 }
 
+fn named_move((id, reason): &(u64, String)) -> String {
+    format!("motion {id}: {reason}")
+}
+
 /// Every move against the part: its deviation allowed on the wall, the
-/// ordinary tolerance everywhere else.
+/// ordinary tolerance everywhere else. The first that is not proven.
 fn prove(
     op: &SwarfOperation,
     tool: &PreparedAssembly,
@@ -1236,7 +1260,8 @@ fn prove(
     motions: &[Motion],
     report: &mut SwarfReport,
     cancel: &impl CancelSignal,
-) -> Result<(), String> {
+) -> Result<Option<(u64, String)>, String> {
+    let mut first = None;
     let into = into_wall(op, laid);
     let (whole, split) = if let Some(part) = &op.part {
         let walls = CertifiedWalls::new(laid.rulings.clone(), into, laid.wall_error_mm);
@@ -1280,13 +1305,11 @@ fn prove(
             }
             PoseClearance::Unproven { reason, .. } => {
                 report.unproven_moves += 1;
-                report
-                    .first_unproven
-                    .get_or_insert_with(|| format!("motion {}: {reason}", motion.id));
+                first.get_or_insert((motion.id, reason));
             }
         }
     }
-    Ok(())
+    Ok(first)
 }
 
 /// The wall between its rulings as triangles, and how far they are from it: a
