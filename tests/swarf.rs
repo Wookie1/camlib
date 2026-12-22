@@ -1264,12 +1264,11 @@ fn a_runs_checks_allow_the_certified_cut_on_the_wall() {
     };
     assert_eq!((allowed.operation.as_str(), allowed.earlier), ("s", false));
     assert_eq!(allowed.wall_tolerance_mm, 0.08);
-    // The stations' own share is at most a sixteenth of the tolerance, the
-    // certificate's resolution a fiftieth.
-    assert!(
-        (OVERCUT * 0.99..OVERCUT + 0.0066).contains(&allowed.certified_mm),
-        "{allowed:?}"
-    );
+    // The stations' own share is a sixteenth of the tolerance for their
+    // chords and as much for the turns between them, the certificate's
+    // resolution a fiftieth.
+    let most = OVERCUT + 0.08 / 8. + 0.08 / 50.;
+    assert!((OVERCUT * 0.99..most).contains(&allowed.certified_mm), "{allowed:?}");
     let cuts = moves.iter().filter(|m| m.kind.cuts()).count() as u64;
     assert!((1..=cuts).contains(&allowed.moves), "{allowed:?}");
     assert!(report.detail.contains("operation s is certified"), "{report:?}");
