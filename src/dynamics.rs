@@ -608,9 +608,7 @@ pub(crate) fn tracked_segment(
 ) -> Result<Segment, String> {
     match track {
         None => capped_segment(motion, event_index, tolerance, settings),
-        Some(track) => {
-            rotary_segment(motion, event_index, tolerance, settings, track).map(|s| s.0)
-        }
+        Some(track) => rotary_segment(motion, event_index, tolerance, settings, track).map(|s| s.0),
     }
 }
 
@@ -789,7 +787,11 @@ pub fn schedule(
             let same = if prior.axis.is_fixed() && motion.axis.is_fixed() {
                 64. * f64::EPSILON
             } else {
-                let scale = motion.curve.start().iter().fold(1f64, |v, x| v.max(x.abs()));
+                let scale = motion
+                    .curve
+                    .start()
+                    .iter()
+                    .fold(1f64, |v, x| v.max(x.abs()));
                 let short = length.min(segments.last().unwrap().length_mm);
                 64. * f64::EPSILON * (1. + scale / short)
             };

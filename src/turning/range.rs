@@ -252,7 +252,12 @@ fn higher(a: &[P2], b: &[P2]) -> Vec<P2> {
         return vec![];
     }
     let mut stations = vec![lo, hi];
-    stations.extend(a.iter().chain(b).map(|p| p[1]).filter(|z| lo < *z && *z < hi));
+    stations.extend(
+        a.iter()
+            .chain(b)
+            .map(|p| p[1])
+            .filter(|z| lo < *z && *z < hi),
+    );
     stations.sort_by(f64::total_cmp);
     stations.dedup();
     let mut out: Vec<P2> = vec![];
@@ -611,7 +616,10 @@ impl Family {
         };
         let drawn = tool.nose_radius_mm;
         let radii = range.nose_radius_mm;
-        if !(radii.iter().all(|r| r.is_finite() && (0. ..=50.).contains(r)) && radii[0] <= radii[1])
+        if !(radii
+            .iter()
+            .all(|r| r.is_finite() && (0. ..=50.).contains(r))
+            && radii[0] <= radii[1])
         {
             return fail("nose_radius_mm is the least and the most radius, 0..50 mm");
         }
@@ -791,7 +799,11 @@ impl Family {
         let circle = (((TAU / step / 8.).ceil() as usize) * 8).clamp(64, 2880);
         let step = TAU / circle as f64;
         let hand = if tool.hand == Hand::Left { -1. } else { 1. };
-        let side = if tool.side == TurnSide::Inner { -1. } else { 1. };
+        let side = if tool.side == TurnSide::Inner {
+            -1.
+        } else {
+            1.
+        };
 
         // The seat, as a linear map of (x, z, y).
         let columns = {
@@ -827,8 +839,7 @@ impl Family {
                 .collect();
             coarse(&chain)
         };
-        let on_side =
-            |p: P2, k: usize| !round && (drawn - dot(edges[k].normal, p)).abs() <= 1e-6;
+        let on_side = |p: P2, k: usize| !round && (drawn - dot(edges[k].normal, p)).abs() <= 1e-6;
 
         // The body at the range's corners: rings at the depths where its
         // section changes form, by half as many points as the face.
@@ -1143,8 +1154,8 @@ impl Family {
             })
         };
         if let [Some(a), Some(b)] = reach {
-            let covered = metallic::atan2(a, r1) + metallic::atan2(b, r1)
-                > FRAC_PI_2 + angles[0] / 2. + 1e-9;
+            let covered =
+                metallic::atan2(a, r1) + metallic::atan2(b, r1) > FRAC_PI_2 + angles[0] / 2. + 1e-9;
             // The line joining the two ends must face away.
             let joins = |r: f64| {
                 let p = mix(closed[0].0, r, closed[0].1, a);
@@ -1154,8 +1165,7 @@ impl Family {
                 (dot(out, p), out[0])
             };
             let (first, last) = (joins(r0), joins(r1));
-            let away =
-                first.0 * last.0 > 0. && first.0 * first.1 > 0. && last.0 * last.1 > 0.;
+            let away = first.0 * last.0 > 0. && first.0 * first.1 > 0. && last.0 * last.1 > 0.;
             if away && (covered || (turned_away(0, a) && turned_away(1, b))) {
                 return reach;
             }
@@ -1834,7 +1844,11 @@ impl Family {
         let width = (r1 - r0) / cells as f64;
         let mut bounds = [f64::INFINITY, f64::NEG_INFINITY];
         for i in 0..=cells {
-            let r = if i == cells { r1 } else { r0 + width * i as f64 };
+            let r = if i == cells {
+                r1
+            } else {
+                r0 + width * i as f64
+            };
             // `along` rises where the deviation falls.
             let [high, low] = at_radius(r);
             bounds = [bounds[0].min(low), bounds[1].max(high)];
@@ -2188,9 +2202,7 @@ impl RangeReplay {
             let most = |floors: &[&Vec<P2>]| {
                 floors
                     .iter()
-                    .flat_map(|f| {
-                        stations.map(|z| floor_at(f, z).unwrap_or(f64::INFINITY) + NOISE)
-                    })
+                    .flat_map(|f| stations.map(|z| floor_at(f, z).unwrap_or(f64::INFINITY) + NOISE))
                     .fold(f64::NEG_INFINITY, f64::max)
             };
             let low = most(&below).max(cell.outer.lower_mm);
@@ -2228,7 +2240,9 @@ impl RangeReplay {
         } else {
             family.failing.clone()
         };
-        Self::exposed(family, piece, found, &bodies, |by| family.planes(&failing, by))
+        Self::exposed(family, piece, found, &bodies, |by| {
+            family.planes(&failing, by)
+        })
     }
 
     /// A rapid from where the same insert's cut ended: only what leaves the
@@ -2264,7 +2278,9 @@ impl RangeReplay {
                 hull(points)
             })
             .collect();
-        Self::exposed(family, piece, found, &bodies, |_| family.planes(&facets, None))
+        Self::exposed(family, piece, found, &bodies, |_| {
+            family.planes(&facets, None)
+        })
     }
 
     /// How far the parts of a shape beyond any of `planes` reach into the

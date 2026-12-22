@@ -936,10 +936,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
             "{}, move {} at {}: {why}",
             p.motion.operation,
             p.motion.id,
-            pose_words(
-                self.frame.to_design(on_line(&p.tips, s)),
-                p.swing.at(s)
-            )
+            pose_words(self.frame.to_design(on_line(&p.tips, s)), p.swing.at(s))
         )
     }
     fn joints(&self, tip: Vec3, rotary: [f64; 2]) -> Joints {
@@ -973,12 +970,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
             &runs,
         )
     }
-    fn seconds(
-        &self,
-        p: &Piece<'_>,
-        s: [f64; 2],
-        rotary: &[[f64; 2]; 2],
-    ) -> Result<f64, String> {
+    fn seconds(&self, p: &Piece<'_>, s: [f64; 2], rotary: &[[f64; 2]; 2]) -> Result<f64, String> {
         Ok(self.limits.least_seconds(
             &self.demand(p, s, rotary)?,
             p.motion.feed_mm_min,
@@ -1146,8 +1138,22 @@ impl<C: CancelSignal> Lowering<'_, C> {
             .follow
             .lift(swing, [s[0], middle], rotary[0], branch, 0)
             .map_err(|e| self.named(piece, middle, &e))?;
-        self.split(piece, branch, [s[0], middle], [rotary[0], at], depth + 1, out)?;
-        self.split(piece, branch, [middle, s[1]], [at, rotary[1]], depth + 1, out)
+        self.split(
+            piece,
+            branch,
+            [s[0], middle],
+            [rotary[0], at],
+            depth + 1,
+            out,
+        )?;
+        self.split(
+            piece,
+            branch,
+            [middle, s[1]],
+            [at, rotary[1]],
+            depth + 1,
+            out,
+        )
     }
 
     /// The path cut at every visit to the pole.
@@ -1236,7 +1242,8 @@ impl<C: CancelSignal> Lowering<'_, C> {
                 .get(k)
                 .and_then(|j| j.travel_rad)
                 .is_none_or(|[low, high]| {
-                    run.low[k] + shift >= low - TRAVEL_RAD && run.high[k] + shift <= high + TRAVEL_RAD
+                    run.low[k] + shift >= low - TRAVEL_RAD
+                        && run.high[k] + shift <= high + TRAVEL_RAD
                 })
         };
         let (true, Wrist::Two { outer, inner, .. }) = (from_pole, &self.follow.wrist) else {
@@ -1308,8 +1315,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
     fn past_travel(&self, run: &Run, at: [f64; 2]) -> String {
         let machine = &self.follow.machine;
         let joints = &machine.declared().joints;
-        let shift: [f64; 2] =
-            std::array::from_fn(|k| nearest(run.start[k], at[k]) - run.start[k]);
+        let shift: [f64; 2] = std::array::from_fn(|k| nearest(run.start[k], at[k]) - run.start[k]);
         for step in &run.steps {
             for i in 0..2 {
                 for (k, word) in machine.words() {
@@ -1404,7 +1410,9 @@ impl<C: CancelSignal> Lowering<'_, C> {
                 // follows: one way through stands for them all.
                 let endless = |k: usize| {
                     matches!(&self.follow.wrist, Wrist::Two { outer, .. } if *outer == k)
-                        && self.follow.machine.declared().joints[k].travel_rad.is_none()
+                        && self.follow.machine.declared().joints[k]
+                            .travel_rad
+                            .is_none()
                 };
                 let alike = |a: &State, b: &State| {
                     a.run == b.run
@@ -1542,7 +1550,11 @@ impl<C: CancelSignal> Lowering<'_, C> {
             for step in &run.steps {
                 let to = turned(step.rotary[1]);
                 // Holding still is holding still, to the last digit.
-                let to = if step.rotary[0] == step.rotary[1] { at } else { to };
+                let to = if step.rotary[0] == step.rotary[1] {
+                    at
+                } else {
+                    to
+                };
                 out.push(Step {
                     rotary: [at, to],
                     ..*step
@@ -1611,9 +1623,8 @@ impl<C: CancelSignal> Lowering<'_, C> {
         let tip = on_line(&p.tips, step.s[0]);
         let machine = &self.follow.machine;
         let by_joints = self.options.law == BlockLaw::Joints || p.free_rapid();
-        let part = |n: u32, i: u32| {
-            [i, i + 1].map(|i| mix(&step.rotary, f64::from(i) / f64::from(n)))
-        };
+        let part =
+            |n: u32, i: u32| [i, i + 1].map(|i| mix(&step.rotary, f64::from(i) / f64::from(n)));
         let holds = |n: u32| {
             (0..n).all(|i| {
                 let [a, b] = part(n, i).map(|r| self.joints(tip, r));
@@ -1636,7 +1647,11 @@ impl<C: CancelSignal> Lowering<'_, C> {
         for i in 0..n {
             let rotary = part(n, i);
             let joints = rotary.map(|r| self.joints(tip, r));
-            let runs = if by_joints { Runs::Joints } else { Runs::TipLine };
+            let runs = if by_joints {
+                Runs::Joints
+            } else {
+                Runs::TipLine
+            };
             let mut demand = demand_of(
                 &self.follow,
                 self.frame,
@@ -1711,9 +1726,8 @@ impl<C: CancelSignal> Lowering<'_, C> {
             self.gauge_length_mm,
         );
         let normal = [place.x, place.y, place.z][plane.axes()[2]];
-        let principal = (0..3).any(|k| {
-            metallic::hypot(normal[(k + 1) % 3], normal[(k + 2) % 3]) <= AT_POLE
-        });
+        let principal =
+            (0..3).any(|k| metallic::hypot(normal[(k + 1) % 3], normal[(k + 2) % 3]) <= AT_POLE);
         if self.options.law == BlockLaw::Joints && principal {
             return push(path.curve().clone());
         }
@@ -1791,14 +1805,11 @@ impl<C: CancelSignal> Lowering<'_, C> {
             .collect();
         let turned: Vec<[f64; 2]> = drafts
             .iter()
-            .map(|d| {
-                std::array::from_fn(|k| d.joints[1].rotary_rad[k] - d.joints[0].rotary_rad[k])
-            })
+            .map(|d| std::array::from_fn(|k| d.joints[1].rotary_rad[k] - d.joints[0].rotary_rad[k]))
             .collect();
         let declared = &machine.declared().joints;
-        let accelerations = std::array::from_fn(|k| {
-            declared.get(k).and_then(|j| j.max_acceleration_rad_s2)
-        });
+        let accelerations =
+            std::array::from_fn(|k| declared.get(k).and_then(|j| j.max_acceleration_rad_s2));
         settle_rates(&turned, &mut seconds, accelerations);
         drafts
             .into_iter()
@@ -1880,7 +1891,11 @@ pub fn lower(
             }
         } else {
             // Numeric safety, as `Curve::prepare` holds a line's ends.
-            if !tips.iter().flatten().all(|v| v.is_finite() && v.abs() <= 1e6) {
+            if !tips
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite() && v.abs() <= 1e6)
+            {
                 return refuse("motion endpoints must be finite, within ±1e6 mm".into());
             }
             if tips[0] == tips[1] && swing.path() <= SLACK {
@@ -1896,10 +1911,7 @@ pub fn lower(
                 ));
             }
             if p.tips[1] != tips[0] {
-                return refuse(format!(
-                    "it does not start where move {} ends",
-                    p.motion.id
-                ));
+                return refuse(format!("it does not start where move {} ends", p.motion.id));
             }
             // The rounding of a turn, and of the vectors planned from it.
             let jump = angle_between(p.swing.at(1.), swing.start);
@@ -2078,8 +2090,7 @@ pub fn choose_joints(
                         c.branch == s.branch
                             && (0..2).all(|k| {
                                 let off = c.rotary[k] - rotary[k];
-                                off.abs() <= SLACK
-                                    || endless(k) && (off.abs() - TAU).abs() <= SLACK
+                                off.abs() <= SLACK || endless(k) && (off.abs() - TAU).abs() <= SLACK
                             })
                     };
                     if !choices.iter().any(same) {
@@ -2271,7 +2282,11 @@ pub fn rounding_bound(
         }
     }
     let axis_rad = half * declared.joints.len() as f64;
-    let tip_mm = if law == BlockLaw::Joints { moved } else { slide };
+    let tip_mm = if law == BlockLaw::Joints {
+        moved
+    } else {
+        slide
+    };
     Ok(RoundingBound {
         tip_mm,
         tool_mm: tip_mm + reach_mm * axis_rad,
@@ -2517,9 +2532,7 @@ impl RotaryTrack {
     pub fn joint_travel(&self, travel: [Vec3; 2], below_mm: f64) -> [Vec3; 2] {
         let declared = self.follow.machine.declared();
         let tool = unit(declared.tool_axis);
-        travel.map(|p| {
-            std::array::from_fn(|i| p[i] - declared.gauge_mm[i] + below_mm * tool[i])
-        })
+        travel.map(|p| std::array::from_fn(|i| p[i] - declared.gauge_mm[i] + below_mm * tool[i]))
     }
     /// Numeric safety for a machine position worked out through the joints: a
     /// product and a sum for each of three coordinates in each of at most

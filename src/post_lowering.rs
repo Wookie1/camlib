@@ -206,7 +206,10 @@ impl SourceCursor {
             }
             Ok(event)
         } else {
-            Err("a control source, or a move whose tool axis turns, requires the whole interval".into())
+            Err(
+                "a control source, or a move whose tool axis turns, requires the whole interval"
+                    .into(),
+            )
         }
     }
 }

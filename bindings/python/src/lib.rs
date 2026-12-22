@@ -609,9 +609,8 @@ fn turning_insert_range(
     ranges: &str,
 ) -> PyResult<String> {
     use camlib::turning::range;
-    let invalid = |what: &str, e: serde_json::Error| {
-        PyValueError::new_err(format!("invalid {what}: {e}"))
-    };
+    let invalid =
+        |what: &str, e: serde_json::Error| PyValueError::new_err(format!("invalid {what}: {e}"));
     let setup: camlib::turning::ops::TurnSetup =
         serde_json::from_str(setup).map_err(|e| invalid("turning setup", e))?;
     let stock: camlib::turning::stock::TurnStockSpec =
