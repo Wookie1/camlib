@@ -84,7 +84,7 @@ class Wrapped(unittest.TestCase):
                 + a[2] * (b[0] * d[1] - b[1] * d[0])
             ) / 6
         cut = 12 * section - (4 - math.pi) * 9 * 3
-        # The mesh's flats lie inside the round skin (2262 mm2) by up to its error.
+        # The mesh's flats lie about the round skin (2262 mm2), within its error.
         self.assertAlmostEqual(math.pi * 400 * 18 - volume, cut, delta=2262 * mesh.surface_error_mm / 3)
         self.assertLess(mesh.surface_error_mm, 0.05)
 

@@ -383,7 +383,8 @@ fn scaled_region(r: &PlanarRegion, scale: f64, chord: f64) -> PlanarRegion {
         version: r.version,
         units: r.units.clone(),
         name: r.name.clone(),
-        boundary_error_mm: r.boundary_error_mm + if arcs { chord } else { 0. },
+        // What a chord is off by is drawn out with it.
+        boundary_error_mm: r.boundary_error_mm + if arcs { chord * scale.max(1.) } else { 0. },
         components,
         source: r.source.clone(),
     }

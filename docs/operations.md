@@ -3903,21 +3903,23 @@ whole turn; there is no seam.
   setup's coordinates, the stock in the part's. `after=(slot, ...)` names the
   wrapped works done before, for one target of them all: the pocket whose edge
   is chamfered, say.
-  - A pocket and a trace with parallel walls come from the drawing and the
-    cutter, not from the path. The stated error adds up the chords of the
-    outline, what the shortened plane leaves on slanted walls, the corners
-    between walls and the floor's facets.
-  - A contour (its kerf, leads and tabs), a chamfer, a V-carve and radial walls
-    have no closed form: where the cutter goes depends on places the drawing
-    does not give. Those come from the plan and are first held to the drawing:
-    a plan that cuts into what the drawing keeps, or stays off an edge the
-    cutter fits against, by more than its tolerances is refused with the place
-    and the amount. The mesh is then proven, facet by facet, against every
-    place of the cutter: nothing of it is where a cutter reached by more than
-    three quarters of `error_mm`, and nothing is missing that no cutter came
-    near. The rest of `error_mm`, which the mesh states, is for chords. Of a
-    ridge sharper than the cutter's own point, or a fin thinner than the
-    error, the very crest may be missing.
+  - **The stated error is proven, not measured**: every point farther than
+    `error_mm` from the mesh is on its right side, whatever the work, walls and
+    floors alike. The mesh is shown, facet by facet and over the whole of each,
+    to stay out of the cutter at every place it goes and to miss nothing it
+    leaves; a facet that is not shown is made finer. Why that is a bound is
+    [section 7.7 of the multi-axis plan](multi-axis.md#77-the-target-and-its-error).
+  - Where the cutter goes comes from the drawing for a pocket and for a trace
+    on its lines. A contour (its kerf, leads and tabs), a chamfer, a V-carve, a
+    trace beside its paths and radial walls go to places the drawing does not
+    give. Those come from the plan, which is first held to the drawing: one
+    that cuts into what the drawing keeps, or stays off an edge the cutter fits
+    against, by more than its tolerances is refused with the place and the
+    amount.
+  - Refused: a fin or a notch so sharp that no mesh within the error can be
+    proven to have it, once the budget of cells is spent; the message names the
+    place where it can. A piece the work cuts loose all round falls off, and is
+    not part of the target.
   - A smaller `error_mm` takes more facets, about in inverse proportion.
 - What the plan would run at rapid, or as proven air, through its own cuts is
   fed: a flat end leaves the floor of a level in facets.
