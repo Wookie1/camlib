@@ -461,17 +461,20 @@ class LinuxCNCBevel(unittest.TestCase):
 
         refused(tilted(flipped), "turns B to|planned")
         refused(tilted(wound), "a whole turn away")
-        # The cut's own stop, not the header's.
-        stops = []
+        # The cut's own stop, not the header's: left out, and written as a comment, which stops no torch and is only
+        # seen where the program is read back.
+        for written, says in ((None, "on_beam emitted no blocks"), ("(M5)", "beam")):
+            stops = []
 
-        def burning(line):
-            if line == "M5":
-                stops.append(line)
-                if len(stops) == 2:
-                    return None
-            return line
+            def burning(line, written=written, stops=stops):
+                if line == "M5":
+                    stops.append(line)
+                    if len(stops) == 2:
+                        return written
+                return line
 
-        refused(burning, "beam event was read as nothing")
+            with self.subTest(written=written):
+                refused(burning, says)
 
     def test_a_beam_left_on_while_the_head_turns_is_read_from_the_words(self):
         machine, _, setups = small_programs("repierced")
