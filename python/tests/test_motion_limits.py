@@ -55,14 +55,18 @@ def posted(lathe, name, max_feed_mm_min=10000):
 
 class MachineLimitTest(unittest.TestCase):
     def test_a_feed_per_revolution_is_held_to_the_declared_maximum_feed(self):
-        # A feed per minute typed as a feed per revolution: 250 mm/rev. It
-        # plans (no machine is declared there), and posting refuses it by
-        # the machine's maximum feed, in mm/min, naming the field.
-        lathe = facing(250)
+        # A feed per minute typed as a feed per revolution: 250 mm/rev. The cut to the center is over in a tenth of a
+        # turn, so the bar above the insert's face has not been cut when the holder comes in over it: refused in the
+        # plan, by the feed. The holder is over r 12.024 with the nose on the axis: 7.975 mm into the r 20 bar.
+        with self.assertRaisesRegex(Exception, r"face: the holder would hit .*\(7\.97.* only the feed of 250 mm"):
+            facing(250).plan()
+        # At 5 mm/rev the holder follows the insert (12.8 mm of it cut before the holder comes). It plans (no machine
+        # is declared there), and posting refuses it by the machine's maximum feed, in mm/min, naming the field.
+        lathe = facing(5)
         lathe.plan()
         expected = (
-            r"face: the programmed feed, the feed per revolution 250 mm/rev at 2500 rpm \(the highest along "
-            r"the move\), 625000 mm/min, is above the machine's maximum feed 10000 mm/min "
+            r"face: the programmed feed, the feed per revolution 5 mm/rev at 2500 rpm \(the highest along "
+            r"the move\), 12500 mm/min, is above the machine's maximum feed 10000 mm/min "
             r"\(Machine\.max_feed_mm_min\) \(move \d+, event \d+\)"
         )
         for name in ("fanuc_lathe_post", "centroid_lathe_post"):
