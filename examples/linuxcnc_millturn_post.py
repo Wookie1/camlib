@@ -18,6 +18,9 @@ Program shape:
     G94 / G1 X-24 F200             a cut with C held: millimetres a minute
     G93 / G1 X18.3 C-41.2 F210     C and X together: the block's time, as its reciprocal in minutes
     G33.1 X10 K1 $1                a rigid tap, synchronized to the live spindle, and back
+    M19 R90 Q5 $1                  fine boring: the live spindle stopped at an angle (docs/src/gcode/m-code.adoc, M19:
+                                   R the angle, Q how long to wait for it, $ the spindle), then the bar's shift and way
+                                   out by G0. G76 is a threading cycle here, so there is no cycle for it
     M429                           the spindle is a spindle again
     M2
 
@@ -30,6 +33,9 @@ Premises (declared, not checked on the machine):
 - C words are ends on an endless scale, [AXIS_C] WRAPPED_ROTARY = 0 (interp_find.cc 297-305). Declare
   ``wrapped_rotary``: with 1 the same words mean something else, and this post refuses.
 - The live spindle is ``live_spindle_number`` ([TRAJ] SPINDLES), with an index encoder if it taps.
+- ``live_orient`` needs the live spindle's orientation wired in HAL (M19 waits for spindle.N.is-oriented) and says where
+  the bar's edge points at that angle, which depends on how the bar is set.
+- G43 changes the offsets and moves nothing, so the new tool's X and Z are said in full after it.
 - A G0 with several axes is one coordinated line (emccanon.cc 1038-1062).
 """
 
@@ -90,6 +96,14 @@ class LinuxCNCMillTurnPost(MillTurnPost):
         if live["rpm"] == 0:
             return [f"M5 {spindle}"]
         return [f"{'M3' if live['direction'] == 'cw' else 'M4'} S{round(live['rpm'], 3):g} {spindle}"]
+
+    def on_spindle_orient(self, event):
+        # Q waits for the spindle, so the shift does not begin while it still turns.
+        word = self.oriented(event)
+        if self.machine.live_orient_wait_s is None:
+            raise ValueError("declare live_orient_wait_s: how long M19 waits for the live spindle to stand (its Q)")
+        self.live = dict(self.live, rpm=0.0)
+        return [f"M19 R{word:g} Q{self.machine.live_orient_wait_s:g} ${self.machine.live_spindle_number}"]
 
     def clamp_code(self, on):
         if self.machine.brake_codes is None:
@@ -157,6 +171,10 @@ class LinuxCNCMillTurnDecoder(MillTurnDecoder):
         if spindle == m.live_spindle_number:
             if self.take(codes, "G33.1"):
                 return self.rigid_tap(values)
+            if self.take(codes, "M19"):
+                if values.pop("Q", 0) <= 0:
+                    raise ValueError("M19 without a wait (Q) goes on while the spindle still turns")
+                return self.orient(values.pop("R"))
             on = self.take(codes, "M3", "M4", "M5")
             if on is None:
                 raise ValueError(f"${spindle:g} on a block that is not the live spindle's")
@@ -197,13 +215,15 @@ class LinuxCNCMillTurnDecoder(MillTurnDecoder):
 @dataclass(frozen=True, kw_only=True)
 class LinuxCNCMillTurnMachine(MillTurnMachine):
     """``to_c_axis`` and ``to_turning`` are the configuration's own blocks; ``brake_codes`` its M codes that set and
-    release the spindle's brake, None without one."""
+    release the spindle's brake, None without one. ``live_orient_wait_s``: how long M19 may wait for the live spindle to
+    stand at its angle (fine boring)."""
 
     to_c_axis: tuple
     to_turning: tuple
     live_spindle_number: int
     wrapped_rotary: bool
     brake_codes: tuple | None = None
+    live_orient_wait_s: float | None = None
 
     post = LinuxCNCMillTurnPost
     decoder = LinuxCNCMillTurnDecoder

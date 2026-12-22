@@ -281,6 +281,8 @@ _EXPORTS = {
         (
             "MillTurnJob",
             "MillTurnMachine",
+            "CrashModel",
+            "Turret",
             "LatheAxes",
             "CAxis",
             "RevolvedBody",

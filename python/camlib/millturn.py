@@ -12,6 +12,8 @@ the part (:class:`Mill`)::
     job = MillTurnJob("shaft", stock=..., turning=..., tools=..., live_tools=..., operations=(..., Mill(op, at)), ...)
     plan = job.plan()                       # planned and checked move by move
     program = plan.post(machine)            # written, read back by a decoder of its own and run again
+    program.export("shaft.nc")              # only from a run on the declared machine (CrashModel)
+    run = job.record(revision="1")          # the same run, streamed: Player(run), run.cancel(), run.save(directory)
 
 Posting is in this module and not in ``camlib.postprocessor``: :class:`MillTurnPost` writes a planned program and
 :class:`MillTurnDecoder` reads it back, each with its own arithmetic; ``examples/linuxcnc_millturn_post.py`` and
@@ -21,7 +23,9 @@ Posting is in this module and not in ``camlib.postprocessor``: :class:`MillTurnP
 from dataclasses import asdict, dataclass, field
 import json
 import math
+from pathlib import Path
 import re
+import uuid
 
 from . import turning as _turning
 from ._buffers import native
@@ -146,6 +150,42 @@ class LatheAxes:
             ),
             tool_axis={"radial": (1, 0, 0), "axial": (0, 0, 1)}[station],
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class Turret:
+    """A turret that takes a tool to work by turning about its own axis: the unit ``axis`` and a ``point_mm`` of it, in
+    the machine model's coordinates with every axis at zero, and ``stations_deg``, the angle it stands at with each
+    tool of the job at work (by the tool's id; the sense is the right-hand rule's about ``axis``)."""
+
+    axis: tuple
+    point_mm: tuple
+    stations_deg: dict
+
+    def to_dict(self):
+        return dict(
+            axis=[float(v) for v in self.axis],
+            point_mm=[float(v) for v in self.point_mm],
+            stations_rad={tool: math.radians(v) for tool, v in self.stations_deg.items()},
+        )
+
+
+@dataclass(frozen=True)
+class CrashModel:
+    """The machine every move of a mill-turn program is checked on (docs/mill-turn.md, "The declared machine").
+
+    ``model`` is a ``camlib.machine.MachineModel`` of a lathe with ``kinematics=axes.kinematics("radial")``, so C turns
+    the work, the chuck and its jaws. Its ``tools`` calibrate every tool of the job, turning and live: camlib puts each
+    one on the ``turret`` itself, in its own shape. ``turret=None``: the tools stand side by side on the cross slide."""
+
+    model: object
+    turret: Turret | None = None
+
+    def to_dict(self):
+        out = dict(model=_json(self.model.to_dict()))
+        if self.turret is not None:
+            out["turret"] = self.turret.to_dict()
+        return out
 
 
 @dataclass(frozen=True)
@@ -343,7 +383,12 @@ class MillTurnJob:
 
     ``stock``, ``turning`` (``TurningSetup``) and ``tools`` (``TurnToolSetting``) are a lathe setup's; ``live_tools``
     (:class:`LiveTool`) the driven ones; ``operations`` every operation in the order it is run, turning and milling
-    mixed as the part needs. ``initial_position_mm`` is (radius, z), where every tool is parked for its change.
+    mixed as the part needs. ``initial_position_mm`` is (radius, z), where the program starts and ends.
+    ``tool_change_position_mm``, (radius, z) as well, is where every tool is parked for its change, for an index of C
+    and for the change between turning and milling: a place the whole turret is clear at. None: the start position.
+
+    ``crash_model`` (:class:`CrashModel`) is the lathe itself, with its turret: every move, index and change is then
+    checked against it, as planned and again as posted.
 
     ``cell_size_mm`` is the cell of the stock milling works on. ``tolerance_mm``: how far a block of C and X may stray
     from the line it is part of, and what posted positions are compared to. ``part``: the finished part as a
@@ -365,6 +410,8 @@ class MillTurnJob:
     part: object = None
     gouge_tolerance_mm: float | None = None
     max_gouge_tests: int = 1_000_000
+    tool_change_position_mm: tuple | None = None
+    crash_model: CrashModel | None = None
 
     def to_dict(self):
         operations = []
@@ -403,6 +450,10 @@ class MillTurnJob:
                 gouge_tolerance_mm=float(self.gouge_tolerance_mm),
                 max_tests=self.max_gouge_tests,
             )
+        if self.tool_change_position_mm is not None:
+            out["tool_change_position_mm"] = [float(v) for v in self.tool_change_position_mm]
+        if self.crash_model is not None:
+            out["crash_model"] = self.crash_model.to_dict()
         return out
 
     def _text(self):
@@ -415,6 +466,35 @@ class MillTurnJob:
     def replay(self, events, *, cancel=None):
         """Run a program's events through every check from the start, as :meth:`plan` does its own."""
         return MillTurnPlan(self, native.MillTurnRun.replay(self._text(), json.dumps(events, allow_nan=False), cancel))
+
+    def simulation_options(self, *, revision="1", run_id=None):
+        """The arguments of a ``camlib.simulation.Simulation`` (or a ``RecordedRun``) that plans this job and streams
+        it: one tri-dexel run in the part's coordinates, whose stock is the bar from the first move on."""
+        manifest = json.loads(native.MillTurnRun.manifest(self._text(), run_id or uuid.uuid4().hex, revision))
+        return dict(
+            stock=manifest["stock"],
+            tools=manifest["tools"],
+            revision=revision,
+            run_id=manifest["run"]["id"],
+            initial_position_mm=manifest["initial_position_mm"],
+            sweep=manifest["sweep"],
+            rapid_retracts=False,
+            indexed=manifest["indexed"],
+        )
+
+    def record(self, *, revision="1", run_id=None, **options):
+        """Plan the job in a process of its own and keep what it streams: a ``camlib.playback.RecordedRun``, played back
+        with ``Player`` while it is still planned, cancelled at once with ``cancel()``, saved with ``save()`` and opened
+        again with ``RecordedRun.open``. ``options`` are the run's own (``directory``, ``keep``, ...).
+
+        A move is shown in the part's coordinates with the rays of the stock it took; C turns the tool round the part.
+        Moves are numbered on their own, since a turn of more than a quarter is shown in pieces. Rapids are timed by
+        the slower of X and Z. The program is :meth:`plan`'s, which plans the same moves."""
+        from .playback import RecordedRun
+
+        x, _, z = self.axes.rapid_mm_min
+        options.setdefault("rapid_mm_min", float(min(x, z)))
+        return RecordedRun(**self.simulation_options(revision=revision, run_id=run_id), **options)
 
 
 class MillTurnPlan:
@@ -469,6 +549,9 @@ class MillTurnMachine:
     x_diameter: bool = True
     # Arcs whose centre and end no words of this many decimals hold together are written as lines within tolerance_mm.
     lower_arcs: bool = False
+    # Fine boring with a live tool: the angle word that stops its spindle, and where the bar's edge points then, in
+    # degrees in the operation's own plane (on the diameter 90 is along the spindle). A premise of how the bar is set.
+    live_orient: tuple | None = None
 
     post = None
     decoder = None
@@ -482,6 +565,10 @@ class MillTurnMachine:
             raise ValueError("tolerance_mm must be above 0, at most 0.1")
         if not (1 <= self.decimals <= 6 and 1 <= self.angle_decimals <= 6):
             raise ValueError("decimals and angle_decimals are 1 to 6")
+        if self.live_orient is not None:
+            word, edge = self.live_orient
+            if not (0 <= word < 360 and abs(edge) <= 360 and round(word, 2) == word):
+                raise ValueError("live_orient is (angle word 0 to 360 with two decimals at most, edge direction)")
 
     @property
     def unit(self):
@@ -621,7 +708,10 @@ class MillTurnPost:
             handler = getattr(self, "on_" + name, None)
             if handler is None:
                 raise ValueError(f"this post writes no {name} event")
-            return handler(inner)
+            blocks = handler(inner)
+            return blocks + self.place(inner["position_after_mm"]) if name == "tool_change" else blocks
+        if kind == "travel":
+            return self.turning_move(event["motion"])
         if kind == "block":
             return self.block(event["block"])
         return getattr(self, "on_" + kind)(event)
@@ -637,6 +727,28 @@ class MillTurnPost:
 
     def on_tool_change(self, event):
         raise NotImplementedError
+
+    def place(self, position):
+        """The first move after a tool change: the new tool's offsets are its own, so its tip is not where the last
+        words put the one before, and every axis is said again."""
+        for address in "XZ" if self.machine.axes.y_travel_mm is None else "XYZ":
+            self.words.pop(address, None)
+        return ["G0 " + " ".join(self.axis_words(position))]
+
+    def oriented(self, event):
+        """The angle word that stops the live spindle with the bar's edge where the operation has it."""
+        if self.machine.live_orient is None:
+            raise ValueError(
+                "fine boring stops the live spindle at an angle: declare live_orient, the angle word and where the "
+                "bar's edge points then"
+            )
+        word, edge = self.machine.live_orient
+        if _degrees_apart(edge, event["edge_angle_deg"]) > 1e-6:
+            raise ValueError(
+                f"the operation's edge_angle_deg {event['edge_angle_deg']} is not where this machine's live_orient "
+                f"points the edge ({edge})"
+            )
+        return word
 
     def on_spindle(self, event):
         self.rpm = event["rpm"]
@@ -809,7 +921,7 @@ class MillTurnPost:
             return self.cylindrical_block(block)
         curve, (c0, c1) = block["curve"], block["c_rad"]
         end = curve["end"]
-        if block["feed_mm_min"] is None and block["kind"] == "rapid":
+        if block["feed_mm_min"] is None and block["kind"] in ("rapid", "shift"):
             words = self.axis_words(end, c1)
             return ["G0 " + " ".join(words)] if words else []
         if abs(c1 - c0) <= 1e-9:
@@ -851,6 +963,10 @@ class MillTurnPost:
         return block["feed_mm_min"] / self.live["rpm"]
 
 
+def _degrees_apart(a, b):
+    return abs((a - b + 180) % 360 - 180)
+
+
 _WORD = re.compile(r"([A-Z$])([-+]?(?:\d+\.?\d*|\.\d+))")
 
 
@@ -888,6 +1004,8 @@ class MillTurnDecoder:
         self.compensation = "off"
         self.ended = False
         self.x_radius = False
+        # The axes whose place a tool change has made unknown, until a word says it.
+        self.unplaced = set()
 
     @staticmethod
     def split(line):
@@ -918,6 +1036,8 @@ class MillTurnDecoder:
             actions = self.common(codes, values, line)
         if codes or values:
             raise ValueError(f"words without a meaning here: {' '.join([*codes, *values])} in {line!r}")
+        if any(a["do"] == "tool" for a in actions):
+            self.unplaced = set("XZ" if self.machine.axes.y_travel_mm is None else "XYZ")
         return actions
 
     def control(self, codes, values):
@@ -1008,6 +1128,7 @@ class MillTurnDecoder:
             if address in values:
                 scale = 0.5 if i == 0 and self.machine.x_diameter and not self.x_radius else 1.0
                 end[i] = values.pop(address) * self.machine.unit * scale
+                self.unplaced.discard(address)
         c = self.c
         if "C" in values:
             if not self.c_axis:
@@ -1017,13 +1138,17 @@ class MillTurnDecoder:
 
     def move(self, motion, values, line):
         start, c0 = tuple(self.at), self.c
+        # A new tool's first move may start anywhere its offsets put it; the change position is safe all round.
+        placing = bool(self.unplaced)
         end, c1 = self.targets(values)
+        if self.unplaced:
+            raise ValueError(f"the new tool's {', '.join(sorted(self.unplaced))} is not said before it moves: {line!r}")
         out = dict(do="move", start=start, end=tuple(end), c=(c0, c1), interpolation=dict(self.interpolation))
         if c1 is not None and c0 is None and any(a != b for a, b in zip(start, end)):
             raise ValueError(f"C is not positioned yet, and the block moves another axis with it: {line!r}")
         moved = sum(a != b for a, b in zip(start, end)) + (c1 != c0)
         if motion == "G0":
-            if self.rapid_one_axis and moved > 1:
+            if self.rapid_one_axis and moved > 1 and not placing:
                 raise ValueError(f"G0 runs each axis at its own rate, and this one moves {moved}: {line!r}")
             out.update(role="rapid", curve=dict(kind="line", start=start, end=tuple(end)))
         elif motion == self.thread_code:
@@ -1082,6 +1207,15 @@ class MillTurnDecoder:
             return dict(seconds=self.feed_with_c(move, line))
         return dict(mm_min=self.feed, seconds=self.path_length(move) / self.feed * 60)
 
+    def orient(self, word):
+        """The live spindle stopped at an angle word: where the bar's edge points then, as the machine declares."""
+        if self.live is None or not self.live["rpm"]:
+            raise ValueError("the live spindle is oriented before it has run")
+        if self.machine.live_orient is None or word != self.machine.live_orient[0]:
+            raise ValueError(f"the live spindle is stopped at {word}, and the machine does not say where its edge is")
+        self.live = dict(self.live, rpm=0.0)
+        return [dict(do="orient", edge_deg=self.machine.live_orient[1])]
+
     def feed_with_c(self, move, line):
         raise ValueError(f"C moves at a feed per minute, which this decoder gives no time to: {line!r}")
 
@@ -1089,12 +1223,34 @@ class MillTurnDecoder:
 @dataclass(frozen=True)
 class PostedMillTurn:
     """A posted program: its text, what the decoder read (as events), the run of those events and the furthest any
-    posted end of a move was from its plan."""
+    posted end of a move was from its plan. ``machine_checked``: whether that run was made on a declared machine
+    (``MillTurnJob.crash_model``)."""
 
     text: str
     events: list
     run: MillTurnPlan
     furthest_mm: float = field(default=0.0)
+
+    @property
+    def machine_checked(self):
+        return self.run.job.crash_model is not None
+
+    def export(self, path, *, accept=()):
+        """Write the program to a file that does not exist yet. Without a declared machine nothing has shown the
+        turret's other tools, the jaws or the tailstock clear, so the file is refused unless ``accept`` names
+        ``"unchecked_machine"``, as every other export does."""
+        accept = {accept} if isinstance(accept, str) else set(accept)
+        if unknown := accept - {"unchecked_machine"}:
+            raise ValueError(f"nothing here to accept: {', '.join(sorted(unknown))}")
+        if not self.machine_checked and "unchecked_machine" not in accept:
+            raise ValueError(
+                "no machine model: the turret with its other tools, the jaws and the tailstock were not checked. Give "
+                'MillTurnJob(crash_model=CrashModel(...)), or export with accept={"unchecked_machine"}'
+            )
+        path = Path(path)
+        with path.open("x", encoding="ascii", newline="\n") as file:
+            file.write(self.text)
+        return path
 
 
 def _angle_apart(a, b):
@@ -1134,6 +1290,10 @@ class _Match:
             return self.turning(event["event"]["motion"], actions)
         if kind == "block":
             return self.block(event["block"], actions)
+        if kind == "travel":
+            return [
+                dict(kind="travel", motion=made["event"]["motion"]) for made in self.turning(event["motion"], actions)
+            ]
         inner = event["event"] if kind == "program" else event
         return self.state(event, inner, actions)
 
@@ -1165,13 +1325,21 @@ class _Match:
         elif kind == "dwell":
             ok = same(one("dwell")["seconds"], inner["seconds"])
         elif kind == "tool_change":
-            a = one("tool")
+            if [a["do"] for a in actions] != ["tool", "move"] or actions[1]["role"] != "rapid":
+                raise ValueError(
+                    "a tool change is the new tool and then where it goes, by rapid: the program says "
+                    f"{[a['do'] for a in actions]}"
+                )
+            a, placed = actions
             ok = (a["number"], a["offset"]) == (inner["number"], inner["length_register"])
+            self.near(placed["end"], inner["position_after_mm"], "the tool change", self.machine.tolerance_mm)
             # The tool stands where the words before parked it, to their rounding.
             event = dict(event, event=dict(inner, position_after_mm=list(self.at)))
         elif kind == "spindle":
             a = one("spindle")
             ok = same(a["rpm"], inner["rpm"]) and (a["rpm"] == 0 or a["direction"] == inner["direction"])
+        elif kind == "spindle_orient":
+            ok = _degrees_apart(one("orient")["edge_deg"], inner["edge_angle_deg"]) <= 1e-6
         elif kind == "surface_speed":
             a = one("css")
             ok = (
@@ -1320,7 +1488,7 @@ class _Match:
                     raise ValueError(
                         f"{what}: C ends at {math.degrees(c[1]):.4f}°, not {math.degrees(block['c_rad'][1]):.4f}°"
                     )
-            role = "rapid" if block["feed_mm_min"] is None and block["kind"] == "rapid" else "feed"
+            role = "rapid" if block["feed_mm_min"] is None and block["kind"] in ("rapid", "shift") else "feed"
             if block["kind"] == "tap":
                 role = "tap"
             if move["role"] != role:

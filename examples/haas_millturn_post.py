@@ -16,6 +16,9 @@ Program shape:
     G17 / G112 ... G113 / G18                the face in X (a radius) and Y (p. 223-224, 367)
     G107 Y0. C0. Q40. ... G107               the diameter in Y and Z, mapped on a cylinder of diameter Q (p. 365-366)
     S500 / G99 / G195 X10. F1. / G80         a radial rigid tap (p. 380-381); axial G95 (p. 362) and G186 (p. 379)
+    M219 P90. / G0 Z-10.5 / G0 X40.          fine boring: the live spindle stopped at an angle (p. 235), the bar shifted
+                                             off the wall and out. No cycle of the lathe shifts a bar (p. 298-303; its
+                                             G76 is a threading cycle), so it is written as its moves
     M15 / M135 / M155                        brake off, live tool off, C axis off
     M30 / %
 
@@ -33,6 +36,10 @@ Premises (declared, not checked on the machine):
 - C words are ends on an endless scale. Every index is made at the start position, clear of the work all round.
 - G112 begins at C0 with the tool on the centre line, as both examples of the manual do.
 - G0 runs each axis at its own rate, so rapids move one axis; inside G112 and G107 moves across are fed.
+- ``live_orient``: M219 is an option of the live tool drive. "M219 P270." is Haas's own example, and R holds two
+  decimals (www.haascnc.com, service, codes, lathe M219; the manual's p. 235 names it). Where the bar's edge points at
+  that angle depends on how the bar is set in its holder.
+- After T0505 the new tool's X and Z are said in full: its offset puts its tip somewhere else than the last tool's.
 - A repeated G195 stroke in one hole is not said to enter the thread already cut: peck tapping is refused.
 """
 
@@ -117,6 +124,12 @@ class HaasMillTurnPost(MillTurnPost):
             # "It is not necessary to start the spindle in the correct direction; the control does this" (p. 380).
             return [f"S{round(live['rpm']):d}"]
         return [f"P{round(live['rpm']):d} {'M133' if live['direction'] == 'cw' else 'M134'}"]
+
+    def on_spindle_orient(self, event):
+        word = self.oriented(event)
+        self.live = dict(self.live, rpm=0.0)
+        # P whole degrees, R to two decimals.
+        return [f"M219 P{word:.0f}." if word == int(word) else f"M219 R{word:.2f}"]
 
     def clamp_code(self, on):
         return _BRAKE[0 if on else 1]
@@ -247,6 +260,13 @@ class HaasMillTurnDecoder(MillTurnDecoder):
             rpm = 0.0 if live == "M135" else values.pop("P")
             self.live = dict(rpm=rpm, direction={"M133": "cw", "M134": "ccw", "M135": None}[live])
             return [dict(do="live", **self.live)]
+        if self.take(codes, "M219"):
+            if len(values) != 1 or not set(values) <= {"P", "R"}:
+                raise ValueError("M219 takes its angle as P or R")
+            address, angle = values.popitem()
+            if address == "P" and angle != int(angle):
+                raise ValueError("M219 P is whole degrees")
+            return self.orient(angle)
         brake = self.take(codes, *_BRAKE)
         if brake:
             return [dict(do="clamp", on=brake == _BRAKE[0])]

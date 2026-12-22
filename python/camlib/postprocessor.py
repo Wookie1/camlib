@@ -34,6 +34,7 @@ from .motion import (
     Cycle,
     CutterCompensation,
     SpindleOrient,
+    RotaryClamp,
     Beam,
     BeamMark,
     BeamStart,
@@ -1623,6 +1624,7 @@ def _typed(data):
         'surface_speed': SurfaceSpeed,
         'feed_per_rev': FeedPerRev,
         'probe': Probe,
+        'rotary_clamp': RotaryClamp,
     }[kind](**value)
 
 
