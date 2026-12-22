@@ -849,7 +849,10 @@ fn a_wall_that_fans_out_from_a_point_is_cut_about_the_tip() {
     let leads: Vec<&Motion> = moves.iter().filter(|m| m.kind == MoveKind::Lead).collect();
     assert!(leads.len() >= 6);
     let onto = leads[0].curve.start();
-    assert!((onto[1] + 6.).abs() < 1e-6 && onto[0].abs() > 1.5, "{onto:?}");
+    assert!(
+        (onto[1] + 6.).abs() < 1e-6 && onto[0].abs() > 1.5,
+        "{onto:?}"
+    );
 }
 
 #[test]
@@ -1255,7 +1258,11 @@ fn a_runs_checks_allow_the_certified_cut_on_the_wall() {
     part.extend(cuboid([-4., -11.5, -3.], [-2., -9., -1.5]));
     let (moves, report) = part_report(&checked_run(part));
     assert_eq!(report.status, Status::Clear, "{report:?}");
-    assert_eq!((report.moves.gouges, report.moves.unproven), (0, 0), "{report:?}");
+    assert_eq!(
+        (report.moves.gouges, report.moves.unproven),
+        (0, 0),
+        "{report:?}"
+    );
     // The deviation is the plan's own, more than the gouge tolerance and
     // within the operation's; the report says what was allowed and to how many
     // moves.
@@ -1268,10 +1275,16 @@ fn a_runs_checks_allow_the_certified_cut_on_the_wall() {
     // chords and as much for the turns between them, the certificate's
     // resolution a fiftieth.
     let most = OVERCUT + 0.08 / 8. + 0.08 / 50.;
-    assert!((OVERCUT * 0.99..most).contains(&allowed.certified_mm), "{allowed:?}");
+    assert!(
+        (OVERCUT * 0.99..most).contains(&allowed.certified_mm),
+        "{allowed:?}"
+    );
     let cuts = moves.iter().filter(|m| m.kind.cuts()).count() as u64;
     assert!((1..=cuts).contains(&allowed.moves), "{allowed:?}");
-    assert!(report.detail.contains("operation s is certified"), "{report:?}");
+    assert!(
+        report.detail.contains("operation s is certified"),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -1294,7 +1307,10 @@ fn a_gouge_as_deep_anywhere_else_is_still_one() {
         .filter_map(|f| Some((f.depth_mm?, f.point_mm?)))
         .collect();
     let deepest = gouges.iter().fold(0f64, |m, g| m.max(g.0));
-    assert!((OVERCUT - 0.004..OVERCUT + 1e-3).contains(&deepest), "{deepest}");
+    assert!(
+        (OVERCUT - 0.004..OVERCUT + 1e-3).contains(&deepest),
+        "{deepest}"
+    );
     for (_, at) in gouges {
         assert!(at[1] < -8.9 && at[2] > -0.1, "{at:?}");
     }

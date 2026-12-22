@@ -738,7 +738,7 @@ impl SwarfPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
-        spec.grid();
+        spec.grid()?;
         let tool = assembly.prepare()?;
         check(&op, assembly, spec, initial, first_id)?;
         let body = Body::of(tool.cutter(), op.allowance_mm)?;

@@ -640,7 +640,10 @@ fn the_tilt_away_is_the_least_within_a_tenth_of_a_degree() {
             assert!((least - about).abs() < 1., "{least}");
             // Never less than what clears, and within the stated error.
             assert!(found > least - 1e-4, "{faces:?}: {found} under {least}");
-            assert!(found < least + TILT_ERROR_DEG, "{faces:?}: {found} against {least}");
+            assert!(
+                found < least + TILT_ERROR_DEG,
+                "{faces:?}: {found} against {least}"
+            );
             checked += 1;
         }
     }

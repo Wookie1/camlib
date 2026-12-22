@@ -686,9 +686,15 @@ mod tests {
         };
         let plain = stock.compare_solid(&part, 0., 0.1, &never).unwrap();
         assert_eq!(plain.gouge.assessment, SolidAssessment::DefiniteExcess);
-        assert_eq!(assessed(&wall(0, 1., 0.3)), SolidAssessment::WithinTolerance);
+        assert_eq!(
+            assessed(&wall(0, 1., 0.3)),
+            SolidAssessment::WithinTolerance
+        );
         // Certified for less than was cut and tolerated: 0.3 - 0.1 = 0.2.
-        assert_ne!(assessed(&wall(0, 1., 0.15)), SolidAssessment::WithinTolerance);
+        assert_ne!(
+            assessed(&wall(0, 1., 0.15)),
+            SolidAssessment::WithinTolerance
+        );
         // Certified for another wall: the same cut is a gouge here.
         assert_eq!(assessed(&wall(1, 0., 0.3)), SolidAssessment::DefiniteExcess);
         // Material left is held to the part all the same.
