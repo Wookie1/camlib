@@ -164,13 +164,16 @@ Key settings:
   plunge or ramp feed (plunge_mm_min, or the entry's own feed) below 2286
   mm/min`. The posted words can make a move faster than planned: a feed
   rounded up, a line's rounded end, an arc's rounded end and centre. Where
-  the plan keeps `max_feed_mm_min` and every axis's limit and the words alone
-  would not, that move is written at the most its words allow, on the next
+  the plan keeps `max_feed_mm_min`, every axis's limit and
+  `max_normal_accel_mm_s2` (an arc's rounded words can make it tighter) and the
+  words alone would not, that move is written at the most its words allow, on the next
   lower step of `F`; every other move is written as planned. (5000 mm/min in
   inches at 4 decimals is `F196.8504`, 5000.0002 mm/min; at a limit of 5000 it
   is written `F196.8503`.) A post that writes its own feed instead is still
   refused, saying that it is the written words and that writing more decimals
-  is the other fix. Canned cycles and taps are not slowed.
+  is the other fix. A move under compensation by an amount the control applies
+  itself is held by the path the control runs. Canned cycles and taps are not
+  slowed.
 - **Dynamics**: `max_normal_accel_mm_s2` and `max_axis_feed_mm_min` report curve
   feeds the machine cannot reach. `motion_policy=MotionPolicy(
   tangential_accel_mm_s2, rapid_feed_mm_min, junction_mode="exact_stop" or

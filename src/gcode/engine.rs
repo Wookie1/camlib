@@ -411,8 +411,10 @@ impl Engine {
             }
         }
         (self.post, self.decoder) = before;
-        let written = self.format(&slowed, originals, renumber, cancel)?;
-        check(&mut self.session, &written).map_err(|_| refusal)
+        let again = self
+            .format(&slowed, originals, renumber, cancel)
+            .and_then(|written| check(&mut self.session, &written));
+        again.map_err(|e| if cancel.is_cancelled() { e } else { refusal })
     }
 
     /// `PostEngine.consume` (direct mode): at most 64 events, one chunk.
