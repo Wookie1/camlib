@@ -1775,7 +1775,7 @@ class RotaryPostEngine(PostEngine):
 
     def _enter(self, row, start):
         """Start the setup's mode with the active tool and come to ``start`` (setup coordinates)."""
-        d, post = self.decoder, self.post
+        d = self.decoder
         if d.active is None or d.tip is None:
             raise ValueError('NC motion with unknown attribution/tool/length/offset')
         zero_first = self.mode == 'tool_centre_point' and self.rw.tool_centre_at_zero and any(self._goal)
@@ -2203,7 +2203,7 @@ class RotaryPostEngine(PostEngine):
 
     def _fixed(self, motion):
         """A move with the tool along the setup's Z."""
-        d, post, m = self.decoder, self.post, self.machine
+        post, m = self.post, self.machine
         c = motion.curve
         covered = getattr(post, '_covered', 0)
         if not covered:

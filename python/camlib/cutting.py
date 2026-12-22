@@ -197,6 +197,10 @@ def engagement_feed_bands(*, reference_feed_mm_min, reference_angle_deg, max_fee
     peripheral contact angle it applies to, and the maximum allowed feed. The
     helper applies the radial chip-thinning formula (``feed * sin(min(angle, 90°))``)
     assuming engagement starts from the side of the cutter (±90° from travel).
+    That is the thickest chip of a side cut, fz * sin(angle) up to a quarter turn
+    and fz beyond it (Sandvik Coromant, "radial chip thinning": for a radial
+    engagement ae under half the diameter D it is fz * 2 * sqrt(ae/D - (ae/D)^2),
+    the same with cos(angle) = 1 - 2 ae/D).
 
     Because ``schedule_engagement`` bounds total leading angular extent rather
     than contact orientation, a narrow contact centered on the forward edge
