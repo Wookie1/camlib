@@ -192,7 +192,7 @@ impl MillTurnJob {
         if !(0. ..=1.).contains(&fraction) {
             return Err("partial move fraction must be in [0, 1]".into());
         }
-        if fraction == 1. {
+        if fraction == 1. || changes.is_empty() {
             return Ok(changes.to_vec());
         }
         let tool = self

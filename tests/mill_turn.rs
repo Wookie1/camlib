@@ -1573,6 +1573,47 @@ fn a_streamed_run_is_cancelled_at_once() {
     assert_eq!((moves, producer.completed()), (5, 5));
 }
 
+/// A round bar is as high at every angle, and a plan on it is told so: at 45
+/// degrees the corners of the cells that hold its surface stand out of its
+/// radius of 20, which no box and no clearance of the caller's has to make
+/// room for.
+#[test]
+fn a_bar_is_as_high_at_every_angle_of_c() {
+    let whole = TurnStock::new(bar(-40., 0., 20., 0.5))
+        .unwrap()
+        .to_dexel(0.25, 2_000_000, 20_000_000, &never)
+        .unwrap()
+        .volume()
+        .remaining_upper_mm3;
+    for degrees in [0f64, 10., 45., 77., 90., 200.] {
+        // The clearance is 0.05 above the bar.
+        let mut j = down_to(19., -10., degrees.to_radians());
+        j.cell_size_mm = 0.25;
+        if let MillTurnOperation::Mill { operation, .. } = &mut j.operations[0]
+            && let Operation::SuppliedToolpath(op) = &mut **operation
+        {
+            op.clearance_z_mm = 20.05;
+            let points = [
+                [0., -10., 20.05],
+                [0., -10., 19.],
+                [0., -8., 19.],
+                [0., -8., 20.05],
+            ];
+            for (m, w) in op.motions.iter_mut().zip(points.windows(2)) {
+                m.curve = line(w[0], w[1]);
+            }
+        }
+        let run = plan(&j, &never).unwrap_or_else(|e| panic!("at {degrees}: {e}"));
+        // The slot, 6 wide and 2 long between its round ends, is 1 deep on
+        // the centre line and y^2 / 40 less beside it. Its middle takes
+        // 2 (6 - 2 x 3^3 / 120) = 11.1, its ends together a disc's
+        // 9 pi - (81 pi / 4) / 40 = 26.7: 37.8, to the width of the cells
+        // along its floor (40 square) and its walls.
+        let taken = whole - run.stock.unwrap().volume().remaining_upper_mm3;
+        assert!((18. ..58.).contains(&taken), "{taken} at {degrees}");
+    }
+}
+
 // Fine boring.
 
 /// A boring bar as the engine models it: the bore's diameter over 1 mm on a

@@ -729,6 +729,61 @@ fn the_assembly_must_clear_the_stock_at_any_axis() {
     assert!(!d.changes().is_empty());
 }
 
+/// A bar thinner than its cutter follows it down the bore the same move cuts,
+/// along any axis, though the rays are far too coarse to show it clear beside
+/// the wall: 4 across with a 3 mm neck in cells of 0.5 leaves half a millimetre
+/// each side. What the bore does not make room for is refused.
+#[test]
+fn a_neck_follows_its_cutter_down_the_bore_it_cuts() {
+    let t = tool(CutterShape::Flat, 4., 3., Some(3.));
+    let options = SweepOptions::default();
+    let upright = WorkFrame {
+        origin_mm: [10., 10., 0.],
+        ..WorkFrame::identity()
+    };
+    let leaning = frame([10., 10., 10.], [0.4, 0., 1.]);
+    let try_it = |f: &WorkFrame, from: Vec3, to: Vec3| {
+        let mut stock = block([0.; 3], [20., 20., 10.], 0.5);
+        let mut m = cut(line(from, to), AxisLaw::Fixed);
+        m.kind = MoveKind::Plunge;
+        let d = stock.preview_sweep_pose(&t, &m, &pose(&m, f), 1., options, &|| false)?;
+        stock.apply_delta(&d)?;
+        Ok::<_, String>(stock.volume())
+    };
+    // Upright, 8 deep: pi 2^2 8. Leaning, 6 along the tool from where its
+    // axis meets the top: a cylinder cut off aslant has the volume of its
+    // mean length, pi 2^2 6. (The shank, as wide as the cutter, begins 13
+    // above the tip, 5 and more than 6 above the block.)
+    for (f, from, to, deep) in [
+        (&upright, [0., 0., 12.], [0., 0., 2.], 8.),
+        (&leaning, [0., 0., 3.], [0., 0., -6.], 6.),
+    ] {
+        let v = try_it(f, from, to).unwrap();
+        let exact = PI * 4. * deep;
+        assert!(
+            v.removed_lower_mm3 <= exact && exact <= v.removed_upper_mm3,
+            "{exact} not in {v:?}"
+        );
+        assert!(v.removed_lower_mm3 > 0.35 * exact, "{v:?}");
+        // The posted line may be off the axis by less than the room there is.
+        try_it(f, from, [to[0] + 0.3, to[1], to[2]]).unwrap();
+    }
+    for (what, f, from, to) in [
+        // The neck stands in the block as the move begins: from 3 above the
+        // tip, z 9, up, and the block is 10 high.
+        ("start", &upright, [0., 0., 6.], [0., 0., 2.]),
+        // 14 deep, 4 below the block: the shank, 13 above the tip, goes in
+        // at z 9 and is as wide as the bore.
+        ("shank", &upright, [0., 0., 12.], [0., 0., -4.]),
+        // 0.6 aside: the neck, 1.5 in radius, would be 0.1 into the wall.
+        ("aside", &upright, [0., 0., 12.], [0.6, 0., 2.]),
+        ("aside", &leaning, [0., 0., 3.], [0.6, 0., -6.]),
+    ] {
+        let error = try_it(f, from, to).unwrap_err();
+        assert!(error.contains("neck, shank or holder"), "{what}: {error}");
+    }
+}
+
 /// Off +Z a setup's own passes prove what they do along it: a shank of the
 /// slot's own width may follow into a slot cut before, an air move may run
 /// on its floor, and neither may leave it.

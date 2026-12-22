@@ -1915,6 +1915,7 @@ impl DexelStock {
             // body, shank and holder clear.
             if (indexable.is_none() || setup.is_none())
                 && !self.bodies_clear(&still, pose, fraction, options, &mut budget, cancel)?
+                && !self.follows_its_cut(tool, pose, fraction, options, &mut budget, cancel)?
             {
                 self.clear_in_passes(
                     tool,
@@ -2062,6 +2063,47 @@ impl DexelStock {
             stats.max_path_error_mm = stats.max_path_error_mm.max(error);
         }
         Ok(contact)
+    }
+
+    /// Whether a straight feed down the tool's own axis, whichever way that
+    /// points, takes its neck only into the bore it cuts itself
+    /// (`Profile::following`), and the rays show the rest clear.
+    fn follows_its_cut(
+        &self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        fraction: f64,
+        options: SweepOptions,
+        budget: &mut Budget,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        /// The start alone, as a piece of the move: this share of it, over
+        /// which a part clear of the stock was clear at the start.
+        const START: f64 = 1e-6;
+        if !pose.fixed_axis() || matches!(tool.cutter().definition().shape, CutterShape::Beam) {
+            return Ok(false);
+        }
+        let whole = pose.piece(0., fraction)?;
+        // A curve is not a feed down an axis.
+        if whole.tip_error_mm > options.tolerance_mm {
+            return Ok(false);
+        }
+        let run = along(whole.end.tip, whole.start.tip, -1.);
+        let down = dot(run, whole.axis);
+        if down >= 0. {
+            return Ok(false);
+        }
+        let off = along(run, whole.axis, -down);
+        let aside = dot(off, off).sqrt() + 4. * options.tolerance_mm;
+        let Some([at_start, beside]) = Profile::new(tool)?.following(aside) else {
+            return Ok(false);
+        };
+        let (at_start, beside) = (assembly_bodies(&at_start), assembly_bodies(&beside));
+        let start = START * fraction;
+        Ok(
+            self.bodies_clear(&at_start, pose, start, options, budget, cancel)?
+                && self.bodies_clear(&beside, pose, fraction, options, budget, cancel)?,
+        )
     }
 
     /// Where the rays leave the neck, shank and holder unproven: a tool

@@ -1533,6 +1533,7 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             }
         } else if !on_axis {
             let stretches = self.stretches(b, station)?;
+            let ceiling = self.ceiling(&self.live_tools[k], &lines);
             let tool = &self.live_tools[k].tool;
             if let (Some(surface), Some(part)) = (&self.surface, &self.job.part) {
                 for s in &stretches {
@@ -1567,6 +1568,18 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 .ok_or("internal error: no milling stock")?;
             for s in stretches {
                 let sweep = self.job.sweep;
+                // Wholly inside what this tool has just cut along the same
+                // line, such as a feed back out of its bore: nothing is left
+                // there to take or to touch.
+                if s.motion.axis.is_fixed()
+                    && self
+                        .bored
+                        .clear(tool, &s.motion, ceiling, sweep.tolerance_mm, |_| Ok(false))?
+                {
+                    self.bored.record(&s.motion);
+                    told.push((s.shown, vec![]));
+                    continue;
+                }
                 let delta = if s.plain {
                     stock.preview_sweep(tool, &s.motion, 1., sweep, self.cancel)?
                 } else {
