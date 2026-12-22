@@ -423,10 +423,16 @@ impl Session {
             return Err("a move in machine coordinates needs finite positions".into());
         }
         if (0..2).any(|k| k >= self.prepared.rig.turns.len() && rotary[k] != 0.) {
-            return Err("the program turns a rotary joint the crash model's kinematics do not declare".into());
+            return Err(
+                "the program turns a rotary joint the crash model's kinematics do not declare"
+                    .into(),
+            );
         }
         if c.spinning && rotary != held {
-            return Err("the program positions a rotary joint during turning, while the spindle turns it".into());
+            return Err(
+                "the program positions a rotary joint during turning, while the spindle turns it"
+                    .into(),
+            );
         }
         let independent = to.independent || m.rapid_mode == RapidMode::AxisIndependent;
         self.carried_joints(linear, rotary, independent, None, at, cancel)?;

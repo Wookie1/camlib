@@ -3239,8 +3239,8 @@ impl MachineCrashSession {
         }
         let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
         py.detach(|| {
-            let manifest =
-                serde_json::from_str(manifest).map_err(|e| format!("machine stock manifest: {e}"))?;
+            let manifest = serde_json::from_str(manifest)
+                .map_err(|e| format!("machine stock manifest: {e}"))?;
             self.inner.next_setup(manifest, &*flag)
         })
         .map_err(PyValueError::new_err)?;

@@ -1206,10 +1206,9 @@ impl Bored {
         }
         if let Some(cut) = Self::standing(motion) {
             self.line = Some(match self.line.take() {
-                Some(line) if line.holds(motion) => Self::joined(&line, cut).unwrap_or(Retrace {
-                    ends: cut,
-                    ..line
-                }),
+                Some(line) if line.holds(motion) => {
+                    Self::joined(&line, cut).unwrap_or(Retrace { ends: cut, ..line })
+                }
                 _ => Retrace {
                     tool: motion.tool.clone(),
                     axis: motion.axis,
