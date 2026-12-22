@@ -206,6 +206,7 @@ fn motions() -> Vec<Motion> {
                 kind: MoveKind::Cut,
                 curve,
                 feed_mm_min: Some(900.),
+                axis: Default::default(),
             }
         })
         .collect()

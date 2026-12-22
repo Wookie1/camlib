@@ -39,6 +39,7 @@ modules! {
     helical_entry,
     holes,
     indexable,
+    kinematics,
     machine,
     material,
     material_budgets,

@@ -606,6 +606,7 @@ impl ThermalMarkPlan {
                         curve,
                         kind,
                         feed_mm_min: (!kind.is_rapid()).then_some(self.feed),
+                        axis: Default::default(),
                     };
                     self.next_id += 1;
                     self.expected_generation = Some(stock.generation() + 1);

@@ -4335,6 +4335,7 @@ impl ParallelPlan {
                     self.op.feed_mm_min
                 })
             },
+            axis: Default::default(),
         };
         self.position = end;
         self.next_id += 1;

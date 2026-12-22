@@ -1281,6 +1281,7 @@ impl ProfileMotion {
                             s.feed
                         })
                     },
+                    axis: Default::default(),
                 };
                 self.position = m.curve.end();
                 self.next_id += 1;

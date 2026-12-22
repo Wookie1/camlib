@@ -1906,6 +1906,7 @@ mod normal_limit_tests {
                     plane: Plane::Xy,
                     sweep_rad: PI,
                 },
+                axis: Default::default(),
             },
         }
     }
@@ -1925,6 +1926,7 @@ mod normal_limit_tests {
                     start: [2., 0., 5.],
                     end: [2.0001, 0., 5.],
                 },
+                axis: Default::default(),
             },
         };
         let out = checker
@@ -1950,6 +1952,7 @@ mod normal_limit_tests {
                     start: [2.0001, 0., 5.],
                     end: [3., 0., 5.],
                 },
+                axis: Default::default(),
             },
         };
         assert!(
@@ -1993,6 +1996,7 @@ mod normal_limit_tests {
                     plane: Plane::Xy,
                     sweep_rad: std::f64::consts::TAU,
                 },
+                axis: Default::default(),
             },
         };
         assert!(
@@ -2303,6 +2307,7 @@ mod gauge_travel_tests {
                             end: [2., 0., top - short_length],
                         },
                         feed_mm_min: Some(600.),
+                        axis: Default::default(),
                     },
                 },
                 Event::Motion {
@@ -2316,6 +2321,7 @@ mod gauge_travel_tests {
                             end: start,
                         },
                         feed_mm_min: Some(600.),
+                        axis: Default::default(),
                     },
                 },
                 Event::Spindle {

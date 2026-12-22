@@ -4018,6 +4018,7 @@ impl EngagementFrontPlan {
                 kind: MoveKind::Link,
                 curve: Curve::Line { start: p, end: q },
                 feed_mm_min: Some(fast),
+                axis: Default::default(),
             };
             let mut work = 1usize << 20;
             // Fast when whole-cell stock bounds prove the full cutter footprint
@@ -4928,6 +4929,7 @@ impl EngagementFrontPlan {
                 feed_mm_min: Some(self.op.feed_mm_min),
                 kind,
                 curve: curve.clone(),
+                axis: Default::default(),
             };
             if index >= unproven_from && matches!(kind, MoveKind::Cut | MoveKind::Link) {
                 let check = || {
@@ -6594,6 +6596,7 @@ impl EngagementFrontPlan {
             },
             kind,
             curve,
+            axis: Default::default(),
         };
         self.position = motion.curve.end();
         self.next_id += 1;
@@ -7597,6 +7600,7 @@ mod tests {
                 end: [b[0], b[1], z],
             },
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         };
         let tool = manifest.tools[0].prepare()?;
         let delta = stock.preview_sweep(&tool, &slot, 1., manifest.sweep, &NeverCancelled)?;
@@ -8307,6 +8311,7 @@ mod tests {
                 end: [b[0], b[1], z],
             },
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         };
         let tool = m.tools[0].prepare().unwrap();
         let delta = stock
@@ -8696,6 +8701,7 @@ mod tests {
                     start: [3.5, y, 8.],
                     end: [22.5, y, 8.],
                 },
+                axis: Default::default(),
             };
             let delta = stock
                 .preview_sweep(&tool, &pre, 1., m.sweep, &|| false)

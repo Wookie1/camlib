@@ -3148,6 +3148,7 @@ fn empty_roughing_proof_is_strict_and_cannot_cross_stock_instances_or_generation
         },
         kind: MoveKind::Rapid,
         feed_mm_min: None,
+        axis: Default::default(),
     };
     let delta = advanced
         .preview_sweep(&m.tools[0].prepare().unwrap(), &air, 1., m.sweep, &|| false)

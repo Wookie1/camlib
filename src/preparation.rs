@@ -394,6 +394,7 @@ pub fn reach(request: &ReachRequest, cancel: &impl CancelSignal) -> Result<Reach
                                 end: p,
                             },
                             feed_mm_min: None,
+                            axis: Default::default(),
                         };
                         let check = scene.verify_motion(prepared, &motion, cancel)?;
                         match check.status {

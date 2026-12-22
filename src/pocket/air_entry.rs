@@ -204,6 +204,7 @@ impl PocketPlan {
             kind: MoveKind::Cut,
             curve: Stroke::line(a, b).curve(z),
             feed_mm_min: Some(self.operation.feed_mm_min),
+            axis: Default::default(),
         };
         let mut work = 1_000_000;
         for &(radius, bottom) in &self.air_entry_parts {
@@ -250,6 +251,7 @@ impl PocketPlan {
                     kind: MoveKind::Cut,
                     curve: stroke.curve(tip),
                     feed_mm_min: Some(self.operation.feed_mm_min),
+                    axis: Default::default(),
                 };
                 for &(radius, bottom) in &self.air_entry_parts {
                     if tip + bottom > stock.spec().max_mm[2] {
@@ -555,6 +557,7 @@ mod tests {
             kind: MoveKind::Cut,
             curve: path.curve(2.7),
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         };
         let delta = cleared
             .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)
@@ -628,6 +631,7 @@ mod tests {
                 kind: MoveKind::Cut,
                 curve,
                 feed_mm_min: Some(100.),
+                axis: Default::default(),
             };
             let delta = stock
                 .preview_sweep(&tool, &motion, 1., SweepOptions::default(), &|| false)

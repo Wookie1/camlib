@@ -10,7 +10,7 @@ from functools import cached_property
 import json
 
 from ._buffers import native
-from .motion import Arc, Helix, Line, Motion, Program
+from .motion import Arc, Helix, Line, Motion, Program, axis_law
 
 Cancellation = native.PostCancellation
 
@@ -133,6 +133,8 @@ class Chunk:
                 for field in ('start', 'end', 'center'):
                     if field in curve:
                         curve[field] = tuple(curve[field])
+                if 'axis' in data:
+                    data['axis'] = axis_law(data['axis'])
                 result.append(Motion(curve=cls(**curve), **data))
         return tuple(result)
 

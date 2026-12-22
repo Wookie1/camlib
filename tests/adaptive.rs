@@ -71,6 +71,7 @@ fn leading_contact_keeps_shallow_cuts_out_of_deeper_stock() {
             start: [5., 5., z],
             end: [15., 5., z],
         },
+        axis: Default::default(),
     };
     let footprint = [[0., 0.], [26., 26.]];
     let upper = line(1, MoveKind::Lead, 8.);

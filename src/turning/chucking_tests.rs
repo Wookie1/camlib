@@ -254,6 +254,7 @@ fn a_cut_that_would_reach_the_jaws_is_refused_by_name() {
         },
         kind: MoveKind::Rapid,
         feed_mm_min: None,
+        axis: Default::default(),
     };
     let error = replay.motion(&into(-44.5)).unwrap_err();
     assert!(

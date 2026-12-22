@@ -54,6 +54,7 @@ fn line(a: Vec3, b: Vec3, kind: MoveKind) -> Motion {
         } else {
             Some(100.)
         },
+        axis: Default::default(),
     }
 }
 fn check(stock: &Stock, t: &ToolAssembly, m: &Motion) -> stock_contact::Report {
@@ -327,6 +328,7 @@ fn fed_arc_helix_and_non_xy_holder_hits_are_between_clear_endpoints() {
             kind: MoveKind::Cut,
             curve,
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         };
         let r = check(&s, &t, &m);
         assert_eq!(r.status, Status::Violation, "{r:?}");

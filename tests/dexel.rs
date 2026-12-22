@@ -59,6 +59,7 @@ fn cut(id: u64, tool: &str, curve: Curve) -> Motion {
         kind: MoveKind::Cut,
         curve,
         feed_mm_min: Some(500.),
+        axis: Default::default(),
     }
 }
 fn line(id: u64, a: Vec3, b: Vec3) -> Motion {

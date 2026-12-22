@@ -1164,6 +1164,7 @@ impl SlotPlan {
                         kind,
                         curve,
                         feed_mm_min: Some(self.op.feed_mm_min),
+                        axis: Default::default(),
                     };
                     // Charged before a cancelled check returns: the budget is
                     // spent either way.
@@ -1215,6 +1216,7 @@ impl SlotPlan {
                     self.op.feed_mm_min
                 })
             },
+            axis: Default::default(),
         };
         self.next_id += 1;
         self.position = m.curve.end();
@@ -1345,6 +1347,7 @@ impl SlotPlan {
                         kind: MoveKind::Air,
                         curve: Curve::Line { start: end, end },
                         feed_mm_min: Some(self.op.entry_feed_mm_min),
+                        axis: Default::default(),
                     };
                     let proven = air <= z || {
                         let before = self.plunge_work_left;
@@ -1606,6 +1609,7 @@ impl SlotPlan {
                             kind: MoveKind::Link,
                             curve: rest,
                             feed_mm_min: Some(self.op.feed_mm_min),
+                            axis: Default::default(),
                         };
                         let mut work = self.query_work_left;
                         let before = work;

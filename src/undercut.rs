@@ -373,6 +373,7 @@ impl UndercutPlan {
                     kind,
                     curve,
                     feed_mm_min: feed,
+                    axis: Default::default(),
                 },
                 column,
             ));

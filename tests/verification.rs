@@ -168,6 +168,7 @@ fn motion(curve: Curve) -> Motion {
         kind: MoveKind::Cut,
         curve,
         feed_mm_min: Some(600.),
+        axis: Default::default(),
     }
 }
 fn line(a: [f64; 3], b: [f64; 3]) -> Motion {

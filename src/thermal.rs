@@ -1461,6 +1461,7 @@ impl ThermalCutPlan {
                 curve,
                 kind: MoveKind::Cut,
                 feed_mm_min: Some(op.feed_mm_min),
+                axis: Default::default(),
             };
             let checked = scenes.verify_motion(tool, &motion, cancel)?;
             if let Some(check) = &checked.unclear {
@@ -3551,6 +3552,7 @@ impl ThermalCutPlan {
                         curve,
                         kind,
                         feed_mm_min: if kind.is_rapid() { None } else { feed },
+                        axis: Default::default(),
                     };
                     self.next_id += 1;
                     self.expected_generation = Some(stock.generation() + 1);

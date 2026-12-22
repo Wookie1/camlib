@@ -432,6 +432,7 @@ fn a_retract_is_a_rapid_only_where_the_cell_bounds_show_it_clear() {
         kind,
         curve: Curve::Line { start, end },
         feed_mm_min: (kind != MoveKind::Rapid).then_some(1000.),
+        axis: Default::default(),
     };
     // Rows 3 mm apart over Y20..44 at Z-5, from X20 to X80, then back along
     // the middle row to X50: the 12 mm cutter there stands on cut floor

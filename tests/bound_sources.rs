@@ -127,6 +127,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
         events.push(Event::Motion {
@@ -140,6 +141,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
         events.push(Event::Motion {
@@ -153,6 +155,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: Some(150.),
                 kind: MoveKind::Plunge,
+                axis: Default::default(),
             },
         });
         events.push(Event::Dwell { seconds });
@@ -167,6 +170,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
     } else {
@@ -181,6 +185,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
         events.push(Event::Motion {
@@ -194,6 +199,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: Some(150.),
                 kind: MoveKind::Plunge,
+                axis: Default::default(),
             },
         });
         events.push(Event::Dwell { seconds });
@@ -208,6 +214,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
     }
@@ -578,6 +585,7 @@ fn timing_settings_beyond_old_caps_accepted_and_invalid_values_name_field() {
                     },
                     feed_mm_min: Some(1200.),
                     kind: MoveKind::Cut,
+                    axis: Default::default(),
                 },
             },
         ],

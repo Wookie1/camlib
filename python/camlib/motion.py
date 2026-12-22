@@ -42,6 +42,54 @@ class Helix(Arc):
 
 
 @dataclass(frozen=True)
+class AxisTurn:
+    """The tool axis (tip toward spindle, in the program's coordinates) turns from ``start`` at a constant rate about the
+    fixed unit vector ``about``, by ``angle_rad`` in all, while the tip runs a straight line."""
+
+    start: tuple
+    about: tuple
+    angle_rad: float
+
+    def to_dict(self):
+        return {
+            "law": "turn",
+            "start": tuple(self.start),
+            "about": tuple(self.about),
+            "angle_rad": self.angle_rad,
+        }
+
+
+@dataclass(frozen=True)
+class AxisJoints:
+    """The rotary joints (radians, in the machine's declared order; two values, zero where there is no joint) move
+    linearly from ``from_rad`` to ``to_rad``. ``tip_line=True``: the tip runs its straight line meanwhile (a controller
+    in tool centre point mode). ``False``: the linear joints move linearly too, and the tip is on the line at its two
+    ends only."""
+
+    from_rad: tuple
+    to_rad: tuple
+    tip_line: bool
+
+    def to_dict(self):
+        return {
+            "law": "tip_line" if self.tip_line else "joints",
+            "from_rad": tuple(self.from_rad),
+            "to_rad": tuple(self.to_rad),
+        }
+
+
+def axis_law(data):
+    """The tool axis law of a motion's written form (None: fixed along the program's +Z)."""
+    if data is None or data["law"] == "fixed":
+        return None
+    if data["law"] == "turn":
+        return AxisTurn(tuple(data["start"]), tuple(data["about"]), data["angle_rad"])
+    if data["law"] in ("tip_line", "joints"):
+        return AxisJoints(tuple(data["from_rad"]), tuple(data["to_rad"]), data["law"] == "tip_line")
+    raise ValueError(f"unknown tool axis law {data['law']!r}")
+
+
+@dataclass(frozen=True)
 class Motion:
     """Machining role and typed motion; all values are mm, mm/min, radians.
 
@@ -57,6 +105,9 @@ class Motion:
     line or XY arc at constant Z: native and posted stock replay must prove
     that its entire sweep removes no new material before accepting it.
     Other roles require a positive feed.
+
+    ``axis`` is what the tool's axis does during the move: None, along the program's +Z (every three-axis move), or
+    :class:`AxisTurn` or :class:`AxisJoints`, over a straight tip line.
     """
 
     id: int
@@ -65,8 +116,10 @@ class Motion:
     curve: Line | Arc | Helix
     feed_mm_min: float | None = None
     kind: str = "cut"
+    axis: AxisTurn | AxisJoints | None = None
 
     def to_dict(self):
+        turning = {} if self.axis is None else {"axis": self.axis.to_dict()}
         return {
             "kind": "motion",
             "motion": {
@@ -76,6 +129,7 @@ class Motion:
                 "curve": self.curve.to_dict(),
                 "feed_mm_min": self.feed_mm_min,
                 "kind": self.kind,
+                **turning,
             },
         }
 

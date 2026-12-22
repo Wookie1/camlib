@@ -838,6 +838,7 @@ impl ChamferPlan {
                     kind: MoveKind::Cut,
                     curve,
                     feed_mm_min: Some(op.feed_mm_min),
+                    axis: Default::default(),
                 };
                 let report = tube_scene.verify_motion(&proxy, &motion, cancel)?;
                 nodes += report.stats.nodes;
@@ -1042,6 +1043,7 @@ impl ChamferPlan {
                         kind: MoveKind::Cut,
                         curve: Curve::Line { start: entry, end },
                         feed_mm_min: Some(self.op.plunge_mm_min),
+                        axis: Default::default(),
                     };
                     let mut work = usize::MAX;
                     let before = work;

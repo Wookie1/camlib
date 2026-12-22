@@ -2268,6 +2268,7 @@ impl IntentSession {
                         },
                         curve,
                         feed_mm_min: feed,
+                        axis: Default::default(),
                     },
                 })
                 .into_iter()
@@ -2475,6 +2476,39 @@ fn replay_controller_offset(
     let replay = camlib::controller_offset::replay(&curves, side, amount_mm, tolerance_mm)
         .map_err(PyValueError::new_err)?;
     serde_json::to_string(&replay).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// A machine's kinematics (`camlib::kinematics::Kinematics` as JSON), checked.
+fn prepared_kinematics(json: &str) -> PyResult<camlib::kinematics::PreparedKinematics> {
+    let declared: camlib::kinematics::Kinematics =
+        serde_json::from_str(json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    declared.prepare().map_err(PyValueError::new_err)
+}
+#[pyfunction]
+fn kinematics_check(kinematics_json: &str) -> PyResult<()> {
+    prepared_kinematics(kinematics_json).map(|_| ())
+}
+/// The rotary values that give a tool axis inside every joint's travel, the
+/// one to take first, as JSON; refused, saying why, when there is none.
+#[pyfunction]
+fn kinematics_reach(kinematics_json: &str, axis: [f64; 3], from_rad: [f64; 2]) -> PyResult<String> {
+    let machine = prepared_kinematics(kinematics_json)?;
+    let found = machine
+        .reach_axis(axis, from_rad)
+        .map_err(PyValueError::new_err)?;
+    if found.is_empty() {
+        return Err(PyValueError::new_err(machine.unreachable(axis)));
+    }
+    serde_json::to_string(&found).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// The linear joints that put the tip at a point of the part.
+#[pyfunction]
+fn kinematics_linear(
+    kinematics_json: &str,
+    tip: [f64; 3],
+    rotary_rad: [f64; 2],
+    gauge_length_mm: f64,
+) -> PyResult<[f64; 3]> {
+    Ok(prepared_kinematics(kinematics_json)?.linear(tip, &rotary_rad, gauge_length_mm))
 }
 #[pyclass]
 #[derive(Clone)]
@@ -3082,6 +3116,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(format_post_words, module)?)?;
     module.add_function(wrap_pyfunction!(round_circular_words, module)?)?;
     module.add_function(wrap_pyfunction!(replay_controller_offset, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_check, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_reach, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_linear, module)?)?;
     module.add_function(wrap_pyfunction!(css_rpm_bound, module)?)?;
     module.add_function(wrap_pyfunction!(post_job, module)?)?;
     module.add_function(wrap_pyfunction!(post_program, module)?)?;

@@ -49,6 +49,7 @@ fn program(curves: Vec<Curve>, feeds: Vec<f64>) -> Program {
                     kind: MoveKind::Cut,
                     curve,
                     feed_mm_min: Some(feed),
+                    axis: Default::default(),
                 },
             }),
     );
@@ -351,6 +352,7 @@ fn cancellation_invalid_source_identity_and_check_only_have_no_partial_result() 
             kind: MoveKind::Cut,
             curve: line(2., 3.),
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         },
     };
     assert!(schedule(&changed, settings(JunctionMode::Tangent), &|| false).is_err());

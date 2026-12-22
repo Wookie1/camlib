@@ -575,6 +575,7 @@ mod tests {
             kind: MoveKind::Cut,
             curve,
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         }
     }
     fn line(a: Point, b: Point, z: f64) -> Motion {

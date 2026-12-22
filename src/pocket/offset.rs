@@ -75,6 +75,7 @@ impl CoverageIndex {
                 kind: MoveKind::Cut,
                 curve: stroke.curve(0.),
                 feed_mm_min: Some(1.),
+                axis: Default::default(),
             };
             let path = motion.curve.prepare(tolerance)?;
             let b = path.bounds();

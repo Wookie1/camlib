@@ -20,6 +20,7 @@ fn motion(id: u64, curve: Curve) -> Event {
             kind: MoveKind::Cut,
             curve,
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         },
     }
 }

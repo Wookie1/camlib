@@ -31,7 +31,7 @@ fn spec() -> StockSpec {
     StockSpec { version: 1, units: "mm".into(), min_mm: [-10., -8., 0.], max_mm: [10., 8., 6.], cell_size_mm: 0.25, max_cells: 100_000 }
 }
 fn motion(a: Vec3, b: Vec3) -> Motion {
-    Motion { id: 1, operation: "cut".into(), tool: "mill".into(), kind: MoveKind::Cut, curve: Curve::Line { start: a, end: b }, feed_mm_min: Some(500.) }
+    Motion { id: 1, operation: "cut".into(), tool: "mill".into(), kind: MoveKind::Cut, curve: Curve::Line { start: a, end: b }, feed_mm_min: Some(500.), axis: Default::default() }
 }
 fn sweep(stock: &mut Stock, tool: &ToolAssembly, motion: &Motion) {
     let delta = stock.preview_sweep(&tool.prepare().unwrap(), motion, 1., SweepOptions::default(), &|| false).unwrap();

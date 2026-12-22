@@ -497,6 +497,7 @@ fn rest_requires_fresh_stock_and_conservative_queries_retain_unknown_material() 
             end: [3., 2., 10.],
         },
         feed_mm_min: Some(100.),
+        axis: Default::default(),
     };
     let mut budget = 0;
     assert!(

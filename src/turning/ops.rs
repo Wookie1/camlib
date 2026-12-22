@@ -2461,6 +2461,7 @@ impl Planner<'_> {
                 curve,
                 kind,
                 feed_mm_min: feed.map(|f| f * top),
+                axis: Default::default(),
             },
         });
         self.next_id += 1;
@@ -7807,6 +7808,7 @@ mod tests {
             },
             kind: MoveKind::Cut,
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         };
         assert!(replay.motion(&into).unwrap_err().contains("into the part"));
         assert_eq!(
@@ -11171,6 +11173,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             },
             kind,
             feed_mm_min: (kind != MoveKind::Rapid).then_some(100.),
+            axis: Default::default(),
         }
     }
 
@@ -11986,6 +11989,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             },
             kind,
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         };
         let quarter = std::f64::consts::FRAC_PI_2;
         let rapid = arc(
@@ -14092,6 +14096,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 },
                 kind: MoveKind::Rapid,
                 feed_mm_min: None,
+                axis: Default::default(),
             };
             replay.motion(&stay(1, "cnmg", old)).unwrap();
             replay.motion(&stay(2, "groove3", to)).map(|_| ())

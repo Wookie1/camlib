@@ -78,6 +78,7 @@ fn program() -> Program {
             kind,
             curve,
             feed_mm_min: feed,
+            axis: Default::default(),
         },
     };
     Program {
@@ -646,6 +647,7 @@ fn per_rev(mm_rev: f64) -> Program {
                 end: [5., 0., 0.],
             },
             feed_mm_min: Some(mm_rev * 2500.),
+            axis: Default::default(),
         },
     });
     p

@@ -3115,6 +3115,7 @@ pub(crate) mod front_coverage_tests {
                 start: [8., 13., 5.],
                 end: [18., 13., 5.],
             },
+            axis: Default::default(),
         };
         (
             Stock::new(manifest.stock.height().unwrap().clone()).unwrap(),

@@ -3308,6 +3308,7 @@ impl WaterlinePlan {
             kind,
             curve,
             feed_mm_min: feed,
+            axis: Default::default(),
         };
         if let Some(depth) = &self.move_depth {
             depth.check(&motion, stock, cancel)?;
@@ -3478,6 +3479,7 @@ impl WaterlinePlan {
                             kind: *kind,
                             curve: curve.clone(),
                             feed_mm_min: *feed,
+                            axis: Default::default(),
                         },
                         stock,
                         cancel,

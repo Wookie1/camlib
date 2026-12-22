@@ -398,6 +398,7 @@ fn motion(curve: Curve) -> Motion {
         kind: MoveKind::Cut,
         curve,
         feed_mm_min: Some(1000.),
+        axis: Default::default(),
     }
 }
 fn preview(stock: &Stock, tool: &PreparedAssembly, motion: &Motion, f: f64) -> StockDelta {

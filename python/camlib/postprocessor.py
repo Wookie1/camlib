@@ -42,6 +42,7 @@ from .motion import (
     FeedPerRev,
     Probe,
     WorkFrame,
+    axis_law,
 )
 
 
@@ -1228,6 +1229,8 @@ def _typed(data):
         for k in ('start', 'end', 'center'):
             if k in c:
                 c[k] = tuple(c[k])
+        if 'axis' in m:
+            m['axis'] = axis_law(m['axis'])
         return Motion(curve={'line': Line, 'arc': Arc, 'helix': Helix}[kind](**c), **m)
     value = dict(data)
     kind = value.pop('kind')

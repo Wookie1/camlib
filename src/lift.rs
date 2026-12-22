@@ -184,6 +184,7 @@ mod tests {
                 end: [50., 30., -5.],
             },
             feed_mm_min: Some(1000.),
+            axis: Default::default(),
         };
         let cancel = AtomicBool::new(false);
         let prepared = tool().prepare().unwrap();
@@ -271,6 +272,7 @@ mod tests {
                 end: [50., 30., 0.],
             },
             feed_mm_min: Some(1000.),
+            axis: Default::default(),
         };
         let prepared = tool().prepare().unwrap();
         let delta = above

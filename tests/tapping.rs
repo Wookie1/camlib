@@ -290,6 +290,7 @@ fn pocket_and_drilled_stock(
                 },
                 kind: MoveKind::Cut,
                 feed_mm_min: Some(600.),
+                axis: Default::default(),
             };
             motion_id += 1;
             let delta = stock

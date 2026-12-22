@@ -61,6 +61,7 @@ fn line(id: u64, a: Vec3, b: Vec3) -> Motion {
         kind: MoveKind::Cut,
         curve: Curve::Line { start: a, end: b },
         feed_mm_min: Some(300.),
+        axis: Default::default(),
     }
 }
 

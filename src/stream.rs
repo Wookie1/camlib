@@ -1467,6 +1467,7 @@ impl StreamProducer {
             kind: MoveKind::Rapid,
             feed_mm_min: None,
             curve: Curve::Line { start, end },
+            axis: Default::default(),
         }))
     }
     /// The stated retract before a tool change in place (#374), when the
@@ -1545,6 +1546,7 @@ impl StreamProducer {
                     start: [x, y, tip_z],
                     end,
                 },
+                axis: Default::default(),
             });
         }
         Ok(moves)
@@ -3855,6 +3857,7 @@ impl<'a> Decoder<'a> {
             kind,
             curve,
             feed_mm_min,
+            axis: Default::default(),
         })
     }
 }
@@ -3970,6 +3973,7 @@ mod tests {
                 start: [8., 13., 5.],
                 end: [18., 13., 5.],
             },
+            axis: Default::default(),
         };
         let mut wire = StreamProducer::new(manifest.clone()).unwrap();
         let original = wire

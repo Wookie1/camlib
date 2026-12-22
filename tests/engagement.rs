@@ -30,6 +30,7 @@ fn clear_prescreen_poses_never_certify_an_unsafe_interval_between_them() {
             plane: Plane::Xy,
             sweep_rad: 2. * TAU,
         },
+        axis: Default::default(),
     };
     let path = motion.curve.prepare(1e-5).unwrap();
     for f in [0., 0.5, 1.] {
@@ -70,6 +71,7 @@ fn motion(curve: Curve) -> Motion {
         kind: MoveKind::Cut,
         curve,
         feed_mm_min: Some(600.),
+        axis: Default::default(),
     }
 }
 fn line(a: [f64; 3], b: [f64; 3]) -> Motion {

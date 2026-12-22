@@ -62,6 +62,7 @@ fn moving(kind: MoveKind, end: Vec3, feed: f64) -> Event {
                 end,
             },
             feed_mm_min: Some(feed),
+            axis: Default::default(),
         },
     }
 }

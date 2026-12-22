@@ -156,6 +156,7 @@ fn motion(end: Vec3, rapid: bool) -> Event {
                 end,
             },
             feed_mm_min: if rapid { None } else { Some(100.) },
+            axis: Default::default(),
         },
     }
 }
@@ -244,6 +245,7 @@ fn machine_travel_uses_offset_and_gauge_and_checks_curve_interiors() {
                     sweep_rad: -std::f64::consts::PI,
                 },
                 feed_mm_min: Some(100.),
+                axis: Default::default(),
             },
         },
         1,
@@ -519,6 +521,7 @@ fn convex_mesh_fixture_and_arc_helix_interiors_are_checked() {
                     kind: MoveKind::Cut,
                     curve,
                     feed_mm_min: Some(100.),
+                    axis: Default::default(),
                 },
             },
             1,
@@ -591,6 +594,7 @@ fn posted(header: &[&str], blocks: &[Block]) -> (Vec<camlib::post::Line>, Vec<ca
                 kind: MoveKind::Rapid,
                 curve: Curve::Line { start, end },
                 feed_mm_min: None,
+                axis: Default::default(),
             }),
             deviation_bound_mm: None,
             control_effects: Some(vec![]),
@@ -991,6 +995,7 @@ fn line(id: u64, start: Vec3, end: Vec3, kind: MoveKind) -> Event {
             kind,
             curve: Curve::Line { start, end },
             feed_mm_min: (kind != MoveKind::Rapid).then_some(100.),
+            axis: Default::default(),
         },
     }
 }
@@ -1133,6 +1138,7 @@ fn posted_cycle(
                 kind: MoveKind::Rapid,
                 curve: Curve::Line { start: *start, end: *end },
                 feed_mm_min: None,
+                axis: Default::default(),
             }),
             deviation_bound_mm: None,
             control_effects: Some(vec![]),

@@ -1384,6 +1384,7 @@ mod clearance_key_tests {
                     start: [8., 13. + shift, 5.],
                     end: [18., 13. + shift, 5.],
                 },
+                axis: Default::default(),
             };
             let delta = stock
                 .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)

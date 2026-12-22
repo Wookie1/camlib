@@ -78,6 +78,7 @@ pub mod grbl;
 mod heights;
 pub mod holes;
 mod interval;
+pub mod kinematics;
 mod lift;
 pub mod limits;
 pub mod machine;

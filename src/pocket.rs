@@ -2830,6 +2830,7 @@ impl PocketPlan {
                     kind: MoveKind::Cut,
                     curve: stroke.curve(from),
                     feed_mm_min: Some(o.feed_mm_min),
+                    axis: Default::default(),
                 };
                 let mut work = u64::MAX;
                 if !stock.history_clearance(&swept, self.radius, 0., &mut work, cancel)? {
@@ -3289,6 +3290,7 @@ impl PocketPlan {
             kind: MoveKind::Cut,
             curve: s.curve(z),
             feed_mm_min: Some(self.operation.feed_mm_min),
+            axis: Default::default(),
         };
         if !self.material_on_motion(stock, &candidate, tolerance, cancel)? {
             return Ok(false);
@@ -3364,6 +3366,7 @@ impl PocketPlan {
                         kind: MoveKind::Cut,
                         curve: s.curve(z),
                         feed_mm_min: Some(self.operation.feed_mm_min),
+                        axis: Default::default(),
                     };
                     if proof.may_omit(
                         stock.ok_or("missing empty-cut stock")?,
@@ -3470,6 +3473,7 @@ impl PocketPlan {
                             end: start,
                         },
                         feed_mm_min: Some(self.operation.feed_mm_min),
+                        axis: Default::default(),
                     };
                     if let Some(tolerance) = self.operation.rest_tolerance_mm {
                         link = !self.material_on_motion(
@@ -3518,6 +3522,7 @@ impl PocketPlan {
                                 kind: MoveKind::Link,
                                 curve: curve.clone(),
                                 feed_mm_min: Some(self.operation.feed_mm_min),
+                                axis: Default::default(),
                             };
                             if proof.may_link(
                                 stock.ok_or("missing empty-route stock")?,
@@ -3593,6 +3598,7 @@ impl PocketPlan {
             },
             kind,
             curve,
+            axis: Default::default(),
         };
         if let Some((feed, radius)) = self.exterior_link
             && kind == MoveKind::Link
@@ -3893,6 +3899,7 @@ mod stock_top_tests {
             kind,
             curve: Curve::Line { start, end },
             feed_mm_min: (kind != MoveKind::Rapid).then_some(600.),
+            axis: Default::default(),
         }
     }
 

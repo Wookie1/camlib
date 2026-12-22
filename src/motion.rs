@@ -77,7 +77,7 @@ impl Bounds3 {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PreparedCurve {
     curve: Curve,
     radius: f64,
@@ -232,6 +232,18 @@ impl Curve {
 }
 
 impl PreparedCurve {
+    /// How far a stretch of the curve, `share` of its length, strays from its
+    /// chord at equal parameter: the error of linear interpolation, r a^2 / 8
+    /// for an arc of radius r turning by a (a helix's rise is linear).
+    pub fn chord_error(&self, share: f64) -> f64 {
+        match self.curve {
+            Curve::Line { .. } => 0.,
+            Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. } => {
+                let turn = sweep_rad * share;
+                self.radius * turn * turn / 8.
+            }
+        }
+    }
     pub fn curve(&self) -> &Curve {
         &self.curve
     }
@@ -582,6 +594,44 @@ impl MoveKind {
     }
 }
 
+/// What the tool's axis does during a move (#2; `docs/multi-axis.md` 3.1).
+/// The axis is the unit vector from the tip toward the spindle, in the
+/// program's coordinates. Every law but the first has a straight tip line:
+/// the curve's two ends are the tip's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "law", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AxisLaw {
+    /// Along the program's +Z throughout: all three-axis and indexed work.
+    #[default]
+    Fixed,
+    /// From `start`, at a constant rate about the fixed unit vector `about`,
+    /// by `angle_rad` in all: what a planner plans.
+    Turn {
+        start: Vec3,
+        about: Vec3,
+        angle_rad: f64,
+    },
+    /// The rotary joints move linearly from one set of values to the other
+    /// while the tip runs its straight line: a controller in tool centre
+    /// point mode. The machine's kinematics give the axis.
+    TipLine {
+        from_rad: [f64; 2],
+        to_rad: [f64; 2],
+    },
+    /// Every joint, linear and rotary, moves linearly: a controller without
+    /// that mode, and rapids. The tip is on the curve's line only at its two
+    /// ends; `kinematics::PoseMove` gives where it is between them.
+    Joints {
+        from_rad: [f64; 2],
+        to_rad: [f64; 2],
+    },
+}
+impl AxisLaw {
+    pub fn is_fixed(&self) -> bool {
+        matches!(self, Self::Fixed)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Motion {
@@ -591,6 +641,10 @@ pub struct Motion {
     pub kind: MoveKind,
     pub curve: Curve,
     pub feed_mm_min: Option<f64>,
+    /// Left out of the written form when fixed, so a three-axis program is
+    /// written as it always was.
+    #[serde(default, skip_serializing_if = "AxisLaw::is_fixed")]
+    pub axis: AxisLaw,
 }
 
 impl Motion {
@@ -606,11 +660,78 @@ impl Motion {
                 && self.id == planned.id
                 && self.operation == planned.operation
                 && self.tool == planned.tool
-                && self.curve == planned.curve)
+                && self.curve == planned.curve
+                && self.axis == planned.axis)
+    }
+    /// The tool axis law is well formed and one this kind of move may have.
+    pub fn validate_axis(&self) -> Result<(), String> {
+        let refuse = |why: &str| Err(format!("motion {}: {why}", self.id));
+        let angles =
+            |a: &[f64; 2], b: &[f64; 2]| a.iter().chain(b).all(|v| v.is_finite() && v.abs() <= 1e6);
+        match &self.axis {
+            AxisLaw::Fixed => return Ok(()),
+            AxisLaw::Turn {
+                start,
+                about,
+                angle_rad,
+            } => {
+                // Numeric safety: unit vectors up to their rounding, as a
+                // work frame's.
+                if [start, about].iter().any(|v| {
+                    let square = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                    !square.is_finite() || (square - 1.).abs() > 1e-12
+                }) {
+                    return refuse(
+                        "the tool axis and the direction it turns about must be unit vectors",
+                    );
+                }
+                if !angle_rad.is_finite() || angle_rad.abs() > TAU {
+                    return refuse(
+                        "the tool axis turns by a finite angle, one turn at most, in one move",
+                    );
+                }
+            }
+            AxisLaw::TipLine { from_rad, to_rad } | AxisLaw::Joints { from_rad, to_rad } => {
+                if !angles(from_rad, to_rad) {
+                    return refuse("rotary joint values must be finite angles");
+                }
+            }
+        }
+        if !matches!(self.curve, Curve::Line { .. }) {
+            return refuse("a move whose tool axis turns has a straight tip line");
+        }
+        if !matches!(
+            self.kind,
+            MoveKind::Rapid
+                | MoveKind::Cut
+                | MoveKind::Plunge
+                | MoveKind::Lead
+                | MoveKind::Link
+                | MoveKind::Retract
+        ) {
+            return refuse(
+                "the tool axis stays fixed during an air, tapping, threading, probing, marking or oriented move",
+            );
+        }
+        Ok(())
+    }
+    /// [`Self::validate_pose_feed`], for a consumer that reads the move as a
+    /// tip curve with the tool along the program's +Z. A move whose axis
+    /// turns is refused here, so nothing takes it for a three-axis one.
+    pub fn validate_feed(&self, max_feed_mm_min: Option<f64>) -> Result<(), String> {
+        if !self.axis.is_fixed() {
+            return Err(format!(
+                "motion {}: the tool axis turns during this move, and this check reads three-axis moves only",
+                self.id
+            ));
+        }
+        self.validate_pose_feed(max_feed_mm_min)
     }
     /// Check interpolation/feed semantics independently of stock or program state.
     /// A fed clearance traverse keeps Rapid intent and never authorizes cutting.
-    pub fn validate_feed(&self, max_feed_mm_min: Option<f64>) -> Result<(), String> {
+    /// For a consumer that takes the tool's whole motion, its axis included.
+    pub fn validate_pose_feed(&self, max_feed_mm_min: Option<f64>) -> Result<(), String> {
+        self.validate_axis()?;
         if self.kind == MoveKind::Air
             && (self.curve.start()[2] != self.curve.end()[2]
                 || !matches!(

@@ -3614,6 +3614,7 @@ impl FlatPlan {
                     MoveKind::Plunge => Some(ramp_feed.unwrap_or(self.op.plunge_mm_min)),
                     _ => Some(self.op.feed_mm_min),
                 },
+                axis: Default::default(),
             };
             self.position = end;
             self.next_id += 1;

@@ -764,6 +764,7 @@ impl ContourPlan {
                 curve,
                 kind: MoveKind::Cut,
                 feed_mm_min: Some(op.feed_mm_min),
+                axis: Default::default(),
             };
             let checked = scene.verify_motion(&tool, &motion, cancel)?;
             nodes += checked.nodes;

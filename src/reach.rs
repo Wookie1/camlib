@@ -486,6 +486,7 @@ mod tests {
             kind: MoveKind::Cut,
             feed_mm_min: Some(600.),
             curve: Curve::Line { start, end },
+            axis: Default::default(),
         }
     }
 

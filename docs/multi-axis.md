@@ -319,7 +319,15 @@ an orthogonal machine is the singular direction, `z` is the square root of
 a difference of nearly equal numbers and keeps half the digits. K4 measures
 it: within 1e-3 to 1e-9 rad of the singular direction the pose rebuilt from
 the closed-form joints was off by up to 2.6e-8 (mm, and as a unit-vector
-difference). The engine therefore finishes each solution with one Newton
+difference). The engine therefore computes `z²` without that difference:
+
+    z² = 4 sin((ρ+γ−δ)/2) sin((ρ−γ+δ)/2) sin((γ+δ+ρ)/2) sin((γ+δ−ρ)/2) / (1 − μ²)²
+
+with `ρ` the angle between `t` and `e1`, every angle an `atan2`
+(**Proven**: `(1−μ²) − (α²+β²−2μαβ) = (cos(γ−δ) − α)(α − cos(γ+δ))`, and
+`cos a − cos b = 2 sin((a+b)/2) sin((b−a)/2)`). Both solutions are then
+found down to the 1e-9 rad inside which the outer joint is free
+(`tests/kinematics.rs`). It finishes each solution with a Newton
 step on (2.2) and checks the residual of (2.3) against `1e-9`; a solution
 that does not meet it is an internal error, never passed on.
 

@@ -39,6 +39,7 @@ fn line(id: u64, a: f64, b: f64) -> Event {
                 end: [b, 0., 5.],
             },
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         },
     }
 }
@@ -131,6 +132,7 @@ fn stream_policy_lowered_original_is_limited_once_and_committed_only_on_completi
                 sweep_rad: PI,
             },
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         },
     };
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&event).unwrap()));

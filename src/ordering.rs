@@ -83,6 +83,7 @@ pub(crate) fn holes(
                     end: [b[0], b[1], clearance],
                 },
                 feed_mm_min: None,
+                axis: Default::default(),
             },
             0,
             tolerance,

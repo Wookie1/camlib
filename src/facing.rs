@@ -873,6 +873,7 @@ impl FacingPlan {
                     self.op.feed_mm_min
                 })
             },
+            axis: Default::default(),
         };
         self.position = end;
         self.next_id = next_id;
@@ -996,6 +997,7 @@ impl FacingPlan {
                     _ => Some(self.op.feed_mm_min),
                 },
                 curve,
+                axis: Default::default(),
             };
             self.position = motion.curve.end();
             self.next_id = next_id;

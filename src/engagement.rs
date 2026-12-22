@@ -2485,6 +2485,7 @@ mod leading_tests {
             kind: MoveKind::Cut,
             curve,
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         }
     }
     fn line(a: [f64; 2], b: [f64; 2]) -> Motion {
@@ -2883,6 +2884,7 @@ mod full_column_tests {
                             sweep_rad: TAU,
                         },
                         feed_mm_min: Some(600.),
+                        axis: Default::default(),
                     },
                     r,
                     1e-5,
@@ -2987,6 +2989,7 @@ mod full_column_tests {
                     kind: MoveKind::Cut,
                     curve,
                     feed_mm_min: Some(600.),
+                    axis: Default::default(),
                 };
                 if let Ok(sweep) = ClearedSweep::from_motion(&motion, 0.5 + next(), 1e-4) {
                     history.push(sweep);
@@ -3029,6 +3032,7 @@ mod full_column_tests {
                     kind: MoveKind::Cut,
                     curve,
                     feed_mm_min: Some(600.),
+                    axis: Default::default(),
                 };
                 let radius = 0.4 + next();
                 let angle = next() * 200.;
@@ -3105,6 +3109,7 @@ mod full_column_tests {
                     kind: MoveKind::Cut,
                     curve: Curve::Line { start, end },
                     feed_mm_min: Some(600.),
+                    axis: Default::default(),
                 };
                 let old = motion(1, point(-9., 0.), point(9., 0.));
                 let support = ClearedSweep::from_motion(&old, 1., 1e-5).unwrap();
@@ -3265,6 +3270,7 @@ mod full_column_tests {
                             kind: MoveKind::Cut,
                             curve,
                             feed_mm_min: Some(600.),
+                            axis: Default::default(),
                         };
                         let options = EngagementOptions {
                             max_work: 2,
@@ -3350,6 +3356,7 @@ mod full_column_tests {
                 plane: Plane::Xy,
                 sweep_rad: TAU,
             },
+            axis: Default::default(),
         };
         assert_eq!(
             annular
@@ -3391,6 +3398,7 @@ mod full_column_tests {
                     plane: Plane::Xy,
                     sweep_rad: if right { TAU } else { -TAU },
                 },
+                axis: Default::default(),
             };
             let root_only = EngagementOptions {
                 max_nodes: 1,
@@ -3524,6 +3532,7 @@ mod full_column_tests {
                 end: [0.1, 0., 8.],
             },
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         };
         let options = EngagementOptions {
             max_work: 32,
@@ -3605,6 +3614,7 @@ mod full_column_tests {
                 end: [-20.8, 10., 5.],
             },
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         };
         edge.append(ClearedSweep::from_motion(&line, 1., 1e-5).unwrap())
             .unwrap();
@@ -3755,6 +3765,7 @@ mod full_column_tests {
                     start: [-10., -10., 5.],
                     end: [10., 10., 5.],
                 },
+                axis: Default::default(),
             },
             1.,
             1e-5,
@@ -3817,6 +3828,7 @@ mod full_column_tests {
                                 kind: MoveKind::Cut,
                                 feed_mm_min: Some(100.),
                                 curve,
+                                axis: Default::default(),
                             },
                             1.,
                             1e-5,

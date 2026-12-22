@@ -108,6 +108,7 @@ fn motions() -> Vec<Motion> {
         kind,
         curve,
         feed_mm_min: (kind != MoveKind::Rapid).then_some(1000.),
+        axis: Default::default(),
     })
     .collect()
 }
