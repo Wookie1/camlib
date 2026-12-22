@@ -527,7 +527,7 @@ fn a_flat_cutter_turned_round_a_bar_leaves_the_cylinder() {
     let mut stock = block([-5., -b, -b], [5., b, b], 0.5);
     let steps = 60;
     let at = |i: usize| {
-        let (sin, cos) = metallic::sincos(2. * PI * i as f64 / steps as f64);
+        let (sin, cos) = (2. * PI * i as f64 / steps as f64).sin_cos();
         [0., sin, cos]
     };
     let options = SweepOptions {
@@ -587,7 +587,7 @@ fn a_cross_hole_of_the_shafts_radius_takes_the_common_solid() {
     };
     let steps = 60;
     let at = |i: usize| {
-        let (sin, cos) = metallic::sincos(2. * PI * i as f64 / steps as f64);
+        let (sin, cos) = (2. * PI * i as f64 / steps as f64).sin_cos();
         [0., sin, cos]
     };
     for x in [-5., 0., 5.] {

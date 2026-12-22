@@ -950,6 +950,16 @@ pub enum Event {
         cycle: crate::probe::ProbeCycle,
         covers: u32,
     },
+    /// The brake of the rotary joint `joint` (its word: A, B or C) on or
+    /// off, between moves: off before the joint turns to another setup and on
+    /// again once it stands (Haas, Mill Operator's Manual, Next Generation
+    /// Control, 2020, p. 245: "M10/M11 engages/disengages the fourth axis
+    /// brake. M12/M13 engages/disengages the fifth axis brake"). Only where
+    /// the machine declares that its program works the brake.
+    RotaryClamp {
+        joint: String,
+        on: bool,
+    },
 }
 
 fn xy_plane() -> Plane {
@@ -2022,6 +2032,13 @@ impl ProgramValidator {
                     }
                     probe_legs = legs.into();
                     covered = *covers;
+                }
+                Event::RotaryClamp { joint, .. } => {
+                    if !matches!(joint.as_str(), "A" | "B" | "C") {
+                        return Err(error(
+                            "a rotary brake is that of joint A, B or C (its controller word)",
+                        ));
+                    }
                 }
                 Event::Motion { motion: m } => {
                     let m_error = |message: &str| {

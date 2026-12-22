@@ -259,6 +259,15 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         rapid_retracts: true,
         turning: None,
         end_position: None,
+        // The same setup on the same stock; the moves that turn the machine
+        // to the next one are in the program.
+        indexed: manifest
+            .indexed
+            .clone()
+            .map(|setup| crate::indexed::IndexedSetup {
+                next: None,
+                ..setup
+            }),
     };
     let identity_bytes = crate::stream::identity_bytes(&replay)?;
     let mut producer = StreamProducer::new(replay.clone())?;
@@ -300,6 +309,9 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         record(&started)?;
         record(&producer.finish_material_verification(cancel)?)?;
     }
+    if let Some(solid) = producer.finish_solid_verification(cancel)? {
+        record(&solid)?;
+    }
     producer.finish(DEFAULT_FRAME_LIMIT)?;
 
     // Findings, as PostedRun.export gathers them.
@@ -319,6 +331,18 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
                 }
             };
             (Some(material_status(report, proof)), vec![detail])
+        } else if kind == "solid" {
+            let report = &check["report"];
+            let finding = json!({
+                "kind": "part_gouge",
+                "object_id": report["target_id"],
+                "status": report["status"],
+                "detail": report["detail"],
+                "source": "solid",
+                "moves": report["moves"],
+                "solid": report["solid"],
+            });
+            (report["status"].as_str().map(String::from), vec![finding])
         } else if kind == "motion" {
             (motion_status(check), motion_findings(check))
         } else {
@@ -960,9 +984,10 @@ fn unchecked_checks(manifest: &StreamManifest) -> Vec<String> {
         Value::Object(o) => !o.is_empty(),
         _ => true,
     };
+    let given = |k: &str| config.get(k).is_some_and(truthy);
     ["scene", "stock_contact", "material"]
         .into_iter()
-        .filter(|k| !config.get(*k).is_some_and(truthy))
+        .filter(|k| !(given(k) || *k == "material" && given("solid")))
         .map(String::from)
         .collect()
 }
@@ -1004,6 +1029,11 @@ fn describe(result: &Finding) -> String {
             .and_then(Value::as_str)
             .unwrap_or("(no object)")
     );
+    if kind == "part_gouge"
+        && let Some(why) = d.get("detail").and_then(Value::as_str)
+    {
+        return format!("{text}: {why}");
+    }
     // Where, by how much, and (when the finding states it) which axis and
     // limit (#489; as `camlib.export.describe`).
     if kind == "machine_travel" {

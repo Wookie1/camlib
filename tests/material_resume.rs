@@ -37,6 +37,7 @@ fn manifest() -> StreamManifest {
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
         version: 1,
         run: RunIdentity {
             id: "resume".into(),
@@ -80,6 +81,7 @@ fn manifest() -> StreamManifest {
         operations: vec![],
         verification: Some(Config {
             stock_contact: None,
+            solid: None,
             scene: None,
             material: vec![MaterialCheck {
                 after_operation: None,

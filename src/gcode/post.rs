@@ -45,6 +45,7 @@ fn hook_name(hook: &Hook<'_>) -> &'static str {
             Event::FeedPerRev { .. } => "on_feed_per_rev",
             Event::CutterCompensation { .. } => "on_cutter_compensation",
             Event::Probe { .. } => "on_probe",
+            Event::RotaryClamp { .. } => "on_rotary_clamp",
         },
     }
 }
@@ -665,6 +666,9 @@ impl DefaultPost {
             } => Err("the Rust default post writes cutter compensation with a D register (wear) only: post compensation=\"control\" with a Python post whose dialect declares compensation_amount_word".into()),
             Event::CutterCompensation { side, .. } => self.on_cutter_compensation(*side),
             Event::Probe { cycle, covers } => self.on_probe(cycle, *covers),
+            Event::RotaryClamp { joint, .. } => Err(format!(
+                "the Rust default post writes no rotary axes: post a setup that works the brake of {joint} with a post whose dialect declares them"
+            )),
             Event::Beam { power_percent } => {
                 if matches!(self.machine.controller, Some(Controller::Carvera(_))) {
                     return Err(

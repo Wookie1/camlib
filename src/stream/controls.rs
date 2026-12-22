@@ -165,6 +165,7 @@ impl ControlState {
             | Event::Dwell { .. }
             | Event::Cycle { .. }
             | Event::Probe { .. }
+            | Event::RotaryClamp { .. }
             | Event::CutterCompensation { .. } => {}
         }
         next.cursor.count = self

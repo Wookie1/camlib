@@ -284,6 +284,7 @@ pub fn apply(
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
     })?;
     // Initial irregular stock is enclosed by its StockSpec box here. Missing
     // material can only overstate engagement. Supports are added exclusively

@@ -41,6 +41,7 @@ modules! {
     helical_entry,
     holes,
     indexable,
+    indexed_job,
     kinematics,
     machine,
     material,

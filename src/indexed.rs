@@ -1,0 +1,1470 @@
+//! One stock for a job of several setups (#3, #5; `docs/multi-axis.md`
+//! section 6, whose section numbers are cited here).
+//!
+//! A setup of such a job plans in its own coordinates with the tool along its
+//! own +Z, as any three-axis setup does. `IndexedSetup::frame` places those
+//! coordinates in the part, where the job's one tri-dexel stock is: every
+//! move is swept there, so a later setup starts from exactly what the ones
+//! before it left, undercuts included. Nothing is turned or resampled on the
+//! way ([`CarriedStock`] keeps every ray's intervals as they are).
+//!
+//! On a machine with rotary joints ([`RotaryMachine`]) the setup also states
+//! which joint values give its tool axis ([`plan_setups`], 6.3), every move is
+//! held to the linear joints' travel at those values, and the move that turns
+//! the machine to the next setup is planned here and proven to touch nothing
+//! (6.2) before the run makes it.
+use crate::{
+    dexel::{Axis, DexelDelta, DexelStock, DexelStockSpec, Ray, Spans},
+    kinematics::{Joints, Kinematics, Pose, PoseMove, PreparedKinematics, Side, rotate},
+    machine::{Model, RapidMode},
+    motion::{AxisLaw, Curve, Event, MIN_LINE_MM, Motion, MoveKind, Plane, Vec3, WorkFrame},
+    stock::{CancelSignal, Stock, StockSnapshot, StockSpec, SweepOptions},
+    tool::{PreparedAssembly, ToolAssembly, valid_id},
+    travel::{ArcGap, Calibration, Travel, curve_calibrated},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::Arc};
+
+/// Numeric safety for positions that went through the machine's kinematics
+/// and back: far above the rounding of two rotations at coordinates within
+/// ±1e6 mm, far below any tolerance.
+const GUARD_MM: f64 = 1e-9;
+/// Numeric safety: two tool axes nearer than this (radians) are one. The
+/// rotary solutions of a tool axis are good to 2e-9 (`crate::kinematics`).
+const SAME_AXIS_RAD: f64 = 1e-7;
+/// A setup whose axes are not stock axes gets this much room round its view
+/// of the stock, so the rounding of the turned corners stays inside it.
+const VIEW_ROOM_MM: f64 = 1e-6;
+
+fn dot(a: Vec3, b: Vec3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+/// `a + k b`.
+fn along(a: Vec3, b: Vec3, k: f64) -> Vec3 {
+    std::array::from_fn(|i| a[i] + k * b[i])
+}
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    along(a, b, -1.)
+}
+fn length(a: Vec3) -> f64 {
+    metallic::hypot(metallic::hypot(a[0], a[1]), a[2])
+}
+fn point_ok(p: Vec3) -> bool {
+    p.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
+}
+/// A point of the part in the coordinates `frame` places there.
+fn into_setup(frame: &WorkFrame, p: Vec3) -> Vec3 {
+    let d = sub(p, frame.origin_mm);
+    [dot(d, frame.x), dot(d, frame.y), dot(d, frame.z)]
+}
+/// A direction of the part in the coordinates `frame` places there.
+fn direction_into_setup(frame: &WorkFrame, v: Vec3) -> Vec3 {
+    [dot(v, frame.x), dot(v, frame.y), dot(v, frame.z)]
+}
+fn corners(lo: Vec3, hi: Vec3) -> [Vec3; 8] {
+    std::array::from_fn(|i| std::array::from_fn(|k| if (i >> k) & 1 == 0 { lo[k] } else { hi[k] }))
+}
+/// The stock axis (index and sign) a direction is, when it is one exactly.
+fn stock_axis(v: Vec3) -> Option<(usize, f64)> {
+    let mut found = None;
+    for (k, c) in v.into_iter().enumerate() {
+        if c == 0. {
+            continue;
+        }
+        if c.abs() != 1. || found.is_some() {
+            return None;
+        }
+        found = Some((k, c));
+    }
+    found
+}
+
+/// A tri-dexel stock as one setup leaves it for the next: every ray's
+/// intervals, to the last bit, in grid order X, Y, Z. Runs of equal rays are
+/// written once. The text is the hexadecimal form of, per run: the count, the
+/// numbers of possible and of certain intervals (u32), then the intervals'
+/// ends (f64), all little-endian.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarriedStock {
+    pub rays: Arc<str>,
+}
+impl CarriedStock {
+    pub fn of(stock: &DexelStock) -> Result<Self, String> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut text = String::new();
+        let mut put = |bytes: &[u8]| {
+            for b in bytes {
+                text.push(char::from(HEX[usize::from(b >> 4)]));
+                text.push(char::from(HEX[usize::from(b & 15)]));
+            }
+        };
+        for axis in 0..3 {
+            for run in stock.rays(axis).chunk_by(|a, b| a == b) {
+                let ray = &run[0];
+                for n in [run.len(), ray.possible.len(), ray.certain.len()] {
+                    let n = u32::try_from(n).map_err(|_| "carried stock count exceeds u32")?;
+                    put(&n.to_le_bytes());
+                }
+                for s in ray
+                    .possible
+                    .as_slice()
+                    .iter()
+                    .chain(ray.certain.as_slice())
+                    .flatten()
+                {
+                    put(&s.to_le_bytes());
+                }
+            }
+        }
+        Ok(Self { rays: text.into() })
+    }
+    /// The stock this holds, on the grid of `spec`, as a run starts with it.
+    pub fn restore(&self, spec: &DexelStockSpec) -> Result<DexelStock, String> {
+        let bad = || "the stock carried from the setup before is damaged, or is not on this job's stock grid".to_string();
+        let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8).ok_or_else(bad);
+        let (pairs, rest) = self.rays.as_bytes().as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(bad());
+        }
+        let bytes = pairs
+            .iter()
+            .map(|[a, b]| Ok((digit(*a)? << 4) | digit(*b)?))
+            .collect::<Result<Vec<u8>, String>>()?;
+        let mut left = bytes.as_slice();
+        let mut take = |n: usize| -> Result<&[u8], String> {
+            let (part, rest) = left.split_at_checked(n).ok_or_else(bad)?;
+            left = rest;
+            Ok(part)
+        };
+        let grid = spec.grid()?;
+        crate::resources::check_memory(
+            grid.total_rays() as u128 * std::mem::size_of::<Ray>() as u128,
+            "carried dexel stock",
+        )?;
+        let mut rays: [Vec<Ray>; 3] = Default::default();
+        for (axis, list) in rays.iter_mut().enumerate() {
+            let count = grid.rays(axis);
+            list.reserve_exact(count);
+            while list.len() < count {
+                let mut number = || -> Result<usize, String> {
+                    let b: [u8; 4] = take(4)?.try_into().map_err(|_| bad())?;
+                    Ok(u32::from_le_bytes(b) as usize)
+                };
+                let (run, possible, certain) = (number()?, number()?, number()?);
+                if run == 0 || run > count - list.len() {
+                    return Err(bad());
+                }
+                let mut spans = |n: usize| -> Result<Spans, String> {
+                    let bytes = take(n.checked_mul(16).ok_or_else(bad)?)?;
+                    let ends = bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|b| f64::from_le_bytes(*b))
+                        .collect::<Vec<_>>();
+                    Ok(Spans::from_vec(
+                        ends.as_chunks::<2>().0.iter().copied().collect(),
+                    ))
+                };
+                let ray = Ray {
+                    possible: spans(possible)?,
+                    certain: spans(certain)?,
+                };
+                list.extend(std::iter::repeat_n(ray, run));
+            }
+        }
+        if !left.is_empty() {
+            return Err(bad());
+        }
+        DexelStock::from_parts(spec.clone(), 0, rays)
+    }
+}
+
+/// The machine a setup runs on, turned to it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotaryMachine {
+    pub kinematics: Kinematics,
+    /// Travel of the linear joints: machine X, Y, Z.
+    pub min_mm: Vec3,
+    pub max_mm: Vec3,
+    /// The rotary joints throughout the setup, in their declared order.
+    pub rotary_rad: [f64; 2],
+    /// The words of the rotary joints whose brake the program works.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clamps: Vec<String>,
+    /// The machine's bodies, for the index move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Box<Model>>,
+}
+
+/// The setup the machine is turned to after the last operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NextSetup {
+    pub setup: String,
+    pub frame: WorkFrame,
+    pub rotary_rad: [f64; 2],
+    /// Machine X, Y, Z of the linear joints while the rotary joints turn.
+    pub index_position_mm: Vec3,
+    /// Where the next setup starts, in its own coordinates.
+    pub start_mm: Vec3,
+    /// The gauge length of the next setup's first tool, when the machine
+    /// changes tools where the spindle stands: the tool in the spindle then
+    /// arrives so that the new one's tip, not its own, is at `start_mm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_gauge_mm: Option<f64>,
+}
+
+/// A setup of a job whose stock is shared.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexedSetup {
+    /// Places the setup's coordinates in the part; its z is the tool axis.
+    pub frame: WorkFrame,
+    /// The height grid the setup plans on, in its own coordinates.
+    pub view: StockSpec,
+    /// The stock as the setup before left it. None: the whole box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_before: Option<CarriedStock>,
+    /// None: the part is moved by hand between setups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<RotaryMachine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextSetup>,
+    /// Which way the tool points as the run starts, in the setup's
+    /// coordinates, when not along its +Z: a program read back, whose first
+    /// moves turn the machine from the setup before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_axis: Option<Vec3>,
+}
+
+/// A direction of the part in the frame of the linear slides, with the work
+/// side joints at `rotary`: `Rw Fr v` of (2.4).
+fn slide_direction(machine: &PreparedKinematics, rotary: &[f64; 2], v: Vec3) -> Vec3 {
+    let declared = machine.declared();
+    let f = &declared.part_to_machine;
+    let mut d: Vec3 = std::array::from_fn(|i| v[0] * f.x[i] + v[1] * f.y[i] + v[2] * f.z[i]);
+    for (k, j) in declared.joints.iter().enumerate().rev() {
+        if j.side == Side::Work {
+            let n = length(j.axis);
+            d = rotate(j.axis.map(|c| c / n), rotary[k], d);
+        }
+    }
+    d
+}
+/// The linear joints as a rigid image of a setup's coordinates while the
+/// rotary joints stand still (6.4).
+fn slides(
+    machine: &PreparedKinematics,
+    rotary: &[f64; 2],
+    frame: &WorkFrame,
+    gauge_mm: f64,
+) -> WorkFrame {
+    WorkFrame {
+        origin_mm: machine.linear(frame.origin_mm, rotary, gauge_mm),
+        x: slide_direction(machine, rotary, frame.x),
+        y: slide_direction(machine, rotary, frame.y),
+        z: slide_direction(machine, rotary, frame.z),
+    }
+}
+/// Rotary values in the machine's words, for a person: "A 30.000°, C 45.000°".
+fn angles(kinematics: &Kinematics, rotary: &[f64; 2]) -> String {
+    kinematics
+        .joints
+        .iter()
+        .zip(rotary)
+        .map(|(j, v)| format!("{} {:.3}°", j.word, v.to_degrees()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+/// The first linear joint outside its travel, and where it would be.
+fn outside(q: Vec3, travel: [Vec3; 2]) -> Option<String> {
+    (0..3).find_map(|k| {
+        (q[k] < travel[0][k] - GUARD_MM || q[k] > travel[1][k] + GUARD_MM).then(|| {
+            format!(
+                "machine {} at {:.3} mm, outside its travel {} to {} mm",
+                ["X", "Y", "Z"][k],
+                q[k],
+                travel[0][k],
+                travel[1][k]
+            )
+        })
+    })
+}
+fn rotary_in_travel(kinematics: &Kinematics, rotary: &[f64; 2]) -> Result<(), String> {
+    for (j, v) in kinematics.joints.iter().zip(rotary) {
+        if let Some([low, high]) = j.travel_rad
+            && !(low - GUARD_MM..=high + GUARD_MM).contains(v)
+        {
+            return Err(format!(
+                "{} at {:.3}° is outside its travel {:.3}° to {:.3}°",
+                j.word,
+                v.to_degrees(),
+                low.to_degrees(),
+                high.to_degrees()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl RotaryMachine {
+    /// Every linear joint inside its travel throughout `motion` (2.7), else
+    /// a refusal naming the axis. A planned turn of the tool axis names no
+    /// joint yet: it is checked as lowered.
+    fn check_travel(
+        &self,
+        frame: &WorkFrame,
+        tool: &ToolAssembly,
+        motion: &Motion,
+        tolerance_mm: f64,
+    ) -> Result<(), String> {
+        let machine = self.kinematics.prepare()?;
+        let gauge = tool.gauge_length_mm;
+        let travel = [self.min_mm, self.max_mm];
+        let refuse = |what: String, rotary: &[f64; 2]| {
+            Err(format!(
+                "motion {} of operation {}: with {} tool {} needs {what}: move the part on the machine, or the setup's start or the operation, so the machine reaches it",
+                motion.id,
+                motion.operation,
+                angles(&self.kinematics, rotary),
+                tool.id
+            ))
+        };
+        let joints = |tip: Vec3, rotary: &[f64; 2]| machine.linear(tip, rotary, gauge);
+        let ends = [motion.curve.start(), motion.curve.end()].map(|p| frame.to_design(p));
+        match motion.axis {
+            AxisLaw::Turn { .. } => Ok(()),
+            AxisLaw::Fixed => {
+                // A position on a limit is inside; the joints here are
+                // computed, so it may come out a rounding beyond it.
+                let box_mm = Travel::tip(
+                    self.min_mm.map(|v| v - GUARD_MM),
+                    self.max_mm.map(|v| v + GUARD_MM),
+                );
+                let found = curve_calibrated(
+                    &slides(&machine, &self.rotary_rad, frame, gauge),
+                    &box_mm,
+                    &Calibration::NONE,
+                    &motion.curve.prepare(tolerance_mm)?,
+                    ArcGap::Planned,
+                )?;
+                match found {
+                    None => Ok(()),
+                    Some(f) => refuse(
+                        outside(f.machine_mm, travel).unwrap_or_else(|| {
+                            format!("machine {} beyond its travel", ["X", "Y", "Z"][f.axis])
+                        }),
+                        &self.rotary_rad,
+                    ),
+                }
+            }
+            AxisLaw::Joints { from_rad, to_rad } | AxisLaw::TipLine { from_rad, to_rad } => {
+                for (tip, rotary) in ends.into_iter().zip([from_rad, to_rad]) {
+                    rotary_in_travel(&self.kinematics, &rotary)
+                        .map_err(|e| format!("motion {}: {e}", motion.id))?;
+                    if let Some(what) = outside(joints(tip, &rotary), travel) {
+                        return refuse(what, &rotary);
+                    }
+                }
+                if matches!(motion.axis, AxisLaw::Joints { .. }) {
+                    // Each joint runs straight between two values inside.
+                    return Ok(());
+                }
+                // The tip runs its line, so the linear joints do not: a
+                // stretch is inside when its middle is, by more than the
+                // joints can move in half of it (4.1).
+                let poses = [0, 1].map(|k| Pose {
+                    tip: ends[k],
+                    axis: machine.axis(&[from_rad, to_rad][k]),
+                });
+                let speed =
+                    machine.linear_speed_bound(&poses[0], &poses[1], [&from_rad, &to_rad], gauge);
+                let mut stack = vec![(0., 1.)];
+                let mut stretches = 0;
+                while let Some((a, b)) = stack.pop() {
+                    let s: f64 = (a + b) / 2.;
+                    stretches += 1;
+                    let rotary: [f64; 2] =
+                        std::array::from_fn(|k| from_rad[k] + s * (to_rad[k] - from_rad[k]));
+                    let q = joints(along(ends[0], sub(ends[1], ends[0]), s), &rotary);
+                    if let Some(what) = outside(q, travel) {
+                        return refuse(what, &rotary);
+                    }
+                    let slack = speed * (b - a) / 2.;
+                    let inside =
+                        (0..3).all(|k| q[k] - slack >= travel[0][k] && q[k] + slack <= travel[1][k]);
+                    // Within a millionth of a millimetre of a pose that is
+                    // inside: on the limit, which is inside.
+                    if !inside && slack > 1e-6 {
+                        if stretches > 100_000 {
+                            return refuse(
+                                "a linear axis to run along its travel limit, where it is not shown to stay inside"
+                                    .into(),
+                                &rotary,
+                            );
+                        }
+                        stack.extend([(s, b), (a, s)]);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl IndexedSetup {
+    /// Whether the setup's coordinates and grid are the stock's own, so the
+    /// stock's height view is the setup's.
+    pub(crate) fn upright(&self, stock: &DexelStockSpec) -> bool {
+        self.frame == WorkFrame::identity() && stock.view_spec().is_ok_and(|v| v == self.view)
+    }
+    pub(crate) fn validate(&self, stock: &DexelStockSpec) -> Result<(), String> {
+        self.frame.validate()?;
+        self.view.grid()?;
+        if let Some(a) = self.start_axis {
+            let square = dot(a, a);
+            if !square.is_finite() || (square - 1.).abs() > 1e-9 {
+                return Err("start_axis must be a unit vector".into());
+            }
+        }
+        if let Some(p) = corners(stock.min_mm, stock.max_mm)
+            .map(|c| into_setup(&self.frame, c))
+            .into_iter()
+            .find(|p| {
+                (0..3).any(|k| {
+                    p[k] < self.view.min_mm[k] - GUARD_MM || p[k] > self.view.max_mm[k] + GUARD_MM
+                })
+            })
+        {
+            return Err(format!(
+                "the setup's planning grid must cover the whole stock: its corner at {p:?} (setup coordinates) is outside the grid {:?} to {:?}",
+                self.view.min_mm, self.view.max_mm
+            ));
+        }
+        let Some(m) = &self.machine else {
+            return if self.next.is_some() {
+                Err("turning the machine to the next setup needs its rotary kinematics".into())
+            } else {
+                Ok(())
+            };
+        };
+        let machine = m.kinematics.prepare()?;
+        if !point_ok(m.min_mm)
+            || !point_ok(m.max_mm)
+            || (0..3).any(|k| m.min_mm[k] >= m.max_mm[k])
+        {
+            return Err(
+                "a rotary machine needs the finite travel of X, Y and Z, low before high".into(),
+            );
+        }
+        if let Some(word) = m
+            .clamps
+            .iter()
+            .enumerate()
+            .find(|(k, w)| {
+                m.clamps[..*k].contains(w) || !m.kinematics.joints.iter().any(|j| j.word == **w)
+            })
+            .map(|(_, w)| w)
+        {
+            return Err(format!(
+                "clamp {word} names no rotary joint of the machine, or names one twice"
+            ));
+        }
+        if m.model
+            .as_ref()
+            .is_some_and(|b| b.kinematics.as_ref() != Some(&m.kinematics))
+        {
+            return Err("the machine model's kinematics differ from the setup's: declare the same Kinematics in both".into());
+        }
+        let points = |rotary: &[f64; 2], frame: &WorkFrame, what: &str| -> Result<(), String> {
+            if rotary.iter().any(|v| !v.is_finite()) {
+                return Err(format!("{what}: rotary joint values must be finite"));
+            }
+            rotary_in_travel(&m.kinematics, rotary).map_err(|e| format!("{what}: {e}"))?;
+            if crate::kinematics::angle_between(machine.axis(rotary), frame.z) > SAME_AXIS_RAD {
+                return Err(format!(
+                    "{what}: {} does not point the tool along the setup's +Z",
+                    angles(&m.kinematics, rotary)
+                ));
+            }
+            Ok(())
+        };
+        points(&m.rotary_rad, &self.frame, "setup")?;
+        if let Some(n) = &self.next {
+            n.frame.validate()?;
+            if !valid_id(&n.setup)
+                || !point_ok(n.start_mm)
+                || n.first_gauge_mm
+                    .is_some_and(|g| !(g.is_finite() && g > 0. && g <= 1e6))
+            {
+                return Err("the next setup needs its id, a finite start and tool length".into());
+            }
+            let what = format!("next setup {}", n.setup);
+            points(&n.rotary_rad, &n.frame, &what)?;
+            if !point_ok(n.index_position_mm) {
+                return Err(format!("{what}: index_position_mm must be finite"));
+            }
+            if let Some(e) = outside(n.index_position_mm, [m.min_mm, m.max_mm]) {
+                return Err(format!("{what}: index_position_mm puts {e}"));
+            }
+        }
+        Ok(())
+    }
+    /// The setup's height view of the shared stock (6.1), as the run's
+    /// planners and checks read it, at the run's cursor `generation`.
+    pub(crate) fn view_of(
+        &self,
+        stock: &DexelStock,
+        generation: u64,
+        contact: bool,
+        cancel: &impl CancelSignal,
+    ) -> Result<Stock, String> {
+        let seen = stock.setup_view(&self.view, &self.frame, cancel)?;
+        self.view_from(seen.cells().to_vec(), generation, contact, cancel)
+    }
+    /// A second view of the same material beside the one the run holds: each
+    /// is an upper bound, so the lower of the two is.
+    pub(crate) fn view_refreshed(
+        &self,
+        held: &Stock,
+        stock: &DexelStock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Stock, String> {
+        let seen = stock.setup_view(&self.view, &self.frame, cancel)?;
+        if seen.cells().len() != held.cells().len() {
+            return Err("the setup's view does not match its grid".into());
+        }
+        let cells = held
+            .cells()
+            .iter()
+            .zip(seen.cells())
+            .map(|(a, b)| {
+                let upper_mm = a.upper_mm.min(b.upper_mm);
+                crate::stock::HeightBounds {
+                    lower_mm: a.lower_mm.max(b.lower_mm).min(upper_mm),
+                    upper_mm,
+                }
+            })
+            .collect();
+        self.view_from(
+            cells,
+            held.generation(),
+            held.contact_index().is_some(),
+            cancel,
+        )
+    }
+    fn view_from(
+        &self,
+        cells: Vec<crate::stock::HeightBounds>,
+        generation: u64,
+        contact: bool,
+        cancel: &impl CancelSignal,
+    ) -> Result<Stock, String> {
+        // A snapshot claims no history: material may hang over an empty
+        // place that an earlier setup cut from another side.
+        let mut view = Stock::from_snapshot(StockSnapshot {
+            spec: self.view.clone(),
+            generation,
+            cells,
+        })?;
+        if contact {
+            view.enable_contact_queries(cancel)?;
+        }
+        Ok(view)
+    }
+    pub(crate) fn check_travel(
+        &self,
+        tool: &ToolAssembly,
+        motion: &Motion,
+        tolerance_mm: f64,
+    ) -> Result<(), String> {
+        match &self.machine {
+            Some(m) => m.check_travel(&self.frame, tool, motion, tolerance_mm),
+            None => Ok(()),
+        }
+    }
+    /// The moves that turn the machine to the next setup (6.2), each proven
+    /// to touch neither the stock nor, where the machine's bodies are
+    /// declared, any of them; none when no setup follows on this machine.
+    /// `position`: the tip of `tool`, in the setup's coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn index_steps(
+        &self,
+        operation: &str,
+        tool: &PreparedAssembly,
+        position: Vec3,
+        first_id: u64,
+        stock: &DexelStock,
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<IndexStep>, String> {
+        let (Some(machine), Some(next)) = (&self.machine, &self.next) else {
+            return Ok(vec![]);
+        };
+        let prepared = machine.kinematics.prepare()?;
+        let (from, to) = (machine.rotary_rad, next.rotary_rad);
+        // A control that moves its axes each at its own rate in a rapid
+        // takes two rotary joints through angles no line describes: they
+        // then turn one after the other, and the path is certain. So also
+        // where the machine's model does not say.
+        let together = machine
+            .model
+            .as_ref()
+            .is_some_and(|m| m.rapid_mode == RapidMode::Linear);
+        let one = |k: usize| {
+            let mut middle = from;
+            middle[k] = to[k];
+            vec![from, middle, to]
+        };
+        let paths = if from == to {
+            vec![vec![from]]
+        } else if from[0] != to[0] && from[1] != to[1] && !together {
+            vec![one(0), one(1)]
+        } else {
+            vec![vec![from, to]]
+        };
+        let mut refusal = None;
+        for path in paths {
+            let made = self.index_path(
+                (operation, tool, position, first_id),
+                (machine, &prepared, next),
+                &path,
+                stock,
+                options,
+                cancel,
+            );
+            match made {
+                Ok(steps) => return Ok(steps),
+                Err(e) if cancel.is_cancelled() => return Err(e),
+                Err(e) => {
+                    refusal.get_or_insert(e);
+                }
+            }
+        }
+        Err(refusal.unwrap_or_else(|| "the index move has no path".into()))
+    }
+    fn index_path(
+        &self,
+        (operation, tool, position, first_id): (&str, &PreparedAssembly, Vec3, u64),
+        (machine, prepared, next): (&RotaryMachine, &PreparedKinematics, &NextSetup),
+        path: &[[f64; 2]],
+        stock: &DexelStock,
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<IndexStep>, String> {
+        let gauge = tool.definition().gauge_length_mm;
+        let (from, to) = (machine.rotary_rad, next.rotary_rad);
+        let clear_of = next.index_position_mm;
+        let tip_at = |rotary: [f64; 2]| {
+            let joints = Joints {
+                linear_mm: clear_of,
+                rotary_rad: rotary,
+            };
+            into_setup(&self.frame, prepared.forward(&joints, gauge).tip)
+        };
+        // Each move: what it is, where the tip ends, and the rotary joints
+        // over it (none: the setup's own, the tool along its +Z).
+        type Leg = (String, Vec3, Option<[[f64; 2]; 2]>);
+        let mut legs: Vec<Leg> = vec![];
+        // Out along the tool first, then across.
+        let q = prepared.linear(self.frame.to_design(position), &from, gauge);
+        let up = dot(
+            sub(clear_of, q),
+            slide_direction(prepared, &from, self.frame.z),
+        );
+        let mut over = tip_at(from);
+        if up > MIN_LINE_MM {
+            let raised = [position[0], position[1], position[2] + up];
+            over[2] = raised[2];
+            legs.push(("the retract".into(), raised, None));
+        }
+        legs.push(("the move to the index position".into(), over, None));
+        for pair in path.windows(2) {
+            legs.push((
+                format!(
+                    "turning from {} to {}",
+                    angles(&machine.kinematics, &pair[0]),
+                    angles(&machine.kinematics, &pair[1])
+                ),
+                tip_at(pair[1]),
+                Some([pair[0], pair[1]]),
+            ));
+        }
+        // To the next setup's start: across, then in along its tool axis.
+        let lift = next.first_gauge_mm.map_or(0., |g| g - gauge);
+        let arrive = next
+            .frame
+            .to_design(along(next.start_mm, [0., 0., 1.], lift));
+        let q = prepared.linear(arrive, &to, gauge);
+        let down = dot(
+            sub(clear_of, q),
+            slide_direction(prepared, &to, next.frame.z),
+        );
+        let held = Some([to, to]);
+        if down > MIN_LINE_MM {
+            let above = along(arrive, next.frame.z, down);
+            legs.push((
+                "the move over the next setup's start".into(),
+                into_setup(&self.frame, above),
+                held,
+            ));
+        }
+        legs.push((
+            "the approach to the next setup's start".into(),
+            into_setup(&self.frame, arrive),
+            held,
+        ));
+
+        let turning: Vec<&String> = machine
+            .kinematics
+            .joints
+            .iter()
+            .enumerate()
+            .filter(|(k, j)| from[*k] != to[*k] && machine.clamps.contains(&j.word))
+            .map(|(_, j)| &j.word)
+            .collect();
+        let brakes = |on: bool| {
+            IndexStep::Events(
+                turning
+                    .iter()
+                    .map(|word| Event::RotaryClamp {
+                        joint: (*word).clone(),
+                        on,
+                    })
+                    .collect(),
+            )
+        };
+        let (mut start, mut id) = (position, first_id);
+        let mut steps = vec![];
+        let mut released = false;
+        for (what, end, rotary) in legs {
+            let turns = rotary.is_some_and(|[a, b]| a != b);
+            if !turns && length(sub(end, start)) <= MIN_LINE_MM {
+                continue;
+            }
+            if turns != released && !turning.is_empty() {
+                steps.push(brakes(!turns));
+                released = turns;
+            }
+            let motion = Motion {
+                id,
+                operation: operation.into(),
+                tool: tool.definition().id.clone(),
+                kind: MoveKind::Rapid,
+                curve: Curve::Line { start, end },
+                feed_mm_min: None,
+                axis: rotary.map_or(AxisLaw::Fixed, |[from_rad, to_rad]| AxisLaw::Joints {
+                    from_rad,
+                    to_rad,
+                }),
+            };
+            self.prove_index_move(&motion, tool, machine, prepared, stock, options, cancel)
+                .map_err(|e| {
+                    if cancel.is_cancelled() {
+                        e
+                    } else {
+                        format!("index move to setup {}: {what}: {e}", next.setup)
+                    }
+                })?;
+            steps.push(IndexStep::Move {
+                what,
+                motion: Box::new(motion),
+            });
+            start = end;
+            id = id.checked_add(1).ok_or("motion ID overflow")?;
+        }
+        if released {
+            steps.push(brakes(true));
+        }
+        Ok(steps)
+    }
+    /// The tool against the stock in the part's coordinates, where the stock
+    /// turning past the tool is the tool moving round the stock, and every
+    /// declared body of the machine against the others, the fixtures and the
+    /// stock.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_index_move(
+        &self,
+        motion: &Motion,
+        tool: &PreparedAssembly,
+        machine: &RotaryMachine,
+        prepared: &PreparedKinematics,
+        stock: &DexelStock,
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        const FIX: &str = "state an index_position_mm farther from the part and what holds it, end the setup higher above the stock, or start the next one higher";
+        let gauge = tool.definition().gauge_length_mm;
+        machine.check_travel(&self.frame, tool.definition(), motion, options.tolerance_mm)?;
+        let pose = PoseMove::of(
+            motion,
+            &self.frame,
+            options.tolerance_mm,
+            Some((prepared, gauge)),
+        )?;
+        if !stock.proves_clear_pose(tool, &pose, options, cancel)? {
+            return Err(format!(
+                "tool {} may touch the stock on the way: {FIX}",
+                tool.definition().id
+            ));
+        }
+        let Some(model) = &machine.model else {
+            return Ok(());
+        };
+        let rotary = match motion.axis {
+            AxisLaw::Joints { from_rad, to_rad } => [from_rad, to_rad],
+            _ => [machine.rotary_rad; 2],
+        };
+        let [a, b] = [
+            (motion.curve.start(), rotary[0]),
+            (motion.curve.end(), rotary[1]),
+        ]
+        .map(|(tip, rotary_rad)| Joints {
+            linear_mm: prepared.linear(self.frame.to_design(tip), &rotary_rad, gauge),
+            rotary_rad,
+        });
+        let report = model.check_joint_move(&a, &b, gauge, tool, Some(stock), false, cancel)?;
+        if let Some(c) = report.contact {
+            return Err(format!(
+                "{} and {} may touch at {}: {FIX}",
+                c.first,
+                c.second,
+                angles(&machine.kinematics, &c.rotary_rad)
+            ));
+        }
+        if let Some(why) = report.uncertain {
+            return Err(format!("not shown clear of the machine ({why}): {FIX}"));
+        }
+        Ok(())
+    }
+}
+
+/// One step of the way to the next setup.
+pub(crate) enum IndexStep {
+    Move { what: String, motion: Box<Motion> },
+    Events(Vec<Event>),
+}
+
+/// The tool's motion in the stock's coordinates.
+pub(crate) fn stock_pose(
+    setup: Option<&IndexedSetup>,
+    tool: &ToolAssembly,
+    motion: &Motion,
+    tolerance_mm: f64,
+) -> Result<PoseMove, String> {
+    // Only a law of the joints needs the machine.
+    let machine = match motion.axis {
+        AxisLaw::TipLine { .. } | AxisLaw::Joints { .. } => setup
+            .and_then(|s| s.machine.as_ref())
+            .map(|m| m.kinematics.prepare())
+            .transpose()?,
+        AxisLaw::Fixed | AxisLaw::Turn { .. } => None,
+    };
+    let plain = WorkFrame::identity();
+    PoseMove::of(
+        motion,
+        setup.map_or(&plain, |s| &s.frame),
+        tolerance_mm,
+        machine.as_ref().map(|m| (m, tool.gauge_length_mm)),
+    )
+}
+/// The tool's motion in the setup's own coordinates.
+pub(crate) fn setup_pose(
+    setup: Option<&IndexedSetup>,
+    tool: &ToolAssembly,
+    motion: &Motion,
+    tolerance_mm: f64,
+) -> Result<PoseMove, String> {
+    let pose = stock_pose(setup, tool, motion, tolerance_mm)?;
+    match setup {
+        Some(s) if s.frame != WorkFrame::identity() => pose.placed(&inverse(&s.frame)),
+        _ => Ok(pose),
+    }
+}
+/// The frame that places the part in the setup's coordinates.
+fn inverse(frame: &WorkFrame) -> WorkFrame {
+    let row = |k: usize| [frame.x[k], frame.y[k], frame.z[k]];
+    WorkFrame {
+        origin_mm: into_setup(frame, [0.; 3]),
+        x: row(0),
+        y: row(1),
+        z: row(2),
+    }
+}
+/// The tool axis at the two ends of a move, in the setup's coordinates.
+pub(crate) fn axis_ends(
+    setup: Option<&IndexedSetup>,
+    motion: &Motion,
+) -> Result<[Vec3; 2], String> {
+    match motion.axis {
+        AxisLaw::Fixed => Ok([[0., 0., 1.]; 2]),
+        AxisLaw::Turn {
+            start,
+            about,
+            angle_rad,
+        } => Ok([start, rotate(about, angle_rad, start)]),
+        AxisLaw::TipLine { from_rad, to_rad } | AxisLaw::Joints { from_rad, to_rad } => {
+            let setup = setup
+                .and_then(|s| s.machine.as_ref().map(|m| (s, m)))
+                .ok_or_else(|| {
+                    format!(
+                        "motion {}: a move of the rotary joints needs the setup's machine kinematics",
+                        motion.id
+                    )
+                })?;
+            let machine = setup.1.kinematics.prepare()?;
+            Ok([from_rad, to_rad]
+                .map(|r| direction_into_setup(&setup.0.frame, machine.axis(&r))))
+        }
+    }
+}
+/// Whether two tool axes are one, up to the solution of a machine's joints.
+pub(crate) fn same_axis(a: Vec3, b: Vec3) -> bool {
+    crate::kinematics::angle_between(a, b) <= SAME_AXIS_RAD
+}
+
+/// `motion` in stock coordinates and the stock axis its tool is along, when
+/// every axis of `frame` is a stock axis exactly: a curve stays a line, arc
+/// or helix of a principal plane then, and the signed-axis kernel sweeps it.
+pub(crate) fn on_stock_axes(motion: &Motion, frame: &WorkFrame) -> Option<(Motion, Axis)> {
+    let axes = [
+        stock_axis(frame.x)?,
+        stock_axis(frame.y)?,
+        stock_axis(frame.z)?,
+    ];
+    let axis = match axes[2] {
+        (0, s) if s > 0. => Axis::PosX,
+        (0, _) => Axis::NegX,
+        (1, s) if s > 0. => Axis::PosY,
+        (1, _) => Axis::NegY,
+        (_, s) if s > 0. => Axis::PosZ,
+        _ => Axis::NegZ,
+    };
+    let place = |p: Vec3| frame.to_design(p);
+    // The plane square to where its normal goes. A right-handed turn about
+    // the normal stays one, so against a negative stock axis its sign flips.
+    let turned = |plane: Plane, sweep_rad: f64| {
+        let (k, sign) = axes[plane.axes()[2]];
+        ([Plane::Yz, Plane::Xz, Plane::Xy][k], sign * sweep_rad)
+    };
+    let curve = match motion.curve {
+        Curve::Line { start, end } => Curve::Line {
+            start: place(start),
+            end: place(end),
+        },
+        Curve::Arc {
+            start,
+            end,
+            center,
+            plane,
+            sweep_rad,
+        } => {
+            let (plane, sweep_rad) = turned(plane, sweep_rad);
+            Curve::Arc {
+                start: place(start),
+                end: place(end),
+                center: place(center),
+                plane,
+                sweep_rad,
+            }
+        }
+        Curve::Helix {
+            start,
+            end,
+            center,
+            plane,
+            sweep_rad,
+        } => {
+            let (plane, sweep_rad) = turned(plane, sweep_rad);
+            Curve::Helix {
+                start: place(start),
+                end: place(end),
+                center: place(center),
+                plane,
+                sweep_rad,
+            }
+        }
+    };
+    Some((
+        Motion {
+            curve,
+            ..motion.clone()
+        },
+        axis,
+    ))
+}
+
+/// The stock change of `fraction` of `motion` (6.1): by the signed-axis
+/// kernel where the tool stands along a stock axis, by the general one
+/// otherwise.
+pub(crate) fn sweep(
+    setup: Option<&IndexedSetup>,
+    stock: &DexelStock,
+    tool: &PreparedAssembly,
+    motion: &Motion,
+    fraction: f64,
+    options: SweepOptions,
+    cancel: &impl CancelSignal,
+) -> Result<DexelDelta, String> {
+    if motion.axis.is_fixed() {
+        let plain = WorkFrame::identity();
+        let frame = setup.map_or(&plain, |s| &s.frame);
+        if *frame == plain {
+            return stock.preview_sweep(tool, motion, fraction, options, cancel);
+        }
+        if let Some((placed, axis)) = on_stock_axes(motion, frame) {
+            // An arc round the tool's own direction keeps its height: its
+            // chords are as long as the chord error allows.
+            let level = matches!(
+                motion.curve,
+                Curve::Arc {
+                    plane: Plane::Xy,
+                    ..
+                }
+            );
+            let options = SweepOptions {
+                max_tip_step_mm: if level { 10. } else { options.max_tip_step_mm },
+                ..options
+            };
+            return stock.preview_sweep_axis(tool, &placed, fraction, axis, options, cancel);
+        }
+    }
+    let pose = stock_pose(setup, tool.definition(), motion, options.tolerance_mm)?;
+    stock.preview_sweep_pose(tool, motion, &pose, fraction, options, cancel)
+}
+
+/// What the setup's own cuts along the tool axis have emptied. A stock that
+/// was cut from other sides is no height field, so "nothing above an empty
+/// place" does not hold; these two facts do:
+///
+/// - a tool that goes where its own cut along the same line already took it
+///   touches nothing: the cut removed what the cutting part met, the rest of
+///   the assembly was proven clear, and stock is only ever lost;
+/// - a flat cutter of radius `R` fed along its axis from tip height `d` to
+///   `c` leaves the cylinder of radius `R` from `c` to `d` plus its cutting
+///   length empty, and a bar inside that cylinder touches nothing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Bored {
+    /// Tip heights reached by cuts of one tool along one line.
+    cuts: HashMap<(String, [u64; 2]), [f64; 2]>,
+    /// The bore the oriented-spindle shifts of the moment are in.
+    shift: Option<(String, [f64; 2])>,
+}
+impl Bored {
+    fn key(tool: &str, p: Vec3) -> (String, [u64; 2]) {
+        (tool.to_string(), [p[0].to_bits(), p[1].to_bits()])
+    }
+    fn axial(motion: &Motion) -> Option<[Vec3; 2]> {
+        match motion.curve {
+            Curve::Line { start, end }
+                if motion.axis.is_fixed() && start[0] == end[0] && start[1] == end[1] =>
+            {
+                Some([start, end])
+            }
+            _ => None,
+        }
+    }
+    /// The bore a shift from `start` begins in.
+    fn bore(&self, tool: &str, start: Vec3) -> Option<[f64; 2]> {
+        match &self.shift {
+            Some((t, xy)) => (t == tool).then_some(*xy),
+            None => self
+                .cuts
+                .get(&Self::key(tool, start))
+                .is_some_and(|[c, d]| (*c..=*d).contains(&start[2]))
+                .then_some([start[0], start[1]]),
+        }
+    }
+    pub(crate) fn record(&mut self, motion: &Motion) {
+        if motion.kind == MoveKind::Shift {
+            if self.shift.is_none() {
+                self.shift = self
+                    .bore(&motion.tool, motion.curve.start())
+                    .map(|xy| (motion.tool.clone(), xy));
+            }
+            return;
+        }
+        self.shift = None;
+        if let Some([a, b]) = Self::axial(motion)
+            && motion.kind.cuts()
+        {
+            let cut = [a[2].min(b[2]), a[2].max(b[2])];
+            let held = self
+                .cuts
+                .entry(Self::key(&motion.tool, a))
+                .or_insert(cut);
+            *held = if cut[0] <= held[1] && held[0] <= cut[1] {
+                [cut[0].min(held[0]), cut[1].max(held[1])]
+            } else {
+                cut
+            };
+        }
+    }
+    /// Whether the whole assembly is shown clear of the stock along
+    /// `motion`. `ceiling_mm`: no stock above this height (setup
+    /// coordinates). `prove` shows a move clear from the stock's rays.
+    pub(crate) fn clear(
+        &self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        ceiling_mm: f64,
+        tolerance_mm: f64,
+        prove: impl Fn(&Motion) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        if motion.kind == MoveKind::Shift {
+            return Ok(self.shift_clear(tool, motion, ceiling_mm, tolerance_mm)? || prove(motion)?);
+        }
+        let Some([a, b]) = Self::axial(motion) else {
+            return prove(motion);
+        };
+        let (low, high) = (a[2].min(b[2]), a[2].max(b[2]));
+        match self.cuts.get(&Self::key(&motion.tool, a)) {
+            Some([c, d]) if *c <= low && high <= *d => Ok(true),
+            // Along the cut as far as it goes; the rest by the rays.
+            Some([c, d]) if *c <= low && low < *d => prove(&Motion {
+                curve: Curve::Line {
+                    start: [a[0], a[1], *d],
+                    // Never too short to be a line.
+                    end: [a[0], a[1], high.max(*d + 1e-6)],
+                },
+                ..motion.clone()
+            }),
+            _ => prove(motion),
+        }
+    }
+    fn shift_clear(
+        &self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        ceiling_mm: f64,
+        tolerance_mm: f64,
+    ) -> Result<bool, String> {
+        let (start, end) = (motion.curve.start(), motion.curve.end());
+        let Some(xy) = self.bore(&motion.tool, start) else {
+            return Ok(false);
+        };
+        let Some([bottom, top]) = self
+            .cuts
+            .get(&Self::key(&motion.tool, [xy[0], xy[1], 0.]))
+            .copied()
+        else {
+            return Ok(false);
+        };
+        let cutter = tool.cutter().definition();
+        let radius = cutter.diameter_mm / 2.;
+        // The full radius from the tip up, or the bottom is not a cylinder.
+        if tool.cutter().tip_height_at_radius(radius) != Some(0.) || start[2].min(end[2]) < bottom {
+            return Ok(false);
+        }
+        let emptied = top + cutter.cutting_length_mm;
+        let offset = [start, end]
+            .map(|p| metallic::hypot(p[0] - xy[0], p[1] - xy[1]))
+            .into_iter()
+            .fold(0., f64::max);
+        let guard = crate::verification::path_error(motion, tolerance_mm);
+        // The stopped bar is within its neck but for the edge, which points
+        // back toward the bore's axis (the motion validator keeps it so).
+        let bar = cutter
+            .neck
+            .as_ref()
+            .map_or(cutter.diameter_mm, |n| n.diameter_mm)
+            / 2.;
+        let highest = start[2].max(end[2]);
+        Ok(crate::verification::parts(tool)?.iter().all(|p| {
+            let r = if p.kind == crate::verification::ToolPart::Cutter {
+                bar
+            } else {
+                p.radius.max_over(p.min, p.max)
+            };
+            r + offset <= radius - guard && (highest + p.max <= emptied || ceiling_mm <= emptied)
+        }))
+    }
+}
+
+/// What a job's setups need chosen before any of them runs.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRequest {
+    pub stock: DexelStockSpec,
+    pub setups: Vec<SetupRequest>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupRequest {
+    pub id: String,
+    pub frame: WorkFrame,
+    /// The planning grid; None: the stock's extent as this setup sees it, at
+    /// the stock's cell size.
+    #[serde(default)]
+    pub view: Option<StockSpec>,
+    /// Where the setup starts, in its own coordinates.
+    pub start_mm: Vec3,
+    /// The gauge lengths of the tools it uses.
+    pub gauges_mm: Vec<f64>,
+    #[serde(default)]
+    pub rotary: Option<RotaryRequest>,
+    /// Machine X, Y, Z while the machine turns to this setup.
+    #[serde(default)]
+    pub index_position_mm: Option<Vec3>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotaryRequest {
+    pub kinematics: Kinematics,
+    pub min_mm: Vec3,
+    pub max_mm: Vec3,
+    /// The person's own choice of rotary values.
+    #[serde(default)]
+    pub rotary_rad: Option<[f64; 2]>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct SetupChoice {
+    pub setup: String,
+    pub view: StockSpec,
+    pub rotary: Option<RotaryChoice>,
+    /// The machine turns to this setup from the one before (the part stays
+    /// where it is held).
+    pub indexed: bool,
+}
+/// The rotary values a setup runs at (6.3), and why.
+#[derive(Clone, Debug, Serialize)]
+pub struct RotaryChoice {
+    pub rotary_rad: [f64; 2],
+    /// The least time from the setup before, by the declared joint rates.
+    pub index_time_s: f64,
+    /// The range of machine X, Y, Z over the setup's stock and start.
+    pub linear_mm: [Vec3; 2],
+    /// That whole range is inside the travel. Otherwise only the setup's
+    /// start is, and each move is checked as it is planned.
+    pub whole_stock_in_travel: bool,
+    /// The turn of the setup's X from machine X, about the tool.
+    pub x_turn_rad: f64,
+    /// The solutions not taken.
+    pub others: Vec<RotaryAlternative>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct RotaryAlternative {
+    pub rotary_rad: [f64; 2],
+    pub index_time_s: f64,
+    pub linear_mm: [Vec3; 2],
+    pub reason: String,
+}
+
+/// The stock's extent in a setup's coordinates.
+fn view_box(stock: &DexelStockSpec, frame: &WorkFrame) -> StockSpec {
+    let aligned = [frame.x, frame.y, frame.z]
+        .into_iter()
+        .all(|v| stock_axis(v).is_some());
+    let room = if aligned { 0. } else { VIEW_ROOM_MM };
+    let all = corners(stock.min_mm, stock.max_mm).map(|c| into_setup(frame, c));
+    let extreme = |pick: fn(f64, f64) -> f64, from: f64, room: f64| -> Vec3 {
+        std::array::from_fn(|k| all.iter().map(|p| p[k]).fold(from, pick) + room)
+    };
+    StockSpec {
+        version: 1,
+        units: "mm".into(),
+        min_mm: extreme(f64::min, f64::INFINITY, -room),
+        max_mm: extreme(f64::max, f64::NEG_INFINITY, room),
+        cell_size_mm: stock.cell_size_mm,
+        max_cells: stock.max_rays,
+    }
+}
+
+/// Choose every setup's planning grid and rotary values, in order (6.3), or
+/// refuse the job, naming the setup, before anything moves.
+pub fn plan_setups(job: &JobRequest) -> Result<Vec<SetupChoice>, String> {
+    job.stock.grid()?;
+    let mut out: Vec<SetupChoice> = vec![];
+    let mut before: Option<(&SetupRequest, &RotaryRequest, [f64; 2])> = None;
+    for setup in &job.setups {
+        let named = |e: String| format!("setup {}: {e}", setup.id);
+        setup.frame.validate().map_err(named)?;
+        if !point_ok(setup.start_mm)
+            || setup.gauges_mm.is_empty()
+            || setup.gauges_mm.iter().any(|g| !g.is_finite() || *g <= 0.)
+        {
+            return Err(named(
+                "it needs a finite start and the gauge lengths of its tools".into(),
+            ));
+        }
+        let view = setup
+            .view
+            .clone()
+            .unwrap_or_else(|| view_box(&job.stock, &setup.frame));
+        view.grid().map_err(named)?;
+        let mut indexed = false;
+        let rotary = match &setup.rotary {
+            None => {
+                if setup.index_position_mm.is_some() {
+                    return Err(named("index_position_mm is where a machine's linear axes stand while its rotary joints turn: state the machine too (Setup.rotary)".into()));
+                }
+                before = None;
+                None
+            }
+            Some(r) => {
+                // The part stays held and the machine turns, or it is
+                // another machine or another holding, set up by hand.
+                let same = before.filter(|(_, b, _)| b.kinematics == r.kinematics);
+                if let Some((previous, _, _)) = same {
+                    indexed = true;
+                    if setup.index_position_mm.is_none() {
+                        return Err(named(format!(
+                            "the machine turns to it from setup {}: state index_position_mm, the machine X, Y, Z where the tool is clear of the part, its fixture and the turning table or head",
+                            previous.id
+                        )));
+                    }
+                }
+                let choice = choose(r, setup, &view, same.map_or([0.; 2], |(_, _, at)| at))
+                    .map_err(named)?;
+                before = Some((setup, r, choice.rotary_rad));
+                Some(choice)
+            }
+        };
+        out.push(SetupChoice {
+            setup: setup.id.clone(),
+            view,
+            rotary,
+            indexed,
+        });
+    }
+    Ok(out)
+}
+fn choose(
+    r: &RotaryRequest,
+    setup: &SetupRequest,
+    view: &StockSpec,
+    from: [f64; 2],
+) -> Result<RotaryChoice, String> {
+    let machine = r.kinematics.prepare()?;
+    if !point_ok(r.min_mm) || !point_ok(r.max_mm) || (0..3).any(|k| r.min_mm[k] >= r.max_mm[k]) {
+        return Err("a rotary machine needs the finite travel of X, Y and Z, low before high".into());
+    }
+    let axis = setup.frame.z;
+    let mut found: Vec<[f64; 2]> = vec![];
+    for s in machine.reach_axis(axis, from)? {
+        if !found.contains(&s.rotary_rad) {
+            found.push(s.rotary_rad);
+        }
+    }
+    if found.is_empty() {
+        return Err(machine.unreachable(axis));
+    }
+    if let Some(own) = r.rotary_rad {
+        rotary_in_travel(&r.kinematics, &own)?;
+        if own.iter().any(|v| !v.is_finite()) || !same_axis(machine.axis(&own), axis) {
+            return Err(format!(
+                "the stated rotary_deg ({}) does not point the tool along the setup's +Z; {} does",
+                angles(&r.kinematics, &own),
+                angles(&r.kinematics, &found[0])
+            ));
+        }
+        found.retain(|f| *f != own);
+        found.insert(0, own);
+    }
+    let travel = [r.min_mm, r.max_mm];
+    // The linear joints are a rigid image of the tip while the rotary ones
+    // stand (6.4), and move with the tool's length along one line: over a box
+    // and a range of lengths they are extreme at its corners.
+    let range = |rotary: &[f64; 2], points: &[Vec3]| -> [Vec3; 2] {
+        let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+        for gauge in &setup.gauges_mm {
+            for p in points {
+                let q = machine.linear(setup.frame.to_design(*p), rotary, *gauge);
+                for k in 0..3 {
+                    out[0][k] = out[0][k].min(q[k]);
+                    out[1][k] = out[1][k].max(q[k]);
+                }
+            }
+        }
+        out
+    };
+    let beyond = |[low, high]: [Vec3; 2]| outside(low, travel).or_else(|| outside(high, travel));
+    let mut room = corners(view.min_mm, view.max_mm).to_vec();
+    room.push(setup.start_mm);
+    struct Candidate {
+        rotary: [f64; 2],
+        linear: [Vec3; 2],
+        whole: Option<String>,
+        start: Option<String>,
+    }
+    let candidates: Vec<Candidate> = found
+        .iter()
+        .map(|rotary| {
+            let linear = range(rotary, &room);
+            Candidate {
+                rotary: *rotary,
+                linear,
+                whole: beyond(linear),
+                start: beyond(range(rotary, &[setup.start_mm])),
+            }
+        })
+        .collect();
+    let stated = r.rotary_rad.is_some();
+    let taken = if stated {
+        candidates[0].start.is_none().then_some(0)
+    } else {
+        candidates
+            .iter()
+            .position(|c| c.whole.is_none())
+            .or_else(|| candidates.iter().position(|c| c.start.is_none()))
+    };
+    let Some(taken) = taken else {
+        let why: Vec<String> = candidates
+            .iter()
+            .take(if stated { 1 } else { candidates.len() })
+            .map(|c| {
+                format!(
+                    "with {} its start puts {}",
+                    angles(&r.kinematics, &c.rotary),
+                    c.start.as_deref().unwrap_or("nothing outside")
+                )
+            })
+            .collect();
+        return Err(format!(
+            "the machine cannot reach it: {}: move the part on the machine, or the setup's start",
+            why.join("; ")
+        ));
+    };
+    let time = |rotary: &[f64; 2]| machine.index_time_s(&from, rotary);
+    let others = candidates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != taken)
+        .map(|(_, c)| RotaryAlternative {
+            rotary_rad: c.rotary,
+            index_time_s: time(&c.rotary),
+            linear_mm: c.linear,
+            reason: match (&c.start, &c.whole) {
+                _ if stated => "another was stated".into(),
+                (Some(why), _) => format!("the setup's start puts {why}"),
+                (None, Some(why)) if candidates[taken].whole.is_none() => {
+                    format!("over the whole stock it puts {why}")
+                }
+                _ if r.kinematics.prefer.is_some() => {
+                    "comes after the preferred joint sign and the shorter index".into()
+                }
+                _ => "a longer index".into(),
+            },
+        })
+        .collect();
+    let c = &candidates[taken];
+    // The setup's X as the spindle sees it (6.3).
+    let mut x = slide_direction(&machine, &c.rotary, setup.frame.x);
+    for (k, j) in r.kinematics.joints.iter().enumerate() {
+        if j.side == Side::Head {
+            let n = length(j.axis);
+            x = rotate(j.axis.map(|v| v / n), -c.rotary[k], x);
+        }
+    }
+    Ok(RotaryChoice {
+        rotary_rad: c.rotary,
+        index_time_s: time(&c.rotary),
+        linear_mm: c.linear,
+        whole_stock_in_travel: c.whole.is_none(),
+        x_turn_rad: metallic::atan2(x[1], x[0]),
+        others,
+    })
+}

@@ -28,6 +28,9 @@ pub(crate) struct Lifts {
     sections: Vec<(f64, f64)>,
     /// The run's sweep tolerance (`SweepOptions.tolerance_mm`).
     tolerance_mm: f64,
+    /// The stock is cut from other sides too, so it is no height field and
+    /// no cut history proves a column empty: the bounds alone decide.
+    bounds_only: bool,
 }
 
 impl Lifts {
@@ -43,7 +46,16 @@ impl Lifts {
                 .map(|p| (p.radius.max_over(p.min, p.max), p.min))
                 .collect(),
             tolerance_mm,
+            bounds_only: false,
         })
+    }
+    /// For a setup on a job's shared stock (`crate::indexed`), whose whole-
+    /// cell bounds are all there is to go by. The split loses nothing by it:
+    /// the fed part is the retract as planned, and the rest starts above
+    /// every cell within reach, which needs no history.
+    pub(crate) fn by_bounds_only(mut self) -> Self {
+        self.bounds_only = true;
+        self
     }
     /// "Within reach" of a section: its widest radius plus 32 sweep
     /// tolerances (#430's rule, unchanged).
@@ -93,7 +105,7 @@ impl Lifts {
     /// work error, and cannot decide it.
     pub(crate) fn stop(&self, stock: &Stock, start: Vec3, end_z: f64) -> Option<f64> {
         if end_z.partial_cmp(&start[2]) != Some(std::cmp::Ordering::Greater)
-            || !stock.departs_clear(&self.tool, start)
+            || !(self.bounds_only || stock.departs_clear(&self.tool, start))
             || self.bounds_clear(stock, start)
         {
             return None;

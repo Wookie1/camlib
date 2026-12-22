@@ -17,6 +17,8 @@ def _slots(manifest):
         target = check['target']
         if 'surface' in target:
             yield target, 'surface'
+    if config.get('solid') is not None:
+        yield config['solid'], 'surface'
 
 
 def share_geometry(manifest):
@@ -32,6 +34,8 @@ def share_geometry(manifest):
     if result.get('verification') is not None:
         config = result['verification'] = dict(result['verification'])
         config['material'] = [dict(check, target=dict(check['target'])) for check in config.get('material', ())]
+        if config.get('solid') is not None:
+            config['solid'] = dict(config['solid'])
     slots = list(_slots(result))
     if not slots:
         return result

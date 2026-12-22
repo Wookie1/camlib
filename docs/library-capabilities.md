@@ -45,6 +45,7 @@ See [Operations](operations.md) for parameters. Summary:
 | Trace / engrave | Open or closed line/arc paths at depth, no radius offset; or the cutter beside an open path (left/right side offset) |
 | Perfect Mondrian partition panel | A pattern: a square divided into 42 rectangles of equal area, no two the same shape (a published, machine-checked partition), its lines engraved (`mondrian_trace`) or marked on sheet (`mondrian_mark`), each line once; no machining benefit claimed |
 | Undercut | T-slot, keyseat, lollipop and dovetail cutters along paths at one depth under material, entering and leaving through proven-open columns; tri-dexel stock |
+| Several setups on one stock | A job's setups on one tri-dexel stock in the part's coordinates, turned by hand or by up to two rotary joints (3+1, 3+2): each starts from exactly what the ones before left; joint values solved with the travel, the alternatives reported; the index move between setups proven clear of the stock and the declared machine bodies; every move proven against the finished part and the finished stock compared with it once ([details](operations.md#several-setups-on-one-stock)) |
 | Supplied toolpath | `SuppliedToolpath`: the caller's own line/arc/helix moves with their feeds, run unchanged between planned operations through the same stream (stock handed on, per-move checks, material check, export gate, posting and decoding); camlib adds only the rapid travel to the first point; malformed moves refused by index; stock contact checking required; three-axis milling only |
 | Feeds and speeds | `cutting_data`: rpm and feed from surface speed and feed per tooth, chip thinning, ball effective diameter |
 | Probing, tool setting | Surface, outside and inside corner, bore, boss, pocket and web cycles that correct a work offset, and tool length and diameter on a declared tool setter, with a `ProbeTool` (stylus ball, stem, body); protected positioning, measuring moves checked clear until `search_mm` before the expected contact; stock never changed; what is stored recorded as a premise |
@@ -252,7 +253,8 @@ empty space) and resolves walls along the rays across them. The engine sweeps
 a tool along any axis through it, fixed or turning during the move
 (`DexelStock::preview_sweep_pose`), within `SweepOptions.axis_error_mm`, and
 gives an indexed setup the stock's heights along its own Z
-(`DexelStock::setup_view`). Planners
+(`DexelStock::setup_view`): a setup may cut it from any direction
+([several setups on one stock](operations.md#several-setups-on-one-stock)). Planners
 and height-field checks read the run's height view (a valid height-field
 bound of the same material), so three-axis jobs plan the same toolpaths on
 either stock; the rays decide stock contact the height view leaves

@@ -82,6 +82,16 @@ def _motion_digest(m):
     ]
     if c['kind'] != 'line':
         parts.append(struct.pack('<3dBd', *c['center'], _PLANES.index(c['plane']), c['sweep_rad']))
+    axis = m.get('axis')
+    if axis is not None:
+        # Only a tool axis that leaves the program's +Z is written, so a
+        # three-axis motion keeps its digest.
+        values = (
+            (*axis['start'], *axis['about'], axis['angle_rad'])
+            if axis['law'] == 'turn'
+            else (*axis['from_rad'], *axis['to_rad'])
+        )
+        parts.append(axis['law'].encode() + struct.pack(f'<{len(values)}d', *values))
     return hashlib.sha256(b''.join(parts)).digest()
 
 
@@ -112,6 +122,10 @@ def check_tool_change_pose(machine, config):
                 raise ValueError(
                     f"{op['id']}: the tool's D register needs a declared max_register_wear_mm no larger than clearance_wear_mm ({bound})"
                 )
+    if getattr(machine, 'kinematics', None) is not None:
+        # The setup's coordinates turn with the machine: the pose is compared
+        # where both are known, in the program as read back.
+        return
     mode = machine.tool_change_position_mode
     change = config.get('tool_change')
     gauges = {t['id']: t['gauge_length_mm'] for t in config['tools']}
@@ -549,7 +563,11 @@ class PostedRun(RecordedRun):
         if 'rapid_mm_min' in options and options['rapid_mm_min'] != machine.rapid_mm_min:
             raise ValueError("the posted replay's rapid rate is the machine's (Machine.rapid_mm_min)")
         options['rapid_mm_min'] = machine.rapid_mm_min
-        if machine.tool_change_position_mode == 'z_home':
+        planned_tool_change = options.pop('planned_tool_change', None)
+        if getattr(machine, 'kinematics', None) is not None:
+            # In the setup's own coordinates, which turn with the machine.
+            options['tool_change'] = planned_tool_change
+        elif machine.tool_change_position_mode == 'z_home':
             # The decoded program's tool changes go to Z home: the replay
             # stock run accepts exactly that pose.
             from .simulation import ToolChangePosition

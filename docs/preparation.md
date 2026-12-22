@@ -38,7 +38,12 @@ placed mesh, source/error identity, stock grid and finite work/tolerance limits.
 It encloses whole grid footprints and refuses material outside the stock domain
 rather than clipping it. Unsupported source premises are refused.
 
-`blank_placements` proposes finite upright AABB alignments and reports ambiguity.
+A blank that lies another way up is no longer top-down: `source_enclosure="outer_solid"`
+states only that no material lies outside its closed mesh. Each cell is then bounded above
+and claims no certain material.
+
+`blank_placements` proposes finite AABB alignments and reports ambiguity; an orientation
+that is not upright needs `outer_solid`.
 `confirm_blank` records an explicit engineer choice; `confirmed_initial_stock`
 recomputes and validates the saved proposal before use. AABB fit is advice, not
 physical registration. CAD import, measurement and confirmation belong to the

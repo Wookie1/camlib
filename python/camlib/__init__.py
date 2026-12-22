@@ -35,7 +35,9 @@ _EXPORTS = {
         ),
         'planning',
     ),
-    **dict.fromkeys(("Job", "Setup", "OperationNode", "RegenerationCache", "CadSource", "PostedProgram"), "jobs"),
+    **dict.fromkeys(
+        ("Job", "Setup", "RotaryMachine", "OperationNode", "RegenerationCache", "CadSource", "PostedProgram"), "jobs"
+    ),
     **dict.fromkeys(
         (
             "Facing",
@@ -183,7 +185,8 @@ _EXPORTS = {
         "post",
     ),
     **dict.fromkeys(
-        ("StreamChecks", "StockContactOptions", "Scene", "Prism", "MaterialCheck", "MachineLimits"), "verification"
+        ("StreamChecks", "StockContactOptions", "Scene", "Prism", "MaterialCheck", "MachineLimits", "SolidCheck"),
+        "verification",
     ),
     "SurfaceMesh": "surface",
     **dict.fromkeys(

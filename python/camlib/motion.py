@@ -389,6 +389,19 @@ class Probe:
 
 
 @dataclass(frozen=True)
+class RotaryClamp:
+    """The brake of the rotary joint ``joint`` (its word: ``"A"``, ``"B"`` or ``"C"``) on or off, between moves: off
+    before the joint turns to another setup, on again once it stands. Only where the machine's program works the brake
+    (``RotaryJoint.clamp_codes``)."""
+
+    joint: str
+    on: bool
+
+    def to_dict(self):
+        return {"kind": "rotary_clamp", "joint": self.joint, "on": self.on}
+
+
+@dataclass(frozen=True)
 class CutterCompensation:
     """Cutter radius compensation: 'left' (G41), 'right' (G42) of the
     programmed path in the direction of travel, or 'off' (G40).

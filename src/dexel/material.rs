@@ -17,9 +17,9 @@
 //! the mesh error, exceeds the tolerance.
 use super::{DexelGrid, DexelStock, intersect, normalize, subtract};
 use crate::{motion::Vec3, stock::CancelSignal};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SolidAssessment {
     WithinTolerance,
@@ -27,7 +27,8 @@ pub enum SolidAssessment {
     PossibleExcess,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SolidExcess {
     pub assessment: SolidAssessment,
     /// Raw excess volume bounds [certain, possible] (no tolerance taken
@@ -44,7 +45,8 @@ pub struct SolidExcess {
     pub witness_depth_mm: Option<f64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SolidReport {
     pub tolerance_mm: f64,
     pub surface_error_mm: f64,

@@ -699,6 +699,84 @@ impl SweepProof {
         Ok(())
     }
 
+    /// Count a motion whose tool axis turns, proven against the target's
+    /// facets elsewhere (`surface::oblique`, the same claim): `unproven_at` is
+    /// the tip where that proof stopped. The tilted assembly may be anywhere
+    /// within its own length of the tip, so an unproven motion touches every
+    /// cell that near.
+    pub(crate) fn turning(
+        &mut self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        unproven_at: Option<Vec3>,
+    ) {
+        let Some(tip) = unproven_at else {
+            self.proven += 1;
+            return;
+        };
+        self.unproven += 1;
+        if self.witnesses.len() < UNPROVEN_WITNESSES {
+            self.witnesses.push(UnprovenMove {
+                cursor: self.current,
+                motion: motion.id,
+                operation: motion.operation.clone(),
+                tool: motion.tool.clone(),
+                reason: if self.geometry.is_none() {
+                    UnprovenReason::NoProof
+                } else {
+                    UnprovenReason::Contact
+                },
+                from_mm: tip,
+                to_mm: tip,
+            });
+        }
+        let t = tool.definition();
+        let radius = t
+            .holders
+            .iter()
+            .map(|h| h.radius_max_mm.max(h.radius_min_mm))
+            .chain([t.cutter.shank_diameter_mm / 2.])
+            .fold(t.cutter.diameter_mm / 2., f64::max);
+        let top = t
+            .holders
+            .iter()
+            .map(|h| h.z_max_mm)
+            .fold(t.stickout_mm, f64::max);
+        let reach = top.hypot(radius);
+        let (a, b) = (motion.curve.start(), motion.curve.end());
+        let lo: [f64; 2] = std::array::from_fn(|k| a[k].min(b[k]));
+        let hi: [f64; 2] = std::array::from_fn(|k| a[k].max(b[k]));
+        if (0..2).any(|k| {
+            hi[k] + reach < self.spec.min_mm[k] || lo[k] - reach > self.spec.max_mm[k]
+        }) {
+            return;
+        }
+        // Which part of the tool is how low is not said by its tip: count it
+        // as able to reach any depth.
+        self.tiers.push(vec![(reach, 0.)]);
+        self.footprints.push((
+            self.current,
+            [lo[0], hi[0], lo[1], hi[1]],
+            a[2].min(b[2]) - reach,
+            self.tiers.len() - 1,
+        ));
+        let cell = |v: f64, k: usize, n: usize| {
+            (((v - self.spec.min_mm[k]) / self.step[k]).floor().max(0.) as usize).min(n - 1)
+        };
+        let (x0, x1) = (cell(lo[0] - reach, 0, self.nx), cell(hi[0] + reach, 0, self.nx));
+        let (y0, y1) = (cell(lo[1] - reach, 1, self.ny), cell(hi[1] + reach, 1, self.ny));
+        for y in y0..=y1 {
+            for i in y * self.nx + x0..=y * self.nx + x1 {
+                if !self.touched[i] {
+                    if let Some((_, _, touched, _, _)) = &mut self.pending {
+                        touched.push(i);
+                    }
+                    self.touched[i] = true;
+                }
+            }
+        }
+    }
+
     fn prove(
         &mut self,
         tool: &str,

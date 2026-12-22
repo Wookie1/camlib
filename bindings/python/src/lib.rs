@@ -1128,8 +1128,14 @@ fn record_parts<'py>(
         Check::Motion { .. } => "motion",
         Check::MaterialStarted { .. } => "material_started",
         Check::Material { .. } => "material",
+        Check::Solid { .. } => "solid",
     };
     let status = match &record.check {
+        Check::Solid { report } => Some(match report.status {
+            camlib::verification::Status::Violation => "violation",
+            camlib::verification::Status::Uncertain => "uncertain",
+            camlib::verification::Status::Clear => "clear",
+        }),
         camlib::stream_verification::Check::Motion {
             report,
             stock_contact,
@@ -1762,6 +1768,19 @@ impl DexelReceiver {
     #[getter]
     fn last_tool(&self) -> Option<String> {
         self.inner.last_tool().map(str::to_string)
+    }
+    /// The tool axis at the current position, in the program's coordinates.
+    #[getter]
+    fn tool_axis(&self) -> (f64, f64, f64) {
+        let a = self.inner.tool_axis();
+        (a[0], a[1], a[2])
+    }
+    /// The stock as the next setup of the job starts with it, as JSON
+    /// (`camlib::indexed::CarriedStock`).
+    fn carried_json(&self) -> PyResult<String> {
+        let carried = camlib::indexed::CarriedStock::of(self.stock()?)
+            .map_err(PyValueError::new_err)?;
+        serde_json::to_string(&carried).map_err(|e| PyValueError::new_err(e.to_string()))
     }
     fn volume_json(&self) -> PyResult<String> {
         dexel_volume_json(self.stock()?)
@@ -2637,6 +2656,20 @@ fn kinematics_indexed_frame(
     .map_err(PyValueError::new_err)?;
     serde_json::to_string(&placed).map_err(|e| PyValueError::new_err(e.to_string()))
 }
+/// The tool axis in part coordinates at these rotary values.
+#[pyfunction]
+fn kinematics_axis(kinematics_json: &str, rotary_rad: [f64; 2]) -> PyResult<[f64; 3]> {
+    Ok(prepared_kinematics(kinematics_json)?.axis(&rotary_rad))
+}
+/// Every setup's planning grid and rotary joint values, chosen in order
+/// (`camlib::indexed::plan_setups`): a job's request and its choices as JSON.
+#[pyfunction]
+fn plan_indexed_setups(request_json: &str) -> PyResult<String> {
+    let request: camlib::indexed::JobRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let choices = camlib::indexed::plan_setups(&request).map_err(PyValueError::new_err)?;
+    serde_json::to_string(&choices).map_err(|e| PyValueError::new_err(e.to_string()))
+}
 #[pyclass]
 #[derive(Clone)]
 struct MotionDecoder {
@@ -3251,6 +3284,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(kinematics_block_bounds, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_rounding, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_indexed_frame, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_axis, module)?)?;
+    module.add_function(wrap_pyfunction!(plan_indexed_setups, module)?)?;
     module.add_function(wrap_pyfunction!(css_rpm_bound, module)?)?;
     module.add_function(wrap_pyfunction!(post_job, module)?)?;
     module.add_function(wrap_pyfunction!(post_program, module)?)?;
