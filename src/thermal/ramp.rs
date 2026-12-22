@@ -172,7 +172,10 @@ pub(crate) fn pieces(
     for &(a, b) in &corners {
         for k in 0..=ramp.steps {
             let reach = f64::from(k) * width;
-            for m in [(a - reach).rem_euclid(period), (b + reach).rem_euclid(period)] {
+            for m in [
+                (a - reach).rem_euclid(period),
+                (b + reach).rem_euclid(period),
+            ] {
                 if step_at(m - guard) != step_at(m + guard) {
                     marks.push(m);
                 }

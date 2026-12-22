@@ -104,7 +104,7 @@ pub fn run(input: &str, cancel: &impl CancelSignal) -> Result<String, String> {
 
 /// An item of the source event stream (`posted.OperationEvents`).
 enum Item {
-    Event(Event),
+    Event(Box<Event>),
     /// An operation ended (segmented runs only).
     Boundary(String),
 }
@@ -199,7 +199,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     let mut segment = vec![];
     for item in items {
         match item {
-            Item::Event(e) => segment.push(e),
+            Item::Event(e) => segment.push(*e),
             Item::Boundary(op) => {
                 engine.consume_events(std::mem::take(&mut segment), cancel, |o| {
                     chunks.push(o);
@@ -571,7 +571,7 @@ fn operation_events(updates: Vec<Update>, initial: Vec3, segmented: bool) -> Vec
                     continue;
                 }
             }
-            out.push(Item::Event(event));
+            out.push(Item::Event(Box::new(event)));
         }
         if segmented && let Some(h) = held.take() {
             controls = h.into();
@@ -625,7 +625,7 @@ fn operation_events(updates: Vec<Update>, initial: Vec3, segmented: bool) -> Vec
             }
             Update::Motion(motion) => {
                 position = motion.curve.end();
-                out.push(Item::Event(Event::Motion { motion }));
+                out.push(Item::Event(Box::new(Event::Motion { motion })));
             }
         }
     }

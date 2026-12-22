@@ -13,10 +13,7 @@ fn mul(a: &M4, b: &M4) -> M4 {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| a[i][k] * b[k][j]).sum()))
 }
 fn shift(t: Vec3) -> M4 {
-    let mut m = [[0.; 4]; 4];
-    for i in 0..4 {
-        m[i][i] = 1.;
-    }
+    let mut m: M4 = std::array::from_fn(|i| std::array::from_fn(|j| f64::from(u8::from(i == j))));
     for i in 0..3 {
         m[i][3] = t[i];
     }

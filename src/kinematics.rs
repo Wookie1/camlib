@@ -976,7 +976,7 @@ impl PoseMove {
     /// four when the stretch is halved, but `axis_error_rad`, which falls by
     /// two.
     pub fn piece(&self, from: f64, to: f64) -> Result<PosePiece, String> {
-        if !(from < to) {
+        if from.partial_cmp(&to) != Some(std::cmp::Ordering::Less) {
             return Err("a stretch of a move must run forward".into());
         }
         let share = to - from;

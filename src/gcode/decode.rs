@@ -527,7 +527,9 @@ impl Decoder {
         else {
             return Ok(None);
         };
-        let s_max = d.beam_s_max.ok_or("NC beam without a declared beam_s_max")?;
+        let s_max = d
+            .beam_s_max
+            .ok_or("NC beam without a declared beam_s_max")?;
         if effect == "rapid" || !self.beam_fired() {
             return Err(
                 "NC beam power in a move needs a fed move with the beam fired or armed".into(),

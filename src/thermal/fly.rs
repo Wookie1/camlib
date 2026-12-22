@@ -293,12 +293,7 @@ fn go(out: &mut Vec<Step>, pos: &mut Vec3, to: Vec3, kind: MoveKind, feed: Optio
 /// start, the beam armed dark there, the run-up, the edges with the beam on
 /// and the webs between them with it off, the run-out, the beam off.
 /// `z_travel`: the height travelled at where the program moves Z.
-pub(super) fn steps(
-    sweep: &Sweep,
-    z_cut: f64,
-    z_travel: Option<f64>,
-    pos: &mut Vec3,
-) -> Vec<Step> {
+pub(super) fn steps(sweep: &Sweep, z_cut: f64, z_travel: Option<f64>, pos: &mut Vec3) -> Vec<Step> {
     let mut out = vec![];
     let power = |power_percent: f64| Step::Event(Event::BeamPower { power_percent });
     let at = |p: P2, z: f64| [p[0], p[1], z];
@@ -601,9 +596,8 @@ mod tests {
         let e = edges(&grid(3, 1));
         let good = || all_steps(&sweeps(&e, &fly()), None);
         assert!(check(&good(), &e, 1000., GUARD).is_ok());
-        let fault = |steps: &[Step], acceleration: f64| {
-            check(steps, &e, acceleration, GUARD).unwrap_err()
-        };
+        let fault =
+            |steps: &[Step], acceleration: f64| check(steps, &e, acceleration, GUARD).unwrap_err();
         // A machine that accelerates more slowly than the run-up allows for.
         assert!(fault(&good(), 900.).contains("up to speed"));
         // The beam left on over a web.
