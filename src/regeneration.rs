@@ -1433,7 +1433,9 @@ fn mill_turn<C: CancelSignal>(
         return Err("a mill-turn run starts unstarted".into());
     }
     let manifest = producer.manifest().clone();
-    let job = manifest.mill_turn().ok_or("a mill-turn run needs its job")?;
+    let job = manifest
+        .mill_turn()
+        .ok_or("a mill-turn run needs its job")?;
     let mut frames = MillTurnFrames {
         producer: &mut *producer,
         cancel,
@@ -1482,12 +1484,9 @@ impl<C: CancelSignal> crate::turning::mill::Follower for MillTurnFrames<'_, '_, 
         changes: Vec<crate::dexel::RayChange>,
     ) -> Result<(), String> {
         self.motions += 1;
-        let frame = self.producer.push_ray_changes(
-            motion,
-            changes,
-            DEFAULT_FRAME_LIMIT,
-            self.cancel,
-        )?;
+        let frame =
+            self.producer
+                .push_ray_changes(motion, changes, DEFAULT_FRAME_LIMIT, self.cancel)?;
         self.meter.send(&frame)
     }
     fn end(&mut self, mut report: Value) -> Result<(), String> {

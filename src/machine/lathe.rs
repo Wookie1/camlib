@@ -82,10 +82,7 @@ pub(crate) enum WorkSpindle {
 pub(crate) enum LathePath<'a> {
     /// Every axis straight from its one end to the other, together or
     /// (`independent`) each on its own.
-    Line {
-        ends: [Vec3; 2],
-        independent: bool,
-    },
+    Line { ends: [Vec3; 2], independent: bool },
     /// A circle, C held.
     Curve(&'a PreparedCurve),
 }
@@ -173,7 +170,9 @@ fn size(range: &[Vec3; 2]) -> f64 {
 /// about the same line, and nothing that belongs to another kind of check.
 fn agrees(model: &Model, c: &RotaryJoint, independent_rapids: bool) -> Result<(), String> {
     if model.process != Process::Turning {
-        return Err("the machine model of a mill-turn job is a lathe's (process \"turning\")".into());
+        return Err(
+            "the machine model of a mill-turn job is a lathe's (process \"turning\")".into(),
+        );
     }
     let declared = model
         .kinematics
@@ -343,9 +342,7 @@ impl Lathe {
                         let stand = along(*axis);
                         assembly_shapes(tool, model.options.spatial_resolution_mm, &mut work)?
                             .iter()
-                            .map(|s| {
-                                s.transformed(|p| stand.point(p), |v| stand.direction(v))
-                            })
+                            .map(|s| s.transformed(|p| stand.point(p), |v| stand.direction(v)))
                             .collect()
                     }
                 }
@@ -458,10 +455,7 @@ impl Lathe {
         let rotary = [[c0, angle], [c1, angle]];
         let track = match path {
             LathePath::Line { ends, independent } => {
-                let [from, to] = [
-                    self.joints(k, ends[0], c0),
-                    self.joints(k, ends[1], c1),
-                ];
+                let [from, to] = [self.joints(k, ends[0], c0), self.joints(k, ends[1], c1)];
                 let (p, q) = (from.linear_mm, to.linear_mm);
                 self.travel(
                     k,
@@ -575,9 +569,7 @@ impl Lathe {
             made,
             cancel,
         )
-        .map_err(|e| {
-            format!("bringing {to:?} to the tool change position after the index: {e}")
-        })
+        .map_err(|e| format!("bringing {to:?} to the tool change position after the index: {e}"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -691,10 +683,7 @@ impl Lathe {
                     return Err(refuse(&a.id, &b.id, &found));
                 }
             }
-            if a.carrier == carried
-                || prepared.allows(&a.id, "@stock")
-                || working(a) && !on_stock
-            {
+            if a.carrier == carried || prepared.allows(&a.id, "@stock") || working(a) && !on_stock {
                 continue;
             }
             for renew in [false, true] {

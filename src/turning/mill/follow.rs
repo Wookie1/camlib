@@ -218,12 +218,7 @@ impl MillTurnJob {
             let at = |p: &Vec3| -> Vec<[f64; 2]> {
                 piece
                     .iter()
-                    .map(|v| {
-                        [
-                            v[0] - geometry.tip[0] + p[2],
-                            v[1] - geometry.tip[1] + p[0],
-                        ]
-                    })
+                    .map(|v| [v[0] - geometry.tip[0] + p[2], v[1] - geometry.tip[1] + p[0]])
                     .collect()
             };
             for pair in places.windows(2) {

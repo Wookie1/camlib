@@ -12,7 +12,9 @@ use crate::{
     indexed::Bored,
     kinematics::{Joints, PoseMove, PreparedKinematics},
     machine::{Lathe, LathePath, LatheStock, LatheTool, WorkSpindle},
-    motion::{AxisLaw, Curve, Event, MIN_LINE_MM, Motion, MoveKind, PreparedCurve, Vec3, WorkFrame},
+    motion::{
+        AxisLaw, Curve, Event, MIN_LINE_MM, Motion, MoveKind, PreparedCurve, Vec3, WorkFrame,
+    },
     stock::CancelSignal,
     surface::oblique::{ObliqueSurface, PoseClearance},
     tool::PreparedAssembly,
@@ -129,11 +131,7 @@ fn extent_of(stock: &TurnStock) -> [f64; 2] {
 }
 
 impl<'a, C: CancelSignal> Checker<'a, C> {
-    pub(super) fn new(
-        job: &'a MillTurnJob,
-        cancel: &'a C,
-        showing: bool,
-    ) -> Result<Self, String> {
+    pub(super) fn new(job: &'a MillTurnJob, cancel: &'a C, showing: bool) -> Result<Self, String> {
         let turned = TurnStock::new(job.turning.stock.clone())?;
         let [r, z] = job.turning.initial_position_mm;
         let mut live_tools = vec![];
@@ -388,7 +386,9 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         {
             match &mut motion.curve {
                 Curve::Line { start, .. } if distance(*start, *at) <= JOINED => *start = *at,
-                _ => return Err("internal error: a move is not shown from where the tool is".into()),
+                _ => {
+                    return Err("internal error: a move is not shown from where the tool is".into());
+                }
             }
         }
         let still = match motion.curve {
@@ -706,7 +706,9 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         self.lathe_tool_clear(motion, 1, false)?;
         let rapid = motion.kind.is_rapid() && self.job.machine.independent_rapids;
         let apart = rapid && start[0] != end[0] && start[2] != end[2];
-        let curve = motion.curve.prepare(self.job.sweep.tolerance_mm.max(1e-3))?;
+        let curve = motion
+            .curve
+            .prepare(self.job.sweep.tolerance_mm.max(1e-3))?;
         self.on_machine(|lathe, stock, made, cancel| {
             let path = match motion.curve {
                 Curve::Line { .. } => LathePath::Line {
@@ -780,7 +782,11 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 ]
             }
         };
-        let tops = if stock { self.turned.outer_top() } else { vec![] };
+        let tops = if stock {
+            self.turned.outer_top()
+        } else {
+            vec![]
+        };
         for piece in &tool.pieces {
             let swept = hull(
                 places
@@ -839,7 +845,9 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         }
         let machine = &self.job.machine;
         if machine.independent_rapids && start[0] != end[0] && start[2] != end[2] {
-            return Err("a rapid runs each axis at its own rate, and this one moves X and Z".into());
+            return Err(
+                "a rapid runs each axis at its own rate, and this one moves X and Z".into(),
+            );
         }
         let span = |k: usize| [start[k].min(end[k]), start[k].max(end[k])];
         self.within("X", machine.x_travel_mm, span(0))?;
@@ -1009,10 +1017,8 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             return pieces
                 .into_iter()
                 .map(|curve| {
-                    let chord = straight(
-                        frame.to_design(curve.start()),
-                        frame.to_design(curve.end()),
-                    );
+                    let chord =
+                        straight(frame.to_design(curve.start()), frame.to_design(curve.end()));
                     let motion = motion(curve, AxisLaw::Fixed);
                     Ok(Stretch {
                         pose: PoseMove::of(&motion, &frame, tolerance, None)?,

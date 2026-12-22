@@ -989,13 +989,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         self.change(op.tool(), number, offset, start)?;
         self.travel(self.home)
     }
-    fn change(
-        &mut self,
-        tool: &str,
-        number: u32,
-        offset: u32,
-        at: [f64; 2],
-    ) -> Result<(), String> {
+    fn change(&mut self, tool: &str, number: u32, offset: u32, at: [f64; 2]) -> Result<(), String> {
         self.push(MillTurnEvent::Program {
             event: Event::ToolChange {
                 tool: tool.into(),

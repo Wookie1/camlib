@@ -1734,7 +1734,10 @@ impl TurnStock {
         let untouched = |axis: usize, index: usize| {
             let Some([z, r]) = reach else { return false };
             let [u, v] = DexelGrid::cross(axis);
-            let (cu, cv) = (span(u, index % grid.cells[u]), span(v, index / grid.cells[u]));
+            let (cu, cv) = (
+                span(u, index % grid.cells[u]),
+                span(v, index / grid.cells[u]),
+            );
             match axis {
                 // Across the axis: past the reach along it, or beside the
                 // widest radius of it.
