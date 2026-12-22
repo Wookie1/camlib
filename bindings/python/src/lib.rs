@@ -2563,8 +2563,7 @@ fn wrap_target(
     let fail = |e: serde_json::Error| PyValueError::new_err(e.to_string());
     type Work = (camlib::wrap::WrapOperation, camlib::tool::ToolAssembly);
     let work = |operation: &str, tool: &str| -> PyResult<Work> {
-        let operation: camlib::pocket::Operation =
-            serde_json::from_str(operation).map_err(fail)?;
+        let operation: camlib::pocket::Operation = serde_json::from_str(operation).map_err(fail)?;
         let tool: camlib::tool::ToolAssembly = serde_json::from_str(tool).map_err(fail)?;
         match operation {
             camlib::pocket::Operation::Wrap(operation) => Ok((operation, tool)),

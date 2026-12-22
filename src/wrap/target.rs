@@ -86,7 +86,10 @@ pub fn target_after(
     if let Some((other, _)) = before.iter().find(|(o, _)| o.axis != op.axis) {
         return refuse(
             &op.id,
-            format!("{} is wrapped round another axis: one target is of one bar", other.id),
+            format!(
+                "{} is wrapped round another axis: one target is of one bar",
+                other.id
+            ),
         );
     }
     let drawn = matches!(op.walls, Walls::Parallel { .. })
@@ -674,10 +677,7 @@ impl<'a> Cut<'a> {
                 let (d, on_skin, on_foot, _, _) = walls[e];
                 let d = [d[0], held * d[1]];
                 for (corner, by) in [(top, on_skin), (bottom, on_foot)] {
-                    let off = [
-                        corner[0] - p[0] - by[0],
-                        held * (corner[1] - p[1] - by[1]),
-                    ];
+                    let off = [corner[0] - p[0] - by[0], held * (corner[1] - p[1] - by[1])];
                     let across = (d[0] * off[1] - d[1] * off[0]) / metallic::hypot(d[0], d[1]);
                     self.walls_off = self.walls_off.max(across.abs());
                 }

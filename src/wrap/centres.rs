@@ -225,9 +225,8 @@ fn edge<'a>(
     let top = op.radius_mm + op.work.top(op.stock_radius_mm - op.radius_mm);
     let floor = op.radius_mm + op.work.floor().unwrap_or(0.);
     let path = op.tolerance_mm / 2. + chord;
-    let open = |l: &Option<crate::limits::Limits>| {
-        l.as_ref().is_none_or(crate::limits::Limits::is_empty)
-    };
+    let open =
+        |l: &Option<crate::limits::Limits>| l.as_ref().is_none_or(crate::limits::Limits::is_empty);
     // Drawn as arc length at the wrap radius, met at another.
     let scale = |r: f64, width: f64| (r / op.radius_mm - 1.).abs() * width;
     let made = |region, boundaries, inside, off| Edge {

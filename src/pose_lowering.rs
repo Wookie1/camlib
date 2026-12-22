@@ -1741,9 +1741,10 @@ impl<C: CancelSignal> Lowering<'_, C> {
             // As in `fits`: the joints' tip against its chord (3.4). The axis
             // needs no more than its ends: a chain turns about the joint.
             self.turns_with_joint(&p.swing)
-                && tip + machine
-                    .block_bounds(&share[0], &share[1], self.gauge_length_mm)
-                    .tip_mm
+                && tip
+                    + machine
+                        .block_bounds(&share[0], &share[1], self.gauge_length_mm)
+                        .tip_mm
                     <= self.options.tip_tolerance_mm
                 && axis <= self.options.axis_tolerance_rad
         })
@@ -2128,8 +2129,7 @@ pub fn lower(
     // Only a controller that moves joints runs a straight joint move in a
     // block, and round one axis only one rotary joint is.
     if options.law == BlockLaw::Joints && machine.rotary() == 1 {
-        lowering.chains =
-            crate::rotary::straight_runs(motions, frame, machine, gauge_length_mm)?;
+        lowering.chains = crate::rotary::straight_runs(motions, frame, machine, gauge_length_mm)?;
     }
     let steps = lowering.join(steps)?;
     lowering.blocks(&steps)

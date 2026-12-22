@@ -533,8 +533,7 @@ impl Cuts {
             && self.proves_part(facet, n.map(|v| v / size), PROOF_DEPTH)
     }
     fn proves_part(&self, facet: &[Vec3; 3], n: Vec3, depth: u32) -> bool {
-        let middle: Vec3 =
-            std::array::from_fn(|i| (facet[0][i] + facet[1][i] + facet[2][i]) / 3.);
+        let middle: Vec3 = std::array::from_fn(|i| (facet[0][i] + facet[1][i] + facet[2][i]) / 3.);
         let size = facet
             .iter()
             .map(|p| length(sub(*p, middle)))
@@ -562,13 +561,7 @@ impl Cuts {
     /// Whether no core comes to the facet: None where one holds its middle,
     /// false where it is not shown. `size`: the facet is within it of its
     /// middle.
-    fn clear_of_cores(
-        &self,
-        facet: &[Vec3; 3],
-        n: Vec3,
-        middle: Vec3,
-        size: f64,
-    ) -> Option<bool> {
+    fn clear_of_cores(&self, facet: &[Vec3; 3], n: Vec3, middle: Vec3, size: f64) -> Option<bool> {
         if size >= self.margin {
             return Some(false);
         }
@@ -614,10 +607,11 @@ impl Cuts {
             // far side at both ends they are there throughout.
             let parts = |e: Vec3| -> bool {
                 let reach = core.support([metallic::hypot(e[0], e[1]), e[2]]);
-                piece
-                    .at
-                    .iter()
-                    .all(|at| facet.iter().all(|p| dot(e, at.sees(*p)) >= reach - TOUCHES_MM))
+                piece.at.iter().all(|at| {
+                    facet
+                        .iter()
+                        .all(|p| dot(e, at.sees(*p)) >= reach - TOUCHES_MM)
+                })
             };
             let across = metallic::hypot(found.sees[0], found.sees[1]);
             // The way to the nearest place of the core, or the facet's own
@@ -781,11 +775,7 @@ impl<'a> Division<'a> {
         // Off centre by odd shares, so that no face of the bar or of a cut
         // lies in the faces of the cubes.
         let size = 1.0173 * (b - a).max(2. * cuts.skin);
-        let widest = cuts
-            .blades
-            .iter()
-            .map(|b| b.solid.rim())
-            .fold(0., f64::max);
+        let widest = cuts.blades.iter().map(|b| b.solid.rim()).fold(0., f64::max);
         let mut out = Self {
             cuts,
             origin: [
@@ -863,7 +853,9 @@ impl<'a> Division<'a> {
         let (first, half) = (self.cubes.len(), 1 << (level - 1));
         for k in 0..8 {
             self.cubes.push(Cube {
-                corner: std::array::from_fn(|i| corner[i] + if (k >> i) & 1 == 1 { half } else { 0 }),
+                corner: std::array::from_fn(|i| {
+                    corner[i] + if (k >> i) & 1 == 1 { half } else { 0 }
+                }),
                 level: level - 1,
                 parts: None,
                 plain: false,
@@ -971,9 +963,8 @@ impl<'a> Division<'a> {
                 if (k >> axis) & 1 == 1 || inside[k] == inside[k | (1 << axis)] {
                     continue;
                 }
-                let from: [u32; 3] = std::array::from_fn(|i| {
-                    corner[i] + if (k >> i) & 1 == 1 { wide } else { 0 }
-                });
+                let from: [u32; 3] =
+                    std::array::from_fn(|i| corner[i] + if (k >> i) & 1 == 1 { wide } else { 0 });
                 let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
                 // The four cubes round its middle, one way round it.
                 let mut round = [0; 4];
@@ -989,7 +980,11 @@ impl<'a> Division<'a> {
                 // A finer cube has the edge in parts of its own; of equals
                 // the first makes the ring.
                 if round.iter().any(|c| self.cubes[*c].level < level)
-                    || round.iter().filter(|c| self.cubes[**c].level == level).min() != Some(&i)
+                    || round
+                        .iter()
+                        .filter(|c| self.cubes[**c].level == level)
+                        .min()
+                        != Some(&i)
                 {
                     continue;
                 }
@@ -1142,7 +1137,9 @@ mod tests {
             }
         }
         assert!(edges.values().all(|n| *n == 0), "the mesh is open");
-        mesh.iter().map(|[a, b, c]| dot(*a, cross(*b, *c)) / 6.).sum()
+        mesh.iter()
+            .map(|[a, b, c]| dot(*a, cross(*b, *c)) / 6.)
+            .sum()
     }
 
     #[test]
