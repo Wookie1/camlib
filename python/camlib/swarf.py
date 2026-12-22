@@ -124,8 +124,11 @@ class Swarf:
     first.
 
     ``part`` (a ``SurfaceMesh``) is what every move is proven against, the certified deviation being allowed on the wall
-    alone; without one the walls themselves are. Unless its walls keep the tool upright it needs a setup that takes a
-    turning tool axis: tri-dexel stock (``DexelStockSpec``) and a machine with the rotary joints.
+    alone; without one the walls themselves are. The run's own checks of the finished part (``Job(part=...)``,
+    ``SolidCheck``, a surface ``MaterialCheck``) allow it on the same walls, and say so.
+
+    Unless its walls keep the tool upright it needs a setup that takes a turning tool axis: tri-dexel stock
+    (``DexelStockSpec``) and, to be posted, a machine with the rotary joints.
     """
 
     id: str

@@ -319,6 +319,20 @@ def _checked(setup, updates, state, rotary):
     return SetupResult(setup, state().clone(), part, tuple(findings), rotary)
 
 
+def _swarf_walls(definitions, tools, frame):
+    """The swarf operations among ``definitions`` as a run's checks name them, to allow each one's certified deviation
+    on its own walls."""
+    return [
+        dict(
+            operation={k: v for k, v in definition.items() if k not in ('kind', 'part')},
+            tool=tools[definition['tool']],
+            frame=frame,
+        )
+        for definition in definitions
+        if definition.get('kind') == 'swarf'
+    ]
+
+
 class _Drain:
     """Iterate a generator and keep what it returns (``result``)."""
 
@@ -758,6 +772,8 @@ class Job:
         seen = set()
         compiled = []
         snapshot = []
+        # The swarf operations of the setups before, on a shared stock.
+        swarfed = []
         for setup in setups:
             _identifier(setup.id)
             if setup.id in seen:
@@ -911,6 +927,14 @@ class Job:
                     checks = config['verification'] or dict(scene=None, material=[])
                     last = len(compiled) + 1 == len(setups)
                     config['verification'] = dict(checks, solid=_plain(self.part.to_dict(compare=last)))
+                own = _swarf_walls(definitions, toolmap, frame if shared is not None else _plain(WorkFrame()))
+                if config['verification'] is not None and (swarfed or own):
+                    # The checks work each certificate out again from the
+                    # operation: the program read back has none, and the last
+                    # setup compares what all of them left.
+                    config['verification'] = dict(config['verification'], swarf=[*swarfed, *own])
+                if shared is not None:
+                    swarfed += [dict(walls, earlier=True) for walls in own]
             # Snapshot all authored values before spawning a native process. Native
             # run identity binds CAD revisions even when semantic cache keys agree.
             semantic_config = dict(config, operations=[_geometry_inputs(op, keep_source=False) for op in definitions])

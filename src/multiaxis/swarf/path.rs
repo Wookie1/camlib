@@ -559,9 +559,17 @@ pub(super) fn leads(
         let (start, normal) = (track.poses[onset], track.normals[onset]);
         let beside = if end == 0 { 1 } else { count - 2 };
         let away = {
-            let d = sub(start.tip, track.poses[beside].tip);
-            let d = along(d, normal, -dot(d, normal));
-            unit(along(d, start.axis, -dot(d, start.axis)))
+            // The way a point of the axis at this height goes at the end.
+            let way = |height: f64| {
+                let [a, b] = [&start, &track.poses[beside]].map(|p| along(p.tip, p.axis, height));
+                let d = sub(a, b);
+                let d = along(d, normal, -dot(d, normal));
+                along(d, start.axis, -dot(d, start.axis))
+            };
+            // Where rulings meet in one point the tip may stand still while
+            // the rest of the cutter goes round it.
+            let d = way(0.);
+            unit(if norm(d) < 1e-6 { way(1.) } else { d })
         };
         for k in 0..=parts {
             let (sin, cos) = metallic::sincos(angle_rad * k as f64 / parts as f64);
@@ -599,7 +607,7 @@ pub(super) fn leads(
                 })?
             } else {
                 let away = away.ok_or(
-                    "the cutter's tip stands still at the wall's end, so its lead has no direction; hold the cutter's end lower or higher",
+                    "the cutter stands still at the wall's end, so its lead has no direction; give the guides so that the rulings follow one another there",
                 )?;
                 (
                     Pose {

@@ -822,6 +822,37 @@ fn a_twisted_wall_is_followed_within_its_report() {
 }
 
 #[test]
+fn a_wall_that_fans_out_from_a_point_is_cut_about_the_tip() {
+    // A flat wall over one point of its foot, its head 16 mm wide 20 mm up:
+    // the tip stands a radius off that point while the tool swings from
+    // atan(8 / 20) = 21.8 degrees one way to the other.
+    let point = SwarfGuide::Points {
+        points_mm: vec![[0., 0., 0.]; 2],
+        error_mm: 0.,
+    };
+    let wall = guides(point, line([-8., 0., 20.], [8., 0., 20.]));
+    let (moves, plan) =
+        plan(operation(vec![wall]), assembly(cutter(CutterShape::Flat, 8., 25.))).unwrap();
+    let report = plan.report();
+    assert_eq!(report.unproven_moves, 0, "{report:?}");
+    assert!(worst(report.deviation_mm) < 1e-3, "{report:?}");
+    let cut = passes(&moves);
+    let (first, last) = (cut[0][0], cut[0][cut[0].len() - 1]);
+    let swing = dot(first.axis, last.axis).acos();
+    assert!((swing - 2. * 0.4f64.atan()).abs() < 1e-6, "{swing}");
+    for m in moves.iter().filter(|m| m.kind == MoveKind::Cut) {
+        assert!(norm(sub(m.curve.end(), [0., -4., 0.])) < 1e-6, "{m:?}");
+        // The whole feed: the lowering holds the tool's swing to it.
+        assert_eq!(m.feed_mm_min, Some(500.));
+    }
+    // It comes on and leaves along the wall, which lies in y = 0.
+    let leads: Vec<&Motion> = moves.iter().filter(|m| m.kind == MoveKind::Lead).collect();
+    assert!(leads.len() >= 6);
+    let onto = leads[0].curve.start();
+    assert!((onto[1] + 6.).abs() < 1e-6 && onto[0].abs() > 1.5, "{onto:?}");
+}
+
+#[test]
 fn a_closed_wall_is_joined_and_left_along_itself() {
     // A round boss that widens downward (a cone's own side), as two half
     // turns.

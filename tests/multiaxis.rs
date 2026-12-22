@@ -6,15 +6,16 @@ use camlib::{
     kinematics::{Kinematics, PoseMove, RotaryJoint, Side},
     motion::{AxisLaw, Coolant, Motion, MoveKind, Vec3, WorkFrame},
     multiaxis::{
+        contact::Contact,
         contour::MultiaxisContourOperation,
-        field::{AxisField, Lean},
+        field::{AxisField, Lean, Placer, TILT_ERROR_DEG},
         finish::{AxisMachine, CutContact, MultiaxisFinishOperation, MultiaxisPlan, Unreachable},
         passes::{ContactCurve, ContactPattern, ContactSeed},
         smooth::{JointLimit, joints},
     },
     pocket::Operation,
     stock::{HeightBounds, Stock, StockSpec},
-    surface::SurfaceMesh,
+    surface::{SurfaceMesh, oblique::ObliqueSurface},
     tool::{Cutter, CutterShape, HolderSection, ToolAssembly},
 };
 
@@ -570,6 +571,80 @@ fn only_a_tilted_tool_keeps_its_holder_off_a_deep_wall() {
     }
     // The last row is half a step (1.5 mm) from the strip's edge.
     assert!((nearest + 5.).abs() < 0.1, "{nearest}");
+}
+
+/// A tool on a level spot in the corner of upright walls, `gap` mm from it
+/// each, the normals of the walls pointing at the angles `faces` (degrees from
+/// +X): how far it is turned, and how far it has to be.
+///
+/// The ball's centre stays 3 mm over the spot. The holder's lowest disc, of
+/// radius 16, is 37 mm up the axis from there. With `u` how much the axis
+/// leans off a wall (the sine), the disc reaches `16 sqrt(1 - u^2) - 37 u`
+/// toward it, which may be `gap` less the clearance of 0.5: `u` is the sine of
+/// `atan(37 / 16)`'s complement to `acos((gap - 0.5) / sqrt(16^2 + 37^2))`.
+/// Between two walls whose normals are 2 b apart the least tilt goes half way
+/// between them, and its sine is `u / cos b`.
+fn tilt_in_a_corner(gap: f64, faces: &[f64], b: f64) -> [f64; 2] {
+    let mut assembly = ball();
+    for section in &mut assembly.holders {
+        (section.radius_min_mm, section.radius_max_mm) = (16., 16.);
+    }
+    let mut triangles = vec![
+        [[-9., -9., 0.], [9., -9., 0.], [9., 9., 0.]],
+        [[-9., -9., 0.], [9., 9., 0.], [-9., 9., 0.]],
+    ];
+    for face in faces {
+        let (s, c) = face.to_radians().sin_cos();
+        let at = |along: f64, z: f64| [-gap * c - along * s, -gap * s + along * c, z];
+        let [p, q] = [at(-80., 0.), at(80., 0.)];
+        let [r, t] = [at(80., 120.), at(-80., 120.)];
+        triangles.extend([[p, q, r], [p, r, t]]);
+    }
+    let never = || false;
+    let placer = Placer {
+        tool: assembly.prepare().unwrap(),
+        part: ObliqueSurface::new(&mesh(triangles, 0.), &never).unwrap(),
+        machine: None,
+        allowance_mm: 0.,
+        path_error_mm: 0.005,
+        surface_error_mm: 0.,
+        clearance_mm: 0.5,
+    };
+    let up = [0., 0., 1.];
+    let contact = Contact::new([0.; 3], up, [1., 0., 0.]).unwrap();
+    let limit = 40f64.to_radians();
+    let placed = placer.avoid(&contact, up, limit, None, &never).unwrap();
+    let placed = placed.expect("a way to lean");
+    assert!(size(step(step(placed.tip, placed.axis, 3.), [0., 0., 3.], -1.)) < 1e-9);
+    let reach = 16f64.hypot(37.);
+    let u = (((gap - 0.5) / reach).acos() - 37f64.atan2(16.)).sin();
+    let least = (u / b.to_radians().cos()).asin().to_degrees();
+    [degrees_between(placed.axis, up), least]
+}
+
+#[test]
+fn the_tilt_away_is_the_least_within_a_tenth_of_a_degree() {
+    assert_eq!(TILT_ERROR_DEG, 0.1);
+    let mut checked = 0;
+    // Walls at every sort of angle to the directions tried: beside one wall
+    // the tilt needed grows slowly to either side of the least (18.4 degrees),
+    // between two it comes to a point (19.8), and there the nearest of the
+    // directions tried may need two degrees more.
+    for turn in [0., 2.9, 7., 13.3, 45.1, 101.7, 263.4] {
+        for (gap, faces, b, about) in [
+            (4., vec![turn], 0., 18.4),
+            (10., vec![turn - 60., turn + 60.], 60., 19.8),
+            (8., vec![turn - 45., turn + 45.], 45., 18.),
+        ] {
+            let [found, least] = tilt_in_a_corner(gap, &faces, b);
+            assert!((least - about).abs() < 1., "{least}");
+            // Never less than what clears, and within the stated error.
+            assert!(found > least - 1e-4, "{faces:?}: {found} under {least}");
+            assert!(found < least + TILT_ERROR_DEG, "{faces:?}: {found} against {least}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 21);
 }
 
 fn plate(x: f64, y: [f64; 2]) -> SurfaceMesh {

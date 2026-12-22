@@ -11,7 +11,9 @@
 use crate::{
     dynamics::{JointDemand, RotaryLimits, RotaryProgram, settle_rates},
     kinematics::{Joints, Pose, PoseMove, PreparedKinematics, Side, angle_between, rotate},
-    motion::{AxisLaw, Curve, Motion, MoveKind, PreparedCurve, Program, Vec3, WorkFrame},
+    motion::{
+        AxisLaw, Curve, MIN_LINE_MM, Motion, MoveKind, PreparedCurve, Program, Vec3, WorkFrame,
+    },
     stock::CancelSignal,
     travel::{ArcGap, Calibration, Outside, Travel},
 };
@@ -971,12 +973,32 @@ impl<C: CancelSignal> Lowering<'_, C> {
         )
     }
     fn seconds(&self, p: &Piece<'_>, s: [f64; 2], rotary: &[[f64; 2]; 2]) -> Result<f64, String> {
-        Ok(self.limits.least_seconds(
-            &self.demand(p, s, rotary)?,
-            p.motion.feed_mm_min,
-            p.motion.kind.is_rapid(),
+        let demand = self.demand(p, s, rotary)?;
+        Ok(self.least_seconds(p.motion, &demand, rotary))
+    }
+    /// The least time of a block (4.3). Where the tip of a fed one stands
+    /// still while the tool turns about it, the feed says nothing of the tip:
+    /// the tool's gauge point is held to it, the point farthest from the tip,
+    /// so that no part of the cutter outruns the programmed feed.
+    fn least_seconds(
+        &self,
+        motion: &Motion,
+        demand: &JointDemand,
+        rotary: &[[f64; 2]; 2],
+    ) -> f64 {
+        let least = self.limits.least_seconds(
+            demand,
+            motion.feed_mm_min,
+            motion.kind.is_rapid(),
             &self.follow.machine,
-        ))
+        );
+        match motion.feed_mm_min {
+            Some(feed) if demand.tip_mm < MIN_LINE_MM => {
+                let [a, b] = rotary.map(|r| self.follow.machine.axis(&r));
+                least.max(60. * angle_between(a, b) * self.gauge_length_mm / feed)
+            }
+            _ => least,
+        }
     }
 
     /// How far the control may itself move the tool axis over a stretch
@@ -1794,14 +1816,7 @@ impl<C: CancelSignal> Lowering<'_, C> {
         let machine = &self.follow.machine;
         let mut seconds: Vec<f64> = drafts
             .iter()
-            .map(|d| {
-                self.limits.least_seconds(
-                    &d.demand,
-                    d.motion.feed_mm_min,
-                    d.motion.kind.is_rapid(),
-                    machine,
-                )
-            })
+            .map(|d| self.least_seconds(&d.motion, &d.demand, &d.joints.map(|j| j.rotary_rad)))
             .collect();
         let turned: Vec<[f64; 2]> = drafts
             .iter()

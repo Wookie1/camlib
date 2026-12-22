@@ -616,22 +616,15 @@ struct Course {
     moves: Vec<(MoveKind, Pose, Pose, Option<f64>)>,
 }
 impl Course {
-    fn go(&mut self, kind: MoveKind, to: Pose, feed: Option<f64>) -> Result<(), String> {
-        let length = norm(sub(to.tip, self.at.tip));
-        if length < 1e-6 {
-            // Numeric safety: a turn of the axis this small moves no point of
-            // a tool by more than rounding.
-            if angle_between(self.at.axis, to.axis) < 1e-9 {
-                return Ok(());
-            }
-            return Err(format!(
-                "near ({:.3}, {:.3}, {:.3}) the cutter's tip stands still while its axis turns, so the move has no feed along a line; hold the cutter's end lower or higher",
-                to.tip[0], to.tip[1], to.tip[2]
-            ));
+    fn go(&mut self, kind: MoveKind, to: Pose, feed: Option<f64>) {
+        // Numeric safety: a step and a turn this small move no point of a
+        // tool by more than rounding. A tip may stand still while the axis
+        // turns: rulings that meet in one point.
+        if norm(sub(to.tip, self.at.tip)) < 1e-6 && angle_between(self.at.axis, to.axis) < 1e-9 {
+            return;
         }
         self.moves.push((kind, self.at, to, feed));
         self.at = to;
-        Ok(())
     }
 }
 
@@ -716,7 +709,7 @@ impl Travel {
         top.max(self.clearance_z).max(from.tip[2]).max(to.tip[2])
     }
     /// From one place outside the stock's box to another, over its top.
-    fn over(&self, course: &mut Course, to: Pose) -> Result<(), String> {
+    fn over(&self, course: &mut Course, to: Pose) {
         let from = course.at;
         let high = self.height(&from, &to);
         let above = |pose: &Pose, z: f64| Pose {
@@ -725,14 +718,14 @@ impl Travel {
         };
         let turns = angle_between(from.axis, to.axis) >= 1e-9;
         let aside = norm([to.tip[0] - from.tip[0], to.tip[1] - from.tip[1], 0.]);
-        course.go(MoveKind::Rapid, above(&from, high), None)?;
+        course.go(MoveKind::Rapid, above(&from, high), None);
         if turns && aside < self.margin {
             // The turn needs a line to go with: up first, then turning down
             // to the other place.
-            course.go(MoveKind::Rapid, above(&from, high + self.margin), None)?;
+            course.go(MoveKind::Rapid, above(&from, high + self.margin), None);
         }
-        course.go(MoveKind::Rapid, above(&to, high), None)?;
-        course.go(MoveKind::Rapid, to, None)
+        course.go(MoveKind::Rapid, above(&to, high), None);
+        course.go(MoveKind::Rapid, to, None);
     }
 }
 
@@ -745,7 +738,7 @@ impl SwarfPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
-        spec.grid()?;
+        spec.grid();
         let tool = assembly.prepare()?;
         check(&op, assembly, spec, initial, first_id)?;
         let body = Body::of(tool.cutter(), op.allowance_mm)?;
@@ -1191,6 +1184,11 @@ fn drive(
     let height = tool.cutter().definition().cutting_length_mm;
     let feed = |from: &Pose, to: &Pose| {
         let tip = norm(sub(to.tip, from.tip));
+        if tip < MIN_LINE_MM {
+            // The tip gives no speed: the lowering holds the tool's own swing
+            // about it to the feed.
+            return op.feed_mm_min;
+        }
         let end = |p: &Pose| along(p.tip, p.axis, height);
         op.feed_mm_min * tip / tip.max(norm(sub(end(to), end(from))))
     };
@@ -1198,16 +1196,16 @@ fn drive(
         let (Some(first), Some(last)) = (onto.first(), away.last()) else {
             return Err("a pass has no leads".into());
         };
-        travel.over(&mut course, travel.out(first))?;
-        course.go(MoveKind::Plunge, *first, Some(op.plunge_mm_min))?;
+        travel.over(&mut course, travel.out(first));
+        course.go(MoveKind::Plunge, *first, Some(op.plunge_mm_min));
         let lead = onto.iter().map(|p| (MoveKind::Lead, p));
         let cut = track.poses.iter().map(|p| (MoveKind::Cut, p));
         let leave = away.iter().map(|p| (MoveKind::Lead, p));
         for (kind, pose) in lead.chain(cut).chain(leave) {
             let feed = feed(&course.at, pose);
-            course.go(kind, *pose, Some(feed))?;
+            course.go(kind, *pose, Some(feed));
         }
-        course.go(MoveKind::Retract, travel.out(last), Some(op.feed_mm_min))?;
+        course.go(MoveKind::Retract, travel.out(last), Some(op.feed_mm_min));
     }
     // The tool ends upright, over where it left the stock.
     let mut end = Pose {
@@ -1215,7 +1213,7 @@ fn drive(
         axis: Z,
     };
     end.tip[2] = travel.height(&course.at, &end);
-    travel.over(&mut course, end)?;
+    travel.over(&mut course, end);
     Ok(course)
 }
 
