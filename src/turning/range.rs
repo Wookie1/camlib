@@ -15,7 +15,7 @@
 //! tool's material also lies at lower x. The nose circle's centre is the
 //! path's point plus `Family::center`.
 use super::ops::{
-    ControlledPoint, TurnDelta, TurnReplay, TurningJob, hull, regroup_region, stock_bore,
+    ControlledPoint, TurnDelta, TurnOperation, TurnReplay, TurningJob, hull, regroup_region,
     stock_envelope, tool_geometry,
 };
 use super::profile::{Envelope, Seg};
@@ -28,18 +28,19 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 type P2 = [f64; 2];
 type P3 = [f64; 3];
-/// The least insert's floor along each chord of a path (None: nothing there
-/// is certainly cut).
-type Chords = Vec<Option<Vec<P2>>>;
+/// What the least insert sweeps along each chord of a path (None: nothing
+/// there is certainly cut).
+type Chords = Vec<Option<Swept>>;
 /// A stretch of the drawing, and the deviation's bounds on it.
 type Surface = ([P2; 2], Option<[f64; 2]>);
 
 /// Added outward to every bound (mm): binary64 rounding at lathe sizes.
 const NOISE: f64 = 1e-9;
-/// How much of the taper's known slack the rubbing test takes off.
-const SLACKS: [f64; 3] = [0., 0.5, 1.];
 /// How far a shape is extended toward its open side (mm): past any stock.
 const OPEN: f64 = 1e4;
+/// More crossings than this in one exposed part: its whole shape is taken
+/// (larger, never smaller).
+const MOST_CROSSINGS: usize = 300_000;
 
 /// How the tool's offsets were established: where the real nose stands when
 /// the program puts the tool at a point.
@@ -190,15 +191,6 @@ fn grown(p: P2, by: f64) -> Vec<P2> {
         .map(|d| plus(p, *d))
         .collect()
 }
-/// A convex polygon with everything beyond it toward its open side (+x).
-fn opened(polygon: &[P2]) -> Vec<P2> {
-    hull(
-        polygon
-            .iter()
-            .flat_map(|p| [*p, [p[0] + OPEN, p[1]]])
-            .collect(),
-    )
-}
 /// The side of the points' hull facing the material: its least x over z, as
 /// points in rising z.
 fn floor(mut points: Vec<P2>) -> Vec<P2> {
@@ -231,6 +223,60 @@ fn floor_at(chain: &[P2], z: f64) -> Option<f64> {
     }
     let p = chain[i - 1];
     Some(p[0] + (z - p[1]) / (q[1] - p[1]) * (q[0] - p[0]))
+}
+/// A convex region by its two sides over z: its least x, and the negative of
+/// its greatest.
+#[derive(Clone, Debug)]
+struct Swept {
+    floor: Vec<P2>,
+    top: Vec<P2>,
+}
+impl Swept {
+    fn of(points: &[P2]) -> Self {
+        Self {
+            floor: floor(points.to_vec()),
+            top: floor(points.iter().map(|p| [-p[0], p[1]]).collect()),
+        }
+    }
+    /// The region carried from `p` to `q`.
+    fn along(&self, p: P2, q: P2) -> Self {
+        let by = |chain: &[P2], sign: f64| {
+            floor(
+                chain
+                    .iter()
+                    .flat_map(|x| [p, q].map(|c| [x[0] + sign * c[0], x[1] + c[1]]))
+                    .collect(),
+            )
+        };
+        Self {
+            floor: by(&self.floor, 1.),
+            top: by(&self.top, -1.),
+        }
+    }
+    /// The x it covers at every station from `a` to `b` (its floor is convex
+    /// and its top concave: at the two ends).
+    fn covers(&self, a: f64, b: f64) -> Option<P2> {
+        Some([
+            floor_near(&self.floor, a)?.max(floor_near(&self.floor, b)?),
+            -floor_near(&self.top, a)?.max(floor_near(&self.top, b)?),
+        ])
+    }
+    /// The stations where it reaches up to `x`.
+    fn reaching(&self, x: f64) -> Option<P2> {
+        let mut out = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut take = |z: f64| out = [out[0].min(z), out[1].max(z)];
+        for (i, p) in self.top.iter().enumerate() {
+            if p[0] <= -x {
+                take(p[1]);
+            }
+            if let Some(q) = self.top.get(i + 1)
+                && (p[0] <= -x) != (q[0] <= -x)
+            {
+                take(p[1] + (-x - p[0]) / (q[0] - p[0]) * (q[1] - p[1]));
+            }
+        }
+        (out[0] < out[1]).then_some(out)
+    }
 }
 /// `floor_at`, a station a rounding error past an end taken as the end: a
 /// face at a bin's boundary covers that bin.
@@ -392,11 +438,6 @@ impl Edge {
             dot(p, self.along) + slide,
         )
     }
-    /// The turn of the normal at which it points straight along z: the
-    /// normals beyond it (greater turns) face the material.
-    fn level(&self) -> f64 {
-        metallic::atan2(self.normal[0], self.along[0])
-    }
 }
 
 /// Which cutting sides may carry a drawn vertex beyond the nose: the nearer
@@ -443,13 +484,103 @@ struct Sample {
 }
 
 /// A group of normals of the cutting face: those of the nose from
-/// `turns[0]` to `turns[1]` past a side's normal, or (`end`) those between the
-/// side's normal and the z direction, where the side's end is extreme.
+/// `turns[0]` to `turns[1]` past a side's normal, or (`end`) as far the other
+/// way from it, round the insert's back, where the side's end is taken for
+/// the face's support.
 #[derive(Clone, Copy, Debug)]
 struct Facet {
     side: usize,
     turns: [f64; 2],
     end: bool,
+}
+
+/// What an insert of the range has of a body vertex's class: the vertices of
+/// one radius and depth carried alike, by radius, their hull.
+struct Cluster {
+    radius: f64,
+    depth: f64,
+    carry: Carry,
+    points: Vec<P2>,
+}
+
+/// The nose centre (the drawn insert's) at an instant.
+struct Pose {
+    center: P2,
+    /// Where the face's cleared space is counted from, and the share of the
+    /// move done by then.
+    origin: P2,
+    time: f64,
+    /// What the result is relative to.
+    shown: P2,
+}
+
+/// The space an insert's face has cleared, as a move goes.
+struct Space<'a> {
+    /// The move.
+    by: P2,
+    /// Whether what the face sweeps on it is cleared.
+    cutting: bool,
+    /// Back to where the same insert's cut before it began.
+    before: P2,
+    lag: &'a Lag,
+}
+
+/// How far ahead of a body vertex the feed moves what it must keep clear of
+/// (`rub.rs`, #252): material beside a point `s` below the face met the face
+/// at most s / (2π·v) of a turn before, v its distance from the axis, with
+/// the tool that share of the feed back.
+struct Lag {
+    /// The directions the move has.
+    ways: Vec<P2>,
+    /// The advance in a turn, and the share of it per mm of depth.
+    feed: f64,
+    share: f64,
+    /// Which way along x is outward from the spindle axis. Toward the axis
+    /// the material's own radius falls behind by more than the feed.
+    outward: f64,
+}
+impl Lag {
+    fn none() -> Self {
+        Self {
+            ways: vec![],
+            feed: 0.,
+            share: 0.,
+            outward: 1.,
+        }
+    }
+    /// How far along `normal`, per mm of depth, at most.
+    fn ahead(&self, normal: P2) -> f64 {
+        self.ways
+            .iter()
+            .map(|w| {
+                let out = if w[0] * self.outward > 0. {
+                    (normal[0] * w[0]).max(0.)
+                } else {
+                    0.
+                };
+                out + normal[1] * w[1]
+            })
+            .fold(0., f64::max)
+            * self.feed
+            * self.share
+    }
+}
+
+/// The greatest feed per turn an insert's operation cuts at (mm).
+fn feed_of(op: &TurnOperation) -> f64 {
+    match op {
+        TurnOperation::Face {
+            feed_mm_rev,
+            finish_feed_mm_rev,
+            ..
+        } => feed_mm_rev.max(finish_feed_mm_rev.unwrap_or(0.)),
+        TurnOperation::Rough { feed_mm_rev, .. }
+        | TurnOperation::Finish { feed_mm_rev, .. }
+        | TurnOperation::BoreRough { feed_mm_rev, .. }
+        | TurnOperation::BoreFinish { feed_mm_rev, .. } => *feed_mm_rev,
+        // Not an outline insert's.
+        _ => 0.,
+    }
 }
 
 /// Material beyond `normal·p - rate·t > bound` is outside the space the face
@@ -505,6 +636,29 @@ struct Piece {
     straight: bool,
 }
 
+/// Where the least insert's sides end, from its nose centre, its nose shrunk
+/// to `radius` and its sides to `part` of their length: the major side's end,
+/// and the minor's on the line through it of the fixed direction. None: past
+/// what the minor side has.
+fn least_ends(least: &Least, sides: [(P2, P2); 2], radius: f64, part: f64) -> Option<[P2; 2]> {
+    let [(n0, t0), (n1, t1)] = sides;
+    let major = least.major * part;
+    let minor = (radius * cross(least.line, sub(n0, n1)) + major * cross(least.line, t0))
+        / cross(least.line, t1);
+    (minor > 0. && minor <= least.minor * part)
+        .then(|| [mix(n0, radius, t0, major), mix(n1, radius, t1, minor)])
+}
+
+/// The two cutting sides of the least insert, turned fully closed: how far
+/// each is certainly inside every insert of the range, and the direction of
+/// the line joining their ends, the same whatever the radius.
+#[derive(Clone, Copy, Debug)]
+struct Least {
+    major: f64,
+    minor: f64,
+    line: P2,
+}
+
 /// Every insert of a tool's range.
 struct Family {
     inner: bool,
@@ -527,8 +681,8 @@ struct Family {
     nose_arc: [f64; 2],
     /// Directions round the nose, evenly spaced, and their number.
     circle: usize,
-    /// How far each side certainly cuts, turned fully closed.
-    credited: [Option<f64>; 2],
+    /// The least insert's two sides, when they are credited.
+    least: Option<Least>,
     samples: Vec<Sample>,
     /// Hulls of every insert's cutting face and (outside) of its body's
     /// projection, and of both; the face's vertices beyond the nose.
@@ -539,11 +693,11 @@ struct Family {
     facets: Vec<Facet>,
     /// Each side's turns, no farther apart than a facet's normals.
     turns: [Vec<f64>; 2],
-    /// Outside, the facets the body is not always behind, and the parts of
-    /// the body beyond them where only the face's own place counts (in a
-    /// bore both depend on the radius).
-    failing: Vec<usize>,
-    still: Vec<Vec<P2>>,
+    /// The farthest a vertex is from the nose centre, the lowest x one is at,
+    /// and the most one can be off the hull of the range's corners.
+    reach: f64,
+    lowest: f64,
+    spread: f64,
     /// The taper's tangent; bounds on how the seat changes a point with a
     /// turn (docs/insert-ranges.md, "Rubbing").
     taper: f64,
@@ -552,7 +706,7 @@ struct Family {
     lift: f64,
     sway: f64,
     holder: Vec<Vec<P3>>,
-    /// What every insert's cutting face has, open side included.
+    /// What every insert's cutting face has.
     shield: Vec<P2>,
     /// What must not lead into the stock, and its outward normals.
     back: Vec<(Vec<P2>, Vec<P2>)>,
@@ -674,10 +828,10 @@ impl Family {
 
         // The two cutting sides.
         let mut edges = if round {
-            // The halves of the circle toward -z and toward +z.
+            // The half of the circle facing the material, and the other.
             [-1., 1.].map(|z| Edge {
                 normal: [0., z],
-                along: [1., 0.],
+                along: [-z, 0.],
                 length: 0.,
                 least: 0.,
                 cuts: false,
@@ -793,13 +947,15 @@ impl Family {
         let hand = if tool.hand == Hand::Left { -1. } else { 1. };
         let side = if tool.side == TurnSide::Inner { -1. } else { 1. };
 
-        // The seat, as a linear map of (x, z, y).
+        // The seat, as a linear map of (x, z, y): a rotation.
         let columns = {
-            let seat = super::body::seat(body, &shape.insert);
-            [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|mut v: P3| {
-                seat(&mut v);
-                v
-            })
+            let [x, z] = super::body::seated_axes(tool, &shape.insert);
+            let y = [
+                x[1] * z[2] - x[2] * z[1],
+                x[2] * z[0] - x[0] * z[2],
+                x[0] * z[1] - x[1] * z[0],
+            ];
+            [x, z, y]
         };
         let seated = |p: P2, depth: f64| -> P3 {
             std::array::from_fn(|i| {
@@ -943,12 +1099,18 @@ impl Family {
             guard,
             slide,
             nose_arc: if round {
-                [PI, PI]
+                [TAU, TAU]
             } else {
                 [PI - angles[1], PI - angles[0]]
             },
             circle,
-            credited: [None, None],
+            least: None,
+            reach: samples
+                .iter()
+                .map(|s| norm(s.drawn).max(norm([s.at[0], s.at[1]])))
+                .fold(0., f64::max),
+            lowest: 0.,
+            spread: samples.iter().map(|s| s.spread).fold(0., f64::max),
             samples,
             face: vec![],
             body: vec![],
@@ -972,8 +1134,6 @@ impl Family {
                         .collect()
                 }
             }),
-            failing: vec![],
-            still: vec![],
             taper,
             thickness,
             shrink,
@@ -991,24 +1151,19 @@ impl Family {
             drawing: drawing(job, tool.side == TurnSide::Inner, hand, side)?,
             edges,
         };
-        family.credited = family.credit(angles);
+        family.lowest = family
+            .samples
+            .iter()
+            .map(|s| family.center(s.radius)[0] + s.at[0])
+            .fold(f64::INFINITY, f64::min);
+        family.least = family.credit(angles);
         family.outlines();
         family.facets = family.normals(2. * step);
-        if !family.inner {
-            family.failing = family.exposed_facets(&[[0., 0.]]);
-            family.still = family
-                .planes(&family.failing, None)
-                .iter()
-                .map(|plane| beyond(&family.body, &[], plane))
-                .filter(|region| !region.is_empty())
-                .collect();
-        }
-        let shields: Vec<Vec<P2>> = ends(radii)
+        let faces: Vec<Vec<P2>> = ends(radii)
             .into_iter()
             .filter_map(|r| family.certain_face(r, 0., &[]))
-            .map(|p| opened(&p))
             .collect();
-        family.shield = match &shields[..] {
+        family.shield = match &faces[..] {
             [one] => one.clone(),
             [a, b] => common(a, b),
             _ => vec![],
@@ -1101,14 +1256,18 @@ impl Family {
         Ok(family)
     }
 
-    /// How far each cutting side, turned fully closed, lies inside every
-    /// insert of the range ("The turns"), and whether the least insert keeps
-    /// the same feature extreme in every direction facing the material over
-    /// the radius range ("The radius, straight moves"); a side that would
-    /// break that is not credited.
-    fn credit(&self, angles: [f64; 2]) -> [Option<f64>; 2] {
+    /// The sides turned fully closed: each one's normal and direction.
+    fn closed(&self) -> [(P2, P2); 2] {
+        [0, 1].map(|k: usize| self.edges[k].turned(self.edges[k].turn[0]))
+    }
+
+    /// The least insert's sides ("The turns"): how far each, turned fully
+    /// closed, lies inside every insert of the range, and the line joining
+    /// their ends. None: not both cut, or too short for the nose to lie
+    /// behind that line.
+    fn credit(&self, angles: [f64; 2]) -> Option<Least> {
         if self.round {
-            return [None, None];
+            return None;
         }
         let [r0, r1] = self.radii;
         let within = |k: usize| -> Option<f64> {
@@ -1132,40 +1291,32 @@ impl Family {
             let l = (least - r1 * (1. - cos) * worst) / (1. + sin * worst);
             (l > 0.).then_some(l)
         };
-        let reach = [within(0), within(1)];
-        let closed = [0, 1].map(|k| self.edges[k].turned(self.edges[k].turn[0]));
-        // Past the side's end the nose is extreme again from the other
-        // tangent to it: must that be a direction facing the material?
-        let turned_away = |k: usize, l: f64| {
-            [r1, r0].iter().all(|r| {
-                let (sin, cos) = metallic::sincos(2. * metallic::atan2(l, *r));
-                cos * closed[k].0[0] + sin * closed[k].1[0] >= 0.
+        let (major, minor) = (within(0)?, within(1)?);
+        let [(n0, t0), (n1, t1)] = self.closed();
+        // The line as it is at one end of the radius range, the minor side a
+        // little short of its end so that it has room at the other.
+        [r1, r0]
+            .into_iter()
+            .map(|r| Least {
+                major,
+                minor,
+                line: sub(mix(n1, r, t1, 0.99 * minor), mix(n0, r, t0, major)),
             })
-        };
-        if let [Some(a), Some(b)] = reach {
-            let covered = metallic::atan2(a, r1) + metallic::atan2(b, r1)
-                > FRAC_PI_2 + angles[0] / 2. + 1e-9;
-            // The line joining the two ends must face away.
-            let joins = |r: f64| {
-                let p = mix(closed[0].0, r, closed[0].1, a);
-                let q = mix(closed[1].0, r, closed[1].1, b);
-                let d = sub(q, p);
-                let out = [d[1], -d[0]];
-                (dot(out, p), out[0])
-            };
-            let (first, last) = (joins(r0), joins(r1));
-            let away =
-                first.0 * last.0 > 0. && first.0 * first.1 > 0. && last.0 * last.1 > 0.;
-            if away && (covered || (turned_away(0, a) && turned_away(1, b))) {
-                return reach;
-            }
-        }
-        let alone = [0, 1].map(|k| reach[k].filter(|l| turned_away(k, *l)));
-        match alone {
-            [Some(a), Some(b)] if a >= b => [Some(a), None],
-            [Some(_), Some(b)] => [None, Some(b)],
-            one => one,
-        }
+            .find(|least| {
+                [r0, r1].into_iter().all(|r| {
+                    least_ends(least, self.closed(), r, 1.).is_some_and(|[a, _]| {
+                        // The nose behind the line, seen from beyond it.
+                        let l = norm(least.line);
+                        let away = [least.line[1] / l, -least.line[0] / l];
+                        let away = if dot(away, plus(t0, t1)) < 0. {
+                            [-away[0], -away[1]]
+                        } else {
+                            away
+                        };
+                        dot(away, a) >= r
+                    })
+                })
+            })
     }
 
     /// The hulls of every insert's face and body.
@@ -1198,10 +1349,10 @@ impl Family {
         self.body = hull(body);
     }
 
-    /// The groups of normals of the cutting face that face the material.
+    /// The normals of the cutting face, all round it, in groups.
     fn normals(&self, step: f64) -> Vec<Facet> {
         let mut out = vec![];
-        for (k, edge) in self.edges.iter().enumerate() {
+        for k in 0..2 {
             let mut group = |span: f64, end: bool| {
                 if span > 0. {
                     let n = (span / step).ceil() as usize;
@@ -1212,10 +1363,10 @@ impl Family {
                     }));
                 }
             };
-            // Half the nose, from this side's normal; and past the side's
-            // end when the side itself faces the material.
+            // Half the nose, from this side's normal, and the other way half
+            // of what is round the back.
             group(self.nose_arc[1] / 2., false);
-            group(edge.turn[1] - edge.level(), true);
+            group((TAU - self.nose_arc[0]) / 2., true);
         }
         out
     }
@@ -1241,24 +1392,37 @@ impl Family {
         } else {
             1.
         };
-        for (edge, length) in self.edges.iter().zip(self.credited) {
-            if let Some(length) = length {
-                let (normal, along) = edge.turned(edge.turn[0]);
-                points.push(plus(center, mix(normal, left, normal, 0.)));
-                points.push(plus(center, mix(normal, left, along, length * part)));
+        if let Some(least) = &self.least {
+            let sides = self.closed();
+            // For every radius of the range, or for none: the inserts between
+            // two radii then have what both have.
+            let all = self
+                .radii
+                .iter()
+                .all(|r| least_ends(least, sides, r - slack, part).is_some());
+            if let (true, Some(ends)) = (all, least_ends(least, sides, left, part)) {
+                points.extend(ends.map(|p| plus(center, p)));
+                points.extend(sides.map(|(n, _)| plus(center, mix(n, left, n, 0.))));
             }
         }
         Some(hull(points))
     }
 
-    /// The image of a body vertex with the drawn nose centre at `c`: its
-    /// projection outside, its radius in a bore.
-    fn image(&self, s: &Sample, c: P2) -> P2 {
-        let p = plus(plus(c, self.center(s.radius)), [s.at[0], s.at[1]]);
+    /// Where a body vertex is by radius, as x, the drawn nose centre at x =
+    /// `c`: its distance from the axis (with it), and its place on the centre
+    /// plane, which no point between vertices is nearer the axis than.
+    fn by_radius(&self, s: &Sample, c: f64) -> Vec<(f64, Option<f64>)> {
+        let x = c + self.center(s.radius)[0] + s.at[0];
+        if s.at[2] == 0. {
+            // On the plane of the axis.
+            return vec![(x, None)];
+        }
+        let radius = metallic::hypot(x, s.at[2]);
         if self.inner {
-            [-metallic::hypot(p[0], s.at[2]), p[1]]
+            // Past the axis the least radius is the axis itself.
+            vec![(-radius, Some(radius)), (x.min(0.), None)]
         } else {
-            p
+            vec![(radius, Some(radius)), (x, None)]
         }
     }
 
@@ -1269,7 +1433,12 @@ impl Family {
             hull(
                 self.samples
                     .iter()
-                    .flat_map(|s| grown(self.image(s, c), s.spread))
+                    .flat_map(|s| {
+                        let z = c[1] + self.center(s.radius)[1] + s.at[1];
+                        self.by_radius(s, c[0])
+                            .into_iter()
+                            .flat_map(move |(x, _)| grown([x, z], s.spread))
+                    })
                     .collect(),
             )
         } else {
@@ -1278,211 +1447,360 @@ impl Family {
     }
 
     /// The facets some insert's body is not certainly behind while its own
-    /// face is at one of `poses` ("Rubbing below the cutting face").
-    fn exposed_facets(&self, poses: &[P2]) -> Vec<usize> {
+    /// face is there, the drawn nose centre's x anywhere in `centers`
+    /// ("Rubbing below the cutting face").
+    fn exposed_facets(&self, centers: P2, lag: &Lag) -> Vec<usize> {
         struct Image {
             sample: usize,
             at: P2,
-            /// How much more the value can be between the ends of the turns:
-            /// for the side that carries the point, and for the other.
+            /// How much more a value can be between the ends of the turns: for
+            /// the side that carries the point; for any other normal, of the
+            /// point's place and of its distance from its place on the face.
             own: f64,
-            other: f64,
+            place: f64,
+            offset: f64,
         }
         let widths = [self.edges[0].width(), self.edges[1].width()];
+        let turn = widths[0] + widths[1];
         let mut images = vec![];
         for (i, s) in self.samples.iter().enumerate() {
-            let mut push = |at: P2, off_axis: f64| {
-                let reach = norm(s.drawn).max(norm([s.at[0], s.at[1]])).max(norm(at));
-                let other = 2. * (widths[0] + widths[1]) * reach + s.spread;
-                let own = match s.carry {
-                    Carry::Side(k, _) => {
-                        let w = widths[k];
-                        let mut second = 4. * self.shrink * reach + s.depth * self.lift;
-                        if self.inner && w > 0. {
-                            // The radial image's own second derivative.
-                            let y = s.at[2].abs() + w / 2. * self.sway * reach;
-                            let h = off_axis - w / 2. * (1. + self.sway) * reach;
-                            second += if h > 0. {
-                                let bend = (y + self.sway * h) * reach / h;
-                                let slope = y / h * (1. + self.sway) * reach;
-                                bend * bend / h + 3. * slope + y
-                            } else {
-                                f64::INFINITY
-                            };
-                        }
-                        (w * w / 8. * second).min(4. * w * reach)
+            for c in ends(centers) {
+                let base = c + self.center(s.radius)[0];
+                for (x, radius) in self.by_radius(s, c) {
+                    if radius.is_none() && c != centers[0] && !(self.inner && x == 0.) {
+                        // On the plane it goes with the nose: the same.
+                        continue;
                     }
-                    _ => 0.,
-                };
-                images.push(Image {
-                    sample: i,
-                    at,
-                    own,
-                    other,
-                });
+                    let at = [x - base, s.at[1]];
+                    let reach = norm(s.drawn).max(norm(at)).max(norm([s.at[0], s.at[1]]));
+                    // How fast a radius changes with the turns.
+                    let slope = radius.map_or(0., |h| {
+                        let y = s.at[2].abs() + turn / 2. * self.sway * reach;
+                        let h = h - turn / 2. * (1. + self.sway) * reach;
+                        if h > 0. {
+                            y / h * (1. + self.sway) * reach
+                        } else {
+                            f64::INFINITY
+                        }
+                    });
+                    let own = match s.carry {
+                        Carry::Side(k, _) if widths[k] > 0. => {
+                            let w = widths[k];
+                            let mut second = 4. * self.shrink * reach + s.depth * self.lift;
+                            if let Some(h) = radius {
+                                // The radius's own second derivative.
+                                let y = s.at[2].abs() + w / 2. * self.sway * reach;
+                                let h = h - w / 2. * (1. + self.sway) * reach;
+                                second += if h > 0. {
+                                    let bend = (y + self.sway * h) * reach / h;
+                                    bend * bend / h + 3. * slope + y
+                                } else {
+                                    f64::INFINITY
+                                };
+                            }
+                            (w * w / 8. * second).min(4. * w * reach)
+                        }
+                        _ => 0.,
+                    };
+                    // The nose stays as the sides turn (its normals are all
+                    // taken). Any other point is taken at the ends of both
+                    // turns, no farther than half their widths away; nothing
+                    // changes faster than by the turn times the reach.
+                    let (place, offset) = if turn > 0. && s.carry != Carry::Nose {
+                        let off = norm(sub(at, s.drawn));
+                        let most = 2. * turn * (reach + s.depth);
+                        let rate = off + self.shrink * reach + slope;
+                        // Where the sides meet below the face, off the hull of
+                        // the ends by this besides.
+                        let meet = if s.carry == Carry::Corner {
+                            2. * s.spread
+                        } else {
+                            0.
+                        };
+                        (most + meet, (turn / 2. * rate).min(most) + meet)
+                    } else {
+                        (0., 0.)
+                    };
+                    images.push(Image {
+                        sample: i,
+                        at,
+                        own,
+                        place,
+                        offset,
+                    });
+                }
+            }
+        }
+        // The body point nearest beyond the face is its place on the face
+        // and an offset (the seat's tilt, the radius off the plane, less the
+        // taper). Where every offset is behind every normal, the insert is
+        // behind its face whatever its outline. Few differ: by what carries
+        // them and their depth.
+        struct Offsets {
+            depth: f64,
+            carry: Carry,
+            points: Vec<P2>,
+            pad: f64,
+        }
+        let mut offsets: Vec<Offsets> = vec![];
+        for image in &images {
+            let s = &self.samples[image.sample];
+            let off = sub(image.at, s.drawn);
+            let pad = match s.carry {
+                Carry::Side(..) => image.own.max(image.offset),
+                _ => image.offset,
             };
-            if !self.inner {
-                push([s.at[0], s.at[1]], 0.);
-                continue;
+            match offsets
+                .iter_mut()
+                .find(|o| o.depth == s.depth && o.carry == s.carry)
+            {
+                Some(o) => {
+                    o.points.push(off);
+                    o.pad = o.pad.max(pad);
+                }
+                None => offsets.push(Offsets {
+                    depth: s.depth,
+                    carry: s.carry,
+                    points: vec![off],
+                    pad,
+                }),
             }
-            let mut xs: Vec<f64> = poses.iter().map(|c| c[0]).collect();
-            xs.sort_by(f64::total_cmp);
-            xs.dedup();
-            let center = self.center(s.radius);
-            let mut signs = [false; 2];
-            for c in xs {
-                let base = c + center[0];
-                let x = base + s.at[0];
-                signs[usize::from(x > 0.)] = true;
-                let radius = metallic::hypot(x, s.at[2]);
-                push([-radius - base, s.at[1]], radius);
-            }
-            if signs[0] && signs[1] {
-                // On the axis somewhere along the move.
-                push([s.at[0] - s.at[2].abs(), s.at[1]], s.at[2].abs());
-            }
+        }
+        for o in &mut offsets {
+            o.points = hull(std::mem::take(&mut o.points));
         }
         let deep = self.thickness * self.taper;
         let mut out = vec![];
         for (index, facet) in self.facets.iter().enumerate() {
             let edge = &self.edges[facet.side];
-            let level = edge.level();
             let turns = &self.turns[facet.side];
             let last = turns.len() - 1;
-            // Each turn's two normals (the part of the group facing the
-            // material) and how far along the side's end is extreme there.
-            let normals: Vec<Option<[(P2, P2); 2]>> = turns
+            // Each turn's two normals, and how much the feed adds along them.
+            let normals: Vec<[(P2, f64); 2]> = turns
                 .iter()
                 .map(|by| {
-                    let span = if facet.end {
-                        [facet.turns[0], facet.turns[1].min(by - level)]
-                    } else {
-                        [facet.turns[0].max(level - by), facet.turns[1]]
-                    };
-                    (span[0] <= span[1]).then(|| {
-                        span.map(|t| {
-                            let total = if facet.end { by - t } else { by + t };
-                            (edge.turned(total).0, direction(t))
-                        })
+                    facet.turns.map(|t| {
+                        let normal = edge.turned(if facet.end { by - t } else { by + t }).0;
+                        (normal, lag.ahead(normal))
                     })
                 })
                 .collect();
-            if normals.iter().all(Option::is_none) {
-                continue;
-            }
-            let length = (edge.least + self.slide[0]).max(0.);
-            let mut worst = [f64::NEG_INFINITY; SLACKS.len()];
-            for image in &images {
-                let s = &self.samples[image.sample];
-                // Carried by this side, a point turns with its normals; any
-                // other is taken at both ends of the turn.
-                let turned = match s.carry {
-                    Carry::Side(k, end) if k == facet.side => Some(end),
-                    _ => None,
-                };
-                let pad = match s.carry {
-                    Carry::Nose => 0.,
-                    _ if turned.is_some() => image.own,
-                    _ => image.other,
-                };
-                let mut take = |pair: &Option<[(P2, P2); 2]>| {
-                    for (normal, [cos, sin]) in pair.iter().flatten() {
-                        let mut support = s.radius;
-                        if facet.end {
-                            let end = s.radius * cos + length * sin;
-                            support = if s.carry == Carry::Nose {
-                                support.min(end)
-                            } else {
-                                end
-                            };
-                        }
-                        let value = dot(*normal, image.at) - support + pad;
-                        // Every body point is pulled in by the taper: a
-                        // multiple of that known slack may be taken off.
-                        let slack = dot(*normal, s.drawn) + s.depth * self.taper - s.radius;
-                        for (w, k) in worst.iter_mut().zip(SLACKS) {
-                            *w = w.max(value - k * slack);
-                        }
-                    }
-                };
-                match turned {
-                    _ if s.carry == Carry::Nose => normals.iter().for_each(&mut take),
-                    Some(0) => take(&normals[0]),
-                    Some(_) => take(&normals[last]),
-                    None => {
-                        take(&normals[0]);
-                        take(&normals[last]);
-                    }
-                }
-            }
-            // Between two normals of the group.
+            // Between two normals of the group a value is larger by this.
             let wide = facet.turns[1] - facet.turns[0];
             let round_up =
                 (1. / metallic::cos(wide / 2.) - 1.) * (self.radii[1] + deep + self.guard);
-            let tried = if facet.end { 1 } else { SLACKS.len() };
-            if worst[..tried].iter().all(|w| w + round_up > self.guard) {
+            let behind = offsets.iter().all(|o| {
+                normals.iter().flatten().all(|(normal, ahead)| {
+                    let most = o
+                        .points
+                        .iter()
+                        .map(|p| dot(*normal, *p))
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    most - o.depth * (self.taper - ahead) + o.pad + round_up <= self.guard
+                })
+            });
+            if behind {
+                continue;
+            }
+            // Otherwise by the points' places too: no farther than the face's
+            // own support, less a share of what the taper takes off.
+            let length = (edge.least + self.slide[0]).max(0.);
+            let supports = facet.turns.map(|t| {
+                let (sin, cos) = metallic::sincos(t);
+                if facet.end { (cos, length * sin) } else { (1., 0.) }
+            });
+            let shares = [0., 0.5];
+            let mut worst = [f64::NEG_INFINITY; 2];
+            for image in &images {
+                let s = &self.samples[image.sample];
+                let mut take = |pair: &[(P2, f64); 2], own: bool| {
+                    for ((normal, ahead), (scale, more)) in pair.iter().zip(supports) {
+                        let support = scale * s.radius + more;
+                        let value = dot(*normal, image.at) - support + s.depth * ahead;
+                        let slack = dot(*normal, s.drawn) + s.depth * self.taper - support;
+                        for (w, k) in worst.iter_mut().zip(shares) {
+                            let pad = if own {
+                                image.own
+                            } else {
+                                (1. - k) * image.place + k * image.offset
+                            };
+                            *w = w.max(value - k * slack + pad);
+                        }
+                    }
+                };
+                match s.carry {
+                    Carry::Nose => normals.iter().for_each(|pair| take(pair, false)),
+                    // Carried by this side, a point turns with its normals;
+                    // any other is taken at both ends of the turn.
+                    Carry::Side(k, end) if k == facet.side => {
+                        take(&normals[if end == 0 { 0 } else { last }], true);
+                    }
+                    _ => {
+                        take(&normals[0], false);
+                        take(&normals[last], false);
+                    }
+                }
+            }
+            if worst.iter().all(|w| w + round_up > self.guard) {
                 out.push(index);
             }
         }
         out
     }
 
-    /// The half-planes beyond which an insert's body may be exposed at the
-    /// facets `failing`, from the drawn nose centre at the start of a move by
-    /// `by` (None: where the face is only).
-    fn planes(&self, failing: &[usize], by: Option<P2>) -> Vec<Plane2> {
-        let mut out = vec![];
-        for &index in failing {
-            let facet = &self.facets[index];
-            let edge = &self.edges[facet.side];
-            let [t0, t1] = facet.turns;
-            let [lo, hi] = if facet.end {
-                [edge.turn[0] - t1, edge.turn[1] - t0]
-            } else {
-                [edge.turn[0] + t0, edge.turn[1] + t1]
-            };
-            let lo = lo.max(edge.level());
-            if lo > hi {
-                continue;
+    /// The body's vertices with the drawn nose centre at `c`, by class.
+    fn clusters(&self, c: P2) -> Vec<Cluster> {
+        let mut out: Vec<Cluster> = vec![];
+        for s in &self.samples {
+            let z = c[1] + self.center(s.radius)[1] + s.at[1];
+            let points = self.by_radius(s, c[0]).into_iter().map(|(x, _)| [x, z]);
+            match out
+                .iter_mut()
+                .find(|o| o.radius == s.radius && o.depth == s.depth && o.carry == s.carry)
+            {
+                Some(o) => o.points.extend(points),
+                None => out.push(Cluster {
+                    radius: s.radius,
+                    depth: s.depth,
+                    carry: s.carry,
+                    points: points.collect(),
+                }),
             }
-            let normals = [lo, hi].map(|t| edge.turned(t).0);
-            // What the face has swept stays clear. Where the motion's
-            // component along the normals is positive it is a concave
-            // function of the angle: least at an end.
-            let rate = by.map_or(0., |d| {
-                normals
-                    .iter()
-                    .map(|n| dot(*n, d).max(0.))
-                    .fold(f64::INFINITY, f64::min)
-            });
-            let round_up = 1. / metallic::cos((hi - lo) / 2.) - 1.;
-            let guard = self.guard - round_up * (self.guard + self.radii[1] + rate);
-            let (_, cos) = metallic::sincos(edge.width() / 2.);
-            for normal in normals {
-                let support = ends(self.radii)
+        }
+        for o in &mut out {
+            o.points = hull(std::mem::take(&mut o.points));
+        }
+        out
+    }
+
+    /// Everywhere some insert's body is beyond the normals of `facets` of the
+    /// space its own face has cleared, over `poses` (the ends of a straight
+    /// move, or places of their own).
+    ///
+    /// How far a vertex is beyond a normal is taken at each corner of the
+    /// range from that corner's own face, never from another insert's: the
+    /// height is then a linear function of the range up to `bend`, and the
+    /// part beyond is in the hull of the vertices beyond and of the crossings
+    /// between those and the others.
+    fn bare(&self, facets: &[usize], poses: &[Pose], space: &Space) -> Vec<Vec<P2>> {
+        let clusters: Vec<(&Pose, Cluster)> = poses
+            .iter()
+            .flat_map(|pose| {
+                self.clusters(pose.center)
                     .into_iter()
-                    .flat_map(|r| {
-                        let center = dot(normal, self.center(r));
-                        if facet.end {
-                            let length = (edge.least + self.slide[0]).max(0.);
-                            ends(edge.turn)
-                                .into_iter()
-                                .map(|by| {
-                                    let (n, t) = edge.turned(by);
-                                    let end = mix(n, r, t, length);
-                                    center + dot(normal, end) - norm(end) * (1. - cos)
-                                })
-                                .collect::<Vec<f64>>()
-                        } else {
-                            vec![center + r]
+                    .map(move |cluster| (pose, cluster))
+            })
+            .collect();
+        let mut facets = facets.to_vec();
+        facets.sort_unstable();
+        facets.dedup();
+        // Neighbouring facets share a normal.
+        let mut runs: Vec<(Facet, Vec<f64>, usize)> = vec![];
+        for index in facets {
+            let facet = self.facets[index];
+            match runs.last_mut() {
+                Some((first, angles, last))
+                    if *last + 1 == index && first.side == facet.side && first.end == facet.end =>
+                {
+                    angles.push(facet.turns[1]);
+                    *last = index;
+                }
+                _ => runs.push((facet, facet.turns.to_vec(), index)),
+            }
+        }
+        let shifts: Vec<P2> = std::iter::once([0., 0.])
+            .chain(space.lag.ways.iter().map(|w| {
+                let k = space.lag.feed * space.lag.share * self.thickness;
+                let out = if w[0] * space.lag.outward > 0. {
+                    w[0]
+                } else {
+                    0.
+                };
+                [k * out, k * w[1]]
+            }))
+            .collect();
+        let mut out = vec![];
+        for (facet, angles, _) in runs {
+            let edge = &self.edges[facet.side];
+            let length = (edge.least + self.slide[0]).max(0.);
+            let turns = ends(edge.turn);
+            let normals: Vec<Vec<P2>> = angles
+                .iter()
+                .map(|t| {
+                    turns
+                        .iter()
+                        .map(|by| edge.turned(if facet.end { by - t } else { by + t }).0)
+                        .collect()
+                })
+                .collect();
+            // How far the cleared space goes on along `v`: between two
+            // normals, or two turns, no less than the least of theirs.
+            let along = |i: usize, v: P2| {
+                normals[i.saturating_sub(1)..(i + 2).min(normals.len())]
+                    .iter()
+                    .flatten()
+                    .map(|n| dot(*n, v).max(0.))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let wide = angles.windows(2).map(|w| w[1] - w[0]).fold(0., f64::max);
+            let bend = edge.width() * edge.width() / 8.;
+            let round_up = 1. / metallic::cos(wide / 2.) - 1.;
+            for (i, turn) in angles.iter().enumerate() {
+                let rate = if space.cutting { along(i, space.by) } else { 0. };
+                let before = along(i, space.before);
+                let more = rate + before + self.radii[1] + self.thickness * self.taper;
+                let guard =
+                    self.guard - round_up * (self.guard + more) - bend * (self.reach + length);
+                let (sin, cos) = metallic::sincos(*turn);
+                let (mut points, mut rest) = (vec![], vec![]);
+                for (pose, cluster) in &clusters {
+                    let support = if facet.end {
+                        cluster.radius * cos + length * sin
+                    } else {
+                        cluster.radius
+                    };
+                    let origin = plus(pose.origin, self.center(cluster.radius));
+                    for (e, normal) in normals[i].iter().enumerate() {
+                        // Carried by this side, a vertex goes with its own.
+                        if let Carry::Side(k, end) = cluster.carry
+                            && k == facet.side
+                            && end != e
+                        {
+                            continue;
                         }
-                    })
-                    .fold(f64::INFINITY, f64::min);
-                out.push(Plane2 {
-                    normal,
-                    rate,
-                    bound: support + guard,
-                });
+                        let bound = dot(*normal, origin)
+                            + support
+                            + before
+                            + guard
+                            + pose.time * (rate - bend * norm(space.by))
+                            - cluster.depth * space.lag.ahead(*normal);
+                        for p in &cluster.points {
+                            let height = dot(*normal, *p) - bound;
+                            let shown = sub(*p, pose.shown);
+                            if height > 0. {
+                                points.push((shown, height));
+                            } else {
+                                rest.push((shown, height));
+                            }
+                        }
+                    }
+                }
+                if points.is_empty() {
+                    continue;
+                }
+                let mut region: Vec<P2> = points.iter().map(|(p, _)| *p).collect();
+                if points.len() * rest.len() > MOST_CROSSINGS {
+                    region.extend(rest.iter().map(|(p, _)| *p));
+                } else {
+                    for (p, hp) in &points {
+                        for (q, hq) in &rest {
+                            region.push(plus(*p, mix(sub(*q, *p), hp / (hp - hq), *p, 0.)));
+                        }
+                    }
+                }
+                let region = hull(region);
+                let region = hull(region.iter().flat_map(|p| grown(*p, self.spread)).collect());
+                out.push(carried(&region, &shifts));
             }
         }
         out
@@ -1490,7 +1808,7 @@ impl Family {
 
     /// The half-planes beyond the space the certain face keeps clear.
     fn shield_planes(&self, by: Option<P2>) -> Vec<Plane2> {
-        let mut normals: Vec<P2> = vec![[0., 1.], [0., -1.]];
+        let mut normals: Vec<P2> = vec![[0., 1.], [0., -1.], [1., 0.], [-1., 0.]];
         let n = self.shield.len();
         for i in 0..n {
             let d = sub(self.shield[(i + 1) % n], self.shield[i]);
@@ -1508,7 +1826,6 @@ impl Family {
         }
         normals
             .into_iter()
-            .filter(|n| n[0] <= 1e-12)
             .map(|normal| Plane2 {
                 normal,
                 rate: by.map_or(0., |d| dot(normal, d).max(0.)),
@@ -1580,11 +1897,11 @@ impl Family {
             .collect())
     }
 
-    /// What every insert certainly sweeps, open side included. For some radii
-    /// across the range (the first index), the least insert's floor along
-    /// each chord (the second). An insert whose radius lies between two
-    /// neighbouring ones sweeps, along every chord, everything above both
-    /// floors ("Material certainly removed").
+    /// What every insert certainly sweeps. For some radii across the range
+    /// (the first index), the least insert's sweep along each chord (the
+    /// second). An insert whose radius lies between two neighbouring ones
+    /// sweeps, along every chord, all that both of them sweep ("Material
+    /// certainly removed").
     fn certain_floors(&self, pieces: &[Piece]) -> Vec<Chords> {
         let [r0, r1] = self.radii;
         let straight = pieces.iter().all(|p| p.straight);
@@ -1605,7 +1922,11 @@ impl Family {
             .into_iter()
             .map(|r| {
                 // The pieces of an arc share one shape.
-                let mut shape: Option<(f64, Option<Vec<P2>>)> = None;
+                let mut shape: Option<(f64, Option<Swept>)> = None;
+                let least = |slack: f64, extra: &[P2]| {
+                    self.certain_face(r, slack, extra)
+                        .map(|face| Swept::of(&face))
+                };
                 pieces
                     .iter()
                     .flat_map(|p| p.chords.iter().map(move |c| (p.straight, c)))
@@ -1616,34 +1937,28 @@ impl Family {
                             // The flank's own direction: a taper's surface
                             // is then exact.
                             let m = [d[1] / l, -d[0] / l];
-                            self.certain_face(r, *slack, &[m, [-m[0], -m[1]]])
-                                .map(floor)
+                            least(*slack, &[m, [-m[0], -m[1]]])
                         } else {
                             match &shape {
                                 Some((known, face)) if known == slack => face.clone(),
                                 _ => {
-                                    let face = self.certain_face(r, *slack, &[]).map(floor);
+                                    let face = least(*slack, &[]);
                                     shape = Some((*slack, face.clone()));
                                     face
                                 }
                             }
                         };
-                        face.map(|face| {
-                            floor(
-                                face.iter()
-                                    .flat_map(|x| [plus(*x, *p), plus(*x, *q)])
-                                    .collect(),
-                            )
-                        })
+                        face.map(|face| face.along(*p, *q))
                     })
                     .collect()
             })
             .collect()
     }
 
-    /// The polygons every insert sweeps, one list per cell of the radius
-    /// range (all of a cell's are swept, by any insert of that cell). Along
-    /// an arc some of them, by fewer points: a part of what is swept.
+    /// The polygons every insert sweeps, closed toward the open side (for the
+    /// part, which has none there), one list per cell of the radius range (all
+    /// of a cell's are swept, by any insert of that cell). Along an arc some of
+    /// them, by fewer points: a part of what is swept.
     fn certain_shapes(floors: &[Chords], straight: bool) -> Vec<Vec<Vec<P2>>> {
         let pairs: Vec<_> = if floors.len() == 1 {
             vec![(&floors[0], &floors[0])]
@@ -1657,7 +1972,7 @@ impl Family {
                 a.iter()
                     .zip(b)
                     .step_by(step.max(1))
-                    .filter_map(|(a, b)| Some(higher(a.as_ref()?, b.as_ref()?)))
+                    .filter_map(|(a, b)| Some(higher(&a.as_ref()?.floor, &b.as_ref()?.floor)))
                     .filter(|f| f.len() >= 2)
                     .map(|f| above(&if straight { f } else { thinned(&f, 32) }))
                     .collect()
@@ -2046,17 +2361,34 @@ impl RangeReplay {
         }
     }
 
+    /// The most material the stock can have, on the tool's side: in a bore, by
+    /// the bins alone.
     fn envelope(family: &Family, stock: &TurnStock) -> Envelope {
-        if family.inner {
-            stock_bore(stock)
-        } else {
-            stock_envelope(stock)
+        if !family.inner {
+            return stock_envelope(stock);
         }
+        let mut points: Vec<P2> = vec![];
+        for (i, cell) in stock.cells().iter().enumerate() {
+            let [a, b] = stock.bin(i);
+            // Where nothing is left the hole has no wall.
+            let r = if cell.outer.upper_mm <= cell.inner.lower_mm {
+                1e6
+            } else {
+                cell.inner.lower_mm
+            };
+            match points.len() {
+                n if n >= 2 && points[n - 1][1] == r => points[n - 1][0] = b,
+                _ => points.extend([[a, r], [b, r]]),
+            }
+        }
+        Envelope::new(points)
     }
 
     /// Take off what every insert of the range certainly removes: in a cell
-    /// of the radius range every chord's floor holds, and which cell the
-    /// insert is of is not known.
+    /// of the radius range all that every chord's sweep has goes, and which
+    /// cell the insert is of is not known. A bin is lowered only where the
+    /// sweeps, together, go through from its old surface: over the nose an
+    /// edge that leans back leaves the bar standing where a pass stops.
     fn remove_certain(
         family: &Family,
         stock: &mut TurnStock,
@@ -2066,7 +2398,7 @@ impl RangeReplay {
             .iter()
             .flatten()
             .flatten()
-            .filter_map(|f| Some([f.first()?[1], f.last()?[1]]))
+            .filter_map(|s| Some([s.floor.first()?[1], s.floor.last()?[1]]))
             .fold([f64::INFINITY, f64::NEG_INFINITY], |e, f| {
                 [e[0].min(f[0]), e[1].max(f[1])]
             });
@@ -2076,34 +2408,53 @@ impl RangeReplay {
             if a.min(b) < reach[0] - 1e-9 || a.max(b) > reach[1] + 1e-9 {
                 continue;
             }
-            // Each radius and chord: the most left anywhere in the bin (the
-            // floor is convex: at an end), when it spans the bin.
-            let left: Vec<Vec<Option<f64>>> = floors
+            let surface = if family.inner {
+                -cell.inner.lower_mm
+            } else {
+                cell.outer.upper_mm
+            };
+            // Each radius and chord: what it covers all along the bin.
+            let covered: Vec<Vec<Option<P2>>> = floors
                 .iter()
                 .map(|chords| {
                     chords
                         .iter()
-                        .map(|f| {
-                            let f = f.as_ref()?;
-                            Some(floor_near(f, a)?.max(floor_near(f, b)?))
-                        })
+                        .map(|s| s.as_ref()?.covers(a, b))
                         .collect()
                 })
                 .collect();
-            let of_cell = |low: &[Option<f64>], high: &[Option<f64>]| {
-                low.iter()
+            let down = |low: &[Option<P2>], high: &[Option<P2>]| {
+                let spans: Vec<P2> = low
+                    .iter()
                     .zip(high)
-                    .filter_map(|(x, y)| Some((*x)?.max((*y)?)))
-                    .fold(f64::INFINITY, f64::min)
+                    .filter_map(|(x, y)| {
+                        let (x, y) = ((*x)?, (*y)?);
+                        Some([x[0].max(y[0]), x[1].min(y[1])])
+                    })
+                    .collect();
+                // From the surface down through every sweep that reaches it.
+                let mut left = surface;
+                loop {
+                    let next = spans
+                        .iter()
+                        .filter(|s| s[1] >= left - NOISE)
+                        .map(|s| s[0])
+                        .fold(left, f64::min);
+                    if next >= left {
+                        return left;
+                    }
+                    left = next;
+                }
             };
-            let most = if left.len() == 1 {
-                of_cell(&left[0], &left[0])
+            let most = if covered.len() == 1 {
+                down(&covered[0], &covered[0])
             } else {
-                left.windows(2)
-                    .map(|w| of_cell(&w[0], &w[1]))
+                covered
+                    .windows(2)
+                    .map(|w| down(&w[0], &w[1]))
                     .fold(f64::NEG_INFINITY, f64::max)
             };
-            if !most.is_finite() {
+            if most >= surface {
                 continue;
             }
             let mut after = *cell;
@@ -2128,143 +2479,155 @@ impl RangeReplay {
     }
 
     /// What every insert certainly clears in the bins a straight outside cut
-    /// covers only in part (as `TurnStock::line_rings` for one insert):
-    /// between the certain floor and the nose's upper side.
+    /// goes through only in part (as `TurnStock::line_rings` for one insert):
+    /// from the certain floor to the bin's surface.
     fn rings(
         family: &Family,
         stock: &TurnStock,
         floors: &[Chords],
         piece: &Piece,
     ) -> Vec<[f64; 4]> {
-        let [(p, q, _)] = piece.chords[..] else {
-            return vec![];
-        };
         if family.inner || !piece.straight {
             return vec![];
         }
-        let mut below = vec![];
+        let mut sweeps: Vec<&Swept> = vec![];
         for chords in floors {
-            let [Some(f)] = &chords[..] else {
+            let [Some(swept)] = &chords[..] else {
                 return vec![];
             };
-            below.push(f);
+            sweeps.push(swept);
         }
-        // The nose's upper side, as the floor of its mirror image.
-        let step = TAU / family.circle as f64;
-        let tops: Vec<Vec<P2>> = ends(family.radii)
-            .into_iter()
-            .map(|r| {
-                let center = family.center(r);
-                floor(
-                    (0..family.circle)
-                        .flat_map(|k| {
-                            let x = plus(center, mix(direction(k as f64 * step), r, center, 0.));
-                            [plus(x, p), plus(x, q)].map(|x| [-x[0], x[1]])
-                        })
-                        .collect(),
-                )
-            })
-            .collect();
-        let uppers: Vec<&Vec<P2>> = tops.iter().collect();
-        let mut span = [f64::NEG_INFINITY, f64::INFINITY];
-        for f in below.iter().chain(&uppers) {
-            if let [first, .., last] = &f[..] {
-                span = [span[0].max(first[1] + NOISE), span[1].min(last[1] - NOISE)];
-            }
-        }
-        if span[0] >= span[1] {
-            return vec![];
-        }
-        let work = span.map(|z| family.hand * z);
-        let (first, last) = (work[0].min(work[1]), work[0].max(work[1]));
         let mut rings = vec![];
         for (i, cell) in stock.cells().iter().enumerate() {
             let [za, zb] = stock.bin(i);
-            let (lo, hi) = (za.max(first), zb.min(last));
-            if hi <= lo || (lo == za && hi == zb) {
+            let surface = cell.outer.upper_mm;
+            if surface <= cell.outer.lower_mm {
                 continue;
             }
-            let stations = [lo, hi].map(|u| family.hand * u);
-            let most = |floors: &[&Vec<P2>]| {
-                floors
-                    .iter()
-                    .flat_map(|f| {
-                        stations.map(|z| floor_at(f, z).unwrap_or(f64::INFINITY) + NOISE)
+            // Where all of them reach the surface.
+            let mut span = [f64::NEG_INFINITY, f64::INFINITY];
+            for swept in &sweeps {
+                match swept.reaching(surface) {
+                    Some(s) => span = [span[0].max(s[0] + NOISE), span[1].min(s[1] - NOISE)],
+                    None => span = [0., 0.],
+                }
+            }
+            let work = span.map(|z| family.hand * z);
+            let lo = za.max(work[0].min(work[1]));
+            let hi = zb.min(work[0].max(work[1]));
+            if span[0] >= span[1] || hi <= lo || (lo == za && hi == zb) {
+                continue;
+            }
+            let low = [lo, hi]
+                .iter()
+                .flat_map(|u| {
+                    sweeps.iter().map(move |s| {
+                        floor_at(&s.floor, family.hand * u).unwrap_or(f64::INFINITY) + NOISE
                     })
-                    .fold(f64::NEG_INFINITY, f64::max)
-            };
-            let low = most(&below).max(cell.outer.lower_mm);
-            let top = (-most(&uppers)).min(cell.outer.upper_mm);
-            if low < top {
-                rings.push([lo, hi, low, top]);
+                })
+                .fold(cell.outer.lower_mm, f64::max);
+            if low < surface {
+                rings.push([lo, hi, low, surface]);
             }
         }
         rings
     }
 
-    /// The body below the face against the stock a piece finds.
-    fn rub(family: &Family, piece: &Piece, found: &Envelope) -> f64 {
-        let bodies: Vec<Vec<P2>> = piece.points.iter().map(|c| family.body_at(*c)).collect();
-        let swept = hull(bodies.iter().flatten().copied().collect());
-        let whole = Self::stock_reach(family, found, &swept);
-        if whole <= 0. {
-            return whole;
+    /// The deepest any of `regions` reaches into the stock.
+    fn deepest(family: &Family, stock: &Envelope, regions: &[Vec<P2>]) -> f64 {
+        regions
+            .iter()
+            .map(|region| Self::stock_reach(family, stock, region))
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// The body below the face against the stock a piece finds. `failing`:
+    /// the facets it is not certainly behind.
+    fn rub(
+        family: &Family,
+        piece: &Piece,
+        found: &Envelope,
+        failing: &[usize],
+        lag: &Lag,
+    ) -> f64 {
+        if failing.is_empty() {
+            return f64::NEG_INFINITY;
         }
-        if !family.inner && !piece.straight {
-            // Along an arc nothing depends on the piece but its place.
-            let all: Vec<P2> = family.still.iter().flatten().copied().collect();
-            let near = Self::stock_reach(family, found, &carried(&all, &piece.points));
-            if near <= 0. {
-                return near;
-            }
-            return family
-                .still
-                .iter()
-                .map(|region| Self::stock_reach(family, found, &carried(region, &piece.points)))
-                .fold(f64::NEG_INFINITY, f64::max);
+        if let (true, [a, b]) = (piece.straight, &piece.points[..]) {
+            let poses = [(*a, 0.), (*b, 1.)].map(|(center, time)| Pose {
+                center,
+                origin: *a,
+                time,
+                shown: [0., 0.],
+            });
+            let space = Space {
+                by: sub(*b, *a),
+                cutting: true,
+                before: [0., 0.],
+                lag,
+            };
+            return Self::deepest(family, found, &family.bare(failing, &poses, &space));
         }
-        let failing = if family.inner {
-            family.exposed_facets(&piece.points)
-        } else {
-            family.failing.clone()
+        // Along an arc piece: beyond the face where it is, carried along.
+        let poses: Vec<Pose> = piece
+            .points
+            .iter()
+            .map(|c| Pose {
+                center: *c,
+                origin: *c,
+                time: 0.,
+                shown: *c,
+            })
+            .collect();
+        let space = Space {
+            by: [0., 0.],
+            cutting: false,
+            before: [0., 0.],
+            lag,
         };
-        Self::exposed(family, piece, found, &bodies, |by| family.planes(&failing, by))
+        let regions: Vec<Vec<P2>> = family
+            .bare(failing, &poses, &space)
+            .iter()
+            .map(|region| carried(region, &piece.points))
+            .collect();
+        Self::deepest(family, found, &regions)
     }
 
     /// A rapid from where the same insert's cut ended: only what leaves the
-    /// space its face stood in there (the bins hold the stock beside it less
-    /// sharply) against the stock.
-    fn leaving(family: &Family, piece: &Piece, found: &Envelope) -> f64 {
-        let by = match piece.points[..] {
-            [a, b] => sub(b, a),
-            _ => [0., 0.],
+    /// space its face stood in there, and `before` it back to where that cut
+    /// began (the bins hold the stock beside it less sharply), against the
+    /// stock.
+    fn leaving(family: &Family, piece: &Piece, found: &Envelope, before: P2) -> f64 {
+        let [a, b] = piece.points[..] else {
+            return f64::INFINITY;
         };
-        let mut facets = if family.inner {
-            family.exposed_facets(&piece.points)
-        } else {
-            family.failing.clone()
-        };
+        let lag = Lag::none();
+        let by = sub(b, a);
+        let mut facets = family.exposed_facets([a[0].min(b[0]), a[0].max(b[0])], &lag);
         // Past every normal the move has a component along, too.
         facets.extend((0..family.facets.len()).filter(|&i| {
             let facet = &family.facets[i];
             let edge = &family.edges[facet.side];
-            let turns = if facet.end {
-                [edge.turn[0] - facet.turns[1], edge.turn[1] - facet.turns[0]]
-            } else {
-                [edge.turn[0] + facet.turns[0], edge.turn[1] + facet.turns[1]]
-            };
-            turns.iter().any(|t| dot(edge.turned(*t).0, by) > 0.)
-        }));
-        let bodies: Vec<Vec<P2>> = piece
-            .points
-            .iter()
-            .map(|c| {
-                let mut points = family.body_at(*c);
-                points.extend(family.face.iter().map(|p| plus(*p, *c)));
-                hull(points)
+            ends(edge.turn).into_iter().any(|turn| {
+                facet.turns.iter().any(|t| {
+                    let total = if facet.end { turn - t } else { turn + t };
+                    dot(edge.turned(total).0, by) > 0.
+                })
             })
-            .collect();
-        Self::exposed(family, piece, found, &bodies, |_| family.planes(&facets, None))
+        }));
+        let poses = [(a, 0.), (b, 1.)].map(|(center, time)| Pose {
+            center,
+            origin: a,
+            time,
+            shown: [0., 0.],
+        });
+        let space = Space {
+            by,
+            cutting: false,
+            before,
+            lag: &lag,
+        };
+        Self::deepest(family, found, &family.bare(&facets, &poses, &space))
     }
 
     /// How far the parts of a shape beyond any of `planes` reach into the
@@ -2333,14 +2696,15 @@ impl RangeReplay {
                 hull(
                     holder
                         .iter()
-                        .map(|p| {
-                            let x = c[0] + p[0];
-                            let x = if family.inner {
-                                -metallic::hypot(x, p[2])
+                        .flat_map(|p| {
+                            // By radius, and on the centre plane (`by_radius`).
+                            let (x, z) = (c[0] + p[0], c[1] + p[1]);
+                            let radius = metallic::hypot(x, p[2]);
+                            if family.inner {
+                                [[-radius, z], [x.min(0.), z]]
                             } else {
-                                x
-                            };
-                            [x, c[1] + p[1]]
+                                [[radius, z], [x, z]]
+                            }
                         })
                         .collect(),
                 )
@@ -2364,13 +2728,14 @@ impl RangeReplay {
 
     /// The insert's checks over one piece but the part's, against the stock it
     /// `found`; what may be removed is taken off `cut` (None: a rapid, then
-    /// `leaving` when the same insert's cut ended where it starts).
+    /// `leaving` how far back the same insert's cut began, when it ended where
+    /// the rapid starts).
     fn piece(
         family: &Family,
         piece: &Piece,
         found: &Envelope,
-        cut: Option<&mut TurnStock>,
-        leaving: bool,
+        cut: Option<(&mut TurnStock, &[usize], &Lag)>,
+        leaving: Option<P2>,
         reaches: &mut Reaches,
     ) -> Result<(), String> {
         let side = if family.inner {
@@ -2379,8 +2744,10 @@ impl RangeReplay {
             TurnSide::Outer
         };
         let swept = Self::swept(family, piece);
-        if let Some(stock) = cut {
-            reaches.rub = reaches.rub.max(Self::rub(family, piece, found));
+        if let Some((stock, failing, lag)) = cut {
+            reaches.rub = reaches
+                .rub
+                .max(Self::rub(family, piece, found, failing, lag));
             reaches.beyond = reaches.beyond.max(Self::beyond_edges(family, piece, found));
             for (p, q, slack) in &piece.chords {
                 let mut points = carried(&family.face, &[*p, *q]);
@@ -2395,8 +2762,10 @@ impl RangeReplay {
             }
         } else {
             let mut contact = Self::stock_reach(family, found, &swept);
-            if leaving && contact > 0. {
-                contact = Self::leaving(family, piece, found);
+            if let Some(before) = leaving
+                && contact > 0.
+            {
+                contact = contact.min(Self::leaving(family, piece, found, before));
             }
             reaches.contact = reaches.contact.max(contact);
         }
@@ -2413,7 +2782,7 @@ impl RangeReplay {
         &self,
         family: &Family,
         piece: &Piece,
-        found: Option<&Envelope>,
+        found: Option<(&Envelope, &Lag)>,
         after: &Envelope,
         reaches: &mut Reaches,
     ) {
@@ -2427,7 +2796,14 @@ impl RangeReplay {
             for p in family.work(&swept) {
                 reaches.lowest = reaches.lowest.min(p[0]);
             }
-            if let Some(found) = found {
+            if let Some((found, lag)) = found {
+                // What is beside a holder over the face was cut up to a turn
+                // before: it is held a whole feed behind the edge.
+                let shifts: Vec<P2> = std::iter::once([0., 0.])
+                    .chain(lag.ways.iter().map(|w| [lag.feed * w[0], lag.feed * w[1]]))
+                    .collect();
+                let poses: Vec<Vec<P2>> = poses.iter().map(|p| carried(p, &shifts)).collect();
+                let swept = hull(poses.iter().flatten().copied().collect());
                 let whole = Self::stock_reach(family, found, &swept);
                 let reach = if whole <= 0. || family.shield.len() < 3 {
                     whole
@@ -2507,6 +2883,86 @@ impl RangeReplay {
         Ok(bounds)
     }
 
+    /// How far ahead the feed of the operation `op` moves what the body must
+    /// be clear of, on a cut between two places of the drawn nose centre
+    /// (along `arc`: its centre and sweep) whose x and z stay within `extent`.
+    /// A move of no operation of the setup has no feed that is known.
+    fn lag(
+        &self,
+        family: &Family,
+        op: &str,
+        [from, to]: [P2; 2],
+        arc: Option<(P2, f64)>,
+        [centers, along]: [P2; 2],
+    ) -> Lag {
+        let feed = self
+            .job
+            .operations
+            .iter()
+            .find(|o| o.id() == op)
+            .map_or(0., feed_of);
+        let by = sub(to, from);
+        let length = norm(by);
+        let ways = match arc {
+            None if length > 0. => vec![mix(by, 1. / length, by, 0.)],
+            None => vec![],
+            // The directions along an arc lie within the hull of its first,
+            // its last and the corners of the tangents between.
+            Some((center, sweep)) => {
+                let start = metallic::atan2(from[1] - center[1], from[0] - center[0])
+                    + sweep.signum() * FRAC_PI_2;
+                let n = (sweep.abs() / (PI / 4.)).ceil().max(1.) as usize;
+                let step = sweep / n as f64;
+                let corner = 1. / metallic::cos(step / 2.);
+                let middles = (0..n).map(|k| {
+                    let d = direction(start + (k as f64 + 0.5) * step);
+                    mix(d, corner, d, 0.)
+                });
+                [direction(start), direction(start + sweep)]
+                    .into_iter()
+                    .chain(middles)
+                    .collect()
+            }
+        };
+        if !(feed.is_finite() && feed > 0.) || ways.is_empty() {
+            return Lag::none();
+        }
+        // The least distance from the axis, along the face's plane, of
+        // anything beside the body: less what the plane's tilt takes off it.
+        let near = if family.inner {
+            let hole = self
+                .stock
+                .cells()
+                .iter()
+                .enumerate()
+                .filter(|(i, cell)| {
+                    let [a, b] = self.stock.bin(*i).map(|u| family.hand * u);
+                    cell.outer.upper_mm > cell.inner.lower_mm
+                        && a.max(b) >= along[0] - family.reach
+                        && a.min(b) <= along[1] + family.reach
+                })
+                .map(|(_, cell)| cell.inner.lower_mm)
+                .fold(f64::INFINITY, f64::min);
+            if hole.is_finite() {
+                (hole * hole - family.thickness * family.thickness)
+                    .max(0.)
+                    .sqrt()
+            } else {
+                0.
+            }
+        } else {
+            centers[0] + family.lowest
+        };
+        let near = near - family.sway * (family.thickness + feed);
+        Lag {
+            ways,
+            feed,
+            // Within a nose radius of the axis, or a feed, as if there.
+            share: 1. / (TAU * near.max(family.radii[1]).max(feed)),
+            outward: family.side,
+        }
+    }
+
     /// Fill in one move's bounds; returns the cut it was.
     fn bound(
         &self,
@@ -2582,6 +3038,23 @@ impl RangeReplay {
                     && dot(d, e) < 0.
             })
         });
+        let points = || pieces.iter().flat_map(|p| &p.points);
+        let centers = points().fold([f64::INFINITY, f64::NEG_INFINITY], |e, p| {
+            [e[0].min(p[0]), e[1].max(p[0])]
+        });
+        let lag = if cutting {
+            let along = points().fold([f64::INFINITY, f64::NEG_INFINITY], |e, p| {
+                [e[0].min(p[1]), e[1].max(p[1])]
+            });
+            self.lag(family, op, [from, to], arc, [centers, along])
+        } else {
+            Lag::none()
+        };
+        let failing = if cutting {
+            family.exposed_facets(centers, &lag)
+        } else {
+            vec![]
+        };
         let mut after = self.stock.clone();
         let floors = family.certain_floors(&pieces);
         for piece in &pieces {
@@ -2590,8 +3063,8 @@ impl RangeReplay {
                 family,
                 piece,
                 &found,
-                cutting.then_some(&mut after),
-                leaving.is_some(),
+                cutting.then_some((&mut after, &failing[..], &lag)),
+                leaving.map(|cut| cut.from.map_or([0., 0.], |start| sub(start, from))),
                 &mut reaches,
             )?;
             if cutting {
@@ -2605,7 +3078,7 @@ impl RangeReplay {
             self.holder(
                 family,
                 piece,
-                cutting.then_some(&found),
+                cutting.then_some((&found, &lag)),
                 &left,
                 &mut reaches,
             );
@@ -2632,7 +3105,7 @@ impl RangeReplay {
                 straight: false,
             };
             let left = Self::envelope(family, &self.stock);
-            Self::piece(family, &region, &left, None, false, &mut reaches)?;
+            Self::piece(family, &region, &left, None, None, &mut reaches)?;
             self.holder(family, &region, None, &left, &mut reaches);
             shapes.push(Self::swept(family, &region));
         }

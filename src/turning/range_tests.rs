@@ -392,12 +392,14 @@ fn straight_cuts_bound_the_stock_every_insert_leaves() {
 
 #[test]
 fn arcs_bound_the_stock_where_the_worst_radius_is_inside_the_range() {
-    // The nose round a convex 1 mm radius about (z -10, r 10), from its front
-    // over its top.
-    let ball = Path::Arc([-10., 10.], 1.8, 0., 4. / 3. * FRAC_PI_2);
-    // At z -10 the drawn insert leaves r 11. By hand, touched off: 0.1 mm
-    // larger it leaves 10.1 + √(0.9² - 0.1²) = 10.9944, 0.1 mm smaller
-    // 9.9 + √(1.1² - 0.1²) = 10.9954. The most is between the ends.
+    // The nose round a convex 1.5 mm radius about (z -10, r 10), from its
+    // front to 4.3 degrees over its top (the trailing edge rises 5 degrees,
+    // 4.5 with its side opened: farther over, it would cut the top itself).
+    let ball = Path::Arc([-10., 10.], 2.3, 0., 94.3f64.to_radians());
+    // At z -10 the drawn insert leaves r 11.5. By hand, touched off: 0.1 mm
+    // larger it leaves 10.1 + √(1.4² - 0.1²) = 11.4964 (its contact stands
+    // asin(0.1 / 1.4) = 4.1 degrees over the top), 0.1 mm smaller
+    // 9.9 + √(1.6² - 0.1²) = 11.4969. The most is between the ends.
     let at = |r: f64| {
         let path = |t: f64| {
             let [z, x] = ball.at(t);
@@ -405,9 +407,9 @@ fn arcs_bound_the_stock_where_the_worst_radius_is_inside_the_range() {
         };
         Exact::new(0.8, r, [0., 0.], 12., true).swept(&path, -10.)
     };
-    assert!((at(0.8) - 11.).abs() < 1e-6, "{}", at(0.8));
-    assert!((at(0.9) - 10.994427).abs() < 1e-5, "{}", at(0.9));
-    assert!((at(0.7) - 10.995445).abs() < 1e-5, "{}", at(0.7));
+    assert!((at(0.8) - 11.5).abs() < 1e-6, "{}", at(0.8));
+    assert!((at(0.9) - 11.496424).abs() < 1e-5, "{}", at(0.9));
+    assert!((at(0.7) - 11.496872).abs() < 1e-5, "{}", at(0.7));
     // The bound holds there too, and closely: over a 0.25 mm bin one chord's
     // nose rises 0.125²/(2·0.7) = 0.011 mm from the bin's middle to its ends.
     let loose = compare(PLAIN, ball, true, [-10., -9.5]);
@@ -417,6 +419,54 @@ fn arcs_bound_the_stock_where_the_worst_radius_is_inside_the_range() {
     let fillet = Path::Arc([-14., 16.], 4.2, -FRAC_PI_2, -FRAC_PI_2);
     let loose = compare(PLAIN, fillet, true, [-16., -14.5]);
     assert!(loose < 0.02, "{loose}");
+}
+
+/// The bin of `stock` that begins at z.
+fn bin_from(stock: &super::stock::TurnStock, z: f64) -> super::stock::TurnCell {
+    let i = (0..stock.cells().len())
+        .find(|i| (stock.bin(*i)[0] - z).abs() < 1e-9)
+        .unwrap();
+    stock.cells()[i]
+}
+
+#[test]
+fn a_leaning_edge_leaves_the_bar_standing_over_the_nose() {
+    // A pass 5 mm deep stops with the drawn nose centre at z -20, r 15.8. The
+    // edge leans back 5 degrees: 0.5 mm in front of the centre it is
+    // (0.8/cos 5° - 0.5)/tan 5° = 3.46 mm over it, at r 19.26, and the bar
+    // stands over that. 0.25 mm in front it is 6.32 mm over it, past the bar.
+    let limits = range([0.7, 0.9], Some([[-TURN, TURN]; 2]), true);
+    let mut replay = RangeReplay::new(PLAIN.job(0.8, [0., 0.], &PIN), &ranges(limits)).unwrap();
+    let pass = Path::Line([4., 15.8], [-20., 15.8]);
+    let bounds = replay
+        .motion(&pass.motion(MoveKind::Cut, [0., 0.]))
+        .unwrap();
+    assert!(bounds.findings.is_empty(), "{:?}", bounds.findings);
+    assert_eq!(bin_from(replay.stock(), -20.75).outer.upper_mm, 20.);
+    assert!(bin_from(replay.stock(), -20.25).outer.upper_mm < 15.1);
+    // From there straight up at rapid the nose meets it, at least the
+    // 0.74 mm by hand; up and away at 45 degrees, or back along the cut, no
+    // insert touches anything.
+    for (to, touches) in [([-20., 26.], true), ([-10., 25.8], false), ([4., 15.8], false)] {
+        let mut replay = {
+            let limits = range([0.7, 0.9], Some([[-TURN, TURN]; 2]), true);
+            RangeReplay::new(PLAIN.job(0.8, [0., 0.], &PIN), &ranges(limits)).unwrap()
+        };
+        replay
+            .motion(&pass.motion(MoveKind::Cut, [0., 0.]))
+            .unwrap();
+        let away = Path::Line([-20., 15.8], to);
+        let contact = replay
+            .motion(&away.motion(MoveKind::Rapid, [0., 0.]))
+            .unwrap()
+            .rapid_contact_mm
+            .unwrap();
+        if touches {
+            assert!(contact > 0.74, "{contact}");
+        } else {
+            assert_eq!(contact, 0., "{to:?}");
+        }
+    }
 }
 
 #[test]

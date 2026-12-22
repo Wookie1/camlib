@@ -974,7 +974,7 @@ fn bins_envelope(stock: &TurnStock) -> Envelope {
 
 /// The stock's certainly open bore (inner lower bound) over z, for tools
 /// working on the axis. Where the stock is gone the bore is unbounded.
-pub(super) fn stock_bore(stock: &TurnStock) -> Envelope {
+fn stock_bore(stock: &TurnStock) -> Envelope {
     runs(stock, |c| {
         if c.outer.upper_mm <= c.inner.lower_mm {
             1e6

@@ -773,59 +773,93 @@ fn insert_pieces(
             })
             .collect()
     };
-    let seat = seat(body, polygon);
+    let seat = Seat::of(body, polygon);
     for piece in &mut insert {
-        piece.iter_mut().for_each(&seat);
+        piece.iter_mut().for_each(|v| seat.turn(v));
     }
     for flank in &mut flanks {
-        flank.points.iter_mut().for_each(&seat);
+        flank.points.iter_mut().for_each(|v| seat.turn(v));
     }
     Ok((insert, flanks))
 }
 
-/// How the seat turns a point (x, z, y) of the insert whose face is
-/// `polygon`, about its nose center at the origin: a linear map.
-pub(super) fn seat(body: &InsertBody, polygon: &[[f64; 2]]) -> impl Fn(&mut [f64; 3]) + use<> {
-    // The seat: rake about the major edge, then inclination about the
-    // in-plane direction across it (into the insert), both about the nose.
-    let e = [
-        body.edge_deg.to_radians().cos(),
-        body.edge_deg.to_radians().sin(),
-    ];
-    // Across the edge, into the insert: beyond its major edge (tangent to
-    // the nose) an insert reaches only its nose radius from the nose
-    // center, into itself farther. (Not the side of its vertices' mean: a
-    // circumscribed nose arc has some fifty vertices, which pull the mean
-    // of a wedge with two far corners past the nose center, and the rake
-    // then turned the wrong way.)
-    let reach = |d: [f64; 2]| {
-        polygon
-            .iter()
-            .map(|p| d[0] * p[0] + d[1] * p[1])
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-    let mut q = [-e[1], e[0]];
-    if reach([-q[0], -q[1]]) > reach(q) {
-        q = [-q[0], -q[1]];
+/// How the holder's seat turns an insert: rake about the major edge, then
+/// inclination about the in-plane direction across it (into the insert),
+/// both about the nose.
+struct Seat {
+    /// The major edge's direction and the one across it, in the plane.
+    e: [f64; 2],
+    q: [f64; 2],
+    /// The two rotations, radians.
+    theta1: f64,
+    theta2: f64,
+}
+
+impl Seat {
+    /// The seat of `body` under an insert whose face is `polygon`.
+    fn of(body: &InsertBody, polygon: &[[f64; 2]]) -> Self {
+        let e = [
+            body.edge_deg.to_radians().cos(),
+            body.edge_deg.to_radians().sin(),
+        ];
+        // Across the edge, into the insert: beyond its major edge (tangent to
+        // the nose) an insert reaches only its nose radius from the nose
+        // center, into itself farther. (Not the side of its vertices' mean: a
+        // circumscribed nose arc has some fifty vertices, which pull the mean
+        // of a wedge with two far corners past the nose center, and the rake
+        // then turned the wrong way.)
+        let reach = |d: [f64; 2]| {
+            polygon
+                .iter()
+                .map(|p| d[0] * p[0] + d[1] * p[1])
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let mut q = [-e[1], e[0]];
+        if reach([-q[0], -q[1]]) > reach(q) {
+            q = [-q[0], -q[1]];
+        }
+        let lambda = body.inclination_deg.to_radians();
+        // ISO 3002-1: tan(normal rake) = tan(orthogonal rake) cos(inclination).
+        let gamma_n = (body.rake_deg.to_radians().tan() * lambda.cos()).atan();
+        // Positive angles of this rotation raise the edge away from the nose:
+        // that is a negative inclination.
+        Self {
+            e,
+            q,
+            theta1: -gamma_n,
+            theta2: -lambda,
+        }
     }
-    let lambda = body.inclination_deg.to_radians();
-    // ISO 3002-1: tan(normal rake) = tan(orthogonal rake) cos(inclination).
-    let gamma_n = (body.rake_deg.to_radians().tan() * lambda.cos()).atan();
-    // Positive angles of this rotation raise the edge away from the nose:
-    // that is a negative inclination.
-    let (theta1, theta2) = (-gamma_n, -lambda);
-    move |v: &mut [f64; 3]| {
+
+    /// The point `v` (x, z, y) of the insert as drawn, seated.
+    fn turn(&self, v: &mut [f64; 3]) {
+        let (e, q) = (self.e, self.q);
         let (a, b, c) = (v[0] * e[0] + v[1] * e[1], v[0] * q[0] + v[1] * q[1], v[2]);
         let (b, c) = (
-            b * theta1.cos() - c * theta1.sin(),
-            b * theta1.sin() + c * theta1.cos(),
+            b * self.theta1.cos() - c * self.theta1.sin(),
+            b * self.theta1.sin() + c * self.theta1.cos(),
         );
         let (a, c) = (
-            a * theta2.cos() - c * theta2.sin(),
-            a * theta2.sin() + c * theta2.cos(),
+            a * self.theta2.cos() - c * self.theta2.sin(),
+            a * self.theta2.sin() + c * self.theta2.cos(),
         );
         *v = [a * e[0] + b * q[0], a * e[1] + b * q[1], c];
     }
+}
+
+/// Where the tool's seat puts the unit x and the unit z of its cutting face
+/// as drawn (each (x, z, y), the nose center kept): the face seated. The
+/// face itself where nothing tilts it (a drill, a solid bar's head, a curved
+/// face grooving blade).
+pub(super) fn seated_axes(tool: &TurningTool, polygon: &[[f64; 2]]) -> [[f64; 3]; 2] {
+    let mut axes = [[1., 0., 0.], [0., 1., 0.]];
+    if let Some(body) = tool.body.as_ref().and_then(|b| b.insert.as_ref())
+        && body.curved_for_diameter_mm.is_none()
+    {
+        let seat = Seat::of(body, polygon);
+        axes.iter_mut().for_each(|v| seat.turn(v));
+    }
+    axes
 }
 
 fn holder_pieces(
