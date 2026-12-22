@@ -287,6 +287,8 @@ def measure(name, repeat):
     program, machine = run["program"], _machine(workload.family, run["program"])
     posting = dict(machine=machine) if workload.posting is None else workload.posting(program, machine)
     machine = posting["machine"]
+    # A mill-turn program has a post of its own (camlib.millturn): what writes it.
+    write = posting.pop("write", None)
 
     from dataclasses import replace
 
@@ -310,7 +312,11 @@ def measure(name, repeat):
         try:
             # Arcs not exactly writable at the machine's decimals become
             # checked segments (the real output of a 3-decimal controller).
-            text = "".join(c.text for c in post_program(program, **posting, lowering=LoweringOptions(native_arcs=True)))
+            if write is not None:
+                text = write()
+            else:
+                chunks = post_program(program, **posting, lowering=LoweringOptions(native_arcs=True))
+                text = "".join(c.text for c in chunks)
         except ValueError as error:
             # A program the posting engine refuses is a result, recorded.
             post_error = str(error)

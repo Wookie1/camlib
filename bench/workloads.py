@@ -1456,6 +1456,29 @@ def _lathe_bar_over_size():
     )()
 
 
+def _mill_turn(name):
+    """A mill-turn job (#15) of the regression suite, streamed as one run."""
+
+    def build():
+        import test_millturn as t
+
+        return getattr(t, name)().simulation_options(run_id=name.replace("_", "-"))
+
+    return build
+
+
+def _mill_turn_post(name):
+    """Its program for a LinuxCNC lathe: written, read back and run again."""
+
+    def posting(program, machine):
+        import test_millturn as t
+
+        plan = getattr(t, name)().plan()
+        return dict(machine=machine, write=lambda: plan.post(t.linuxcnc()).text)
+
+    return posting
+
+
 def _multiaxis(name):
     """A five-axis finishing part (#6), its operation and its tri-dexel stock."""
     return lambda: _options(getattr(_support("multiaxis_parts"), name)())
@@ -2379,6 +2402,33 @@ WORKLOADS = (
         "A trench floor under a high wall the tool leans away from to keep its holder clear",
         {"finish": ("MultiaxisFinish", 6)},
         _multiaxis("cavity_job"),
+    ),
+    Workload(
+        "mill-turn-shaft",
+        "multiaxis",
+        "A shaft turned, cross drilled and flatted with live tools, and finished, on one stock",
+        {
+            "facing": ("TurnFace", 49),
+            "rough": ("TurnRough", 50),
+            "cross-hole": ("Drilling", 15),
+            "flat": ("CentrelinePasses", 15),
+            "finish": ("TurnFinish", 51),
+        },
+        _mill_turn("shaft_job"),
+        posting=_mill_turn_post("shaft_job"),
+    ),
+    Workload(
+        "mill-turn-hexagon",
+        "multiaxis",
+        "A hexagon on the end of a shaft, milled by C and X together",
+        {
+            "facing": ("TurnFace", 49),
+            "rough": ("TurnRough", 50),
+            "finish": ("TurnFinish", 51),
+            "hexagon": ("Contour", 15),
+        },
+        _mill_turn("hexagon_job"),
+        posting=_mill_turn_post("hexagon_job"),
     ),
 )
 
