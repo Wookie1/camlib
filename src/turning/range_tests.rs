@@ -110,7 +110,8 @@ impl Tool {
         });
         if self.inner {
             job["stock"]["bore_radius_mm"] = json!(HOLE);
-            job["part"] = json!({"points": [[0.0, 0.0, 0.0], [18.0, 0.0, 0.0], [18.0, -40.0, 0.0]]});
+            job["part"] =
+                json!({"points": [[0.0, 0.0, 0.0], [18.0, 0.0, 0.0], [18.0, -40.0, 0.0]]});
             job["bore"] = json!({"points": part});
         }
         serde_json::from_value(job).unwrap()
@@ -147,7 +148,10 @@ impl Exact {
             along(center, dir(major - 90.), radius),
             along(center, dir(minor + 90.), radius),
         ];
-        let (a, b) = (along(t[0], dir(major), length), along(t[1], dir(minor), length));
+        let (a, b) = (
+            along(t[0], dir(major), length),
+            along(t[1], dir(minor), length),
+        );
         let z = [a[1], b[1], center[1] - radius, center[1] + radius];
         Exact {
             radius,
@@ -242,6 +246,7 @@ impl Path {
                 },
             },
             feed_mm_min: (kind != MoveKind::Rapid).then_some(100.),
+            axis: Default::default(),
         }
     }
 }
@@ -386,7 +391,12 @@ fn straight_cuts_bound_the_stock_every_insert_leaves() {
         hand: Hand::Left,
         ..PLAIN
     };
-    let loose = compare(left, Path::Line([-40., 15.8], [-16., 15.8]), true, [-35., -20.]);
+    let loose = compare(
+        left,
+        Path::Line([-40., 15.8], [-16., 15.8]),
+        true,
+        [-35., -20.],
+    );
     assert!(loose < 1e-5, "{loose}");
 }
 
@@ -447,7 +457,11 @@ fn a_leaning_edge_leaves_the_bar_standing_over_the_nose() {
     // From there straight up at rapid the nose meets it, at least the
     // 0.74 mm by hand; up and away at 45 degrees, or back along the cut, no
     // insert touches anything.
-    for (to, touches) in [([-20., 26.], true), ([-10., 25.8], false), ([4., 15.8], false)] {
+    for (to, touches) in [
+        ([-20., 26.], true),
+        ([-10., 25.8], false),
+        ([4., 15.8], false),
+    ] {
         let mut replay = {
             let limits = range([0.7, 0.9], Some([[-TURN, TURN]; 2]), true);
             RangeReplay::new(PLAIN.job(0.8, [0., 0.], &PIN), &ranges(limits)).unwrap()
@@ -486,11 +500,7 @@ fn narrow_bores_bound_the_hole_every_insert_opens() {
 /// sides as drawn, against the drawing `part`.
 fn one_cut(tool: Tool, part: &[[f64; 3]], path: Path, touch: bool) -> MoveBounds {
     let drawn = tool.size()[0];
-    let limits = range(
-        [drawn - WIDTH, drawn + WIDTH],
-        Some([[0., 0.]; 2]),
-        touch,
-    );
+    let limits = range([drawn - WIDTH, drawn + WIDTH], Some([[0., 0.]; 2]), touch);
     RangeReplay::new(tool.job(drawn, [0., 0.], part), &ranges(limits))
         .unwrap()
         .motion(&path.motion(MoveKind::Cut, [0., 0.]))
@@ -567,7 +577,10 @@ fn a_chamfer_and_a_fillet_report_the_surface_the_range_leaves() {
         if (to - from).abs() > 3. {
             to += if to < from { 2. } else { -2. } * std::f64::consts::PI;
         }
-        assert!((to - from).abs() > 1.2 && (to - from).abs() < 1.571, "{from} {to}");
+        assert!(
+            (to - from).abs() > 1.2 && (to - from).abs() < 1.571,
+            "{from} {to}"
+        );
         let mut seen: P2 = [f64::INFINITY, f64::NEG_INFINITY];
         for i in 0..=40 {
             let dr = -0.1 + 0.2 * i as f64 / 40.;
@@ -620,7 +633,10 @@ fn gouge_and_clearance_are_bounded_from_both_sides() {
     let [least, most] = bounds.gouge_mm.unwrap();
     assert!(least == 0. && (0.029289..0.0299).contains(&most), "{most}");
     assert!(
-        bounds.findings.iter().any(|f| f.contains("mm into the part")),
+        bounds
+            .findings
+            .iter()
+            .any(|f| f.contains("mm into the part")),
         "{:?}",
         bounds.findings
     );
@@ -628,15 +644,28 @@ fn gouge_and_clearance_are_bounded_from_both_sides() {
     // cut it; with the centre measured, 0 to 0.2 mm under.
     let deep = Path::Line([-22., 15.7], [-39., 15.7]);
     let [least, most] = one_cut(PLAIN, &step, deep, true).gouge_mm.unwrap();
-    assert!((least - 0.1).abs() < 3e-4 && (most - 0.1).abs() < 3e-4, "{least} {most}");
+    assert!(
+        (least - 0.1).abs() < 3e-4 && (most - 0.1).abs() < 3e-4,
+        "{least} {most}"
+    );
     let [least, most] = one_cut(PLAIN, &step, deep, false).gouge_mm.unwrap();
     assert!(least < 1e-4 && (most - 0.2).abs() < 3e-4, "{least} {most}");
     // 0.2 mm above it: that clearance, or 0.1 to 0.3 mm.
     let clear = Path::Line([-22., 16.], [-39., 16.]);
-    let [least, most] = one_cut(PLAIN, &step, clear, true).part_clearance_mm.unwrap();
-    assert!((least - 0.2).abs() < 1e-3 && (most - 0.2).abs() < 1e-3, "{least} {most}");
-    let [least, most] = one_cut(PLAIN, &step, clear, false).part_clearance_mm.unwrap();
-    assert!((least - 0.1).abs() < 1e-3 && (most - 0.3).abs() < 1e-3, "{least} {most}");
+    let [least, most] = one_cut(PLAIN, &step, clear, true)
+        .part_clearance_mm
+        .unwrap();
+    assert!(
+        (least - 0.2).abs() < 1e-3 && (most - 0.2).abs() < 1e-3,
+        "{least} {most}"
+    );
+    let [least, most] = one_cut(PLAIN, &step, clear, false)
+        .part_clearance_mm
+        .unwrap();
+    assert!(
+        (least - 0.1).abs() < 1e-3 && (most - 0.3).abs() < 1e-3,
+        "{least} {most}"
+    );
 }
 
 #[test]
@@ -741,8 +770,10 @@ fn program() -> (TurningJob, Vec<Motion>, super::stock::TurnStock) {
         feeds(
             json!({"kind": "face", "id": "face", "z_mm": 0.0, "stepdown_mm": 1.0, "feed_mm_rev": 0.15})
         ),
-        feeds(json!({"kind": "rough", "id": "rough", "depth_of_cut_mm": 2.0, "allowance_mm": 0.3,
-                     "feed_mm_rev": 0.25})),
+        feeds(
+            json!({"kind": "rough", "id": "rough", "depth_of_cut_mm": 2.0, "allowance_mm": 0.3,
+                     "feed_mm_rev": 0.25})
+        ),
         feeds(json!({"kind": "finish", "id": "finish", "feed_mm_rev": 0.1})),
     ]);
     wire["controlled_point"] = json!("tip");
@@ -824,18 +855,17 @@ fn a_whole_program_keeps_its_bounds_from_move_to_move() {
     // Its wire form names no infinity.
     let wire = serde_json::to_value(&report).unwrap();
     assert_eq!(wire["ranges"]["t"]["datum"], "touch_off");
-    assert_eq!(wire["ranges"]["t"]["sides"]["major_deg"], json!([-0.5, 0.5]));
+    assert_eq!(
+        wire["ranges"]["t"]["sides"]["major_deg"],
+        json!([-0.5, 0.5])
+    );
 }
 
 #[test]
 fn a_range_that_says_too_little_is_refused_by_name() {
     let job = PLAIN.job(0.8, [0., 0.], &PIN);
     let sides = Some([[-0.5, 0.5]; 2]);
-    let error = |range: InsertRange| {
-        RangeReplay::new(job.clone(), &ranges(range))
-            .err()
-            .unwrap()
-    };
+    let error = |range: InsertRange| RangeReplay::new(job.clone(), &ranges(range)).err().unwrap();
     let e = error(range([0.85, 0.9], sides, true));
     assert!(e.contains("do not contain 0.8 mm"), "{e}");
     let e = error(range([0.7, 0.9], None, true));

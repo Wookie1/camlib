@@ -298,7 +298,12 @@ fn higher(a: &[P2], b: &[P2]) -> Vec<P2> {
         return vec![];
     }
     let mut stations = vec![lo, hi];
-    stations.extend(a.iter().chain(b).map(|p| p[1]).filter(|z| lo < *z && *z < hi));
+    stations.extend(
+        a.iter()
+            .chain(b)
+            .map(|p| p[1])
+            .filter(|z| lo < *z && *z < hi),
+    );
     stations.sort_by(f64::total_cmp);
     stations.dedup();
     let mut out: Vec<P2> = vec![];
@@ -765,7 +770,10 @@ impl Family {
         };
         let drawn = tool.nose_radius_mm;
         let radii = range.nose_radius_mm;
-        if !(radii.iter().all(|r| r.is_finite() && (0. ..=50.).contains(r)) && radii[0] <= radii[1])
+        if !(radii
+            .iter()
+            .all(|r| r.is_finite() && (0. ..=50.).contains(r))
+            && radii[0] <= radii[1])
         {
             return fail("nose_radius_mm is the least and the most radius, 0..50 mm");
         }
@@ -945,7 +953,11 @@ impl Family {
         let circle = (((TAU / step / 8.).ceil() as usize) * 8).clamp(64, 2880);
         let step = TAU / circle as f64;
         let hand = if tool.hand == Hand::Left { -1. } else { 1. };
-        let side = if tool.side == TurnSide::Inner { -1. } else { 1. };
+        let side = if tool.side == TurnSide::Inner {
+            -1.
+        } else {
+            1.
+        };
 
         // The seat, as a linear map of (x, z, y): a rotation.
         let columns = {
@@ -983,8 +995,7 @@ impl Family {
                 .collect();
             coarse(&chain)
         };
-        let on_side =
-            |p: P2, k: usize| !round && (drawn - dot(edges[k].normal, p)).abs() <= 1e-6;
+        let on_side = |p: P2, k: usize| !round && (drawn - dot(edges[k].normal, p)).abs() <= 1e-6;
 
         // The body at the range's corners: rings at the depths where its
         // section changes form, by half as many points as the face.
@@ -1607,7 +1618,11 @@ impl Family {
             let length = (edge.least + self.slide[0]).max(0.);
             let supports = facet.turns.map(|t| {
                 let (sin, cos) = metallic::sincos(t);
-                if facet.end { (cos, length * sin) } else { (1., 0.) }
+                if facet.end {
+                    (cos, length * sin)
+                } else {
+                    (1., 0.)
+                }
             });
             let shares = [0., 0.5];
             let mut worst = [f64::NEG_INFINITY; 2];
@@ -1746,7 +1761,11 @@ impl Family {
             let bend = edge.width() * edge.width() / 8.;
             let round_up = 1. / metallic::cos(wide / 2.) - 1.;
             for (i, turn) in angles.iter().enumerate() {
-                let rate = if space.cutting { along(i, space.by) } else { 0. };
+                let rate = if space.cutting {
+                    along(i, space.by)
+                } else {
+                    0.
+                };
                 let before = along(i, space.before);
                 let more = rate + before + self.radii[1] + self.thickness * self.taper;
                 let guard =
@@ -2149,7 +2168,11 @@ impl Family {
         let width = (r1 - r0) / cells as f64;
         let mut bounds = [f64::INFINITY, f64::NEG_INFINITY];
         for i in 0..=cells {
-            let r = if i == cells { r1 } else { r0 + width * i as f64 };
+            let r = if i == cells {
+                r1
+            } else {
+                r0 + width * i as f64
+            };
             // `along` rises where the deviation falls.
             let [high, low] = at_radius(r);
             bounds = [bounds[0].min(low), bounds[1].max(high)];
@@ -2421,12 +2444,7 @@ impl RangeReplay {
             // Each radius and chord: what it covers all along the bin.
             let covered: Vec<Vec<Option<P2>>> = floors
                 .iter()
-                .map(|chords| {
-                    chords
-                        .iter()
-                        .map(|s| s.as_ref()?.covers(a, b))
-                        .collect()
-                })
+                .map(|chords| chords.iter().map(|s| s.as_ref()?.covers(a, b)).collect())
                 .collect();
             let down = |low: &[Option<P2>], high: &[Option<P2>]| {
                 let spans: Vec<P2> = low
@@ -2548,13 +2566,7 @@ impl RangeReplay {
 
     /// The body below the face against the stock a piece finds. `failing`:
     /// the facets it is not certainly behind.
-    fn rub(
-        family: &Family,
-        piece: &Piece,
-        found: &Envelope,
-        failing: &[usize],
-        lag: &Lag,
-    ) -> f64 {
+    fn rub(family: &Family, piece: &Piece, found: &Envelope, failing: &[usize], lag: &Lag) -> f64 {
         if failing.is_empty() {
             return f64::NEG_INFINITY;
         }
