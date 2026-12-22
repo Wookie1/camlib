@@ -1,6 +1,7 @@
 """docs/multi-axis-guide.md is a script: its blocks run in order, its machine turns the way the guide says, and every
 job in it is planned and cut with nothing found."""
 
+from dataclasses import replace
 import math
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import unittest
 from unittest import mock
 
 import camlib
+from camlib.motion import Motion
+from camlib.post import post_setups
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -85,6 +88,26 @@ class GuideTest(unittest.TestCase):
         self.assertEqual(program.findings, ())
         angles = [float(a) for a in re.findall(r"\bA(-?[\d.]+)", text)]
         self.assertEqual(list(dict.fromkeys(a for a in angles if a)), [90, 180, 270])
+
+    def test_work_round_the_bar_is_left_at_rapid_in_the_program_too(self):
+        # Rapids run 25 mm from the bar's axis, and its corners are 17 out. So with rapid_retracts no way out is fed
+        # as far as that, and without it every one is.
+        engine = os.environ.get("CAMLIB_TEST_ENGINE")
+        fed = {}
+        for rapid in (False, True):
+            job = self.guide["shaft"]
+            job = replace(job, setups=tuple(replace(s, rapid_retracts=rapid) for s in job.setups))
+            posted = post_setups(job.programs(executable=engine), self.guide["linuxcnc"](job))
+            read = [e for e in posted.setups[0]["events"] if isinstance(e, Motion) and e.kind != "rapid"]
+            radii = [[math.hypot(*tip[1:]) for tip in (e.curve.start, e.curve.end)] for e in read]
+            fed[rapid] = sum(start < 24 and end > 24.9 for start, end in radii)
+        # Out of the roughing's four levels, the finishing and the slot's two levels at the least.
+        self.assertGreaterEqual(fed[False], 7)
+        self.assertEqual(fed[True], 0)
+        # Its moves as they are read back are clear of the same stock.
+        with TemporaryDirectory() as directory:
+            program = self.guide["write"](self.guide["shaft"], Path(directory) / "shaft.ngc")
+        self.assertEqual(program.findings, ())
 
 
 if __name__ == "__main__":

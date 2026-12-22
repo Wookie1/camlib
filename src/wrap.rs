@@ -804,6 +804,11 @@ impl WrapPlan {
         self.report.geometric_residual_status = ResidualStatus::Unknown;
         Ok(())
     }
+    /// The run made two moves of the retract handed out last.
+    pub(crate) fn retract_split(&mut self) -> Result<(), String> {
+        self.report.moves += 1;
+        self.writer.split()
+    }
     /// Plan against the run's solid stock, not a full bar.
     pub(crate) fn read_solid(
         &mut self,

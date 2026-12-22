@@ -13,8 +13,13 @@
 //! above every cell within reach, so the run's retract policy makes it a
 //! rapid, and the machine check decides it by its floor rule
 //! (`machine::Session::floor_rise`, #412). No check changes.
+//!
+//! A tool that leans, or that goes round a part, leaves along its own axis,
+//! where the stock is no height field and has no whole-cell bounds. The rays
+//! of its tri-dexel stock decide there (`out_along_tool`), and the run splits
+//! the retract as it is handed out (`StreamProducer::leave_along_tool`).
 use crate::{
-    motion::{Curve, MoveKind, Vec3},
+    motion::{Curve, Motion, MoveKind, Vec3},
     stock::Stock,
     tool::ToolAssembly,
 };
@@ -155,10 +160,86 @@ pub(crate) fn split(
     ))
 }
 
+/// How near a planned rapid along a leaning tool may come to the stock. A
+/// program is proven again as its own words place the tool. Rounded to a
+/// micrometre and a thousandth of a degree, they put a tool of 100 mm within
+/// 0.0009 mm across and 0.0009 mm along its axis; this is five times that.
+pub(crate) const READ_BACK_MM: f64 = 0.005;
+
+/// Whether a line runs straight out along a tool's `axis` (a unit vector from
+/// the tip to the spindle), up to the rounding of coordinates.
+pub(crate) fn straight_out(start: Vec3, end: Vec3, axis: Vec3) -> bool {
+    let way: Vec3 = std::array::from_fn(|k| end[k] - start[k]);
+    let out: f64 = (0..3).map(|k| way[k] * axis[k]).sum();
+    out > 0. && (0..3).all(|k| (way[k] - out * axis[k]).abs() <= 1e-6)
+}
+
+/// A planned retract straight out along the tool's own axis, whichever way
+/// that points: a rapid from where `clear` shows the rest of the way clear of
+/// the stock, and fed until there. One move, as planned or as a rapid, or the
+/// fed one and the rapid after it with the next id.
+///
+/// `clear` is asked for the way from some height out to the planned end. The
+/// higher it starts the less of the way there is, so halving finds the least
+/// height, to a quarter of a stock cell. The tool then feeds one cell
+/// further: the grid of rays that shows the way clear need not be the one a
+/// later check reads, and each knows the stock to its cells. A rapid shorter
+/// than a cell is not worth a block, and the retract stays whole.
+pub(crate) fn out_along_tool(
+    motion: Motion,
+    cell_mm: f64,
+    clear: impl Fn(&Motion) -> Result<bool, String>,
+) -> Result<Vec<Motion>, String> {
+    let Curve::Line { start, end } = motion.curve else {
+        return Ok(vec![motion]);
+    };
+    let way: Vec3 = std::array::from_fn(|k| end[k] - start[k]);
+    let length = metallic::hypot(metallic::hypot(way[0], way[1]), way[2]);
+    let at = |mm: f64| -> Vec3 { std::array::from_fn(|k| start[k] + mm / length * way[k]) };
+    let rest = |mm: f64| Motion {
+        kind: MoveKind::Rapid,
+        curve: Curve::Line { start: at(mm), end },
+        feed_mm_min: None,
+        ..motion.clone()
+    };
+    let whole = rest(0.);
+    if clear(&whole)? {
+        return Ok(vec![whole]);
+    }
+    let (mut low, mut high) = (0., length - 2. * cell_mm);
+    if high <= 0. || !clear(&rest(high))? {
+        return Ok(vec![motion]);
+    }
+    while high - low > cell_mm / 4. {
+        let middle = (low + high) / 2.;
+        if clear(&rest(middle))? {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let mut rapid = rest(high + cell_mm);
+    if !clear(&rapid)? {
+        return Ok(vec![motion]);
+    }
+    rapid.id = motion
+        .id
+        .checked_add(1)
+        .ok_or("motion ID budget exhausted")?;
+    let fed = Motion {
+        curve: Curve::Line {
+            start,
+            end: rapid.curve.start(),
+        },
+        ..motion
+    };
+    Ok(vec![fed, rapid])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{motion::Motion, stock::SweepOptions};
+    use crate::{motion::AxisLaw, stock::SweepOptions};
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
 
@@ -300,5 +381,73 @@ mod tests {
         assert!(above.departs_clear("em", [50., 30., 0.]));
         assert!(lifts.bounds_clear(&above, [50., 30., 0.]));
         assert_eq!(lifts.stop(&above, [50., 30., 0.], 10.), None);
+    }
+
+    /// 10 mm out along a tool that leans to (0.6, 0, 0.8).
+    fn leaning(id: u64) -> Motion {
+        Motion {
+            id,
+            operation: "round".into(),
+            tool: "em".into(),
+            kind: MoveKind::Retract,
+            curve: Curve::Line {
+                start: [0.; 3],
+                end: [6., 0., 8.],
+            },
+            feed_mm_min: Some(600.),
+            axis: AxisLaw::Turn {
+                start: [0.6, 0., 0.8],
+                about: [0., 1., 0.],
+                angle_rad: 0.,
+            },
+        }
+    }
+    /// How far out a move starts.
+    fn starts(m: &Motion) -> f64 {
+        let [x, _, z] = m.curve.start();
+        x.hypot(z)
+    }
+
+    /// Clear from 3 mm out: fed there, to a quarter of a 0.5 mm cell, and one
+    /// cell on, so to 3.5 to 3.625 mm; the rest is a rapid on the same line.
+    #[test]
+    fn a_lift_along_a_leaning_tool_is_fed_until_it_is_shown_clear() {
+        let moves = out_along_tool(leaning(7), 0.5, |m| Ok(starts(m) >= 3.)).unwrap();
+        let [fed, rapid] = &moves[..] else {
+            panic!("{moves:?}");
+        };
+        assert_eq!((fed.id, fed.kind), (7, MoveKind::Retract));
+        assert_eq!((rapid.id, rapid.kind), (8, MoveKind::Rapid));
+        assert_eq!([fed, rapid].map(|m| m.feed_mm_min), [Some(600.), None]);
+        assert!((3.5..=3.625).contains(&starts(rapid)), "{moves:?}");
+        assert_eq!(fed.curve.start(), [0.; 3]);
+        assert_eq!(fed.curve.end(), rapid.curve.start());
+        assert_eq!(rapid.curve.end(), [6., 0., 8.]);
+        assert!(straight_out([0.; 3], fed.curve.end(), [0.6, 0., 0.8]));
+        assert_eq!([fed.axis, rapid.axis], [leaning(7).axis; 2]);
+    }
+
+    /// Nothing about the tool: the retract itself is the rapid. Something over
+    /// it all the way, or until less than two cells are left: fed as planned.
+    #[test]
+    fn a_lift_along_a_leaning_tool_stays_whole_where_a_split_gains_nothing() {
+        let whole = out_along_tool(leaning(7), 0.5, |_| Ok(true)).unwrap();
+        assert!(whole.len() == 1 && whole[0].kind == MoveKind::Rapid);
+        assert!(whole[0].commits(&leaning(7)));
+        // Under something all the way; until 0.9 of the last 1 mm; and on a way
+        // no longer than two cells.
+        for (cell, from) in [(0.5, f64::INFINITY), (0.5, 9.1), (5., 0.1)] {
+            let moves = out_along_tool(leaning(7), cell, |m| Ok(starts(m) >= from)).unwrap();
+            assert_eq!(moves, [leaning(7)]);
+        }
+        let stopped = out_along_tool(leaning(7), 0.5, |_| Err("cancelled".into()));
+        assert!(stopped.is_err());
+        let spent = out_along_tool(leaning(u64::MAX), 0.5, |m| Ok(starts(m) >= 3.));
+        assert!(spent.is_err());
+        // Out along the tool, and neither into the work nor beside it.
+        let axis = [0.6, 0., 0.8];
+        assert!(straight_out([0.; 3], [6., 0., 8.], axis));
+        assert!(!straight_out([6., 0., 8.], [0.; 3], axis));
+        assert!(!straight_out([0.; 3], [6., 0.001, 8.], axis));
     }
 }

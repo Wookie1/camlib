@@ -820,14 +820,20 @@ fn uncached<C: CancelSignal>(
                 producer.stock().unwrap(),
                 operation.declares_retract_feed(),
             );
-            if let Some(g) = &guard {
-                g.check(&motion)?;
+            let moves = producer.leave_along_tool(operation, motion, cancel)?;
+            if moves.len() > 1 {
+                plan.retract_split()?;
             }
-            let (chunk, check) =
-                producer.push_checked_motion(motion, DEFAULT_FRAME_LIMIT, cancel)?;
-            send(&chunk)?;
-            if let Some(check) = check {
-                send(&check)?;
+            for motion in moves {
+                if let Some(g) = &guard {
+                    g.check(&motion)?;
+                }
+                let (chunk, check) =
+                    producer.push_checked_motion(motion, DEFAULT_FRAME_LIMIT, cancel)?;
+                send(&chunk)?;
+                if let Some(check) = check {
+                    send(&check)?;
+                }
             }
             let events = plan.take_events();
             if !events.is_empty() {

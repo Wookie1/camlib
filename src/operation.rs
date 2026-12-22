@@ -334,8 +334,9 @@ impl OperationPlan {
     /// reach of the tool, then lift the rest, which the run's retract policy
     /// makes a rapid. Operations that declare their retract feed (hole
     /// cycles, supplied moves) and plans that never lift out of a cut in a
-    /// height field (thermal, probing, lathe, undercut, swarf) keep their
-    /// retracts.
+    /// height field (thermal, probing, lathe, undercut) keep their retracts.
+    /// A tool that leans or turns leaves along itself, which the stock's rays
+    /// decide as the run makes the move (`StreamProducer::leave_along_tool`).
     pub(crate) fn split_lifts(&mut self, lifts: crate::lift::Lifts) {
         match self {
             Self::Roughing(p) => p.split_lifts(lifts),
@@ -357,18 +358,31 @@ impl OperationPlan {
             | Self::Tapping(_)
             | Self::Reaming(_)
             | Self::Undercut(_)
-            | Self::Multiaxis(_)
             | Self::ThermalCut(_)
             | Self::ThermalMark(_)
             | Self::BevelCut(_)
             | Self::Probe(_)
             | Self::SuppliedToolpath(_)
-            | Self::Swarf(_)
             // Their retracts run along a turned tool, which is no straight-up
             // lift out of the setup's height field.
+            | Self::Multiaxis(_)
+            | Self::Swarf(_)
             | Self::Wrap(_)
             | Self::RotaryRough(_)
             | Self::RotaryFinish(_) => {}
+        }
+    }
+    /// The run made two moves of the retract it was handed last
+    /// (`StreamProducer::leave_along_tool`): the moves to come have ids one
+    /// higher, and the report counts one more.
+    pub(crate) fn retract_split(&mut self) -> Result<(), String> {
+        match self {
+            Self::Multiaxis(p) => p.retract_split(),
+            Self::Swarf(p) => p.retract_split(),
+            Self::Wrap(p) => p.retract_split(),
+            Self::RotaryRough(p) => p.retract_split(),
+            Self::RotaryFinish(p) => p.retract_split(),
+            _ => Err("this operation splits its own retracts".into()),
         }
     }
     pub fn prepare(

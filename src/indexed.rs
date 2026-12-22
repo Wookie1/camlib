@@ -452,6 +452,35 @@ impl IndexedSetup {
             .map(|m| Ok((m.kinematics.prepare()?, gauge_length_mm)))
             .transpose()
     }
+    /// Whether a rapid along a standing tool runs a straight line on the
+    /// setup's machine, the tool along `axis` (setup coordinates): its rapids
+    /// are lines, or only one linear axis moves whichever way the rotary
+    /// joints point the tool there. A model that does not say moves each axis
+    /// at its own rate, as for the index moves. A setup without a machine has
+    /// no joints to say anything of.
+    pub(crate) fn runs_straight(&self, axis: Vec3) -> bool {
+        let Some(m) = &self.machine else {
+            return true;
+        };
+        if m.model
+            .as_ref()
+            .is_some_and(|b| b.rapid_mode == RapidMode::Linear)
+        {
+            return true;
+        }
+        let Ok(machine) = m.kinematics.prepare() else {
+            return false;
+        };
+        let f = &self.frame;
+        let out = std::array::from_fn(|k| axis[0] * f.x[k] + axis[1] * f.y[k] + axis[2] * f.z[k]);
+        machine.solve_axis(out, m.rotary_rad).is_ok_and(|ways| {
+            !ways.is_empty()
+                && ways.iter().all(|way| {
+                    let moved = slide_direction(&machine, &way.rotary_rad, out);
+                    moved.iter().filter(|v| v.abs() > SAME_AXIS_RAD).count() == 1
+                })
+        })
+    }
     /// Whether the setup's coordinates and grid are the stock's own, so the
     /// stock's height view is the setup's.
     pub(crate) fn upright(&self, stock: &DexelStockSpec) -> bool {
@@ -1710,4 +1739,44 @@ fn choose(
         x_turn_rad: metallic::atan2(x[1], x[0]),
         others,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A tool that leans by 30 degrees leaves a part on a rotary table by the
+    /// machine's Z alone, whatever the table's angle. In a swivelling head it
+    /// leaves by X and Z together, sin 30 and cos 30 of the way: a rapid of
+    /// each axis at its own rate is no line, unless the head stands upright.
+    #[test]
+    fn a_rapid_along_the_tool_is_a_line_where_one_axis_makes_it() {
+        let setup = |side: &str, joint: Vec3| -> IndexedSetup {
+            serde_json::from_value(json!({
+                "frame": WorkFrame::identity(),
+                "view": {"version": 1, "units": "mm", "min_mm": [0., 0., 0.], "max_mm": [10., 10., 10.],
+                    "cell_size_mm": 1., "max_cells": 1000},
+                "machine": {
+                    "kinematics": {
+                        "joints": [{"word": "B", "side": side, "axis": joint, "point_mm": [0., 0., 0.],
+                            "travel_rad": [-2., 2.], "max_rate_rad_s": 1.}],
+                        "tool_axis": [0., 0., 1.], "part_to_machine": WorkFrame::identity(),
+                    },
+                    "min_mm": [-200., -200., -200.], "max_mm": [200., 200., 200.], "rotary_rad": [0., 0.],
+                },
+            }))
+            .unwrap()
+        };
+        let (up, leaning) = ([0., 0., 1.], [0.5, 0., 0.75f64.sqrt()]);
+        let table = setup("work", [0., -1., 0.]);
+        assert!(table.runs_straight(up) && table.runs_straight(leaning));
+        let head = setup("head", [0., 1., 0.]);
+        assert!(head.runs_straight(up) && !head.runs_straight(leaning));
+        // Where no joint can point it nothing is known of the way.
+        assert!(!table.runs_straight([0., 0.5, 0.75f64.sqrt()]));
+        let mut by_hand = head;
+        by_hand.machine = None;
+        assert!(by_hand.runs_straight(leaning));
+    }
 }

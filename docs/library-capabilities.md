@@ -110,7 +110,9 @@ combinations and impossible dimensions are rejected before any motion.
   the cut left the tool and by the stock's whole-cell bounds, so a lift beside
   a wall it just cut feeds through the stock beside it, to the highest
   whole-cell bound within reach of the tool, and rapids from there
-  (`Setup(rapid_retracts=False)` keeps them all fed).
+  (`Setup(rapid_retracts=False)` keeps them all fed). A tool that leans or
+  goes round the part leaves along its own axis the same way, by the stock's
+  rays.
 - Pocket links stay at depth only through stock proven cleared, when faster
   than leaving, or up to `max_stay_down_mm`.
 - `Setup(tool_change=ToolChangePosition(...))`, `ToolChangeTable(...)` or

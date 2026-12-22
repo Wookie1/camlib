@@ -229,8 +229,10 @@ class Setup:
     # space above it in a height field, and no whole-cell stock bound within
     # reach of the tool stands above it there (#430). A lift beside a wall the
     # cutter just cut feeds through that stock to the highest bound within
-    # reach, and rapids the rest of the way (#441). False keeps every retract
-    # at feed.
+    # reach, and rapids the rest of the way (#441). A tool that leans or goes
+    # round the part leaves along its own axis, at rapid from where the rays of
+    # its DexelStockSpec stock show the way clear. False keeps every retract at
+    # feed.
     rapid_retracts: bool = True
     # A lathe setup: its turning definition (camlib.turning.TurningSetup:
     # the part's profile and bore, the chuck, clearance and tolerance). Its

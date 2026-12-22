@@ -58,6 +58,20 @@ stock within reach stands at or above `feed_z_mm`, the whole lift stays at
 feed. The stock-contact check, when configured, verifies each rapid again.
 `Setup(rapid_retracts=False)` keeps every retract at feed, in one move.
 
+A tool that leans or goes round the part leaves along its own axis: `Wrap`,
+`RotaryRoughing`, `RotaryFinishing`, `Swarf`, `MultiaxisFinish` and
+`MultiaxisContour`. What stands above it that way, the rays of the
+`DexelStockSpec` stock decide. The tool feeds until they show the rest of the
+way clear for the whole assembly and one stock cell further, and goes on at
+rapid; where they show all of it clear, all of it is a rapid. Under stock that
+stands over it (a wide cutter under a ledge) it stays at feed. So does a lift
+that ends within two cells of where it comes clear, and one that is not known to
+run in a straight line: in a head that swivels, the way out moves two or three
+axes, and unless the `crash_model` says `rapid_mode="linear"` each may run at
+its own rate. On rotary tables the tool leaves by one axis. The way down to the
+work is a rapid only to the feed height, as above; `RotaryRoughing` and the
+five-axis passes come nearer where the stock lets them.
+
 ## Machining limits: avoid areas and containment
 
 Any operation can be limited to where it may cut:
@@ -2191,9 +2205,11 @@ wall; deviations are then from the wall with it.
 `lead_radius_mm` through `lead_angle_deg` (at most 90), tangent to the cut, so
 it neither stops nor turns on the wall. On a closed wall the arc also follows
 the wall, and over a floor it stays level with the floor. A lead that cuts deeper than the tolerance is refused. Down to the
-lead and back up the tool moves along its own axis, at feed inside the stock's
-box; it travels over the stock at `approach_mm` or more from the box, turning
-its axis there, and starts and ends upright at or above `clearance_z_mm`.
+lead and back up the tool moves along its own axis: down at feed inside the
+stock's box, and up at feed until the stock is shown clear of it
+([Common parameters](#common-parameters)). It travels over the stock at
+`approach_mm` or more from the box, turning its axis there, and starts and ends
+upright at or above `clearance_z_mm`.
 `feed_mm_min` is the speed of the faster end of the flutes: where the axis
 turns the tip's feed is lower.
 

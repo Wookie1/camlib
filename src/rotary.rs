@@ -391,6 +391,19 @@ impl Writer {
     pub(crate) fn next(&mut self) -> Option<Motion> {
         self.out.pop_front()
     }
+    /// The run made two moves of the one handed out last: those to come have
+    /// ids one higher.
+    pub(crate) fn split(&mut self) -> Result<(), String> {
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("motion ID budget exhausted")?;
+        // Every one of them is below `next_id`.
+        for m in &mut self.out {
+            m.id += 1;
+        }
+        Ok(())
+    }
 }
 
 /// The stretches of a program that are one straight move of a one-rotary
@@ -1597,6 +1610,11 @@ impl RotaryFinishPlan {
         self.report.geometric_residual_status = ResidualStatus::Unknown;
         Ok(())
     }
+    /// The run made two moves of the retract handed out last.
+    pub(crate) fn retract_split(&mut self) -> Result<(), String> {
+        self.report.moves += 1;
+        self.writer.split()
+    }
     /// The run's solid stock: nothing of it may stand where the rapids run.
     pub(crate) fn read_solid(
         &mut self,
@@ -1988,6 +2006,11 @@ impl RotaryRoughPlan {
         }
         self.report.geometric_residual_status = ResidualStatus::Unknown;
         Ok(())
+    }
+    /// The run made two moves of the retract handed out last.
+    pub(crate) fn retract_split(&mut self) -> Result<(), String> {
+        self.report.moves += 1;
+        self.writer.split()
     }
     /// Rough what is left of the run's solid stock, not a full bar.
     pub(crate) fn read_solid(
