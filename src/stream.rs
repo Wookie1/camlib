@@ -1186,9 +1186,7 @@ impl StreamProducer {
             .is_some_and(|c| c.stock_contact.is_some());
         let never = std::sync::atomic::AtomicBool::new(false);
         let setup_view = match (&state.manifest.indexed, &state.stock) {
-            (Some(setup), RunStock::Dexel(stock))
-                if !read_only && !setup.upright(stock.spec()) =>
-            {
+            (Some(setup), RunStock::Dexel(stock)) if !read_only && !setup.upright(stock.spec()) => {
                 Some(Box::new(setup.view_of(
                     stock,
                     state.sequence,
@@ -1681,9 +1679,8 @@ impl StreamProducer {
                 start: position,
                 end: position,
             },
-            axis: crate::kinematics::turn_between(self.state.axis, UP).map_err(|e| {
-                format!("operation {operation} leaves the tool pointing down: {e}")
-            })?,
+            axis: crate::kinematics::turn_between(self.state.axis, UP)
+                .map_err(|e| format!("operation {operation} leaves the tool pointing down: {e}"))?,
         }))
     }
     /// Whether the stock's rays show the whole assembly clear along
@@ -2134,8 +2131,8 @@ impl StreamProducer {
             let ceiling = view.spec().max_mm[2];
             // Off the stock's +Z the sweep admits an air move with the whole
             // assembly shown clear too.
-            let admitted = motion.kind.cuts()
-                || motion.kind == MoveKind::Air && self.setup_view.is_some();
+            let admitted =
+                motion.kind.cuts() || motion.kind == MoveKind::Air && self.setup_view.is_some();
             let clear = || -> Result<bool, String> {
                 if admitted {
                     return Ok(true);
@@ -2189,14 +2186,16 @@ impl StreamProducer {
         let seen = match &self.setup_view {
             None => None,
             Some(view) if !motion.kind.cuts() => Some(view.wire_delta(&motion, 1., vec![])),
-            Some(view) => Some(match view.preview_sweep(tool, &motion, 1., options, cancel) {
-                Ok(seen) => seen,
-                Err(e) if cancel.is_cancelled() => return Err(e),
-                Err(_) => {
-                    behind = true;
-                    view.wire_delta(&motion, 1., vec![])
-                }
-            }),
+            Some(view) => Some(
+                match view.preview_sweep(tool, &motion, 1., options, cancel) {
+                    Ok(seen) => seen,
+                    Err(e) if cancel.is_cancelled() => return Err(e),
+                    Err(_) => {
+                        behind = true;
+                        view.wire_delta(&motion, 1., vec![])
+                    }
+                },
+            ),
         };
         if cancel.is_cancelled() {
             return Err("stream production cancelled; no prefix committed".into());

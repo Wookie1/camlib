@@ -189,11 +189,7 @@ impl Carried {
             frame: frame.clone(),
             shared,
             bored: Bored::default(),
-            tool: if turning {
-                Rigid::identity()
-            } else {
-                rig.tool
-            },
+            tool: if turning { Rigid::identity() } else { rig.tool },
             rotary: start,
             spinning: turning && rig.work > 0,
             feed_tolerance: read::<f64>(machine, "feed_tolerance_mm_min").unwrap_or(0.),
@@ -275,7 +271,11 @@ pub(super) fn in_setup(model: &Model, frame: &WorkFrame) -> Result<Model, String
                 b.id
             ));
         }
-        for s in b.solids.iter_mut().chain(b.indexed_solids.values_mut().flatten()) {
+        for s in b
+            .solids
+            .iter_mut()
+            .chain(b.indexed_solids.values_mut().flatten())
+        {
             let vertices = match s {
                 Solid::Box { min_mm, max_mm } => corners(*min_mm, *max_mm).to_vec(),
                 Solid::ConvexMesh { vertices_mm, .. } => vertices_mm.clone(),
@@ -385,12 +385,14 @@ impl Session {
         if bodies.is_none() {
             // Declared machine-axis positions: exact, no calibration.
             let travel = self.axis_travel(0.);
-            let found = [(0., self.axes), (1., to)].into_iter().find_map(|(s, axes)| {
-                crate::travel::axes_outside(&travel, axes).map(|found| Outside {
-                    fraction: s,
-                    ..found
-                })
-            });
+            let found = [(0., self.axes), (1., to)]
+                .into_iter()
+                .find_map(|(s, axes)| {
+                    crate::travel::axes_outside(&travel, axes).map(|found| Outside {
+                        fraction: s,
+                        ..found
+                    })
+                });
             out.extend(found.map(|f| self.travel_draft(&f)));
         }
         let gauge = match &self.active {
@@ -453,7 +455,10 @@ impl Session {
                 motion.id
             ));
         }
-        if rotary.iter().any(|r| r[rig.turns.len()..].iter().any(|v| *v != 0.)) {
+        if rotary
+            .iter()
+            .any(|r| r[rig.turns.len()..].iter().any(|v| *v != 0.))
+        {
             return Err(format!(
                 "decoded motion {} turns a rotary joint the crash model's kinematics do not declare",
                 motion.id
@@ -483,7 +488,9 @@ impl Session {
         if law == Law::Fixed && !c.spinning {
             // The replay cuts along the setup's Z. The machine has to hold
             // the tool there: off it, the far end of the tool is elsewhere.
-            let tool = rig.turned(rig.spindle(), &c.rotary).direction(c.tool.turn[2]);
+            let tool = rig
+                .turned(rig.spindle(), &c.rotary)
+                .direction(c.tool.turn[2]);
             let off = angle_between(tool, placed[0].0.z);
             let length = self
                 .tools
@@ -866,8 +873,7 @@ impl Session {
         work: &mut Budget<'_, impl CancelSignal>,
     ) -> Result<Option<Outside>, String> {
         let (c, rig, m) = (self.carried()?, &self.prepared.rig, &self.prepared.model);
-        let size =
-            |r: &[Vec3; 2]| norm(std::array::from_fn(|k| r[0][k].abs().max(r[1][k].abs())));
+        let size = |r: &[Vec3; 2]| norm(std::array::from_fn(|k| r[0][k].abs().max(r[1][k].abs())));
         // The calibration error as the joints turn it, whichever way.
         let e = size(&[m.work_error_min_mm, m.work_error_max_mm]) + size(&gauge);
         let interval = Calibration {

@@ -383,7 +383,13 @@ impl Rig {
 
 /// The share `s` of the line from `a` to `b`, its end exact.
 pub(super) fn between(a: &Vec3, b: &Vec3, s: f64) -> Vec3 {
-    std::array::from_fn(|k| if s == 1. { b[k] } else { a[k] + s * (b[k] - a[k]) })
+    std::array::from_fn(|k| {
+        if s == 1. {
+            b[k]
+        } else {
+            a[k] + s * (b[k] - a[k])
+        }
+    })
 }
 
 /// Coordinates whose Z is the unit vector `z`. A tool is a body of
@@ -798,7 +804,9 @@ impl Role {
     }
 }
 fn farthest(range: &[Vec3; 2]) -> f64 {
-    norm(std::array::from_fn(|k| range[0][k].abs().max(range[1][k].abs())))
+    norm(std::array::from_fn(|k| {
+        range[0][k].abs().max(range[1][k].abs())
+    }))
 }
 /// The interval of `turn` applied to anything in the box `range`.
 pub(super) fn mapped(turn: &[Vec3; 3], range: &[Vec3; 2]) -> [Vec3; 2] {
@@ -829,7 +837,11 @@ impl Loose {
         // when the axes do not move together.
         let off = |joints: Range<usize>, size: f64| {
             let turn: f64 = joints.map(|k| (rotary[1][k] - rotary[0][k]).abs()).sum();
-            size * if independent { 2. } else { (turn * turn / 8.).min(2.) }
+            size * if independent {
+                2.
+            } else {
+                (turn * turn / 8.).min(2.)
+            }
         };
         let lag = if absolute || held.is_some() {
             0.
@@ -918,7 +930,10 @@ enum Apart {
     Yes,
     /// Not shown: the direction that came nearest, and how deep the two
     /// overlap along the least of the separating directions.
-    No { along: Option<Vec3>, margin: f64 },
+    No {
+        along: Option<Vec3>,
+        margin: f64,
+    },
 }
 #[derive(Clone, Copy)]
 struct Item {
@@ -1245,7 +1260,12 @@ impl Query<'_> {
                 }
             }
         }
-        let sure = s.guard + if parallel { PARALLEL_SHARE * s.scale } else { 0. };
+        let sure = s.guard
+            + if parallel {
+                PARALLEL_SHARE * s.scale
+            } else {
+                0.
+            };
         Ok(Apart::No {
             along: best.map(|(_, n)| n),
             margin: margin - sure,
@@ -1384,7 +1404,12 @@ impl Prepared {
         let tip = rig.tip_zero(&rig.tool, [0., 0., gauge_length_mm]);
         let shapes = assembly_shapes(tool, o.spatial_resolution_mm, work)?
             .iter()
-            .map(|s| s.transformed(|p| add(tip, rig.tool.direction(p)), |v| rig.tool.direction(v)))
+            .map(|s| {
+                s.transformed(
+                    |p| add(tip, rig.tool.direction(p)),
+                    |v| rig.tool.direction(v),
+                )
+            })
             .collect();
         bodies.push(self.tool_body(shapes));
         let gauge = self

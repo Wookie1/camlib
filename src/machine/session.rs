@@ -616,10 +616,7 @@ impl Session {
                 interval_add([m.work_error_min_mm, m.work_error_max_mm], g),
                 0.,
             ),
-            Some(c) => (
-                c.position_error(&self.prepared, g),
-                super::rotary::STILL_MM,
-            ),
+            Some(c) => (c.position_error(&self.prepared, g), super::rotary::STILL_MM),
         };
         let travel = self.axis_travel(slack);
         let (frame, offset_mm) = self.placement(&t)?;

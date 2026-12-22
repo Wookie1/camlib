@@ -746,9 +746,9 @@ impl SweepProof {
         let (a, b) = (motion.curve.start(), motion.curve.end());
         let lo: [f64; 2] = std::array::from_fn(|k| a[k].min(b[k]));
         let hi: [f64; 2] = std::array::from_fn(|k| a[k].max(b[k]));
-        if (0..2).any(|k| {
-            hi[k] + reach < self.spec.min_mm[k] || lo[k] - reach > self.spec.max_mm[k]
-        }) {
+        if (0..2)
+            .any(|k| hi[k] + reach < self.spec.min_mm[k] || lo[k] - reach > self.spec.max_mm[k])
+        {
             return;
         }
         // Which part of the tool is how low is not said by its tip: count it
@@ -763,8 +763,14 @@ impl SweepProof {
         let cell = |v: f64, k: usize, n: usize| {
             (((v - self.spec.min_mm[k]) / self.step[k]).floor().max(0.) as usize).min(n - 1)
         };
-        let (x0, x1) = (cell(lo[0] - reach, 0, self.nx), cell(hi[0] + reach, 0, self.nx));
-        let (y0, y1) = (cell(lo[1] - reach, 1, self.ny), cell(hi[1] + reach, 1, self.ny));
+        let (x0, x1) = (
+            cell(lo[0] - reach, 0, self.nx),
+            cell(hi[0] + reach, 0, self.nx),
+        );
+        let (y0, y1) = (
+            cell(lo[1] - reach, 1, self.ny),
+            cell(hi[1] + reach, 1, self.ny),
+        );
         for y in y0..=y1 {
             for i in y * self.nx + x0..=y * self.nx + x1 {
                 if !self.touched[i] {

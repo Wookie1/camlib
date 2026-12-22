@@ -1510,9 +1510,8 @@ fn check_body_pose<C: CancelSignal>(
             .map(|k| (piece.end.tip[k] - piece.start.tip[k]).powi(2))
             .sum::<f64>()
             .sqrt();
-        let shift = chord / 2.
-            + 2. * piece.tip_error_mm
-            + h0.abs().max(h1.abs()) * piece.axis_error_rad;
+        let shift =
+            chord / 2. + 2. * piece.tip_error_mm + h0.abs().max(h1.abs()) * piece.axis_error_rad;
         let slack = shift + half + guard;
         let at: Vec3 = std::array::from_fn(|k| middle.tip[k] + h * middle.axis[k]);
         let radius = part.radius.max_over(h0, h1);

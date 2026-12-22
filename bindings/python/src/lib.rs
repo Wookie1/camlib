@@ -1778,8 +1778,8 @@ impl DexelReceiver {
     /// The stock as the next setup of the job starts with it, as JSON
     /// (`camlib::indexed::CarriedStock`).
     fn carried_json(&self) -> PyResult<String> {
-        let carried = camlib::indexed::CarriedStock::of(self.stock()?)
-            .map_err(PyValueError::new_err)?;
+        let carried =
+            camlib::indexed::CarriedStock::of(self.stock()?).map_err(PyValueError::new_err)?;
         serde_json::to_string(&carried).map_err(|e| PyValueError::new_err(e.to_string()))
     }
     fn volume_json(&self) -> PyResult<String> {

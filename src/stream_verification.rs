@@ -80,13 +80,9 @@ impl SolidCheck {
         // The part's frame and the stock's are one: a part outside the stock
         // is placed wrong (#546).
         let room = self.tolerance_mm + error;
-        if let Some(p) = self
-            .surface
-            .triangles
-            .iter()
-            .flatten()
-            .find(|p| (0..3).any(|k| !(stock.min_mm[k] - room..=stock.max_mm[k] + room).contains(&p[k])))
-        {
+        if let Some(p) = self.surface.triangles.iter().flatten().find(|p| {
+            (0..3).any(|k| !(stock.min_mm[k] - room..=stock.max_mm[k] + room).contains(&p[k]))
+        }) {
             return Err(format!(
                 "part {} does not lie within the stock: it reaches ({:.3}, {:.3}, {:.3}), the stock is {:?} to {:?} (both in the part's coordinates): check the stock's box against the part",
                 self.id, p[0], p[1], p[2], stock.min_mm, stock.max_mm
@@ -234,7 +230,11 @@ fn part_status(
         ),
         _ => {
             let unseen = if moves.unproven > 0 {
-                format!("{} move(s) of this run are not proven{}", moves.unproven, first(false))
+                format!(
+                    "{} move(s) of this run are not proven{}",
+                    moves.unproven,
+                    first(false)
+                )
             } else if moves.from_completed > 0 {
                 "the run was resumed, and the moves before are unseen".into()
             } else {
@@ -1283,7 +1283,9 @@ fn turning_contact(
                 holder_section: None,
                 fraction_interval: [0., 1.],
                 witness: None,
-                detail: "No grid of the stock's rays shows the turning tool clear of possible material".into(),
+                detail:
+                    "No grid of the stock's rays shows the turning tool clear of possible material"
+                        .into(),
             },
             cell_range: [0, 0, nx, ny],
             solid_lower_mm: spec.min_mm[2],
@@ -1541,10 +1543,9 @@ impl Runtime {
             };
             proof.turning(tool, motion, at);
         }
-        if let (Some(part), Some(check)) = (
-            &mut self.part,
-            self.tracker.binding.config.solid.as_ref(),
-        ) {
+        if let (Some(part), Some(check)) =
+            (&mut self.part, self.tracker.binding.config.solid.as_ref())
+        {
             let own;
             let pose = match &placed {
                 Some(p) => p.in_stock,

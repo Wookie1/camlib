@@ -121,7 +121,10 @@ impl CarriedStock {
     }
     /// The stock this holds, on the grid of `spec`, as a run starts with it.
     pub fn restore(&self, spec: &DexelStockSpec) -> Result<DexelStock, String> {
-        let bad = || "the stock carried from the setup before is damaged, or is not on this job's stock grid".to_string();
+        let bad = || {
+            "the stock carried from the setup before is damaged, or is not on this job's stock grid"
+                .to_string()
+        };
         let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8).ok_or_else(bad);
         let (pairs, rest) = self.rays.as_bytes().as_chunks::<2>();
         if !rest.is_empty() {
@@ -394,8 +397,8 @@ impl RotaryMachine {
                         return refuse(what, &rotary);
                     }
                     let slack = speed * (b - a) / 2.;
-                    let inside =
-                        (0..3).all(|k| q[k] - slack >= travel[0][k] && q[k] + slack <= travel[1][k]);
+                    let inside = (0..3)
+                        .all(|k| q[k] - slack >= travel[0][k] && q[k] + slack <= travel[1][k]);
                     // Within a millionth of a millimetre of a pose that is
                     // inside: on the limit, which is inside.
                     if !inside && slack > 1e-6 {
@@ -452,9 +455,7 @@ impl IndexedSetup {
             };
         };
         let machine = m.kinematics.prepare()?;
-        if !point_ok(m.min_mm)
-            || !point_ok(m.max_mm)
-            || (0..3).any(|k| m.min_mm[k] >= m.max_mm[k])
+        if !point_ok(m.min_mm) || !point_ok(m.max_mm) || (0..3).any(|k| m.min_mm[k] >= m.max_mm[k])
         {
             return Err(
                 "a rotary machine needs the finite travel of X, Y and Z, low before high".into(),
@@ -916,8 +917,7 @@ pub(crate) fn axis_ends(
                     )
                 })?;
             let machine = setup.1.kinematics.prepare()?;
-            Ok([from_rad, to_rad]
-                .map(|r| direction_into_setup(&setup.0.frame, machine.axis(&r))))
+            Ok([from_rad, to_rad].map(|r| direction_into_setup(&setup.0.frame, machine.axis(&r))))
         }
     }
 }
@@ -1092,10 +1092,7 @@ impl Bored {
             && motion.kind.cuts()
         {
             let cut = [a[2].min(b[2]), a[2].max(b[2])];
-            let held = self
-                .cuts
-                .entry(Self::key(&motion.tool, a))
-                .or_insert(cut);
+            let held = self.cuts.entry(Self::key(&motion.tool, a)).or_insert(cut);
             *held = if cut[0] <= held[1] && held[0] <= cut[1] {
                 [cut[0].min(held[0]), cut[1].max(held[1])]
             } else {
@@ -1340,7 +1337,9 @@ fn choose(
 ) -> Result<RotaryChoice, String> {
     let machine = r.kinematics.prepare()?;
     if !point_ok(r.min_mm) || !point_ok(r.max_mm) || (0..3).any(|k| r.min_mm[k] >= r.max_mm[k]) {
-        return Err("a rotary machine needs the finite travel of X, Y and Z, low before high".into());
+        return Err(
+            "a rotary machine needs the finite travel of X, Y and Z, low before high".into(),
+        );
     }
     let axis = setup.frame.z;
     let mut found: Vec<[f64; 2]> = vec![];
