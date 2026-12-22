@@ -832,6 +832,214 @@ fn a_dwell_under_a_beam_fired_by_m4_is_refused_written_and_read() {
     );
 }
 
+/// The fixture's machine as a laser, with changes to its dialect, and its
+/// tool's program prelude.
+fn laser_machine(changes: Value) -> (Value, Vec<String>) {
+    let mut machine = fixture()["machine"].clone();
+    let dialect = &mut machine["dialect"];
+    dialect["beam_s_max"] = 1000.into();
+    for command in dialect["commands"].as_array_mut().unwrap() {
+        if command["effect"] == "exact_stop" {
+            command["code"] = "G61".into();
+        }
+    }
+    for (key, value) in changes.as_object().unwrap() {
+        if key == "commands" {
+            dialect["commands"]
+                .as_array_mut()
+                .unwrap()
+                .extend(value.as_array().unwrap().iter().cloned());
+        } else {
+            dialect[key] = value.clone();
+        }
+    }
+    let tool = &machine["tools"][0];
+    let mut prelude: Vec<String> = [
+        "G21", "G90", "G91.1", "G17", "G94", "G97", "G40", "G49", "G80", "G92.1", "G61", "M5",
+        "M9", "G54",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    prelude.extend([
+        format!("T{}", tool["number"]),
+        "M6".into(),
+        format!("G43 H{}", tool["length_register"]),
+    ]);
+    (machine, prelude)
+}
+fn analog(delay: Value) -> Value {
+    serde_json::json!({
+        "beam_power_moving": "analog_output", "beam_power_output": 2, "beam_power_output_max": 10.,
+        "beam_power_delay_s": delay,
+        "commands": [{"effect": "beam_power_synchronized", "code": "M67"},
+                     {"effect": "beam_power_immediate", "code": "M68"}]
+    })
+}
+
+#[test]
+fn a_power_change_on_the_move_is_written_and_read_as_the_control_documents_it() {
+    // #305. GRBL 1.1 takes S in the block of a move without stopping (laser
+    // mode); LinuxCNC sets an output with M67 at the start of the next move,
+    // and with M68 at once.
+    use camlib::gcode::post::{DefaultPost, Hook};
+    use camlib::motion::{Curve, Event, Motion};
+    let tool = fixture()["machine"]["tools"][0]["tool"].as_str().unwrap().to_string();
+    let start = [0., 0., 8.];
+    let motion = |id: u64, from: f64, to: f64, kind: MoveKind| Event::Motion {
+        motion: Motion {
+            id,
+            operation: "cut".into(),
+            tool: tool.clone(),
+            kind,
+            curve: Curve::Line { start: [from, 0., 8.], end: [to, 0., 8.] },
+            feed_mm_min: Some(600.),
+        },
+    };
+    let power = |power_percent: f64| Event::BeamPower { power_percent };
+    let beam = |power_percent: f64| Event::Beam { power_percent };
+    // A sweep over one edge, and a fired beam brought down for a corner.
+    let events = [
+        power(0.),
+        motion(1, 0., 5., MoveKind::Rapid),
+        power(80.),
+        motion(2, 5., 9., MoveKind::Cut),
+        power(0.),
+        motion(3, 9., 14., MoveKind::Rapid),
+        beam(0.),
+        beam(50.),
+        power(12.5),
+        motion(4, 14., 20., MoveKind::Cut),
+        beam(0.),
+    ];
+    // What each event's blocks are, and that they read back as the events:
+    // where the word is the move's, the change is read with the move.
+    let round_trip = |changes: Value| {
+        let (machine, prelude) = laser_machine(changes);
+        let machine = Machine::from_json(machine).unwrap();
+        let mut post = DefaultPost::new(machine.clone());
+        let mut decoder = Decoder::new(&machine, start, [tool.clone()].into()).unwrap();
+        decoder.read(&prelude, None).unwrap();
+        let mut lines = vec![];
+        let mut read = vec![];
+        for event in &events {
+            post.position_mm = Some(decoder.position);
+            let blocks = post.call(Hook::Event(event), 8).unwrap();
+            let context = match event {
+                Event::Motion { motion } => Some(Context {
+                    id: motion.id,
+                    operation: motion.operation.clone(),
+                    kind: motion.kind,
+                }),
+                _ => None,
+            };
+            read.extend(decoder.read(&blocks, context.as_ref()).unwrap());
+            lines.extend(blocks);
+        }
+        assert_eq!(read, events);
+        lines
+    };
+    assert_eq!(
+        round_trip(serde_json::json!({"beam_power_moving": "speed_word"})),
+        [
+            "M3 S0",
+            "G1 X5 Y0 Z8 F600",
+            "G1 X9 Y0 Z8 F600 S800",
+            "G1 X14 Y0 Z8 F600 S0",
+            "M5",
+            "M3 S500",
+            "G1 X20 Y0 Z8 F600 S125",
+            "M5",
+        ]
+    );
+    assert_eq!(
+        round_trip(analog(0.001.into())),
+        [
+            "M68 E2 Q0",
+            "M3 S1000",
+            "G1 X5 Y0 Z8 F600",
+            "M67 E2 Q8",
+            "G1 X9 Y0 Z8 F600",
+            "M67 E2 Q0",
+            "G1 X14 Y0 Z8 F600",
+            "M5",
+            "M68 E2 Q5",
+            "M3 S1000",
+            "M67 E2 Q1.25",
+            "G1 X20 Y0 Z8 F600",
+            "M5",
+        ]
+    );
+    // A control that documents no such change writes none.
+    let (machine, prelude) = laser_machine(serde_json::json!({}));
+    let machine = Machine::from_json(machine).unwrap();
+    let error = DefaultPost::new(machine.clone())
+        .call(Hook::Event(&power(0.)), 8)
+        .unwrap_err();
+    assert!(error.contains("beam_power_moving") && error.contains("fly_cut"), "{error}");
+    let cut = Context { id: 9, operation: "cut".into(), kind: MoveKind::Cut };
+    let read = |machine: &Machine, prelude: &[String], blocks: &[&str]| {
+        let mut decoder = Decoder::new(machine, start, [tool.clone()].into()).unwrap();
+        decoder.read(prelude, None)?;
+        let blocks: Vec<String> = blocks.iter().map(|s| s.to_string()).collect();
+        decoder.read(&blocks, Some(&cut))
+    };
+    // Nor is one read: S in a move, or a beam fired at S0.
+    assert!(read(&machine, &prelude, &["M3 S500", "G1 X5 F600 S100"]).is_err());
+    assert!(read(&machine, &prelude, &["M3 S0"]).is_err());
+    // What the documented forms do not allow is refused when read.
+    let (machine, prelude) = laser_machine(serde_json::json!({"beam_power_moving": "speed_word"}));
+    let machine = Machine::from_json(machine).unwrap();
+    for (blocks, message) in [
+        (vec!["G1 X5 F600 S100"], "fired or armed"),
+        (vec!["M3 S500", "G0 X5 S100"], "fed move"),
+        (vec!["M3 S500", "G1 X5 F600 S1001"], "0..beam_s_max"),
+        // Armed dark is not off: the program cannot end so.
+        (vec!["M3 S0", "G49", "M2"], "program end requires stopped spindle"),
+    ] {
+        let error = read(&machine, &prelude, &blocks).unwrap_err();
+        assert!(error.contains(message), "{blocks:?}: {error}");
+    }
+    assert!(read(&machine, &prelude, &["M3 S0", "M5", "G49", "M2"]).is_ok());
+    let (machine, prelude) = laser_machine(analog(0.001.into()));
+    let machine = Machine::from_json(machine).unwrap();
+    for (blocks, message) in [
+        (vec!["M3 S1000"], "before its analog output is set"),
+        (vec!["M68 E2 Q5", "M3 S500"], "0..beam_s_max"),
+        (vec!["M67 E2 Q5"], "in step with the motion"),
+        (vec!["M68 E2 Q5", "M3 S1000", "M68 E2 Q0"], "only with the beam off"),
+        (vec!["M68 E1 Q5"], "beam_power_output"),
+        (vec!["M68 E2 Q11"], "0..beam_power_output_max"),
+        // After the beam goes off its power is stated again.
+        (vec!["M68 E2 Q5", "M3 S1000", "M5", "M3 S1000"], "before its analog output is set"),
+    ] {
+        let error = read(&machine, &prelude, &blocks).unwrap_err();
+        assert!(error.contains(message), "{blocks:?}: {error}");
+    }
+}
+
+#[test]
+fn how_the_power_changes_on_the_move_is_declared_whole() {
+    let error = |changes: Value| Machine::from_json(laser_machine(changes).0).err().unwrap();
+    assert!(Machine::from_json(laser_machine(analog(0.001.into())).0).is_ok());
+    assert!(error(serde_json::json!({"beam_power_moving": "m67"})).contains("beam_power_moving must be"));
+    assert!(error(serde_json::json!({"beam_power_moving": "speed_word", "beam_s_max": null})).contains("beam_s_max"));
+    assert!(error(serde_json::json!({"beam_power_output": 1})).contains("analog_output"));
+    assert!(error(analog(Value::Null)).contains("servo period"));
+    assert!(error(analog(2.into())).contains("0..1 s"));
+    let mut no_codes = analog(0.001.into());
+    no_codes["commands"] = serde_json::json!([]);
+    assert!(error(no_codes).contains("beam_power_synchronized='M67'"));
+    // A path mode that stops at every block cannot carry a change on the move.
+    let mut stops = laser_machine(serde_json::json!({"beam_power_moving": "speed_word"})).0;
+    for command in stops["dialect"]["commands"].as_array_mut().unwrap() {
+        if command["effect"] == "exact_stop" {
+            command["code"] = "G61.1".into();
+        }
+    }
+    assert!(Machine::from_json(stops).err().unwrap().contains("G61"));
+}
+
 /// The lathe fixture with a 1/2-13 UNC pass (lead 1/13 inch) in inch
 /// output at 4 decimals, the lead word K at `lead_decimals` (#493).
 fn inch_thread(lead_decimals: Option<u32>) -> Value {

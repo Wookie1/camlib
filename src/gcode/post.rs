@@ -4,7 +4,7 @@
 //! decodes every block with the independent decoder (`super::decode`) and
 //! the native intent checker compares the result with the planned events.
 use super::controller::Controller;
-use super::machine::{Machine, ToolSetting};
+use super::machine::{Dialect, Machine, ToolSetting};
 use crate::motion::{
     CompensationSide, Coolant, Curve, DrillCycle, Event, Motion, MoveKind, SpindleDirection, Vec3,
 };
@@ -39,6 +39,7 @@ fn hook_name(hook: &Hook<'_>) -> &'static str {
             Event::Beam { .. } => "on_beam",
             Event::BeamMark { .. } => "on_beam_mark",
             Event::BeamStart { .. } => "on_beam_start",
+            Event::BeamPower { .. } => "on_beam_power",
             Event::HeightControl { .. } => "on_height_control",
             Event::SurfaceSpeed { .. } => "on_surface_speed",
             Event::FeedPerRev { .. } => "on_feed_per_rev",
@@ -71,6 +72,9 @@ pub struct DefaultPost {
     /// The beam process the controller is in (`beam_mark = "mode"`): marking
     /// (true), cutting (false) or not yet selected by this program.
     beam_marking: Option<bool>,
+    /// The power word of a change on the move (`beam_power_moving =
+    /// "speed_word"`), to go in the next move's block.
+    pending_beam_power: Option<String>,
     coolant_mode: Coolant,
     css: bool,
     rpm: f64,
@@ -241,6 +245,7 @@ impl DefaultPost {
             spindle_on: false,
             beam_on: false,
             beam_marking: None,
+            pending_beam_power: None,
             coolant_mode: Coolant::Off,
             css: false,
             rpm: 0.,
@@ -462,6 +467,7 @@ impl DefaultPost {
         if self.lines.is_empty()
             && name != "on_cycle"
             && !(name == "on_cutter_compensation" && self.machine.dialect.compensation_with_move)
+            && !(name == "on_beam_power" && self.pending_beam_power.is_some())
         {
             return Err(format!("{name} emitted no blocks"));
         }
@@ -681,12 +687,9 @@ impl DefaultPost {
                     self.emit(&[d.code("cut_mode")?])?;
                     self.beam_marking = Some(false);
                 }
-                let s = self.word(&d.speed_word, power_percent * s_max / 100., false)?;
-                self.emit(&[d.code(&d.beam_effect)?, &s])?;
-                self.spindle_on = true;
-                self.beam_on = true;
-                Ok(())
+                self.fire(&d, s_max, *power_percent)
             }
+            Event::BeamPower { power_percent } => self.on_beam_power(&d, *power_percent),
             Event::BeamStart { .. } => Err(
                 "this dialect declares no start in open material (an edge or gap start needs a controller code that fires without a touch-off or a pierce height); plan without edge_starts or post with a post whose machine declares one"
                     .into(),
@@ -714,11 +717,7 @@ impl DefaultPost {
                     self.emit(&[d.code("mark_mode")?])?;
                     self.beam_marking = Some(true);
                 }
-                let s = self.word(&d.speed_word, power_percent * s_max / 100., false)?;
-                self.emit(&[d.code(&d.beam_effect)?, &s])?;
-                self.spindle_on = true;
-                self.beam_on = true;
-                Ok(())
+                self.fire(&d, s_max, *power_percent)
             }
             Event::HeightControl { on } => {
                 let effect = if *on {
@@ -855,6 +854,66 @@ impl DefaultPost {
             }
             Event::Cycle { .. } => self.on_cycle(event),
         }
+    }
+
+    /// `GCodePost._fire`: the beam on at a power (0: armed dark), at rest.
+    /// Its power is the S word, or the analog output that carries it
+    /// (LinuxCNC M68 sets that at once), with S then only enabling the beam.
+    fn fire(&mut self, d: &Dialect, s_max: f64, power_percent: f64) -> Result<(), String> {
+        let s = if let (Some("analog_output"), Some(output), Some(full)) = (
+            d.beam_power_moving.as_deref(),
+            d.beam_power_output,
+            d.beam_power_output_max,
+        ) {
+            let q = self.word("Q", power_percent * full / 100., false)?;
+            self.emit(&[d.code("beam_power_immediate")?, &format!("E{output}"), &q])?;
+            self.word(&d.speed_word, s_max, false)?
+        } else {
+            self.word(&d.speed_word, power_percent * s_max / 100., false)?
+        };
+        self.emit(&[d.code(&d.beam_effect)?, &s])?;
+        self.spindle_on = true;
+        self.beam_on = true;
+        Ok(())
+    }
+
+    /// `GCodePost.on_beam_power`: the beam's power changed on the move, as
+    /// the control documents it.
+    fn on_beam_power(&mut self, d: &Dialect, power_percent: f64) -> Result<(), String> {
+        let (Some(moving), Some(s_max)) = (d.beam_power_moving.as_deref(), d.beam_s_max) else {
+            let prefix = self
+                .operation
+                .as_deref()
+                .map_or(String::new(), |op| format!("{op}: "));
+            return Err(format!(
+                "{prefix}the beam's power changes on the move (corner_ramp or fly_cut), and this controller's post writes no such change: its dialect declares no documented way (GCodeDialect.beam_power_moving: 'speed_word', GRBL laser mode; 'analog_output', LinuxCNC M67). Plan without them, or post for a control that documents one"
+            ));
+        };
+        if !self.beam_on {
+            // Armed dark at rest, for a sweep's run-up.
+            if power_percent != 0. {
+                return Err("a power change on the move needs the beam fired first".into());
+            }
+            if d.beam_mark.as_deref() == Some("mode") && self.beam_marking != Some(false) {
+                self.emit(&[d.code("cut_mode")?])?;
+                self.beam_marking = Some(false);
+            }
+            return self.fire(d, s_max, 0.);
+        }
+        if moving == "analog_output" {
+            let (Some(output), Some(full)) = (d.beam_power_output, d.beam_power_output_max) else {
+                return Err("beam_power_moving='analog_output' without its output".into());
+            };
+            let q = self.word("Q", power_percent * full / 100., false)?;
+            return self.emit(&[
+                d.code("beam_power_synchronized")?,
+                &format!("E{output}"),
+                &q,
+            ]);
+        }
+        self.pending_beam_power =
+            Some(self.word(&d.speed_word, power_percent * s_max / 100., false)?);
+        Ok(())
     }
 
     /// `GCodePost.on_probe`: a probing cycle as the dialect's probing
@@ -1894,6 +1953,12 @@ impl DefaultPost {
         let mut all = vec![d.code(effect)?.to_string()];
         all.extend(carried);
         all.extend(self.words(&refs, &values, true)?);
+        if let Some(power) = self.pending_beam_power.take() {
+            if effect == "rapid" {
+                return Err("a beam power change is written in the block of a fed move".into());
+            }
+            all.push(power);
+        }
         self.emit_owned(all)
     }
 
