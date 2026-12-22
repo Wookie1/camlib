@@ -166,9 +166,7 @@ impl CarriedStock {
                         .iter()
                         .map(|b| f64::from_le_bytes(*b))
                         .collect::<Vec<_>>();
-                    Ok(Spans::from_vec(
-                        ends.as_chunks::<2>().0.iter().copied().collect(),
-                    ))
+                    Ok(Spans::from_vec(ends.as_chunks::<2>().0.to_vec()))
                 };
                 let ray = Ray {
                     possible: spans(possible)?,
