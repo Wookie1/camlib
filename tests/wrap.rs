@@ -493,6 +493,7 @@ fn lowered(moves: &[Motion], tip_tolerance_mm: f64) -> Vec<LoweredBlock> {
             max_feed_mm_min: 5000.,
             rapid_feed_mm_min: None,
             max_axis_feed_mm_min: None,
+            max_normal_accel_mm_s2: None,
         },
         &LoweringOptions {
             law: BlockLaw::Joints,

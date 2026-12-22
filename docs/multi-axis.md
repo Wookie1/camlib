@@ -680,8 +680,37 @@ block rule that holds the tip on its path to `E` also holds the feed to
              l / F_max,                   the machine's path feed limit
              max_J Δ_J / ω_J,             each rotary joint's rate
              max_k |Δq_k| / v_k           (P4: each linear joint is linear)
-          or V_q / min_k v_k )            (P2, P3: by (4.1), every linear
+          or V_q / min_k v_k,             (P2, P3: by (4.1), every linear
                                            joint's speed is at most V_q / T)
+             √(max |q''| / a_n) )         the linear joints' acceleration
+
+**`max_normal_accel_mm_s2`, `a_n`, is taken on the linear joints' own path**,
+not on the tip's in the work: it is what the axes push. It is the acceleration
+they need to follow the block's path `q(s)` at its steady rate, `|q''(s)| / T²`:
+
+- the rotary joints held (every fixed-axis move, at any angle): `q` is a rigid
+  image of the tip's path, so an arc of radius `R` asks for `v² / R`, as on a
+  machine without rotary joints;
+- a joint-linear block (P4, and the cylinder modes, where the control moves the
+  joints): the linear joints run straight and need none; the rotary joints have
+  their own limits;
+- a tool-centre-point block (P2, P3): a tip at rest `D` from a joint that turns
+  at `ω` has the linear joints go round it at `ω² D`. `|q''|` is the greatest
+  second difference of `q` over pieces in which the joints turn at most 0.05 rad
+  together, short of the greatest value by less than a thousandth; a short block
+  has its own mean;
+- the face (polar) modes: machine X runs the radius `r` of the figure, and the
+  table the rest: `r''`, exactly. For a line passing `d` from the axis it is
+  `v² d² / r³`; for an arc of radius `R` round a point `D` from the axis
+  `|r - (D² - R²)² / r³| / 4` per radian of it squared, greatest where the arc is
+  nearest to the axis or farthest from it, and none round the axis itself.
+
+An arc is held as planned, before any chords are made of it. The joins between
+blocks are the scheduler's, as in three axes. The lowering, `machine.schedule`
+and the posts' checks (of the words as read back) all take it so. A plan over
+the limit is refused where its feed is given (a fixed axis, a block given in
+joints) and slowed where the lowering sets the feed; rounding alone slows the
+block (4.4).
 
 The largest block feed that meets all of them is the block's feed; where it is
 below the programmed feed the block is **limited**, and the run reports

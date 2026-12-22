@@ -95,6 +95,10 @@ pub struct RotaryLimits {
     /// Each linear joint's highest speed (`Machine.max_axis_feed_mm_min`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_axis_feed_mm_min: Option<Vec3>,
+    /// The acceleration the linear joints may need to follow a block's path
+    /// at its steady feed (`Machine.max_normal_accel_mm_s2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_normal_accel_mm_s2: Option<f64>,
 }
 /// How far a block moves the tip and each joint: over a block whose joints
 /// turn at a constant rate the distance itself, otherwise the fastest rate
@@ -122,6 +126,12 @@ impl RotaryLimits {
             return Err(
                 "rotary limits: max_axis_feed_mm_min must be three positive finite speeds".into(),
             );
+        }
+        if self
+            .max_normal_accel_mm_s2
+            .is_some_and(|v| !(v.is_finite() && v > 0.))
+        {
+            return Err("rotary limits: max_normal_accel_mm_s2 must be positive and finite".into());
         }
         Ok(())
     }
@@ -509,6 +519,8 @@ fn path_accel(length: f64, turned: [f64; 2], machine: &PreparedKinematics, accel
 struct RotaryCap {
     length: f64,
     turned: [f64; 2],
+    /// The least time the linear joints' own acceleration leaves the move.
+    bend_seconds: f64,
     feed_mm_min: f64,
     accel: f64,
 }
@@ -524,23 +536,25 @@ fn rotary_cap(
         max_feed_mm_min: settings.max_feed_mm_min,
         rapid_feed_mm_min: Some(settings.policy.rapid_feed_mm_min),
         max_axis_feed_mm_min: settings.max_axis_feed_mm_min,
+        max_normal_accel_mm_s2: settings.max_normal_accel_mm_s2,
     };
     let machine = track.machine();
     let seconds = limits.least_seconds(&demand, None, motion.feed_mm_min.is_none(), machine);
     // A feed set from this same limit is on it but for the last digit.
     let mut feed_mm_min = 60. * demand.tip_mm / seconds * (1. + 1e-12);
-    if let (Some(limit), true) = (settings.max_normal_accel_mm_s2, motion.axis.is_fixed()) {
-        let at_unit = motion
-            .curve
-            .prepare(tolerance)?
-            .nominal_normal_acceleration(60.)?;
-        if at_unit > 0. {
-            feed_mm_min = feed_mm_min.min(60. * (limit / at_unit).sqrt());
+    // Taken on the linear joints' own path (4.3): with the rotary joints held
+    // it is the tip's, and the limit the plain v^2 / R.
+    let mut bend_seconds = 0.;
+    if let Some(limit) = settings.max_normal_accel_mm_s2 {
+        bend_seconds = (track.bend(motion, tolerance)? / limit).sqrt();
+        if bend_seconds > 0. {
+            feed_mm_min = feed_mm_min.min(60. * demand.tip_mm / bend_seconds);
         }
     }
     Ok(RotaryCap {
         length: demand.tip_mm,
         turned: demand.rotary_rad,
+        bend_seconds,
         feed_mm_min,
         accel: path_accel(
             demand.tip_mm,
@@ -559,7 +573,7 @@ fn turning_segment(
     settings: &Settings,
     track: &RotaryTrack,
 ) -> Result<Segment, String> {
-    let seconds = turning_seconds(cap.turned, track.machine());
+    let seconds = turning_seconds(cap.turned, track.machine()).max(cap.bend_seconds);
     Ok(Segment {
         event_index,
         motion_id: motion.id,

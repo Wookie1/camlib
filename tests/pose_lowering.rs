@@ -220,6 +220,7 @@ fn free() -> RotaryLimits {
         max_feed_mm_min: 10000.,
         rapid_feed_mm_min: None,
         max_axis_feed_mm_min: None,
+        max_normal_accel_mm_s2: None,
     }
 }
 fn options(law: BlockLaw) -> LoweringOptions {
@@ -801,6 +802,42 @@ fn a_table_turning_a_quarter_under_the_tip() {
 }
 
 #[test]
+fn the_linear_joints_acceleration_holds_a_turning_block() {
+    // The tip runs 10 mm along the A joint's own direction, 100 mm above it, while A turns 0.1 rad: at 600 mm/min that
+    // is 1 s, and the point rides the table round at 0.1 rad/s on a radius of 100: 0.1^2 x 100 = 1 mm/s^2 for the
+    // linear joints, which go along X at a steady 10 mm/s. At 0.25 mm/s^2 it takes twice as long. (The mean over the
+    // block is 1 - 0.05^2 / 12 of it, 0.9998.)
+    let law = turn_between([0., 0., 1.], trunnion_axis(0.1, 0.)).unwrap();
+    let plan = [motion(1, [0., 0., 100.], [10., 0., 100.], law)];
+    let seconds = |law_of, limit| {
+        let limits = RotaryLimits {
+            max_normal_accel_mm_s2: limit,
+            ..free()
+        };
+        let blocks = lower(
+            &plan,
+            &WorkFrame::identity(),
+            &trunnion().prepare().unwrap(),
+            TOOL,
+            [0.; 2],
+            &limits,
+            &options(law_of),
+            &|| false,
+        )
+        .unwrap();
+        blocks.iter().map(|b| b.seconds).sum::<f64>()
+    };
+    for law_of in [BlockLaw::TipLine, BlockLaw::GreatCircle] {
+        assert!((seconds(law_of, None) - 1.).abs() < 1e-9);
+        assert!((seconds(law_of, Some(1.001)) - 1.).abs() < 1e-9);
+        let slow = seconds(law_of, Some(0.25));
+        assert!((slow - 2.).abs() < 0.001, "{law_of:?}: {slow}");
+    }
+    // A control that moves joints runs the linear ones straight in each of its blocks.
+    assert!((seconds(BlockLaw::Joints, Some(0.25)) - 1.).abs() < 1e-9);
+}
+
+#[test]
 fn a_cut_about_a_still_tip_keeps_the_tool_to_the_feed() {
     // 0.1 rad about the tip at 600 mm/min: the gauge point, 87.5 mm up, goes 8.75 mm, which takes 0.875 s. The joint,
     // at 1 rad/s, would do it in 0.1 s, and the end of a 20 mm flank would run at 1200 mm/min.
@@ -1243,6 +1280,19 @@ fn cycle_times_count_the_rotary_joints() {
     let r = time(&k, JunctionMode::ExactStop, &[tilt(1, [0.; 3], [10., 0., 0.], 0., 1.)]);
     assert_eq!(r.feed_limited_motions, 1);
     assert!((r.segments[0].scheduled_feed_mm_min.unwrap() - 300.).abs() < 0.0021, "{r:?}");
+    // The linear joints' acceleration: 100 mm out from A, 0.1 rad over 10 mm at 600 mm/min is 1 mm/s^2, so 0.25 is
+    // kept at half the feed. A still tip there turns no faster than 0.05 rad/s: 2 s.
+    let bent = Schedule {
+        max_normal_accel_mm_s2: Some(0.25),
+        ..settings(&k, JunctionMode::ExactStop)
+    };
+    let out = [0., 0., 100.];
+    let p = program(WorkFrame::identity(), out, &[tilt(1, out, [10., 0., 100.], 0., 0.1)]);
+    let r = schedule(&p, bent.clone(), &|| false).unwrap();
+    assert!((r.segments[0].scheduled_feed_mm_min.unwrap() - 300.).abs() < 0.1, "{r:?}");
+    let p = program(WorkFrame::identity(), out, &[tilt(1, out, out, 0., 0.1)]);
+    let r = schedule(&p, bent, &|| false).unwrap();
+    assert!((r.motion_seconds - 2.).abs() < 0.001, "{r:?}");
     // One line in two blocks. Turning alike they run as one; when only the second turns, the joint must reach its
     // rate between their middles: at v its rate is v x 0.1/10, over (10 + 10)/2 / v seconds at 0.0025 rad/s^2, so
     // v^2 = 0.0025 x 10 / 0.01, v = 1.58114 mm/s.

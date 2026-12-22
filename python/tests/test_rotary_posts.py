@@ -30,6 +30,7 @@ from camlib.motion import (
 from camlib.multiaxis_post import (
     DecodedBlock,
     PoseBlock,
+    _face_bend,
     RotaryGCodeDecoder,
     RotaryGCodePost,
     RotaryPostEngine,
@@ -1153,6 +1154,55 @@ class ToolCentrePoint(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'moves machine X at .* it reaches 960'):
                     posted(1.01 * 960 / 0.9592)
 
+    def test_an_arc_is_held_to_the_normal_acceleration(self):
+        # Half a turn of radius 0.502 at 200 mm/s2 is 60 sqrt(200 0.502) = 601.1988 mm/min. On two decimals its centre
+        # is 0.5 away and its end 1: 60 sqrt(200 0.5) = 600. 602 is 200.533 mm/s2 as planned.
+        machine = lathe_or_mill(one_axis(), words(wrapped=(False,)), decimals=2, max_normal_accel_mm_s2=200)
+        for plane, sweep, line in (
+            ('xy', -math.pi, dict(G=2, X=1, Y=0, I=0.5, J=0)),
+            ('xz', math.pi, dict(G=3, X=1, Z=20, I=0.5, K=0)),
+        ):
+            with self.subTest(plane=plane):
+
+                def posted(feed, plane=plane, sweep=sweep):
+                    curve = Arc((0, 0, 20), (1.004, 0, 20), (0.502, 0, 20), sweep, plane)
+                    moves = (move(1, (0, 0, 40), (0, 0, 20)), Motion(2, 'face', 't1', curve, feed, 'cut'))
+                    p = program('arc', WorkFrame(), moves, start=(0, 0, 40))
+                    done = post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+                    return [numbers(v) for v in done.lines if v.startswith(('G2 ', 'G3 '))]
+
+                self.assertEqual(posted(601.19), [dict(line, F=600)])
+                self.assertEqual(posted(599), [dict(line, F=599)])
+                with self.assertRaisesRegex(ValueError, r'face: at 602 mm/min the linear axes need 200\.533 mm/s2'):
+                    posted(602)
+
+    def test_a_turning_tool_is_held_to_what_its_linear_axes_need(self):
+        # The tip runs 10 mm along the table's axis, 100 mm above it, in a second, while the table turns 10 degrees: the
+        # linear axes follow the tip round at radius 100, (0.1745329 / s)^2 100 = 3.04617 mm/s2. At 1 mm/s2 it takes
+        # sqrt(3.04617) = 1.74533 s.
+        kin = one_axis()
+        rw = words(wrapped=(False,), tool_centre_words=('M428', 'M429'), tool_length_wired=True)
+        setup = replace(CLEAR, start_rotary_deg=(0,))
+        a, b = (0.0, 0.0, 100.0), (10.0, 0.0, 100.0)
+        turn = AxisTurn((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), math.radians(10))
+
+        def posted(event, limit):
+            p = program('lead', WorkFrame(), (move(1, (0, 0, 120), a, op='lead'), event), start=(0, 0, 120))
+            done = post_setups([(p, setup)], lathe_or_mill(kin, rw, max_normal_accel_mm_s2=limit))
+            return sum(v.seconds for v in done.setups[0]['blocks'] if v.motion is not None and v.motion.kind == 'cut')
+
+        planned = Motion(2, 'lead', 't1', Line(a, b), 600, 'cut', turn)
+        for limit, seconds in ((None, 1), (3.05, 1), (1, 1.74533)):
+            with self.subTest(limit=limit):
+                self.assertAlmostEqual(posted(planned, limit), seconds, delta=0.001)
+        # Given in joints and in its own time, nothing slows it: over the limit it is refused.
+        ends = ((kin.linear(a, (0,), LENGTH), (0.0,)), (kin.linear(b, (10,), LENGTH), (10.0,)))
+        axis = AxisJoints((0.0, 0.0), (math.radians(10), 0.0), True)
+        given = PoseBlock(Motion(2, 'lead', 't1', Line(a, b), 600, 'cut', axis), ends, 1.0)
+        self.assertAlmostEqual(posted(given, 3.05), 1, delta=0.001)
+        with self.assertRaisesRegex(ValueError, r'needs 3\.04\d* mm/s2 of the linear axes .* allows 1 '):
+            posted(given, 1)
+
     def test_the_highest_feed_in_inches(self):
         # 5000 mm/min is 196.85039 in/min: F196.8504 is 5000.0002, over it.
         machine = lathe_or_mill(
@@ -1226,6 +1276,8 @@ class OnThePart(unittest.TestCase):
                 self.assertIn('G7.1 A20.', done.lines)
                 self.assertIn(f'G1 X10. Z20. {word} {feed}', done.lines)
                 self.assertIn('G7.1 A0.', done.lines)
+                # The machine's X runs straight while the table turns: nothing bends.
+                self.assertEqual(self.wrapped(replace(machine, max_normal_accel_mm_s2=0.1), FANUC).lines, done.lines)
         with self.assertRaisesRegex(ValueError, 'cylindrical mode'):
             self.wrapped(machine, FANUC, post=changed(fanuc.FanucRotaryPost, swap('G7.1 A0.', None)))
 
@@ -1298,6 +1350,35 @@ class OnThePart(unittest.TestCase):
             machine(None, 'radius')
         with self.assertRaisesRegex(ValueError, 'polar mode'):
             self.faced(machine('radius', 'radius'), FANUC, post=changed(fanuc.FanucRotaryPost, swap('G13.1', None)))
+
+    def test_the_acceleration_of_the_axis_that_runs_the_radius(self):
+        # Per radian: an arc of radius 5 round a point 10 from the axis has the tool at 10 + 5 and at 10 - 5; there
+        # its radius changes with 10 5 / 15 and 10 5 / 5. Round the axis itself the table does it all.
+        half = Arc((15, 0, 0), (5, 0, 0), (10, 0, 0), math.pi, 'xy')
+        self.assertAlmostEqual(_face_bend(half), 10 * math.pi**2)
+        far = Arc((14, 3, 0), (14, -3, 0), (10, 0, 0), -2 * math.atan2(3, 4), 'xy')
+        self.assertAlmostEqual(_face_bend(far) / far.sweep_rad**2, 50 / 15)
+        self.assertAlmostEqual(_face_bend(Arc((0, 30, 0), (-30, 0, 0), (0, 0, 0), math.pi / 2, 'xy')), 0)
+        # A line passing at 30 / sqrt(2) = 21.2132 mm: v^2 / 21.2132, which at 200 mm/min is 0.523783 mm/s2.
+        machine = fanuc_machine(
+            spindle_c(),
+            modes=('joints', 'polar'),
+            tool_centre=None,
+            plane=None,
+            polar=dict(x='radius', second='radius', sense=1),
+        )
+        self.faced(replace(machine, max_normal_accel_mm_s2=0.53), FANUC)
+        with self.assertRaisesRegex(ValueError, r'flat: at 200 mm/min .* need 0\.523783 mm/s2 .* move 2;'):
+            self.faced(replace(machine, max_normal_accel_mm_s2=0.5), FANUC)
+        # Planned at the limit of 0.5 mm/s2 from X 30.0004, 21.21349 mm from the axis: 195.40797 mm/min. The words
+        # say 30, for which it is 195.40667, and F195.407 is over it.
+        a, b = (30.0004, 0, -1), (0, 30.0004, -1)
+        feed = 60 * math.sqrt(0.5 * 30.0004 / math.sqrt(2))
+        moves = (move(1, (30.0004, 0, 10), a, 100, 'plunge', 'flat'), move(2, a, b, feed, 'cut', 'flat'))
+        p = program('face', WorkFrame(), moves, start=(30.0004, 0, 10))
+        setup = RotarySetup(start_rotary_deg=(0,), mode='polar')
+        done = post_setups([(p, setup)], replace(machine, max_normal_accel_mm_s2=0.5), **FANUC)
+        self.assertIn('G1 X0. C30. Z-1. F195.406', done.lines)
 
     def test_siemens_transmit(self):
         machine = siemens_machine(spindle_c(), modes=('joints', 'polar'), swivel=None, face=dict(sense=1, zero_deg=0))

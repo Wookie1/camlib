@@ -175,7 +175,9 @@ Key settings:
   itself is held by the path the control runs. Canned cycles and taps are not
   slowed.
 - **Dynamics**: `max_normal_accel_mm_s2` and `max_axis_feed_mm_min` report curve
-  feeds the machine cannot reach. `motion_policy=MotionPolicy(
+  feeds the machine cannot reach. On a machine with rotary axes the
+  acceleration is the linear axes' own, which a tool centre point move asks for
+  too ([multi-axis.md](multi-axis.md), 4.3). `motion_policy=MotionPolicy(
   tangential_accel_mm_s2, rapid_feed_mm_min, junction_mode="exact_stop" or
   "tangent")` enables `machine.schedule(program)` (time estimate, feeds that
   respect the limits) and `schedule_post_feeds=True` (posts the scheduled feeds).

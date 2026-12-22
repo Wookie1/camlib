@@ -918,7 +918,8 @@ impl IntentChecker {
             self.settings.tolerance_mm
         };
         if !motion.axis.is_fixed() {
-            // A straight tip line: no normal acceleration of the tip.
+            // A straight tip line: what the linear joints need to follow it
+            // while the rotary ones turn is held in `check_joint_rates`.
             if source {
                 checks.source_feed_curves_checked += 1;
             } else {
@@ -1246,6 +1247,23 @@ impl IntentChecker {
                     motion.id,
                     ["X", "Y", "Z"][axis],
                     60. * moved / seconds
+                ));
+            }
+        }
+        // A fixed axis is held by `checked_normal_acceleration`; a decoded
+        // move is held to this one's feed and path.
+        if let (true, false, Some(limit)) = (
+            source,
+            motion.axis.is_fixed(),
+            self.settings.max_normal_accel_mm_s2,
+        ) {
+            let asked = track.bend(motion, tolerance)? / (seconds * seconds);
+            if over(asked, limit) {
+                return Err(format!(
+                    "{}, move {}: at {feed} mm/min the linear axes need {asked:.3} mm/s² to follow its path while the tool turns, more than the machine allows ({limit} mm/s², Machine.max_normal_accel_mm_s2): lower the feed below {} mm/min",
+                    motion.operation,
+                    motion.id,
+                    feed_words(feed * (limit / asked).sqrt())
                 ));
             }
         }
