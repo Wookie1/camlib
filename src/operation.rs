@@ -48,6 +48,9 @@ pub enum OperationReport<'a> {
     ThermalMark(&'a crate::thermal_mark::ThermalMarkReport),
     Probe(&'a crate::probe::ProbeReport),
     SuppliedToolpath(&'a crate::supplied::SuppliedToolpathReport),
+    Wrap(&'a crate::wrap::WrapReport),
+    RotaryRough(&'a crate::rotary::RotaryRoughReport),
+    RotaryFinish(&'a crate::rotary::RotaryFinishReport),
 }
 pub enum OperationPlan {
     Roughing(Box<RoughingPlan>),
@@ -75,6 +78,10 @@ pub enum OperationPlan {
     Probe(Box<crate::probe::ProbePlan>),
     /// The caller's own moves, run unchanged (#157).
     SuppliedToolpath(Box<crate::supplied::SuppliedToolpathPlan>),
+    /// Work round a rotary axis (#4).
+    Wrap(Box<crate::wrap::WrapPlan>),
+    RotaryRough(Box<crate::rotary::RotaryRoughPlan>),
+    RotaryFinish(Box<crate::rotary::RotaryFinishPlan>),
 }
 /// Holes take no part of their footprint into an avoid area or out of the
 /// containment: such a hole is refused, never skipped.
@@ -331,7 +338,12 @@ impl OperationPlan {
             | Self::ThermalCut(_)
             | Self::ThermalMark(_)
             | Self::Probe(_)
-            | Self::SuppliedToolpath(_) => {}
+            | Self::SuppliedToolpath(_)
+            // Their retracts run along a turned tool, which is no straight-up
+            // lift out of the setup's height field.
+            | Self::Wrap(_)
+            | Self::RotaryRough(_)
+            | Self::RotaryFinish(_) => {}
         }
     }
     pub fn prepare(
@@ -352,6 +364,15 @@ impl OperationPlan {
                 crate::supplied::SuppliedToolpathPlan::prepare(
                     p, tool, stock, initial, first_id, cancel,
                 )?,
+            ))),
+            Operation::Wrap(p) => Ok(Self::Wrap(Box::new(crate::wrap::WrapPlan::prepare(
+                p, tool, initial, first_id,
+            )?))),
+            Operation::RotaryRough(p) => Ok(Self::RotaryRough(Box::new(
+                crate::rotary::RotaryRoughPlan::prepare(p, tool, initial, first_id, cancel)?,
+            ))),
+            Operation::RotaryFinish(p) => Ok(Self::RotaryFinish(Box::new(
+                crate::rotary::RotaryFinishPlan::prepare(p, tool, initial, first_id, cancel)?,
             ))),
             Operation::Roughing(p) => Ok(Self::Roughing(Box::new(RoughingPlan::prepare(
                 p, tool, stock, initial, first_id, cancel,
@@ -448,6 +469,9 @@ impl OperationPlan {
             Self::ThermalMark(p) => OperationReport::ThermalMark(p.report()),
             Self::Probe(p) => OperationReport::Probe(p.report()),
             Self::SuppliedToolpath(p) => OperationReport::SuppliedToolpath(p.report()),
+            Self::Wrap(p) => OperationReport::Wrap(p.report()),
+            Self::RotaryRough(p) => OperationReport::RotaryRough(p.report()),
+            Self::RotaryFinish(p) => OperationReport::RotaryFinish(p.report()),
         }
     }
     /// Planning progress (#198): where the planner stands in its own
@@ -462,6 +486,9 @@ impl OperationPlan {
             Self::Chamfer(p) => Some(p.progress()),
             Self::Parallel(p) => Some(p.progress()),
             Self::Waterline(p) => Some(p.progress()),
+            Self::Wrap(p) => p.progress(),
+            Self::RotaryRough(p) => Some(p.progress()),
+            Self::RotaryFinish(p) => Some(p.progress()),
             _ => None,
         }
     }
@@ -490,6 +517,9 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.prefix_events(),
             Self::Probe(p) => p.prefix_events(),
             Self::SuppliedToolpath(p) => p.prefix_events(),
+            Self::Wrap(p) => p.prefix_events(),
+            Self::RotaryRough(p) => p.prefix_events(),
+            Self::RotaryFinish(p) => p.prefix_events(),
         }
     }
     pub fn suffix_events(&self) -> Vec<Event> {
@@ -517,6 +547,9 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.suffix_events(),
             Self::Probe(p) => p.suffix_events(),
             Self::SuppliedToolpath(p) => p.suffix_events(),
+            Self::Wrap(p) => p.suffix_events(),
+            Self::RotaryRough(p) => p.suffix_events(),
+            Self::RotaryFinish(p) => p.suffix_events(),
         }
     }
     pub fn next_motion_with_stock(
@@ -548,6 +581,27 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.next_motion_with_stock(stock, cancel),
             Self::Probe(p) => p.next_motion_with_stock(stock, cancel),
             Self::SuppliedToolpath(p) => p.next_motion_with_stock(stock, cancel),
+            Self::Wrap(p) => p.next_motion_with_stock(stock, cancel),
+            Self::RotaryRough(p) => p.next_motion_with_stock(stock, cancel),
+            Self::RotaryFinish(p) => p.next_motion_with_stock(stock, cancel),
+        }
+    }
+    /// Work round a rotary axis meets stock no height field shows. A run with
+    /// tri-dexel stock hands it over before the first motion; `frame` places
+    /// the operation's coordinates in the stock's. Without it such work is
+    /// planned for a full bar of the radius it states. Every other operation
+    /// reads the height field it is given and ignores this.
+    pub fn read_solid(
+        &mut self,
+        stock: &crate::dexel::DexelStock,
+        frame: &crate::motion::WorkFrame,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        match self {
+            Self::Wrap(p) => p.read_solid(stock, frame, cancel),
+            Self::RotaryRough(p) => p.read_solid(stock, frame, cancel),
+            Self::RotaryFinish(p) => p.read_solid(stock, frame, cancel),
+            _ => Ok(()),
         }
     }
     /// Events due after the motion just handed out (e.g. a dwell at the
@@ -591,6 +645,9 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.finish_report(cancel),
             Self::Probe(p) => p.finish_report(cancel),
             Self::SuppliedToolpath(p) => p.finish_report(cancel),
+            Self::Wrap(p) => p.finish_report(cancel),
+            Self::RotaryRough(p) => p.finish_report(cancel),
+            Self::RotaryFinish(p) => p.finish_report(cancel),
         }
     }
 }

@@ -769,6 +769,10 @@ fn uncached<C: CancelSignal>(
                 e
             }
         })?;
+        if let Some(solid) = producer.solid_stock() {
+            // This run's stock is in the operations' own coordinates.
+            plan.read_solid(solid, &crate::motion::WorkFrame::identity(), cancel)?;
+        }
         meter.report(plan.progress())?;
         send(&encode_operation_control(
             &manifest,
