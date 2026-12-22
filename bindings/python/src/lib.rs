@@ -3318,11 +3318,10 @@ impl MillTurnRun {
     /// turn (Y and Z, Z and X, X and Y).
     #[allow(clippy::type_complexity)]
     fn ray(&self, axis: usize, at: [f64; 2]) -> PyResult<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
-        let stock = self
-            .run
-            .stock
-            .as_ref()
-            .ok_or_else(|| PyValueError::new_err("nothing was milled: there is no milled stock"))?;
+        let stock =
+            self.run.stock.as_ref().ok_or_else(|| {
+                PyValueError::new_err("nothing was milled: there is no milled stock")
+            })?;
         if axis > 2 {
             return Err(PyValueError::new_err("axis is 0, 1 or 2 (X, Y or Z)"));
         }
@@ -3333,8 +3332,8 @@ impl MillTurnRun {
             if !(spec.min_mm[w]..=spec.max_mm[w]).contains(&at[i]) {
                 return Err(PyValueError::new_err("the ray is outside the stock's box"));
             }
-            index[i] = (((at[i] - spec.min_mm[w]) / grid.step_mm[w]) as usize)
-                .min(grid.cells[w] - 1);
+            index[i] =
+                (((at[i] - spec.min_mm[w]) / grid.step_mm[w]) as usize).min(grid.cells[w] - 1);
         }
         let ray = &stock.rays(axis)[index[1] * grid.cells[u] + index[0]];
         Ok((

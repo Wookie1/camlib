@@ -375,7 +375,9 @@ mod tests {
         // fixed sequence of corners.
         let mut state = 7_u64;
         let mut next = || {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             (state >> 33) as f64 / (1_u64 << 31) as f64
         };
         for case in 0..60_i32 {
@@ -392,9 +394,8 @@ mod tests {
                     for j in 0..=6 - i {
                         for k in 0..=6 - i - j {
                             let w = [i, j, k, 6 - i - j - k].map(|v| f64::from(v) / 6.);
-                            let at: [f64; 3] = std::array::from_fn(|c| {
-                                (0..4).map(|m| w[m] * p[m][c]).sum()
-                            });
+                            let at: [f64; 3] =
+                                std::array::from_fn(|c| (0..4).map(|m| w[m] * p[m][c]).sum());
                             out.push(at);
                         }
                     }
@@ -412,7 +413,10 @@ mod tests {
             // The samples come within 0.4 of any point of either hull, so the
             // lower bound is no further than twice that under them.
             assert!(high >= low - 1e-12, "case {case}");
-            assert!(sampled - low <= 0.8, "case {case}: {low} far under {sampled}");
+            assert!(
+                sampled - low <= 0.8,
+                "case {case}: {low} far under {sampled}"
+            );
         }
     }
 }

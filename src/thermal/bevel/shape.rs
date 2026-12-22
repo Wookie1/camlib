@@ -99,12 +99,16 @@ impl Profile {
             Ok(depth)
         };
         let (top, bottom, land) = match bevel.shape {
-            BevelShape::V { angle_deg } => {
-                (Some((slope(angle_deg, "angle_deg")?, thickness)), None, false)
-            }
-            BevelShape::A { angle_deg } => {
-                (None, Some((slope(angle_deg, "angle_deg")?, thickness)), false)
-            }
+            BevelShape::V { angle_deg } => (
+                Some((slope(angle_deg, "angle_deg")?, thickness)),
+                None,
+                false,
+            ),
+            BevelShape::A { angle_deg } => (
+                None,
+                Some((slope(angle_deg, "angle_deg")?, thickness)),
+                false,
+            ),
             BevelShape::YTop { angle_deg, land_mm } => (
                 Some((
                     slope(angle_deg, "angle_deg")?,
@@ -555,10 +559,7 @@ impl Contour {
             let n = self.live.len();
             let before = (k + n - 1) % n;
             let (end, start) = (self.joints[before].end, self.joints[k].start);
-            let (a, b) = (
-                &edges[self.live[before]],
-                &edges[self.live[(k + 1) % n]],
-            );
+            let (a, b) = (&edges[self.live[before]], &edges[self.live[(k + 1) % n]]);
             self.joints[before] = Joint {
                 end,
                 start,
@@ -620,15 +621,7 @@ impl Walls<'_> {
         Ok(())
     }
     /// The faces between two heights, as flat pieces.
-    fn facets(
-        &mut self,
-        a: &Contour,
-        za: f64,
-        b: &Contour,
-        zb: f64,
-        offset: Offsets,
-        depth: u32,
-    ) {
+    fn facets(&mut self, a: &Contour, za: f64, b: &Contour, zb: f64, offset: Offsets, depth: u32) {
         if za == zb {
             return;
         }
@@ -650,10 +643,7 @@ impl Walls<'_> {
                 let (p, q, m) = (at(a, za), at(b, zb), at(&mid, zm));
                 bow = f64::max(
                     bow,
-                    metallic::hypot(
-                        m[0] - (p[0] + q[0]) / 2.,
-                        m[1] - (p[1] + q[1]) / 2.,
-                    ),
+                    metallic::hypot(m[0] - (p[0] + q[0]) / 2., m[1] - (p[1] + q[1]) / 2.),
                 );
             }
             if bow > self.tolerance / 8. && depth < 12 {
@@ -731,9 +721,14 @@ impl Walls<'_> {
     }
     fn push(&mut self, corners: [Vec3; 4], error: f64) {
         self.facets.push(Facet {
-            low: std::array::from_fn(|k| corners.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)),
+            low: std::array::from_fn(|k| {
+                corners.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)
+            }),
             high: std::array::from_fn(|k| {
-                corners.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max)
+                corners
+                    .iter()
+                    .map(|p| p[k])
+                    .fold(f64::NEG_INFINITY, f64::max)
             }),
             corners,
             error,
@@ -744,7 +739,12 @@ impl Walls<'_> {
 /// The side faces of a loop whose sheet stands on `bottom`, as flat pieces
 /// within `tolerance` of the true ones. The error says at which height the
 /// loop comes to nothing.
-pub(super) fn wall(edges: &[Edge], thickness: f64, bottom: f64, tolerance: f64) -> Result<Wall, String> {
+pub(super) fn wall(
+    edges: &[Edge],
+    thickness: f64,
+    bottom: f64,
+    tolerance: f64,
+) -> Result<Wall, String> {
     let mut stops: Vec<f64> = edges
         .iter()
         .flat_map(|e| e.profile.breaks())
@@ -776,7 +776,12 @@ pub(super) fn wall(edges: &[Edge], thickness: f64, bottom: f64, tolerance: f64) 
     let mut contour = Contour::drawn(edges);
     let z = stops[start];
     walls
-        .sweep(&mut contour, &|k, share| share * place(k, z), &[0., 1.], false)
+        .sweep(
+            &mut contour,
+            &|k, share| share * place(k, z),
+            &[0., 1.],
+            false,
+        )
         .map_err(|_| format!("at {z:.3} mm above the sheet's bottom"))?;
     let mut down: Vec<f64> = stops[..=start].to_vec();
     down.reverse();
@@ -809,7 +814,12 @@ pub(super) fn wall(edges: &[Edge], thickness: f64, bottom: f64, tolerance: f64) 
     }
     let facets = walls.facets;
     Ok(Wall {
-        low: std::array::from_fn(|k| facets.iter().map(|f| f.low[k]).fold(f64::INFINITY, f64::min)),
+        low: std::array::from_fn(|k| {
+            facets
+                .iter()
+                .map(|f| f.low[k])
+                .fold(f64::INFINITY, f64::min)
+        }),
         high: std::array::from_fn(|k| {
             facets
                 .iter()

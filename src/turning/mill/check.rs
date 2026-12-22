@@ -289,7 +289,9 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             }
             MillTurnEvent::LiveSpindle { rpm, .. } => {
                 if !(rpm.is_finite() && *rpm >= 0.) {
-                    return Err(format!("live spindle speed {rpm} must be finite, not negative"));
+                    return Err(format!(
+                        "live spindle speed {rpm} must be finite, not negative"
+                    ));
                 }
                 if self.mode != SpindleMode::CAxis {
                     return Err("a live tool runs with the spindle as the C axis".into());
@@ -302,7 +304,9 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             }
             MillTurnEvent::Clamp { on } => {
                 if !self.job.machine.c.clamped {
-                    return Err("this lathe declares no spindle brake for the program to work".into());
+                    return Err(
+                        "this lathe declares no spindle brake for the program to work".into(),
+                    );
                 }
                 if self.mode != SpindleMode::CAxis
                     || (*on && self.interpolation != Interpolation::Joints)
@@ -363,7 +367,11 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             if station != needs || self.mode != SpindleMode::CAxis || self.clamped {
                 return Err(format!(
                     "the {name} mode needs the C axis free and {} live tool",
-                    if needs == Station::Axial { "an axial" } else { "a radial" }
+                    if needs == Station::Axial {
+                        "an axial"
+                    } else {
+                        "a radial"
+                    }
                 ));
             }
             let zero = (self.c - TAU * (self.c / TAU).round()).abs();
@@ -418,14 +426,18 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             }
             Event::Spindle { rpm, .. } => {
                 if *rpm > 0. && self.mode != SpindleMode::Turning {
-                    return Err("the main spindle cannot turn at a speed while it is the C axis".into());
+                    return Err(
+                        "the main spindle cannot turn at a speed while it is the C axis".into(),
+                    );
                 }
                 self.spindle = *rpm > 0.;
                 Ok(())
             }
             Event::SurfaceSpeed { .. } => {
                 if self.mode != SpindleMode::Turning {
-                    return Err("the main spindle cannot turn at a speed while it is the C axis".into());
+                    return Err(
+                        "the main spindle cannot turn at a speed while it is the C axis".into(),
+                    );
                 }
                 self.spindle = true;
                 Ok(())
@@ -436,13 +448,18 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             | Event::Coolant { .. }
             | Event::Stop { .. }
             | Event::Dwell { .. } => Ok(()),
-            other => Err(format!("a mill-turn program has no place for {other:?} here")),
+            other => Err(format!(
+                "a mill-turn program has no place for {other:?} here"
+            )),
         }
     }
 
     fn number(&mut self, id: u64) -> Result<(), String> {
         if id <= self.last_id {
-            return Err(format!("move numbers must rise: {id} follows {}", self.last_id));
+            return Err(format!(
+                "move numbers must rise: {id} follows {}",
+                self.last_id
+            ));
         }
         self.last_id = id;
         Ok(())
@@ -474,9 +491,20 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         if distance(start, self.tip) > JOINED {
             return Err("the move does not start where the one before it ended".into());
         }
-        let bounds = motion.curve.prepare(self.job.sweep.tolerance_mm.max(1e-3))?.bounds();
-        self.within("X", self.job.machine.x_travel_mm, [bounds.min[0], bounds.max[0]])?;
-        self.within("Z", self.job.machine.z_travel_mm, [bounds.min[2], bounds.max[2]])?;
+        let bounds = motion
+            .curve
+            .prepare(self.job.sweep.tolerance_mm.max(1e-3))?
+            .bounds();
+        self.within(
+            "X",
+            self.job.machine.x_travel_mm,
+            [bounds.min[0], bounds.max[0]],
+        )?;
+        self.within(
+            "Z",
+            self.job.machine.z_travel_mm,
+            [bounds.min[2], bounds.max[2]],
+        )?;
         if let Some(tool) = self.lathe_tools.iter().find(|t| t.id == motion.tool) {
             // Every place of the move lies in the hull of these.
             let places: Vec<[f64; 2]> = match motion.curve {
@@ -578,7 +606,11 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
     /// The tool's own motion over the work, in stretches C turns a quarter at
     /// most in: the move, its pose, and whether it is plain three-axis work
     /// along the part's Z.
-    fn stretches(&self, b: &MillBlock, station: Station) -> Result<Vec<(Motion, PoseMove, bool)>, String> {
+    fn stretches(
+        &self,
+        b: &MillBlock,
+        station: Station,
+    ) -> Result<Vec<(Motion, PoseMove, bool)>, String> {
         let motion = |curve: Curve, axis: AxisLaw| Motion {
             id: b.id,
             operation: b.operation.clone(),
@@ -592,14 +624,16 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         let polar = self.interpolation == Interpolation::Polar;
         let held = (b.c_rad[1] - b.c_rad[0]).abs() <= SAME;
         if polar || held {
-            let angle = if polar { 0. } else { self.part_angle(b.c_rad[0]) };
+            let angle = if polar {
+                0.
+            } else {
+                self.part_angle(b.c_rad[0])
+            };
             let (curve, frame, plain) = match station {
                 Station::Radial => (off_diameter(&b.curve), self.radial_frame(b.c_rad[0]), false),
-                Station::Axial if angle == 0. || flat_circle(&b.curve) => (
-                    turned_curve(&b.curve, angle),
-                    WorkFrame::identity(),
-                    true,
-                ),
+                Station::Axial if angle == 0. || flat_circle(&b.curve) => {
+                    (turned_curve(&b.curve, angle), WorkFrame::identity(), true)
+                }
                 Station::Axial => (b.curve.clone(), turned_frame(angle), false),
             };
             let motion = motion(curve, AxisLaw::Fixed);
@@ -658,8 +692,7 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                     a[0].min(b[0]) >= radius + margin || z - tool.reach >= front + margin
                 }
                 Station::Axial => {
-                    z >= front + margin
-                        || nearest_to_axis(*a, *b) >= radius + tool.reach + margin
+                    z >= front + margin || nearest_to_axis(*a, *b) >= radius + tool.reach + margin
                 }
             }
         })
@@ -717,7 +750,11 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         let polar = self.interpolation == Interpolation::Polar;
         let (from, to) = (b.curve.start(), b.curve.end());
         let [c0, c1] = b.c_rad;
-        if ![c0, c1, b.seconds].iter().all(|v| v.is_finite() && v.abs() <= 1e6) || b.seconds < 0. {
+        if ![c0, c1, b.seconds]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1e6)
+            || b.seconds < 0.
+        {
             return Err("its angles and time must be finite".into());
         }
         let turns = (c1 - c0).abs() > SAME;
@@ -735,7 +772,9 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 ));
             }
         } else if !(still && b.kind.is_rapid() && self.interpolation == Interpolation::Joints) {
-            return Err("C must be positioned by a rapid of its own before anything else moves".into());
+            return Err(
+                "C must be positioned by a rapid of its own before anything else moves".into(),
+            );
         }
         if turns && self.clamped {
             return Err("C cannot turn while the spindle is clamped".into());
@@ -779,7 +818,9 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 .map(|[a, b]| nearest_to_axis(*a, *b))
                 .fold(f64::INFINITY, f64::min);
             if near <= self.job.tolerance_mm {
-                return Err("a polar mode must not run the tool across the spindle's centre line".into());
+                return Err(
+                    "a polar mode must not run the tool across the spindle's centre line".into(),
+                );
             }
             // C follows the tip round the axis.
             let mut c = c0;
@@ -820,7 +861,10 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         if let Interpolation::Cylindrical { .. } = self.interpolation
             && (!line || lines.iter().flatten().any(|p| p[1].abs() > SAME))
         {
-            return Err("in the cylindrical mode the tool stays on the centre line and moves in lines".into());
+            return Err(
+                "in the cylindrical mode the tool stays on the centre line and moves in lines"
+                    .into(),
+            );
         }
         // The joints and the stated tip are one place.
         let ends = if polar {
@@ -848,7 +892,15 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         for body in &self.bodies {
             let clear = lines.iter().all(|[p, q]| {
                 tool.pieces.iter().all(|piece| {
-                    clear::clear_of(piece, body, station, *p, *q, 2. * self.job.tolerance_mm, HALVED)
+                    clear::clear_of(
+                        piece,
+                        body,
+                        station,
+                        *p,
+                        *q,
+                        2. * self.job.tolerance_mm,
+                        HALVED,
+                    )
                 })
             });
             if !clear {
@@ -883,7 +935,10 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 if !self.clear(k, b, station)? {
                     return Err(format!(
                         "the rapid to X {:.3} (radius), Y {:.3}, Z {:.3}, C {:.3}° may touch the stock: raise the clearance, or remove that stock first",
-                        to[0], to[1], to[2], c1.to_degrees()
+                        to[0],
+                        to[1],
+                        to[2],
+                        c1.to_degrees()
                     ));
                 }
             } else {
@@ -924,7 +979,14 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                     let delta = if *plain {
                         stock.preview_sweep(tool, motion, 1., self.job.sweep, self.cancel)?
                     } else {
-                        stock.preview_sweep_pose(tool, motion, pose, 1., self.job.sweep, self.cancel)?
+                        stock.preview_sweep_pose(
+                            tool,
+                            motion,
+                            pose,
+                            1.,
+                            self.job.sweep,
+                            self.cancel,
+                        )?
                     };
                     stock.apply_delta(&delta)?;
                 }

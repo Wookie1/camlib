@@ -87,7 +87,11 @@ pub(super) fn bodies(machine: &LatheAxes, chuck_z_mm: f64) -> Vec<Body> {
     }];
     for body in &machine.bodies {
         for BodySection { z_mm, radius_mm } in &body.sections {
-            let steps = if radius_mm[0] == radius_mm[1] { 1 } else { STEPS };
+            let steps = if radius_mm[0] == radius_mm[1] {
+                1
+            } else {
+                STEPS
+            };
             let at = |k: usize| {
                 let t = k as f64 / steps as f64;
                 (

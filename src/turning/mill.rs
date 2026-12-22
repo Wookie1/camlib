@@ -214,7 +214,10 @@ impl LatheAxes {
                 ));
             }
         }
-        if self.chuck_radius_mm.is_some_and(|r| !(r.is_finite() && r > 0.)) {
+        if self
+            .chuck_radius_mm
+            .is_some_and(|r| !(r.is_finite() && r > 0.))
+        {
             return Err("chuck_radius_mm must be positive and finite".into());
         }
         for body in &self.bodies {
@@ -262,7 +265,10 @@ pub enum RoundPath {
 pub enum Place {
     /// On the face, once at each angle: the plan's axes are the part's,
     /// turned by the angle about Z.
-    Face { angles_rad: Vec<f64>, path: FacePath },
+    Face {
+        angles_rad: Vec<f64>,
+        path: FacePath,
+    },
     /// On the diameter with C held, once at each angle: the plan's x runs
     /// round the part (toward greater angles), its y along the spindle and
     /// its z is the radius. `z_mm` limits the stock the operation is planned
@@ -309,9 +315,16 @@ pub struct CentrelinePasses {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MillTurnOperation {
-    Turn { operation: Box<TurnOperation> },
-    Mill { operation: Box<Operation>, at: Place },
-    Centreline { operation: CentrelinePasses },
+    Turn {
+        operation: Box<TurnOperation>,
+    },
+    Mill {
+        operation: Box<Operation>,
+        at: Place,
+    },
+    Centreline {
+        operation: CentrelinePasses,
+    },
 }
 impl MillTurnOperation {
     pub fn id(&self) -> &str {
@@ -364,7 +377,10 @@ impl MillTurnJob {
     pub fn validate(&self) -> Result<(), String> {
         self.machine.validate()?;
         if !self.turning.operations.is_empty() {
-            return Err("a mill-turn job lists every operation, turning included, in its own operations".into());
+            return Err(
+                "a mill-turn job lists every operation, turning included, in its own operations"
+                    .into(),
+            );
         }
         if !self.turning.tool_change.is_tip_kept() {
             return Err("a mill-turn job parks every tool at the start position for its change: leave the turning setup's tool_change out".into());
@@ -390,7 +406,11 @@ impl MillTurnJob {
             .tools
             .iter()
             .map(|t| (t.tool.id.as_str(), t.number))
-            .chain(self.live_tools.iter().map(|t| (t.tool.id.as_str(), t.number)))
+            .chain(
+                self.live_tools
+                    .iter()
+                    .map(|t| (t.tool.id.as_str(), t.number)),
+            )
             .collect::<Vec<_>>();
         for (k, (id, number)) in ids.iter().enumerate() {
             if ids[..k].iter().any(|(other, _)| other == id) {
@@ -431,7 +451,11 @@ impl MillTurnJob {
         runs
     }
     /// The lathe job of one run of turning on the stock it finds.
-    fn turning_job(&self, operations: Vec<TurnOperation>, stock: &TurnStock) -> Result<TurningJob, String> {
+    fn turning_job(
+        &self,
+        operations: Vec<TurnOperation>,
+        stock: &TurnStock,
+    ) -> Result<TurningJob, String> {
         // The bar itself as declared; later what the runs before left. The
         // bounds are the turned body's: what was milled off it is still
         // counted, which keeps every check on the safe side.
@@ -476,9 +500,13 @@ pub enum Interpolation {
 pub enum MillTurnEvent {
     /// A turning move or an event turning and milling share. Turning moves
     /// have x a radius and y zero.
-    Program { event: Event },
+    Program {
+        event: Event,
+    },
     /// The spindle to C axis and back.
-    SpindleMode { mode: SpindleMode },
+    SpindleMode {
+        mode: SpindleMode,
+    },
     /// The live spindle, off at zero. `tapping`: the blocks that follow are
     /// synchronized to it.
     LiveSpindle {
@@ -488,9 +516,15 @@ pub enum MillTurnEvent {
         tapping: bool,
     },
     /// The spindle's brake.
-    Clamp { on: bool },
-    Interpolation { interpolation: Interpolation },
-    Block { block: MillBlock },
+    Clamp {
+        on: bool,
+    },
+    Interpolation {
+        interpolation: Interpolation,
+    },
+    Block {
+        block: MillBlock,
+    },
 }
 
 /// One milling move of the lathe. Every joint moves linearly, except in the
@@ -585,19 +619,27 @@ fn turned(p: Vec3, angle: f64) -> Vec3 {
 /// along it Z and out of it X. A turn of the axes among themselves, so
 /// circles stay circles of the same sense.
 fn on_diameter(curve: &Curve) -> Curve {
-    mapped(curve, |p| [p[2], p[0], p[1]], |plane| match plane {
-        Plane::Xy => Plane::Yz,
-        Plane::Yz => Plane::Xz,
-        Plane::Xz => Plane::Xy,
-    })
+    mapped(
+        curve,
+        |p| [p[2], p[0], p[1]],
+        |plane| match plane {
+            Plane::Xy => Plane::Yz,
+            Plane::Yz => Plane::Xz,
+            Plane::Xz => Plane::Xy,
+        },
+    )
 }
 /// [`on_diameter`] back.
 fn off_diameter(curve: &Curve) -> Curve {
-    mapped(curve, |p| [p[1], p[2], p[0]], |plane| match plane {
-        Plane::Yz => Plane::Xy,
-        Plane::Xz => Plane::Yz,
-        Plane::Xy => Plane::Xz,
-    })
+    mapped(
+        curve,
+        |p| [p[1], p[2], p[0]],
+        |plane| match plane {
+            Plane::Yz => Plane::Xy,
+            Plane::Xz => Plane::Yz,
+            Plane::Xy => Plane::Xz,
+        },
+    )
 }
 fn mapped(curve: &Curve, point: impl Fn(Vec3) -> Vec3, planes: impl Fn(Plane) -> Plane) -> Curve {
     match *curve {
@@ -662,7 +704,9 @@ fn nearest_to_axis(a: Vec3, b: Vec3) -> f64 {
 fn chords(curve: &PreparedCurve, tolerance: f64) -> Result<usize, String> {
     let n = (curve.chord_error(1.) / tolerance).sqrt().ceil().max(1.);
     if n > 1e6 {
-        return Err("a circle would need more than a million lines to stay within tolerance_mm".into());
+        return Err(
+            "a circle would need more than a million lines to stay within tolerance_mm".into(),
+        );
     }
     Ok(n as usize)
 }
@@ -936,9 +980,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 MillTurnOperation::Mill { operation, .. } => {
                     self.planar(operation, &place, &seat, mode)?
                 }
-                MillTurnOperation::Centreline { operation } => {
-                    self.centreline(operation, &seat)?
-                }
+                MillTurnOperation::Centreline { operation } => self.centreline(operation, &seat)?,
                 MillTurnOperation::Turn { .. } => unreachable!("refused above"),
             };
             self.go_home(&seat, end)?;
@@ -1147,9 +1189,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                     event: Event::Coolant { mode },
                 })
             }
-            Event::Dwell { .. } | Event::Stop { .. } => {
-                self.push(MillTurnEvent::Program { event })
-            }
+            Event::Dwell { .. } | Event::Stop { .. } => self.push(MillTurnEvent::Program { event }),
             Event::SpindleOrient { .. } => Err(format!(
                 "{op}: fine boring stops the tool at an angle, which no live spindle here is declared to do; bore without the shift (retract at feed)"
             )),
@@ -1200,7 +1240,11 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         let tops = self.check.turned().outer_top();
         let holds = |p: &&[f64; 3]| p[2] > 0. && p[0] < z1 && p[1] > z0;
         let wide = tops.iter().filter(holds).map(|p| p[2]).fold(0., f64::max);
-        let front = tops.iter().filter(holds).map(|p| p[1]).fold(low[2], f64::max);
+        let front = tops
+            .iter()
+            .filter(holds)
+            .map(|p| p[1])
+            .fold(low[2], f64::max);
         if wide <= 0. {
             return Err(format!(
                 "{id}: there is no stock between z {z0:.3} and {z1:.3}"
@@ -1449,7 +1493,11 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 Station::Radial => format!(
                     "{}: this cut leaves the spindle's centre line sideways (to Y {:.3}), and the lathe has no Y axis. Use a cutter as wide as the cut on the centre line, wrap the work round the diameter, or cut it from the end with an axial tool",
                     seat.operation,
-                    if b.max[1].abs() > b.min[1].abs() { b.max[1] } else { b.min[1] }
+                    if b.max[1].abs() > b.min[1].abs() {
+                        b.max[1]
+                    } else {
+                        b.min[1]
+                    }
                 ),
                 Station::Axial => format!(
                     "{}: with C held this cut needs a Y axis, which the lathe does not have; run the face by C and X (the joints or polar path)",
@@ -1469,7 +1517,13 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
     /// X (on the side `side`: 1 or -1) and C that put the tool over a point
     /// of the face, C on the turn nearest `near`. On the axis itself any C
     /// serves: it stays.
-    fn face_joints(&self, seat: &Seat, p: Vec3, near: f64, side: f64) -> Result<(f64, f64), String> {
+    fn face_joints(
+        &self,
+        seat: &Seat,
+        p: Vec3,
+        near: f64,
+        side: f64,
+    ) -> Result<(f64, f64), String> {
         let r = metallic::hypot(p[0], p[1]);
         if r < SAME {
             return Ok((0., near));
@@ -1501,7 +1555,13 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
     }
 
     /// A cut on the face by C and X (9.1). `curve` is in the part.
-    fn face_cut(&mut self, motion: &Motion, seat: &Seat, curve: &Curve, feed: f64) -> Result<(), String> {
+    fn face_cut(
+        &mut self,
+        motion: &Motion,
+        seat: &Seat,
+        curve: &Curve,
+        feed: f64,
+    ) -> Result<(), String> {
         let (a, b) = (curve.start(), curve.end());
         let (ra, rb) = (metallic::hypot(a[0], a[1]), metallic::hypot(b[0], b[1]));
         let side = if self.check.tip()[0] < -SAME { -1. } else { 1. };
@@ -1545,7 +1605,13 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                     );
                 }
                 let to = [if rb < SAME { 0. } else { far }, 0., b[2]];
-                return self.block(seat, motion.kind, straight(from, to), [c, c], Some((length, feed)));
+                return self.block(
+                    seat,
+                    motion.kind,
+                    straight(from, to),
+                    [c, c],
+                    Some((length, feed)),
+                );
             }
         }
         // Halved until the lathe's own path, X and C linear, keeps to the
@@ -1566,8 +1632,8 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                     linear_mm: [x, 0., p[2]],
                     rotary_rad: [c, 0.],
                 };
-                let strays = kinematics.block_bounds(&from, &to, 0.).tip_mm
-                    + prepared.chord_error(end - s);
+                let strays =
+                    kinematics.block_bounds(&from, &to, 0.).tip_mm + prepared.chord_error(end - s);
                 if strays <= self.job.tolerance_mm {
                     break (end, to);
                 }
@@ -1650,7 +1716,9 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             ));
         }
         if !matches!(motion.curve, Curve::Line { .. }) {
-            return Err(format!("{id}: a move round the spindle has a straight tip line"));
+            return Err(format!(
+                "{id}: a move round the spindle has a straight tip line"
+            ));
         }
         let (from, c0) = match &self.run {
             Some(run) => ([run.to[0], run.to[1], run.to[2]], run.to[3]),
@@ -1731,7 +1799,13 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 } else {
                     (x - from[0]).abs()
                 };
-                self.block(seat, run.kind, straight(from, end), [c0, c], Some((length, feed)))
+                self.block(
+                    seat,
+                    run.kind,
+                    straight(from, end),
+                    [c0, c],
+                    Some((length, feed)),
+                )
             }
             None => self.rapid(seat, end, c),
         }
@@ -1800,7 +1874,11 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         // Each entry: where to, how, and at what feed.
         let mut moves: Vec<(Vec3, MoveKind, Option<f64>)> = vec![
             ([0., op.z_from_mm, self.home[0]], MoveKind::Rapid, None),
-            ([0., op.z_from_mm, op.clearance_radius_mm], MoveKind::Rapid, None),
+            (
+                [0., op.z_from_mm, op.clearance_radius_mm],
+                MoveKind::Rapid,
+                None,
+            ),
         ];
         let ends = [op.z_from_mm, op.z_to_mm];
         let mut here = 0;
@@ -1820,7 +1898,8 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 None => moves.push(([0., ends[here], floor], MoveKind::Plunge, plunge)),
                 Some(angle) => {
                     let drop = height - floor;
-                    let slopes = (drop / (run * metallic::tan(angle)) - SAME).ceil().max(1.) as usize;
+                    let slopes =
+                        (drop / (run * metallic::tan(angle)) - SAME).ceil().max(1.) as usize;
                     for k in 1..=slopes {
                         here = 1 - here;
                         let at = if k == slopes {

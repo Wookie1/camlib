@@ -607,18 +607,13 @@ impl<C: CancelSignal> Planner<'_, C> {
             if r <= 1e-6 {
                 return Err(format!(
                     "the arc about ({:.3}, {:.3}) has no room for the kerf: its radius must be more than {:.3} mm",
-                    center[0],
-                    center[1],
-                    pass.shift
+                    center[0], center[1], pass.shift
                 ));
             }
             let z = self.top + self.op.cut_height_mm;
             let count = ((q1 - q0) / PI - 1e-9).ceil().max(1.) as usize;
             let at = |k: usize| {
-                let p = edge.at(
-                    q0 + (q1 - q0) * k as f64 / count as f64,
-                    pass.axis(0.),
-                );
+                let p = edge.at(q0 + (q1 - q0) * k as f64 / count as f64, pass.axis(0.));
                 [p[0], p[1], z]
             };
             return Ok((0..count)
@@ -643,7 +638,9 @@ impl<C: CancelSignal> Planner<'_, C> {
         let above = self.thickness + self.op.cut_height_mm * pass.plane.cos();
         let nozzle = edge.radius_at(pass.axis(above));
         let cut = edge.radius_at(pass.axis(self.thickness));
-        let most = (2. * self.margin / nozzle.abs().max(1e-9)).sqrt().min(FRAC_PI_4);
+        let most = (2. * self.margin / nozzle.abs().max(1e-9))
+            .sqrt()
+            .min(FRAC_PI_4);
         let count = ((q1 - q0) / most).ceil().max(1.) as usize;
         // The feed is along the sheet's top; the nozzle runs another radius.
         let feed = if cut.abs() > 1e-6 {
@@ -736,15 +733,11 @@ impl<C: CancelSignal> Planner<'_, C> {
                     for (axis, along) in [(0, p.axis[0]), (1, p.axis[1])] {
                         let at = p.tip[axis] - l * along;
                         // The tilted cylinder's cut across the level z.
-                        let reach =
-                            self.half * metallic::hypot(1., along / p.axis[2]) + stray;
+                        let reach = self.half * metallic::hypot(1., along / p.axis[2]) + stray;
                         let past = (self.sheet[0][axis] - (at - reach))
                             .max(at + reach - self.sheet[1][axis]);
                         if past > self.op.tolerance_mm && worst.is_none_or(|w| past > w.1) {
-                            let foot = [
-                                p.tip[0] - l * p.axis[0],
-                                p.tip[1] - l * p.axis[1],
-                            ];
+                            let foot = [p.tip[0] - l * p.axis[0], p.tip[1] - l * p.axis[1]];
                             worst = Some((foot, past));
                         }
                     }
@@ -960,7 +953,9 @@ impl<C: CancelSignal> Planner<'_, C> {
                 // The nozzle runs straight and the beam turns evenly, so in
                 // between a point of it strays by l turn^2 / 8 a step.
                 let length = self.thickness / self.axis(&corner)[2] + self.op.cut_height_mm;
-                let count = (turn * (length / self.margin).sqrt()).ceil().clamp(1., 400.) as usize;
+                let count = (turn * (length / self.margin).sqrt())
+                    .ceil()
+                    .clamp(1., 400.) as usize;
                 let count = if edge.is_line() { count } else { count.max(12) };
                 let still = turn < 1e-9 && off == 0. && (to[0] - from).abs() < 1e-9;
                 let count = if still { 0 } else { count };
@@ -1085,10 +1080,7 @@ impl<C: CancelSignal> Planner<'_, C> {
             let sides = [[1., 1.], [1., 0.], [0., 1.]];
             let (mut under, mut over) = (0., self.half / 4.);
             let mut found = None;
-            while found.is_none()
-                && over <= reach
-                && best.as_ref().is_none_or(|b| over < b.1)
-            {
+            while found.is_none() && over <= reach && best.as_ref().is_none_or(|b| over < b.1) {
                 for side in sides {
                     if let Some(way) = attempt(on, side[0] * over, side[1] * over)? {
                         found = Some((side, way));
@@ -1158,18 +1150,24 @@ impl<C: CancelSignal> Planner<'_, C> {
         if lead.radius_mm > 0. {
             let sweep = scrap * lead.sweep_rad();
             // In the direction of travel.
-            let (from, to) = if out { (base.top, near) } else { (near, base.top) };
+            let (from, to) = if out {
+                (base.top, near)
+            } else {
+                (near, base.top)
+            };
             if self.axis(&base) == [0., 0., 1.] {
                 let z = self.top + self.op.cut_height_mm;
-                arc.extend(lead_arcs(from, to, center, sweep, z, false).into_iter().map(
-                    |curve| Leg {
-                        curve,
-                        axis: AxisLaw::Fixed,
-                        feed,
-                        part,
-                        upright: 1.,
-                    },
-                ));
+                arc.extend(
+                    lead_arcs(from, to, center, sweep, z, false)
+                        .into_iter()
+                        .map(|curve| Leg {
+                            curve,
+                            axis: AxisLaw::Fixed,
+                            feed,
+                            part,
+                            upright: 1.,
+                        }),
+                );
             } else {
                 let most = (2. * self.margin / lead.radius_mm).sqrt().min(FRAC_PI_4);
                 let count = (sweep.abs() / most).ceil().max(1.) as usize;
@@ -1302,8 +1300,16 @@ impl<C: CancelSignal> Planner<'_, C> {
         let across = 2. * self.half / axis[2].min(self.axis(&ends[1].stand)[2]);
         for face in 0..2 {
             let side = |s: &Stand| if face == 0 { s.top } else { s.bottom };
-            let (first, last) = (Self::shaped(ends[0], given[0], false), Self::shaped(ends[1], given[1], true));
-            let into = leads::lead_in(side(&ends[0].stand), ends[0].tangent, ends[0].normal, &first);
+            let (first, last) = (
+                Self::shaped(ends[0], given[0], false),
+                Self::shaped(ends[1], given[1], true),
+            );
+            let into = leads::lead_in(
+                side(&ends[0].stand),
+                ends[0].tangent,
+                ends[0].normal,
+                &first,
+            );
             let out = leads::lead_out(side(&ends[1].stand), ends[1].tangent, ends[1].normal, &last);
             let from = side(&ends[1].stand);
             let mut pieces = vec![];
@@ -1395,9 +1401,8 @@ impl<C: CancelSignal> Planner<'_, C> {
                 normal: edge.normal(q),
                 leave,
             };
-            let through = |j: &Joint| -> Option<(Stand, P2)> {
-                j.through.as_ref().and_then(|t| t.corner)
-            };
+            let through =
+                |j: &Joint| -> Option<(Stand, P2)> { j.through.as_ref().and_then(|t| t.corner) };
             let q0 = match (m, begin) {
                 (0, Some(q)) => {
                     ends[0] = Some(end(self.stand(edge, &pass, q), q, None));
@@ -1511,7 +1516,8 @@ impl<C: CancelSignal> Planner<'_, C> {
             // more than both lean over the sheet and the standoff: a loop a
             // few times that and the kerf has all the room it can use.
             let lean = a.plane.slope.abs() + b.plane.slope.abs();
-            let reach = 4. * (lean * (self.thickness + self.op.cut_height_mm) + 2. * (a.half + b.half));
+            let reach =
+                4. * (lean * (self.thickness + self.op.cut_height_mm) + 2. * (a.half + b.half));
             reach_of = f64::max(reach_of, reach);
             let Some([end, start]) = self.sides(lp, p, k, joint) else {
                 continue;
@@ -1640,8 +1646,13 @@ impl<C: CancelSignal> Planner<'_, C> {
             if let Some(why) = self.fault(leg, what)? {
                 return Err(format!("{}: {why}", lp.name()));
             }
-            self.torch_clear(self.op.cut_height_mm, leg.upright, "while cutting", "cut_height_mm")
-                .map_err(|e| format!("{}: {e}", lp.name()))?;
+            self.torch_clear(
+                self.op.cut_height_mm,
+                leg.upright,
+                "while cutting",
+                "cut_height_mm",
+            )
+            .map_err(|e| format!("{}: {e}", lp.name()))?;
         }
         if !chain.open {
             self.torch_clear(
@@ -2198,7 +2209,8 @@ impl BevelCutPlan {
         let half = kerf / 2.;
         let spare = error + margin;
         let mut loops: Vec<Loop> = vec![];
-        let mut walls: Vec<Vec<shape::Wall>> = definition.components.iter().map(|_| vec![]).collect();
+        let mut walls: Vec<Vec<shape::Wall>> =
+            definition.components.iter().map(|_| vec![]).collect();
         let mut faces: Vec<FaceReport> = vec![];
         for ((part, hole, mut edges), bevels) in drawn.into_iter().zip(chosen) {
             let mut passes = vec![];
@@ -2288,34 +2300,32 @@ impl BevelCutPlan {
             );
             loops.push(lp);
         }
-        let mut planner = Planner {
-            parts: Parts { walls },
-            kerfs: Kerfs::default(),
-            top,
-            bottom,
-            thickness,
-            half,
-            spare,
-            margin,
-            needed: half + error + margin / 2.,
-            pierce_clearance: op.pierce_clearance_mm.unwrap_or(kerf),
-            torch: std::iter::once([0., cutter.shank_diameter_mm / 2.])
-                .chain(assembly.holders.iter().flat_map(|h| {
-                    [
-                        [h.z_min_mm, h.radius_min_mm],
-                        [h.z_max_mm, h.radius_max_mm],
-                    ]
-                }))
-                .collect(),
-            sheet: [
-                [spec.min_mm[0], spec.min_mm[1]],
-                [spec.max_mm[0], spec.max_mm[1]],
-            ],
-            corners: vec![],
-            diagnostics: vec![],
-            op: &op,
-            cancel,
-        };
+        let mut planner =
+            Planner {
+                parts: Parts { walls },
+                kerfs: Kerfs::default(),
+                top,
+                bottom,
+                thickness,
+                half,
+                spare,
+                margin,
+                needed: half + error + margin / 2.,
+                pierce_clearance: op.pierce_clearance_mm.unwrap_or(kerf),
+                torch: std::iter::once([0., cutter.shank_diameter_mm / 2.])
+                    .chain(assembly.holders.iter().flat_map(|h| {
+                        [[h.z_min_mm, h.radius_min_mm], [h.z_max_mm, h.radius_max_mm]]
+                    }))
+                    .collect(),
+                sheet: [
+                    [spec.min_mm[0], spec.min_mm[1]],
+                    [spec.max_mm[0], spec.max_mm[1]],
+                ],
+                corners: vec![],
+                diagnostics: vec![],
+                op: &op,
+                cancel,
+            };
         let order = cut_order(&definition, &loops, options, [initial[0], initial[1]])?;
         let z_travel = top + op.travel_height_mm;
         let mut program = Program {
@@ -2348,7 +2358,8 @@ impl BevelCutPlan {
                         return Err(format!(
                             "{}: while the head turns above the sheet, tilted up to {:.1} degrees, the low side of the torch is {gap:.3} mm above it, less than torch_clearance_mm {}: raise travel_height_mm by at least {:.3} mm",
                             lp.name(),
-                            metallic::acos(axis[2].min(program.axis[2]).clamp(-1., 1.)).to_degrees(),
+                            metallic::acos(axis[2].min(program.axis[2]).clamp(-1., 1.))
+                                .to_degrees(),
                             op.torch_clearance_mm,
                             op.torch_clearance_mm - gap
                         ));
@@ -2398,8 +2409,8 @@ impl BevelCutPlan {
                     }
                     let mut controlled = false;
                     for leg in &chain.legs {
-                        torch_gap = torch_gap
-                            .min(planner.gap(op.cut_height_mm * leg.upright, leg.upright));
+                        torch_gap =
+                            torch_gap.min(planner.gap(op.cut_height_mm * leg.upright, leg.upright));
                         upright = upright.min(leg.upright);
                         let wanted = leg.part == Part::Edge
                             && match op.height_control {
@@ -2429,7 +2440,11 @@ impl BevelCutPlan {
                     program.event(Event::Beam { power_percent: 0. });
                     if let Some(last) = chain.legs.last() {
                         let end = planner.pose(last)?.pose(1.)?;
-                        program.axis = if last.axis.is_fixed() { straight } else { end.axis };
+                        program.axis = if last.axis.is_fixed() {
+                            straight
+                        } else {
+                            end.axis
+                        };
                     }
                 }
             }
@@ -2469,7 +2484,9 @@ impl BevelCutPlan {
             }
         }
         if !dwell_seconds.is_finite() {
-            return Err("total dwell time exceeds the finite seconds range; check pierce_delay_s".into());
+            return Err(
+                "total dwell time exceeds the finite seconds range; check pierce_delay_s".into(),
+            );
         }
         let Planner {
             corners,
@@ -2486,7 +2503,10 @@ impl BevelCutPlan {
             passes,
             pierces,
             open_starts,
-            order: order.iter().map(|&l| (loops[l].part, loops[l].hole)).collect(),
+            order: order
+                .iter()
+                .map(|&l| (loops[l].part, loops[l].hole))
+                .collect(),
             faces,
             max_angle_deg: metallic::acos(upright.clamp(-1., 1.)).to_degrees(),
             max_beam_through_mm: thickness / upright,
@@ -2804,12 +2824,12 @@ fn within_limits(
             if room >= spread + stray {
                 continue;
             }
-            let run = metallic::hypot(corners[2][0] - corners[0][0], corners[2][1] - corners[0][1])
-                .max(metallic::hypot(
-                    corners[3][0] - corners[1][0],
-                    corners[3][1] - corners[1][1],
-                ));
-            let lean = metallic::hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]);
+            let run =
+                metallic::hypot(corners[2][0] - corners[0][0], corners[2][1] - corners[0][1]).max(
+                    metallic::hypot(corners[3][0] - corners[1][0], corners[3][1] - corners[1][1]),
+                );
+            let lean =
+                metallic::hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]);
             if room < -(spread + stray) || spread + stray <= 0.005 {
                 return Err(refuse(*kind));
             }
