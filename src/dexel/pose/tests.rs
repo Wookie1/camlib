@@ -366,7 +366,10 @@ fn bodies_hold_the_profile_from_both_sides() {
             let slope = ((r - next) / step).abs();
             if slope < 5. {
                 let most = 1.2 * error * (1. + slope * slope).sqrt() + 1e-9;
-                assert!(outside - inside <= 2. * most, "{name} at {h}: {inside} {outside}");
+                assert!(
+                    outside - inside <= 2. * most,
+                    "{name} at {h}: {inside} {outside}"
+                );
             }
         }
     }
@@ -476,10 +479,7 @@ fn the_general_kernel_agrees_with_the_signed_axes() {
                     for (i, (p, q)) in cut[0].rays(a).iter().zip(cut[1].rays(a)).enumerate() {
                         for (p, q) in [(p, q), (q, p)] {
                             assert!(
-                                super::super::contains(
-                                    q.possible.as_slice(),
-                                    p.certain.as_slice()
-                                ),
+                                super::super::contains(q.possible.as_slice(), p.certain.as_slice()),
                                 "{name} {z:?} grid {a} ray {i}: {p:?} {q:?}"
                             );
                         }
@@ -553,7 +553,10 @@ fn a_shadow_covers_the_body_it_is_of() {
                 );
                 assert!(shadow.depth[0] <= p[a] && p[a] <= shadow.depth[1]);
                 let row = shadow.row([p[axes[2]] - 0.05, p[axes[2]] + 0.02]).unwrap();
-                assert!(row[0] <= p[axes[1]] && p[axes[1]] <= row[1], "{p:?} {row:?}");
+                assert!(
+                    row[0] <= p[axes[1]] && p[axes[1]] <= row[1],
+                    "{p:?} {row:?}"
+                );
             }
         }
     }

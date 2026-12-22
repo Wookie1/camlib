@@ -77,10 +77,7 @@ fn add(list: &mut Vec<[f64; 2]>, mut s: [f64; 2]) {
     if s[0] >= s[1] {
         return;
     }
-    let from = list
-        .iter()
-        .position(|p| p[1] >= s[0])
-        .unwrap_or(list.len());
+    let from = list.iter().position(|p| p[1] >= s[0]).unwrap_or(list.len());
     let mut to = from;
     while to < list.len() && list[to][0] <= s[1] {
         s = [s[0].min(list[to][0]), s[1].max(list[to][1])];
@@ -334,8 +331,7 @@ impl Slide {
                 let height = l.alpha + beta * x - gamma * s;
                 if height >= h[0] - slack && height <= h[1] + slack {
                     let reach = radius + m * height.clamp(h[0], h[1]) + slack;
-                    let p: Vec3 =
-                        std::array::from_fn(|i| l.p[i] + x * self.e[i] - s * self.d[i]);
+                    let p: Vec3 = std::array::from_fn(|i| l.p[i] + x * self.e[i] - s * self.d[i]);
                     if reach >= 0. && dot(p, p) <= reach * reach {
                         out = [out[0].min(x), out[1].max(x)];
                     }
@@ -727,7 +723,12 @@ impl Cell {
     }
     fn corners(&self) -> [[f64; 2]; 4] {
         let ([x, y], [p, q]) = (self.center, self.half);
-        [[x - p, y - q], [x + p, y - q], [x + p, y + q], [x - p, y + q]]
+        [
+            [x - p, y - q],
+            [x + p, y - q],
+            [x + p, y + q],
+            [x - p, y + q],
+        ]
     }
 }
 
@@ -930,7 +931,10 @@ enum Stretch {
         radius: f64,
         turn: [f64; 2],
     },
-    Straight { from: [f64; 2], to: [f64; 2] },
+    Straight {
+        from: [f64; 2],
+        to: [f64; 2],
+    },
 }
 impl Stretch {
     fn arc(center: [f64; 2], radius: f64, normal_h: [f64; 2]) -> Option<Self> {
@@ -948,9 +952,7 @@ impl Stretch {
     fn turn(&self) -> [f64; 2] {
         match *self {
             Self::Arc { turn, .. } => turn,
-            Self::Straight { from, to } => {
-                [metallic::atan2(from[0] - to[0], to[1] - from[1]); 2]
-            }
+            Self::Straight { from, to } => [metallic::atan2(from[0] - to[0], to[1] - from[1]); 2],
         }
     }
     fn heights(&self) -> [f64; 2] {
@@ -1863,7 +1865,15 @@ impl DexelStock {
             };
             return self.preview_sweep_axis(tool, &placed, fraction, axis, options, cancel);
         }
-        self.sweep_pose(tool, motion, setup.as_ref(), pose, fraction, options, cancel)
+        self.sweep_pose(
+            tool,
+            motion,
+            setup.as_ref(),
+            pose,
+            fraction,
+            options,
+            cancel,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2013,9 +2023,8 @@ impl DexelStock {
                     let body = &bodies[s.body];
                     kernel.cut(body, s.root, 1, body.heights, cell, before, &mut found)?;
                 }
-                let touched = |list: &[[f64; 2]], cut: &[[f64; 2]]| {
-                    cut.iter().any(|s| meets(list, *s))
-                };
+                let touched =
+                    |list: &[[f64; 2]], cut: &[[f64; 2]]| cut.iter().any(|s| meets(list, *s));
                 if !touched(before.possible.as_slice(), &found.inner)
                     && !touched(before.certain.as_slice(), &found.outer)
                 {

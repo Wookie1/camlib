@@ -137,10 +137,7 @@ pub(super) fn placed_curve(curve: &Curve, frame: &WorkFrame) -> Option<Curve> {
             sweep_rad * axes[w][k].signum(),
         ))
     };
-    let (start, end) = (
-        frame.to_design(curve.start()),
-        frame.to_design(curve.end()),
-    );
+    let (start, end) = (frame.to_design(curve.start()), frame.to_design(curve.end()));
     Some(match *curve {
         Curve::Line { .. } => Curve::Line { start, end },
         Curve::Arc {

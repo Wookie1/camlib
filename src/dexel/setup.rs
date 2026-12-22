@@ -188,16 +188,8 @@ impl DexelStock {
         let Some(passes) = held.or(fresh.as_deref()) else {
             return;
         };
-        let delta = passes.derived_delta(
-            tool,
-            local,
-            1.,
-            vec![],
-            true,
-            true,
-            0,
-            options.tolerance_mm,
-        );
+        let delta =
+            passes.derived_delta(tool, local, 1., vec![], true, true, 0, options.tolerance_mm);
         proven.frame = Some(frame.clone());
         proven.passes = Some((fresh, delta));
     }

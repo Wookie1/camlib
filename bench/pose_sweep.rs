@@ -102,7 +102,10 @@ fn main() {
             let k = if r % 2 == 0 { k } else { across - k };
             let x = k as f64 * 0.5 - 2.;
             let (s, _) = metallic::sincos(x / 12.);
-            ([x, -3. + 0.05 * r as f64, 2.], unit([0.1 * s, 0.25 * s, 1.]))
+            (
+                [x, -3. + 0.05 * r as f64, 2.],
+                unit([0.1 * s, 0.25 * s, 1.]),
+            )
         })
         .collect();
     for (name, tool, frame, path, turns) in [
