@@ -2128,7 +2128,8 @@ class RotaryPostEngine(PostEngine):
         m = self.machine
         if m.traverse_feed_mm_min is not None:
             return m.traverse_feed_mm_min
-        return min(m.rapid_mm_min, m.max_feed_mm_min)
+        feed = min(m.rapid_mm_min, m.max_feed_mm_min)
+        return self._at_most(self.post.feed_word, feed, m.max_feed_mm_min)
 
     def _words_for(self, tip, q=None, rotary=None):
         """The program's X Y Z for a tip position (setup coordinates) at rotary angles (the present ones); ``q``, the
@@ -2154,15 +2155,16 @@ class RotaryPostEngine(PostEngine):
             goal = target if k == steps else tuple(post.grid_angle(v) for v in _mix(start, target, k / steps))
             part, _ = self.kin.pose(q, goal, gauge)
             tip = d.to_setup(part)
-            seconds = max(60 * abs(a - b) / j.max_rate_deg_min for j, a, b in zip(self.kin.joints, goal, d.rot))
+            least = max(60 * abs(a - b) / j.max_rate_deg_min for j, a, b in zip(self.kin.joints, goal, d.rot))
             run, _ = _linear_bound(self.kin, self.kin.pose(d.q, d.rot, gauge)[0], d.rot, part, goal, gauge)
-            seconds = max(seconds, 60 * run / self._clear_feed())
+            seconds = max(least, 60 * run / self._clear_feed())
             words = self._words_for(tip, rotary=goal)
             rotary = [
                 post.rotary_word(j.word, a, b) for j, a, b in zip(self.kin.joints, goal, d.rot) if abs(a - b) > _SAME
             ]
             self._next_angles = goal
-            lines = self._timed_lines(row, words, rotary, seconds, tip)
+            room = seconds / least if least > 0 else math.inf
+            lines = self._timed_lines(row, words, rotary, seconds, tip, room=room)
             self._own(row, lines, rotary=goal)
             if math.dist(d.tip, tip) > self.machine.tolerance_mm:
                 raise ValueError('the turn in the tool centre point mode does not keep the tool where it stands')
@@ -2187,11 +2189,33 @@ class RotaryPostEngine(PostEngine):
 
     # Straight blocks with a time.
 
-    def _timed_lines(self, row, words, rotary, seconds, tip, speed=None):
+    # Whether the F of the last timed block was taken down a step, for
+    # `_check_time`.
+    _stepped_down = False
+
+    def _at_most(self, write, asked, highest):
+        """What to ask ``write`` for, a post's word for a feed per minute, to say ``asked``: the word is the nearest
+        step, and where that is over ``highest`` it is to be the next step down, as inverse time is rounded."""
+        inch = self.machine.output_units == 'inch' and write != self.post.angular_feed_word
+        unit = 25.4 if inch else 1.0
+        value = float(write(asked)[len(self.machine.dialect.feed_word) :]) * unit
+        if value <= highest * (1 + 1e-10):
+            return asked
+        return value - sum(self.post.feed_rounding('per_minute')) * unit
+
+    def _timed_lines(self, row, words, rotary, seconds, tip, speed=None, room=math.inf):
         """A G1 block to ``tip`` that takes ``seconds``: by inverse time where the control has it, else by its feed rule
         from the way between the words as they are written, which is the way the control times. ``speed``: of a block
-        that turns no joint, whose F is that speed whatever the words round to."""
+        that turns no joint, whose F is that speed whatever the words round to. ``room``: how many times faster than
+        that the block may run before it breaks a limit of the machine."""
         post, rw, d = self.post, self.rw, self.decoder
+        self._stepped_down = False
+
+        def per_minute(write, asked):
+            kept = self._at_most(write, asked, asked * room)
+            self._stepped_down = kept != asked
+            return write(kept)
+
         letters = (0, 1, 2)
         turned = bool(rotary)
         if self.mode == 'cylindrical':
@@ -2202,11 +2226,11 @@ class RotaryPostEngine(PostEngine):
         if speed is not None:
             if post.feed_mode != 'per_minute':
                 self._own(row, post.block(post.on_feed_mode, 'per_minute'))
-            feed = post.feed_word(speed)
+            feed = per_minute(post.feed_word, speed)
         elif self._surface_feed():
             # F is the speed on the surface the words unwrap.
             turn = math.radians(sum(abs(a - b) for a, b in zip(self._next_angles, d.rot)))
-            feed = post.feed_word(60 * math.hypot(along, turn * post.cylinder['radius']) / seconds)
+            feed = per_minute(post.feed_word, 60 * math.hypot(along, turn * post.cylinder['radius']) / seconds)
         elif turned and rw.inverse_time is not None:
             if post.feed_mode != 'inverse':
                 self._own(row, post.block(post.on_feed_mode, 'inverse'))
@@ -2220,7 +2244,7 @@ class RotaryPostEngine(PostEngine):
                 self._own(row, post.block(post.on_feed_mode, 'per_minute'))
             if self.mode == 'tool_centre_point':
                 along = math.dist(self._written_tip(tip, planned, written), d.tip)
-            feed = self._per_minute_word(along, rotary, seconds, d)
+            feed = per_minute(*self._per_minute(along, rotary, seconds, d))
         return post.block(post.on_straight, False, letters, list(words), tuple(rotary), feed)
 
     def _written(self, letters, values):
@@ -2260,11 +2284,12 @@ class RotaryPostEngine(PostEngine):
                 )
         return axes
 
-    def _per_minute_word(self, length, rotary, seconds, d):
+    def _per_minute(self, length, rotary, seconds, d):
+        """(the post's word for it, the feed per minute that gives a block ``seconds``)."""
         post, rw = self.post, self.rw
         tip_mode = self.mode == 'tool_centre_point'
         if not rotary:
-            return post.feed_word(60 * length / seconds)
+            return post.feed_word, 60 * length / seconds
         if tip_mode and not rw.tool_centre_per_minute or not tip_mode and rw.per_minute is None:
             raise ValueError(
                 'this control\'s feed per minute for a block that turns a rotary axis is not declared, nor its inverse '
@@ -2272,12 +2297,12 @@ class RotaryPostEngine(PostEngine):
             )
         turned = math.sqrt(sum((a - b) ** 2 for a, b in zip(self._next_angles, d.rot)))
         if rw.per_minute == 'root_sum' and not tip_mode:
-            return post.angular_feed_word(60 * math.hypot(length, turned) / seconds)
+            return post.angular_feed_word, 60 * math.hypot(length, turned) / seconds
         if length > _SAME:
-            return post.feed_word(60 * length / seconds)
+            return post.feed_word, 60 * length / seconds
         if rw.per_minute != 'linear_axes':
             raise ValueError('a block that only turns the tool needs inverse time (G93) on this control')
-        return post.angular_feed_word(60 * turned / seconds)
+        return post.angular_feed_word, 60 * turned / seconds
 
     # Events.
 
@@ -2470,6 +2495,7 @@ class RotaryPostEngine(PostEngine):
             mapped = self._mapped_curve(c)
             native_arc = not isinstance(c, Arc) or mapped is not None and self._writes(mapped)
             if native_arc and mapped is not None:
+                motion = self._within_limits(motion, c, None if isinstance(c, Arc) else mapped.end)
                 return self._through_hook(motion, replace(motion, curve=mapped), (0.0, 1.0))
         elif motion.kind in ('tap', 'thread', 'shift') or motion.kind.startswith('probe'):
             raise ValueError(
@@ -2554,6 +2580,8 @@ class RotaryPostEngine(PostEngine):
         rapid = source.feed_mm_min is None
         if rapid and not self._rapid_runs_straight():
             rapid, source = False, replace(source, feed_mm_min=self._clear_feed())
+        if not rapid:
+            source = self._within_limits(source, Line(_on_curve(source.curve, interval[0]), tuple(tip)), words)
         feed = None if rapid else post.feed_word(source.feed_mm_min)
         axes = [i for i in range(3) if abs(words[i] - d.position[i]) > _SAME] or [0, 1, 2]
         if self.mode == 'cylindrical':
@@ -2561,6 +2589,39 @@ class RotaryPostEngine(PostEngine):
         lines = post.block(post.on_straight, rapid, axes, [words[i] for i in axes], (), feed)
         read = d.read(lines, self._context(source.kind, source.feed_mm_min))
         self._accept(source, interval, lines, read)
+
+    def _within_limits(self, source, curve, words=None):
+        """``source``, whose tool axis is fixed, at the feed its block over ``curve`` is to be written at: its own, or
+        where that keeps the machine's highest path feed and axis speeds and the block's words would not, the most they
+        allow. The words change the direction of a line (``words``, its end) and round F. A limit the plan itself
+        breaks changes nothing: the program as read back is refused."""
+        m, d, post = self.machine, self.decoder, self.post
+        feed = source.feed_mm_min
+        if feed is None or source.kind in ('tap', 'thread') or getattr(post, '_feed_rev', None):
+            return source
+        highest = m.max_feed_mm_min if feed <= m.max_feed_mm_min * (1 + 1e-9) else math.inf
+        length = _curve_length(curve)
+        # An axis is no faster than the tip.
+        if m.max_axis_feed_mm_min is not None and min(m.max_axis_feed_mm_min) < 1.1 * feed and length > _SAME:
+            f, rot, gauge = self.program.frame, tuple(d.rot), d._gauge()
+            ends = [
+                self.kin.linear(_add(f.origin_mm, _combine(_axes(f), p)), rot, gauge) for p in (curve.start, curve.end)
+            ]
+            law = 'polar' if self.mode == 'polar' else 'joints'
+            # Each axis's part of the tip's speed: in a minute, over the way.
+            planned = DecodedBlock(
+                *ends, rot, rot, law, 60.0, False, gauge, curve.start, curve.end, replace(source, curve=curve)
+            )
+            asked = reached = [v / length for v in self._axis_speeds(planned)]
+            if words is not None:
+                moved = _sub(d.joints_at(self._written((0, 1, 2), words)), d.q)
+                way = math.hypot(*moved)
+                reached = [abs(v) / way for v in moved] if way > _SAME else asked
+            for limit, a, r in zip(m.max_axis_feed_mm_min, asked, reached):
+                if r > 0 and feed * a <= limit * (1 + 1e-6):
+                    highest = min(highest, limit / r)
+        kept = self._at_most(post.feed_word, min(feed, highest), highest)
+        return source if kept == feed else replace(source, feed_mm_min=kept)
 
     def _accept(self, source, interval, lines, read):
         """Compare what a fixed-axis block was read as with the plan, and record it."""
@@ -2715,6 +2776,7 @@ class RotaryPostEngine(PostEngine):
             center = self._on_face(c.center)
             offsets = (center[0] - d.position[0], center[1] - d.position[1])
             turn = 1 if c.sweep_rad * self._face_sense * self._setup_up() > 0 else -1
+        motion = self._within_limits(motion, c)
         lines = post.block(post.on_face, end, offsets, turn, post.feed_word(motion.feed_mm_min))
         read = d.read(lines, self._context(motion.kind, motion.feed_mm_min))
         self._accept(motion, interval, lines, read)
@@ -3003,7 +3065,7 @@ class RotaryPostEngine(PostEngine):
             # Less than a word can say: the next block starts from here, and
             # is held to the plan from where the program stands.
             return
-        seconds = self._seconds(out, turning)
+        seconds, least = self._seconds(out, turning)
         # A block that turns nothing, in the plan and in its words, is fed at
         # its speed, as every move of a fixed axis is; one that turns, by time.
         still = not turning and all(
@@ -3013,17 +3075,22 @@ class RotaryPostEngine(PostEngine):
         speed = 60 * run / out.seconds if still and run > _SAME else None
         start = (tuple(d.q), tuple(d.rot), d.tip)
         rapid = motion.kind == 'rapid' and motion.feed_mm_min is None and self._rapid_runs_straight()
+        room = seconds / least if least > 0 else math.inf
         if not rapid and self.mode in ('joints', 'cylindrical', 'tool_centre_point'):
-            least, way = self._least_seconds(out, words, (q, rot, tip))
+            linear, way = self._least_seconds(out, words, (q, rot, tip))
+            least = max(least, linear)
             if speed is None:
                 seconds = max(seconds, least)
+                room = seconds / least if least > 0 else room
             elif least > 0:
-                speed = min(speed, 60 * way / least)
+                highest = 60 * way / least
+                speed = min(speed, highest)
+                room = highest / speed
         row = _Row([])
         if rapid:
             lines = post.block(post.on_straight, True, (0, 1, 2), list(words), tuple(rotary), None)
         else:
-            lines = self._timed_lines(row, words, rotary, seconds, tip, speed)
+            lines = self._timed_lines(row, words, rotary, seconds, tip, speed, room)
         if row.lines:
             self._rows.append(row)
         read = d.read(lines, self._context(motion.kind, motion.feed_mm_min))
@@ -3060,14 +3127,15 @@ class RotaryPostEngine(PostEngine):
         self._rows.append(_Row(lines, motion=found, deviation=gap, seconds=decoded.seconds))
 
     def _seconds(self, out, turning):
-        """The time a block is written for: the plan's. A joint the plan turns at its greatest rate turns up to one
-        step of its word farther once both ends are rounded, and has the time for that."""
-        seconds = out.seconds
+        """(the time a block is written for, the least its joints' rates leave it): the plan's. A joint the plan turns
+        at its greatest rate turns up to one step of its word farther once both ends are rounded, and has the time for
+        that."""
+        least = 0.0
         for j, a, b in turning:
             need, step = (60 * v / j.max_rate_deg_min for v in (abs(a - b), 10.0**-self.rw.decimals))
             if need <= out.seconds + step * (1 + 1e-6):
-                seconds = max(seconds, need)
-        return seconds
+                least = max(least, need)
+        return max(out.seconds, least), least
 
     def _least_seconds(self, out, words, end):
         """(the least time the machine's highest path feed and axis speeds leave a block between its words as they are
@@ -3181,6 +3249,9 @@ class RotaryPostEngine(PostEngine):
         if speed is not None:
             seconds = 60 * run / speed
         below, above = self.post.feed_rounding(self.decoder.feed_mode)
+        if self._stepped_down:
+            # The nearest step was over a limit: F is the one under it.
+            below, above = below + above, 0.0
         asked = decoded.feed_word * decoded.seconds / seconds
         # The way was worked out from the words, and again from the joints.
         same = asked * (1e-9 + (_SAME_TIP_MM / run if run > _SAME else 0.0))

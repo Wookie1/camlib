@@ -1064,12 +1064,74 @@ class ToolCentrePoint(unittest.TestCase):
 
     def test_a_block_that_turns_nothing_keeps_an_axis_to_its_speed(self):
         # X at its 600 mm/min, over 0.1006 mm of X and 0.1004 of Y: 847.685 along the way. Written X0.101 Y0.1, X has
-        # more of the way, and would run at 602.38; the way is fed at 600 hypot(0.101, 0.1) / 0.101 = 844.338.
+        # more of the way, and would run at 602.38; the way is fed at 600 hypot(0.101, 0.1) / 0.101 = 844.33795, and
+        # F844.338 would be over it.
         way = math.hypot(0.1006, 0.1004)
         p = self.along_the_axis(600 * way / 0.1006, turn=0.0, end=(0.1006, 0.1004, 0.0))
         machine = lathe_or_mill(one_axis(), words(wrapped=(False,)), max_axis_feed_mm_min=(600, 700, 800))
         done = post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
-        self.assertIn('G1 X0.101 Y0.1 Z0 F844.338', done.lines)
+        self.assertIn('G1 X0.101 Y0.1 Z0 F844.337', done.lines)
+
+    def test_f_per_minute_is_a_step_lower_where_the_nearest_is_over_a_limit(self):
+        # Without G93 this control's F is the root of the millimetres and the degrees: 10 mm at the machine's highest
+        # feed of 1000 with 5 degrees is 1000 hypot(10, 5) / 10 = 1118.03399. F1118.034 would feed at 1000.00001.
+        machine = fanuc_machine(one_axis(), modes=('joints',), inverse_time_max=None, inverse_time_decimals=None)
+        root = replace(machine, max_feed_mm_min=1000)
+        # X at its 30 mm/min over 3 mm of X and 1 of Y, on words that say it exactly: 10 sqrt(10) = 31.62278 along the
+        # way. At F31.623 X would run at 30.0002.
+        slow = lathe_or_mill(one_axis(), words(wrapped=(False,)), max_axis_feed_mm_min=(30, 700, 800))
+        setup = RotarySetup(start_rotary_deg=(0,))
+        for machine, pair, p, block, near, lower, says in (
+            (
+                *(root, FANUC, self.along_the_axis(1000, end=(10.0, 0.0, 0.0)), 'G1 X10. Y0. Z0. A5. F'),
+                *('1118.034', '1118.032', "machine's maximum is 1000"),
+            ),
+            (
+                *(slow, {}, self.along_the_axis(10 * math.sqrt(10), turn=0.0, end=(3.0, 1.0, 0.0)), 'G1 X3 Y1 Z0 F'),
+                *('31.623', '31.621', 'moves machine X at .* it reaches 30'),
+            ),
+        ):
+            with self.subTest(block=block):
+                done = post_setups([(p, setup)], machine, **pair)
+                written = f'{block}{float(near) - 0.001:.3f}'
+                self.assertIn(written, done.lines)
+                # The step up is over the limit, and one more step down is no rounding.
+                post = pair.get('post', RotaryGCodePost)
+                for word, why in ((near, says), (lower, 'F word gives the block')):
+                    with self.assertRaisesRegex(ValueError, why):
+                        edited = changed(post, swap(written, block + word))
+                        post_setups([(p, setup)], machine, **{**pair, 'post': edited})
+
+    def test_a_fixed_axis_move_keeps_the_limits_its_plan_keeps(self):
+        # The same two lines of the blocks above, as moves of a tool that never turns.
+        way = math.hypot(0.1006, 0.1004)
+        for limit, end, feed, word in (
+            (600, (0.1006, 0.1004, 20), 600 * way / 0.1006, 'G1 X0.101 Y0.1 Z20 F844.337'),
+            (30, (3, 1, 20), 10 * math.sqrt(10), 'G1 X3 Y1 Z20 F31.622'),
+        ):
+            with self.subTest(limit=limit):
+                machine = lathe_or_mill(
+                    one_axis(), words(wrapped=(False,)), max_axis_feed_mm_min=(limit, limit + 100, limit + 200)
+                )
+
+                def posted(feed, machine=machine, end=end):
+                    moves = (move(1, (0, 0, 40), (0, 0, 20)), move(2, (0, 0, 20), end, feed, 'cut'))
+                    p = program('line', WorkFrame(), moves, start=(0, 0, 40))
+                    return post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+
+                self.assertIn(word, posted(feed).lines)
+                with self.assertRaisesRegex(ValueError, f'moves machine X at .* it reaches {limit}'):
+                    posted(1.01 * feed)
+
+    def test_the_highest_feed_in_inches(self):
+        # 5000 mm/min is 196.85039 in/min: F196.8504 is 5000.0002, over it.
+        machine = lathe_or_mill(
+            one_axis(), words(wrapped=(False,)), output_units='inch', decimals=4, max_feed_mm_min=5000
+        )
+        moves = (move(1, (0, 0, 50.8), (0, 0, 25.4)), move(2, (0, 0, 25.4), (25.4, 0, 25.4), 5000, 'cut'))
+        p = program('line', WorkFrame(), moves, start=(0, 0, 50.8))
+        done = post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+        self.assertEqual([numbers(line)['F'] for line in done.lines if line.startswith('G1 ')], [196.8503])
 
 
 # The time of a block of 0.0973 and 0.0964 mm at 900 mm/min.

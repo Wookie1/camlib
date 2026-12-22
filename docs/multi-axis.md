@@ -729,7 +729,8 @@ Rules that follow, each **Proven** from the quoted definition:
   under tool-centre-point kinematics) and stated for Haas; for Siemens it
   holds when the path group is the geometry axes (`FGROUP()` default).
   A block that turns no joint is written so, whatever its words round to,
-  and slower only where they would take an axis beyond its speed.
+  and slower only where they would take an axis beyond its speed. So is a
+  move whose tool axis is fixed.
   One that turns a joint is written for its planned time, as with inverse
   time: `F = l' / T`, `l'` the length between the *rounded* points, which
   is the one the control times.
@@ -750,7 +751,10 @@ where no joint turns. Under each rule above a block's time and its F are
 inversely proportional, so the F that would be exact is `F` times the one
 time over the other, and the written one may differ from it by its own
 rounding alone: half a step in feed per minute, a step down in inverse time
-(`RotaryPost.feed_rounding`); the speed it gives must also be within
+(`RotaryPost.feed_rounding`). Where the nearest step of a feed per minute
+would take the block over a feed, axis speed or joint rate that the plan
+keeps, the next lower step is written, and for that block alone up to one
+step down is allowed and nothing up. The speed it gives must also be within
 `feed_tolerance_mm_min`. The joint rates and accelerations of 4.3 are held to
 the declared limits.
 
