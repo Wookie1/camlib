@@ -29,6 +29,7 @@ modules! {
     curved_surfaces,
     deburr,
     dexel,
+    dexel_pose,
     dexel_stream,
     dynamics,
     engagement,

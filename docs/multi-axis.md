@@ -969,6 +969,31 @@ Budgets, cancellation, the changed-ray delta and the receiver's re-check
 are unchanged. The work is bounded by `max_cell_visits` as now; a move
 that exhausts it is refused, not approximated.
 
+As built (`src/dexel/pose.rs`), three things are done per ray rather than
+per move, each by the results above:
+
+- **Windows.** The heights a ray's own possible material can see of the
+  tool are read off the interval of a first, wider bound, and the window of
+  5.3 is cut down to them, centred on its own chord. No fixed windows, and
+  no cracks between them: the whole window is one convex body on one chord,
+  its curved parts frusta within `chord_error_mm`.
+- **Pieces.** A piece is halved for a ray only while its error is above
+  `axis_error_mm` and its halves can still move that ray's bounds by more.
+  The end faces' first-order term is so paid only by the rays that see
+  them, and a ball chain (5.5) is not needed: the window's own height is
+  already what sets the flank's error. The tip's ball keeps its capsule.
+- **The ray's width.** `r` on both sides is exact only where a surface is
+  seen edge on. The sweep `C` of a convex body on a chord is convex, so a
+  cross-section is inside `C` where its four corners are; and the largest
+  `x` of `C` over the cross-section, a concave function `f` of the place in
+  it, is at most `2 f(centre) − min f(corners)`, since
+  `f(δ) + f(−δ) ≤ 2 f(0)`. Both are exact for a plane. Where a corner
+  misses `C`, `r` stays. (**Proven**.)
+
+Lemma 2's two displacements hold point by point: a point `u` along the
+reference axis and `ρ` across it is off by at most `e + |u| sin δ` across
+the true axis and `e + ρ sin δ + |u| (1 − cos δ)` along it.
+
 ### 5.8 Holder, head, table and fixtures
 
 Two different questions, answered by two mechanisms that already exist
