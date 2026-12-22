@@ -942,7 +942,7 @@ fn bore_envelope(job: &TurningJob) -> Result<Option<Envelope>, String> {
 }
 
 /// The upper boundary of the stock's possible material as an envelope.
-pub(super) fn stock_envelope(stock: &TurnStock) -> Envelope {
+fn stock_envelope(stock: &TurnStock) -> Envelope {
     if stock.rings().is_empty() && stock.nose_rings().is_empty() {
         return bins_envelope(stock);
     }

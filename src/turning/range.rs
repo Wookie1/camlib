@@ -16,7 +16,7 @@
 //! path's point plus `Family::center`.
 use super::ops::{
     ControlledPoint, TurnDelta, TurnOperation, TurnReplay, TurningJob, hull, regroup_region,
-    stock_envelope, tool_geometry,
+    tool_geometry,
 };
 use super::profile::{Envelope, Seg};
 use super::stock::{TurnChange, TurnSide, TurnStock};
@@ -2361,21 +2361,26 @@ impl RangeReplay {
         }
     }
 
-    /// The most material the stock can have, on the tool's side: in a bore, by
-    /// the bins alone.
+    /// The most material the stock can have, on the tool's side: outside with
+    /// what is recorded inside a bin, in a bore by the bins alone.
     fn envelope(family: &Family, stock: &TurnStock) -> Envelope {
-        if !family.inner {
-            return stock_envelope(stock);
-        }
+        let steps: Vec<[f64; 3]> = if family.inner {
+            stock
+                .cells()
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| {
+                    let [a, b] = stock.bin(i);
+                    // Where nothing is left the hole has no wall.
+                    let gone = cell.outer.upper_mm <= cell.inner.lower_mm;
+                    [a, b, if gone { 1e6 } else { cell.inner.lower_mm }]
+                })
+                .collect()
+        } else {
+            stock.outer_top()
+        };
         let mut points: Vec<P2> = vec![];
-        for (i, cell) in stock.cells().iter().enumerate() {
-            let [a, b] = stock.bin(i);
-            // Where nothing is left the hole has no wall.
-            let r = if cell.outer.upper_mm <= cell.inner.lower_mm {
-                1e6
-            } else {
-                cell.inner.lower_mm
-            };
+        for [a, b, r] in steps {
             match points.len() {
                 n if n >= 2 && points[n - 1][1] == r => points[n - 1][0] = b,
                 _ => points.extend([[a, r], [b, r]]),
