@@ -1006,6 +1006,116 @@ impl IntentChecker {
         }
         Ok(Some(checks))
     }
+    /// The feed a written move is to run at on a machine without rotary
+    /// joints: its plan's, `feed`. Where the plan keeps every axis within its
+    /// limit and the rounded words, a line's direction or an arc's end and
+    /// centre, would take one over it at that feed, the most that does not.
+    fn kept_feed(&self, plan: &Motion, feed: f64, written: &Motion) -> Result<f64, String> {
+        let Some(limits) = self.settings.max_axis_feed_mm_min else {
+            return Ok(feed);
+        };
+        // The spindle sets the feed of a tapped or threaded move.
+        if self.settings.rotary.is_some()
+            || matches!(
+                plan.kind,
+                crate::motion::MoveKind::Tap | crate::motion::MoveKind::Thread
+            )
+        {
+            return Ok(feed);
+        }
+        let frame = &self.settings.work_to_machine;
+        let planned = plan
+            .curve
+            .prepare(self.source_tolerance)?
+            .nominal_axis_feed_limit(feed, frame, limits)?;
+        if planned
+            .iter()
+            .any(|(_, state)| *state != crate::motion::AxisFeedState::Within)
+        {
+            return Ok(feed);
+        }
+        let peaks = written
+            .curve
+            .prepare(self.settings.tolerance_mm)?
+            .nominal_axis_feed(feed, frame)?;
+        Ok(peaks
+            .iter()
+            .zip(limits)
+            .filter(|(peak, limit)| **peak > *limit)
+            .fold(feed, |kept, (peak, limit)| kept.min(feed * limit / peak)))
+    }
+    /// For a refused batch, the feed to write each move at whose rounded
+    /// words, and they alone, broke the machine's highest feed or an axis's:
+    /// the most its written curve allows, on a step of the F word
+    /// (`step_mm_min`) under the limit. None for every other event. The
+    /// caller writes the batch again, and it is checked as any other.
+    pub fn slower_feeds(
+        &self,
+        source: &[Event],
+        decoded: &[Vec<Event>],
+        step_mm_min: f64,
+    ) -> Result<Vec<Option<f64>>, String> {
+        use crate::motion::{AxisFeedState, MoveKind};
+        if source.len() > 64
+            || source.len() != decoded.len()
+            || !(step_mm_min.is_finite() && step_mm_min > 0.)
+        {
+            return Err("slower feeds need one decoded batch and the step of the F word".into());
+        }
+        let max = self.settings.capabilities.max_feed_mm_min;
+        let mut per_rev = self.decoded.feed_per_rev().is_some();
+        let mut out = Vec::with_capacity(source.len());
+        for (expected, actual) in source.iter().zip(decoded) {
+            if let Event::FeedPerRev { mm_rev } = expected {
+                per_rev = *mm_rev > 0.;
+            }
+            let written = actual.iter().find_map(|event| match event {
+                Event::Motion { motion } => Some(motion),
+                _ => None,
+            });
+            let (Event::Motion { motion: plan }, Some(written)) = (expected, written) else {
+                out.push(None);
+                continue;
+            };
+            let rapid = plan.kind.is_rapid();
+            let feed = plan.feed_mm_min.or_else(|| {
+                rapid
+                    .then_some(self.settings.traverse_feed_mm_min)
+                    .flatten()
+            });
+            let (Some(feed), Some(read)) = (feed, written.feed_mm_min) else {
+                out.push(None);
+                continue;
+            };
+            // The spindle sets the feed of these, not an F per minute.
+            if per_rev && !rapid
+                || matches!(plan.kind, MoveKind::Tap | MoveKind::Thread)
+                || feed > max
+            {
+                out.push(None);
+                continue;
+            }
+            let axis_over = match self.settings.max_axis_feed_mm_min {
+                Some(limits) if self.settings.rotary.is_none() => written
+                    .curve
+                    .prepare(self.settings.tolerance_mm)?
+                    .nominal_axis_feed_limit(read, &self.settings.work_to_machine, limits)?
+                    .iter()
+                    .any(|(_, state)| *state != AxisFeedState::Within),
+                _ => false,
+            };
+            if read <= max && !axis_over {
+                out.push(None);
+                continue;
+            }
+            // An axis exactly on its limit is refused as well (#518): a
+            // limit that is itself a step of F is one step too many.
+            let kept = self.kept_feed(plan, feed, written)?;
+            let steps = (kept * (1. - 1e-10) / step_mm_min).floor();
+            out.push((steps >= 1.).then_some(steps * step_mm_min));
+        }
+        Ok(out)
+    }
     /// Follow the planned beam: what power it is at, and whether a change on
     /// the move switches it on or off.
     fn beam_change(&mut self, expected: &Event) -> Result<(), String> {
@@ -1394,7 +1504,13 @@ impl IntentChecker {
                             false
                         }
                         (Some(_), Some(_)) if tip_still => false,
-                        (Some(x), Some(y)) => (x - y).abs() > self.settings.feed_tolerance_mm_min,
+                        // Or slower: at what the written curve allows its
+                        // axes, where that is less than the plan's feed.
+                        (Some(x), Some(y)) => {
+                            let tolerance = self.settings.feed_tolerance_mm_min;
+                            (x - y).abs() > tolerance
+                                && (self.kept_feed(a, x, b)? - y).abs() > tolerance
+                        }
                         (None, None) => false,
                         // A straight controller rapid (inside a canned
                         // cycle) where the post writes rapids as a feed.

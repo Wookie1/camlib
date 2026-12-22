@@ -4,6 +4,7 @@ from camlib.postprocessor import GCodeDialect
 
 from dataclasses import replace
 import math
+import re
 import unittest
 
 from camlib.motion import Arc, Helix, Line, Motion, WorkFrame
@@ -25,6 +26,35 @@ from test_post import fixture
 from test_simulation import tool, moves, simulation
 from test_stream_verification import checks, modified
 from test_posted_playback import config
+
+
+def short_arc(plane):
+    """A short arc at an axis's limit: (program, machine, its line as numbers, the line's code for the plane).
+
+    Radius 0.5 round (0.3, -0.4) from the start, (-0.3, 0.4) from its centre, to (-0.14136, 0.4796) from it. X's part
+    of the speed is the other way's distance over the radius, greatest at the end: 0.4796 / 0.5 = 0.9592, so at 959.9
+    mm/min of X the arc is fed at 1000.730. At two decimals the end is (0.16, 0.08), (-0.14, 0.48) from the centre (7,
+    24, 25): X's part is 0.96, and 1000.73 would run it at 960.7. Its limit is 960: just under 1000 along the arc."""
+    p, m = fixture()
+    other = 0.4796
+    along = -math.sqrt(0.25 - other**2)
+    turn = math.atan2(0.4, -0.3) - math.atan2(other, along)
+    if plane == 'xy':
+        curve = Arc((5, 0, 3), (5.3 + along, other - 0.4, 3), (5.3, -0.4, 3), -turn, 'xy')
+        line = dict(G=2, X=5.16, Y=0.08, I=0.3, J=-0.4)
+    else:
+        # G18 turns from Z to X: the same arc the other way round.
+        curve = Arc((5, 0, 3), (5.3 + along, 0, 2.6 + other), (5.3, 0, 2.6), turn, 'xz')
+        line = dict(G=3, X=5.16, Z=3.08, I=0.3, K=-0.4)
+    motion = Motion(1, 'pocket', 't1', curve, 959.9 / 0.9592)
+    machine = replace(
+        m, decimals=2, tolerance_mm=0.01, feed_tolerance_mm_min=0.1, max_axis_feed_mm_min=(960, 5000, 5000)
+    )
+    return replace(p, events=(*p.events[:3], motion)), machine, line
+
+
+def words_of(line):
+    return {w: float(v) for w, v in re.findall(r'([A-Z])(-?[0-9.]+)', line)}
 
 
 class AxisFeedTest(unittest.TestCase):
@@ -302,11 +332,13 @@ class AxisFeedTest(unittest.TestCase):
         ):
             boundary.consume((event,))
 
-    def test_decoded_coordinate_rounding_changes_axis_peak_and_is_rejected(self):
+    def test_a_line_whose_rounded_words_favour_an_axis_is_slowed_to_its_limit(self):
         p, s = fixture()
         event = Motion(1, 'rounding', 't1', Line(p.initial_position_mm, (6, 1.0004, 3)), 600)
         # Source X=600/sqrt(1+1.0004^2) ~424.179; emitted Y rounds to1,
         # making decoded X=600/sqrt(2) ~424.264 despite identical scalar F.
+        # The plan keeps the limit, so the line is written at the most its
+        # words allow, 424.22 sqrt(2) = 599.93768 (it was refused).
         machine = Machine(
             'rounded axis component',
             s.tools,
@@ -330,8 +362,15 @@ class AxisFeedTest(unittest.TestCase):
         )
         self.assertLess(600 / math.hypot(1, 1.0004), 424.22)
         self.assertGreater(600 / math.sqrt(2), 424.22)
+
+        class Planned(GCodePost):
+            """Writes the planned feed whatever it is asked for."""
+
+            def on_motion(self, motion):
+                super().on_motion(replace(motion, feed_mm_min=600))
+
         for decoder in (GCodeDecoder, NativeGCodeDecoder):
-            engine = PostEngine(machine, decoder=decoder)
+            engine = PostEngine(machine, Planned, decoder=decoder)
             engine.begin(p)
             engine.consume(p.events[:3])
             with self.assertRaisesRegex(
@@ -340,10 +379,42 @@ class AxisFeedTest(unittest.TestCase):
             ):
                 engine.consume((event,))
             self.assertEqual(engine.position_mm, p.initial_position_mm)
-            good = engine.consume((replace(event, feed_mm_min=599),))
-            scope = good.data['nominal_axis_feed']
-            self.assertEqual((scope['source_feed_curves_checked'], scope['decoded_feed_curves_checked']), (1, 1))
-            engine.finish()
+            for feed, written in ((600, 599.937), (599, 599)):
+                engine = PostEngine(machine, decoder=decoder)
+                engine.begin(p)
+                engine.consume(p.events[:3])
+                good = engine.consume((replace(event, feed_mm_min=feed),))
+                self.assertEqual([words_of(line['text'])['F'] for line in good.data['lines']], [written])
+                scope = good.data['nominal_axis_feed']
+                self.assertEqual((scope['source_feed_curves_checked'], scope['decoded_feed_curves_checked']), (1, 1))
+                engine.finish()
+
+    def test_a_short_arc_at_an_axis_limit_is_fed_as_its_words_allow(self):
+        for plane in ('xy', 'xz'):
+            p, machine, line = short_arc(plane)
+            for lowering in (None, LoweringOptions(native_arcs=True)):
+                for decoder in (GCodeDecoder, NativeGCodeDecoder):
+                    with self.subTest(plane=plane, lowering=lowering, decoder=decoder.__name__):
+                        text = ''.join(c.text for c in post_program(p, machine, lowering=lowering, decoder=decoder))
+                        arcs = [words_of(v) for v in text.splitlines() if v.startswith(('G2 ', 'G3 '))]
+                        self.assertEqual(arcs, [dict(line, F=999.99)])
+                        self.assertEqual('G18' in text.splitlines(), plane == 'xz')
+            # A plan over the limit is not slowed: it is refused as planned.
+            fast = replace(p, events=(*p.events[:3], replace(p.events[3], feed_mm_min=1002)))
+            with self.assertRaisesRegex(ValueError, r'pocket: a cutting move .* feeds X at 961\.118 mm/min'):
+                list(post_program(fast, machine))
+
+    def test_the_highest_feed_in_inches_is_written_a_step_lower(self):
+        # 5000 mm/min is 196.85039 in/min: F196.8504 is 5000.0002, which was refused as above the machine's maximum.
+        p, m = fixture()
+        machine = replace(
+            m, output_units='inch', decimals=4, tolerance_mm=0.01, feed_tolerance_mm_min=0.1, max_feed_mm_min=5000
+        )
+        for feed, written in ((5000, 196.8503), (2540, 100)):
+            with self.subTest(feed=feed):
+                program = replace(p, events=(*p.events[:3], replace(p.events[4], feed_mm_min=feed)))
+                lines = ''.join(c.text for c in post_program(program, machine)).splitlines()
+                self.assertEqual([words_of(v)['F'] for v in lines if v.startswith('G1 ')], [written])
 
     def test_unknown_rapid_and_explicit_traverse_feed_scope(self):
         p, s = fixture()

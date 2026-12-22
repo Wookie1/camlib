@@ -2495,7 +2495,7 @@ class RotaryPostEngine(PostEngine):
             mapped = self._mapped_curve(c)
             native_arc = not isinstance(c, Arc) or mapped is not None and self._writes(mapped)
             if native_arc and mapped is not None:
-                motion = self._within_limits(motion, c, None if isinstance(c, Arc) else mapped.end)
+                motion = self._within_limits(motion, c, mapped)
                 return self._through_hook(motion, replace(motion, curve=mapped), (0.0, 1.0))
         elif motion.kind in ('tap', 'thread', 'shift') or motion.kind.startswith('probe'):
             raise ValueError(
@@ -2581,7 +2581,8 @@ class RotaryPostEngine(PostEngine):
         if rapid and not self._rapid_runs_straight():
             rapid, source = False, replace(source, feed_mm_min=self._clear_feed())
         if not rapid:
-            source = self._within_limits(source, Line(_on_curve(source.curve, interval[0]), tuple(tip)), words)
+            planned = Line(_on_curve(source.curve, interval[0]), tuple(tip))
+            source = self._within_limits(source, planned, Line(d.position, words))
         feed = None if rapid else post.feed_word(source.feed_mm_min)
         axes = [i for i in range(3) if abs(words[i] - d.position[i]) > _SAME] or [0, 1, 2]
         if self.mode == 'cylindrical':
@@ -2590,11 +2591,12 @@ class RotaryPostEngine(PostEngine):
         read = d.read(lines, self._context(source.kind, source.feed_mm_min))
         self._accept(source, interval, lines, read)
 
-    def _within_limits(self, source, curve, words=None):
+    def _within_limits(self, source, curve, mapped=None):
         """``source``, whose tool axis is fixed, at the feed its block over ``curve`` is to be written at: its own, or
         where that keeps the machine's highest path feed and axis speeds and the block's words would not, the most they
-        allow. The words change the direction of a line (``words``, its end) and round F. A limit the plan itself
-        breaks changes nothing: the program as read back is refused."""
+        allow. The words round F, and with ``mapped`` (the curve in the program's coordinates) the direction of a line
+        and the end and centre of an arc. A limit the plan itself breaks changes nothing: the program as read back is
+        refused."""
         m, d, post = self.machine, self.decoder, self.post
         feed = source.feed_mm_min
         if feed is None or source.kind in ('tap', 'thread') or getattr(post, '_feed_rev', None):
@@ -2613,8 +2615,12 @@ class RotaryPostEngine(PostEngine):
                 *ends, rot, rot, law, 60.0, False, gauge, curve.start, curve.end, replace(source, curve=curve)
             )
             asked = reached = [v / length for v in self._axis_speeds(planned)]
-            if words is not None:
-                moved = _sub(d.joints_at(self._written((0, 1, 2), words)), d.q)
+            if isinstance(mapped, Arc):
+                written = self._written_arc(mapped)
+                speeds = self._axis_speeds(replace(planned, motion=replace(source, curve=written)))
+                reached = [v / _curve_length(written) for v in speeds]
+            elif mapped is not None:
+                moved = _sub(d.joints_at(self._written((0, 1, 2), mapped.end)), d.q)
                 way = math.hypot(*moved)
                 reached = [abs(v) / way for v in moved] if way > _SAME else asked
             for limit, a, r in zip(m.max_axis_feed_mm_min, asked, reached):
@@ -2622,6 +2628,37 @@ class RotaryPostEngine(PostEngine):
                     highest = min(highest, limit / r)
         kept = self._at_most(post.feed_word, min(feed, highest), highest)
         return source if kept == feed else replace(source, feed_mm_min=kept)
+
+    def _written_arc(self, mapped):
+        """The arc, in the setup's coordinates, that the words for ``mapped`` make: its end and its centre are rounded,
+        and it is swept from where the program stands."""
+        d, post, dialect = self.decoder, self.post, self.machine.dialect
+        u, v, k = {'xy': (0, 1, 2), 'xz': (2, 0, 1), 'yz': (1, 2, 0)}[mapped.plane]
+        post.position_mm = here = d.position
+        end, offsets = post.circular_values(mapped)
+        way = [b - a for a, b in zip(here, self._written((0, 1, 2), end))]
+        if not isinstance(mapped, Helix):
+            way[k] = 0.0
+        unit = 25.4 if self.machine.output_units == 'inch' else 1
+        centre = [0.0, 0.0, 0.0]
+        for i in (u, v):
+            name = dialect.centers[i]
+            centre[i] = float(post.words([name], [offsets[i]])[0][len(name) :]) * unit
+        x, y = -centre[u], -centre[v]
+        ex, ey = way[u] + x, way[v] + y
+        turn = math.atan2(x * ey - y * ex, x * ex + y * ey)
+        sweep = turn % math.tau if mapped.sweep_rad > 0 else -(-turn % math.tau)
+        sweep = sweep or math.copysign(math.tau, mapped.sweep_rad)
+        directions = d._word_directions()
+        normal = directions[k]
+        axis = max(range(3), key=lambda i: abs(normal[i]))
+        return type(mapped)(
+            d.tip,
+            _add(d.tip, _combine(directions, way)),
+            _add(d.tip, _combine(directions, centre)),
+            sweep if normal[axis] > 0 else -sweep,
+            _PLANE_OF_NORMAL[axis],
+        )
 
     def _accept(self, source, interval, lines, read):
         """Compare what a fixed-axis block was read as with the plan, and record it."""
