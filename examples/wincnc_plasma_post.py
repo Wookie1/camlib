@@ -504,8 +504,7 @@ class WinCNCPlasmaPost(GCodePost):
         ):
             raise ValueError(
                 'WinCNC plasma: this control offsets every cut by its material kerf (control_kerf="material"): '
-                'only ThermalCut(compensation="control") loops can be cut on it, without crop, skeleton, chain '
-                'or micro_joints'
+                'plan its cuts with ThermalCut(compensation="control"), without chain or micro_joints'
             )
         super().on_motion(motion)
         self._edge_position = tuple(c.end)

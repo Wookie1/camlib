@@ -4111,6 +4111,17 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   `avoid_cut_parts` the travel to it goes round the pieces already cut. The
   report gives `crop_length_mm`; `Nest.remnant(..., crop=...)` then returns
   the offcut as a piece of its own ([nesting](nesting.md)).
+- **Crop and skeleton cuts with `compensation="control"`** (#718): the
+  controller offsets these cuts as it does a loop, so each is planned and
+  written as one compensated stretch. Its offset turns on over the first of
+  the line (the lead-in's `length_mm`) and off over the last of it (the
+  lead-out's `length_mm`); between them the kerf runs on the line asked for.
+  The pierce, and the end, are half a kerf beside the line, on the side away
+  from the controller's offset (the right of travel, the left with
+  `reverse=True`), and the kerf's path from and to them is what is proven
+  clear of every part. A line too short to turn the offset on and off is
+  refused with the length it needs; the skeleton cut-up leaves such a
+  stretch uncut and keeps half a kerf more from the parts.
 
 Every lead and kerf path is proven not to touch any part, and every pierce
 crater to stay clear of them, before any motion is produced. The simulated
