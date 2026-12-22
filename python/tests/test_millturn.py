@@ -518,8 +518,11 @@ class MillTurnTest(unittest.TestCase):
 
     def test_the_job_is_plain_json(self):
         data = job(*turned(), shaft_flat()).to_dict()
-        self.assertEqual(json.loads(json.dumps(data)), data)
-        self.assertEqual([o["kind"] for o in data["operations"]], ["turn", "turn", "turn", "centreline"])
+        read = json.loads(json.dumps(data, allow_nan=False))
+        self.assertEqual([o["kind"] for o in read["operations"]], ["turn", "turn", "turn", "centreline"])
+        self.assertEqual(read["turning"]["operations"], [])
+        with self.assertRaisesRegex(ValueError, "a mill-turn operation is"):
+            job("cross-hole").to_dict()
 
 
 if __name__ == "__main__":

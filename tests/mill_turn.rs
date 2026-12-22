@@ -29,7 +29,7 @@ fn never() -> bool {
 /// A small generator with a fixed seed (Numerical Recipes' LCG constants).
 struct Lcg(u32);
 impl Lcg {
-    fn next(&mut self) -> f64 {
+    fn share(&mut self) -> f64 {
         self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         f64::from(self.0 >> 8) / f64::from(1u32 << 24)
     }
@@ -72,17 +72,17 @@ fn converted_stock_encloses_random_turned_bodies() {
         spec.bore_radius_mm = if case % 2 == 0 { 0. } else { 1. };
         let mut z = -10.;
         while z < 2. {
-            let end = f64::min(2., z + 1.3 + 2. * random.next());
+            let end = f64::min(2., z + 1.3 + 2. * random.share());
             let end = if 2. - end < 0.2 { 2. } else { end };
-            let outer = 4. + 3.5 * random.next();
-            let inner = spec.bore_radius_mm + 2. * random.next();
+            let outer = 4. + 3.5 * random.share();
+            let inner = spec.bore_radius_mm + 2. * random.share();
             spec.sections.push(TurnStockSection {
                 z_mm: [z, end],
-                outer_mm: [outer, outer + 0.4 * random.next()],
+                outer_mm: [outer, outer + 0.4 * random.share()],
                 inner_mm: if case % 3 == 0 {
                     [spec.bore_radius_mm; 2]
                 } else {
-                    [inner, inner + 0.4 * random.next()]
+                    [inner, inner + 0.4 * random.share()]
                 },
             });
             z = end;
@@ -108,10 +108,10 @@ fn converted_stock_encloses_random_turned_bodies() {
                 for _ in 0..4 {
                     let cross = [(u, iu), (v, iv)].map(|(w, i)| {
                         let (a, b) = (dexel.cell_bound(w, i), dexel.cell_bound(w, i + 1));
-                        a + (b - a) * random.next()
+                        a + (b - a) * random.share()
                     });
                     let (a, b) = (dexel.spec().min_mm[axis], dexel.spec().max_mm[axis]);
-                    let along = a + (b - a) * random.next();
+                    let along = a + (b - a) * random.share();
                     let p = point_of(axis, along, cross);
                     let Some((outer, inner)) = radius_bounds(p[2]) else {
                         continue;
