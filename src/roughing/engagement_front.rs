@@ -3934,13 +3934,14 @@ impl EngagementFrontPlan {
         };
         // Material beyond the window is unseen: its border ring is closed.
         let ring = ((r + c) / c).ceil() as usize + 1;
-        let passable = |i: usize, j: usize| {
+        let open = |i: usize, j: usize| {
             let border = (i < ring && i0 > 0)
                 || (j < ring && j0 > 0)
                 || (i + ring >= w.nx && i1 + 1 < g.nx)
                 || (j + ring >= w.ny && j1 + 1 < g.ny);
-            !border && layer.allowed[g.idx(i0 + i, j0 + j)] && clear(&tight, i, j)
+            !border && layer.allowed[g.idx(i0 + i, j0 + j)]
         };
+        let passable = |i: usize, j: usize| open(i, j) && clear(&tight, i, j);
         #[cfg(test)]
         {
             let mat: Vec<bool> = (0..w.nx * w.ny)
@@ -3958,10 +3959,13 @@ impl EngagementFrontPlan {
         if !passable(ib - i0, jb - j0) {
             return Ok(None);
         }
-        // Dijkstra on the window (the start may still touch the front).
+        // Dijkstra on the window. The start may still touch the front, so
+        // the way may begin closer to the material; never closer to a wall:
+        // a way over centres the cutter may not take is the shortest round an
+        // inside corner of the part, and was then dropped for it below.
         let limit = max_len / c;
         let enter = |i: usize, j: usize, d: f64| {
-            passable(i, j) || (d < 2. * self.width / c && clear(&loose, i, j))
+            passable(i, j) || (d < 2. * self.width / c && open(i, j) && clear(&loose, i, j))
         };
         // First in a corridor around the straight way: the cells from which
         // start and goal are together within `corridor` (in 1/1024 of a
@@ -10661,6 +10665,40 @@ mod tests {
                 })
                 .count();
             assert!(shown > 0, "nothing sets the leg to {q:?} apart");
+        }
+    }
+
+    #[test]
+    fn a_link_that_starts_beside_a_wall_goes_round_its_corner() {
+        // Cleared stock on both sides of the L-pocket's inner corner (11, 11)
+        // and points beside the walls that meet there. The straight way from
+        // one to another passes the corner closer than the grid allows a
+        // centre (2.18 mm for this 4 mm cutter); the way round is under 5 mm.
+        let (plan, _) = strip_along_the_wall();
+        for (a, b) in [
+            ([11.1, 8.75], [9.2, 9.6]),
+            ([11.2, 8.8], [8.8, 11.2]),
+            ([8.8, 11.2], [11.2, 8.8]),
+        ] {
+            assert!(plan.link_samples(a, b).is_none(), "a way straight across");
+            let link = plan
+                .routed_link(a, b, 18. * plan.r, &NeverCancelled)
+                .unwrap()
+                .unwrap_or_else(|| panic!("no way from {a:?} to {b:?}"));
+            assert_eq!(*link.waypoints.last().unwrap(), b);
+            let mut at = a;
+            let mut length = 0.;
+            for w in link.waypoints {
+                let leg = Curve::Line {
+                    start: [at[0], at[1], 0.],
+                    end: [w[0], w[1], 0.],
+                };
+                let off = distance_to_path(&leg, [11., 11.]);
+                assert!(off > plan.r, "{off} mm from the corner");
+                length += (w[0] - at[0]).hypot(w[1] - at[1]);
+                at = w;
+            }
+            assert!(length < 5., "{length}");
         }
     }
 
