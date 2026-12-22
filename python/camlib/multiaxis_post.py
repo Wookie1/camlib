@@ -110,6 +110,14 @@ class PoseBlock:
     reposition: bool = False
     # The feed the operation asked for, where a machine limit lowered it.
     programmed_mm_min: float | None = None
+    # How far the tip goes over the part, where that is more than from end to end (a turn round a rotary axis).
+    path_mm: float | None = None
+
+    @property
+    def run_mm(self):
+        """The way the feed is along."""
+        curve = self.motion.curve
+        return math.dist(curve.start, curve.end) if self.path_mm is None else self.path_mm
 
 
 @dataclass(frozen=True)
@@ -131,6 +139,12 @@ class DecodedBlock:
     tip_end: tuple | None
     motion: Motion | None
     independent: bool = False
+    # How far the tip went, where that is more than from end to end.
+    path_mm: float | None = None
+
+    @property
+    def run_mm(self):
+        return math.dist(self.tip_start, self.tip_end) if self.path_mm is None else self.path_mm
 
 
 class _LengthOn:
@@ -176,6 +190,19 @@ def _joints_bound(kin, q0, r0, q1, r1, gauge):
         sign = 1 if j.side == 'head' else -1
         p0, p1 = _joint_turn(j, sign * a, p0), _joint_turn(j, sign * b, p1)
     return bend, reach
+
+
+def _joints_path(kin, q0, r0, q1, r1, gauge):
+    """How far the tip goes over the part in a block of linear joints that takes a machine's one rotary joint far round
+    (a whole turn ends where it began): chords of at most a twentieth of a radian, as the engine's lowering adds them
+    up. None where the way is from end to end."""
+    if len(kin.joints) != 1:
+        return None
+    parts = math.ceil(math.radians(abs(r1[0] - r0[0])) / 0.05)
+    if parts <= 1:
+        return None
+    tips = [kin.pose(_mix(q0, q1, k / parts), _mix(r0, r1, k / parts), gauge)[0] for k in range(parts + 1)]
+    return sum(math.dist(a, b) for a, b in zip(tips, tips[1:]))
 
 
 def _linear_bound(kin, tip0, r0, tip1, r1, gauge):
@@ -733,9 +760,11 @@ class RotaryDecoder:
             self.q, self.rot = list(before), list(before_rot)
             return []
         self._place(words)
-        motion = None
+        motion = path = None
+        if law == 'joints' and tip0 is not None and self.tip is not None and None not in (*before, *before_rot):
+            path = _joints_path(self.kin, before, before_rot, tuple(self.q), tuple(self.rot), self._gauge())
         if context is not None and tip0 is not None and self.tip is not None and 'id' in context:
-            run = math.dist(tip0, self.tip)
+            run = math.dist(tip0, self.tip) if path is None else path
             feed = None
             if not rapid:
                 # A tip that stands still has no tip speed: the block's time
@@ -764,6 +793,7 @@ class RotaryDecoder:
                 self.tip,
                 motion,
                 independent,
+                path,
             )
         )
         return [] if motion is None else [motion]
@@ -1092,6 +1122,21 @@ class RotaryDecoder:
             )
         )
         return [motion]
+
+
+def _goes_on(a, b):
+    """Whether two planned moves of a turning tool may be pieces of one straight joint move (the Rust engine's
+    ``rotary::straight_runs`` decides): they are lowered together, so that it can be one block."""
+    p, q = a.axis, b.axis
+    return (
+        isinstance(p, AxisTurn)
+        and isinstance(q, AxisTurn)
+        and p.angle_rad != 0
+        and tuple(p.about) == tuple(q.about)
+        and abs(p.angle_rad - q.angle_rad) <= _SAME
+        and abs(math.dist(a.curve.start, a.curve.end) - math.dist(b.curve.start, b.curve.end)) <= 1e-8
+        and (a.operation, a.kind, a.feed_mm_min) == (b.operation, b.kind, b.feed_mm_min)
+    )
 
 
 def _curve_length(c):
@@ -2060,11 +2105,11 @@ class RotaryPostEngine(PostEngine):
             data = _event_data(source)
             event = _typed(data)
             if isinstance(event, Motion) and event.axis is not None:
-                if turning and turning[0][0].tool != event.tool:
+                if turning and (
+                    turning[0][0].tool != event.tool or len(turning) >= 256 and not _goes_on(turning[-1][0], event)
+                ):
                     yield from self._flush_turning(turning)
                 turning.append((event, data))
-                if len(turning) >= 256:
-                    yield from self._flush_turning(turning)
                 continue
             yield from self._flush_turning(turning)
             yield from self._numbered(lambda e=event: self._event(e), data)
@@ -2532,7 +2577,11 @@ class RotaryPostEngine(PostEngine):
                 (tuple(j['linear_mm']), tuple(math.degrees(v) for v in j['rotary_rad'][:n])) for j in b['joints']
             )
             motion = _typed(dict(kind='motion', motion=b['motion']))
-            out.append(PoseBlock(motion, joints, b['seconds'], b['limited'], b['reposition'], asked.get(motion.id)))
+            out.append(
+                PoseBlock(
+                    motion, joints, b['seconds'], b['limited'], b['reposition'], asked.get(motion.id), b['path_mm']
+                )
+            )
         return out
 
     def _pose_blocks(self, blocks):
@@ -2551,7 +2600,7 @@ class RotaryPostEngine(PostEngine):
             self._rows.append(row)
         for b in blocks:
             if b.limited:
-                run = math.dist(b.motion.curve.start, b.motion.curve.end)
+                run = b.run_mm
                 if run > 0 and b.programmed_mm_min and b.seconds > 0:
                     ratio = 60 * run / b.seconds / b.programmed_mm_min
                     self.report['lowest_feed_ratio'] = min(self.report['lowest_feed_ratio'], ratio)
@@ -2600,7 +2649,7 @@ class RotaryPostEngine(PostEngine):
                 continue
             timed = True
             if b.seconds >= shortest:
-                run = math.dist(b.motion.curve.start, b.motion.curve.end)
+                run = b.run_mm
                 # F is rounded down by up to a step: the tip's feed by that
                 # share of it. A still tip: the time by at most 1 %.
                 need = 60 * run / b.seconds * step / m.feed_tolerance_mm_min if run > _SAME else 100 * step
@@ -2835,7 +2884,7 @@ class RotaryPostEngine(PostEngine):
 
     def _check_time(self, motion, out, decoded):
         """The time the F word gives against the plan's."""
-        run = math.dist(decoded.tip_start, decoded.tip_end)
+        run = decoded.run_mm
         m, rw = self.machine, self.rw
         if run > _SAME and motion.kind != 'rapid':
             planned = 60 * run / out.seconds
@@ -2883,7 +2932,7 @@ class RotaryPostEngine(PostEngine):
         if not b.seconds or None in b.start or None in b.end:
             return
         if b.motion is not None and b.motion.feed_mm_min is not None and b.tip_start is not None:
-            run = math.dist(b.tip_start, b.tip_end)
+            run = b.run_mm
             if run > _SAME and 60 * run / b.seconds > m.max_feed_mm_min * (1 + 1e-9):
                 raise ValueError(
                     f'the program feeds at {60 * run / b.seconds:.6g} mm/min; the machine\'s maximum is '

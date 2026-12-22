@@ -4,10 +4,12 @@
 //! wrap or stock code decides what is right.
 use camlib::{
     dexel::*,
+    dynamics::RotaryLimits,
     kinematics::{Kinematics, PoseMove, RotaryJoint, Side},
     motion::*,
     operation::OperationPlan,
     pocket::Operation,
+    pose_lowering::{BlockLaw, LoweredBlock, LoweringOptions, lower},
     rotary::straight_runs,
     stock::*,
     surface::SurfaceMesh,
@@ -319,6 +321,69 @@ fn engraving_keeps_its_depth_and_reads_the_right_way_round() {
 }
 
 #[test]
+fn a_letter_reads_forwards_from_outside() {
+    // An F 8 high, engraved 0.2 deep: its stem from (4, 2) up to (4, 10), its
+    // long arm at the top to (9, 10), its short one to (7.5, 6.5). Mirrored
+    // either way it is no F.
+    let line = |from: [f64; 2], to: [f64; 2]| json!({ "start_mm": from, "segments": [{ "kind": "line", "end_mm": to }] });
+    let letter = json!([
+        line([4., 2.], [4., 10.]),
+        line([4., 10.], [9., 10.]),
+        line([4., 6.5], [7.5, 6.5]),
+    ]);
+    // The tip is 19.8 from the axis at the angle y / 20 from +Z. With the
+    // axis along +X the angle grows toward +Y, along -X toward -Y: for (9,
+    // 10) that is 0.5 rad, 19.8 (sin, cos) = (9.492626, 17.376135); for the
+    // foot of the stem 0.1 rad and for the short arm's end 0.325.
+    let ends = [
+        ([4., 2.], [4., 1.976702, 19.701082]),
+        ([9., 10.], [9., 9.492626, 17.376135]),
+        ([7.5, 6.5], [7.5, 6.322314, 18.763484]),
+    ];
+    for way in [1., -1.] {
+        let mut op = wrap(trace(letter.clone(), -0.2), parallel());
+        op.axis.direction = [way, 0., 0.];
+        let (moves, _) = plan(op, &tool(CutterShape::Ball, 1.)).unwrap();
+        let cut = places(&moves, |k| k == MoveKind::Cut, 0.2);
+        for (drawn, [x, y, z]) in ends {
+            let at = [way * x, way * y, z];
+            let near = cut
+                .iter()
+                .map(|p| (0..3).map(|i| (p.tip[i] - at[i]).powi(2)).sum::<f64>().sqrt())
+                .fold(f64::INFINITY, f64::min);
+            assert!(near < 2e-6, "{way} {drawn:?}: {near}");
+        }
+        // As someone outside sees it who stands before the letter's middle
+        // (y = 6, 0.3 rad) with the axis' direction to the right: up is then
+        // the direction that with "to the right" makes a right-handed pair
+        // whose normal points at them.
+        let (sin, cos) = 0.3f64.sin_cos();
+        let (right, toward) = ([way, 0., 0.], [0., way * sin, cos]);
+        let up = [
+            toward[1] * right[2] - toward[2] * right[1],
+            toward[2] * right[0] - toward[0] * right[2],
+            toward[0] * right[1] - toward[1] * right[0],
+        ];
+        let seen = |p: &Place| -> [f64; 2] {
+            [right, up].map(|d| (0..3).map(|i| p.tip[i] * d[i]).sum())
+        };
+        // Top right the long arm, 19.8 sin(0.2) = 3.9337 above the middle;
+        // the short one, 0.4950 above it, ends sooner; below only the stem.
+        let farthest = |low: f64, high: f64| {
+            cut.iter()
+                .map(seen)
+                .filter(|p| (low..high).contains(&p[1]))
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        assert!((farthest(3.9, 4.) - 9.).abs() < 1e-6);
+        assert!((farthest(0.45, 0.55) - 7.5).abs() < 1e-6);
+        assert!((farthest(-4., 0.4) - 4.).abs() < 1e-6);
+        assert!(cut.iter().map(seen).all(|p| p[0] > 4. - 1e-9 && p[1].abs() < 3.94));
+    }
+}
+
+#[test]
 fn work_across_the_far_side_is_the_same_work_turned() {
     // Half a turn on: across the angle where a wrapped angle would jump.
     let cutter = tool(CutterShape::Ball, 1.);
@@ -415,6 +480,106 @@ fn a_straight_line_goes_round_three_times_as_one_move_of_the_joints() {
         let off = (0..3).map(|i| (truth.tip[i] - p.tip[i]).powi(2)).sum::<f64>().sqrt();
         assert!(off <= 0.001 + 1e-9, "piece {k}: {off}");
     }
+}
+
+fn lowered(moves: &[Motion], tip_tolerance_mm: f64) -> Vec<LoweredBlock> {
+    lower(
+        moves,
+        &WorkFrame::identity(),
+        &fourth_axis(),
+        70.,
+        [0.; 2],
+        &RotaryLimits {
+            max_feed_mm_min: 5000.,
+            rapid_feed_mm_min: None,
+            max_axis_feed_mm_min: None,
+        },
+        &LoweringOptions {
+            law: BlockLaw::Joints,
+            tip_tolerance_mm,
+            axis_tolerance_rad: 1e-4,
+            pole_limit_rad: 0.,
+            reposition_rate_share: 1.,
+        },
+        &|| false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn each_straight_segment_is_one_block_on_a_machine_with_one_rotary_joint() {
+    // Along, three turns of a screw, once round, and back slantwise, 1 mm
+    // deep: the tip 19 from the axis. y is arc length at 20.
+    let round = TAU * R;
+    let corners = [
+        [5., 0.],
+        [17., 0.],
+        [5., 3. * round],
+        [5., 4. * round],
+        [9., 3.9 * round],
+    ];
+    let paths = json!([{ "start_mm": corners[0], "segments": corners[1..]
+        .iter()
+        .map(|p| json!({ "kind": "line", "end_mm": p }))
+        .collect::<Vec<_>>() }]);
+    let (moves, _) = plan(
+        wrap(trace(paths, -1.), parallel()),
+        &tool(CutterShape::Flat, 3.),
+    )
+    .unwrap();
+    let planned = moves.iter().filter(|m| m.kind == MoveKind::Cut).count();
+    assert!(planned > 300, "{planned}");
+    let blocks = lowered(&moves, 0.002);
+    let cut: Vec<_> = blocks
+        .iter()
+        .filter(|b| b.motion.kind == MoveKind::Cut)
+        .collect();
+    assert_eq!(cut.len(), 4);
+    // The rapids and the plunge are straight moves of the joints as well:
+    // onto the centre line, over the work, down to it; up, and back over.
+    assert!(blocks.len() <= 20, "{}", blocks.len());
+    for (b, ends) in cut.iter().zip(corners.windows(2)) {
+        let (from, to) = (ends[0], ends[1]);
+        // The way over the part at radius 19, and its time at 400 mm/min.
+        let turned = (to[1] - from[1]) / R;
+        let way = (to[0] - from[0]).hypot(19. * turned);
+        assert!((b.path_mm - way).abs() < 2e-4 * way, "{} {way}", b.path_mm);
+        assert!((b.seconds - 60. * way / 400.).abs() < 1e-3 * b.seconds);
+        assert_eq!(b.motion.feed_mm_min, Some(400.));
+        // The table turns about -X, so the part's angle, from +Z to +Y,
+        // comes under the tool when the joint has turned by its negative.
+        let [a, z] = b.joints.map(|j| j.rotary_rad[0]);
+        assert!((z - a + turned).abs() < 1e-9, "{a} {z} {turned}");
+        // The joints run straight between the block's ends: undone by hand,
+        // the tip is on the drawn line wrapped at 19 all the way.
+        for k in 0..=200 {
+            let s = f64::from(k) / 200.;
+            let q: Vec3 = std::array::from_fn(|i| {
+                let [p, q] = b.joints.map(|j| j.linear_mm[i]);
+                p + s * (q - p)
+            });
+            let (sin, cos) = (a + s * (z - a)).sin_cos();
+            // The tip is 70 below the gauge point; the table's turn undone.
+            let (y, h) = (q[1], q[2] - 70.);
+            let tip = [q[0], y * cos - h * sin, y * sin + h * cos];
+            let want = on_bar(
+                from[0] + s * (to[0] - from[0]),
+                (from[1] + s * (to[1] - from[1])) / R,
+                19.,
+            );
+            for i in 0..3 {
+                assert!((tip[i] - want[i]).abs() < 2e-3, "{tip:?} {want:?}");
+            }
+        }
+    }
+    // Once round ends where it began, and is no less a move for that.
+    let ring = &cut[2].motion;
+    let (p, q) = (ring.curve.start(), ring.curve.end());
+    assert!((0..3).all(|i| (p[i] - q[i]).abs() < 1e-9), "{p:?} {q:?}");
+    // A lowering held to less than the plan's own chords joins none of them
+    // rather than leave its tolerance.
+    let fine = lowered(&moves, 0.0002);
+    assert!(fine.len() > planned, "{}", fine.len());
 }
 
 #[test]
