@@ -30,6 +30,7 @@ modules! {
     cutter_profiles,
     deburr,
     dexel,
+    dexel_pose,
     dexel_stream,
     dynamics,
     engagement,

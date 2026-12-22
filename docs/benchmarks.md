@@ -46,3 +46,19 @@ Review the changed files under `bench/expectations/` with the implementation. Ne
 use the same command. When retiring a workload, remove its expectation in the same PR.
 CI compares the full suite on PRs and in the merge queue. After merge, automation publishes
 the successful queue report for that main commit on the dedicated report branch.
+
+## The stock sweep at any tool axis
+
+The tri-dexel sweep of a tool along an oblique axis, or one that turns during
+the move, has its own benchmark: short finishing moves on one block with a ball
+and a flat cutter, upright (the yardstick), leaning throughout, and turning.
+
+```sh
+cargo run --release --example pose-sweep -- 4000 0.25
+```
+
+The arguments are the moves of each workload and the cell size in mm. Every
+line is one workload: its seconds, the milliseconds a move, the rays looked at
+and changed, and the bounds on the volume removed. Compare two commits on the
+same machine, one after the other; the rays and the bounds are the result and
+change only when the sweep itself does.

@@ -224,9 +224,18 @@ can say clear, violation or uncertain honestly.
   removes the cutting part's sweep conservatively per ray (outer interval
   from certain, inner from possible) and refuses a move whose neck, shank or
   holder may meet possible material unless one grid proves that sweep
-  empty. The run keeps a **height view**: per Z ray, the top of the certain
-  material from the stock bottom (lower) and of the possible material
-  (upper). It is a valid height-field bound, so planners, the retract
+  empty. A tool along no stock axis, or one whose axis turns, takes the
+  general kernel (`src/dexel/pose.rs`; `docs/multi-axis.md`, section 5): each
+  piece of the move is a convex body on a chord, met by each ray in closed
+  form, grown and shrunk by what the piece leaves out; a piece is halved for
+  the rays that need it until its error is within
+  `SweepOptions.axis_error_mm`. Off +Z, what the height view proves along it
+  (a shank or an air move inside passes cut before, an insert's depth) is
+  proven in the setup's own frame (`src/dexel/setup.rs`), and
+  `DexelStock::setup_view` gives a setup the stock's heights along its Z, an
+  upper bound over every column (`src/dexel/view.rs`). The run keeps a
+  **height view**: per Z ray, the top of the certain material from the stock
+  bottom (lower) and of the possible material (upper). It is a valid height-field bound, so planners, the retract
   policy, height-field stock contact, the material verifier and the machine
   replay read it unchanged; its native proof records are added only for moves
   that pass under no material. Frames carry ray changes; receivers derive

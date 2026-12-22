@@ -68,3 +68,7 @@ incremental = true
 [[example]]
 name = "model-body-cost"
 path = "bench/model_body_cost.rs"
+
+[[example]]
+name = "pose-sweep"
+path = "bench/pose_sweep.rs"

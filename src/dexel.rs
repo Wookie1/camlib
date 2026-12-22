@@ -30,7 +30,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 mod material;
+mod pose;
+mod setup;
 mod sweep;
+mod view;
 pub use material::{SolidAssessment, SolidExcess, SolidReport};
 pub use sweep::{Axis, DexelSweepStats};
 
@@ -324,6 +327,9 @@ pub struct DexelDelta {
     pub(crate) changes: Vec<RayChange>,
     pub(crate) view: StockDelta,
     pub(crate) stats: DexelSweepStats,
+    /// What the move proves in the frame of the setup it is cut in, when the
+    /// tool is not along the stock's +Z.
+    pub(crate) setup: setup::SetupDelta,
 }
 impl DexelDelta {
     pub fn changes(&self) -> &[RayChange] {
@@ -355,6 +361,7 @@ pub struct DexelStock {
     intervals: usize,
     generation: u64,
     view: Stock,
+    setup: Option<setup::Setup>,
 }
 
 impl DexelStock {
@@ -375,6 +382,7 @@ impl DexelStock {
             rays,
             generation: 0,
             view,
+            setup: None,
         })
     }
     pub fn spec(&self) -> &DexelStockSpec {
@@ -504,8 +512,17 @@ impl DexelStock {
         if view != delta.view.changes {
             return Err("dexel delta height view does not match its Z rays".into());
         }
+        // A setup's proofs hold for the stock they were made on, which the
+        // height view's identity names.
+        let native = delta.view.native_identity == Some(self.view.identity());
         self.view.apply_delta(&delta.view)?;
-        self.commit_rays(&delta.changes, intervals)
+        self.commit_rays(&delta.changes, intervals)?;
+        if native {
+            self.commit_setup(&delta.setup, !delta.changes.is_empty());
+        } else {
+            self.setup = None;
+        }
+        Ok(())
     }
     /// Commit received ray changes (a decoded frame): the view follows from
     /// the Z rays, with no native records.
@@ -518,6 +535,7 @@ impl DexelStock {
         let (view, intervals) = self.validate(changes)?;
         let delta = self.view.wire_delta(motion, fraction, view);
         self.view.apply_delta(&delta)?;
+        self.setup = None;
         self.commit_rays(changes, intervals)
     }
     fn commit_rays(&mut self, changes: &[RayChange], intervals: usize) -> Result<(), String> {
@@ -569,6 +587,7 @@ impl DexelStock {
             intervals,
             generation,
             view,
+            setup: None,
         })
     }
 }

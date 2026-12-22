@@ -411,11 +411,29 @@ impl StockDelta {
     }
 }
 
+/// The default of both curve errors, `chord_error_mm` and `axis_error_mm`.
+const CURVE_ERROR_MM: f64 = 0.002;
+fn default_axis_error() -> f64 {
+    CURVE_ERROR_MM
+}
+fn is_default_axis_error(error: &f64) -> bool {
+    *error == CURVE_ERROR_MM
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SweepOptions {
     pub tolerance_mm: f64,
     pub chord_error_mm: f64,
+    /// How far a tool whose axis turns during a move may be from where the
+    /// tri-dexel sweep takes it, on either side of its bounds: the sweep cuts
+    /// such a move into as many pieces as this needs. Left out of the written
+    /// form at its default, so a three-axis run is written as it always was.
+    #[serde(
+        default = "default_axis_error",
+        skip_serializing_if = "is_default_axis_error"
+    )]
+    pub axis_error_mm: f64,
     pub max_tip_step_mm: f64,
     pub max_segments: usize,
     /// Maximum affected work rectangle. Segmented kernels also allocate a
@@ -428,7 +446,8 @@ impl Default for SweepOptions {
     fn default() -> Self {
         Self {
             tolerance_mm: 1e-5,
-            chord_error_mm: 0.002,
+            chord_error_mm: CURVE_ERROR_MM,
+            axis_error_mm: CURVE_ERROR_MM,
             max_tip_step_mm: 0.1,
             max_segments: 100_000,
             // A sweep cannot touch more cells than the grid holds; the
@@ -445,6 +464,8 @@ impl SweepOptions {
             || !(1e-7..=0.1).contains(&self.tolerance_mm)
             || !self.chord_error_mm.is_finite()
             || !(1e-7..=0.1).contains(&self.chord_error_mm)
+            || !self.axis_error_mm.is_finite()
+            || !(1e-7..=0.1).contains(&self.axis_error_mm)
             || !self.max_tip_step_mm.is_finite()
             || !(1e-5..=10.).contains(&self.max_tip_step_mm)
             || self.max_segments == 0
