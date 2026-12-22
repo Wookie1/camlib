@@ -38,9 +38,6 @@ type Surface = ([P2; 2], Option<[f64; 2]>);
 const NOISE: f64 = 1e-9;
 /// How far a shape is extended toward its open side (mm): past any stock.
 const OPEN: f64 = 1e4;
-/// More crossings than this in one exposed part: its whole shape is taken
-/// (larger, never smaller).
-const MOST_CROSSINGS: usize = 300_000;
 
 /// How the tool's offsets were established: where the real nose stands when
 /// the program puts the tool at a point.
@@ -347,6 +344,55 @@ fn thinned(floor: &[P2], most: usize) -> Vec<P2> {
         .map(|(_, p)| *p)
         .collect()
 }
+/// The hull of points given one at a time. Most of a great many lie within
+/// what the ones before them span, and are not kept.
+struct Span {
+    corners: Vec<P2>,
+    fresh: Vec<P2>,
+}
+impl Span {
+    fn new(points: Vec<P2>) -> Self {
+        Self {
+            corners: hull(points),
+            fresh: vec![],
+        }
+    }
+    /// Whether `p` lies in the hull known so far (counter-clockwise).
+    fn holds(&self, p: P2) -> bool {
+        let c = &self.corners;
+        let n = c.len();
+        if n < 3 {
+            return false;
+        }
+        let from = |q: P2| sub(q, c[0]);
+        let d = from(p);
+        if cross(from(c[1]), d) < 0. || cross(from(c[n - 1]), d) > 0. {
+            return false;
+        }
+        // The triangle about the first corner that has its direction.
+        let i = 1 + c[2..n - 1].partition_point(|q| cross(from(*q), d) >= 0.);
+        cross(sub(c[i + 1], c[i]), sub(p, c[i])) >= 0.
+    }
+    fn add(&mut self, p: P2) {
+        if self.holds(p) {
+            return;
+        }
+        self.fresh.push(p);
+        if self.fresh.len() == 1024 {
+            self.settle();
+        }
+    }
+    fn settle(&mut self) {
+        let mut points = std::mem::take(&mut self.corners);
+        points.append(&mut self.fresh);
+        self.corners = hull(points);
+    }
+    fn polygon(mut self) -> Vec<P2> {
+        self.settle();
+        self.corners
+    }
+}
+
 /// The common part of two convex polygons, counter-clockwise as `hull`
 /// gives them (empty when they have none with area).
 fn common(a: &[P2], b: &[P2]) -> Vec<P2> {
@@ -486,6 +532,23 @@ struct Sample {
     carry: Carry,
     /// How far such a point can be off the corners' hull between them.
     spread: f64,
+}
+
+/// The kinds of vertices a body has (`Sample::kind`).
+const KINDS: usize = 6;
+
+impl Sample {
+    /// Which of its vertices this is. Each vertex of an insert between the
+    /// range's corners is between the corners' of the same kind: on the nose,
+    /// under it (down its cone to where the sides meet), and on or under what
+    /// each side carries.
+    fn kind(&self) -> usize {
+        let under = usize::from(self.depth > 0.);
+        match self.carry {
+            Carry::Nose | Carry::Corner => under,
+            Carry::Side(k, _) => 2 + 2 * k + under,
+        }
+    }
 }
 
 /// A group of normals of the cutting face: those of the nose from
@@ -1525,12 +1588,14 @@ impl Family {
                 }
             }
         }
-        // The body point nearest beyond the face is its place on the face
-        // and an offset (the seat's tilt, the radius off the plane, less the
-        // taper). Where every offset is behind every normal, the insert is
-        // behind its face whatever its outline. Few differ: by what carries
-        // them and their depth.
+        // A body is behind a normal when each of its vertices is, so either
+        // test will do for each kind of them. The first: a body point is its
+        // place on the face and an offset (the seat's tilt, the radius off
+        // the plane, less the taper). Where the offsets are behind every
+        // normal, so are the points, whatever the outline. Few differ: by
+        // what carries them and their depth.
         struct Offsets {
+            kind: usize,
             depth: f64,
             carry: Carry,
             points: Vec<P2>,
@@ -1553,6 +1618,7 @@ impl Family {
                     o.pad = o.pad.max(pad);
                 }
                 None => offsets.push(Offsets {
+                    kind: s.kind(),
                     depth: s.depth,
                     carry: s.carry,
                     points: vec![off],
@@ -1583,21 +1649,22 @@ impl Family {
             let wide = facet.turns[1] - facet.turns[0];
             let round_up =
                 (1. / metallic::cos(wide / 2.) - 1.) * (self.radii[1] + deep + self.guard);
-            let behind = offsets.iter().all(|o| {
-                normals.iter().flatten().all(|(normal, ahead)| {
+            let mut behind = [true; KINDS];
+            for o in &offsets {
+                behind[o.kind] &= normals.iter().flatten().all(|(normal, ahead)| {
                     let most = o
                         .points
                         .iter()
                         .map(|p| dot(*normal, *p))
                         .fold(f64::NEG_INFINITY, f64::max);
                     most - o.depth * (self.taper - ahead) + o.pad + round_up <= self.guard
-                })
-            });
-            if behind {
+                });
+            }
+            if behind == [true; KINDS] {
                 continue;
             }
-            // Otherwise by the points' places too: no farther than the face's
-            // own support, less a share of what the taper takes off.
+            // The other kinds by their points' places: no farther than the
+            // face's own support, less a share of what the taper takes off.
             let length = (edge.least + self.slide[0]).max(0.);
             let supports = facet.turns.map(|t| {
                 let (sin, cos) = metallic::sincos(t);
@@ -1608,9 +1675,13 @@ impl Family {
                 }
             });
             let shares = [0., 0.5];
-            let mut worst = [f64::NEG_INFINITY; 2];
+            let mut worst = [[f64::NEG_INFINITY; 2]; KINDS];
             for image in &images {
                 let s = &self.samples[image.sample];
+                if behind[s.kind()] {
+                    continue;
+                }
+                let worst = &mut worst[s.kind()];
                 let mut take = |pair: &[(P2, f64); 2], own: bool| {
                     for ((normal, ahead), (scale, more)) in pair.iter().zip(supports) {
                         let support = scale * s.radius + more;
@@ -1639,7 +1710,8 @@ impl Family {
                     }
                 }
             }
-            if worst.iter().all(|w| w + round_up > self.guard) {
+            let beyond = |w: &f64| w + round_up > self.guard;
+            if worst.iter().any(|kind| kind.iter().all(beyond)) {
                 out.push(index);
             }
         }
@@ -1671,16 +1743,24 @@ impl Family {
         out
     }
 
-    /// Everywhere some insert's body is beyond the normals of `facets` of the
-    /// space its own face has cleared, over `poses` (the ends of a straight
-    /// move, or places of their own).
+    /// The deepest `reach` finds the parts of some insert's body beyond the
+    /// normals of `facets` of the space its own face has cleared, over `poses`
+    /// (the ends of a straight move, or places of their own). `reach`: how far
+    /// a convex polygon goes into the stock, no farther than one that holds
+    /// it. Not above 0: nothing is reached.
     ///
     /// How far a vertex is beyond a normal is taken at each corner of the
     /// range from that corner's own face, never from another insert's: the
     /// height is then a linear function of the range up to `bend`, and the
     /// part beyond is in the hull of the vertices beyond and of the crossings
     /// between those and the others.
-    fn bare(&self, facets: &[usize], poses: &[Pose], space: &Space) -> Vec<Vec<P2>> {
+    fn bare(
+        &self,
+        facets: &[usize],
+        poses: &[Pose],
+        space: &Space,
+        reach: impl Fn(&[P2]) -> f64,
+    ) -> f64 {
         let clusters: Vec<(&Pose, Cluster)> = poses
             .iter()
             .flat_map(|pose| {
@@ -1717,7 +1797,11 @@ impl Family {
                 [k * out, k * w[1]]
             }))
             .collect();
-        let mut out = vec![];
+        let depth = |region: &[P2]| {
+            let region = region.iter().flat_map(|p| grown(*p, self.spread));
+            reach(&carried(&hull(region.collect()), &shifts))
+        };
+        let mut deepest = f64::NEG_INFINITY;
         for (facet, angles, _) in runs {
             let edge = &self.edges[facet.side];
             let length = (edge.least + self.slide[0]).max(0.);
@@ -1790,22 +1874,31 @@ impl Family {
                 if points.is_empty() {
                     continue;
                 }
-                let mut region: Vec<P2> = points.iter().map(|(p, _)| *p).collect();
-                if points.len() * rest.len() > MOST_CROSSINGS {
-                    region.extend(rest.iter().map(|(p, _)| *p));
-                } else {
-                    for (p, hp) in &points {
-                        for (q, hq) in &rest {
-                            region.push(plus(*p, mix(sub(*q, *p), hp / (hp - hq), *p, 0.)));
-                        }
+                // The part beyond holds the vertices beyond, and lies in the
+                // whole body. Where the two do not settle how deep it goes,
+                // by every crossing between them: near the axis the whole
+                // body reaches over the nose into the core and the face the
+                // cut leaves, and what is beyond a normal there does not.
+                let body = points.iter().chain(&rest).map(|(p, _)| *p);
+                let whole = depth(&hull(body.collect()));
+                if whole <= deepest.max(0.) {
+                    continue;
+                }
+                let mut region = Span::new(points.iter().map(|(p, _)| *p).collect());
+                if depth(&region.corners) >= whole - NOISE {
+                    deepest = whole;
+                    continue;
+                }
+                rest.retain(|(q, _)| !region.holds(*q));
+                for (p, hp) in &points {
+                    for (q, hq) in &rest {
+                        region.add(plus(*p, mix(sub(*q, *p), hp / (hp - hq), *p, 0.)));
                     }
                 }
-                let region = hull(region);
-                let region = hull(region.iter().flat_map(|p| grown(*p, self.spread)).collect());
-                out.push(carried(&region, &shifts));
+                deepest = deepest.max(depth(&region.polygon()));
             }
         }
-        out
+        deepest
     }
 
     /// The half-planes beyond the space the certain face keeps clear.
@@ -2529,14 +2622,6 @@ impl RangeReplay {
         rings
     }
 
-    /// The deepest any of `regions` reaches into the stock.
-    fn deepest(family: &Family, stock: &Envelope, regions: &[Vec<P2>]) -> f64 {
-        regions
-            .iter()
-            .map(|region| Self::stock_reach(family, stock, region))
-            .fold(f64::NEG_INFINITY, f64::max)
-    }
-
     /// The body below the face against the stock a piece finds. `failing`:
     /// the facets it is not certainly behind.
     fn rub(family: &Family, piece: &Piece, found: &Envelope, failing: &[usize], lag: &Lag) -> f64 {
@@ -2556,7 +2641,9 @@ impl RangeReplay {
                 before: [0., 0.],
                 lag,
             };
-            return Self::deepest(family, found, &family.bare(failing, &poses, &space));
+            return family.bare(failing, &poses, &space, |region| {
+                Self::stock_reach(family, found, region)
+            });
         }
         // Along an arc piece: beyond the face where it is, carried along.
         let poses: Vec<Pose> = piece
@@ -2575,12 +2662,9 @@ impl RangeReplay {
             before: [0., 0.],
             lag,
         };
-        let regions: Vec<Vec<P2>> = family
-            .bare(failing, &poses, &space)
-            .iter()
-            .map(|region| carried(region, &piece.points))
-            .collect();
-        Self::deepest(family, found, &regions)
+        family.bare(failing, &poses, &space, |region| {
+            Self::stock_reach(family, found, &carried(region, &piece.points))
+        })
     }
 
     /// A rapid from where the same insert's cut ended: only what leaves the
@@ -2617,7 +2701,9 @@ impl RangeReplay {
             before,
             lag: &lag,
         };
-        Self::deepest(family, found, &family.bare(&facets, &poses, &space))
+        family.bare(&facets, &poses, &space, |region| {
+            Self::stock_reach(family, found, region)
+        })
     }
 
     /// How far the parts of a shape beyond any of `planes` reach into the

@@ -195,7 +195,12 @@ The body is behind its own face when, for every normal `n` all round the face,
 n·(body point - centre) <= support of the face along n + guard.
 ```
 
-Two tests, and either is enough:
+Two tests, and either is enough, for each kind of vertex on its own: the
+nose's, those under the nose, and those on and under what each side carries.
+A body is behind a normal when all its vertices are, and near the axis no
+single test holds for them all. There the nose 3 mm below the face is 3 mm out,
+too far for the offsets, while a side as long as its insert may have it ends
+past the shortest one's support, too far for the places.
 
 - **By offsets.** A body point `s` below the face is a point `p` of the face
   pulled in by the taper, `d = s tan(clearance)`, then moved: by the seat's tilt, and to its
@@ -219,15 +224,23 @@ factor `1 / cos(h/2)`, which is added.
 
 The feed counts as it does for one insert: material `s` below the face met it
 up to `s / (2πv)` of a turn before, `v` its distance from the axis, with the
-tool that share of the feed back. That much is added along the move; toward
-the axis the material's own radius falls behind by more, and nothing is added.
+tool that share of the feed back. The feed is the operation's greatest, and
+for a move of no operation the greatest any of them states. That much is added
+along the move; toward the axis the material's own radius falls behind by more,
+and nothing is added.
 
 Where every normal passes, no insert has anything exposed, and nothing is
 reported. Beyond a normal that fails, how far each vertex stands out is taken
 at each corner of the range **from that corner's own face**. That height is linear
 over the range and along the move up to the same small terms, so the exposed
 part is in the hull of the vertices beyond and of the crossings between them and
-the others. The space the face has swept is discounted as a straight move goes; along an
+the others. It holds the vertices beyond and lies in the whole body, so the
+crossings, up to a million and more near the axis, are worked out only where
+those two do not reach equally deep into the stock. The whole body never
+stands in for the part: an insert backing off a face it has cut to the axis
+would be reported in the core it left.
+
+The space the face has swept is discounted as a straight move goes; along an
 arc only the face where it is at that moment counts. The part's depth in the
 stock the move found is reported. It errs toward more rubbing.
 
