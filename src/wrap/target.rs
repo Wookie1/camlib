@@ -22,12 +22,18 @@
 //! axis. Every patch takes its corners from one list of angles per line, so
 //! neighbours share them and the solid is closed. How far the mesh may be
 //! from the solid is added up and stated.
-use super::{WrapOperation, WrapWork, chords, refuse};
+//!
+//! That is the form of a pocket and a trace with parallel walls. What a
+//! contour, a chamfer or a V-carve leaves, what stands within radial walls,
+//! work that meets itself round the bar and several works on one bar have no
+//! such form: their solid is made from the cutters' places alone
+//! (`centres`) and proven against them (`envelope`).
+use super::{Walls, WrapOperation, WrapWork, centres, chords, envelope, refuse};
 use crate::{
     Point,
     motion::Vec3,
     planar::{Boolean, Boundary, Component, ConstructionOptions, PlanarRegion, PreparedRegion},
-    pocket::Stroke,
+    pocket::{PocketOperation, Stroke},
     rotary::{RoundAxis, Station, covered_from},
     stock::CancelSignal,
     surface::SurfaceMesh,
@@ -42,6 +48,20 @@ use std::{collections::HashMap, f64::consts::TAU, sync::Arc};
 pub fn target(
     op: &WrapOperation,
     assembly: &ToolAssembly,
+    x_mm: [f64; 2],
+    error_mm: f64,
+    cancel: &impl CancelSignal,
+) -> Result<SurfaceMesh, String> {
+    target_after(op, assembly, &[], x_mm, error_mm, cancel)
+}
+
+/// [`target`] of the work on a bar that `before` was done to: other wrapped
+/// work round the same axis, each with its tool (a chamfer round a pocket's
+/// edge, a contour in two depths). The bar is of the greatest top radius.
+pub fn target_after(
+    op: &WrapOperation,
+    assembly: &ToolAssembly,
+    before: &[(WrapOperation, ToolAssembly)],
     x_mm: [f64; 2],
     error_mm: f64,
     cancel: &impl CancelSignal,
@@ -63,8 +83,90 @@ pub fn target(
         .axis
         .prepare()
         .map_err(|e| format!("wrap {}: {e}", op.id))?;
-    let cut = Cut::new(op, tool.cutter(), x_mm, error_mm, cancel)?;
-    Mesh::build(op, &cut, &axis, x_mm, cancel)
+    if let Some((other, _)) = before.iter().find(|(o, _)| o.axis != op.axis) {
+        return refuse(
+            &op.id,
+            format!("{} is wrapped round another axis: one target is of one bar", other.id),
+        );
+    }
+    let drawn = matches!(op.walls, Walls::Parallel { .. })
+        && (op.work.pocket().is_some() || matches!(&*op.work, WrapWork::Trace(_)));
+    if drawn && before.is_empty() {
+        let cut = Cut::new(op, tool.cutter(), x_mm, error_mm, cancel)?;
+        let made = Mesh::build(op, &cut, &axis, x_mm, cancel);
+        // Work that meets itself round the bar has no strips between its
+        // walls, and a deep narrow floor bends too much between lines.
+        if made.is_ok() || cancel.is_cancelled() {
+            return made;
+        }
+    }
+    // The mesh, how far a point leaves its line past a cutter (either way),
+    // and the chords of arcs: together the error that was asked for.
+    let (within, bow, chord) = (0.75 * error_mm, error_mm / 16., error_mm / 8.);
+    let mut runs = vec![];
+    let mut skin = 0f64;
+    let all = before.iter().map(|work| (&work.0, &work.1));
+    for (o, a) in all.chain(std::iter::once((op, assembly))) {
+        let places = centres::places(o, a, x_mm, chord, cancel)?;
+        skin = skin.max(places.skin);
+        runs.push(places.run);
+    }
+    let named = |e: String| format!("wrap {}: {e}", op.id);
+    let cuts = envelope::Cuts::new(&runs, skin, x_mm, within, bow).map_err(named)?;
+    let triangles = envelope::left(&cuts, &axis, cancel).map_err(named)?;
+    let walls = match op.walls {
+        Walls::Parallel { .. } => "parallel",
+        Walls::Radial { .. } => "radial",
+    };
+    let others: Vec<&str> = before.iter().map(|(o, _)| o.id.as_str()).collect();
+    Ok(SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        triangles: Arc::new(triangles),
+        surface_error_mm: error_mm,
+        source: serde_json::json!({ "wrap": op.id, "walls": walls, "after": others }),
+    })
+}
+
+/// The centres of a pocket or a trace with parallel walls, from its drawing:
+/// the tip's distance from the axis, the centres' own lines or outline in
+/// (along the axis, angle), and whether they fill what that encloses.
+/// `chord`: the most any arc is off its chords.
+pub(super) fn drawn_centres(
+    op: &WrapOperation,
+    cutter: &PreparedCutter,
+    x_mm: [f64; 2],
+    chord: f64,
+    cancel: &impl CancelSignal,
+) -> Result<(f64, Vec<[Point; 2]>, bool), String> {
+    let cut = Cut::new(op, cutter, x_mm, 8. * chord, cancel)?;
+    Ok((cut.tip, cut.centres, cut.filled))
+}
+/// Where a cutter of `radius` may be centred in a pocket: the region of the
+/// plane whose y is arc length at `plane`, and its outlines, arcs as chords.
+pub(super) fn pocket_centres(
+    op: &WrapOperation,
+    pocket: &PocketOperation,
+    radius: f64,
+    plane: f64,
+    chord: f64,
+) -> Result<(PreparedRegion, Vec<Vec<Point>>), String> {
+    let named = |e: String| format!("wrap {}: target: {e}", op.id);
+    let drawn = super::scaled_region(&pocket.region, plane / op.radius_mm, chord)
+        .prepare(ConstructionOptions {
+            tolerance_mm: (chord / 4.).min(0.01),
+        })
+        .map_err(named)?;
+    let inside = drawn
+        .offset_prepared(radius + pocket.radial_allowance_mm)
+        .map_err(named)?
+        .into_parts()
+        .1;
+    if inside.definition().components.is_empty() {
+        return refuse(&op.id, "the cutter fits nowhere in the pocket".into());
+    }
+    let outlines = rings(inside.definition(), chord);
+    Ok((inside, outlines))
 }
 
 /// A directed edge of the cut's outline, what is cut on its left. `drawn` is
@@ -95,6 +197,9 @@ struct Cut<'a> {
     /// apart.
     seam: Option<[f64; 2]>,
     radius: f64,
+    /// The most the walls between the skin and the foot are off the flanks
+    /// that make them: at their corners and between their two edges.
+    walls_off: f64,
     error: f64,
 }
 
@@ -135,7 +240,7 @@ fn rings(r: &PlanarRegion, chord: f64) -> Vec<Vec<Point>> {
         })
         .collect()
 }
-fn sides(ring: &[Point]) -> impl Iterator<Item = [Point; 2]> + '_ {
+pub(super) fn sides(ring: &[Point]) -> impl Iterator<Item = [Point; 2]> + '_ {
     ring.iter()
         .zip(ring.iter().cycle().skip(1))
         .map(|(a, b)| [*a, *b])
@@ -185,7 +290,7 @@ impl<'a> Cut<'a> {
         else {
             return refuse(
                 &op.id,
-                "a target is built for parallel walls and work of one depth; for radial walls it is the drawing swept along radii, which the part's own model holds".into(),
+                "strips are laid between parallel walls, over a floor of one depth".into(),
             );
         };
         let shape = &cutter.definition().shape;
@@ -217,7 +322,7 @@ impl<'a> Cut<'a> {
         // The plane of 7.2 for that width: y is `plane` times the angle.
         let [plane, slant] = super::planning_radius(open.max(1e-6), held);
         let scale = plane / op.radius_mm;
-        let chord = error / 4.;
+        let chord = error / 8.;
         let options = ConstructionOptions {
             tolerance_mm: (chord / 4.).min(0.01),
         };
@@ -301,21 +406,12 @@ impl<'a> Cut<'a> {
                 let Some(p) = work.pocket() else {
                     return refuse(
                         &op.id,
-                        "a target is built for a pocket and a trace: what a contour or a chamfer leaves depends on what stands round it, so check it against the part's own model".into(),
+                        "strips are laid in a pocket and along a trace".into(),
                     );
                 };
-                let drawn = super::scaled_region(&p.region, scale, chord)
-                    .prepare(options)
-                    .map_err(named)?;
-                let inside = drawn
-                    .offset_prepared(radius + p.radial_allowance_mm)
-                    .map_err(named)?;
-                if inside.region().definition().components.is_empty() {
-                    return refuse(&op.id, "the cutter fits nowhere in the pocket".into());
-                }
-                centres = rings(inside.region().definition(), chord);
+                let (inside, outlines) = pocket_centres(op, p, radius, plane, chord)?;
+                centres = outlines;
                 inside
-                    .region()
                     .offset_prepared(-radius)
                     .map_err(named)?
                     .into_parts()
@@ -384,6 +480,7 @@ impl<'a> Cut<'a> {
                 [first, first + TAU]
             }),
             radius,
+            walls_off: 0.,
             error: 0.,
         };
         for (k, c) in centres.iter().enumerate() {
@@ -423,8 +520,8 @@ impl<'a> Cut<'a> {
             cut.about = [cut.about[0].min(p[1]), cut.about[1].max(p[1])];
         }
         // What the outline may be off by: its own chords and those of the
-        // drawing, the offsets' construction, and 7.2.
-        cut.error = 3. * chord + slant;
+        // drawing, the offsets' construction, 7.2, and the walls' corners.
+        cut.error = 3. * chord + slant + cut.walls_off;
         Ok(cut)
     }
 
@@ -434,6 +531,31 @@ impl<'a> Cut<'a> {
         let n = metallic::hypot(h * da, dx);
         let (x, y) = (self.radius * h * da / n, -self.radius * dx / n);
         [x, metallic::atan2(y, h)]
+    }
+    /// How far the straight line from the skin to the foot of a wall, which
+    /// is what the mesh has, leaves the flank that makes the wall: as the
+    /// line of contact goes round the tool with the height, the straight one
+    /// runs inside its circle. Looked at in seven places of a line whose
+    /// error is as good as a parabola's: between them it is a sixteenth more
+    /// at most.
+    fn flank_off(&self, d: Point, base: f64) -> f64 {
+        let top = Self::height_at(d, self.radius, self.skin).max(base);
+        let on = |h: f64| {
+            let n = metallic::hypot(h * d[1], d[0]);
+            [self.radius * h * d[1] / n, -self.radius * d[0] / n]
+        };
+        let (a, b) = (on(base), on(top));
+        (1..8)
+            .map(|k| {
+                let s = f64::from(k) / 8.;
+                let c = on(base + s * (top - base));
+                let line = [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])];
+                // Across the wall: along the flank's own normal there.
+                ((line[0] - c[0]) * c[0] + (line[1] - c[1]) * c[1]).abs() / self.radius
+            })
+            .fold(0., f64::max)
+            * 17.
+            / 16.
     }
     /// How far up the tool that line of contact is `r` from the axis.
     fn height_at([dx, da]: Point, radius: f64, r: f64) -> f64 {
@@ -492,6 +614,13 @@ impl<'a> Cut<'a> {
             })
             .collect();
         let count = all.len();
+        for (k, [a, b]) in all.iter().enumerate() {
+            let (_, _, _, r, drawn) = walls[k];
+            if drawn && r < self.skin {
+                let d = [b[0] - a[0], b[1] - a[1]];
+                self.walls_off = self.walls_off.max(self.flank_off(d, base));
+            }
+        }
         // A corner is where the two shifted edges cross; edges that all but
         // go on take the middle of their shifts.
         let corner = |k: usize, pick: &dyn Fn(usize) -> Point| -> Point {
@@ -530,6 +659,32 @@ impl<'a> Cut<'a> {
         let foot: Vec<Point> = (0..count)
             .map(|k| snap(corner(k, &|e| walls[e].2)))
             .collect();
+        // A corner is on both its walls where they cross. Where they all but
+        // go on it takes the middle of the two, and the foot's distance from
+        // the axis is always between that of the two: how far either wall is
+        // from the corner is an error of the walls (across them; and up them,
+        // at the foot).
+        for (k, (top, bottom)) in skin.iter().zip(&foot).enumerate() {
+            let before = (k + count - 1) % count;
+            if !walls[before].4 || !walls[k].4 {
+                continue;
+            }
+            let p = all[k][0];
+            for e in [before, k] {
+                let (d, on_skin, on_foot, _, _) = walls[e];
+                let d = [d[0], held * d[1]];
+                for (corner, by) in [(top, on_skin), (bottom, on_foot)] {
+                    let off = [
+                        corner[0] - p[0] - by[0],
+                        held * (corner[1] - p[1] - by[1]),
+                    ];
+                    let across = (d[0] * off[1] - d[1] * off[0]) / metallic::hypot(d[0], d[1]);
+                    self.walls_off = self.walls_off.max(across.abs());
+                }
+            }
+            let up = (walls[before].3 - walls[k].3).abs() / 2.;
+            self.walls_off = self.walls_off.max(up);
+        }
         for k in 0..count {
             let next = (k + 1) % count;
             let r = |k: usize| {
@@ -1081,7 +1236,7 @@ impl Cut<'_> {
     }
 }
 /// Whether closed outlines hold a point: an odd number of them pass above it.
-fn enclosed(edges: impl Iterator<Item = [Point; 2]>, p: Point) -> bool {
+pub(super) fn enclosed(edges: impl Iterator<Item = [Point; 2]>, p: Point) -> bool {
     edges
         .filter(|[a, b]| {
             (a[0] > p[0]) != (b[0] > p[0]) && {
