@@ -659,6 +659,22 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   [3D roughing](#3d-roughing-roughing-restroughing) for the proof and the
   report fields, which each level carries). A `max_engagement_deg` below that
   angle narrows the width further.
+- **The passes hold the engagement; the wall pass takes the cusps.** Each
+  level ends with one pass round every wall, on the walls' exact offset. The
+  passes before it end where they come to a wall instead of running on along
+  it with a sliver of engagement, and none is started for the cusp between a
+  pass's arc and the wall. So the wall pass meets, beside the skin the
+  passes always leave (about 1.9 cells of the steering grid), cusps up to
+  0.3 of the stepover deeper, and nowhere more than 0.75 of the stepover:
+  on a straight wall it stays within the engagement limit like any pass.
+  Where a wall cannot be cut that way (no way onto it, or a
+  `max_corner_engagement_deg` it would exceed) the passes clear the cusps
+  first. A pocket whose walls need an even skin for the last cut gets it from
+  a finishing `Contour`, as after any roughing.
+- **A pass starts where it meets material**: the stay-down link before it
+  goes on to the first contact, proven to meet nothing on the way, so no
+  cutting move runs through air and the link feed, where one is declared,
+  covers it.
 - **Corner engagement (#25):** for a pocket where a hard angle is required,
   use `AdaptivePocket(..., max_corner_engagement_deg=150)`. The limit
   (1–170 degrees) applies to horizontal cutting and stay-down links, including

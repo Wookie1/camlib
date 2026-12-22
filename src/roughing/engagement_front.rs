@@ -1005,6 +1005,11 @@ struct Layer {
     candidates: Vec<usize>,
     /// Starts whose pass found the material beside them too thin to cut.
     thin: Vec<Point>,
+    /// The cells of the band along the walls whose material is left to the
+    /// wall pass, as rows of bits like `MaterialBits` (empty: none). A pass
+    /// may cut them, but none is started for them or goes on for them alone
+    /// (`EngagementFrontPlan::wall_skin`).
+    skin: Vec<u64>,
     z: f64,
     material_guard: f64,
     /// Cleared heights overwritten since the journal was last emptied, so a
@@ -1224,6 +1229,66 @@ impl Layer {
         self.g
             .cell(p)
             .is_some_and(|(i, j)| self.allowed[self.g.idx(i, j)])
+    }
+    /// Whether cell `k` is left to the wall pass.
+    fn in_skin(&self, k: usize) -> bool {
+        let g = &self.g;
+        self.skin
+            .get((k / g.nx) * self.bits.stride + (k % g.nx) / 64)
+            .is_some_and(|word| word >> (k % g.nx % 64) & 1 == 1)
+    }
+    /// How many cells with reachable material that is not left to the wall
+    /// pass have their centre within `rad` of `p`, counted up to `most`.
+    fn clearing_cells(&self, p: Point, rad: f64, most: usize) -> usize {
+        let g = &self.g;
+        let Some((lo, hi)) = g.disk_box(p, rad) else {
+            return 0;
+        };
+        if lo[0] > hi[0] {
+            return 0;
+        }
+        let (sure, rim) = Grid::rim_bounds(rad);
+        let stride = self.bits.stride;
+        let mut count = 0;
+        for j in lo[1]..=hi[1] {
+            let dy = g.y0 + (j as f64 + 0.5) * g.c - p[1];
+            let h2 = rim - dy * dy;
+            if h2 < 0. {
+                continue;
+            }
+            let Some((i0, i1)) = g.span(g.x0, p[0], h2.sqrt(), lo[0], hi[0]) else {
+                continue;
+            };
+            let row = &self.bits.reach[j * stride..(j + 1) * stride];
+            let mut from = i0;
+            while let Some(i) = bit_at_or_above(row, from, i1) {
+                let dx = g.x0 + (i as f64 + 0.5) * g.c - p[0];
+                if Grid::within(dx, dy, rad, sure, rim) && !self.in_skin(g.idx(i, j)) {
+                    count += 1;
+                    if count == most {
+                        return count;
+                    }
+                }
+                from = i + 1;
+            }
+        }
+        count
+    }
+    /// Give the skin back to the passes: no wall pass is going to cut it. The
+    /// starts that found nothing else beside them are open again.
+    fn take_back_skin(&mut self) {
+        self.skin = vec![];
+        let g = self.g;
+        for t in std::mem::take(&mut self.thin) {
+            let Some((i, j)) = g.cell(t) else { continue };
+            for jj in j.saturating_sub(3)..=(j + 3).min(g.ny - 1) {
+                for ii in i.saturating_sub(3)..=(i + 3).min(g.nx - 1) {
+                    self.dead[g.idx(ii, jj)] = false;
+                    self.reopened(g.idx(ii, jj));
+                }
+            }
+        }
+        self.candidates.clear();
     }
     /// Mark the disk cleared; returns how many material cells it cleared.
     ///
@@ -2425,6 +2490,25 @@ fn wall_piece_is_clear(
 }
 /// Work one chord of a wall piece may spend proving itself clear.
 const WALL_PIECE_WORK: u64 = 200_000;
+/// The stroke a queued move at depth was made from (`Stroke::curve`); a helix
+/// has none.
+fn flat_stroke(curve: &Curve) -> Option<Stroke> {
+    match *curve {
+        Curve::Line { start, end } => Some(Stroke::line([start[0], start[1]], [end[0], end[1]])),
+        Curve::Arc {
+            start,
+            end,
+            center,
+            sweep_rad,
+            ..
+        } => Some(Stroke {
+            a: [start[0], start[1]],
+            b: [end[0], end[1]],
+            arc: Some(([center[0], center[1]], sweep_rad)),
+        }),
+        Curve::Helix { .. } => None,
+    }
+}
 /// The length of a stroke.
 fn stroke_length(s: Stroke) -> f64 {
     match s.arc {
@@ -2473,9 +2557,21 @@ const FIT_FRACTION: f64 = 0.25;
 /// cell for material next to a wall that the grid does not count
 /// (`Layer::reachable`), and the stroke fit tolerance.
 const STEER_MARGIN_CELLS: f64 = 0.5 + FIT_FRACTION;
+/// The band along the walls whose material no pass is run for, beyond what the
+/// steering grid keeps the passes off a wall: a share of the declared width,
+/// and `SKIN_MOST` of it with that (`EngagementFrontPlan::wall_skin`).
+const SKIN: f64 = 0.3;
+const SKIN_MOST: f64 = 0.75;
+/// Where there is such a band, a step loaded under this share of its target
+/// is made only if it takes `SKIN_SHARE` of the target from beyond the band.
+const SKIN_LOAD: f64 = 0.8;
+const SKIN_SHARE: f64 = 0.25;
 /// Steps of a pass followed before its strokes are proven: an unproven
 /// stroke then costs at most this much planning again, not the whole pass.
 const PROOF_CHUNK: usize = 384;
+/// The contact a stroke proven to meet no material may have by the proof's own
+/// rounding (degrees): at a 100 mm radius, a chip of a millionth of a mm.
+const NO_CONTACT_DEG: f64 = 0.01;
 /// How much narrower a pass is steered after a stroke of it was not proven.
 const RETRY_SCALE: f64 = 0.95;
 struct PassMark {
@@ -3117,6 +3213,27 @@ impl EngagementFrontPlan {
             + FIT_FRACTION * c
     }
 
+    /// How far the band along the walls that is left to the wall pass reaches
+    /// beyond what the steering grid keeps the passes off a wall (mm).
+    /// `None`: this level has no wall pass round its whole boundary, or no
+    /// room for a band of a grid cell.
+    ///
+    /// The passes come as close to a wall as ever, and what they meet there
+    /// they cut. But where one runs out against a wall the front thins to a
+    /// sliver, and between its arc and the wall a cusp stands: no pass runs on
+    /// along the wall for the one or starts for the other. The wall pass goes
+    /// by there anyway. It meets nothing thicker for it than `SKIN_MOST` of the
+    /// declared width, so on a straight wall its contact stays within the
+    /// limit, and nothing at all along the rest of the wall.
+    fn wall_skin(&self, c: f64) -> Option<f64> {
+        if !self.wall_pass || self.wall_loops().is_empty() {
+            return None;
+        }
+        let kept_off = self.grid_clearance(c) - self.r - self.op.radial_allowance_mm;
+        let skin = (SKIN * self.width).min(SKIN_MOST * self.width - kept_off);
+        (skin >= c).then_some(skin)
+    }
+
     fn build_layer(&mut self, stock: &Stock, cancel: &impl CancelSignal) -> Result<(), String> {
         let g = self.grid_for(stock)?;
         let n = g.nx * g.ny;
@@ -3248,6 +3365,17 @@ impl EngagementFrontPlan {
                 .collect();
             assert!(reachable == by_distance, "reachable cells");
         }
+        let skin = match self.wall_skin(g.c) {
+            Some(thick) if n <= DENSE_CELLS => {
+                match cells2_within(g.c, need - self.r + 0.5 * g.c + thick, true) {
+                    Some(d2) => {
+                        Near::new(&pack(&outside), stride, whole.0, whole.1, d2, cancel)?.grown
+                    }
+                    None => vec![],
+                }
+            }
+            _ => vec![],
+        };
         // Stock: whole-cell upper bounds, so no material is ever missed.
         let [snx, sny] = stock.dimensions();
         let step = stock.cell_widths_mm();
@@ -3298,6 +3426,7 @@ impl EngagementFrontPlan {
             dead: vec![false; n],
             candidates: vec![],
             thin: vec![],
+            skin,
             z: self.z,
             material_guard,
             journal: vec![],
@@ -3312,8 +3441,9 @@ impl EngagementFrontPlan {
     }
 
     /// Recompute air/cleared start candidates: allowed centres whose cutter
-    /// disk is clear of material while reachable material is within a few
-    /// grid cells. Returns the reachable material area left.
+    /// disk is clear of material while reachable material that is not left to
+    /// the wall pass is within a few grid cells. Returns the area of that
+    /// material left.
     ///
     /// The two distances are asked of the material bits grown by a disk
     /// (`Near`) rather than of two distance transforms of the whole grid;
@@ -3324,12 +3454,13 @@ impl EngagementFrontPlan {
         let layer = self.layer.as_mut().unwrap();
         let g = layer.g;
         let stride = layer.bits.stride;
-        let cells: usize = layer
-            .bits
-            .reach
-            .iter()
-            .map(|w| w.count_ones() as usize)
-            .sum();
+        let to_clear: std::borrow::Cow<'_, [u64]> = if layer.skin.is_empty() {
+            layer.bits.reach.as_slice().into()
+        } else {
+            let words = layer.bits.reach.iter().zip(&layer.skin);
+            words.map(|(reach, skin)| reach & !skin).collect()
+        };
+        let cells: usize = to_clear.iter().map(|w| w.count_ones() as usize).sum();
         let left = cells as f64 * g.c * g.c;
         let candidates = if g.nx * g.ny > DENSE_CELLS {
             front_tiles::candidates(layer, r, cancel)?
@@ -3345,7 +3476,7 @@ impl EngagementFrontPlan {
                         .transpose()
                 };
             let blocked = near(&layer.bits.any, r + g.c, cancel)?;
-            let beside = near(&layer.bits.reach, r + 3. * g.c, cancel)?;
+            let beside = near(&to_clear, r + 3. * g.c, cancel)?;
             let mut candidates = vec![];
             if let Some(beside) = &beside {
                 for j in 0..g.ny {
@@ -3389,7 +3520,9 @@ impl EngagementFrontPlan {
         let g = layer.g;
         let n = g.nx * g.ny;
         let mat: Vec<bool> = (0..n).map(|k| layer.material(k)).collect();
-        let reach: Vec<bool> = (0..n).map(|k| mat[k] && layer.reachable[k]).collect();
+        let reach: Vec<bool> = (0..n)
+            .map(|k| mat[k] && layer.reachable[k] && !layer.in_skin(k))
+            .collect();
         let left = reach.iter().filter(|&&b| b).count() as f64 * g.c * g.c;
         let dmat = edt(&g, &mat, &NeverCancelled).expect("uncancelled");
         let dk = edt(&g, &reach, &NeverCancelled).expect("uncancelled");
@@ -3402,7 +3535,8 @@ impl EngagementFrontPlan {
     }
 
     /// Validate candidate `k` locally against the current grid: returns the
-    /// unit direction towards the nearest reachable material.
+    /// unit direction towards the nearest reachable material, if some of what
+    /// is there is not left to the wall pass.
     ///
     /// Read from the layer's material bits (#202); `candidate_direction_scan`
     /// is the plain scan of the disk it replaces and must agree with it to
@@ -3420,6 +3554,9 @@ impl EngagementFrontPlan {
                 return None;
             }
             let (_, q, d) = layer.nearest_set(&layer.bits.reach, p, rad)?;
+            if !layer.skin.is_empty() && layer.clearing_cells(p, rad, 1) == 0 {
+                return None;
+            }
             Some([(q[0] - p[0]) / d.max(1e-12), (q[1] - p[1]) / d.max(1e-12)])
         })();
         #[cfg(test)]
@@ -3443,18 +3580,20 @@ impl EngagementFrontPlan {
         let p = layer.g.center(k);
         let c = layer.g.c;
         let mut blocked = false;
+        let mut to_clear = false;
         let mut nearest: Option<(f64, Point)> = None;
         layer.g.for_disk(p, self.r + 3. * c, |q, qc, d| {
             if layer.material(q) {
                 if d <= self.r + c {
                     blocked = true;
                 }
+                to_clear |= layer.reachable[q] && !layer.in_skin(q);
                 if layer.reachable[q] && nearest.is_none_or(|(b, _)| d < b) {
                     nearest = Some((d, qc));
                 }
             }
         });
-        if blocked {
+        if blocked || !to_clear {
             return None;
         }
         let (d, q) = nearest?;
@@ -3839,6 +3978,20 @@ impl EngagementFrontPlan {
             if !a.is_finite() || a < 0.02 * target {
                 end = if a.is_finite() { 2 } else { 3 };
                 break;
+            }
+            // A light step that takes little but the skin left to the wall
+            // pass is not made: a pass that comes to a wall ends there
+            // instead of running along it with a sliver of engagement.
+            if !layer.skin.is_empty() && !remnant && load(phi, layer) < SKIN_LOAD * target {
+                let q = [
+                    p[0] + ds * metallic::cos(th + phi),
+                    p[1] + ds * metallic::sin(th + phi),
+                ];
+                let enough = (SKIN_SHARE * target / (c * c)).ceil() as usize;
+                if layer.clearing_cells(q, r, enough) < enough {
+                    end = 0;
+                    break;
+                }
             }
             roll_steps = roll_steps.saturating_add(1);
             th += phi;
@@ -4670,21 +4823,7 @@ impl EngagementFrontPlan {
         // before it arrived in. Read from the queue, so a stretch that is
         // rolled back and planned again continues what is still queued.
         let tangent = self.pending.back().and_then(|(curve, kind, _)| {
-            let s = match *curve {
-                Curve::Line { start, end } => Stroke::line([start[0], start[1]], [end[0], end[1]]),
-                Curve::Arc {
-                    start,
-                    end,
-                    center,
-                    sweep_rad,
-                    ..
-                } => Stroke {
-                    a: [start[0], start[1]],
-                    b: [end[0], end[1]],
-                    arc: Some(([center[0], center[1]], sweep_rad)),
-                },
-                Curve::Helix { .. } => return None,
-            };
+            let s = flat_stroke(curve)?;
             (*kind == MoveKind::Cut && s.b == pts[0])
                 .then(|| end_tangent(&s))
                 .flatten()
@@ -4947,6 +5086,12 @@ impl EngagementFrontPlan {
                     continue;
                 }
             };
+            if !self
+                .start_at_contact(stock, &base, cancel)
+                .inspect_err(|_| self.rollback(&base))?
+            {
+                continue;
+            }
             if std::mem::take(&mut self.remnant) {
                 self.report.remnant_passes += 1;
             }
@@ -4955,6 +5100,192 @@ impl EngagementFrontPlan {
             self.report.passes += 1;
             return Ok(true);
         }
+    }
+
+    /// Whether the exact proof finds no contact at all along `s` at this
+    /// level, with what `scene` holds cleared.
+    fn meets_nothing(
+        &self,
+        scene: &EngagementScene,
+        s: Stroke,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let motion = self.link_motion(s);
+        #[cfg(test)]
+        if tests::review_reasons(&motion).is_some() {
+            return Ok(false);
+        }
+        let options = EngagementOptions::default();
+        let report = scene.check_leading(&motion, self.r, NO_CONTACT_DEG, options, cancel)?;
+        Ok(report.status == EngagementStatus::Bounded)
+    }
+
+    /// `s` at this level as a link at the cutting feed.
+    fn link_motion(&self, s: Stroke) -> Motion {
+        Motion {
+            id: 0,
+            operation: self.op.id.clone(),
+            tool: self.op.tool.clone(),
+            feed_mm_min: Some(self.op.feed_mm_min),
+            kind: MoveKind::Link,
+            curve: s.curve(self.z),
+        }
+    }
+
+    /// Add the queued move `i`, if it is a cut or a link at depth, to what
+    /// `scene` holds cleared.
+    fn clear_queued(&self, scene: &mut EngagementScene, i: usize) -> Result<(), String> {
+        let (curve, kind, _) = &self.pending[i];
+        match flat_stroke(curve) {
+            Some(s) if matches!(kind, MoveKind::Link | MoveKind::Cut) => {
+                let motion = self.link_motion(s);
+                let sweep = ClearedSweep::from_motion(&motion, self.r, self.op.tolerance_mm)?;
+                scene.append(sweep)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Start the pass queued since `base` where it first meets material.
+    ///
+    /// The steering grid knows the front to about a cell, so a pass starts a
+    /// little off it and its first strokes, or the first part of one, go
+    /// through air. What the exact proof shows to meet nothing is not cut:
+    /// the link to the pass goes on to where the contact begins, straight
+    /// there from its last corner if that way is proven to meet nothing
+    /// either, and otherwise from where the pass started. What the pass cuts
+    /// is unchanged: the rest of its strokes, every one proven already. So
+    /// are the marks on the grid: what is no longer passed over was clear.
+    ///
+    /// Returns whether the pass stands. One that meets nothing from end to
+    /// end (the grid held cells for material that the cuts beside them had
+    /// taken) is not made: only its marks are kept, which are true.
+    fn start_at_contact(
+        &mut self,
+        stock: &Stock,
+        base: &PassMark,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let (r, z) = (self.r, self.z);
+        let cuts = |kind: MoveKind| matches!(kind, MoveKind::Cut | MoveKind::Lead);
+        let Some(first) = (base.pending..self.pending.len()).find(|&i| cuts(self.pending[i].1))
+        else {
+            return Ok(true);
+        };
+        let link = first
+            .checked_sub(1)
+            .filter(|&i| i >= base.pending && self.pending[i].1 == MoveKind::Link);
+        let (mut scene, cursor) = self.committed_scene(stock, cancel)?;
+        let committed = scene.mark();
+        // Whether the links to the pass meet nothing either, all but the last.
+        let mut idle = true;
+        for i in base.pending..link.unwrap_or(first) {
+            if self.pending[i].1 == MoveKind::Link
+                && let Some(s) = flat_stroke(&self.pending[i].0)
+            {
+                idle = idle && self.meets_nothing(&scene, s, cancel)?;
+            }
+            self.clear_queued(&mut scene, i)?;
+        }
+        let before_link = scene.mark();
+        if let Some(i) = link {
+            self.clear_queued(&mut scene, i)?;
+        }
+        let at_start = scene.mark();
+        // The first stroke that is not proven free, and how much of it is.
+        let mut at = first;
+        let mut contact = None;
+        while let Some((curve, MoveKind::Cut, _)) = self.pending.get(at)
+            && let Some(s) = flat_stroke(curve)
+        {
+            if self.meets_nothing(&scene, s, cancel)? {
+                self.clear_queued(&mut scene, at)?;
+                at += 1;
+                continue;
+            }
+            let (mut free, mut met) = (0., 1.);
+            for _ in 0..8 {
+                let middle = 0.5 * (free + met);
+                if self.meets_nothing(&scene, stroke_part(s, 0., middle), cancel)? {
+                    free = middle;
+                } else {
+                    met = middle;
+                }
+            }
+            contact = Some((s, free));
+            break;
+        }
+        if at == self.pending.len() && idle {
+            scene.restore(before_link);
+            let old = link.and_then(|i| flat_stroke(&self.pending[i].0));
+            let nothing = match old {
+                Some(s) => self.meets_nothing(&scene, s, cancel)?,
+                None => true,
+            };
+            scene.restore(committed);
+            self.proof = Some((scene, cursor));
+            if nothing {
+                self.pending.truncate(base.pending);
+                let replans = self.report.engagement_replans;
+                self.report = base.report.clone();
+                self.report.engagement_replans = replans;
+                self.position = base.position;
+            }
+            return Ok(!nothing);
+        }
+        let start = self.pending[first].0.start();
+        let start = [start[0], start[1]];
+        // The way there: from the link's last corner, or from the start.
+        let mut way = None;
+        if let Some((s, free)) = contact {
+            let to = stroke_part(s, 0., free).b;
+            if metallic::hypot(to[0] - start[0], to[1] - start[1]) > 0.01 * r {
+                scene.restore(at_start);
+                let step = Stroke::line(start, to);
+                if self.guides.stroke_geometry_fits_radius(step, r)
+                    && self.meets_nothing(&scene, step, cancel)?
+                {
+                    way = Some((s, free, step, first));
+                }
+                scene.restore(before_link);
+                if let Some(i) = link
+                    && let Some(old) = flat_stroke(&self.pending[i].0)
+                {
+                    let leg = Stroke::line(old.a, to);
+                    if self.guides.stroke_geometry_fits_radius(leg, r)
+                        && self.meets_nothing(&scene, leg, cancel)?
+                        && self.meets_nothing(&scene, old, cancel)?
+                    {
+                        way = Some((s, free, leg, i));
+                    }
+                }
+            }
+        }
+        scene.restore(committed);
+        self.proof = Some((scene, cursor));
+        let Some((s, free, way, from)) = way else {
+            return Ok(true);
+        };
+        let mut rest = self.pending.split_off(from);
+        for (curve, _, feed) in rest.drain(..at - from) {
+            let gone = flat_stroke(&curve).map_or(0., stroke_length);
+            if matches!(curve, Curve::Arc { .. }) {
+                self.report.arcs -= 1;
+            }
+            // `link` counts the leg that replaces this one.
+            if feed.is_some() && feed == self.link_feed {
+                self.report.fast_links -= 1;
+                self.report.fast_link_mm -= gone;
+            } else if feed.is_some() {
+                self.report.thinned_links -= 1;
+                self.report.thinned_link_mm -= gone;
+            }
+        }
+        rest[0].0 = stroke_part(s, free, 1.).curve(z);
+        self.report.certified_strokes += 1;
+        self.link(stock, [way.a[0], way.a[1], z], [way.b[0], way.b[1], z], cancel)?;
+        self.pending.extend(rest);
+        Ok(true)
     }
 
     /// A straight last leg from `a` to `front`, if there is one that meets
@@ -5631,6 +5962,34 @@ impl EngagementFrontPlan {
         Ok(())
     }
 
+    /// The passes along the walls, after the level's own. Whether they are
+    /// planned: where one cannot be while the passes left a skin for it, that
+    /// skin is given back to them, and the walls come after it is cleared.
+    ///
+    /// All or nothing: a phase that stops part-way (a cancellation, a
+    /// refusal) leaves nothing queued or marked, so asking again plans every
+    /// wall again rather than finishing the level without some.
+    fn wall_phase(&mut self, stock: &Stock, cancel: &impl CancelSignal) -> Result<bool, String> {
+        self.layer.as_mut().unwrap().journal.clear();
+        let mark = self.checkpoint();
+        let skipped = self.report.wall_passes_skipped;
+        let planned = if self.wall_runs {
+            self.plan_wall_runs(stock, cancel)
+        } else {
+            self.plan_walls(stock, cancel)
+        };
+        let refused = planned.is_err() || self.report.wall_passes_skipped > skipped;
+        let cancelled = planned.is_err() && cancel.is_cancelled();
+        if refused && !cancelled && !self.layer.as_ref().unwrap().skin.is_empty() {
+            self.rollback(&mark);
+            self.corner_cap_refused = false;
+            self.layer.as_mut().unwrap().take_back_skin();
+            return Ok(false);
+        }
+        planned.inspect_err(|_| self.rollback(&mark))?;
+        Ok(true)
+    }
+
     /// One pass along every wall loop of the region (`with_wall_pass`).
     ///
     /// The loops are the pocket guides' own boundary strokes: the exact
@@ -5716,7 +6075,6 @@ impl EngagementFrontPlan {
             };
             let mut order: Vec<usize> = (0..wall.len()).collect();
             order.sort_by(|a, b| span(&wall[*b]).total_cmp(&span(&wall[*a])).then(a.cmp(b)));
-            self.layer.as_mut().unwrap().journal.clear();
             let mark = self.checkpoint();
             let from = self.pending.len();
             let mut entry = None;
@@ -6061,7 +6419,6 @@ impl EngagementFrontPlan {
                     (before, strokes)
                 }
             };
-            self.layer.as_mut().unwrap().journal.clear();
             let mark = self.checkpoint();
             let from = self.pending.len();
             let mut entered = self
@@ -6997,12 +7354,7 @@ impl EngagementFrontPlan {
             }
             if !self.plan_pass(stock, cancel)? {
                 if (self.wall_pass || self.wall_runs) && !self.walls_done {
-                    self.walls_done = true;
-                    if self.wall_runs {
-                        self.plan_wall_runs(stock, cancel)?;
-                    } else {
-                        self.plan_walls(stock, cancel)?;
-                    }
+                    self.walls_done = self.wall_phase(stock, cancel)?;
                     continue;
                 }
                 let here = self.position;
@@ -7374,6 +7726,7 @@ mod tests {
             dead: vec![false; n],
             candidates: vec![],
             thin: vec![],
+            skin: vec![],
             z: 0.,
             material_guard: 1e-4,
             journal: vec![],
@@ -7435,6 +7788,7 @@ mod tests {
             dead: vec![false; n],
             candidates: vec![],
             thin: vec![],
+            skin: vec![],
             z: 0.,
             material_guard: 1e-4,
             journal: vec![],
@@ -7472,6 +7826,7 @@ mod tests {
             dead: vec![false; n],
             candidates: vec![],
             thin: vec![],
+            skin: vec![],
             z: 0.,
             material_guard: 1e-4,
             journal: vec![],
@@ -10700,18 +11055,27 @@ mod tests {
         let end = last_link_end(&plan);
         let from = plan.pending.iter().find(|p| p.1 == MoveKind::Cut).unwrap();
         assert_eq!(from.0.start(), end, "the pass starts where the link ends");
-        let discarded: Vec<Point> = starts
-            .iter()
-            .filter(|(_, front)| (front[0] - end[0]).hypot(front[1] - end[1]) < 1e-9)
-            .map(|(q, _)| *q)
+        // The link goes on from the front to the first contact, about a cell
+        // further, so the front the pass was planned from is one of these.
+        let moved: Vec<(Point, Point)> = starts
+            .into_iter()
+            .filter(|(_, front)| (front[0] - end[0]).hypot(front[1] - end[1]) < 2. * g.c)
             .collect();
-        assert!(!discarded.is_empty(), "the start did not move to the front");
+        assert!(!moved.is_empty(), "the start did not move to the front");
 
-        // How far outside what the queued moves pass over a cell lies.
+        // How far outside what the queued moves pass over a cell lies, with
+        // the leg to the front they were planned with (nothing is on it).
+        let mut moves: Vec<Curve> = plan.pending.iter().map(|p| p.0.clone()).collect();
+        let last = plan.pending.iter().rfind(|p| p.1 == MoveKind::Link);
+        let start = last.unwrap().0.start();
+        moves.extend(moved.iter().map(|(_, front)| Curve::Line {
+            start,
+            end: [front[0], front[1], z],
+        }));
         let outside = |k: usize| {
             let p = g.center(k);
-            let near = |(curve, _, _): &Pending| distance_to_path(curve, p);
-            plan.pending.iter().map(near).fold(f64::INFINITY, f64::min) - r
+            let near = moves.iter().map(|curve| distance_to_path(curve, p));
+            near.fold(f64::INFINITY, f64::min) - r
         };
         // The strokes lie within a quarter cell of the steps that marked.
         let fit = FIT_FRACTION * g.c + 1e-6;
@@ -10728,7 +11092,7 @@ mod tests {
         }
         // Marking the leg to the discarded start would have shown: the cutter
         // there covers cells further out than that.
-        for q in discarded {
+        for (q, _) in moved {
             let shown = (0..cells)
                 .filter(|&k| {
                     let p = g.center(k);
@@ -10771,6 +11135,196 @@ mod tests {
             }
             assert!(length < 5., "{length}");
         }
+    }
+
+    /// Plan passes until the level has none left, committing each to the
+    /// stock. How many there were.
+    fn cut_the_passes(plan: &mut EngagementFrontPlan, stock: &mut Stock) -> usize {
+        let m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let mut passes = 0;
+        while plan.plan_pass(stock, &NeverCancelled).unwrap() {
+            passes += 1;
+            while let Some((curve, kind, feed)) = plan.pending.pop_front() {
+                let motion = Motion {
+                    id: plan.next_id,
+                    operation: plan.op.id.clone(),
+                    tool: plan.op.tool.clone(),
+                    kind,
+                    curve,
+                    feed_mm_min: feed.or(Some(plan.op.feed_mm_min)),
+                };
+                plan.next_id += 1;
+                let delta = stock
+                    .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                    .unwrap();
+                stock.apply_delta(&delta).unwrap();
+            }
+        }
+        passes
+    }
+
+    /// A 26 mm square pocket with a wall pass, its passes planned and
+    /// committed and its walls not yet: the walls' lines are 2 and 28.
+    fn square_pocket_before_its_walls() -> (EngagementFrontPlan, Stock) {
+        let (plan, mut stock) = bounded_grid_plan(
+            30.,
+            Some(serde_json::json!([
+                [2., 2., 0.],
+                [28., 2., 0.],
+                [28., 28., 0.],
+                [2., 28., 0.]
+            ])),
+        );
+        let mut plan = plan.with_wall_pass(true);
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        cut_the_passes(&mut plan, &mut stock);
+        (plan, stock)
+    }
+
+    /// The reachable cells with material away from the pocket's corners, by
+    /// how far they are from the nearest wall.
+    fn left_along_the_walls(plan: &EngagementFrontPlan) -> Vec<f64> {
+        let layer = plan.layer.as_ref().unwrap();
+        let g = layer.g;
+        (0..g.nx * g.ny)
+            .filter(|&k| layer.material(k) && layer.reachable[k])
+            .filter_map(|k| {
+                let [x, y] = g.center(k).map(|v| (v - 2.).min(28. - v));
+                (x.max(y) > 4.).then_some(x.min(y))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_cusps_along_a_wall_are_left_to_the_wall_pass() {
+        let (mut plan, stock) = square_pocket_before_its_walls();
+        // The passes keep 1.875 cells of 0.1 mm off a wall, and leave a band
+        // of 0.3 x 1.5 mm beyond that to the wall pass: cusps stand in it,
+        // none reaches out of it (by more than a cell), and that is under
+        // half the 1.5 mm the wall pass may take.
+        let left = left_along_the_walls(&plan);
+        assert!(left.len() > 100, "{} cells", left.len());
+        let deepest = left.iter().copied().fold(0., f64::max);
+        assert!(deepest < 0.1875 + 0.45 + 0.1, "{deepest} mm off a wall");
+        // One pass round the walls takes them, on the walls' own offset, and
+        // proven within the limit but for the stretch into each corner.
+        assert_eq!(plan.wall_phase(&stock, &NeverCancelled), Ok(true));
+        assert_eq!(left_along_the_walls(&plan), Vec::<f64>::new());
+        assert_eq!(plan.report.wall_passes, 1);
+        assert_eq!(plan.report.wall_passes_skipped, 0);
+        let entered = plan.report.confined_stroke_mm;
+        assert!(entered < 8., "{entered} mm of the walls as entry motion");
+    }
+
+    #[test]
+    fn a_wall_phase_that_is_cancelled_is_planned_whole_when_asked_again() {
+        let (mut plan, stock) = square_pocket_before_its_walls();
+        let here = plan.position;
+        let mut polls = 0;
+        loop {
+            let cancel = CancelAfter(AtomicUsize::new(polls));
+            match plan.wall_phase(&stock, &cancel) {
+                Ok(planned) => {
+                    assert!(planned);
+                    break;
+                }
+                Err(e) => {
+                    assert!(e.contains("cancel"), "{e}");
+                    assert!(plan.pending.is_empty(), "{:?}", plan.pending);
+                    assert_eq!((plan.report.wall_passes, plan.position), (0, here));
+                    assert!(!left_along_the_walls(&plan).is_empty());
+                    polls = 2 * polls + 1;
+                }
+            }
+        }
+        assert!(polls > 8, "cancelled at {polls} polls at most");
+        assert_eq!(plan.report.wall_passes, 1);
+        assert_eq!(left_along_the_walls(&plan), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn walls_that_cannot_be_cut_give_their_cusps_back_to_the_passes() {
+        // No bound is found for a stroke on the walls' offset (4 and 26). The
+        // wall pass is refused as before, but not with what was left for it:
+        // the passes take that up first, and only then are the walls refused.
+        fn on_the_offset(motion: &Motion) -> bool {
+            let on = |v: f64| (v - 4.).abs() < 1e-6 || (v - 26.).abs() < 1e-6;
+            let (a, b) = (motion.curve.start(), motion.curve.end());
+            (0..2).any(|k| on(a[k]) && on(b[k]))
+        }
+        let (mut plan, mut stock) = square_pocket_before_its_walls();
+        let cusps = left_along_the_walls(&plan).len();
+        force_where(on_the_offset, UnresolvedReason::Resolution);
+        assert_eq!(plan.wall_phase(&stock, &NeverCancelled), Ok(false));
+        assert!(plan.pending.is_empty() && plan.layer.as_ref().unwrap().skin.is_empty());
+        let passes = cut_the_passes(&mut plan, &mut stock);
+        let refused = plan.wall_phase(&stock, &NeverCancelled).unwrap_err();
+        force(None);
+        assert!(refused.contains("is not proven"), "{refused}");
+        assert!(plan.pending.is_empty());
+        let left = left_along_the_walls(&plan).len();
+        assert!(passes > 0 && left < cusps / 4, "{left} of {cusps} cells");
+    }
+
+    #[test]
+    fn a_pass_starts_where_it_first_meets_material() {
+        // The strip's face is the line x = 4 (rows cleared at x = 6 by a
+        // cutter of radius 2), so the cutter touches it where its centre
+        // comes to x = 6. The link must bring it there, meeting nothing, and
+        // the first cut must start there, not a grid cell off in air. A cut
+        // is 0.4 mm long or so and split to 1/256.
+        let (mut plan, stock) = strip_along_the_wall();
+        assert!(plan.plan_pass(&stock, &NeverCancelled).unwrap());
+        for (curve, kind, _) in &plan.pending {
+            if *kind == MoveKind::Link {
+                assert!(matches!(curve, Curve::Line { .. }), "{curve:?}");
+                assert!(curve.end()[0] > 6. - 1e-4, "{curve:?} meets the strip");
+            }
+        }
+        let cut = plan.pending.iter().find(|p| p.1 == MoveKind::Cut).unwrap();
+        let x = cut.0.start()[0];
+        assert!((x - 6.).abs() < 0.01, "the first cut starts at x = {x}");
+        for w in plan.pending.make_contiguous().windows(2) {
+            assert_eq!(w[0].0.end(), w[1].0.start());
+        }
+    }
+
+    #[test]
+    fn a_pass_that_meets_nothing_is_not_made() {
+        // The grid is told of the strip again after the stock has lost it:
+        // cells left standing for material that is gone. No move is made for
+        // them, and they do not stay to be planned for again.
+        let (mut plan, mut stock) = strip_along_the_wall();
+        let m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let along = Motion {
+            id: 100,
+            operation: "cleared".into(),
+            tool: m.tools[0].id.clone(),
+            feed_mm_min: Some(100.),
+            kind: MoveKind::Cut,
+            curve: Curve::Line {
+                start: [5., 5., plan.z],
+                end: [5., 21., plan.z],
+            },
+        };
+        let tool = m.tools[0].prepare().unwrap();
+        let delta = stock
+            .preview_sweep(&tool, &along, 1., m.sweep, &NeverCancelled)
+            .unwrap();
+        stock.apply_delta(&delta).unwrap();
+        let here = plan.position;
+        assert!(plan.refresh(&NeverCancelled).unwrap() > 5.);
+        assert!(!plan.plan_pass(&stock, &NeverCancelled).unwrap());
+        assert!(plan.pending.is_empty(), "{:?}", plan.pending);
+        assert_eq!((plan.report.passes, plan.position), (0, here));
+        assert!(plan.refresh(&NeverCancelled).unwrap() < 0.1);
     }
 
     #[test]
