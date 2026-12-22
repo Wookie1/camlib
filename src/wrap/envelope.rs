@@ -384,14 +384,18 @@ impl Cuts {
                     from = to;
                 }
             }
-            out.areas.extend(reach.areas.iter().map(|(tip, edges)| Area {
-                blade,
-                tip: *tip,
-                edges: edges.clone(),
-                about: edges.iter().flatten().fold(
-                    [f64::INFINITY, f64::NEG_INFINITY],
-                    |[a, b], p| [a.min(p[1]), b.max(p[1])],
-                ),
+            out.areas.extend(reach.areas.iter().map(|(tip, edges)| {
+                Area {
+                    blade,
+                    tip: *tip,
+                    edges: edges.clone(),
+                    about: edges
+                        .iter()
+                        .flatten()
+                        .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], p| {
+                            [a.min(p[1]), b.max(p[1])]
+                        }),
+                }
             }));
         }
         for (i, piece) in out.pieces.iter().enumerate() {
@@ -1403,10 +1407,19 @@ mod tests {
         }
         // One that bridges the key from rim to rim; the skin beside it.
         let rim = 391f64.sqrt();
-        assert!(!proven(&cuts, [[2., -3., rim], [4., -3., rim], [3., 3., rim]]));
+        assert!(!proven(
+            &cuts,
+            [[2., -3., rim], [4., -3., rim], [3., 3., rim]]
+        ));
         let skin = |x: f64, turn: f64| [x, 20. * turn.sin(), 20. * turn.cos()];
-        assert!(proven(&cuts, [skin(2., 0.3), skin(3., 0.3), skin(2.5, 0.35)]));
-        assert!(!proven(&cuts, [skin(2., 0.1), skin(3., 0.1), skin(2.5, 0.3)]));
+        assert!(proven(
+            &cuts,
+            [skin(2., 0.3), skin(3., 0.3), skin(2.5, 0.35)]
+        ));
+        assert!(!proven(
+            &cuts,
+            [skin(2., 0.1), skin(3., 0.1), skin(2.5, 0.3)]
+        ));
     }
 
     #[test]
@@ -1448,14 +1461,20 @@ mod tests {
         // side of a groove is.
         assert!(!halves(&facet).iter().all(|f| proven(&cuts, *f)));
         let side = |x: f64, d: f64| [x, d * 0.9801987 - 0.1899968, 18.99905 + d];
-        assert!(proven(&cuts, [side(4., 0.05), side(6., 0.05), side(5., 0.15)]));
+        assert!(proven(
+            &cuts,
+            [side(4., 0.05), side(6., 0.05), side(5., 0.15)]
+        ));
         // And the mesh has the ridge: 0.05 under its top a place is 0.035
         // from either groove, more than the error.
         let mesh = left(&cuts, &axis(), &|| false).unwrap();
         volume(&mesh);
         for k in 0..=40 {
             let p = [4. + 0.05 * f64::from(k), 0., 19.192_885 - 0.05];
-            assert!((times_round(mesh.iter().copied(), p) - 1.).abs() < 1e-6, "{p:?}");
+            assert!(
+                (times_round(mesh.iter().copied(), p) - 1.).abs() < 1e-6,
+                "{p:?}"
+            );
         }
     }
 
@@ -1478,7 +1497,10 @@ mod tests {
         let floor = |x: f64, turn: f64| [x, 18. * turn.sin(), 18. * turn.cos()];
         let across = [floor(3.5, 0.5), floor(4.5, 0.5), floor(4.025, 0.52)];
         assert!(!proven(&cuts, across));
-        assert!(proven(&cuts, [floor(3.2, 0.5), floor(3.8, 0.5), floor(3.5, 0.52)]));
+        assert!(proven(
+            &cuts,
+            [floor(3.2, 0.5), floor(3.8, 0.5), floor(3.5, 0.52)]
+        ));
     }
 
     #[test]

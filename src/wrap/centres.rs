@@ -90,9 +90,8 @@ pub(super) fn places(
         run.most.moves.extend(moves);
     }
     let radius = cutter.definition().diameter_mm / 2.;
-    let on_bar = |[a, b]: &[Station; 2]| {
-        a.x.min(b.x) - radius < x_mm[1] && a.x.max(b.x) + radius > x_mm[0]
-    };
+    let on_bar =
+        |[a, b]: &[Station; 2]| a.x.min(b.x) - radius < x_mm[1] && a.x.max(b.x) + radius > x_mm[0];
     if !run.most.moves.iter().any(on_bar) {
         return refuse(&op.id, "the work lies off the bar".into());
     }

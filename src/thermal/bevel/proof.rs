@@ -342,9 +342,8 @@ fn swept(pose: &PoseMove, sheet: [f64; 2], fine: f64) -> Result<Vec<([Vec3; 4], 
 /// How often two paths of short lines cross. A point on a line counts to its
 /// left, so a path through a corner of the other crosses it once.
 fn met(a: &[P2], b: &[P2]) -> usize {
-    let left = |p: P2, q: P2, r: P2| {
-        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]) >= 0.
-    };
+    let left =
+        |p: P2, q: P2, r: P2| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]) >= 0.;
     let extent = |t: &[P2], k: usize| {
         t.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |e, p| {
             [e[0].min(p[k]), e[1].max(p[k])]
