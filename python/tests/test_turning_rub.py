@@ -339,14 +339,15 @@ class NotClearedTest(unittest.TestCase):
     def test_a_head_over_the_nose_in_front_of_the_edge_meets_the_bar(self):
         # The first pass's nose center is at r 18.8 in the r 20 bar, the head's underside 1 mm above it. Between there
         # and the bar's surface the edge has cut to z -0.716 .. -0.698 from the nose center; the nose's front is at
-        # -0.8. A head to -0.75 stands in the bar the edge has yet to cut, one to -0.6 follows the edge.
-        self.assertTrue(-0.8 < -0.75 < self.edge(1) < self.edge(1.2) < -0.6)
+        # -0.8. A head to -0.75 stands in the bar the edge has yet to cut. Above the plane of the face the bar comes down
+        # as the last turn left it, the 0.25 mm feed farther back: one to -0.4 follows the edge.
+        self.assertTrue(-0.8 < -0.75 < self.edge(1) and self.edge(1.2) + 0.25 < -0.4)
         with self.assertRaisesRegex(
             Exception,
             r"rough: the holder would hit stock the cutting edge has not yet cut away \(.* moving to r 18\.800, z -48\.000",
         ):
             rough(with_head(-0.75, 1)).plan()
-        self.assertEqual(len(rough(with_head(-0.6, 1)).plan().reports), 1)
+        self.assertEqual(len(rough(with_head(-0.4, 1)).plan().reports), 1)
 
     def after_a_pass(self, first, heel_front_mm):
         """The bar turned to r 16 by ``first`` (nose center at r 16.8, its nose's front stopping at z -20.01), then a

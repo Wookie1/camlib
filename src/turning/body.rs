@@ -115,10 +115,13 @@ pub struct InsertBody {
     /// toward +z, leaving the nose): the axis the rake turns about.
     pub edge_deg: f64,
     /// A face grooving blade curved to follow the groove (its maker's
-    /// diameter range for it, [min, max] mm): off the centre plane it stays
-    /// at the radius of its outline, so its body reaches no farther than
-    /// the outline. Every face groove it cuts must lie in the range. None:
-    /// a straight blade, checked as its straight body.
+    /// diameter range for the first cut, [min, max] mm: the least diameter
+    /// of its inner wall and the greatest of its outer one). In a groove
+    /// within the range its body reaches no farther than its outline off
+    /// the centre plane; its first plunge must lie there. In a later plunge
+    /// outside it the side that does not fit stands out by its own circle
+    /// (`rub::BladeCurve`), into the groove already cut. None: a straight
+    /// blade, checked as its straight body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curved_for_diameter_mm: Option<[f64; 2]>,
     /// A grooving or face grooving blade's own front and side clearance

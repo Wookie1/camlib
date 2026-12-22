@@ -749,7 +749,8 @@ class TurningTool:
       for an ``InsertOutline`` not built by ``TurningInsert`` (grooving,
       threading and face grooving inserts know theirs).
     - ``curved_for_diameter_mm``: a face grooving blade curved to follow
-      the groove, its maker's (min, max) diameter range; without it the
+      the groove, its maker's (min, max) diameter range for the first cut
+      (its inner wall at least, its outer wall at most); without it the
       blade is checked as straight.
     - the holder's ``y_mm`` (and a ``Bar``'s ``axis_y_mm``), or the holder
       as its maker's model: ``Holder.from_model(ToolModel(...))`` (#110).
@@ -1417,7 +1418,10 @@ class TurnFaceGroove:
     """Face grooving with a ``FaceGrooveInsert`` tool: axial plunges across a
     groove declared in ``TurningJob.face_grooves`` (same radii and bottom),
     overlapping by ``overlap_mm``, in pecks of ``peck_mm`` if set. The blade
-    is checked to stay inside the declared groove below the face."""
+    is checked to stay inside the declared groove below the face, and clear
+    of the ring standing beside each plunge: they go from the inner wall
+    outward where that is clear, else from the outer wall inward, or from the
+    largest plunge a curved blade fits."""
 
     id: str
     tool: str

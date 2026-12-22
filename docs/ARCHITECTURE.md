@@ -210,7 +210,10 @@ can say clear, violation or uncertain honestly.
   its closed form for a straight move, the enclosure of an arc piece's by its
   chord, and a threading pass's, whose groove climbs: each piece of the body
   is traced back round the axis, the tool back along the lead, to where its
-  neighbouring material met the seated face). An arc is checked in pieces
+  neighbouring material met the seated face). The feed of the part of a turn
+  since the work beside a point met the face is counted on every other cut,
+  and a face grooving blade is held to the ring beside its plunge, less the
+  rings recorded for the plunges before it. An arc is checked in pieces
   (each inside the triangle of its ends and their tangents' corner, within a
   quarter of the tolerance), each against the stock the pieces before it
   leave, and committed as one move. The insert that is checked is its body

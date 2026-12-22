@@ -98,16 +98,58 @@
 //! factors' box: exactly the piece's own edge at the face, and never less
 //! than the truth. Where that is in the seated face's shadow grown by the
 //! guard, the face cut the material, that angle ago or that angle and k
-//! whole turns (the shadow k·P back), if the pass had begun by then. What
-//! is left is compared with the stock at the radius the material is at. A
-//! piece that is found in the stock is cut in two and each half looked at
-//! again, until it is clear or no larger than the guard: refused then.
+//! whole turns (the tool, and its plane, k·P back), if the pass had begun by
+//! then. What is left is compared with the stock at the radius the material
+//! is at. A piece that is found in the stock is cut in two and each half
+//! looked at again, until it is clear or no larger than the guard: refused
+//! then.
 //!
-//! Limits (each on the refusing side but the last):
+//! A cut fed along the work is a thread too, of a small lead (#252, `Feed`):
+//! the material beside a point s below the face's plane met the face
+//! s / (2π·v) of a turn earlier at most, v its distance from the axis along
+//! the plane, with the tool that part of the feed f back. At 0.25 mm a turn,
+//! 3 mm below the face at r 16, that is 0.0075 mm: more than the guard at
+//! ordinary feeds. So every point must be clear with that much added ahead of
+//! it, along the move. The share of a turn is taken from the least v the
+//! piece has (in a bore: the least its part in the stock has), so it is
+//! linear in s, and the hull of the piece's points with those ahead of them
+//! holds every point's. What is above the plane, a clamp over the face, was
+//! last cut up to a whole turn before: it must be a whole feed behind the
+//! edge. Two bounds take the place of the count:
+//!
+//! - of a move toward the axis (facing, a plunge outside) the body below the
+//!   plane is not counted: the material at depth s is at the radius
+//!   √(v² + s²), and that falls behind by s²/2v, so that even a side with no
+//!   clearance is at most f²/(8π²·v) in the way (greatest at s = f/2π):
+//!   0.0001 mm for 0.3 mm a turn at r 10, 0.001 at r 1.1, and less with any
+//!   clearance, none once its tangent is f/(2π·v). Nearer the axis than that
+//!   what stands is the core every cut to the centre leaves: not refused;
+//! - within a nose radius of the axis (or a feed, the greater) the share is
+//!   taken as there. (A given move that belongs to no operation of the setup
+//!   has no feed that is known, and is held without it.)
+//!
+//! A face grooving blade plunges into the face, where the stock's outer
+//! radius says nothing of the ring beside it: the bins keep the surface over
+//! its groove. Its body is exposed as any other's, less the rings earlier
+//! plunges opened (`TurnStock::rings`, `ring_sides`), and what is left below
+//! the face is in the ring that stands outside or inside this plunge. (Its
+//! face was counted as closed outward, so a straight blade's outer side,
+//! which stands out below the plane by s²/2r, was planned into the ring
+//! outside its first plunge.) A straight blade's sides are its body's. A
+//! blade curved to follow its groove is held by its sides' circles, the
+//! outer wall of the least first groove in its maker's range and the inner
+//! wall of the greatest (`BladeCurve`): the side at the radius v on the
+//! plane, moved off its circle of radius a by v - a, is s below it at
+//! √((v - a)² + a² + 2(v - a)√(a² - s²)), which leaves v one way only as s
+//! grows, so its two ends hold every depth.
+//!
+//! Limits (each on the refusing side):
 //! - An arc piece's exposed set is enclosed within its sagitta (above). In a
 //!   bore the body is the hull of its images at the piece's points. An arc
 //!   read back that strays from its circle by nearly the whole tolerance
 //!   leaves no rectangle R: only the face where it is counts there.
+//! - What the feed adds ahead of a point is held to the stock as the point
+//!   is: a point is refused up to that much in front of standing stock.
 //! - A thread's piece is cut `MOST_CUTS` times at most.
 //! - The stock a move finds holds, per z bin, the highest material left in
 //!   the bin, lowered where an earlier sweep certainly cleared part of it
@@ -115,10 +157,6 @@
 //!   the sweep's curved end); the space under an overhang counts as stock.
 //! - The face is the polygon the body is built from (arcs circumscribed
 //!   within 0.00015 x their radius, `tool.rs`).
-//! - A face grooving blade's groove is not in the stock found (it is no part
-//!   of the outside surface), so its face still counts as closed toward the
-//!   open side: its body against the ring that stands outside a plunge is
-//!   not checked here, only against the part's own groove (`ops.rs`).
 use super::ops::hull;
 use std::f64::consts::TAU;
 
@@ -140,9 +178,6 @@ fn dot(a: P2, b: P2) -> f64 {
 /// frame: the piece, grown by the guard square.
 pub(crate) struct Shield {
     points: Vec<P2>,
-    /// The direction it has no end in: a face grooving blade's (module
-    /// note), None for every other tool.
-    open: Option<P2>,
     /// What it is grown by, a rectangle by its lowest and highest corner:
     /// the guard square, or what an arc piece leaves of it (`drawn_in`).
     guard: [P2; 2],
@@ -191,21 +226,19 @@ impl ArcPiece {
 }
 
 impl Shield {
-    /// `face`: a convex polygon; `open`: the unit axis direction it counts as
-    /// closed toward (a face grooving blade's, module note).
-    pub(crate) fn new(face: &[P2], open: Option<P2>, guard: f64) -> Option<Self> {
+    /// `face`: a convex polygon.
+    pub(crate) fn new(face: &[P2], guard: f64) -> Option<Self> {
         let points = hull(face.to_vec());
         if points.is_empty() {
             return None;
         }
         let mut shield = Shield {
             points,
-            open,
             guard: [[-guard; 2], [guard; 2]],
             planes: vec![],
         };
         // The side normals of a sum of convex sets are those of its terms:
-        // the polygon's, and the axes (the square's sides and the ray's).
+        // the polygon's, and the axes (the square's sides).
         let mut normals: Vec<P2> = vec![[1., 0.], [-1., 0.], [0., 1.], [0., -1.]];
         let n = shield.points.len();
         if n >= 2 {
@@ -222,24 +255,20 @@ impl Shield {
         }
         shield.planes = normals
             .into_iter()
-            .filter_map(|n| shield.support(n).map(|c| (n, c)))
+            .map(|n| (n, shield.support(n)))
             .collect();
         Some(shield)
     }
 
-    /// How far the shield reaches along the unit direction `n` (None: it
-    /// has no end that way).
-    fn support(&self, n: P2) -> Option<f64> {
-        if self.open.is_some_and(|open| dot(n, open) > 1e-12) {
-            return None;
-        }
+    /// How far the shield reaches along the unit direction `n`.
+    fn support(&self, n: P2) -> f64 {
         let reach = self
             .points
             .iter()
             .map(|p| dot(n, *p))
             .fold(f64::NEG_INFINITY, f64::max);
         let corner = |k: usize| n[k] * self.guard[usize::from(n[k] > 0.)][k];
-        Some(reach + (corner(0) + corner(1)))
+        reach + (corner(0) + corner(1))
     }
 
     /// The largest shield of this kind that lies in this one wherever an
@@ -258,7 +287,6 @@ impl Shield {
         }
         let mut shield = Shield {
             points: self.points.clone(),
-            open: self.open,
             guard,
             planes: vec![],
         };
@@ -266,7 +294,7 @@ impl Shield {
         shield.planes = self
             .planes
             .iter()
-            .filter_map(|&(n, _)| shield.support(n).map(|c| (n, c)))
+            .map(|&(n, _)| (n, shield.support(n)))
             .collect();
         Some(shield)
     }
@@ -283,9 +311,7 @@ impl Shield {
         if l > 0. {
             // The sweep's own sides, along the move.
             for m in [[by[1] / l, -by[0] / l], [-by[1] / l, by[0] / l]] {
-                if let Some(c) = self.support(m) {
-                    out.push((m, 0., c + dot(m, from)));
-                }
+                out.push((m, 0., self.support(m) + dot(m, from)));
             }
         }
         out
@@ -539,6 +565,181 @@ pub(crate) fn radii(piece: &[P3], c: P2, inner: bool, across: bool) -> Vec<P2> {
         .collect()
 }
 
+/// The plane a seat puts the cutting face in: y = slope · (u, v) from the
+/// nose centre. `seat`: where it puts the unit u and the unit v of the
+/// tool's frame, as (u, v, y).
+fn seat_slope([e, f]: &[P3; 2]) -> P2 {
+    let det = e[0] * f[1] - f[0] * e[1];
+    [
+        (e[2] * f[1] - f[2] * e[1]) / det,
+        (e[0] * f[2] - f[0] * e[2]) / det,
+    ]
+}
+
+/// What a cutting move's feed adds to the checks (module note).
+pub(crate) struct Feed {
+    /// The advance in one turn of the spindle, along each direction the move
+    /// has over the step. Empty: none known.
+    pub(crate) ways: Vec<P2>,
+    /// In a bore: the least radius of the hole the step finds.
+    pub(crate) hole: Option<f64>,
+    /// The nearest to the axis the advance is counted for: closer in, as if
+    /// there.
+    pub(crate) least: f64,
+}
+
+/// A part of a tool piece: its points (u, v, y) from the nose centre, each
+/// with how far ahead of it the feed moves what it must keep clear of.
+pub(crate) type Lagging = Vec<(P3, Vec<P2>)>;
+
+impl Feed {
+    /// A convex piece in the parts below and above the plane the face is
+    /// seated in, with the feed counted. `centres`: the nose centre's places
+    /// over the step; `insert`: the piece is the insert's, whose top is the
+    /// face itself.
+    pub(crate) fn lagging(
+        &self,
+        piece: &[P3],
+        seat: &[P3; 2],
+        centres: &[P2],
+        insert: bool,
+    ) -> Vec<Lagging> {
+        if self.ways.is_empty() {
+            return vec![piece.iter().map(|p| (*p, vec![])).collect()];
+        }
+        let slope = seat_slope(seat);
+        let whole: Vec<P3> = piece
+            .iter()
+            .map(|p| [p[0], p[1], dot(slope, [p[0], p[1]]) - p[2]])
+            .collect();
+        let deep = range(whole.iter().map(|p| p[2]));
+        let off = piece.iter().map(|p| p[2].abs()).fold(0., f64::max);
+        // The least place along the plane of anything beside the piece that
+        // is in the stock, less what the tilt of the plane takes off the
+        // rate it is neared at.
+        let near = match self.hole {
+            Some(hole) => (hole * hole - off * off).max(0.).sqrt(),
+            None => {
+                range(piece.iter().map(|p| p[1]))[0] + range(centres.iter().map(|c| c[1]))[0]
+            }
+        };
+        let advance = self.ways.iter().map(|w| w[0].hypot(w[1])).fold(0., f64::max);
+        let near = near - slope[1].abs() * off - slope[0].abs() * advance / TAU;
+        let rate = 1. / (TAU * near.max(self.least));
+        let halves = if deep[0] < -NOISE && deep[1] > NOISE {
+            Vec::from(cut(&whole, 2, 0.))
+        } else {
+            vec![whole]
+        };
+        halves
+            .into_iter()
+            .map(|half| {
+                let depths = range(half.iter().map(|p| p[2]));
+                let turns = |depth: f64| {
+                    if depths[0] < -NOISE {
+                        // Above the plane: cut a whole turn ago at most.
+                        1.
+                    } else if !insert && depths[1] * rate > 0.5 {
+                        // Below it: no more than half a turn.
+                        0.5
+                    } else {
+                        depth.max(0.) * rate
+                    }
+                };
+                let above = depths[0] < -NOISE;
+                half.iter()
+                    .map(|p| {
+                        let share = turns(p[2]);
+                        let ahead = |way: &P2| {
+                            // (Toward the axis the material's own radius,
+                            // which falls behind, covers it below the plane.)
+                            let out = if above { way[1] } else { way[1].max(0.) };
+                            [share * way[0], share * out]
+                        };
+                        let y = dot(slope, [p[0], p[1]]) - p[2];
+                        ([p[0], p[1], y], self.ways.iter().map(ahead).collect())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// `radii` of a part with the feed counted: each point, and each ahead of
+/// it.
+pub(crate) fn lagging_radii(part: &Lagging, c: P2, inner: bool, across: bool) -> Vec<P2> {
+    part.iter()
+        .flat_map(|(p, ahead)| {
+            let at = radii(std::slice::from_ref(p), c, inner, across);
+            let moved: Vec<P2> = ahead
+                .iter()
+                .flat_map(|d| at.iter().map(move |q| [q[0] + d[0], q[1] + d[1]]))
+                .collect();
+            at.into_iter().chain(moved)
+        })
+        .collect()
+}
+
+/// A face grooving blade curved to follow its groove (module note).
+pub(crate) struct BladeCurve {
+    /// The radii of the grooves its outer and its inner side follow: the
+    /// least first groove's outer wall, the greatest one's inner wall.
+    pub(crate) outer: f64,
+    pub(crate) inner: f64,
+    /// How far below its face it reaches, and the tangent of its clearance
+    /// below its front edge.
+    pub(crate) deep: f64,
+    pub(crate) front: f64,
+}
+
+impl BladeCurve {
+    /// How far from the spindle axis a side that follows the radius `curve`
+    /// is, `deep` below the centre plane, where the blade cuts at the radius
+    /// `v`: the side's circle, moved so that it passes `v` on the plane. It
+    /// moves away from `v` one way only, so its whole height is between the
+    /// two.
+    fn side(&self, v: f64, curve: f64) -> f64 {
+        let (deep, off) = (self.deep.min(curve), v - curve);
+        let level = (curve * curve - deep * deep).max(0.).sqrt();
+        (off * off + curve * curve + 2. * off * level).max(0.).sqrt()
+    }
+
+    /// Where a piece of the blade's outline may be by radius, over its whole
+    /// height, with its nose centre at `c`: points (u, r) whose hull holds
+    /// it. `feed`: the advance toward -u in one turn.
+    pub(crate) fn radii(&self, piece: &[P3], c: P2, feed: f64) -> Vec<P2> {
+        let near = range(piece.iter().map(|p| c[1] + p[1]))[0].max(feed);
+        let ahead = if feed > 0. {
+            (self.deep * (feed / (TAU * near) - self.front)).max(0.)
+        } else {
+            0.
+        };
+        piece
+            .iter()
+            .flat_map(|p| {
+                let (u, v) = (c[0] + p[0], c[1] + p[1]);
+                let sides = [
+                    v,
+                    v.min(self.side(v, self.inner)),
+                    v.max(self.side(v, self.outer)),
+                ];
+                sides.into_iter().flat_map(move |r| [[u, r], [u - ahead, r]])
+            })
+            .collect()
+    }
+}
+
+/// The sides of a ring removed from the stock, [z0, z1, r0, r1], grown by the
+/// guard.
+pub(crate) fn ring_sides([z0, z1, r0, r1]: [f64; 4], guard: f64) -> Vec<(P2, f64)> {
+    vec![
+        ([1., 0.], z1 + guard),
+        ([-1., 0.], guard - z0),
+        ([0., 1.], r1 + guard),
+        ([0., -1.], guard - r0),
+    ]
+}
+
 /// A thread's credit goes back this many turns at most (a tool piece spans
 /// a few leads; the turns farther back are left out, which only refuses).
 const MOST_TURNS: u32 = 4096;
@@ -595,7 +796,6 @@ impl Thread {
         guard: f64,
     ) -> Self {
         let [e, f] = seat;
-        let det = e[0] * f[1] - f[0] * e[1];
         let shields = faces
             .iter()
             .filter_map(|face| {
@@ -603,7 +803,7 @@ impl Thread {
                     .iter()
                     .map(|p| [p[0] * e[0] + p[1] * f[0], p[0] * e[1] + p[1] * f[1]])
                     .collect();
-                Shield::new(&seated, None, guard)
+                Shield::new(&seated, guard)
             })
             .collect();
         Self {
@@ -611,10 +811,7 @@ impl Thread {
             by: path[1],
             turn,
             shields,
-            slope: [
-                (e[2] * f[1] - f[2] * e[1]) / det,
-                (e[0] * f[2] - f[0] * e[2]) / det,
-            ],
+            slope: seat_slope(seat),
             inner,
             guard,
         }
@@ -962,9 +1159,8 @@ mod tests {
     /// face's lower boundary is convex and its upper one concave, each
     /// straight between vertices: how far the square is from being beside
     /// the face there is least at an end, a vertex, or where being too low
-    /// and being too high are equal. `up`: with the ray of a face counted as
-    /// closed toward +v (or, false, -v): the one side alone.
-    fn in_shield(face: &[P2], up: Option<bool>, guard: f64, x: P2) -> bool {
+    /// and being too high are equal.
+    fn in_shield(face: &[P2], guard: f64, x: P2) -> bool {
         let (lo, hi) = face
             .iter()
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| {
@@ -976,7 +1172,7 @@ mod tests {
         }
         // (Most points are nowhere near.)
         let v = range(face.iter().map(|p| p[1]));
-        if up.is_none() && (x[1] + guard < v[0] || x[1] - guard > v[1]) {
+        if x[1] + guard < v[0] || x[1] - guard > v[1] {
             return false;
         }
         let mut us = vec![a, b];
@@ -988,28 +1184,11 @@ mod tests {
             .filter_map(|u| span(face, u))
             .map(|[low, high]| [low - (x[1] + guard), x[1] - guard - high])
             .collect();
-        match up {
-            Some(true) => off.iter().any(|d| d[0] <= 0.),
-            Some(false) => off.iter().any(|d| d[1] <= 0.),
-            None => {
-                off.iter().any(|d| d[0].max(d[1]) <= 0.)
-                    || off.windows(2).any(|w| {
-                        let (p, q) = (w[0][0] - w[0][1], w[1][0] - w[1][1]);
-                        p * q < 0. && w[0][0] + p / (p - q) * (w[1][0] - w[0][0]) <= 0.
-                    })
-            }
-        }
-    }
-
-    /// The direction a face is closed toward in `in_shield`'s cases.
-    fn open(up: Option<bool>) -> Option<P2> {
-        up.map(|up| if up { [0., 1.] } else { [0., -1.] })
-    }
-
-    /// Every third case not closed toward either side, as every tool's face
-    /// but a face grooving blade's is; the others toward +v and -v.
-    fn side(case: usize) -> Option<bool> {
-        [None, Some(true), Some(false)][case % 3]
+        off.iter().any(|d| d[0].max(d[1]) <= 0.)
+            || off.windows(2).any(|w| {
+                let (p, q) = (w[0][0] - w[0][1], w[1][0] - w[1][1]);
+                p * q < 0. && w[0][0] + p / (p - q) * (w[1][0] - w[0][0]) <= 0.
+            })
     }
 
     fn inside(polygon: &[P2], x: P2, slack: f64) -> bool {
@@ -1081,7 +1260,6 @@ mod tests {
         let (guard, margin) = (0.01, 2e-3);
         let (mut exposed_points, mut shielded_points) = (0, 0);
         for case in 0..60 {
-            let up = side(case);
             let face = numbers.polygon([0., 0.], 3.);
             let centre = [2. * (numbers.next() - 0.5), 2. * (numbers.next() - 0.5)];
             let body = numbers.polygon(centre, 4.);
@@ -1090,7 +1268,7 @@ mod tests {
             }
             let from = [10. * numbers.next(), 20. + 5. * numbers.next()];
             let by = [6. * (numbers.next() - 0.5), 6. * (numbers.next() - 0.5)];
-            let shield = Shield::new(&face, open(up), guard).unwrap();
+            let shield = Shield::new(&face, guard).unwrap();
             let at = |polygon: &[P2], t: f64| -> Vec<P2> {
                 polygon
                     .iter()
@@ -1114,7 +1292,7 @@ mod tests {
                     .chain((0..=last).map(|k| k as f64 / steps as f64))
                     .any(|s| {
                         let local = [x[0] - from[0] - s * by[0], x[1] - from[1] - s * by[1]];
-                        in_shield(&face, up, g, local)
+                        in_shield(&face, g, local)
                     })
             };
             assert!(by[0].hypot(by[1]) / steps as f64 <= margin / 2.);
@@ -1170,8 +1348,8 @@ mod tests {
         // A face 2 wide and 4 high, moving 10 along -u from u 0.
         let face = [[-1., 0.], [1., 0.], [1., 4.], [-1., 4.]];
         let square = |u: f64, v: f64| vec![[u, v], [u + 1., v], [u + 1., v + 1.], [u, v + 1.]];
-        let run = |body: &[P2], open: Option<P2>| {
-            let shield = [Shield::new(&face, open, 0.).unwrap()];
+        let run = |body: &[P2]| {
+            let shield = [Shield::new(&face, 0.).unwrap()];
             let end: Vec<P2> = body.iter().map(|p| [p[0] - 10., p[1]]).collect();
             exposed_line(body, &end, &shield, [0., 0.], [-10., 0.])
         };
@@ -1184,31 +1362,29 @@ mod tests {
                 })
         };
         // Within the face: never exposed.
-        assert!(run(&square(-0.5, 3.), None).is_empty());
+        assert!(run(&square(-0.5, 3.)).is_empty());
         // 3 behind the face's back (u 4..5): exposed from its start until
         // its front (u 4) reaches the face's first place (u 1).
-        let behind = extent(&run(&square(4., 3.), None));
+        let behind = extent(&run(&square(4., 3.)));
         assert!(
             (behind[0] - 1.).abs() < 1e-9 && (behind[1] - 5.).abs() < 1e-9,
             "{behind:?}"
         );
         // Ahead of the face: all along.
-        let ahead = extent(&run(&square(-4., 3.), None));
+        let ahead = extent(&run(&square(-4., 3.)));
         assert!(
             (ahead[0] + 14.).abs() < 1e-9 && (ahead[1] + 3.).abs() < 1e-9,
             "{ahead:?}"
         );
         // Beyond the face, above or below it: all along, even at its u. (Above
-        // it was counted as clear, whatever stood there, #252; only a face
-        // grooving blade's face still is.)
+        // it was counted as clear, whatever stood there, #252.)
         for v in [5., -3.] {
-            let beyond = extent(&run(&square(-0.5, v), None));
+            let beyond = extent(&run(&square(-0.5, v)));
             assert!(
                 (beyond[0] + 10.5).abs() < 1e-9 && (beyond[1] - 0.5).abs() < 1e-9,
                 "{beyond:?}"
             );
         }
-        assert!(run(&square(-0.5, 5.), Some([0., 1.])).is_empty());
         // An edge that leans back from the nose (a 95 degree side angle): a
         // body above the nose, in front of the edge there, meets what the
         // edge has yet to cut. In the same place within a face whose edge is
@@ -1216,8 +1392,8 @@ mod tests {
         let lean = 4. * 5f64.to_radians().tan();
         let leaning = [[-1., 0.], [1., 0.], [1., 4.], [lean - 1., 4.]];
         let head = vec![[-0.9, 3.], [0.5, 3.], [0.5, 3.9], [-0.9, 3.9]];
-        assert!(run(&head, None).is_empty());
-        let shield = [Shield::new(&leaning, None, 0.).unwrap()];
+        assert!(run(&head).is_empty());
+        let shield = [Shield::new(&leaning, 0.).unwrap()];
         let end: Vec<P2> = head.iter().map(|p| [p[0] - 10., p[1]]).collect();
         let ahead = extent(&exposed_line(&head, &end, &shield, [0., 0.], [-10., 0.]));
         assert!((ahead[0] + 10.9).abs() < 1e-9, "{ahead:?}");
@@ -1268,7 +1444,6 @@ mod tests {
         fn clear(
             &self,
             face: &[P2],
-            up: Option<bool>,
             g: f64,
             x: P2,
             t: f64,
@@ -1279,7 +1454,7 @@ mod tests {
                 .chain((0..=last).rev().map(|k| k as f64 / steps as f64))
                 .any(|s| {
                     let c = self.at(s);
-                    in_shield(face, up, g, [x[0] - c[0], x[1] - c[1]])
+                    in_shield(face, g, [x[0] - c[0], x[1] - c[1]])
                 })
         }
     }
@@ -1298,7 +1473,6 @@ mod tests {
         let (guard, margin, steps) = (0.05, 4e-3, 500);
         let (mut exposed_points, mut by_sweep, mut cases) = (0, 0, 0);
         for case in 0..36 {
-            let up = side(case);
             let face = numbers.polygon([0., 0.], 1.);
             let centre = [2.4 * (numbers.next() - 0.5), 1.2 * (numbers.next() - 0.5)];
             let body = numbers.polygon(centre, 1.2);
@@ -1317,7 +1491,7 @@ mod tests {
                 slack: if case % 5 == 0 { 0.002 } else { 0. },
             };
             assert!(arc.length() / steps as f64 <= 2. * margin);
-            let shield = [Shield::new(&face, open(up), guard).unwrap()];
+            let shield = [Shield::new(&face, guard).unwrap()];
             let polygons = exposed_arc(&body, &shield, &arc.piece());
             let samples = points_of(&body);
             for k in 0..=12 {
@@ -1325,10 +1499,10 @@ mod tests {
                 let c = arc.at(t);
                 for w in &samples {
                     let x = [c[0] + w[0], c[1] + w[1]];
-                    if in_shield(&face, up, guard + margin, *w) {
+                    if in_shield(&face, guard + margin, *w) {
                         continue;
                     }
-                    if arc.clear(&face, up, guard + margin, x, t, steps) {
+                    if arc.clear(&face, guard + margin, x, t, steps) {
                         by_sweep += 1;
                         continue;
                     }
@@ -1346,7 +1520,7 @@ mod tests {
                     let t = k as f64 / 100.;
                     let c = arc.at(t);
                     inside(&body, [x[0] - c[0], x[1] - c[1]], near)
-                        && !arc.clear(&face, up, less, *x, t, steps)
+                        && !arc.clear(&face, less, *x, t, steps)
                 });
                 assert!(
                     found,
@@ -1374,7 +1548,7 @@ mod tests {
         let face = [[-1., 0.], [1., 0.], [1., 2.], [-1., 2.]];
         let body = vec![[1.4, 0.5], [2.4, 0.5], [2.4, 1.5], [1.4, 1.5]];
         let guard = 0.05;
-        let shield = [Shield::new(&face, None, guard).unwrap()];
+        let shield = [Shield::new(&face, guard).unwrap()];
         let half = (1.5f64 / 100.).asin();
         let arc = Arc {
             centre: [0., 100.],
@@ -1399,7 +1573,7 @@ mod tests {
             let c = arc.at(t);
             for w in points_of(&body) {
                 let x = [c[0] + w[0], c[1] + w[1]];
-                if !arc.clear(&face, None, guard, x, t, 600) {
+                if !arc.clear(&face, guard, x, t, 600) {
                     first = first.min(x[0]);
                     assert!(!stock(x), "{x:?} at {t}");
                 }
@@ -1629,7 +1803,7 @@ mod tests {
             // Under the face as if the groove ran square to the axis: what
             // passed before, clear in every case with a level seat.
             if tilt == 0. {
-                let square = [Shield::new(&faces[0], None, 1e-3).unwrap()];
+                let square = [Shield::new(&faces[0], 1e-3).unwrap()];
                 let flat: Vec<P2> = body.iter().map(|p| [p[0], p[1]]).collect();
                 assert!(exposed_fixed(&flat, &square).is_empty(), "{case:?}");
             }
@@ -1641,7 +1815,7 @@ mod tests {
     #[test]
     fn the_fixed_exposed_part_is_the_body_less_the_shields() {
         let face = [[-1., 0.], [1., 0.], [1., 3.], [-1., 3.]];
-        let shield = [Shield::new(&face, None, 0.01).unwrap()];
+        let shield = [Shield::new(&face, 0.01).unwrap()];
         // A body 4 wide over the face: its parts beside the face (beyond
         // the guard) are exposed, nothing within it.
         let body = [[-2., 0.5], [2., 0.5], [2., 2.], [-2., 2.]];
@@ -1665,15 +1839,12 @@ mod tests {
             .sum();
         assert!((area - 2. * 0.99 * 1.5).abs() < 1e-6, "{area}");
         // A body inside the face: nothing. One that goes on past the face's
-        // end: that much of it. (Counted as closed toward that side, a face
-        // grooving blade's, nothing.)
+        // end: that much of it.
         let within = [[-0.5, 0.5], [0.5, 0.5], [0.5, 2.9], [-0.5, 2.9]];
         assert!(exposed_fixed(&within, &shield).is_empty());
         let past = [[-0.5, 0.5], [0.5, 0.5], [0.5, 9.], [-0.5, 9.]];
         let parts = exposed_fixed(&past, &shield);
         assert_eq!(parts.len(), 1);
         assert!(parts[0].iter().all(|p| p[1] >= 3.01 - 1e-9), "{parts:?}");
-        let closed = [Shield::new(&face, Some([0., 1.]), 0.01).unwrap()];
-        assert!(exposed_fixed(&past, &closed).is_empty());
     }
 }

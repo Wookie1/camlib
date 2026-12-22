@@ -4803,7 +4803,16 @@ roughing setup its allowance.
   reference the inner corner) across an annular groove in the front face.
   The groove is declared on the setup, `TurningSetup(face_grooves=(FaceGroove(r_in,
   r_out, bottom_z),))`, within the flat front face; below the face the blade
-  is checked to stay inside it. The stock records the ring as removed
+  is checked to stay inside it and clear of the ring standing beside each
+  plunge (#252). The plunges go from the inner wall outward where that is
+  clear; where the blade's outer side would rub in the ring outside its
+  first plunge, from the outer wall inward, the usual practice ("Always
+  start at the largest diameter and work inward": Sandvik Coromant, [Face
+  grooving](https://www.sandvik.coromant.com/en-us/knowledge/parting-and-grooving/face-grooving));
+  and with a curved blade that fits neither end, from the largest plunge it
+  fits, inward and then outward. A groove with no plunge the blade's curve
+  can enter first is refused, with the least and greatest diameters it can.
+  The stock records the ring as removed
   (`state.stock()["rings"]`; its radius bounds still count it as possible
   material, which keeps other tools' checks conservative). Each plunge
   feeds from one `clearance_mm` in front of the face in hand under the
@@ -5084,8 +5093,11 @@ roughing setup its allowance.
       ISO, grooving, threading and face grooving inserts; declared for a
       drawn `InsertOutline`.
     - `curved_for_diameter_mm`: a face grooving blade curved to follow the
-      groove, its maker's (min, max) diameter range; every groove it cuts
-      must lie in it. Without it the blade is checked as straight.
+      groove, its maker's (min, max) diameter range for the first cut: the
+      least diameter of its inner wall and the greatest of its outer one.
+      Its first plunge must lie in the range; later plunges may lie outside
+      it, where the side that does not fit is in the groove already cut.
+      Without it the blade is checked as straight.
     - A drill on the axis is a solid of revolution: its outline is its exact
       section, so it takes no seat or insert body (its holder's `y_mm`
       still).
@@ -5109,14 +5121,28 @@ roughing setup its allowance.
     space on the face's open side, outward of it outside and toward the
     axis in a bore, was counted as cleared too until #252: a holder's head
     over the nose, in front of a 95 degree edge that leans back from it,
-    stood in the uncut bar and was planned. A face grooving blade's body is
-    still held that way: only the part's own groove is checked beside it.)
+    stood in the uncut bar and was planned.)
+    The feed counts too: the work beside a point of the body met the
+    cutting face the part of a turn before that it has turned since, with
+    the tool that much of the feed back, and what is above the face (a
+    clamp) up to a whole turn before. So a side needs a little clearance
+    against the feed (0.0075 mm, 3 mm below the edge at radius 16 and
+    0.25 mm a turn), and a holder over the insert must stand a whole feed
+    behind the edge. A move toward the axis needs neither below the face:
+    the work's own radius clears it, to within 0.001 mm down to about a
+    millimetre from the axis.
     A straight move is decided exactly, in closed form, with nothing
     sampled along it. An arc is checked in pieces, each against everything
     the face has swept since that piece began (#252): along the piece's
     chord, with the arc's sagitta (at most a quarter of `tolerance_mm`)
     taken against the tool both ways, so a part is admitted only where it
     is proven clear and nothing is allowed for.
+
+    A face grooving blade is held, below the front face, to the ring that
+    stands outside and inside each plunge: all but the groove its earlier
+    plunges have cut (`stock["rings"]`). A straight blade's outer side
+    reaches out below its edge (√(r² + y²)) and needs its clearance there,
+    not only at the groove's wall.
 
     On a threading pass the crests stay, so what counts as cleared is the
     groove as it climbs with the lead (#252). The work turns down past the
