@@ -29,6 +29,11 @@ class Cutter:
     material: str
     neck: Neck | None = None
 
+    def __post_init__(self):
+        # The kind and then the sizes by name, so that one cutter equals itself read back from a file or the engine.
+        shape = sorted(self.shape, key=lambda field: (field[0] != "kind", field[0]))
+        object.__setattr__(self, "shape", tuple(shape))
+
     def to_dict(self):
         result = asdict(self)
         result["shape"] = dict(result["shape"])
