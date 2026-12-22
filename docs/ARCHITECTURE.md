@@ -48,6 +48,12 @@ while the Rust side does the planning and the checking.
      planned move; they are never part of that operation's cache entry, and
      the tool-change pose is still computed by every consumer from the
      position they leave.
+     A move is a tip curve and a law of the tool's axis (`motion::AxisLaw`):
+     along the setup's Z, turning at a steady rate, or with the rotary joints.
+     `Swarf`, `MultiaxisFinish` and `MultiaxisContour` (`src/multiaxis/`) and
+     the operations round a rotary axis (`src/wrap.rs` and its neighbours) are
+     `OperationPlan`s like the others; a tool that leans or turns needs
+     tri-dexel stock.
    - Lathe: `regeneration::run_turning` plans each operation with
      `turning::ops::TurnSession` when the run reaches it. Every move carries its
      exact `TurnDelta`.
@@ -435,6 +441,15 @@ none (its columns reach its box's faces).
   refusal says to move the parts, the work offset or the start inside the
   travel (#489).
 
+- **What a swarf pass is allowed** (`src/multiaxis/swarf.rs`, `CertifiedWalls`):
+  a straight flank cannot lie on a twisted wall, and the operation certifies how
+  far it goes in. The checks of the finished part know that wall from the
+  operation itself (`Config.swarf`; the job fills it in, for a posted program and
+  for later setups too) and lay it again, which gives the same certificate. On that
+  wall's faces a move, and the stock, may be that much deeper than the part
+  allows, never more than the operation's `wall_tolerance_mm`; everywhere else
+  the part's own tolerance stands. What was allowed is reported (`deviations`).
+
 ## Posting
 
 1. A `camlib.motion.Program` (typed events: motions, tool changes, spindle,
@@ -449,6 +464,10 @@ none (its columns reach its box's faces).
    controller decoder) reads the written blocks back into motion, which is
    compared with the source move within the machine's tolerance. A mismatch
    fails the post. The decoder never trusts the post that produced the output.
+   On a machine with rotary joints `camlib.multiaxis_post` does both: planned
+   moves of a turning tool are lowered to straight blocks (`src/pose_lowering.rs`)
+   and the decoder finds tip and axis by running the declared joints forward
+   (`Kinematics.pose`), which shares no code with the solving.
 5. Without Python, `src/gcode/` holds a port of the default post and decoder
    (`GCodePost`, `NativeGCodeDecoder`) driven by the same intent checker, and
    `src/post_job.rs` the whole `Job.post_nc` run (stock replay, machine model,

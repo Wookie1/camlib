@@ -305,7 +305,8 @@ with the reason. `camlib.cadquery.export_stock_mesh(solid)` gives one for a
 CadQuery solid with planar faces (curved faces are refused: their facets can
 cut inside the real stock).
 
-Milling stock is a height field (see [ARCHITECTURE.md](ARCHITECTURE.md)), so
+The milling stock of this page, `StockSpec`, is a height field (see
+[ARCHITECTURE.md](ARCHITECTURE.md)), so
 the mesh is converted conservatively: each cell may hold material up to the
 highest point of the mesh above it, and is certain only where its whole column
 is solid from the box's bottom up. Undercuts and voids count as possible
@@ -362,6 +363,8 @@ A finished run can be saved and reopened later without replanning; see
 ## Next
 
 - [Operations](operations.md): every operation, its parameters and limits.
+- [Multi-axis guide](multi-axis-guide.md): tilted setups, work round a rotary
+  axis, swarf and five-axis finishing, and declaring the machine for them.
 - [Postprocessors](posts.md): machines, controllers and writing your own post.
 - [Capabilities and limits](library-capabilities.md).
 

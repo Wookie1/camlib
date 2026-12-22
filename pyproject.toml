@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 # `camlib` (PyPI's `camlib` belongs to an unrelated project).
 name = "cam-engine"
 version = "0.1.0"
-description = "Python-programmable native CAM engine: three-axis milling, turning and plasma/laser cutting"
+description = "Python-programmable native CAM engine: 3 to 5-axis milling, turning and plasma/laser cutting"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/Apache-2.0.txt"]

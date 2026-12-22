@@ -1,4 +1,4 @@
-"""camlib: a three-axis CAM engine with a Rust core and a Python API.
+"""camlib: a CAM engine for milling, turning and sheet cutting with a Rust core and a Python API.
 
 The common names are available from the top level::
 

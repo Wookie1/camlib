@@ -21,9 +21,11 @@ parts into checked machine programs.
 - An **ordinary Python API** (`python/camlib`, bindings in `bindings/python`)
   drives it: jobs, setups, tools, machines and postprocessors are plain Python
   objects.
-- It covers **three-axis milling, turning (lathe) and plasma/laser cutting**. All
-  three use one `Setup` and one streamed run: every move arrives with the stock it
-  removes, so applications can play back, seek, cancel and save a run.
+- It covers **milling on three to five axes, turning (lathe), mill-turn and
+  plasma/laser cutting**. Milling, turning and cutting use one `Setup` and one
+  streamed run: every move arrives with the stock it removes, so applications can
+  play back, seek, cancel and save a run. Mill-turn is a job of its own
+  (`camlib.millturn.MillTurnJob`).
 - It **checks its own output**: moves against stock, fixtures and machine limits,
   stock against the target part, and every posted program decoded again and
   compared with the plan. A program with unaccepted findings is refused at export.
@@ -52,8 +54,12 @@ Do not add these. Open an issue to discuss first if you believe one is needed.
   a machine's real values.
 - **No application integrations or adapters** for specific products. Those live
   in the applications.
-- **No 4/5-axis yet.** It is planned (see the roadmap); do not add partial
-  rotary-axis behaviour outside those issues.
+- **No rotary axis that is not declared.** A machine's rotary joints come from its
+  owner (`camlib.Kinematics`: directions, centres, travel, rates), and a joint's
+  letter says nothing about which way it turns. The mathematics is in
+  [docs/multi-axis.md](docs/multi-axis.md); a change to it is derived there first.
+  What a tilted or turning tool cannot do yet is refused, never approximated by
+  the upright case.
 
 ## Correctness rules (non-negotiable)
 

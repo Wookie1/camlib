@@ -286,7 +286,9 @@ bodies and the angles.
 - The calibration of the rotary axes (where a centre of rotation really is) has
   no declared interval; measure it, and leave fixtures the room it needs.
 - A fed rotary move whose tip stands still has no tip feed, so its joint rate is
-  the post's to check, not this model's.
+  the post's to check, not this model's. The post times such a move so that the
+  spindle's gauge point keeps the programmed feed, slower where a joint's rate
+  asks for it.
 - Height-field stock cannot represent material under an overhang (#1). Model
   such material as protected convex solids or use a different stock engine;
   a height-field result is no proof beneath an omitted overhang.

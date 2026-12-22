@@ -83,8 +83,22 @@ Pocket, raster/offset Roughing, exterior-entry Contour without tabs and supplied
 paths. Their actual shoulder and curved-floor residual reaches the stock and
 material checks. Adaptive clearing and linear cutting ramps refuse these tools.
 
-Not supported: undercuts,
-4th/5th axis. Unsupported tool/operation
+A machine may have up to two rotary joints, in the table, the head or one in
+each ([how to write such jobs](multi-axis-guide.md)). What that does not
+include:
+
+- a tool that leans or turns on height-field stock: it needs `DexelStockSpec`;
+- avoid areas and containment of a setup for `Swarf`, `MultiaxisFinish`,
+  `MultiaxisContour`, `Wrap`, `RotaryRoughing` and `RotaryFinishing`: they are
+  regions of the XY plane and are refused (limits drawn in a wrapped operation's
+  own plane belong to that operation);
+- supplied toolpaths whose tool turns: the tool stands along the setup's Z;
+- feed scheduling (`schedule_post_feeds`) and with it
+  [recipe comparison](planning.md) on a machine with rotary joints;
+- lathe setups, declared blanks and the regeneration cache on a stock that
+  setups share. A lathe's C axis is [mill-turn](mill-turn.md).
+
+Unsupported tool/operation
 combinations and impossible dimensions are rejected before any motion.
 
 ## Linking and heights
@@ -320,6 +334,10 @@ part/stock checks always run:
 each move against the part, bore, chuck and stock as it is planned or
 replayed, and the stock against the part (material) after each operation.
 
+The checks of the finished part (`SolidCheck`, `Job(part=...)`, a surface
+`MaterialCheck`) allow a [swarf](operations.md#swarf-milling-swarf) pass the
+deviation it was certified with, on its own walls alone, and say so.
+
 ## Tolerances
 
 All dimensions are mm. Manufacturing budgets are separate from numerical guards:
@@ -342,7 +360,8 @@ different quantities; setting one does not replace another.
 ## Posting
 
 Machines and posts are Python; the named Haas NGC 2020 and Makera Carvera references, default post and declared dialects also
-run in Rust, without Python, with byte-identical output
+run in Rust, without Python, with byte-identical output. Posts for machines with
+rotary axes are Python, except setups held at an angle by a table
 ([Posting without Python](posts.md#posting-without-python-rust-webassembly)).
 The engine handles units, modal state, work
 frames, work and length offsets, tools, spindle/coolant, controller curve
@@ -382,6 +401,8 @@ subclasses require Python. Rust job replay does not yet support lathe setups.
 Python controller posts (examples): GRBL 1.1h (laser mode `M4 S`), Haas NGC, Makera Carvera,
 FANUC 0i-MB, FANUC lathe (G-code system A), LNC milling (LNC-M8000), Siemens 808D (native and ISO),
 Centroid CNC12 (mill, lathe and plasma), LinuxCNC QtPlasmaC, WinCNC plasma.
+With rotary axes: LinuxCNC, Haas NGC, FANUC 30i/31i/32i-B, SINUMERIK 840D sl and
+Centroid CNC12 ([modes and checks](posts.md#machines-with-rotary-axes)).
 
 ## Streaming, replay and reuse
 

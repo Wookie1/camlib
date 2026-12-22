@@ -112,11 +112,14 @@ optimizing code that is still changing is wasted effort. **So:** the roadmap
 finishes correctness, then milling, turning and plasma/laser, then multi-axis,
 and optimizes every toolpath last, against the benchmark.
 
-## 15. Multi-axis waits for its foundations
+## 15. Multi-axis rests on its foundations
 
 **Why:** rotary axes touch the stock model, kinematics, verification and
-posting; partial support would be unsafe. **So:** 4/5-axis work starts with the 3D
-stock model (#1) and declared machine kinematics (#2), in roadmap order.
+posting; partial support would be unsafe. **So:** 4- and 5-axis work was built on
+the 3D stock model (#1) and declared machine kinematics (#2), and stays on them:
+a tool that leans or turns cuts tri-dexel stock only, the machine's joints are
+declared and never guessed from a letter, and a move that cannot be proven
+against the part at every angle is not called clear.
 
 ## 16. Pull requests only, with green CI
 

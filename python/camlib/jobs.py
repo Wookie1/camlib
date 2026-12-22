@@ -843,6 +843,13 @@ class Job:
                         "runs only its Turn* operations, whose moves the turning planner checks as it makes them"
                     )
                 if limits is not None:
+                    if definition.get('kind') in ('swarf', 'multiaxis_finish', 'multiaxis_contour'):
+                        raise ValueError(
+                            f"{id}: an avoid area or a containment is a region of the setup's XY plane, which says "
+                            "nothing of a tool that leans: give what to keep off as the operation's part=, or as "
+                            "bodies of the machine (camlib.machine.MachineModel), and put this operation in a setup "
+                            "without them"
+                        )
                     if 'limits' in definition:
                         raise ValueError(
                             "give limits with OperationNode(limits=...) or the setup, not in the operation"

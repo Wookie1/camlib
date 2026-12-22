@@ -1523,7 +1523,7 @@ A field gives each contact sample a wanted axis `a*`:
 | Through a point | a point `P`, toward or away | the unit vector along `±(P − p)` |
 | Through a curve | a curve `c(t)`, toward or away | as a point, at the curve's nearest point to `p` (or at the pass's own parameter) |
 | Fixed | a direction | that direction (3+2 as a special case) |
-| Collision-driven | a base field and the assembly | the base axis turned, in the plane holding `n`, by the least angle at which 8.4 holds |
+| Collision-driven | a base field and the assembly | the base axis turned, in whichever direction needs least, by the least angle at which 8.4 holds: to within 0.1 degree of it wherever the way out is at least 2 degrees wide 2 degrees farther on (`Placer::avoid`, `src/multiaxis/field.rs`) |
 
 Smoothing is done **in the joints**, because that is where the limits
 are and where the singular direction shows:
