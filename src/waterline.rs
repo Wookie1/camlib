@@ -2033,7 +2033,10 @@ impl WaterlinePlan {
                         cutter.shape,
                         CutterShape::Ball | CutterShape::Flat | CutterShape::Bull { .. }
                     ) && cutter.center_cutting,
-                    "this operation needs a center-cutting ball, flat or bull-nose end mill".into(),
+                    format!(
+                        "this operation needs a center-cutting ball, flat or bull-nose end mill{}",
+                        cutter.shape.why_not_upright()
+                    ),
                 ),
                 (
                     !matches!(cutter.shape, CutterShape::Flat | CutterShape::Bull { .. })

@@ -125,6 +125,8 @@ _EXPORTS = {
             "EndMill",
             "BallEndMill",
             "BullEndMill",
+            "BarrelMill",
+            "TaperedBallEndMill",
             "FaceMill",
             "HighFeedMill",
             "AnnularFrustum",

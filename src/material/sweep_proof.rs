@@ -30,7 +30,9 @@
 //!   corner rc - a lifted by a (the corner's tube and the flat both shrink
 //!   by a about the same centres), and every point of the real end is
 //!   within a of it (k = 1: the end's boundary is a union of a-balls). Its
-//!   contact is `Index::bull_chord_bound_clear`. A corner smaller than a is
+//!   contact is `Index::bull_chord_bound_clear`. A tapered ball is its ball
+//!   and a section for its flank; a barrel is proven as the bull-nose end of
+//!   its diameter and corner radius, which contains it. A corner smaller than a is
 //!   replaced by the enclosing flat end (a superset: sound, only
 //!   conservative).
 //! - Prove (E ⊕ B_e) disjoint from M, where E is the eroded tool: sections
@@ -53,7 +55,7 @@
 //! proven (the stream started there, or resumed from a producer checkpoint
 //! that kept this proof's state, #108), and never from a definite gouge.
 use super::*;
-use crate::flat::{Index, Section, enclosing_sections};
+use crate::flat::{Index, Section, enclosing_end, enclosing_sections};
 use crate::motion::{Curve, Motion, Plane, Vec3};
 use crate::tool::PreparedAssembly;
 use std::collections::HashMap;
@@ -550,17 +552,10 @@ impl SweepProof {
                 // retaining its larger holder would not prove cutter clearance.
                 let min_radius = sections.iter().map(|s| s.r1).fold(f64::INFINITY, f64::min);
                 let a = (self.budget / k).min(min_radius / 2.);
-                let c = tool.cutter().definition();
-                let radius = c.diameter_mm / 2.;
-                let corner = match c.shape {
-                    crate::tool::CutterShape::Ball => Some(radius),
-                    crate::tool::CutterShape::Bull { corner_radius_mm } => Some(corner_radius_mm),
-                    _ => None,
-                };
                 // `enclosing_sections` puts the cutter's end first.
-                let end = corner
-                    .filter(|rc| *rc >= a && radius > a)
-                    .map(|rc| [radius - a, rc - a]);
+                let end = enclosing_end(tool.cutter().definition())
+                    .filter(|[radius, rc]| *rc >= a && *radius > a)
+                    .map(|[radius, rc]| [radius - a, rc - a]);
                 let rest = if end.is_some() {
                     &sections[1..]
                 } else {
@@ -1328,6 +1323,52 @@ mod tests {
             assert_eq!(proven, expect, "offset {offset} tolerance {tolerance}");
             if proven {
                 assert!(deepest(&flat, &curve) <= tolerance - error);
+            }
+        }
+    }
+
+    #[test]
+    fn barrel_and_tapered_ball_passes_are_proven_with_their_own_shape() {
+        // A taper of 0.15 rad per side off a ball of radius 1: the wall's top
+        // edge, 6 mm above the tip, meets the flank where its radius is
+        // cos t + (6 - (1 - sin t)) tan t = 1.7668, far inside the 3 mm of the
+        // cylinder around the cutter.
+        let (sin, cos) = 0.15f64.sin_cos();
+        let beside = cos + (6. - (1. - sin)) * sin / cos;
+        assert!((beside - 1.7668).abs() < 1e-3);
+        let taper = tool(CutterShape::TaperedBall {
+            ball_radius_mm: 1.,
+            taper_angle_rad: 0.15,
+        })
+        .prepare()
+        .unwrap();
+        // Widest (radius 3) 8 mm up, its flank an arc of radius 60.
+        let barrel = tool(CutterShape::Barrel {
+            flank_radius_mm: 60.,
+            corner_radius_mm: 1.,
+            widest_height_mm: 8.,
+        })
+        .prepare()
+        .unwrap();
+        // Level at Z 4 the wall runs from the tip to 6 mm above it, where the
+        // barrel's radius is 3 - (60 - sqrt(60^2 - 2^2)) = 2.96666.
+        for (cutter, reach, into) in [(&taper, beside, 0.03), (&barrel, 3., 0.05)] {
+            for (offset, expect) in [(0., true), (into, false)] {
+                let mut p = proof(0.005, 0.0005, true);
+                let x = -reach + offset;
+                let curve = line([x, -5., 4.], [x, 25., 4.]);
+                assert_eq!(proves(&mut p, cutter, curve.clone()), expect, "{offset}");
+                if expect {
+                    assert!(deepest(cutter, &curve) <= 0.0045);
+                }
+            }
+        }
+        // Across the top face on the tip, and 0.02 mm into it.
+        for cutter in [&taper, &barrel] {
+            for (z, expect) in [(10., true), (9.98, false)] {
+                let mut p = proof(0.005, 0.0005, true);
+                let curve = line([-5., 10., z], [25., 10., z]);
+                assert_eq!(proves(&mut p, cutter, curve), expect, "{z}");
             }
         }
     }

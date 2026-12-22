@@ -108,8 +108,8 @@ impl Piece {
 
 /// The assembly's rotational envelope in the tool frame: a cutting part whose
 /// radius widens from the tip to its widest section and may then narrow
-/// toward the spindle (unimodal: every `CutterShape` but `Beam`; lollipop and
-/// dovetail cutters narrow), then non-cutting pieces (neck, shank, holder
+/// toward the spindle (unimodal: every `CutterShape` but `Beam`; lollipop,
+/// dovetail and barrel cutters narrow), then non-cutting pieces (neck, shank, holder
 /// sections).
 struct Profile<'a> {
     tool: &'a PreparedAssembly,
@@ -664,7 +664,7 @@ impl DexelStock {
         // A cutter that narrows toward the spindle leaves material above its
         // widest section in its footprint: never a height-field move.
         let buried =
-            undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().shape.undercuts();
+            undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().undercuts();
         let view = self.view.derived_delta(
             tool,
             motion,

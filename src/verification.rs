@@ -893,6 +893,21 @@ pub(crate) enum Radius {
     },
     /// A whole sphere of this radius from the tip (a lollipop cutter).
     Sphere(f64),
+    /// A barrel cutter: a corner round about `corner`, below the height
+    /// `join`, then its flank arc about `flank`, each `(r, h)` with a radius.
+    Barrel {
+        corner: ([f64; 2], f64),
+        flank: ([f64; 2], f64),
+        join: f64,
+    },
+    /// A tapered ball cutter: a ball tip up to the height and radius `join`,
+    /// a cone widening by `slope`, then its full radius.
+    TaperedBall {
+        ball: f64,
+        join: [f64; 2],
+        slope: f64,
+        radius: f64,
+    },
 }
 impl Radius {
     /// The largest radius over heights [lo, hi]: at an end, or at a
@@ -900,6 +915,10 @@ impl Radius {
     pub(crate) fn max_over(self, lo: f64, hi: f64) -> f64 {
         match self {
             Self::Sphere(r) if lo <= r && r <= hi => r,
+            Self::Barrel {
+                flank: ([r, widest], round),
+                ..
+            } if lo <= widest && widest <= hi => r + round,
             _ => self.at(lo).max(self.at(hi)),
         }
     }
@@ -924,6 +943,27 @@ impl Radius {
                 radius,
                 slope,
             } => radius + (z - a) * slope,
+            Self::Barrel {
+                corner,
+                flank,
+                join,
+            } => {
+                let ([r, h], round) = if z < join { corner } else { flank };
+                let v = z - h;
+                r + ((round - v) * (round + v)).max(0.).sqrt()
+            }
+            Self::TaperedBall {
+                ball,
+                join: [height, r],
+                slope,
+                radius,
+            } => {
+                if z < height {
+                    (z * (2. * ball - z)).max(0.).sqrt()
+                } else {
+                    (r + (z - height) * slope).min(radius)
+                }
+            }
         }
     }
 }
@@ -1001,6 +1041,31 @@ pub(crate) fn parts(tool: &PreparedAssembly) -> Result<Vec<Part>, String> {
             tip: tip_diameter_mm / 2.,
             slope: (included_angle_rad / 2.).tan(),
         },
+        CutterShape::Barrel {
+            flank_radius_mm: flank,
+            corner_radius_mm: corner,
+            widest_height_mm: widest,
+        } => {
+            let (center, normal) = crate::tool::profile::barrel_corner(r, flank, corner, widest)
+                .ok_or("barrel cutter profile")?;
+            Radius::Barrel {
+                corner: ([center, corner], corner),
+                flank: ([r - flank, widest], flank),
+                join: corner * (1. + normal[1]),
+            }
+        }
+        CutterShape::TaperedBall {
+            ball_radius_mm: ball,
+            taper_angle_rad: taper,
+        } => {
+            let (sin, cos) = metallic::sincos(taper);
+            Radius::TaperedBall {
+                ball,
+                join: [ball * (1. - sin), ball * cos],
+                slope: metallic::tan(taper),
+                radius: r,
+            }
+        }
     };
     let mut result = vec![Part {
         kind: ToolPart::Cutter,

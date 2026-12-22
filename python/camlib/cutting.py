@@ -10,7 +10,9 @@ apply the usual formulas (as given in tooling handbooks):
   thinner than ``fz``, so ``fz`` is raised by ``D / (2 * sqrt(ae * (D - ae)))``
   to keep the recommended chip thickness
 * ball end mill effective diameter at axial depth ``ap < D / 2``:
-  ``De = 2 * sqrt(ap * (D - ap))``; speed is computed at ``De``
+  ``De = 2 * sqrt(ap * (D - ap))``; speed is computed at ``De``. A tapered
+  ball end mill's is the same on its ball, and its flank's diameter at ``ap``
+  above it
 
 Results go straight into an operation's ``spindle_rpm`` and ``feed_mm_min``.
 Opt-in drilling recommendations match explicitly supplied tool/material records;
@@ -217,7 +219,8 @@ def cutting_data(
 
     ``radial_engagement_mm`` (ae) enables chip-thinning compensation when it is
     below half the diameter (set ``chip_thinning=False`` to use ``fz`` as given).
-    ``axial_depth_mm`` (ap) gives a ball end mill's effective cutting diameter.
+    ``axial_depth_mm`` (ap) gives a ball or tapered ball end mill's effective
+    cutting diameter.
     ``max_rpm`` caps the speed at the machine's limit, reported in the result.
     """
     cutter = tool.cutter if isinstance(tool, ToolAssembly) else tool
@@ -231,8 +234,16 @@ def cutting_data(
     effective = d
     if axial_depth_mm is not None:
         ap = _positive("axial_depth_mm", axial_depth_mm)
-        if dict(cutter.shape).get("kind") == "ball" and ap < d / 2:
+        shape = dict(cutter.shape)
+        if shape.get("kind") == "ball" and ap < d / 2:
             effective = 2 * math.sqrt(ap * (d - ap))
+        elif shape.get("kind") == "tapered_ball":
+            r, taper = shape["ball_radius_mm"], shape["taper_angle_rad"]
+            leaves = r * (1 - math.sin(taper))
+            if ap < leaves:
+                effective = 2 * math.sqrt(ap * (2 * r - ap))
+            else:
+                effective = min(d, 2 * (r * math.cos(taper) + (ap - leaves) * math.tan(taper)))
     if radial_engagement_mm is not None:
         ae = _positive("radial_engagement_mm", radial_engagement_mm)
         if ae > d:

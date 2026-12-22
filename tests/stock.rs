@@ -465,6 +465,9 @@ fn profile_height(shape: &CutterShape, d: f64) -> f64 {
         CutterShape::Lollipop | CutterShape::Dovetail { .. } => {
             unreachable!("the height field refuses narrowing cutters")
         }
+        CutterShape::Barrel { .. } | CutterShape::TaperedBall { .. } => {
+            unreachable!("their profiles have their own oracles in tests/cutter_profiles.rs")
+        }
     }
 }
 fn flat_line_height(p: [f64; 2], a: Vec3, b: Vec3, f: f64) -> f64 {

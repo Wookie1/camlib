@@ -1,0 +1,1424 @@
+//! A cutter against a mesh from any direction: where it comes to rest along
+//! an axis (`docs/multi-axis.md`, 7.5), and the proof that a move whose axis
+//! may turn does not gouge (8.4).
+//!
+//! **Contact.** In the tool's frame (its axis up, through the origin) the
+//! cutter rests where the part's height less the cutter's lower profile at
+//! that radius is greatest. Over a triangle that is concave: the greatest is
+//! at a vertex, on an edge, or in the facet where the cutter's normal is the
+//! facet's, each in closed form (`tool::profile::Solid`). This is the
+//! per-triangle contact of `surface.rs` for every profile instead of a ball.
+//!
+//! **Proof.** The claim for a move, gouge tolerance `t` and the mesh's
+//! declared error `e`: no point the cutting part sweeps lies deeper than `t`
+//! in the true part. With `E` the cutter's core (`Solid::core`: every point
+//! of the cutter is within `t` of it), it is enough that `E` stays more than
+//! `e` from the mesh throughout, and outside it: a cutter point deeper than
+//! `t` would have a point of `E` within `t` of it, still in the part, so
+//! within `e` of the solid under the mesh. The neck, shank and holder stay
+//! more than `e` and the declared clearance away, unshrunk.
+//!
+//! Over a stretch of the move `kinematics::PosePiece` puts every point of the
+//! tool axis within a second-order error of its own chord (5.2). A triangle
+//! and a solid are apart throughout when one plane parts them, and a plane is
+//! checked, not trusted, however it was found:
+//!
+//! - *A plane that stays* (`Stretch::fixed_plane`): the solid's support along
+//!   the plane's normal, over every tilt between the ends. Its error is
+//!   second order but for the real swing of the solid toward the plane.
+//! - *A plane that turns with the tool* (`Stretch::turning_plane`): the
+//!   support is constant and the obstacle's own size and distance from the
+//!   axis point it is seen from give the error, first order in them and not
+//!   in the tool's length (Lemma 2's windows, one for each obstacle).
+//!
+//! The same two tests on a node's box and on the slab its facets lie in
+//! dismiss most of a fine mesh; a pass that touches the part leaves the few
+//! facets at the contact. A stretch not proven is halved, until it is proven
+//! or the tool standing at its middle is itself too near: then the move is
+//! unproven there, or a gouge where the mesh lies deeper in the cutter than
+//! the tolerance and the mesh's error.
+use super::{SurfaceMesh, add, cross, dot, mul, sub};
+use crate::{
+    kinematics::{Pose, PoseMove, PosePiece},
+    motion::Vec3,
+    stock::CancelSignal,
+    tool::{
+        PreparedAssembly, PreparedCutter,
+        profile::{Solid, square_to},
+    },
+};
+use robust::{Coord, orient2d};
+use std::sync::OnceLock;
+
+/// The most facets in a leaf of the index.
+const LEAF: usize = 4;
+/// A traversal holds at most one waiting node a level, and the index halves
+/// fewer than 2^32 facets.
+const DEPTH: usize = 64;
+/// Numeric safety: a stretch turning more than this (radians) either side of
+/// its middle axis is halved without a test; the bounds are for less.
+const MOST_TURN_RAD: f64 = 0.25;
+/// Numeric safety: a stretch shorter than this share of the move is not
+/// halved again; what is not proven by then is not proven.
+const LEAST_SHARE: f64 = 1e-9;
+/// Tries of `Stretch::parts` for a plane before a stretch counts as not
+/// proven there (it settles within a few dozen).
+const PLANE_TRIES: usize = 64;
+/// Positions of a failed move at which its gouge is measured first.
+const SAMPLES: usize = 32;
+
+fn length(a: Vec3) -> f64 {
+    dot(a, a).sqrt()
+}
+/// `v` along the unit vector `axis`, and its length across it.
+fn split(v: Vec3, axis: Vec3) -> (f64, f64) {
+    let h = dot(v, axis);
+    (h, length(sub(v, mul(axis, h))))
+}
+fn unit(a: Vec3, what: &str) -> Result<Vec3, String> {
+    let n = length(a);
+    if !n.is_finite() || (n - 1.).abs() > 1e-9 {
+        return Err(format!("{what} must be a unit vector, not {a:?}"));
+    }
+    Ok(mul(a, 1. / n))
+}
+
+/// The tool's frame: its axis up, the origin on it.
+struct Frame {
+    origin: Vec3,
+    axes: [Vec3; 3],
+}
+impl Frame {
+    /// A right-handed frame on a unit vector, the identity for +Z
+    /// (T. Duff et al., "Building an Orthonormal Basis, Revisited", JCGT
+    /// 6(1), 2017).
+    fn new(origin: Vec3, w: Vec3) -> Self {
+        let sign = 1f64.copysign(w[2]);
+        let a = -1. / (sign + w[2]);
+        let b = w[0] * w[1] * a;
+        Self {
+            origin,
+            axes: [
+                [1. + sign * w[0] * w[0] * a, sign * b, -sign * w[0]],
+                [b, sign + w[1] * w[1] * a, -w[1]],
+                w,
+            ],
+        }
+    }
+    fn local(&self, p: Vec3) -> Vec3 {
+        let d = sub(p, self.origin);
+        self.axes.map(|a| dot(d, a))
+    }
+    fn direction(&self, d: Vec3) -> Vec3 {
+        add(
+            add(mul(self.axes[0], d[0]), mul(self.axes[1], d[1])),
+            mul(self.axes[2], d[2]),
+        )
+    }
+    /// The half extents along the frame of a box of half extents `half`.
+    fn extents(&self, half: Vec3) -> Vec3 {
+        self.axes.map(|a| extent(a, half))
+    }
+}
+/// Half the width of a box of half extents `half` along `n`.
+fn extent(n: Vec3, half: Vec3) -> f64 {
+    n[0].abs() * half[0] + n[1].abs() * half[1] + n[2].abs() * half[2]
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    center: Vec3,
+    half: Vec3,
+    /// Every vertex below lies between two planes of this normal, the
+    /// facets' mean one.
+    normal: Vec3,
+    span: [f64; 2],
+    /// A leaf's first facet; of an inner node (`count` 0), whose first child
+    /// follows it, the second child.
+    first: u32,
+    count: u32,
+}
+
+/// A spatial index over a [`SurfaceMesh`], in the mesh's coordinates, for a
+/// tool along any axis.
+pub struct ObliqueSurface {
+    triangles: Vec<[Vec3; 3]>,
+    nodes: Vec<Node>,
+    surface_error: f64,
+    /// The largest coordinate, for the rounding guard.
+    scale: f64,
+    closed: OnceLock<bool>,
+}
+
+/// Where a cutter comes to rest on the surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObliqueContact {
+    /// How far along the axis from the base point the tip rests.
+    pub lift_mm: f64,
+    /// The point of the surface it rests on.
+    pub point: Vec3,
+    /// The surface's unit normal there, toward the cutter: a facet's own; on
+    /// an edge or a vertex the opposite of the cutter's outward normal.
+    pub normal: Vec3,
+}
+
+/// What `ObliqueSurface::check_move` found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PoseClearance {
+    /// Proven for the whole move.
+    Clear,
+    /// At the fraction `at` of the move the surface at `point` lies
+    /// `depth_mm` inside the tool: beyond the gouge tolerance and the mesh's
+    /// error for the cutting part, beyond the mesh's error for the neck,
+    /// shank and holder. The tool must move back by at least that much.
+    Gouge {
+        at: f64,
+        depth_mm: f64,
+        point: Vec3,
+    },
+    /// Not proven from the fraction `at` on, and why.
+    Unproven { at: f64, reason: String },
+}
+
+fn cancelled(cancel: &impl CancelSignal) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        Err("surface check along a tool axis cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+struct Builder<'a> {
+    mesh: &'a [[Vec3; 3]],
+    order: Vec<u32>,
+    centers: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    nodes: Vec<Node>,
+    guard: f64,
+}
+impl Builder<'_> {
+    fn build(
+        &mut self,
+        range: std::ops::Range<usize>,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        cancelled(cancel)?;
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        let mut middle = [min, max];
+        let mut normal = [0.; 3];
+        for &t in &self.order[range.clone()] {
+            for p in self.mesh[t as usize] {
+                for k in 0..3 {
+                    min[k] = min[k].min(p[k]);
+                    max[k] = max[k].max(p[k]);
+                }
+            }
+            let c = self.centers[t as usize];
+            for k in 0..3 {
+                middle[0][k] = middle[0][k].min(c[k]);
+                middle[1][k] = middle[1][k].max(c[k]);
+            }
+            // Facets may face either way: add each to the side of the sum.
+            let n = self.normals[t as usize];
+            normal = if dot(normal, n) < 0. {
+                sub(normal, n)
+            } else {
+                add(normal, n)
+            };
+        }
+        let size = length(normal);
+        let normal = if size > 0. {
+            mul(normal, 1. / size)
+        } else {
+            [0., 0., 1.]
+        };
+        let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+        for &t in &self.order[range.clone()] {
+            for p in self.mesh[t as usize] {
+                let h = dot(p, normal);
+                span = [span[0].min(h), span[1].max(h)];
+            }
+        }
+        let at = self.nodes.len();
+        let guard = self.guard;
+        self.nodes.push(Node {
+            center: std::array::from_fn(|k| (min[k] + max[k]) / 2.),
+            half: std::array::from_fn(|k| (max[k] - min[k]) / 2. + guard),
+            normal,
+            span: [span[0] - guard, span[1] + guard],
+            first: range.start as u32,
+            count: range.len() as u32,
+        });
+        if range.len() <= LEAF {
+            // The order within a leaf decides which of two equal contacts is
+            // reported.
+            self.order[range].sort_unstable();
+            return Ok(());
+        }
+        let axis = (0..3)
+            .max_by(|&i, &j| (middle[1][i] - middle[0][i]).total_cmp(&(middle[1][j] - middle[0][j])))
+            .unwrap_or(0);
+        let half = range.len() / 2;
+        let centers = &self.centers;
+        self.order[range.clone()].select_nth_unstable_by(half, |&a, &b| {
+            centers[a as usize][axis]
+                .total_cmp(&centers[b as usize][axis])
+                .then(a.cmp(&b))
+        });
+        self.build(range.start..range.start + half, cancel)?;
+        self.nodes[at].first = self.nodes.len() as u32;
+        self.nodes[at].count = 0;
+        self.build(range.start + half..range.end, cancel)
+    }
+}
+
+/// The highest rest found so far, in the tool's frame.
+struct Rest {
+    lift: f64,
+    point: Vec3,
+    kind: RestKind,
+}
+#[derive(Clone, Copy)]
+enum RestKind {
+    Facet(Vec3),
+    /// On an edge or a vertex: the slope a sharp corner of the cutter is met
+    /// at (`Solid::lower_normal`).
+    Edge(f64),
+}
+
+impl Rest {
+    fn take(&mut self, lift: f64, point: Vec3, kind: RestKind) {
+        if lift > self.lift {
+            *self = Self { lift, point, kind };
+        }
+    }
+    /// Raise the cutter to rest on the triangle `t`, given in its frame.
+    fn raise(&mut self, solid: &Solid, rim: f64, lowest: f64, t: [Vec3; 3]) {
+        // The cutter is nowhere lower than at its axis.
+        if t[0][2].max(t[1][2]).max(t[2][2]) - lowest <= self.lift {
+            return;
+        }
+        for v in t {
+            let r = (v[0] * v[0] + v[1] * v[1]).sqrt();
+            if r <= rim {
+                self.take(v[2] - solid.lower_height(r), v, RestKind::Edge(0.));
+            }
+        }
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let run = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            if run == 0. {
+                continue;
+            }
+            let d = d.map(|v| v / run);
+            // The edge from its point nearest the tool axis, `w` from it.
+            let from = a[0] * d[0] + a[1] * d[1];
+            let w = (a[0] * d[1] - a[1] * d[0]).abs();
+            if w > rim {
+                continue;
+            }
+            let reach = ((rim - w) * (rim + w)).sqrt();
+            let (low, high) = (from.max(-reach), (from + run).min(reach));
+            if low > high {
+                continue;
+            }
+            let slope = (b[2] - a[2]) / run;
+            let best = solid.rest_on_line(w, slope.abs());
+            let s = if slope < 0. { -best } else { best };
+            // Concave along the edge: the nearest point of it is its best.
+            let s = s.max(low).min(high);
+            let r = (w * w + s * s).sqrt().min(rim);
+            let share = ((s - from) / run).clamp(0., 1.);
+            let p = add(a, mul(sub(b, a), share));
+            let steep = if slope == 0. {
+                0.
+            } else {
+                slope.abs() * r / s.abs()
+            };
+            self.take(p[2] - solid.lower_height(r), p, RestKind::Edge(steep));
+        }
+        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let size = length(n);
+        if size == 0. {
+            return;
+        }
+        let n = mul(n, if n[2] < 0. { -1. / size } else { 1. / size });
+        // A facet along the axis is met at its edges.
+        if n[2] <= 1e-9 {
+            return;
+        }
+        let across = (n[0] * n[0] + n[1] * n[1]).sqrt();
+        let uphill = if across > 0. {
+            [-n[0] / across, -n[1] / across]
+        } else {
+            [0.; 2]
+        };
+        // Where a straight piece of the profile lies in the facet, both of
+        // its ends touch: each is tried.
+        for p in solid.points_facing([across, -n[2]]).into_iter().flatten() {
+            let q = uphill.map(|v| v * p[0]);
+            let side = |i: usize| {
+                let (a, b) = (t[i], t[(i + 1) % 3]);
+                (b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0])
+            };
+            let s = [side(0), side(1), side(2)];
+            if !(s.iter().all(|v| *v >= 0.) || s.iter().all(|v| *v <= 0.)) {
+                continue;
+            }
+            let z = t[0][2] - ((q[0] - t[0][0]) * n[0] + (q[1] - t[0][1]) * n[1]) / n[2];
+            self.take(z - p[1], [q[0], q[1], z], RestKind::Facet(n));
+        }
+    }
+}
+
+/// The tool over one stretch of a move, relative to the tip at its start.
+struct Stretch {
+    origin: Vec3,
+    /// The tip at the end.
+    travel: Vec3,
+    /// The axes at the two ends and in the middle.
+    ends: [Vec3; 2],
+    axis: Vec3,
+    /// Whether the axis turns at all.
+    turns: bool,
+    /// The largest angle from the middle axis.
+    turn: f64,
+    /// The tip's distance from its chord, and what each mm along the axis
+    /// adds to it.
+    tip_error: f64,
+    bow: f64,
+}
+
+impl Stretch {
+    fn new(piece: &PosePiece, fixed: bool, guard: f64) -> Self {
+        Self {
+            origin: piece.start.tip,
+            travel: sub(piece.end.tip, piece.start.tip),
+            ends: [piece.start.axis, piece.end.axis],
+            axis: piece.axis,
+            turns: !fixed,
+            turn: if fixed { 0. } else { piece.axis_error_rad },
+            tip_error: piece.tip_error_mm + guard,
+            bow: if fixed { 0. } else { piece.axis_bow },
+        }
+    }
+    /// The tool standing at one pose.
+    fn still(pose: &Pose, guard: f64) -> Self {
+        Self {
+            origin: pose.tip,
+            travel: [0.; 3],
+            ends: [pose.axis; 2],
+            axis: pose.axis,
+            turns: false,
+            turn: 0.,
+            tip_error: guard,
+            bow: 0.,
+        }
+    }
+    /// The chord of the axis point `height` above the tip.
+    fn chord(&self, height: f64) -> [Vec3; 2] {
+        [
+            mul(self.ends[0], height),
+            add(self.travel, mul(self.ends[1], height)),
+        ]
+    }
+
+    /// At least this far apart, throughout: the moving solid, and everything
+    /// at `n . x >= lowest` for the unit vector `n`.
+    ///
+    /// The solid reaches `n . c + S(N) - h N` along `n`: `c` its axis point
+    /// at a height `h`, `N = n . a` the part of `n` along its axis, `S` the
+    /// support in that direction. `c` is within an error of its chord and `N`
+    /// between its values at the ends, but for the bow of the axis. As a
+    /// function of the angle from the axis, `S - h N` is the support of a
+    /// convex profile seen from that axis point; between two angles such a
+    /// support is at most what one point would give that reaches the larger
+    /// of the two values at both: that value over the cosine of half the
+    /// angle between them (a negative one is its own bound).
+    fn fixed_plane(&self, solid: &Solid, n: Vec3, lowest: f64) -> f64 {
+        if !self.turns {
+            let (h, r) = split(n, self.axis);
+            let reach = dot(n, self.travel).max(0.) + solid.support([r, h]);
+            return lowest - reach - self.tip_error;
+        }
+        let at = self.ends.map(|a| dot(n, a));
+        let low = (at[0].min(at[1]) - self.bow).clamp(-1., 1.);
+        let high = (at[0].max(at[1]) + self.bow).clamp(-1., 1.);
+        let across = |h: f64| ((1. - h) * (1. + h)).max(0.).sqrt();
+        let (r_low, r_high) = (across(low), across(high));
+        let support = [solid.support([r_low, low]), solid.support([r_high, high])];
+        // The height that gives both ends the same value: about where the
+        // solid touches the plane, whose own chord is then followed.
+        let [bottom, top] = solid.heights();
+        let height = if high - low > 1e-15 {
+            ((support[1] - support[0]) / (high - low)).clamp(bottom, top)
+        } else {
+            bottom
+        };
+        let mut most = (support[0] - height * low).max(support[1] - height * high);
+        if most > 0. {
+            let whole = (low * high + r_low * r_high).clamp(-1., 1.);
+            most /= ((1. + whole) / 2.).sqrt();
+        }
+        let chord = self.chord(height);
+        let travel = dot(n, chord[0]).max(dot(n, chord[1]));
+        lowest - travel - most - self.tip_error - height.abs() * self.bow
+    }
+
+    /// As `fixed_plane`, for a plane of normal `n` at the middle axis that
+    /// turns with the tool, and an obstacle within `spread` of `points` and
+    /// at `n . x >= lowest`.
+    ///
+    /// Turned with the axis, the solid's support along the normal does not
+    /// change. A point `x` at `y = x - c` from the axis point at `height` is
+    /// seen by the turned normal at `n . y` changed by at most
+    /// `sin d (|N_h| r + N_r u) + (1 - cos d) |y|`: `d` the turn, `u` and `r`
+    /// the parts of `y` along and across the axis (the first-order change of
+    /// `n` is square to the turn's axis, which is square to the tool's).
+    fn turning_plane(
+        &self,
+        solid: &Solid,
+        n: Vec3,
+        height: f64,
+        lowest: f64,
+        points: &[Vec3],
+        spread: f64,
+    ) -> f64 {
+        let (h, r) = split(n, self.axis);
+        let error = self.tip_error + height.abs() * self.bow;
+        let chord = self.chord(height);
+        let (mut up, mut out) = (0f64, 0f64);
+        for p in points {
+            for c in chord {
+                let (u, v) = split(sub(*p, c), self.axis);
+                (up, out) = (up.max(u.abs()), out.max(v));
+            }
+        }
+        (up, out) = (up + spread + error, out + spread + error);
+        let sway = self.turn * (h.abs() * out + r * up);
+        let lean = self.turn * self.turn / 2. * (up + out);
+        let travel = dot(n, chord[0]).max(dot(n, chord[1]));
+        lowest - travel - (solid.support([r, h]) - height * h) - error - sway - lean
+    }
+
+    /// The direction from the solid, where on its way it is nearest `p`, to
+    /// `p`: a good normal for a plane between them.
+    fn toward(&self, solid: &Solid, p: Vec3) -> Vec3 {
+        let (a, d) = (self.axis, self.travel);
+        let along = dot(d, a);
+        let across = dot(d, d) - along * along;
+        let share = if across > 1e-18 {
+            (dot(p, d) - dot(p, a) * along) / across
+        } else if along != 0. {
+            let [bottom, top] = solid.heights();
+            (dot(p, a) - (bottom + top) / 2.) / along
+        } else {
+            0.
+        };
+        let q = sub(p, mul(d, share.clamp(0., 1.)));
+        let (h, r) = split(q, a);
+        let (_, n) = solid.separation([r, h]);
+        let out = if r > 1e-12 {
+            mul(sub(q, mul(a, h)), 1. / r)
+        } else {
+            square_to(a)
+        };
+        add(mul(out, n[0]), mul(a, n[1]))
+    }
+    /// A point of the solid on its axis, halfway along the stretch.
+    fn inside(&self, solid: &Solid) -> Vec3 {
+        let [bottom, top] = solid.heights();
+        add(mul(self.travel, 0.5), mul(self.axis, (bottom + top) / 2.))
+    }
+
+    /// Everything below `node` stays more than `need` from the solid.
+    fn node_clear(&self, solid: &Solid, need: f64, node: &Node) -> bool {
+        let c = sub(node.center, self.origin);
+        let toward = self.toward(solid, c);
+        let lowest = dot(toward, c) - extent(toward, node.half);
+        if self.fixed_plane(solid, toward, lowest) > need {
+            return true;
+        }
+        let at = dot(node.normal, self.origin);
+        let span = node.span.map(|v| v - at);
+        let beyond = dot(node.normal, self.inside(solid)) > (span[0] + span[1]) / 2.;
+        let (n, lowest_slab) = if beyond {
+            (mul(node.normal, -1.), -span[1])
+        } else {
+            (node.normal, span[0])
+        };
+        if self.fixed_plane(solid, n, lowest_slab) > need {
+            return true;
+        }
+        if !self.turns {
+            return false;
+        }
+        let height = dot(sub(c, mul(self.travel, 0.5)), self.axis);
+        let spread = length(node.half);
+        self.turning_plane(solid, toward, height, lowest, &[c], spread) > need
+            || self.turning_plane(solid, n, height, lowest_slab, &[c], spread) > need
+    }
+
+    /// The triangle stays more than `need` from the solid.
+    fn triangle_clear(&self, solid: &Solid, need: f64, t: &[Vec3; 3]) -> bool {
+        let t = t.map(|p| sub(p, self.origin));
+        let middle = mul(add(add(t[0], t[1]), t[2]), 1. / 3.);
+        let height = dot(sub(middle, mul(self.travel, 0.5)), self.axis);
+        let parts = |n: Vec3| {
+            let lowest = dot(n, t[0]).min(dot(n, t[1])).min(dot(n, t[2]));
+            self.fixed_plane(solid, n, lowest) > need
+                || (self.turns && self.turning_plane(solid, n, height, lowest, &t, 0.) > need)
+        };
+        let inside = self.inside(solid);
+        let facet = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let size = length(facet);
+        if size > 0. {
+            let side = dot(facet, sub(inside, t[0]));
+            if parts(mul(facet, if side > 0. { -1. / size } else { 1. / size })) {
+                return true;
+            }
+        }
+        if parts(self.toward(solid, middle)) {
+            return true;
+        }
+        // The shortest way between the two (E. G. Gilbert, D. W. Johnson and
+        // S. S. Keerthi, IEEE J. Robotics and Automation 4(2), 1988), on the
+        // solid at the middle axis along its chord: each step's direction is
+        // tried as the normal, and the least distance so far, once within
+        // `need`, ends it.
+        let [bottom, top] = solid.heights();
+        let seen = height.clamp(bottom, top);
+        let chord = self.chord(seen).map(|c| sub(c, mul(self.axis, seen)));
+        let mut simplex = [sub(middle, inside); 4];
+        let mut count = 1;
+        let mut v = simplex[0];
+        let mut distance = f64::INFINITY;
+        for _ in 0..PLANE_TRIES {
+            let now = length(v);
+            // Also refuses a distance that is not a number.
+            if !(now > need && now < distance) {
+                return false;
+            }
+            distance = now;
+            let n = mul(v, 1. / now);
+            if parts(n) {
+                return true;
+            }
+            let near = t
+                .into_iter()
+                .min_by(|a, b| dot(n, *a).total_cmp(&dot(n, *b)))
+                .unwrap_or(t[0]);
+            let (h, r) = split(n, self.axis);
+            let p = solid.support_point([r, h]);
+            let out = if r > 1e-12 {
+                mul(sub(n, mul(self.axis, h)), 1. / r)
+            } else {
+                square_to(self.axis)
+            };
+            let tip = if dot(n, chord[1]) > dot(n, chord[0]) {
+                chord[1]
+            } else {
+                chord[0]
+            };
+            let far = add(tip, add(mul(out, p[0]), mul(self.axis, p[1])));
+            simplex[count] = sub(near, far);
+            count += 1;
+            v = nearest_origin(&mut simplex, &mut count);
+        }
+        false
+    }
+}
+
+/// The point nearest the origin of the segment, triangle or tetrahedron of
+/// the first `count` points, which are cut down to those that hold it (all
+/// four when the origin is inside).
+fn nearest_origin(points: &mut [Vec3; 4], count: &mut usize) -> Vec3 {
+    let (v, kept) = match *count {
+        1 => (points[0], 1),
+        2 => {
+            let (a, b) = (points[0], points[1]);
+            let d = sub(b, a);
+            let t = -dot(a, d) / dot(d, d);
+            if t >= 1. {
+                (b, 2)
+            } else if t > 0. {
+                (add(a, mul(d, t)), 3)
+            } else {
+                (a, 1)
+            }
+        }
+        3 => nearest_on_triangle([points[0], points[1], points[2]]),
+        _ => {
+            let mut best: Option<(f64, Vec3, u8)> = None;
+            for [i, j, k, other] in [[0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 3, 1], [1, 2, 3, 0]] {
+                let t = [points[i], points[j], points[k]];
+                let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+                let (origin, corner) = (-dot(t[0], n), dot(sub(points[other], t[0]), n));
+                // The origin is beyond this face, or the four are flat.
+                if origin * corner < 0. || corner == 0. {
+                    let (v, kept) = nearest_on_triangle(t);
+                    let mut named = 0u8;
+                    for (bit, name) in [i, j, k].into_iter().enumerate() {
+                        named |= ((kept >> bit) & 1) << name;
+                    }
+                    let size = dot(v, v);
+                    if best.is_none_or(|(least, _, _)| size < least) {
+                        best = Some((size, v, named));
+                    }
+                }
+            }
+            match best {
+                Some((_, v, kept)) => (v, kept),
+                None => ([0.; 3], 15),
+            }
+        }
+    };
+    let mut to = 0;
+    for from in 0..*count {
+        if (kept >> from) & 1 == 1 {
+            points[to] = points[from];
+            to += 1;
+        }
+    }
+    *count = to;
+    v
+}
+
+/// The point of a triangle nearest the origin, and the corners that hold it
+/// as bits (C. Ericson, "Real-Time Collision Detection", 5.1.5).
+fn nearest_on_triangle([a, b, c]: [Vec3; 3]) -> (Vec3, u8) {
+    let (ab, ac) = (sub(b, a), sub(c, a));
+    let (d1, d2) = (-dot(ab, a), -dot(ac, a));
+    if d1 <= 0. && d2 <= 0. {
+        return (a, 1);
+    }
+    let (d3, d4) = (-dot(ab, b), -dot(ac, b));
+    if d3 >= 0. && d4 <= d3 {
+        return (b, 2);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0. && d1 >= 0. && d3 <= 0. {
+        return (add(a, mul(ab, d1 / (d1 - d3))), 3);
+    }
+    let (d5, d6) = (-dot(ab, c), -dot(ac, c));
+    if d6 >= 0. && d5 <= d6 {
+        return (c, 4);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0. && d2 >= 0. && d6 <= 0. {
+        return (add(a, mul(ac, d2 / (d2 - d6))), 5);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0. && d4 >= d3 && d5 >= d6 {
+        let t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (add(b, mul(sub(c, b), t)), 6);
+    }
+    let whole = 1. / (va + vb + vc);
+    (add(a, add(mul(ab, vb * whole), mul(ac, vc * whole))), 7)
+}
+
+/// The greatest value of a concave function on `[lo, hi]`, and where.
+fn peak(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, steps: usize) -> (f64, f64) {
+    let share = (5f64.sqrt() - 1.) / 2.;
+    let (mut a, mut b) = (lo, hi);
+    let mut best = (lo, f(lo));
+    let mut try_at = |x: f64| {
+        let y = f(x);
+        if y > best.1 {
+            best = (x, y);
+        }
+        y
+    };
+    try_at(hi);
+    let (mut x1, mut x2) = (b - share * (b - a), a + share * (b - a));
+    let (mut f1, mut f2) = (try_at(x1), try_at(x2));
+    for _ in 0..steps {
+        if f1 < f2 {
+            a = x1;
+            (x1, f1) = (x2, f2);
+            x2 = a + share * (b - a);
+            f2 = try_at(x2);
+        } else {
+            b = x2;
+            (x2, f2) = (x1, f1);
+            x1 = b - share * (b - a);
+            f1 = try_at(x1);
+        }
+    }
+    best
+}
+
+/// One solid of the assembly in a proof.
+struct Body<'a> {
+    name: &'a str,
+    /// The solid as it is.
+    real: Solid,
+    /// The solid the proof moves: for the cutting part, its core.
+    proven: Solid,
+    /// It stays more than this from the mesh.
+    need: f64,
+    /// How deep in the part it may be: the gouge tolerance, for the cutting
+    /// part only.
+    tolerance: Option<f64>,
+    /// `real` is the tool's own shape, not a solid around it.
+    exact: bool,
+}
+
+/// Where a proof stopped.
+struct Stop {
+    at: f64,
+    /// The work limit, not the tool, stopped it.
+    spent: bool,
+}
+
+/// What the parts of one check share.
+struct Check<'a, C> {
+    pose: &'a PoseMove,
+    fixed: bool,
+    guard: f64,
+    tests: usize,
+    max_tests: usize,
+    cancel: &'a C,
+}
+
+impl ObliqueSurface {
+    /// Index `mesh`. Facets may face either way; those without area still
+    /// count, as the edges they are.
+    pub fn new(mesh: &SurfaceMesh, cancel: &impl CancelSignal) -> Result<Self, String> {
+        mesh.validate_input(0., 1.)?;
+        let count = mesh.triangles.len();
+        if count > u32::MAX as usize / 2 {
+            return Err(format!(
+                "surface mesh triangle count {count} is more than the index holds; use a coarser mesh"
+            ));
+        }
+        let vector = std::mem::size_of::<Vec3>() as u128;
+        // A mesh of more than one leaf has at least LEAF / 2 facets in each,
+        // so no more nodes than facets.
+        crate::resources::check_memory(
+            (count as u128 + 1) * (5 * vector + std::mem::size_of::<Node>() as u128 + 4),
+            "surface index",
+        )?;
+        let mut scale = 1f64;
+        let mut centers = Vec::with_capacity(count);
+        let mut normals = Vec::with_capacity(count);
+        for (i, t) in mesh.triangles.iter().enumerate() {
+            if i % 65536 == 0 {
+                cancelled(cancel)?;
+            }
+            for v in t.iter().flatten() {
+                if !v.is_finite() || v.abs() > 1e6 {
+                    return Err("surface vertices must be finite and within 1e6 mm".into());
+                }
+                scale = scale.max(v.abs());
+            }
+            centers.push(mul(add(add(t[0], t[1]), t[2]), 1. / 3.));
+            normals.push(cross(sub(t[1], t[0]), sub(t[2], t[0])));
+        }
+        let mut builder = Builder {
+            mesh: &mesh.triangles,
+            order: (0..count as u32).collect(),
+            centers,
+            normals,
+            nodes: Vec::with_capacity(count),
+            guard: 64. * f64::EPSILON * scale,
+        };
+        builder.build(0..count, cancel)?;
+        Ok(Self {
+            triangles: builder
+                .order
+                .iter()
+                .map(|&t| mesh.triangles[t as usize])
+                .collect(),
+            nodes: builder.nodes,
+            surface_error: mesh.surface_error_mm,
+            scale,
+            closed: OnceLock::new(),
+        })
+    }
+
+    /// The mesh's declared error, which `drop` leaves to its caller.
+    pub fn surface_error_mm(&self) -> f64 {
+        self.surface_error
+    }
+
+    /// The least `lift` at which the cutter, its tip at `base + lift * axis`
+    /// and the unit vector `axis` from its tip to the spindle, keeps
+    /// `allowance_mm` off the surface as meshed (add the mesh's own error to
+    /// it where the part is meant). As with any drop cutter the tool comes
+    /// down the axis from outside: the cutting part counts as reaching up
+    /// without end, so nothing above the contact is in its way. None: the
+    /// surface is nowhere below or above it.
+    pub fn drop(
+        &self,
+        cutter: &PreparedCutter,
+        base: Vec3,
+        axis: Vec3,
+        allowance_mm: f64,
+    ) -> Result<Option<ObliqueContact>, String> {
+        let solid = cutter.solid().ok_or_else(|| {
+            format!(
+                "cutter {}: a beam or an indexable cutter has no filled profile to rest on a surface; use a flat, ball, bull-nose, barrel or tapered ball cutter",
+                cutter.definition().id
+            )
+        })?;
+        if !(allowance_mm.is_finite() && (0. ..=1e6).contains(&allowance_mm)) {
+            return Err(format!(
+                "allowance_mm {allowance_mm} must be finite and not negative"
+            ));
+        }
+        if base.iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
+            return Err("the base point must be finite and within 1e6 mm".into());
+        }
+        let axis = unit(axis, "the tool axis")?;
+        let solid = solid.grown(allowance_mm);
+        let (rim, lowest) = (solid.rim(), solid.heights()[0]);
+        let frame = Frame::new(base, axis);
+        let guard = self.guard(base);
+        // No facet below the node can lift the cutter higher than this.
+        let bound = |node: &Node| {
+            let c = frame.local(node.center);
+            let e = frame.extents(node.half);
+            let gap = [(c[0].abs() - e[0]).max(0.), (c[1].abs() - e[1]).max(0.)];
+            let near = (gap[0] * gap[0] + gap[1] * gap[1]).sqrt();
+            if near > rim {
+                return f64::NEG_INFINITY;
+            }
+            let top = c[2] + e[2] - solid.lower_height(near);
+            // Nor than the plane over all of them, where that is not steep.
+            let up = dot(node.normal, axis);
+            if up.abs() < 0.05 {
+                return top;
+            }
+            let (n, height) = if up > 0. {
+                (node.normal, node.span[1])
+            } else {
+                (mul(node.normal, -1.), -node.span[0])
+            };
+            let across = ((1. - up) * (1. + up)).max(0.).sqrt();
+            let rest = height - dot(n, base) + solid.support([across, -up.abs()]);
+            top.min(rest / up.abs())
+        };
+        let mut rest = Rest {
+            lift: f64::NEG_INFINITY,
+            point: [0.; 3],
+            kind: RestKind::Edge(0.),
+        };
+        let mut stack = [(0u32, 0f64); DEPTH];
+        stack[0].1 = bound(&self.nodes[0]);
+        let mut waiting = 1;
+        while waiting > 0 {
+            waiting -= 1;
+            let (at, most) = stack[waiting];
+            if most == f64::NEG_INFINITY || most + guard <= rest.lift {
+                continue;
+            }
+            let node = &self.nodes[at as usize];
+            if node.count > 0 {
+                let first = node.first as usize;
+                for t in &self.triangles[first..first + node.count as usize] {
+                    rest.raise(&solid, rim, lowest, t.map(|p| frame.local(p)));
+                }
+                continue;
+            }
+            let pair = [at + 1, node.first].map(|i| (i, bound(&self.nodes[i as usize])));
+            // The higher first: it cuts off the most.
+            let [low, high] = if pair[0].1 > pair[1].1 {
+                [pair[1], pair[0]]
+            } else {
+                pair
+            };
+            stack[waiting] = low;
+            stack[waiting + 1] = high;
+            waiting += 2;
+        }
+        if rest.lift == f64::NEG_INFINITY {
+            return Ok(None);
+        }
+        let normal = match rest.kind {
+            RestKind::Facet(n) => n,
+            RestKind::Edge(steep) => {
+                let p = rest.point;
+                let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+                let n = solid.lower_normal(r, steep);
+                if r > 0. {
+                    [-n[0] * p[0] / r, -n[0] * p[1] / r, -n[1]]
+                } else {
+                    [0., 0., 1.]
+                }
+            }
+        };
+        Ok(Some(ObliqueContact {
+            lift_mm: rest.lift,
+            point: add(base, frame.direction(rest.point)),
+            normal: frame.direction(normal),
+        }))
+    }
+
+    fn guard(&self, near: Vec3) -> f64 {
+        let scale = near.iter().fold(self.scale, |s, v| s.max(v.abs()));
+        1024. * f64::EPSILON * scale
+    }
+
+    /// The proof of 8.4 over the whole of `pose`, which is in the mesh's
+    /// coordinates: the cutting part comes no deeper than
+    /// `gouge_tolerance_mm` into the part, the mesh's declared error counted
+    /// against it, and the neck, shank and holder stay more than
+    /// `clearance_mm` and that error away. The surface is a closed solid's,
+    /// or the top of one: a tool wholly inside is a gouge.
+    ///
+    /// `max_tests` bounds the work: the stretches of the move and the
+    /// triangles tested one by one. A move that uses it up is unproven.
+    pub fn check_move(
+        &self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        gouge_tolerance_mm: f64,
+        clearance_mm: f64,
+        max_tests: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<PoseClearance, String> {
+        if !(gouge_tolerance_mm.is_finite() && gouge_tolerance_mm > 0.) {
+            return Err(format!(
+                "gouge_tolerance_mm {gouge_tolerance_mm} must be finite and positive"
+            ));
+        }
+        if !(clearance_mm.is_finite() && clearance_mm >= 0.) {
+            return Err(format!(
+                "clearance_mm {clearance_mm} must be finite and not negative"
+            ));
+        }
+        let definition = tool.definition();
+        let start = pose.pose(0.)?;
+        let mut check = Check {
+            pose,
+            fixed: pose.fixed_axis(),
+            guard: self.guard(start.tip).max(self.guard(pose.pose(1.)?.tip)),
+            tests: 0,
+            max_tests,
+            cancel,
+        };
+        let error = self.surface_error;
+        let cutting = |real: Solid, top_share: f64, exact: bool| Body {
+            name: "cutting part",
+            real,
+            // Without a core the cutter is proven as it is: clear of the
+            // part it still may be, touching it not.
+            proven: real.core(gouge_tolerance_mm, top_share).unwrap_or(real),
+            need: error,
+            tolerance: Some(gouge_tolerance_mm),
+            exact,
+        };
+        let core;
+        if let Some(real) = tool.cutter().solid() {
+            let body = cutting(*real, tool.cutter().top_share(), true);
+            if let Some(stop) = self.prove(&body, &mut check)? {
+                return self.explain(&body, stop, &check);
+            }
+            core = body.proven;
+        } else if let Some(shape) = tool.cutter().indexable() {
+            // Its inserts leave the middle uncut: filled cylinders around
+            // what they sweep prove it clear, and never a gouge.
+            for region in &shape.cutting().definition().regions {
+                let [r, z] = region.bounds();
+                let body = cutting(Solid::frustum(z, [r[1]; 2]), 1., false);
+                if let Some(stop) = self.prove(&body, &mut check)? {
+                    return self.explain(&body, stop, &check);
+                }
+            }
+            let radius = definition.cutter.diameter_mm / 2.;
+            core = Solid::frustum(shape.cutting().bounds()[1], [radius; 2]);
+        } else {
+            return Err(format!(
+                "tool {}: a plasma arc or laser beam cuts through the part and has no solid cutter to prove clear of it",
+                definition.id
+            ));
+        }
+        let (parts, around) = tool.noncutting_solids();
+        let blunt = |name, solid: &Solid| Body {
+            name,
+            real: *solid,
+            proven: *solid,
+            need: clearance_mm + error,
+            tolerance: None,
+            exact: true,
+        };
+        // Usually one cylinder around all of it is far enough away. It has a
+        // small share of the work, so that a close one costs little.
+        let spent = check.tests;
+        check.max_tests = max_tests.min(spent.saturating_add(256));
+        let whole = self.prove(&blunt("holder", around), &mut check)?.is_none();
+        (check.tests, check.max_tests) = (spent, max_tests);
+        if !whole {
+            for part in parts {
+                let body = blunt(part.name, &part.solid);
+                if let Some(stop) = self.prove(&body, &mut check)? {
+                    return self.explain(&body, stop, &check);
+                }
+            }
+        }
+        // Nothing the tool swept meets the surface, so all of it is on one
+        // side: the part's, when the way out along the axis crosses the
+        // surface an odd number of times.
+        let [bottom, top] = core.heights();
+        let middle = (bottom + top) / 2.;
+        let (crossings, first) = self.crossings(&start, middle);
+        if crossings % 2 == 1 {
+            if self.is_closed()? {
+                return Ok(PoseClearance::Gouge {
+                    at: 0.,
+                    depth_mm: first,
+                    point: start.tip,
+                });
+            }
+            return Ok(PoseClearance::Unproven {
+                at: 0.,
+                reason: format!(
+                    "tool {} is under the surface along its own axis, and the mesh is not closed, so which side is the part cannot be told; give a closed mesh of the part",
+                    definition.id
+                ),
+            });
+        }
+        if first < around.heights()[1] {
+            return Ok(PoseClearance::Unproven {
+                at: 0.,
+                reason: format!(
+                    "the surface passes through tool {} where its cutting part ends, {first:.4} mm above the tip; use a longer cutting length or neck",
+                    definition.id
+                ),
+            });
+        }
+        Ok(PoseClearance::Clear)
+    }
+
+    /// A triangle below that is not proven to stay `need` from the solid.
+    fn blocking<C: CancelSignal>(
+        &self,
+        stretch: &Stretch,
+        body: &Body,
+        check: &mut Check<C>,
+    ) -> Result<Option<u32>, String> {
+        let mut stack = [0u32; DEPTH];
+        let mut waiting = 1;
+        let mut visits = 0u32;
+        while waiting > 0 {
+            waiting -= 1;
+            let at = stack[waiting];
+            visits = visits.wrapping_add(1);
+            if visits.is_multiple_of(1024) {
+                cancelled(check.cancel)?;
+            }
+            let node = &self.nodes[at as usize];
+            if stretch.node_clear(&body.proven, body.need, node) {
+                continue;
+            }
+            if node.count == 0 {
+                stack[waiting] = node.first;
+                stack[waiting + 1] = at + 1;
+                waiting += 2;
+                continue;
+            }
+            for t in node.first..node.first + node.count {
+                check.tests += 1;
+                if !stretch.triangle_clear(&body.proven, body.need, &self.triangles[t as usize]) {
+                    return Ok(Some(t));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Prove `body` clear over the whole move, or say where that stops.
+    fn prove<C: CancelSignal>(
+        &self,
+        body: &Body,
+        check: &mut Check<C>,
+    ) -> Result<Option<Stop>, String> {
+        // Stretches still to prove, the earliest last, each with a triangle
+        // that stopped the stretch it is half of.
+        let mut stack = [(0f64, 0f64, u32::MAX); DEPTH];
+        stack[0] = (0., 1., u32::MAX);
+        let mut waiting = 1;
+        while waiting > 0 {
+            waiting -= 1;
+            let (from, to, suspect) = stack[waiting];
+            cancelled(check.cancel)?;
+            check.tests += 1;
+            let middle = from + (to - from) / 2.;
+            let piece = check.pose.piece(from, to)?;
+            let blocked = if !check.fixed && piece.axis_error_rad > MOST_TURN_RAD {
+                None
+            } else {
+                let stretch = Stretch::new(&piece, check.fixed, check.guard);
+                let again = suspect != u32::MAX
+                    && !stretch.triangle_clear(
+                        &body.proven,
+                        body.need,
+                        &self.triangles[suspect as usize],
+                    );
+                let blocked = if again {
+                    Some(suspect)
+                } else {
+                    self.blocking(&stretch, body, check)?
+                };
+                if blocked.is_none() {
+                    continue;
+                }
+                blocked
+            };
+            if let Some(t) = blocked {
+                let still = Stretch::still(&check.pose.pose(middle)?, check.guard);
+                if to - from < LEAST_SHARE
+                    || !still.triangle_clear(&body.proven, body.need, &self.triangles[t as usize])
+                {
+                    return Ok(Some(Stop {
+                        at: middle,
+                        spent: false,
+                    }));
+                }
+            }
+            if check.tests >= check.max_tests {
+                return Ok(Some(Stop {
+                    at: from,
+                    spent: true,
+                }));
+            }
+            let suspect = blocked.unwrap_or(suspect);
+            stack[waiting] = (middle, to, suspect);
+            stack[waiting + 1] = (from, middle, suspect);
+            waiting += 2;
+        }
+        Ok(None)
+    }
+
+    /// How deep the surface comes into `solid` at a pose, and the point that
+    /// does; negative, how near it comes. At least that deep: a point of the
+    /// surface is there.
+    fn deepest(&self, solid: &Solid, pose: &Pose) -> (f64, Vec3) {
+        let mut deep = (f64::NEG_INFINITY, [0.; 3]);
+        let frame = Frame::new(pose.tip, pose.axis);
+        let depth = |p: Vec3| {
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            -solid.separation([r, p[2]]).0
+        };
+        // Distance changes no faster than the point moves.
+        let bound = |node: &Node| depth(frame.local(node.center)) + length(node.half);
+        let mut stack = [(0u32, 0f64); DEPTH];
+        stack[0].1 = bound(&self.nodes[0]);
+        let mut waiting = 1;
+        while waiting > 0 {
+            waiting -= 1;
+            let (at, most) = stack[waiting];
+            if most <= deep.0 {
+                continue;
+            }
+            let node = &self.nodes[at as usize];
+            if node.count == 0 {
+                let pair = [at + 1, node.first].map(|i| (i, bound(&self.nodes[i as usize])));
+                let [low, high] = if pair[0].1 > pair[1].1 {
+                    [pair[1], pair[0]]
+                } else {
+                    pair
+                };
+                stack[waiting] = low;
+                stack[waiting + 1] = high;
+                waiting += 2;
+                continue;
+            }
+            let first = node.first as usize;
+            for t in &self.triangles[first..first + node.count as usize] {
+                let [a, b, c] = t.map(|p| frame.local(p));
+                let middle = mul(add(add(a, b), c), 1. / 3.);
+                for p in [a, b, c, middle] {
+                    let d = depth(p);
+                    if d > deep.0 {
+                        deep = (d, add(pose.tip, frame.direction(p)));
+                    }
+                }
+                let size = [a, b, c]
+                    .map(|p| length(sub(p, middle)))
+                    .into_iter()
+                    .fold(0., f64::max);
+                if depth(middle) + size <= deep.0 + 1e-6 {
+                    continue;
+                }
+                // Concave over the triangle, so over the lines across it too.
+                let on = |s: f64, t: f64| add(a, add(mul(sub(b, a), s - t), mul(sub(c, a), t)));
+                let across = |s: f64| peak(|t| depth(on(s, t)), 0., s, 48);
+                let (s, d) = peak(|s| across(s).1, 0., 1., 48);
+                if d > deep.0 {
+                    deep = (d, add(pose.tip, frame.direction(on(s, across(s).0))));
+                }
+            }
+        }
+        deep
+    }
+
+    /// What a proof that stopped says: a gouge, where the tool at some
+    /// position of the move is certainly in the part, or why it is unproven.
+    fn explain<C: CancelSignal>(
+        &self,
+        body: &Body,
+        stop: Stop,
+        check: &Check<C>,
+    ) -> Result<PoseClearance, String> {
+        if stop.spent {
+            return Ok(PoseClearance::Unproven {
+                at: stop.at,
+                reason: format!(
+                    "the {}: the work limit of {} tests was used up before the move was proven; raise it, or split the move",
+                    body.name, check.max_tests
+                ),
+            });
+        }
+        let mut worst = (
+            stop.at,
+            self.deepest(&body.real, &check.pose.pose(stop.at)?),
+        );
+        for i in 0..=SAMPLES {
+            cancelled(check.cancel)?;
+            let s = i as f64 / SAMPLES as f64;
+            let found = self.deepest(&body.real, &check.pose.pose(s)?);
+            if found.0 > worst.1.0 {
+                worst = (s, found);
+            }
+        }
+        // Between the positions either side of the deepest one.
+        let reach = 1. / SAMPLES as f64;
+        let (mut low, mut high) = ((worst.0 - reach).max(0.), (worst.0 + reach).min(1.));
+        for _ in 0..24 {
+            cancelled(check.cancel)?;
+            let third = (high - low) / 3.;
+            let tries = [low + third, high - third];
+            let mut depths = [0.; 2];
+            for (depth, s) in depths.iter_mut().zip(tries) {
+                let found = self.deepest(&body.real, &check.pose.pose(s)?);
+                *depth = found.0;
+                if found.0 > worst.1.0 {
+                    worst = (s, found);
+                }
+            }
+            if depths[0] < depths[1] {
+                low = tries[0];
+            } else {
+                high = tries[1];
+            }
+        }
+        let (at, (depth_mm, point)) = worst;
+        let error = self.surface_error;
+        if body.exact && depth_mm > body.tolerance.unwrap_or(0.) + error + check.guard {
+            return Ok(PoseClearance::Gouge {
+                at,
+                depth_mm,
+                point,
+            });
+        }
+        let reason = match body.tolerance {
+            None => format!(
+                "the {} comes within {:.4} mm of the part, nearer than its clearance {:.4} mm and the mesh's error {error} mm; use a longer stickout or a slimmer holder, or tilt the tool away",
+                body.name,
+                (-depth_mm).max(0.),
+                body.need - error
+            ),
+            Some(_) if !body.exact => format!(
+                "the cylinders around the inserts come {:.4} mm past the part's surface; an indexable cutter's own cut is not proven along a turning or tilted axis: use a solid cutter there",
+                depth_mm.max(0.)
+            ),
+            Some(tolerance) => format!(
+                "the cutting part comes {:.4} mm past the part's surface, too near the gouge tolerance {tolerance} mm to prove with the mesh's error {error} mm (a sharp corner counts for sqrt(2) times its depth or more); use a mesh with a smaller surface_error_mm or a larger gouge tolerance, or move the tool off the part",
+                depth_mm.max(0.)
+            ),
+        };
+        Ok(PoseClearance::Unproven { at, reason })
+    }
+
+    /// How many times the tool axis crosses the surface above the height
+    /// `from` over the tip, and the least height it does at. Decided exactly
+    /// on the vertices as projected along the axis, a crossing on a shared
+    /// edge or vertex counted once.
+    fn crossings(&self, pose: &Pose, from: f64) -> (usize, f64) {
+        let frame = Frame::new(pose.tip, pose.axis);
+        let (mut count, mut first) = (0, f64::INFINITY);
+        let mut stack = [0u32; DEPTH];
+        let mut waiting = 1;
+        while waiting > 0 {
+            waiting -= 1;
+            let at = stack[waiting];
+            let node = &self.nodes[at as usize];
+            let c = frame.local(node.center);
+            let e = frame.extents(node.half);
+            // Rounded alike, a vertex on the box's side may project outside.
+            let slack = self.guard(pose.tip);
+            if c[0].abs() > e[0] + slack || c[1].abs() > e[1] + slack || c[2] + e[2] < from - slack
+            {
+                continue;
+            }
+            if node.count == 0 {
+                stack[waiting] = node.first;
+                stack[waiting + 1] = at + 1;
+                waiting += 2;
+                continue;
+            }
+            let start = node.first as usize;
+            for t in &self.triangles[start..start + node.count as usize] {
+                let t = t.map(|p| frame.local(p));
+                let around = |a: Vec3, b: Vec3| {
+                    orient2d(
+                        Coord { x: a[0], y: a[1] },
+                        Coord { x: b[0], y: b[1] },
+                        Coord { x: 0., y: 0. },
+                    )
+                };
+                let mut inside = false;
+                for k in 0..3 {
+                    let (a, b) = (t[k], t[(k + 1) % 3]);
+                    if (a[1] > 0.) != (b[1] > 0.) {
+                        let (low, high) = if a[1] > 0. { (b, a) } else { (a, b) };
+                        inside ^= around(low, high) > 0.;
+                    }
+                }
+                let shares = [around(t[1], t[2]), around(t[2], t[0]), around(t[0], t[1])];
+                let whole = shares[0] + shares[1] + shares[2];
+                if !inside || whole == 0. {
+                    continue;
+                }
+                let height =
+                    (shares[0] * t[0][2] + shares[1] * t[1][2] + shares[2] * t[2][2]) / whole;
+                if height > from {
+                    count += 1;
+                    first = first.min(height);
+                }
+            }
+        }
+        (count, first)
+    }
+
+    /// Whether every edge of the mesh is shared: by an even number of facets,
+    /// facing either way. Asked once, and only when a tool's side of the
+    /// surface depends on it.
+    fn is_closed(&self) -> Result<bool, String> {
+        if let Some(closed) = self.closed.get() {
+            return Ok(*closed);
+        }
+        crate::resources::check_memory(
+            self.triangles.len() as u128 * 3 * std::mem::size_of::<[[u64; 3]; 2]>() as u128,
+            "surface edges",
+        )?;
+        let mut edges = Vec::with_capacity(self.triangles.len() * 3);
+        for t in &self.triangles {
+            // One zero, whatever its sign.
+            let corners = t.map(|p| p.map(|v| (v + 0.).to_bits()));
+            for k in 0..3 {
+                let (a, b) = (corners[k], corners[(k + 1) % 3]);
+                edges.push(if a < b { [a, b] } else { [b, a] });
+            }
+        }
+        edges.sort_unstable();
+        let closed = edges
+            .chunk_by(|a, b| a == b)
+            .all(|same| same.len().is_multiple_of(2));
+        Ok(*self.closed.get_or_init(|| closed))
+    }
+}

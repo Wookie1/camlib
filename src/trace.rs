@@ -240,8 +240,10 @@ impl TracePlan {
                                 | CutterShape::Bull { .. }
                                 | CutterShape::Chamfer { .. }
                         ),
-                    "trace needs a center-cutting flat, ball, bull or chamfer (engraving) tool"
-                        .into(),
+                    format!(
+                        "trace needs a center-cutting flat, ball, bull or chamfer (engraving) tool{}",
+                        cutter.shape.why_not_upright()
+                    ),
                 ),
                 (
                     values.iter().all(|v| v.is_finite()),

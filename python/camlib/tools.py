@@ -84,6 +84,68 @@ def BullEndMill(id, *, corner_radius, **dimensions):
     return _cutter(id, {"kind": "bull", "corner_radius_mm": corner_radius}, **dimensions)
 
 
+def BarrelMill(id, *, diameter, flank_radius, corner_radius, flute_length, widest_height=None, **dimensions):
+    """Barrel (circle-segment) end mill: a corner of ``corner_radius`` at the
+    tip, then a flank that is an arc of the large radius ``flank_radius``,
+    ``diameter`` wide where it is widest, ``widest_height`` above the tip.
+    The corner is tangent to the tip plane and to the flank.
+
+    Without ``widest_height`` the cutter is the makers' tangential barrel:
+    ``corner_radius`` is its ball tip, tangent to the flank, and the widest
+    height follows from the three numbers. A ``flute_length`` beyond the
+    widest height narrows again (the general barrel): it cuts under material
+    above it, which needs tri-dexel stock. Cuts with its flank, so with a
+    tilted tool axis."""
+    if widest_height is None:
+        between, out = flank_radius - corner_radius, flank_radius - diameter / 2
+        if not (corner_radius > 0 and 0 <= out <= between):
+            raise ValueError(
+                "a tangential barrel mill needs corner_radius (its ball tip) at most half the diameter, "
+                "and that at most flank_radius; give widest_height for a barrel with a flat tip"
+            )
+        widest_height = corner_radius + math.sqrt(between * between - out * out)
+    return _cutter(
+        id,
+        {
+            "kind": "barrel",
+            "flank_radius_mm": flank_radius,
+            "corner_radius_mm": corner_radius,
+            "widest_height_mm": widest_height,
+        },
+        diameter=diameter,
+        flute_length=flute_length,
+        **dimensions,
+    )
+
+
+def TaperedBallEndMill(
+    id, *, ball_diameter, taper_angle, flute_length, diameter=None, shank_diameter=None, **dimensions
+):
+    """Tapered ball end mill: a ball tip of ``ball_diameter``, tangent to a
+    flank that widens by ``taper_angle`` degrees per side (half the included
+    angle some makers give).
+
+    ``diameter``: its widest cut. Without it, where the taper is at
+    ``flute_length``, or the shank's diameter where the taper reaches that
+    first."""
+    if not (ball_diameter > 0 and 0 < taper_angle < 90):
+        raise ValueError("a tapered ball end mill needs a positive ball_diameter and a taper_angle in (0, 90) degrees")
+    radius, taper = ball_diameter / 2, math.radians(taper_angle)
+    if diameter is None:
+        above = flute_length - radius * (1 - math.sin(taper))
+        diameter = 2 * (radius * math.cos(taper) + above * math.tan(taper))
+        if shank_diameter is not None:
+            diameter = min(diameter, shank_diameter)
+    return _cutter(
+        id,
+        {"kind": "tapered_ball", "ball_radius_mm": radius, "taper_angle_rad": taper},
+        diameter=diameter,
+        flute_length=flute_length,
+        shank_diameter=shank_diameter,
+        **dimensions,
+    )
+
+
 @dataclass(frozen=True)
 class AnnularFrustum:
     """Mounted meridian trapezoid: inner/outer radii at the two Z planes."""
