@@ -785,9 +785,12 @@ on the spot.
 EDGE Connect moves the head straight down from the pierce height to the cut
 height, so a tilted beam pierced higher than it cuts comes in from the side:
 `pierce_shift_mm` allows it, and that much more belongs in
-`pierce_clearance_mm`. A nozzle that is not at the pivot point rises or sinks as
-the tilt changes, up to `standoff_tolerance_mm`; the program's points are placed
-so that the beam's line stays the planned one.
+`pierce_clearance_mm`. A program cannot move the height during a cut, so the pivot
+stays at one height while the tilt changes. Where the beam's foot on the plate is
+the pivot (the nozzle `cut_height_mm` up the beam from it) the nozzle stays that
+far up the beam, as it is planned; on another head it rises or sinks, up to
+`standoff_tolerance_mm`. The program's points are placed so that the beam's line
+stays the planned one.
 
 ### Writing a post for another control
 
@@ -795,7 +798,8 @@ so that the beam's line stays the planned one.
 three-axis post and its decoder (`class MyPost(RotaryPost, MyThreeAxisPost)`).
 The post's hooks write words: `enter_mode` and `leave_mode` (a mode's start and
 end), `on_turn`, `on_rotary_clamp`, `on_machine_move`, `on_straight`,
-`on_feed_mode`, `on_law`, `tip_words`. A post that needs more of the engine
+`on_feed_mode`, `on_law`, `tip_words`. One that writes F on other decimals than
+the machine's says so in `feed_rounding`. A post that needs more of the engine
 names its own (`engine_type`). The decoder's `mode_block` reads the mode words back, from the
 manual and not from the post. `RotaryGCodePost` and `RotaryGCodeDecoder` are
 the pair for a control with explicit positions only.

@@ -1402,7 +1402,8 @@ impl<C: CancelSignal> Planner<'_, C> {
     /// corner, round on an arc that turns away from the part until it lies in
     /// line with the next edge, and straight on into that. Two edges of
     /// different tilts change over on the straight stretch before the arc, or
-    /// on the one after it.
+    /// on the one after it, in steps short enough that the nozzle, which runs
+    /// straight in each, stays `cut_height_mm` up the beam.
     fn following_loop(
         &self,
         end: &End,
@@ -1459,6 +1460,22 @@ impl<C: CancelSignal> Planner<'_, C> {
                 bottom: add(top, e.normal, -lean),
             }
         };
+        // Over a turn of d the chord of the nozzle's circle, h = cut_height_mm
+        // about the beam's foot, is h (1 - cos (d / 2)) <= h d^2 / 8 inside
+        // it. The beam turns by no more than its angle's tangent changes.
+        let most = (8. * self.margin / self.op.cut_height_mm)
+            .sqrt()
+            .min(FRAC_PI_4);
+        let steps = (swing / self.thickness / most).ceil().max(1.) as usize;
+        // The stands between the change's two ends, places and leans even.
+        let between = |e: &End, from: f64, to: f64| -> Vec<Stand> {
+            (1..steps)
+                .map(|k| {
+                    let s = k as f64 / steps as f64;
+                    on(e, from + (to - from) * s, first + (last - first) * s)
+                })
+                .collect()
+        };
         let sweep = turn - turn.signum() * TAU;
         let left = [-end.tangent[1], end.tangent[0]];
         let attempt = |touch: f64| -> Result<Option<Vec<Leg>>, String> {
@@ -1474,6 +1491,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                 let mut into = vec![end.stand];
                 if !one && tilt_first {
                     into.push(on(end, run / 2., first));
+                    into.extend(between(end, run / 2., run));
                 }
                 into.push(begin);
                 let Ok((arc, arrived)) = self.swept(&begin, center, sweep, feed, Part::Corner)
@@ -1482,6 +1500,7 @@ impl<C: CancelSignal> Planner<'_, C> {
                 };
                 let mut away = vec![arrived];
                 if !tilt_first {
+                    away.extend(between(start, -back, -back / 2.));
                     away.push(on(start, -back / 2., last));
                 }
                 away.push(start.stand);

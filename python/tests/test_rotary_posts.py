@@ -965,6 +965,82 @@ class ToolCentrePoint(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'A word is rounded to 1 decimals.*100\.0 mm from that axis'):
             post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], lathe_or_mill(kin, rw))
 
+    def short_blocks(self, kin, turn):
+        """Eight blocks of 0.137 mm at 900 mm/min, off the words' grid but for the first point: each end is rounded by
+        up to 0.0004 mm an axis, which is 0.4 % of the way and 4 mm/min. ``turn``: the angles at the k-th point."""
+        out = []
+        for k in range(8):
+            a, b = ((10 + 0.0973 * i, 5 + 0.0964 * i, 0.0) for i in (k, k + 1))
+            ra, rb = turn(k), turn(k + 1)
+            axis = AxisJoints(tuple(map(math.radians, ra)), tuple(map(math.radians, rb)), True)
+            joints = ((kin.linear(a, ra, LENGTH), ra), (kin.linear(b, rb, LENGTH), rb))
+            out.append(PoseBlock(Motion(k + 2, 'swarf', 't1', Line(a, b), 900, 'cut', axis), joints, SHORT))
+        return tuple(out)
+
+    def test_a_block_that_turns_nothing_is_fed_at_its_feed(self):
+        machine = lathe_or_mill(trunnion(), words(tool_centre_words=('M428', 'M429'), tool_length_wired=True))
+        blocks = self.short_blocks(machine.kinematics, lambda k: (10.0, 20.0))
+        p = program('swarf', WorkFrame(), blocks, start=(10, 5, 0))
+        done = post_setups([(p, CLEAR)], machine)
+        cuts = [line for line in done.lines if line.startswith('G1') and not re.search('[AC]', line)]
+        self.assertEqual([numbers(line)['F'] for line in cuts], [900] * 8)
+        # The third point, (10.2919, 5.2892), on three decimals.
+        self.assertEqual(cuts[2], 'G1 X10.292 Y5.289 Z0 F900')
+        # F is written on three decimals: 0.01 off is not its rounding.
+        with self.assertRaisesRegex(ValueError, 'F word gives the block'):
+            post_setups([(p, CLEAR)], machine, post=changed(RotaryGCodePost, lambda v: v.replace(' F900', ' F900.01')))
+
+    def test_a_block_that_turns_takes_its_time_whatever_its_words_round_to(self):
+        # Feed per minute on a turning tool, without G93: F is worked out from the way between the written points, in
+        # the part's axes and, with WKP = 1, in the machine's.
+        for wkp in (0, 1):
+            with self.subTest(wkp=wkp):
+                machine = fanuc_machine(
+                    trunnion(), inverse_time_max=None, inverse_time_decimals=None, tool_centre={**TIP, 'wkp': wkp}
+                )
+                blocks = self.short_blocks(machine.kinematics, lambda k: (0.05 * k, 0.1 * k))
+                first = move(1, (10, 5, 30), (10, 5, 0), op='swarf')
+                p = program('swarf', WorkFrame(), (first, *blocks), start=(10, 5, 30))
+                done = post_setups([(p, CLEAR)], machine, **FANUC)
+                self.assertNotIn('G93', done.lines)
+                read = [b for b in done.setups[0]['blocks'] if b.motion is not None and b.motion.kind == 'cut']
+                self.assertEqual(len(read), 8)
+                for b in read:
+                    # F's own rounding, 0.0005 in 900, and nothing else.
+                    self.assertAlmostEqual(b.seconds / SHORT, 1, delta=6e-7)
+
+    def test_a_joint_at_its_greatest_rate_has_the_time_its_words_ask(self):
+        # A turns 0.5006 degrees at its 9000 a minute; the word is A0.501, for which that is 0.00334 s: F 60 / 0.00334
+        # = 17964.07185, rounded down.
+        kin, turn = one_axis(), 0.5006
+        end = (0.0, -20 * sin(turn), 20 * cos(turn))
+        seconds = 60 * turn / 9000
+        motion = Motion(
+            2,
+            'ring',
+            't1',
+            Line((0.0, 0.0, 20.0), end),
+            60 * math.dist((0, 0, 20), end) / seconds,
+            'cut',
+            AxisJoints((0.0, 0.0), (math.radians(turn), 0.0), False),
+        )
+        p = program(
+            'ring',
+            WorkFrame(),
+            (
+                move(1, (0, 0, 40), (0, 0, 20), op='ring'),
+                PoseBlock(motion, (((0.0, 0.0, 80.0), (0.0,)), ((0.0, 0.0, 80.0), (turn,))), seconds),
+            ),
+            start=(0, 0, 40),
+        )
+        machine = lathe_or_mill(kin, words(wrapped=(False,)))
+        done = post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+        self.assertIn('G1 X0 Y0 Z20 A0.501 F17964.0718', done.lines)
+
+
+# The time of a block of 0.0973 and 0.0964 mm at 900 mm/min.
+SHORT = 60 * math.hypot(0.0973, 0.0964) / 900
+
 
 def second(old, new):
     """An edit of the second line equal to ``old``."""
@@ -1009,7 +1085,9 @@ class OnThePart(unittest.TestCase):
         return done
 
     def test_fanuc_g7_1_in_degrees_and_as_a_distance(self):
-        for distance, word in ((False, 'A90.'), (True, 'A31.416')):
+        # The word 31.416 is 0.0000735 mm more than a quarter turn at radius 20, and the way 32.96913 mm where the plan's
+        # is 32.96906: in the plan's time that is 300.0006 mm/min.
+        for distance, word, feed in ((False, 'A90.', 'F300.'), (True, 'A31.416', 'F300.001')):
             machine = fanuc_machine(
                 one_axis(),
                 modes=('joints', 'cylindrical'),
@@ -1020,7 +1098,7 @@ class OnThePart(unittest.TestCase):
             with self.subTest(distance=distance):
                 done = self.wrapped(machine, FANUC)
                 self.assertIn('G7.1 A20.', done.lines)
-                self.assertIn(f'G1 X10. Z20. {word} F300.', done.lines)
+                self.assertIn(f'G1 X10. Z20. {word} {feed}', done.lines)
                 self.assertIn('G7.1 A0.', done.lines)
         with self.assertRaisesRegex(ValueError, 'cylindrical mode'):
             self.wrapped(machine, FANUC, post=changed(fanuc.FanucRotaryPost, swap('G7.1 A0.', None)))
@@ -1047,7 +1125,7 @@ class OnThePart(unittest.TestCase):
         # Its argument is the diameter; X is the distance from the axis and Z
         # the way along it.
         self.assertEqual(after(done.lines, 'TRACYL(40)')[1], 'G54')
-        self.assertIn('G1 Z10 X20 Y31.416 F300', done.lines)
+        self.assertIn('G1 Z10 X20 Y31.416 F300.001', done.lines)
         with self.assertRaisesRegex(ValueError, 'turns A to 18'):
             self.wrapped(
                 machine, SIEMENS, post=changed(siemens.Siemens840DRotaryPost, swap('TRACYL(40)', 'TRACYL(20)'))
