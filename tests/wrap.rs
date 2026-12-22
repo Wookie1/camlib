@@ -631,6 +631,9 @@ fn radial_walls_are_finished_off_centre() {
     // leaves its own radius there: 3 (sqrt(2) - 1) = 1.242641.
     let stays = report["wall_corner_stock_mm"].as_f64().unwrap();
     assert!((stays - 1.242641).abs() < 0.002, "{stays}");
+    // Between the corners nothing stays.
+    assert!(report["wall_stock"].is_null(), "{}", report["wall_stock"]);
+    assert_eq!(report["diagnostics"], json!([]));
 }
 
 #[test]
@@ -698,6 +701,53 @@ fn a_slanted_radial_wall_is_as_far_off_as_it_says() {
         }
     }
     assert!(worst > 0.5 * stated, "{worst} {stated}");
+    // The wall at x 40, from y 2 to 14, is too short for the cutter to stand
+    // beside it parallel to its radii: its rounds in the two corners take 6
+    // tan(b / 2) and 6 of it, b = atan(16 / (0.8 r)) the bend from the slanted
+    // wall. At the foot that is 3.12 + 6 of 8.4 mm, and only from r = 15 on is
+    // there anything between them. The cutter comes to all of that, turning
+    // from the one corner to the other on it; at the foot, where the rounds
+    // meet, something stays, and the report says where and how much: no less
+    // than there is at any height, by brute force.
+    let away = |p: &Place, q: Vec3| {
+        let d: Vec3 = std::array::from_fn(|i| q[i] - p.tip[i]);
+        let h: f64 = (0..3).map(|i| d[i] * p.axis[i]).sum();
+        let across = (d.iter().map(|v| v * v).sum::<f64>() - h * h).max(0.).sqrt();
+        (across - 6.).max(0.).hypot((-h).max(0.))
+    };
+    let near: Vec<&Place> = cut.iter().filter(|p| p.tip[0] > 32.).collect();
+    let stays = |y: f64, r: f64| {
+        let q = on_bar(40., y / R, r);
+        near.iter().map(|p| away(p, q)).fold(f64::INFINITY, f64::min)
+    };
+    let mut most = 0f64;
+    for k in 0..=24 {
+        let r = 14. + 0.25 * f64::from(k);
+        let bend = 16f64.atan2(16. * r / R);
+        let (low, high) = (6. * (bend / 2.).tan() * R / r, 6. * R / r);
+        let (low, high) = if low + high > 12. {
+            let meet = 12. * low / (low + high);
+            (meet, meet)
+        } else {
+            (low, 12. - high)
+        };
+        for j in 0..=12 {
+            let there = stays(2. + low + (high - low) * f64::from(j) / 12., r);
+            most = most.max(there);
+            // Half a millimetre up all of it is cut to the drawing.
+            assert!(r < 14.5 || there <= stated + 0.004, "{r} {j}: {there}");
+        }
+    }
+    let told = &report["wall_stock"];
+    let number = |key: &str| told[key].as_f64().unwrap();
+    let stock = number("stock_mm");
+    assert!(most > 0.03, "{most}");
+    assert!(stock >= most - 1e-6 && stock <= most + 0.02, "{stock} {most}");
+    assert!((number("x_mm") - 40.).abs() < 1e-6, "{told}");
+    assert!((number("radius_mm") - 14.).abs() < 0.1, "{told}");
+    assert!((number("turn_rad") - 0.3054).abs() < 0.02, "{told}");
+    let said = report["diagnostics"][0].as_str().unwrap();
+    assert!(said.contains("x 40.0000") && said.contains("smaller cutter"), "{said}");
 }
 
 #[test]

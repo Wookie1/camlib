@@ -3904,7 +3904,14 @@ whole turn; there is no seam.
   inside arc hardly wider than the cutter, which stands a little off it. Beyond
   the tolerance either is refused with the number. In an inside corner the pass
   comes to touch both walls and leaves the cutter's own radius
-  (`wall_corner_stock_mm`, from the corner to the cutter).
+  (`wall_corner_stock_mm`, from the corner to the cutter). A short wall between
+  two corners, which the cutter has no room to run beside upright, is cut while
+  it turns from the one corner to the other, and once more a little higher where
+  that does not reach it all the way. Material that still stays on a wall between
+  its corners, more than `wall_deviation_mm` and `path_error_mm`, is told as
+  that: `wall_stock` is the most there is and where (`stock_mm`, `x_mm`,
+  `turn_rad`, `radius_mm`), never less than what stands, and `diagnostics` says
+  it in words. A smaller cutter takes it.
 - **Floors.** Every place the cutter's centre passes over is at the drawn
   depth. A flat end leaves a flat beside walls that run along the axis.
 - **`Wrap.target(x_mm, error_mm=0.02, after=())`** is the solid the work leaves

@@ -1362,6 +1362,26 @@ Both kinds of wall are delivered:
   the curve in pieces that are clear, and the corner keeps the cutter's radius
   (`wall_corner_stock_mm`). An arc the cutter is inside of is a row of such
   corners, small ones: what stays there is counted in `wall_deviation_mm`.
+  A wall between two corners may be too short for the cutter to stand beside
+  it parallel to its own radii. It can still be touched: turned by `δ` from
+  the radius of a point at `r` and `r sin δ` beside it the cutter's side is at
+  that point, and its end, `r cos δ` from the axis, passes over the feet of the
+  walls next to it that it would cut upright. So the pass turns from the one
+  corner to the other leaning on the wall, and where it has to leave it on the
+  way, runs the stretch again with its end just so much higher that it need
+  not. (12 mm of wall at `ρ_w` = 20 between corners of 90° and 45°, 6 deep,
+  `R` = 6: upright the cutter stays 0.23 mm off at best over the whole height;
+  leaning it cuts all but the last tenth of a millimetre at the foot, where
+  0.07 mm stays.)
+  What stays on a straight wall is measured against the drawing. In the
+  section at each `r` a corner takes `R tan(β/2)` of the wall, `β` the bend
+  there; between its two corners (or where the two meet, if they do) nothing
+  should stay. The distance to a cutter at one place is convex, so over a flat
+  patch it is greatest at a corner of it; the least of that over the places,
+  the patch's bow round the axis `r Δθ²/8` and the path's own chords added, is
+  a bound for the patch, and patches are halved until the greatest is known to
+  half the path's tolerance. Above the stated deviation it is `wall_stock`:
+  how much, and where (`src/wrap/left.rs`).
 
 ### 7.4 Floors
 

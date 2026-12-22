@@ -19,12 +19,24 @@
 //! and one along it, `d` short of that one's radius, that is where the foot
 //! `r tan(d) + side = R`: not a straight move of the joints but the outside
 //! of a curve, whose chord goes into the wall. So the way there is halved,
-//! and each place on it moved off the walls, until every piece is clear. What
-//! stays in the corner is the cutter's own radius, and is told.
-use super::{Walls, WrapOperation, WrapWork, chords, refuse, scaled_region};
+//! and each place on it moved to touch the walls, until every piece is clear
+//! of them and beside them. What stays in the corner is the cutter's own
+//! radius, and is told.
+//!
+//! A wall may be too short to be run beside, parallel to its own radii, for
+//! the walls next to it are in the way. It is cut all the same while the
+//! cutter turns from the one of them to the other, leaning on it: turned back
+//! or on from the wall's own radius the cutter's end clears the others' feet.
+//! Where it still does not come to the wall all the way, it goes over the
+//! stretch once more with its end so much higher that it does. What stays then
+//! is measured and told (`left`).
+use super::{
+    Walls, WrapOperation, WrapWork, chords,
+    left::{self, WallStock},
+    refuse, scaled_region,
+};
 use crate::{
     Point,
-    contour::Boundaries,
     motion::{MoveKind, Vec3},
     multiaxis::swarf::{SwarfFit, SwarfOptions, place_on_rulings},
     planar::{ConstructionOptions, PlanarRegion},
@@ -36,16 +48,16 @@ use crate::{
 use std::f64::consts::FRAC_PI_2;
 
 /// The wall in the plane of its middle radius.
-struct Wall {
+pub(super) struct Wall {
     /// The drawing there: y is arc length at `middle`.
     region: PlanarRegion,
     /// The wall's foot and head.
-    r: [f64; 2],
-    middle: f64,
-    radius: f64,
-    allowance: f64,
+    pub r: [f64; 2],
+    pub middle: f64,
+    pub radius: f64,
+    pub allowance: f64,
     /// Error of the outline's chords.
-    chord: f64,
+    pub chord: f64,
 }
 fn wall(op: &WrapOperation, cutter: &PreparedCutter) -> Result<Wall, String> {
     let (region, allowance) = match &*op.work {
@@ -238,6 +250,10 @@ struct Leg {
     edge: bool,
     /// The unit direction off the wall, along the axis and round.
     off: Point,
+    /// The edge.
+    wall: Option<Stroke>,
+    /// Other walls leave no place to run beside this one.
+    hidden: bool,
 }
 impl Leg {
     fn at(&self, s: f64) -> Station {
@@ -255,8 +271,8 @@ pub(super) struct Pass {
     /// the one before, the start again last.
     pub round: Vec<Station>,
     /// The centre line in the plane of the middle radius, `gap` off the walls.
-    ring: Vec<Stroke>,
-    gap: f64,
+    pub ring: Vec<Stroke>,
+    pub gap: f64,
 }
 
 /// How deep the cutter may be in the drawn walls.
@@ -269,6 +285,15 @@ struct Depth {
     most: f64,
 }
 
+/// What the pass leaves on the walls.
+pub(super) struct Left {
+    /// In the corners, and round inside arcs.
+    pub corners: f64,
+    pub arcs: f64,
+    /// On a straight wall between its corners, where that is more than the
+    /// walls' stated deviation and the path's error.
+    pub wall: Option<WallStock>,
+}
 /// The pass, written, and what it leaves.
 pub(super) fn cut(
     op: &WrapOperation,
@@ -280,7 +305,16 @@ pub(super) fn cut(
     let feed = Some(op.work.common().feed);
     let plunge = Some(op.work.common().plunge);
     let passes = passes(op, cutter, cancel)?;
-    let left = left_by(op, &wall(op, cutter)?, &passes);
+    let w = wall(op, cutter)?;
+    let corners = left::in_corners(op, &w, &passes);
+    let stated = deviation(op, cutter)?.max(corners.arcs) + op.tolerance_mm;
+    // The path between the places is chords within a quarter of the tolerance.
+    let slack = op.tolerance_mm / 4.;
+    let left = Left {
+        corners: corners.corners,
+        arcs: corners.arcs,
+        wall: left::on_walls(op, &w, &passes, stated, slack),
+    };
     for pass in passes {
         if writer.at.r < clear {
             writer.radial(clear, MoveKind::Rapid, None)?;
@@ -298,71 +332,6 @@ pub(super) fn cut(
         writer.radial(clear, MoveKind::Retract, feed)?;
     }
     Ok(left)
-}
-/// The most that stays between the finished walls and the cutter where it
-/// comes nearest, beyond the allowance: round the drawing's arcs where the
-/// cutter fits beside them in the plane, and in its corners.
-pub(super) struct Left {
-    pub corners: f64,
-    pub arcs: f64,
-}
-/// Looked for at every corner of the outline, of which the chords make an arc
-/// a row, at the foot, the middle and the head of the wall. The places are the
-/// pass' own corners, so it is no less than what stays there.
-fn left_by(op: &WrapOperation, w: &Wall, passes: &[Pass]) -> Left {
-    let mut left = Left {
-        corners: 0.,
-        arcs: 0.,
-    };
-    let (region, which) = match &*op.work {
-        WrapWork::Contour(p) => (&p.region, p.boundaries),
-        work => match work.pocket() {
-            Some(p) => (&p.region, Boundaries::All),
-            None => return left,
-        },
-    };
-    let near = |p: Point, r: f64| {
-        passes
-            .iter()
-            .flat_map(|pass| &pass.round)
-            .filter(|s| (s.x - p[0]).abs() <= 4. * w.radius)
-            .filter_map(|s| {
-                let (sin, cos) = metallic::sincos(p[1] / op.radius_mm - s.turn);
-                // Beside the cutter, not under its end.
-                (r * cos >= s.r - 1e-9).then(|| metallic::hypot(p[0] - s.x, r * sin - s.side))
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
-    let fits = |p: Point| {
-        let p = [p[0], p[1] * w.middle / op.radius_mm];
-        passes.iter().any(|pass| {
-            pass.ring
-                .iter()
-                .any(|s| crate::profiles::stroke_nearest(s, p, 0.).0 <= pass.gap + 2. * w.chord)
-        })
-    };
-    let rings = region.components.iter().flat_map(|c| {
-        let outer = (which != Boundaries::Holes).then_some(&c.outer);
-        let holes = (which != Boundaries::Outer).then_some(&c.holes);
-        outer.into_iter().chain(holes.into_iter().flatten())
-    });
-    for s in rings.flat_map(Stroke::from_boundary) {
-        let points = chords(&s, w.chord);
-        for (k, p) in points.iter().enumerate() {
-            let most = if k + 1 < points.len() && fits(*p) {
-                &mut left.arcs
-            } else {
-                &mut left.corners
-            };
-            for r in [w.r[0], w.middle, w.r[1]] {
-                let near = near(*p, r);
-                if near <= 4. * w.radius {
-                    *most = most.max(near - w.radius - w.allowance);
-                }
-            }
-        }
-    }
-    left
 }
 /// The passes round every ring of the work's walls; none for parallel ones.
 pub(super) fn passes(
@@ -437,15 +406,21 @@ pub(super) fn passes(
         aim: half + op.tolerance_mm / 4.,
         most: half + op.tolerance_mm / 2.,
     };
+    let way = Way {
+        op,
+        edges: &edges,
+        w: &w,
+        depth,
+    };
     let mut out = vec![];
     for ring in &loops {
         if cancel.is_cancelled() {
             return Err("radial walls cancelled".into());
         }
         let side = side_of(ring, &edges, gap);
-        let mut legs = legs(ring, side, gap, &w);
+        let mut legs = legs(ring, side, gap, &w, &edges);
         for leg in legs.iter_mut().filter(|l| l.edge) {
-            draw_back(op, leg, &edges, &w, &depth)?;
+            way.draw_back(leg)?;
         }
         // Entered in the middle of the longest straight stretch.
         let first = legs
@@ -474,7 +449,7 @@ pub(super) fn passes(
             side: start.side + lead_mm * off[1],
             ..start
         };
-        if contact(&lead, &edges, &w).deep > 0. {
+        if way.contact(&lead).deep > 0. {
             return refuse(
                 &op.id,
                 format!(
@@ -484,29 +459,23 @@ pub(super) fn passes(
             );
         }
         let mut round = vec![legs[0].at(legs[0].span[1])];
-        for leg in &legs[1..] {
+        for k in 1..=legs.len() {
+            let (before, leg) = (&legs[k - 1], &legs[k % legs.len()]);
+            let after = &legs[(k + 1) % legs.len()];
             let from = *round.last().unwrap_or(&start);
-            turn(
-                op,
-                [from, leg.at(leg.span[0])],
-                &edges,
-                &w,
-                &depth,
-                HALVINGS,
-                &mut round,
-            )?;
-            round.push(leg.at(leg.span[1]));
+            if let (true, Some(wall)) = (leg.hidden && k < legs.len(), &leg.wall) {
+                let next = [before.wall, after.wall];
+                way.lean_on(wall, next, [from, after.at(after.span[0])], &mut round)?;
+                continue;
+            }
+            // Turning in a corner the cutter is to touch both its walls.
+            let walls: Vec<Stroke> = before.wall.into_iter().chain(leg.wall).collect();
+            let both = if walls.len() == 2 { &walls[..] } else { &[] };
+            way.turn([from, leg.at(leg.span[0])], both, HALVINGS, &mut round)?;
+            if k < legs.len() {
+                round.push(leg.at(leg.span[1]));
+            }
         }
-        let from = *round.last().unwrap_or(&start);
-        turn(
-            op,
-            [from, legs[0].at(legs[0].span[0])],
-            &edges,
-            &w,
-            &depth,
-            HALVINGS,
-            &mut round,
-        )?;
         round.push(start);
         out.push(Pass {
             lead,
@@ -516,7 +485,7 @@ pub(super) fn passes(
             gap,
         });
     }
-    let off = left_by(op, &w, &out).arcs;
+    let off = left::in_corners(op, &w, &out).arcs;
     if off > tolerance_mm + op.tolerance_mm {
         return refuse(
             &op.id,
@@ -531,54 +500,268 @@ pub(super) fn passes(
 /// comes to less than any tolerance long before.
 const HALVINGS: u32 = 24;
 
-/// The way from the end of a leg to the next, past an inside corner: straight
-/// where that is clear, and else by a place half way that is moved off the
-/// walls, square to them, with the tool turned as it was.
-fn turn(
-    op: &WrapOperation,
-    [from, to]: [Station; 2],
-    edges: &[Stroke],
-    w: &Wall,
-    depth: &Depth,
-    halvings: u32,
-    out: &mut Vec<Station>,
-) -> Result<(), String> {
-    let deep = (1..8)
-        .map(|k| contact(&from.toward(&to, f64::from(k) / 8.), edges, w).deep)
-        .fold(f64::NEG_INFINITY, f64::max);
-    if deep <= depth.most {
-        out.push(to);
-        return Ok(());
-    }
-    let middle = from.toward(&to, 0.5);
-    let Some(clear) = off_walls(middle, edges, w, depth).filter(|_| halvings > 0) else {
-        return refuse(
-            &op.id,
-            format!(
-                "at the corner near x {:.4}, {:.3}° round, the cutter would cut {deep:.4} mm into a radial wall; round the corner to more than the cutter's radius, or use a smaller cutter",
-                middle.x,
-                middle.turn.to_degrees()
-            ),
-        );
-    };
-    turn(op, [from, clear], edges, w, depth, halvings - 1, out)?;
-    turn(op, [clear, to], edges, w, depth, halvings - 1, out)
+/// The ways between the legs, beside the walls.
+struct Way<'a> {
+    op: &'a WrapOperation,
+    edges: &'a [Stroke],
+    w: &'a Wall,
+    depth: Depth,
 }
-/// The place moved off the walls it is in, the deepest first, the tool still
-/// parallel to the same radius. None: it does not come clear.
-fn off_walls(mut s: Station, edges: &[Stroke], w: &Wall, depth: &Depth) -> Option<Station> {
-    // Between two walls that meet at an angle each step takes the sine
-    // squared of it off what is left.
-    for _ in 0..1000 {
-        let c = contact(&s, edges, w);
-        if c.deep <= depth.aim {
-            return Some(s);
-        }
-        let by = c.deep - depth.own;
-        s.x += by * c.away[0];
-        s.side += by * c.away[1];
+impl Way<'_> {
+    fn contact(&self, s: &Station) -> Contact {
+        contact(s, self.edges, self.w)
     }
-    None
+    /// How far a wall is from the cutter; none where it has no height the
+    /// cutter's side is at.
+    fn gap(&self, s: &Station, wall: &Stroke) -> f64 {
+        (-contact(s, std::slice::from_ref(wall), self.w).deep).max(0.)
+    }
+    /// How far the cutter may stay off a wall it runs beside: by what the
+    /// pass is off a wall that twists, and a half of the path's error.
+    fn off(&self) -> f64 {
+        self.depth.most
+    }
+
+    /// The way from one place to another past an inside corner: straight
+    /// where that is clear and as near to `walls` as the cutter comes, and
+    /// else by a place half way that is moved there.
+    fn turn(
+        &self,
+        [from, to]: [Station; 2],
+        walls: &[Stroke],
+        halvings: u32,
+        out: &mut Vec<Station>,
+    ) -> Result<(), String> {
+        if from == to {
+            return Ok(());
+        }
+        let deep = (1..8)
+            .map(|k| self.contact(&from.toward(&to, f64::from(k) / 8.)).deep)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let middle = from.toward(&to, 0.5);
+        let way = metallic::hypot(
+            to.x - from.x,
+            self.w.r[1] * (to.turn - from.turn).abs() + (to.side - from.side).abs(),
+        );
+        // So short a way is beside the walls as its ends are, and one that is
+        // not is looked at in four parts at least.
+        let short = walls.is_empty() || way <= self.op.tolerance_mm;
+        let looked = HALVINGS - halvings >= 2
+            || way <= (2. * self.w.radius * self.op.tolerance_mm).sqrt();
+        let clear = deep <= self.depth.most;
+        if clear && (short || halvings == 0) {
+            out.push(to);
+            return Ok(());
+        }
+        let near = self.beside(middle, walls);
+        if clear && looked {
+            let beside = near.as_ref().is_none_or(|(place, _)| {
+                walls.iter().all(|wall| {
+                    let least = self.gap(place, wall).max(self.depth.own);
+                    self.gap(&middle, wall) <= least + self.op.tolerance_mm / 2.
+                })
+            });
+            if beside {
+                out.push(to);
+                return Ok(());
+            }
+        }
+        let Some((place, _)) = near.filter(|_| halvings > 0) else {
+            return refuse(
+                &self.op.id,
+                format!(
+                    "at the corner near x {:.4}, {:.3}° round, the cutter would cut {deep:.4} mm into a radial wall; round the corner to more than the cutter's radius, or use a smaller cutter",
+                    middle.x,
+                    middle.turn.to_degrees()
+                ),
+            );
+        };
+        self.turn([from, place], walls, halvings - 1, out)?;
+        self.turn([place, to], walls, halvings - 1, out)
+    }
+    /// The place moved off the walls it is in, the deepest first, the tool
+    /// still parallel to the same radius. None: it does not come clear.
+    fn off_walls(&self, mut s: Station) -> Option<Station> {
+        // Between two walls that meet at an angle each step takes the sine
+        // squared of it off what is left.
+        for _ in 0..1000 {
+            let c = self.contact(&s);
+            if c.deep <= self.depth.aim {
+                return Some(s);
+            }
+            let by = c.deep - self.depth.own;
+            s.x += by * c.away[0];
+            s.side += by * c.away[1];
+        }
+        None
+    }
+    /// The place moved to touch some walls, clear of all, the tool still
+    /// parallel to the same radius, and how far it stays off the farthest of
+    /// them: to them and off the others in turn, which comes to where both
+    /// are, or to the least there is between them.
+    fn beside(&self, mut s: Station, walls: &[Stroke]) -> Option<(Station, f64)> {
+        let mut best: Option<(Station, f64)> = None;
+        for _ in 0..60 {
+            let Some(clear) = self.off_walls(s) else {
+                break;
+            };
+            s = clear;
+            let far = walls
+                .iter()
+                .map(|wall| self.gap(&s, wall))
+                .filter(|d| d.is_finite())
+                .fold(0., f64::max);
+            let gain = best.map_or(f64::INFINITY, |(_, least)| least - far);
+            if gain > 0. {
+                best = Some((s, far));
+            }
+            if far <= 0. || gain < 1e-5 {
+                break;
+            }
+            for wall in walls {
+                let c = contact(&s, std::slice::from_ref(wall), self.w);
+                if c.deep < 0. && c.deep.is_finite() {
+                    s.x += c.deep * c.away[0];
+                    s.side += c.deep * c.away[1];
+                }
+            }
+        }
+        best
+    }
+    /// Past a wall there is no place to run beside, from the end beside the
+    /// one before it to the start beside the one after: turning on it from
+    /// the one to the other, and where the cutter does not come to it all the
+    /// way, again with its end higher.
+    fn lean_on(
+        &self,
+        wall: &Stroke,
+        next: [Option<Stroke>; 2],
+        [from, to]: [Station; 2],
+        out: &mut Vec<Station>,
+    ) -> Result<(), String> {
+        let at = |r: f64| -> Result<(Vec<Station>, f64), String> {
+            let [a, b] = [from, to].map(|s| Station { r, ..s });
+            let Some((middle, _)) = self.beside(a.toward(&b, 0.5), &[*wall]) else {
+                return self.cannot(from.x, to.x);
+            };
+            let mut round = vec![];
+            for (ends, other) in [([a, middle], next[0]), ([middle, b], next[1])] {
+                let walls: Vec<Stroke> = other.into_iter().chain([*wall]).collect();
+                self.turn(ends, &walls, HALVINGS, &mut round)?;
+            }
+            let far = round.iter().map(|s| self.gap(s, wall)).fold(0., f64::max);
+            Ok((round, far))
+        };
+        let (round, far) = at(from.r)?;
+        out.extend(round);
+        if far <= self.off() {
+            return Ok(());
+        }
+        // The least height at which it comes to the wall all the way, as far
+        // as there is wall.
+        let [foot, head] = [from.r, self.w.r[1]];
+        let comes = |r: f64| at(r).ok().filter(|(_, far)| *far <= self.off());
+        const STEPS: u32 = 16;
+        let mut low = foot;
+        let mut found = None;
+        for k in 1..STEPS {
+            let r = foot + (head - foot) * f64::from(k) / f64::from(STEPS);
+            if let Some((round, _)) = comes(r) {
+                found = Some((r, round));
+                break;
+            }
+            low = r;
+        }
+        let Some((mut high, mut round)) = found else {
+            return Ok(());
+        };
+        for _ in 0..6 {
+            let r = (low + high) / 2.;
+            if let Some((better, _)) = comes(r) {
+                (high, round) = (r, better);
+            } else {
+                low = r;
+            }
+        }
+        // Up where it stands, back over the stretch, and on again: down only
+        // where it has been.
+        out.push(Station { r: high, ..to });
+        out.extend(round.iter().rev());
+        out.push(Station { r: high, ..from });
+        out.extend(&round);
+        out.push(to);
+        Ok(())
+    }
+    fn cannot<T>(&self, from: f64, to: f64) -> Result<T, String> {
+        refuse(
+            &self.op.id,
+            format!(
+                "the cutter cannot run beside the wall between x {from:.4} and {to:.4} without cutting into another; use a smaller cutter"
+            ),
+        )
+    }
+    /// Draws the ends of a straight leg back from walls the cutter would cut
+    /// there. Its axis is parallel to its own wall's radius, not to the radius
+    /// at the corner, so it reaches the other wall before its centre is over
+    /// the corner of the centre line. Where other walls leave no place beside
+    /// this one the leg is hidden, and the one place that comes near it.
+    fn draw_back(&self, leg: &mut Leg) -> Result<(), String> {
+        let Depth { aim, most, .. } = self.depth;
+        let deep = |s: f64| self.contact(&leg.at(s)).deep;
+        let ends = [deep(0.), deep(1.)];
+        let mut span = [0., 1.];
+        if ends.iter().any(|d| *d > aim) {
+            // Into the walls at its two ends it goes the less the farther it
+            // is from them.
+            let (mut a, mut b) = (0., 1.);
+            for _ in 0..40 {
+                let (m, n) = (a + (b - a) / 3., b - (b - a) / 3.);
+                if deep(m) <= deep(n) {
+                    b = n;
+                } else {
+                    a = m;
+                }
+            }
+            let best = (a + b) / 2.;
+            let least = deep(best);
+            if least > most {
+                let Some(place) = self.off_walls(leg.at(best)) else {
+                    return self.cannot(leg.from.x, leg.to.x);
+                };
+                (leg.from, leg.to) = (place, place);
+                leg.hidden = true;
+                return Ok(());
+            }
+            let limit = aim.max(least);
+            for (end, from) in [(0, 0.), (1, 1.)] {
+                if ends[end] <= limit {
+                    continue;
+                }
+                let (mut bad, mut good) = (from, best);
+                for _ in 0..40 {
+                    let m = (bad + good) / 2.;
+                    if deep(m) <= limit {
+                        good = m;
+                    } else {
+                        bad = m;
+                    }
+                }
+                span[end] = good;
+            }
+        }
+        // Nor into anything beside its way.
+        let length = metallic::hypot(
+            leg.to.x - leg.from.x,
+            self.w.middle * (leg.to.turn - leg.from.turn),
+        );
+        let count = (4. * length / self.w.radius).ceil().clamp(1., 1e4) as usize;
+        let place = |k: usize| span[0] + (span[1] - span[0]) * k as f64 / count as f64;
+        if (1..count).any(|k| deep(place(k)) > most) {
+            return self.cannot(leg.from.x, leg.to.x);
+        }
+        leg.span = span;
+        Ok(())
+    }
 }
 
 /// The side of the travel the wall is on: 1 to the left, -1 to the right.
@@ -609,7 +792,7 @@ fn standing(q: Point, out: Point, gap: f64, w: &Wall) -> Station {
         side: gap * out[1],
     }
 }
-fn legs(ring: &[Stroke], side: f64, gap: f64, w: &Wall) -> Vec<Leg> {
+fn legs(ring: &[Stroke], side: f64, gap: f64, w: &Wall, edges: &[Stroke]) -> Vec<Leg> {
     let mut out = vec![];
     for s in ring {
         match s.arc {
@@ -619,12 +802,17 @@ fn legs(ring: &[Stroke], side: f64, gap: f64, w: &Wall) -> Vec<Leg> {
                 };
                 let off = [side * along[1], -side * along[0]];
                 let foot = |c: Point| [c[0] - gap * off[0], c[1] - gap * off[1]];
+                let middle = foot(crate::profiles::stroke_point(s, 0.5));
+                let from = |e: &Stroke| crate::profiles::stroke_nearest(e, middle, 0.).0;
+                let wall = edges.iter().min_by(|a, b| from(a).total_cmp(&from(b)));
                 out.push(Leg {
                     from: standing(foot(s.a), off, gap, w),
                     to: standing(foot(s.b), off, gap, w),
                     span: [0., 1.],
                     edge: true,
                     off,
+                    wall: wall.copied(),
+                    hidden: false,
                 });
             }
             Some((corner, sweep)) => {
@@ -648,6 +836,8 @@ fn legs(ring: &[Stroke], side: f64, gap: f64, w: &Wall) -> Vec<Leg> {
                     span: [0., 1.],
                     edge: false,
                     off: [0.; 2],
+                    wall: None,
+                    hidden: false,
                 }));
             }
         }
@@ -736,80 +926,4 @@ fn contact(s: &Station, edges: &[Stroke], w: &Wall) -> Contact {
         }
     }
     found
-}
-/// Draws the ends of a straight leg back from walls the cutter would cut
-/// there. Its axis is parallel to its own wall's radius, not to the radius
-/// at the corner, so it reaches the other wall before its centre is over the
-/// corner of the centre line. Where other walls leave no place beside this
-/// one the leg is the one place that comes nearest to it.
-fn draw_back(
-    op: &WrapOperation,
-    leg: &mut Leg,
-    edges: &[Stroke],
-    w: &Wall,
-    depth: &Depth,
-) -> Result<(), String> {
-    let cannot = |leg: &Leg| {
-        refuse(
-            &op.id,
-            format!(
-                "the cutter cannot run beside the wall between x {:.4} and {:.4} without cutting into another; use a smaller cutter",
-                leg.from.x, leg.to.x
-            ),
-        )
-    };
-    let deep = |s: f64| contact(&leg.at(s), edges, w).deep;
-    let ends = [deep(0.), deep(1.)];
-    let mut span = [0., 1.];
-    if ends.iter().any(|d| *d > depth.aim) {
-        // Into the walls at its two ends it goes the less the farther it is
-        // from them.
-        let (mut a, mut b) = (0., 1.);
-        for _ in 0..40 {
-            let (m, n) = (a + (b - a) / 3., b - (b - a) / 3.);
-            if deep(m) <= deep(n) {
-                b = n;
-            } else {
-                a = m;
-            }
-        }
-        let best = (a + b) / 2.;
-        let least = deep(best);
-        if least > depth.most {
-            let Some(place) = off_walls(leg.at(best), edges, w, depth) else {
-                return cannot(leg);
-            };
-            (leg.from, leg.to) = (place, place);
-            return Ok(());
-        }
-        let limit = depth.aim.max(least);
-        for (end, from) in [(0, 0.), (1, 1.)] {
-            if ends[end] <= limit {
-                continue;
-            }
-            let (mut bad, mut good) = (from, best);
-            for _ in 0..40 {
-                let m = (bad + good) / 2.;
-                if deep(m) <= limit {
-                    good = m;
-                } else {
-                    bad = m;
-                }
-            }
-            span[end] = good;
-        }
-    }
-    // Nor into anything beside its way.
-    let length = metallic::hypot(
-        leg.to.x - leg.from.x,
-        w.middle * (leg.to.turn - leg.from.turn),
-    );
-    let count = (4. * length / w.radius).ceil().clamp(1., 1e4) as usize;
-    if (1..count)
-        .any(|k| deep(span[0] + (span[1] - span[0]) * k as f64 / count as f64) > depth.most)
-    {
-        return cannot(leg);
-    }
-    leg.span = span;
-    Ok(())
 }
