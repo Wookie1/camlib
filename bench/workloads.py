@@ -334,9 +334,54 @@ def _adaptive_rect(width_mm):
         from test_arc_output_policy import adaptive_job
 
         job, _ = adaptive_job(width_mm)
-        return _options(job)
+        config = _options(job)
+        # As declared, not as compiled to plain data: the contact-angle
+        # measure reads the cutter, the limit and the region from them.
+        (setup,) = job.setups
+        config.update(tools=setup.tools, operations=setup.operations)
+        return config
 
     return build
+
+
+def _adaptive_rect_wide():
+    """The rectangular pocket engagement was first measured on (#211)."""
+    from camlib.operations import AdaptivePocket
+    from camlib.planar import Boundary, Component, PlanarRegion
+    from camlib.simulation import StockSpec
+    from camlib.tools import EndMill, HolderSection, ToolAssembly
+
+    tool = ToolAssembly(
+        "t1",
+        EndMill("em10", diameter=10, flute_length=30, overall_length=75),
+        45,
+        115,
+        (HolderSection(45, 115, 20, 20),),
+    )
+    corners = ((5, 5, 0), (55, 5, 0), (55, 35, 0), (5, 35, 0))
+    operation = AdaptivePocket(
+        "pocket",
+        tool,
+        PlanarRegion("pocket", (Component(Boundary(corners)),)),
+        20,
+        12,
+        4,
+        3,
+        30,
+        feed_mm_min=1000,
+        plunge_mm_min=300,
+        spindle_rpm=9000,
+        tool_number=1,
+        length_register=1,
+        coolant="off",
+    )
+    return dict(
+        stock=StockSpec((0, 0, 0), (60, 40, 20), 0.5),
+        tools=(tool,),
+        operations=(operation,),
+        revision="adaptive-rect",
+        initial_position_mm=(0, 0, 30),
+    )
 
 
 def _roughing(**kind):
@@ -1550,6 +1595,13 @@ WORKLOADS = (
         "Rectangular 50 x 30 mm adaptive pocket at 2.4 mm (20% D) radial engagement (#445, #26)",
         {"face": ("Facing", 24), "pocket": ("AdaptivePocket", 26)},
         _adaptive_rect(2.4),
+    ),
+    Workload(
+        "adaptive-pocket-rect-3p0",
+        "mill",
+        "Rectangular 50 x 30 x 8 mm adaptive pocket, 10 mm cutter at 3 mm (30% D) radial engagement (#211, #26)",
+        {"pocket": ("AdaptivePocket", 26)},
+        _adaptive_rect_wide,
     ),
     Workload(
         "roughing-raster",

@@ -36,6 +36,13 @@ way on another platform, so compare them, do not require them bit-equal.
 
 Only horizontal cutting, link and entry-feed moves of flat end mills are
 measured. Helical entries are not: a helix cuts a full slot by design.
+
+**Clearing apart from the walls.** A pocket's wall pass takes the skin the
+clearing leaves, light by design, so for a pocket the clearing passes are also
+measured on their own (#211). A move belongs to the wall pass when its centre
+line keeps the cutter's radius and the radial allowance from the region's
+boundary, or leads in to one that does (`wall_moves`): from the region and
+the moves, not from a plan.
 """
 
 from __future__ import annotations
@@ -50,6 +57,12 @@ OVER_DEG = 2 * SAMPLE_DEG
 STEP = 1 / 10
 EPS_R = 1e-7
 EPS_Z = 1e-6
+# A wall pass keeps to the walls' offset within this (mm); a clearing pass
+# stays about two steering cells further off (0.1 mm and more).
+EPS_WALL = 1e-3
+# Clearing holds the declared engagement where its contact angle is at least
+# this share of the limit.
+HELD = 0.8
 
 
 def declared_limit_deg(operation, radius):
@@ -315,11 +328,66 @@ def contact_angles(motions, radius, stock, heights, measured=("cut", "link", "le
     return out
 
 
-def summary(motions, radius, stock, heights, limit_deg=None):
+def _boundary_distance(p, rings):
+    """Distance from a point to the nearest of a region's rings, each a
+    sequence of (x, y, bulge) vertices."""
+    best = math.inf
+    for ring in rings:
+        for (x0, y0, bulge), (x1, y1, _) in zip(ring, [*ring[1:], ring[0]], strict=True):
+            dx, dy = x1 - x0, y1 - y0
+            near = min(math.hypot(p[0] - x0, p[1] - y0), math.hypot(p[0] - x1, p[1] - y1))
+            if bulge == 0:
+                t = ((p[0] - x0) * dx + (p[1] - y0) * dy) / (dx * dx + dy * dy)
+                if 0 <= t <= 1:
+                    near = math.hypot(p[0] - x0 - t * dx, p[1] - y0 - t * dy)
+            else:
+                factor = (1 - bulge * bulge) / (4 * bulge)
+                cx, cy = (x0 + x1) / 2 - factor * dy, (y0 + y1) / 2 + factor * dx
+                turned = math.atan2(p[1] - cy, p[0] - cx) - math.atan2(y0 - cy, x0 - cx)
+                if math.copysign(1, bulge) * turned % math.tau <= abs(4 * math.atan(bulge)):
+                    near = abs(math.hypot(p[0] - cx, p[1] - cy) - math.hypot(x0 - cx, y0 - cy))
+            best = min(best, near)
+    return best
+
+
+def _middle(curve):
+    """The point half-way along a line or an XY arc."""
+    (x0, y0), (x1, y1) = curve["start"][:2], curve["end"][:2]
+    if curve["kind"] == "line":
+        return (x0 + x1) / 2, (y0 + y1) / 2
+    cx, cy = curve["center"][:2]
+    angle = math.atan2(y0 - cy, x0 - cx) + curve["sweep_rad"] / 2
+    radius = math.hypot(x0 - cx, y0 - cy)
+    return cx + radius * math.cos(angle), cy + radius * math.sin(angle)
+
+
+def wall_moves(motions, region, offset):
+    """Indices of the horizontal cutting moves that belong to a wall pass:
+    those whose two ends and middle lie `offset` from the boundary of `region`
+    (a region dict), and the move that leads in to one of them."""
+    rings = [
+        ring["vertices"] for component in region["components"] for ring in (component["outer"], *component["holes"])
+    ]
+    walls = set()
+    for i, m in enumerate(motions):
+        curve = m["curve"]
+        if m["kind"] not in ("cut", "lead") or curve["start"][2] != curve["end"][2]:
+            continue
+        points = (curve["start"], _middle(curve), curve["end"])
+        if all(abs(_boundary_distance(p, rings) - offset) <= EPS_WALL for p in points):
+            walls.add(i)
+    lead_in = {i - 1 for i in walls if i and motions[i - 1]["kind"] == "cut"}
+    return walls | lead_in
+
+
+def summary(motions, radius, stock, heights, limit_deg=None, walls=None):
     """The engagement record of one operation (see the module docstring).
 
     Shares are fractions of the measured cutting length (horizontal moves of
-    kind "cut")."""
+    kind "cut"). With `walls`, the indices of the wall passes' moves, the
+    record also has the clearing on its own: its length, the share of it at
+    `HELD` of the limit or more, and how many cutting moves, wall passes
+    included, touch nothing from end to end."""
     result = contact_angles(motions, radius, stock, heights)
     by_kind = {}
     for index, lengths, angles in result:
@@ -350,6 +418,15 @@ def summary(motions, radius, stock, heights, limit_deg=None):
             within_10_share=share(lengths, (angles >= limit_deg - 10) & (angles <= limit_deg + OVER_DEG)),
             under_10_20_share=share(lengths, (angles >= limit_deg - 20) & (angles < limit_deg - 10)),
             under_20_share=share(lengths, (angles > 0) & (angles < limit_deg - 20)),
+        )
+    if limit_deg is not None and walls is not None:
+        cuts = [(i, *steps) for i, *steps in result if motions[i]["kind"] == "cut"]
+        clearing = [(lengths, angles) for i, lengths, angles in cuts if i not in walls]
+        lengths, angles = map(np.concatenate, zip(*clearing, strict=True)) if clearing else (np.zeros(0),) * 2
+        record.update(
+            clearing_mm=round(float(lengths.sum()), 3),
+            clearing_held_share=share(lengths, angles >= HELD * limit_deg),
+            empty_cuts=sum(not angles.any() for _, _, angles in cuts),
         )
     link_lengths, link_angles = joined("link")
     record.update(

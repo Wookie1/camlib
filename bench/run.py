@@ -146,9 +146,10 @@ def _material(workload, state):
 
 
 def _engagement_limits(config):
-    """{operation id: (cutter radius, declared contact-angle limit)} for the
-    operations whose contact angle is measured: flat end mills with a
-    declared engagement limit (stock-following adaptive clearing)."""
+    """{operation id: (cutter radius, declared contact-angle limit, walls)} for
+    the operations whose contact angle is measured: flat end mills with a
+    declared engagement limit (stock-following adaptive clearing). `walls` is
+    a pocket's region and how far its wall pass keeps from the boundary."""
     from engagement import declared_limit_deg
 
     # Workloads declare tools as tool objects, lathe tool settings or plain
@@ -168,7 +169,11 @@ def _engagement_limits(config):
         radius = cutter.diameter_mm / 2
         limit = declared_limit_deg(op, radius)
         if limit is not None:
-            limits[op.id] = (radius, limit)
+            walls = None
+            if type(op).__name__ == "AdaptivePocket":
+                region = op.region.to_dict() if hasattr(op.region, "to_dict") else op.region
+                walls = (region, radius + op.radial_allowance_mm)
+            limits[op.id] = (radius, limit, walls)
     return limits
 
 
@@ -255,14 +260,15 @@ def _engagement(run):
     (after the run: none of it is engine time)."""
     import array
 
-    from engagement import summary
+    from engagement import summary, wall_moves
 
     started = time.perf_counter()
     e = run["engagement"]
     records = {}
     for op_id, (heights, motions) in e["replay"].items():
-        radius, limit = e["limits"][op_id]
-        records[op_id] = summary(motions, radius, e["grid"], array.array("d", heights), limit)
+        radius, limit, walls = e["limits"][op_id]
+        walls = None if walls is None else wall_moves(motions, *walls)
+        records[op_id] = summary(motions, radius, e["grid"], array.array("d", heights), limit, walls)
     return records, time.perf_counter() - started
 
 

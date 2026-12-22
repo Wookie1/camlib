@@ -25,6 +25,14 @@ The engagement bands include their lower endpoint. For example, a radial cut
 width of half the cutter radius gives a 60° limit, so a 50° sample counts
 toward the length within 10° of the limit.
 
+A pocket's wall pass takes the skin the clearing leaves, light by design. So for adaptive
+pockets the record also measures the clearing passes alone: `clearing_mm`, the share of it
+at 80% of the contact-angle limit or more (`clearing_held_share`), and `empty_cuts`, the
+cutting moves that touch nothing from end to end. The wall pass's moves are told from the
+region (they keep the cutter's radius and the allowance from its boundary). The L pocket
+(`adaptive-pocket`) and the rectangle of #211 (`adaptive-pocket-rect-3p0`) must hold 90%
+and no empty cut: `bench/test_engagement.py`.
+
 The stepped and tapered blanks use frozen stock meshes because CAD kernels can
 triangulate an identical planar face differently. The 48-sided boss uses stored
 vertices so platform trigonometry cannot change its input mesh.
