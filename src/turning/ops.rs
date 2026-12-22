@@ -16,7 +16,7 @@
 use super::{
     chucking::{self, ChuckGrip, Piece},
     profile::{Envelope, Seg, TurnProfile},
-    stock::{Swept, TurnChange, TurnSide, TurnStock, TurnStockSpec, swept_by_nose},
+    stock::{Region, Swept, TurnChange, TurnSide, TurnStock, TurnStockSpec, swept_by_nose},
     tool::{Hand, TurningTool},
 };
 use crate::{
@@ -1141,6 +1141,11 @@ pub(crate) struct ToolGeom {
     /// Convex parts of the cutting face that are certainly there, exactly
     /// (`certain_faces`): what a cut certainly removes inside a stock bin.
     certain: Vec<Vec<[f64; 2]>>,
+    /// Those faces and `edges` as the insert is drawn, its edges at full
+    /// length (`ToolShape::drawn`): the same with a size tolerance and
+    /// without. What is cleared is worked out from them (`Region`).
+    drawn: Vec<Vec<[f64; 2]>>,
+    drawn_edges: Vec<[[f64; 2]; 2]>,
     /// Where the holder's seat puts the unit u and the unit v of the cutting
     /// face as drawn, (u, v, y), the nose center kept (`body::seated_axes`):
     /// the plane the face is seated in, which a thread's groove is cut in.
@@ -1195,8 +1200,14 @@ fn cutting_face(tool: &ToolGeom) -> Vec<Vec<[f64; 2]>> {
 /// and the insert's exact straight sides (with a size tolerance, #113, those
 /// every insert of the tolerance has): a convex insert holds the hull of
 /// them all; of one that is not, the nose and each side alone. The nose disc
-/// lies in the insert (`TurningTool::validate`).
-fn certain_faces(tool: &ToolGeom, convex: bool) -> Vec<Vec<[f64; 2]>> {
+/// lies in the insert (`TurningTool::validate`). `outline`: the insert's
+/// polygon as drawn; `edges`: its straight sides.
+fn certain_faces(
+    tool: &ToolGeom,
+    convex: bool,
+    outline: &[[f64; 2]],
+    edges: &[[[f64; 2]; 2]],
+) -> Vec<Vec<[f64; 2]>> {
     if tool.drill.is_some() {
         return tool.insert.clone();
     }
@@ -1204,7 +1215,7 @@ fn certain_faces(tool: &ToolGeom, convex: bool) -> Vec<Vec<[f64; 2]>> {
     let mut nose: Vec<[f64; 2]> = vec![];
     // A grooving blade has a nose at both of its corners.
     for centre in [0., tool.blade] {
-        for p in tool.insert.iter().flatten() {
+        for p in outline {
             let d = [p[0] - centre, p[1]];
             let l = d[0].hypot(d[1]);
             if l <= reach {
@@ -1214,11 +1225,11 @@ fn certain_faces(tool: &ToolGeom, convex: bool) -> Vec<Vec<[f64; 2]>> {
         }
     }
     if convex && tool.insert.len() == 1 {
-        nose.extend(tool.edges.iter().flatten().copied());
+        nose.extend(edges.iter().flatten().copied());
         return vec![hull(nose)];
     }
     let mut faces = vec![hull(nose)];
-    faces.extend(tool.edges.iter().map(|e| e.to_vec()));
+    faces.extend(edges.iter().map(|e| e.to_vec()));
     faces
 }
 
@@ -1556,6 +1567,12 @@ pub(crate) fn tool_geometry(
         edges,
         possible,
         certain: vec![],
+        drawn: vec![],
+        drawn_edges: shape
+            .drawn
+            .iter()
+            .map(|e| [map(&e[0]), map(&e[1])])
+            .collect(),
         insert: super::tool::convex_pieces(&mapped(&shape.insert)),
         insert_body,
         holder_body,
@@ -1597,7 +1614,9 @@ pub(crate) fn tool_geometry(
             _ => None,
         },
     };
-    geom.certain = certain_faces(&geom, convex);
+    let outline = mapped(shape.nominal.as_ref().unwrap_or(&shape.insert));
+    geom.certain = certain_faces(&geom, convex, &outline, &geom.edges);
+    geom.drawn = certain_faces(&geom, convex, &outline, &geom.drawn_edges);
     Ok(geom)
 }
 
@@ -2599,7 +2618,7 @@ impl Planner<'_> {
                             after.preview_polygon(&carried(e, points), side, f64::INFINITY);
                         after.apply(&changes)?;
                     }
-                    for e in &tool.edges {
+                    for (e, drawn) in tool.edges.iter().zip(&tool.drawn_edges) {
                         if step.sag == 0. {
                             let piece = carried(e, points);
                             let changes = after.preview_polygon(&piece, side, 0.);
@@ -2615,7 +2634,11 @@ impl Planner<'_> {
                         after.apply(&changes)?;
                         if let Some(band) = certain_band(e, points, step.sag, step.slack) {
                             let changes = after.preview_polygon(&band, side, 0.);
-                            cleared.push(Swept::Region(band));
+                            let drawn = certain_band(drawn, points, step.sag, step.slack);
+                            cleared.push(Swept::Region(match drawn {
+                                Some(drawn) => Region::within(band, drawn),
+                                None => band.into(),
+                            }));
                             after.apply(&changes)?;
                         }
                     }
@@ -2664,7 +2687,7 @@ impl Planner<'_> {
                     } else {
                         TurnSide::Outer
                     };
-                    let regions = certain_sweeps(&tool.certain, step);
+                    let regions = certain_sweeps(&tool.certain, &tool.drawn, step);
                     let held = if tool.drill.is_some() {
                         vec![]
                     } else {
@@ -3157,8 +3180,9 @@ fn certain_band(
 /// it, carried along the chord, is swept. Those are the points of the face
 /// with each of its sides moved in by the farthest the center can move
 /// toward the face through that side. (A side alone, of an insert that is
-/// not convex: `certain_band`.)
-fn certain_sweeps(faces: &[Vec<[f64; 2]>], step: &Step) -> Vec<Vec<[f64; 2]>> {
+/// not convex: `certain_band`.) `drawn`: each face with its edges at the
+/// length they are drawn, which the regions go by (`Region`).
+fn certain_sweeps(faces: &[Vec<[f64; 2]>], drawn: &[Vec<[f64; 2]>], step: &Step) -> Vec<Region> {
     let carried = |face: &[[f64; 2]], a: [f64; 2], b: [f64; 2]| {
         hull(
             face.iter()
@@ -3168,7 +3192,11 @@ fn certain_sweeps(faces: &[Vec<[f64; 2]>], step: &Step) -> Vec<Vec<[f64; 2]>> {
     };
     let points = &step.points;
     if let [a, b] = points[..] {
-        return faces.iter().map(|face| carried(face, a, b)).collect();
+        return faces
+            .iter()
+            .zip(drawn)
+            .map(|(face, drawn)| Region::within(carried(face, a, b), carried(drawn, a, b)))
+            .collect();
     }
     let Some(arc) =
         super::rub::ArcPiece::new(points[0], points[1], points[2], step.sag, step.slack)
@@ -3176,13 +3204,14 @@ fn certain_sweeps(faces: &[Vec<[f64; 2]>], step: &Step) -> Vec<Vec<[f64; 2]>> {
         return vec![];
     };
     let normal = arc.normal();
-    let mut out = vec![];
-    for face in faces {
+    let swept = |face: &[[f64; 2]]| -> Option<Vec<[f64; 2]>> {
         if let [p, q] = face[..] {
-            out.extend(certain_band(&[p, q], points, step.sag, step.slack));
-            continue;
+            return certain_band(&[p, q], points, step.sag, step.slack);
         }
         let n = face.len();
+        if n < 3 {
+            return None;
+        }
         // Counter-clockwise (`hull`): inward is to the left of a side.
         let moved: Vec<f64> = (0..n)
             .map(|i| {
@@ -3197,13 +3226,20 @@ fn certain_sweeps(faces: &[Vec<[f64; 2]>], step: &Step) -> Vec<Vec<[f64; 2]>> {
                 step.sag * toward.max(0.) + step.slack
             })
             .collect();
-        if n >= 3
-            && let Some(inner) = super::body::erode_convex_by(face, &moved)
-        {
-            out.push(carried(&inner, points[0], points[2]));
-        }
-    }
-    out
+        let inner = super::body::erode_convex_by(face, &moved)?;
+        Some(carried(&inner, points[0], points[2]))
+    };
+    faces
+        .iter()
+        .zip(drawn)
+        .filter_map(|(face, drawn)| {
+            let region = swept(face)?;
+            Some(match swept(drawn) {
+                Some(drawn) => Region::within(region, drawn),
+                None => region.into(),
+            })
+        })
+        .collect()
 }
 
 /// Chain points of an offset path (arcs as chords within `sag`, pushed
@@ -14933,13 +14969,14 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                     );
                 }
                 for (step, poses) in &paths {
-                    let regions = certain_sweeps(&geom.certain, step);
+                    let regions = certain_sweeps(&geom.certain, &geom.drawn, step);
                     assert_eq!(regions.len(), 1);
-                    let n = regions[0].len() as f64;
-                    let middle = regions[0]
-                        .iter()
-                        .fold([0., 0.], |m, p| [m[0] + p[0] / n, m[1] + p[1] / n]);
-                    for p in &regions[0] {
+                    let points = regions[0].points();
+                    let n = points.len() as f64;
+                    let middle = points.iter().fold([0., 0.], |m, p| {
+                        [m[0] + p[0] / n, m[1] + p[1] / n]
+                    });
+                    for p in points {
                         for x in [*p, [(p[0] + middle[0]) / 2., (p[1] + middle[1]) / 2.]] {
                             let swept = poses
                                 .iter()
