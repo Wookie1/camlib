@@ -35,6 +35,21 @@ cell-bound update changes that count. Tangent cycle time includes the stops sele
 by the motion scheduler. To investigate a difference, compare the changed-cell count
 and entry/exit speeds by motion ID on the same input.
 
+For the lathe workloads the result also records how long planning takes without the stream
+and how much of that the rub checks are: `planning_seconds`, `rub_check_seconds` and
+`rub_check_share` under `engine`. A rub check holds the insert's body, the holder and the bar
+to the stock at each instant of a cutting move; its time includes finding that stock and
+recording what the move clears inside a stock bin. The report lists them under "Lathe rub
+checks", and comparing two results on one machine gives their ratios. To measure only these:
+
+```sh
+python bench/run.py --label rub --only lathe-shaft lathe-shaft-near-net lathe-shaft-face-finish \
+  lathe-groove lathe-part-chamfer lathe-thread lathe-thread-two-start lathe-thread-alternating \
+  lathe-thread-taper lathe-bore lathe-bore-variable-pecks lathe-wide-groove-plunge \
+  lathe-wide-groove-turn lathe-face-groove lathe-second-chucking lathe-bar-over-size
+python bench/report.py bench/results/rub.json
+```
+
 For an intentional change, measure and update just the affected workloads:
 
 ```sh

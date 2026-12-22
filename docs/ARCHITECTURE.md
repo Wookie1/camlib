@@ -179,12 +179,21 @@ can say clear, violation or uncertain honestly.
   cutting-length check and stock contact all use this one proof (#200).
 - **Turning** (`src/turning/stock.rs`, `TurnStock`): per z bin, bounds of the
   outer radius and of the bore radius, plus rings certainly removed (face
-  grooves inside the material, and the part of a bin an outside nose's
-  straight move cleared where it covers the bin only in part, #509: a wall a
-  rounding short of a bin boundary leaves only its sliver at full height).
-  Clearance records stay above the cell’s lower OD bound. Move frames and
-  checkpoints store them in an optional `NOSE` section after the face-groove
-  rings. Earlier recordings end after the face-groove rings and remain readable.
+  grooves inside the material, and the part of a bin a cutting move cleared
+  where it covers the bin only in part, #509 and #252: a wall a rounding short
+  of a bin boundary leaves only its sliver at full height, and a pass that
+  stops inside a bin leaves the bin's old surface only beyond its front).
+  Those partial-bin records are rectangles inside the space the certain part
+  of the cutting face swept (`TurnStock::line_rings`, `region_rings`; along an
+  arc, inside the sweep along its chord of the face drawn in by the sagitta),
+  above the cell's lower OD bound or within its bore's upper bound, and they
+  count only from the known surface inward (`outer_top`, `inner_open`): what
+  the face did not reach still stands. They are state of the stock, not of a
+  replay: move frames and checkpoints store them in an optional `NOSE` section
+  after the face-groove rings, so a preview, a resumed receiver and a replay
+  check the next move against the same stock the planner did. Earlier
+  recordings end after the face-groove rings and remain readable; a reader
+  from before #252 refuses a recording that has them inside a bore.
   Lathe moves carry their changes computed by the
   turning planner's move kernel (`Planner::emit` for a line, `emit_arc` for
   an XZ arc), which also checks the insert against the part, bore and chuck,
@@ -192,8 +201,10 @@ can say clear, violation or uncertain honestly.
   part of the tool but its cutting face is held to the stock as it is at
   each instant: the stock the move found, less what the face has swept by
   then, so a part ahead of or beside the face cannot pass through material
-  the same move removes later (`src/turning/rub.rs` states the condition
-  and its closed form for a straight move). An arc is checked in pieces
+  the same move removes later (`src/turning/rub.rs` states the condition,
+  its closed form for a straight move, the enclosure of an arc piece's by its
+  chord, and a threading pass's, whose groove is clear only whole turns
+  back). An arc is checked in pieces
   (each inside the triangle of its ends and their tangents' corner, within a
   quarter of the tolerance), each against the stock the pieces before it
   leave, and committed as one move. The insert that is checked is its body
