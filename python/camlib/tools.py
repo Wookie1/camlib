@@ -4,7 +4,7 @@ All profile heights are millimetres above the tool tip toward the spindle.
 Feeds/speeds belong to the program, not this geometry definition.
 """
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from copy import deepcopy
 import math
 
@@ -413,10 +413,34 @@ def Torch(id, *, kerf_width, nozzle_diameter=6, nozzle_length=20, body_diameter=
     return _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name)
 
 
-def LaserHead(id, *, kerf_width, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80, name=None):
+def LaserHead(
+    id,
+    *,
+    kerf_width,
+    nozzle_diameter=3,
+    nozzle_length=15,
+    body_diameter=25,
+    body_length=80,
+    name=None,
+    power_range_percent=None,
+    feed_range_mm_min=None,
+):
     """Laser cutting head: the beam cuts a kerf of ``kerf_width`` through the
-    sheet below the nozzle (focus) tip. Returns a ToolAssembly."""
-    return _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name)
+    sheet below the nozzle (focus) tip. Returns a ToolAssembly.
+
+    ``power_range_percent`` and ``feed_range_mm_min`` are what this head is
+    run at, (least, most), as its owner declares them (the least power its
+    source stays lit at, the feed its table follows): give both or neither;
+    camlib knows no value for them. Every power and feed of a ``ThermalCut``
+    or ``ThermalMark`` with this head is then held to them, and a cut that
+    sets power per feature, ramps it at corners or cuts on the fly needs them
+    declared."""
+    head = _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name)
+    if power_range_percent is None and feed_range_mm_min is None:
+        return head
+    if power_range_percent is None or feed_range_mm_min is None:
+        raise ValueError("a LaserHead's limits are both ranges: power_range_percent and feed_range_mm_min")
+    return replace(head, beam_limits=BeamLimits(power_range_percent, feed_range_mm_min))
 
 
 def ProbeTool(id, *, ball_diameter, stem_diameter, stylus_length, body_diameter, body_length, name=None):
@@ -511,12 +535,42 @@ def holder_sections_from_mesh(mesh, *, tip_mm, axis, stickout_mm, gauge_length_m
 
 
 @dataclass(frozen=True)
+class BeamLimits:
+    """What a laser head is run at, as its owner declares it: the (least,
+    most) power in percent and feed in mm/min."""
+
+    power_percent: tuple[float, float]
+    feed_mm_min: tuple[float, float]
+
+    def __post_init__(self):
+        for name, most in (("power_percent", 100), ("feed_mm_min", math.inf)):
+            values = tuple(getattr(self, name))
+            if (
+                len(values) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in values)
+                or not all(math.isfinite(v) for v in values)
+                or not 0 < values[0] <= values[1] <= most
+            ):
+                raise ValueError(
+                    f"a laser head's {name} range is (least, most), 0 < least <= most"
+                    f"{' <= 100' if most == 100 else ''}, not {values!r}"
+                )
+            object.__setattr__(self, name, values)
+
+    def to_dict(self):
+        return {"power_percent": list(self.power_percent), "feed_mm_min": list(self.feed_mm_min)}
+
+
+@dataclass(frozen=True)
 class ToolAssembly:
     id: str
     cutter: Cutter
     stickout_mm: float
     gauge_length_mm: float
     holders: tuple[HolderSection, ...]
+    # A laser head's declared limits (LaserHead). They are not geometry: the
+    # operations that use the head carry them (their ``head_limits``).
+    beam_limits: BeamLimits | None = None
 
     def to_dict(self):
         return {

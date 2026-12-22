@@ -44,6 +44,21 @@ Premises (declared, not checked on the machine):
   declared maximum feed. No move is made at it: every G1 move states its
   own F. The decoder follows the same three states (M3 or M4, G0 or G1,
   a feed stated) and refuses a dwell read with the beam off.
+- A power that changes on the move (ThermalCut's ``corner_ramp``, the
+  switching of its ``fly_cut``) is the S word in the block of the move it
+  belongs to, ``G1 X.. F.. S<power>``; S0 is dark, and a sweep is armed dark
+  with ``M4 S0``. "Grbl will move continuously through consecutive motion
+  commands when programmed with a new S spindle speed (laser power). The
+  spindle PWM pin will be updated instantaneously through each motion
+  without stopping" (Grbl v1.1 Laser Mode, "Laser Mode Operation"). S is
+  never written on a line of its own: without a move gcode.c (step 4) calls
+  spindle_sync, which empties the planner first, so the machine would stop
+  (that document's note that M4 needs no motion with S is not what its
+  source does). The dark runs are G1 S0, not G0: a rapid has another
+  speed. Under M4 the power within a move follows the real speed over the
+  programmed F (stepper.c st_prep_buffer, ``rpm *= current_speed *
+  inv_rate``). ``$31`` must be 0, or every S below it is raised to it
+  (spindle_control.c spindle_compute_pwm_value).
 - Marking (``ThermalMark``) only on a machine declared with
   ``beam_mark="power"``: GRBL has no marking process, a mark is the same
   M4 S<power> at the marking power (Grbl v1.1 Laser Mode: S sets the laser
@@ -96,6 +111,8 @@ def _dialect(beam_s_max=None, beam_mark=None, dwell_max_s=None):
         beam_effect="spindle_ccw",
         beam_s_max=beam_s_max,
         beam_mark=beam_mark,
+        # Laser mode takes a new S with every move, without stopping.
+        beam_power_moving=None if beam_s_max is None else "speed_word",
         radius_tolerance_mm=0,
         dwell_max_s=dwell_max_s,
     )
@@ -220,6 +237,7 @@ class GrblPost(GCodePost):
         )
         if (
             vertical
+            and getattr(self, "_pending_beam_power", None) is None
             and position is not None
             and all(abs(position[k] - c.end[k]) <= self.machine.tolerance_mm / 2 for k in (0, 1))
         ):

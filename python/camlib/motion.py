@@ -190,6 +190,22 @@ class BeamStart:
 
 
 @dataclass(frozen=True)
+class BeamPower:
+    """The beam's power from the start of the next move on, without the
+    machine stopping: a step of a laser's ramp at a corner, or 0 (dark) over
+    the webs of a fly-cut sweep. The next event is that move, and it is fed.
+    With the beam off only 0 is taken: the beam is armed dark, to come on at
+    a move; ``Beam`` fires it at rest, and ``Beam(0)`` turns it off. A post
+    writes it only where its controller documents a power change that moves on
+    (``GCodeDialect.beam_power_moving``)."""
+
+    power_percent: float
+
+    def to_dict(self):
+        return {"kind": "beam_power", "power_percent": self.power_percent}
+
+
+@dataclass(frozen=True)
 class HeightControl:
     """Torch height control on or off (while the beam is on)."""
 

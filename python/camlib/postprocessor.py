@@ -37,6 +37,7 @@ from .motion import (
     Beam,
     BeamMark,
     BeamStart,
+    BeamPower,
     HeightControl,
     SurfaceSpeed,
     FeedPerRev,
@@ -125,6 +126,9 @@ _DEFAULT_COMMANDS = tuple(
 # machine's own codes for its marking process and its cutting process
 # (mark_mode, cut_mode), written with the beam off before the beam word.
 # camlib knows no such code: the machine's owner declares both.
+# The beam's power on an analog output (beam_power_moving='analog_output'):
+# the code that sets it in step with the motion (LinuxCNC M67) and the one
+# that sets it at once (M68).
 _CYCLE_EFFECTS = frozenset(
     (
         'tap_cycle',
@@ -137,6 +141,8 @@ _CYCLE_EFFECTS = frozenset(
         'thread_synchronized',
         'mark_mode',
         'cut_mode',
+        'beam_power_synchronized',
+        'beam_power_immediate',
     )
 )
 # Lathe spindle and feed modes, declared per machine: constant surface
@@ -465,6 +471,51 @@ class GCodeDialect:
     # the first cutting beam of the program and at every change between
     # them. The decoder tracks the selected process from those codes alone.
     beam_mark: str | None = None
+    # How the control changes the beam's power on the move, without stopping
+    # (BeamPower: the steps of ThermalCut's corner_ramp, the switching of its
+    # fly_cut), from its manual. None: such a change is refused.
+    # 'speed_word': the S word in the block of the move it belongs to, where
+    # S0 is dark. GRBL 1.1 laser mode ($32=1): "Grbl will move continuously
+    # through consecutive motion commands when programmed with a new S spindle
+    # speed (laser power). The spindle PWM pin will be updated instantaneously
+    # through each motion without stopping", and with S0 "Grbl will disable
+    # the laser instantaneously without stopping for the duration of that
+    # motion and future motions until set greater than zero" (Grbl v1.1 Laser
+    # Mode, gnea/grbl doc/markdown/laser_mode.md, "Laser Mode Operation"). S
+    # is never written alone: a block without a move empties the planner
+    # first (gcode.c gc_execute_line step 4, spindle_control.c spindle_sync),
+    # so the machine would stop. Under M4 the power within a move is also
+    # scaled by the real speed over the programmed one (stepper.c
+    # st_prep_buffer, inv_rate); under M3 it holds.
+    # 'analog_output': an output set in step with the motion, LinuxCNC 2.9
+    # M67 E<n> Q<value>: "The actual change of the specified outputs will
+    # happen at the beginning of the next motion command" (M-code reference,
+    # "M67 Analog Output, Synchronized"), and with the beam off M68, which is
+    # "immediate" and breaks blending ("M68 Analog Output, Immediate"). Its S
+    # word cannot do it: the task waits for the motion before it (emctaskmain.cc
+    # emcTaskCheckPreconditions, EMC_SPINDLE_SPEED). The power is then the
+    # output's (beam_power_output, the E number; beam_power_output_max, its Q
+    # at full power) and the spindle word at beam_s_max only enables the beam:
+    # M5 must switch the laser off in the machine's HAL. The value steps at
+    # the start of the move and holds; what the HAL makes of it is the
+    # machine's. Codes: with_commands(beam_power_synchronized='M67',
+    # beam_power_immediate='M68'), or GCodeDialect.linuxcnc(...).
+    # Either way the program must run in a path mode that carries on through
+    # points on one line: LinuxCNC's G61 ("If two sequential moves are exactly
+    # co-linear movement will not stop"), not G61.1 ("movement will stop at the
+    # end of each programmed segment"; G-code reference, G61, G61.1), which a
+    # Machine refuses with it.
+    beam_power_moving: str | None = None
+    beam_power_output: int | None = None
+    beam_power_output_max: float | None = None
+    # The longest time between the start of a move and its power being
+    # output. LinuxCNC sets it in the servo cycle in which the move takes over
+    # (tp.c tpHandleSplitCycle, tpToggleDIOs), so within one servo period
+    # ([EMCMOT]SERVO_PERIOD of the INI file) of the point; GRBL prepares every
+    # move from its first step (stepper.c st_prep_buffer: "Force update
+    # whenever updating block"): None. A beam switched on or off on the move
+    # must be within Machine.tolerance_mm of its point at the move's feed.
+    beam_power_delay_s: float | None = None
     # How the control reads the lead word of a threading move that is
     # neither along Z nor along X (a tapered thread, #54). 'path': the lead
     # along the move itself (LinuxCNC G33: "K follows the drive line
@@ -604,6 +655,7 @@ class GCodeDialect:
             raise ValueError("mark_mode and cut_mode are the process codes of beam_mark='mode'")
         if self.beam_mark is not None and self.beam_s_max is None:
             raise ValueError('beam_mark needs a declared beam (beam_s_max)')
+        self._check_beam_power(letters)
         if self.height_control_word is not None and not re.fullmatch(r'[A-Z][0-9]+', self.height_control_word):
             raise ValueError('height_control_word must be one address with an integer, e.g. P2')
         if self.oriented_edge_deg is not None and not (
@@ -685,6 +737,49 @@ class GCodeDialect:
         if any(not re.fullmatch(r'G[0-9]+(?:\.[0-9]+)?', s) for s in self.work_offsets):
             raise ValueError('work offsets require numeric G codes')
 
+    def _check_beam_power(self, letters):
+        """How the beam's power changes on the move is declared whole or not
+        at all. (Its codes are added with ``with_commands``, so a dialect may
+        still lack them; a Machine may not.)"""
+        moving = self.beam_power_moving
+        output, full, delay = self.beam_power_output, self.beam_power_output_max, self.beam_power_delay_s
+        if moving not in (None, 'speed_word', 'analog_output'):
+            raise ValueError(
+                "beam_power_moving must be None, 'speed_word' (S in the move's own block, GRBL laser mode) or "
+                "'analog_output' (an output in step with the motion, LinuxCNC M67)"
+            )
+        if moving is not None and self.beam_s_max is None:
+            raise ValueError('beam_power_moving needs a declared beam (beam_s_max)')
+        analog = moving == 'analog_output'
+        if (
+            analog != (output is not None)
+            or analog != (full is not None)
+            or (analog and delay is None)
+            or (moving is None and delay is not None)
+        ):
+            raise ValueError(
+                "beam_power_moving='analog_output' needs its output (beam_power_output, the E number), that output's "
+                'value at full power (beam_power_output_max) and its longest delay (beam_power_delay_s, LinuxCNC: the '
+                'servo period), and only it does'
+            )
+
+        def number(value):
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+        if (
+            (output is not None and (type(output) is not int or not 0 <= output <= 63))
+            or (full is not None and not (number(full) and 0 < full <= 1e6))
+            or (delay is not None and not (number(delay) and 0 <= delay <= 1))
+        ):
+            raise ValueError(
+                'beam_power_output must be 0..63, beam_power_output_max a positive value and beam_power_delay_s a '
+                'time of 0..1 s'
+            )
+        if analog and {'E', 'Q'} & set(letters):
+            raise ValueError(
+                "beam_power_moving='analog_output' writes E and Q words, which this dialect uses for something else"
+            )
+
     def compensation_word_free(self):
         return bool(re.fullmatch('[A-Z]', self.compensation_word)) and self.compensation_word not in (
             *self.axes,
@@ -701,8 +796,14 @@ class GCodeDialect:
     @classmethod
     def linuxcnc(cls, **changes):
         """The LinuxCNC 2.9 dialect (RS274NGC words, G54-G59, M6/G43, arc
-        tolerances from its documented defaults), with optional changes."""
-        return replace(cls().with_commands(cycle_return_r='G99'), **changes)
+        tolerances from its documented defaults), with optional changes.
+        ``beam_power_moving='analog_output'`` adds its codes, M67 and M68, and
+        the exact path mode G61 in place of G61.1, which would stop at every
+        power change."""
+        codes = dict(cycle_return_r='G99')
+        if changes.get('beam_power_moving') == 'analog_output':
+            codes.update(beam_power_synchronized='M67', beam_power_immediate='M68', exact_stop='G61')
+        return replace(cls().with_commands(**codes), **changes)
 
     def radius_accepts(self, r1, r2, error=None):
         """Whether the controller accepts circular words whose start and end
@@ -838,6 +939,22 @@ class Machine:
         }:
             raise ValueError(
                 "beam_mark='mode' needs the controller's process codes: with_commands(mark_mode=..., cut_mode=...)"
+            )
+        if self.dialect.beam_power_moving == 'analog_output' and not (
+            self.dialect.declares('beam_power_synchronized') and self.dialect.declares('beam_power_immediate')
+        ):
+            raise ValueError(
+                "beam_power_moving='analog_output' needs the control's codes: "
+                "with_commands(beam_power_synchronized='M67', beam_power_immediate='M68')"
+            )
+        if (
+            self.dialect.beam_power_moving is not None
+            and self.dialect.declares('exact_stop')
+            and self.dialect.code('exact_stop') == 'G61.1'
+        ):
+            raise ValueError(
+                "beam_power_moving changes the beam's power without stopping, and this dialect's path mode G61.1 stops "
+                "at the end of every move: declare the exact path mode, with_commands(exact_stop='G61')"
             )
         if self.crash_model is not None:
             from .machine import MachineModel
@@ -1123,6 +1240,9 @@ class Machine:
             data['dialect'].pop('dwell_max_s')
         if data['dialect']['beam_mark'] is None:
             data['dialect'].pop('beam_mark')
+        for key in ('beam_power_moving', 'beam_power_output', 'beam_power_output_max', 'beam_power_delay_s'):
+            if data['dialect'][key] is None:
+                data['dialect'].pop(key)
         if data['dialect']['thread_taper_lead'] is None:
             data['dialect'].pop('thread_taper_lead')
         if not data['dialect']['arc_word_mismatch_mm']:
@@ -1246,6 +1366,7 @@ def _typed(data):
         'beam': Beam,
         'beam_mark': BeamMark,
         'beam_start': BeamStart,
+        'beam_power': BeamPower,
         'height_control': HeightControl,
         'surface_speed': SurfaceSpeed,
         'feed_per_rev': FeedPerRev,
@@ -1543,6 +1664,21 @@ class PostProcessor(_TransactionCopy):
             'with a post whose machine declares one'
         )
 
+    def on_beam_power(self, event):
+        """The beam's power changed on the move (ThermalCut's ``corner_ramp``
+        and ``fly_cut``). A post writes it only as its controller documents
+        it; there is no general way, so the default refuses."""
+        raise self._no_moving_power()
+
+    def _no_moving_power(self):
+        op = getattr(self, '_operation', None)
+        return ValueError(
+            f'{op + ": " if op else ""}the beam\'s power changes on the move (corner_ramp or fly_cut), and this '
+            'controller\'s post writes no such change: its dialect declares no documented way '
+            "(GCodeDialect.beam_power_moving: 'speed_word', GRBL laser mode; 'analog_output', LinuxCNC M67). Plan "
+            'without them, or post for a control that documents one'
+        )
+
     def on_height_control(self, event):
         raise NotImplementedError
 
@@ -1620,6 +1756,7 @@ class PostProcessor(_TransactionCopy):
                     or getattr(self.machine, 'compensation_unwritten', False)
                 )
             )
+            and not (name == 'on_beam_power' and getattr(self, '_pending_beam_power', None) is not None)
         ):
             raise ValueError(f'{name} emitted no blocks')
         return self._lines[:]
@@ -2071,11 +2208,49 @@ class GCodePost(PostProcessor):
         if d.beam_mark == 'mode' and getattr(self, '_beam_marking', None) is not False:
             self.emit(d.code('cut_mode'))
             self._beam_marking = False
-        self.emit(
-            d.code(d.beam_effect), self.word(d.speed_word, event.power_percent * d.beam_s_max / 100, dimensional=False)
-        )
+        self._fire(event.power_percent)
+
+    def _fire(self, power_percent):
+        """The beam on at a power (0: armed dark), at rest. Its power is the S
+        word, or the analog output that carries it (LinuxCNC M68 sets that at
+        once), with S then only enabling the beam."""
+        d = self.machine.dialect
+        s = power_percent * d.beam_s_max / 100
+        if d.beam_power_moving == 'analog_output':
+            self.emit(d.code('beam_power_immediate'), *self._output_words(power_percent))
+            s = d.beam_s_max
+        self.emit(d.code(d.beam_effect), self.word(d.speed_word, s, dimensional=False))
         self._spindle_on = True
         self._beam_on = True
+
+    def _output_words(self, power_percent):
+        d = self.machine.dialect
+        return (
+            f'E{d.beam_power_output}',
+            self.word('Q', power_percent * d.beam_power_output_max / 100, dimensional=False),
+        )
+
+    def on_beam_power(self, event):
+        """The beam's power changed on the move, as the dialect declares the
+        control documents it (``beam_power_moving``): the S word, written by
+        ``on_motion`` in the next move's block, or the analog output's block
+        before it. With the beam off, the beam is armed dark at rest."""
+        d = self.machine.dialect
+        if d.beam_power_moving is None or d.beam_s_max is None:
+            raise self._no_moving_power()
+        if not getattr(self, '_beam_on', False):
+            if event.power_percent != 0:
+                raise ValueError('a power change on the move needs the beam fired first')
+            if d.beam_mark == 'mode' and getattr(self, '_beam_marking', None) is not False:
+                self.emit(d.code('cut_mode'))
+                self._beam_marking = False
+            self._fire(0)
+        elif d.beam_power_moving == 'analog_output':
+            self.emit(d.code('beam_power_synchronized'), *self._output_words(event.power_percent))
+        else:
+            self._pending_beam_power = self.word(
+                d.speed_word, event.power_percent * d.beam_s_max / 100, dimensional=False
+            )
 
     def on_beam_mark(self, event):
         """Marking beam on, as the dialect declares the machine marks
@@ -2094,11 +2269,7 @@ class GCodePost(PostProcessor):
         if d.beam_mark == 'mode' and getattr(self, '_beam_marking', None) is not True:
             self.emit(d.code('mark_mode'))
             self._beam_marking = True
-        self.emit(
-            d.code(d.beam_effect), self.word(d.speed_word, event.power_percent * d.beam_s_max / 100, dimensional=False)
-        )
-        self._spindle_on = True
-        self._beam_on = True
+        self._fire(event.power_percent)
 
     def on_height_control(self, event):
         d = self.machine.dialect
@@ -2459,7 +2630,10 @@ class GCodePost(PostProcessor):
         if carried and (isinstance(c, Arc) or effect not in ('rapid', 'linear')):
             raise ValueError('cutter compensation turns on/off over a straight G0/G1 move')
         self._pending_compensation = None
-        self.emit(d.code(effect), *carried, *self.words(addresses, values))
+        power, self._pending_beam_power = getattr(self, '_pending_beam_power', None), None
+        if power is not None and effect == 'rapid':
+            raise ValueError('a beam power change is written in the block of a fed move')
+        self.emit(d.code(effect), *carried, *self.words(addresses, values), power)
 
     def tap(self, motion):
         """A tapping pair: the downward motion is the whole cycle; the return
@@ -2679,6 +2853,9 @@ class GCodeDecoder(_TransactionCopy):
         # The beam process the decoded program selected (beam_mark='mode':
         # True marking, False cutting, None before its first selection).
         self.beam_marking = None
+        # beam_power_moving='analog_output': the power the output was last set
+        # to with the beam off (M68), for the beam word that follows.
+        self.beam_output = None
         # Probing cycles: the declared stylus ball (or cutter) radii, and
         # the O-word labels already used in this program.
         self.probes = frozenset(
@@ -2972,8 +3149,10 @@ class GCodeDecoder(_TransactionCopy):
         if len(effects) == 1 and effects[0] in ('rapid', 'linear', 'arc_cw', 'arc_ccw'):
             if self.cycle_active:
                 raise ValueError('canned cycle still active: cancel it (G80) before other motion')
+            # The power belongs to the move: it takes effect at its start.
+            power = self._moving_power(effects[0], values)
             motion = self._motion(effects[0], values, context)
-            return [] if motion is None else [motion]
+            return power if motion is None else [*power, motion]
         radius = {'radius_left', 'radius_right', 'radius_off'}
         if (
             d.compensation_with_move
@@ -3098,15 +3277,33 @@ class GCodeDecoder(_TransactionCopy):
                     raise ValueError('NC beam without a declared beam_s_max')
                 if effect == 'spindle_off':
                     self.rpm = 0
+                    self.beam_output = None
                     output.append(Beam(0))
                 else:
                     if effect != d.beam_effect or self.tool_pending:
                         raise ValueError('NC beam word differs from the declared beam_effect')
                     used.add(d.speed_word)
                     s = values.get(d.speed_word)
-                    if s is None or not 0 < s <= d.beam_s_max:
+                    # Fired at S, or armed dark (S0) on a control that changes
+                    # S on the move, or enabled at full S with the power on
+                    # its analog output.
+                    analog = d.beam_power_moving == 'analog_output'
+                    if (
+                        s is None
+                        or not 0 <= s <= d.beam_s_max
+                        or (analog and s != d.beam_s_max)
+                        or (s == 0 and d.beam_power_moving is None)
+                    ):
                         raise ValueError('NC beam power S outside 0..beam_s_max')
-                    self.rpm = s
+                    if analog and self.beam_output is None:
+                        raise ValueError('NC beam on before its analog output is set (beam_power_immediate)')
+                    power = self.beam_output if analog else s / d.beam_s_max * 100
+                    # The spindle words' state: running while the beam is
+                    # armed, dark or not.
+                    self.rpm = s or d.beam_s_max
+                    if power == 0:
+                        output.append(BeamPower(0))
+                        continue
                     if d.beam_mark == 'mode':
                         if self.beam_marking is None:
                             raise ValueError('NC beam on before its process (mark_mode or cut_mode) is selected')
@@ -3116,7 +3313,31 @@ class GCodeDecoder(_TransactionCopy):
                         # one; the role is the source event's, the power the
                         # word's.
                         marking = d.beam_mark == 'power' and context is not None and context.get('beam_mark') is True
-                    output.append((BeamMark if marking else Beam)(s / d.beam_s_max * 100))
+                    output.append((BeamMark if marking else Beam)(power))
+            elif effect in ('beam_power_synchronized', 'beam_power_immediate'):
+                at_rest = effect == 'beam_power_immediate'
+                if d.beam_power_output is None or d.beam_power_output_max is None:
+                    raise ValueError('NC beam output without a declared beam_power_output')
+                if (
+                    self.tool_pending
+                    or self.active is None
+                    or self.active.tool not in self.beams
+                    or at_rest == bool(self.rpm)
+                ):
+                    raise ValueError(
+                        'NC beam output: it is set at once only with the beam off, and in step with the motion only '
+                        'with it fired or armed'
+                    )
+                used |= {'E', 'Q'}
+                if values.get('E') != d.beam_power_output:
+                    raise ValueError('NC beam output number differs from beam_power_output')
+                q = values.get('Q')
+                if q is None or not 0 <= q <= d.beam_power_output_max:
+                    raise ValueError('NC beam output Q outside 0..beam_power_output_max')
+                if at_rest:
+                    self.beam_output = q / d.beam_power_output_max * 100
+                else:
+                    output.append(BeamPower(q / d.beam_power_output_max * 100))
             elif effect in ('mark_mode', 'cut_mode'):
                 if (
                     d.beam_mark != 'mode'
@@ -3231,6 +3452,20 @@ class GCodeDecoder(_TransactionCopy):
         if set(values) - used:
             raise ValueError('unused/unsupported NC words: ' + str(sorted(set(values) - used)))
         return output
+
+    def _moving_power(self, effect, values):
+        """The power word of a fed move's block (beam_power_moving
+        'speed_word'), taken out of ``values``: a BeamPower at the start of
+        the move, or nothing when the block has none."""
+        d = self.machine.dialect
+        if d.beam_power_moving != 'speed_word' or d.speed_word not in values:
+            return []
+        if effect == 'rapid' or not self.rpm or self.active is None or self.active.tool not in self.beams:
+            raise ValueError('NC beam power in a move needs a fed move with the beam fired or armed')
+        s = values.pop(d.speed_word)
+        if not 0 <= s <= d.beam_s_max:
+            raise ValueError('NC beam power S outside 0..beam_s_max')
+        return [BeamPower(s / d.beam_s_max * 100)]
 
     def _motion(self, effect, values, context):
         d = self.machine.dialect
@@ -4093,6 +4328,11 @@ class NativeGCodeDecoder(GCodeDecoder):
             or self.machine.dialect.x_diameter
             or self.feed_rev is not None
             or self.regroup_pending
+            or (
+                # A move's block may carry the beam power that belongs to it.
+                self.machine.dialect.beam_power_moving == 'speed_word'
+                and self.machine.dialect.speed_word in line.split(';', 1)[0].upper()
+            )
         ):
             return super().read_line(line, context)
         if self.ended:
@@ -4457,6 +4697,8 @@ class PostEngine:
             # Declared by the machine's owner: its controller applies a
             # whole compensation amount from its own setup, with no word.
             settings['compensation_unwritten'] = True
+        if m.dialect.beam_power_delay_s is not None:
+            settings['beam_power_delay_s'] = m.dialect.beam_power_delay_s
         if m.schedule_post_feeds:
             from .dynamics import _settings
 
@@ -4654,6 +4896,7 @@ class PostEngine:
                 and not getattr(post, '_cycle_open', False)
                 and not decoder.cycle_queue
                 and not getattr(post, '_pending_compensation', None)
+                and getattr(post, '_pending_beam_power', None) is None
             ):
                 decoder.validate_initialized()
                 if decoder.active is None or decoder.length is None or decoder.offset is None or decoder.tool_pending:
@@ -4761,6 +5004,7 @@ class PostEngine:
             and d.tap_return is None
             and not d.cycle_active
             and not getattr(self.post, '_cycle_open', False)
+            and getattr(self.post, '_pending_beam_power', None) is None
             and not d.cycle_queue
             and all(e['kind'] == 'motion' and e['motion']['kind'] != 'tap' for e in source)
         ):
@@ -4797,6 +5041,7 @@ class PostEngine:
                     Beam,
                     BeamMark,
                     BeamStart,
+                    BeamPower,
                     HeightControl,
                     SurfaceSpeed,
                     FeedPerRev,
