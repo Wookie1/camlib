@@ -201,7 +201,11 @@ can say clear, violation or uncertain honestly.
   its insert's size tolerance (ISO 1832 d and m), everything an insert of
   that tolerance can occupy relative to its measured nose
   (`src/turning/size.rs`): the nose and the two cutting edges at it are
-  fixed, so the cut and the program do not change with it. A stock that is
+  fixed, so the cut and the program do not change with it. A range of nose
+  radii and side directions does change the cut: `src/turning/range.rs`
+  replays a program's moves for every insert of a declared range and bounds
+  stock, clearance, gouge, rubbing and the surface left
+  ([insert-ranges.md](insert-ranges.md)), outside the run. A stock that is
   not a bar is declared in its spec as sections along z with a cell's own
   bounds (`TurnStockSpec.sections`); `TurnStock::carried` writes a finished
   stock that way for the next chucking, turned end for end, so the planner,

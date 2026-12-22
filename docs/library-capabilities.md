@@ -54,6 +54,9 @@ See [Operations](operations.md) for parameters. Summary:
 
 Turning uses the supplied insert profile for cutting and clearance checks.
 See the [turning insert premises](operations.md#turning-insert-premises).
+For an insert known only within a range of nose radii and side directions,
+`CompiledSetup.insert_range_bounds` bounds what a posted program does with every
+insert of the range ([insert ranges](insert-ranges.md)).
 
 A part turned in two chuckings is two lathe setups
 ([second chucking](operations.md#second-chucking)): a declared grip
