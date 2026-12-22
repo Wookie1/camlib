@@ -63,12 +63,12 @@ pub fn angle_between(a: Vec3, b: Vec3) -> f64 {
     metallic::atan2(norm(cross(a, b)), dot(a, b))
 }
 /// The turn about `about` that takes `from` to `to` (both at one height
-/// along it), in (-pi, pi].
+/// along it), in (-pi, pi]. From their parts across `about`, which keep their
+/// digits however near `about` the two are; `from · to` less its part along
+/// `about` would lose them.
 fn turn_about(about: Vec3, from: Vec3, to: Vec3) -> f64 {
-    metallic::atan2(
-        dot(about, cross(from, to)),
-        dot(from, to) - dot(about, from) * dot(about, to),
-    )
+    let (p, q) = (cross(about, from), cross(about, to));
+    metallic::atan2(dot(about, cross(p, q)), dot(p, q))
 }
 
 /// Which side of the machine a rotary joint is on.

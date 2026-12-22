@@ -630,6 +630,7 @@ fn a_sweep_never_slows_down_between_its_first_and_last_edge() {
         work_to_machine: WorkFrame::identity(),
         feed_quantum_mm_min: 0.001,
         adjust_feeds: true,
+        rotary: None,
     };
     let report = schedule(&program(events[..=off].to_vec()), settings, &|| false).unwrap();
     let sweep: Vec<_> = report.segments.iter().filter(|s| s.event_index > armed).collect();

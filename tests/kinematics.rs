@@ -559,3 +559,24 @@ fn declarations_that_cannot_be_right_are_refused() {
     refused(&|k| k.joints[0].wraps = true, "not both");
     refused(&|k| k.joints[0].max_rate_rad_s = 0., "max_rate_rad_s");
 }
+
+#[test]
+fn every_direction_round_the_pole_is_solved() {
+    // From 1e-14 rad off the outer joint's axis to 1e-4, all round it, both ways along it: a solution every time.
+    // (An angle taken as from·to less its part along the joint lost its digits about 3e-9 off and found none.)
+    for (which, ways) in [(0, &[1., -1.][..]), (2, &[1., -1.]), (3, &[1.])] {
+        let (name, declared) = machines().remove(which);
+        let k = declared.prepare().unwrap();
+        for sign in ways {
+            for step in 0..140 {
+                let tilt = 1e-14 * 10f64.powf(f64::from(step) / 14.);
+                for round in 0..24 {
+                    let a = f64::from(round) * 0.2618;
+                    let axis = [tilt.sin() * a.cos(), tilt.sin() * a.sin(), sign * tilt.cos()];
+                    let found = k.solve_axis(axis, [0.4, 0.7]).unwrap();
+                    assert!(!found.is_empty(), "{name}: {tilt:e} rad off, {a} round");
+                }
+            }
+        }
+    }
+}
