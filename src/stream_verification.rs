@@ -438,7 +438,7 @@ pub enum Check {
         /// The run's per-move gouge proof against a surface target (#72):
         /// the possible-only gouge cells of `report` it decides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        sweep_proof: Option<material::SweepProofReport>,
+        sweep_proof: Option<Box<material::SweepProofReport>>,
     },
     /// The run against the finished part, at its end (`SolidCheck`).
     Solid { report: Box<PartReport> },
@@ -2104,7 +2104,7 @@ impl Runtime {
             check: Check::Material {
                 after_operation: b.config.material[i].after_operation.clone(),
                 report: Box::new(report),
-                sweep_proof,
+                sweep_proof: sweep_proof.map(Box::new),
             },
         })?;
         self.tracker.accept(&bytes, completed, None)?;
