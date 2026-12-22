@@ -42,6 +42,9 @@ use std::{
     f64::consts::{FRAC_PI_2, TAU},
 };
 
+/// A stretch of a pass between two points of it, (along the axis, angle).
+type Span = [[f64; 2]; 2];
+
 fn dot(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -1411,7 +1414,7 @@ impl RotaryFinishPlan {
         shape: &Shape,
         up: f64,
         cancel: &impl CancelSignal,
-    ) -> Result<(Vec<[[f64; 2]; 2]>, f64), String> {
+    ) -> Result<(Vec<Span>, f64), String> {
         let cutter = shape.tool.cutter();
         let radius = shape.radius();
         let whole = op.turn_rad.is_none();
