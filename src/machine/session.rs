@@ -101,6 +101,9 @@ pub struct Session {
     failed: bool,
     finished: bool,
     last_event: Option<usize>,
+    /// The bound post definition, which every setup of the program is
+    /// checked against (`next_setup`).
+    definition: serde_json::Value,
 }
 impl Session {
     pub fn new(
@@ -124,9 +127,11 @@ impl Session {
         let machine = definition
             .get("machine")
             .ok_or("machine check needs bound posting definition")?;
+        // A machine with rotary axes posts programs in any frame of the part:
+        // the program itself says which.
+        let own = definition.get("program_frame").filter(|v| !v.is_null());
         let frame: WorkFrame = serde_json::from_value(
-            machine
-                .get("frame")
+            own.or_else(|| machine.get("frame"))
                 .cloned()
                 .ok_or("posting frame missing")?,
         )
@@ -153,6 +158,11 @@ impl Session {
         // A setup of a job with shared stock states its own place in the part.
         let shared = manifest.indexed.is_some();
         let frame = match &manifest.indexed {
+            Some(setup) if own.is_some() && setup.frame != frame => {
+                return Err(
+                    "the posted program's frame differs from its setup's place in the part".into(),
+                );
+            }
             Some(setup) => setup.frame.clone(),
             None => frame,
         };
@@ -347,6 +357,7 @@ impl Session {
             failed: true,
             finished: false,
             last_event: None,
+            definition: definition.clone(),
         };
         if let Some(t) = &s.active {
             let (frame, offset) = s.placement(t)?;
@@ -382,6 +393,58 @@ impl Session {
         )?;
         s.failed = false;
         Ok(s)
+    }
+    /// The program goes on in another setup of the part, on the stock
+    /// `manifest` starts with. The machine stands where the last setup left
+    /// it, with its tool, and what was found so far stays found.
+    pub fn next_setup(
+        &mut self,
+        manifest: StreamManifest,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        if self.failed || self.finished {
+            return Err("machine session is failed or finished".into());
+        }
+        self.failed = true;
+        let Some(standing) = self.carried.as_ref().map(Carried::rotary) else {
+            return Err("one program for several setups needs the machine's rotary joints (MachineModel.kinematics)".into());
+        };
+        if manifest.indexed.is_none() {
+            return Err("the next setup of a program states its place in the part, on the stock the setups share".into());
+        }
+        let pending = self.cycle_axes.take();
+        self.flush_cycle(pending, cancel)?;
+        let mut model = self.prepared.model.clone();
+        // A position on a limit may come out a rounding beyond it.
+        model.initial_axes_mm = std::array::from_fn(|k| {
+            let (at, axis) = (self.axes[k], &model.axes[k]);
+            let inside = at.clamp(axis.min_mm, axis.max_mm);
+            if (at - inside).abs() <= super::rotary::STILL_MM {
+                inside
+            } else {
+                at
+            }
+        });
+        model.initial_rotary_rad = Some(standing);
+        model.initial_tool = self.active.clone();
+        // The program's own start and frame were its first setup's.
+        let mut definition = self.definition.clone();
+        if let Some(d) = definition.as_object_mut() {
+            d.remove("program_frame");
+            if let Some(m) = d.get_mut("machine").and_then(|m| m.as_object_mut()) {
+                m.remove("rotary_setup");
+            }
+        }
+        let mut next = Self::new(model, manifest, &definition, cancel)?;
+        let found = std::mem::replace(&mut next.report, self.report.clone());
+        if found.status == Status::Violation || next.report.status == Status::Clear {
+            next.report.status = found.status;
+        }
+        next.report.findings.extend(found.findings);
+        next.exact = self.exact;
+        next.last_event = self.last_event;
+        *self = next;
+        Ok(())
     }
     fn calibration(&self, id: &str) -> Result<&ToolCalibration, String> {
         self.prepared
@@ -1128,6 +1191,13 @@ impl Session {
             };
             for event in check.control_effects.clone().unwrap_or_default() {
                 self.dispatch(event, check.event_index, all, cancel)?;
+            }
+            if let Some(to) = &check.axis_move {
+                self.axis_move(to, &at, cancel)?;
+                continue;
+            }
+            if let Some(c) = &mut self.carried {
+                c.state_time(check.seconds)?;
             }
             match &check.motion {
                 Some(motion) => {

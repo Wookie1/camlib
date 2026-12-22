@@ -3166,6 +3166,9 @@ struct MachineCrashSession {
     inner: camlib::machine::Session,
     failed: bool,
 }
+/// Numeric safety: a stream manifest in one string. A later setup's holds the
+/// whole stock it starts with, ray by ray.
+const MACHINE_MANIFEST_LIMIT: usize = 1024 * 1024 * 1024;
 #[derive(serde::Deserialize)]
 struct MachineDecodedChunk {
     /// The posted blocks: which axes they command decides where the
@@ -3179,7 +3182,7 @@ impl MachineCrashSession {
     #[new]
     fn new(py: Python<'_>, model: &str, manifest: &str, definition: &str) -> PyResult<Self> {
         if model.len() > 2 * 1024 * 1024
-            || manifest.len() > 16 * 1024 * 1024
+            || manifest.len() > MACHINE_MANIFEST_LIMIT
             || definition.len() > 4 * 1024 * 1024
         {
             return Err(PyValueError::new_err("machine check input byte cap"));
@@ -3199,6 +3202,32 @@ impl MachineCrashSession {
             inner,
             failed: false,
         })
+    }
+    /// The program goes on in the job's next setup, whose stock `manifest`
+    /// has (`camlib::machine::Session::next_setup`).
+    #[pyo3(signature=(manifest, cancel=None))]
+    fn next_setup(
+        &mut self,
+        py: Python<'_>,
+        manifest: &str,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<()> {
+        if self.failed {
+            return Err(PyValueError::new_err("machine session is failed"));
+        }
+        self.failed = true;
+        if manifest.len() > MACHINE_MANIFEST_LIMIT {
+            return Err(PyValueError::new_err("machine check input byte cap"));
+        }
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let manifest =
+                serde_json::from_str(manifest).map_err(|e| format!("machine stock manifest: {e}"))?;
+            self.inner.next_setup(manifest, &*flag)
+        })
+        .map_err(PyValueError::new_err)?;
+        self.failed = false;
+        Ok(())
     }
     #[pyo3(signature=(chunk, cancel=None))]
     fn push(

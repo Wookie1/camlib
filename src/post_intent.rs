@@ -1645,6 +1645,8 @@ impl IntentChecker {
             control_effects: Some(control_effects),
             cycle_event_index,
             opens_cycle: matches!(expected, Event::Cycle { .. }) && !lines.is_empty(),
+            seconds: None,
+            axis_move: None,
         });
         Ok(chunk)
     }

@@ -330,6 +330,32 @@ def gate(findings, accept):
         raise ExportRefused(refused, {f["status"] for f in refused})
 
 
+def unchecked_machine():
+    """The machine check's report for a machine without a crash model."""
+    detail = "no declared machine crash model; supply Machine.crash_model or explicitly accept unchecked_machine"
+    return dict(
+        status="unchecked_machine",
+        complete=False,
+        findings=[dict(kind="unchecked_machine", bodies=["machine", "program"], detail=detail)],
+    )
+
+
+def machine_results(report):
+    """A machine check's report as gated results, one for each severity: accepting uncertainty must not accept a
+    definite collision elsewhere in the same report."""
+    if report["status"] == "clear":
+        return []
+    groups = {}
+    for finding in report["findings"]:
+        groups.setdefault(finding.get("status", report["status"]), []).append(finding)
+    out = []
+    for status, detail in groups.items():
+        # A group is at its earliest move (a route has none).
+        moves = [f["motion_id"] for f in detail if f.get("motion_id") is not None]
+        out.append(dict(completed=min(moves, default=None), status=status, findings=detail))
+    return out
+
+
 def material_status(report, sweep_proof=None):
     """A material report's export status: a definite gouge is a violation; a
     possible gouge or an incomplete analysis is uncertain. Leftover material

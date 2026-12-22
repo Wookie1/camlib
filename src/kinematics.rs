@@ -887,6 +887,18 @@ impl PoseMove {
                     from_tip_mm: 0.,
                 });
             }
+            // The machine stands off the program's +Z by the rounding of its
+            // rotary words while the tip runs an arc: one axis, not quite Z.
+            AxisLaw::Joints { from_rad, to_rad }
+                if from_rad == to_rad && !matches!(motion.curve, Curve::Line { .. }) =>
+            {
+                let (machine, _) = of_joints("joint")?;
+                let axis = machine.axis(&from_rad);
+                Law::Fixed {
+                    curve: Box::new(motion.curve.prepare(tolerance_mm)?),
+                    axis: [frame.x, frame.y, frame.z].map(|e| dot(e, axis)),
+                }
+            }
             AxisLaw::Joints { from_rad, to_rad } => {
                 let (machine, gauge_length) = of_joints("joint")?;
                 let at = |tip: Vec3, rotary_rad: [f64; 2]| Joints {
@@ -953,7 +965,7 @@ impl PoseMove {
     /// places them.
     pub fn upright(&self) -> Option<(&PreparedCurve, &WorkFrame)> {
         match &self.law {
-            Law::Fixed { curve, .. } => Some((curve, &self.frame)),
+            Law::Fixed { curve, axis } if *axis == [0., 0., 1.] => Some((curve, &self.frame)),
             _ => None,
         }
     }

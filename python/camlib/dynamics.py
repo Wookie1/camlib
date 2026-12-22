@@ -78,7 +78,25 @@ class ScheduledProgram:
         return self.report['motion_seconds']
 
 
-def _settings(machine, adjust_feeds):
+def _rotary(machine, frame):
+    """The machine's rotary joints for the native schedule, standing where the opening blocks of a program in ``frame``
+    leave them: ``Machine.rotary_setup.rotary_deg``, or the first joint values that point the tool along the frame's
+    Z."""
+    kinematics, setup = machine.kinematics, machine.rotary_setup
+    angles = None if setup is None else setup.rotary_deg
+    if angles is None:
+        start = None if setup is None else setup.start_rotary_deg
+        angles = kinematics.reach(tuple(frame.z), start)[0].rotary_deg
+    elif len(angles) != len(kinematics.joints):
+        raise ValueError(f'rotary_setup.rotary_deg needs {len(kinematics.joints)} values, one for each joint in order')
+    return dict(
+        kinematics=kinematics.to_dict(),
+        start_rad=[math.radians(v) for v in angles] + [0.0] * (2 - len(angles)),
+        axis_tolerance_rad=math.radians(machine.dialect.rotary_words.axis_tolerance_deg),
+    )
+
+
+def _settings(machine, adjust_feeds, frame=None):
     # Numeric safety only: validate machine feed/accel limits before JSON
     # serialization so non-finite values name the field and value (#433).
     if not _positive_finite(machine.max_feed_mm_min):
@@ -110,6 +128,8 @@ def _settings(machine, adjust_feeds):
         feed_quantum_mm_min=feed_quantum_mm_min,
         adjust_feeds=adjust_feeds,
     )
+    if frame is not None and getattr(machine, 'kinematics', None) is not None:
+        settings['rotary'] = _rotary(machine, frame)
     return settings
 
 
@@ -123,6 +143,12 @@ def schedule(program, machine, *, adjust_feeds=True, cancel=None):
     constrain feed. A small explicit reserve accounts for output sensitivity;
     independent checked posting can still reject rounded geometry.
 
+    On a machine with rotary axes (``Machine.kinematics``) the program may be in any
+    frame of the part, and every move is timed with its rotary joints: at the
+    declared rate and acceleration of each, a turn with the tip still included. The
+    joints start where ``Machine.rotary_setup`` indexes them (``rotary_deg``), or at
+    the first solution for the program's own tool axis.
+
     Only feed words change. This is an offline complete-program lookahead, with
     at most one million events. It does not buffer the live simulation stream.
     Retain the returned program as the source for posting/replay, and the report's
@@ -134,11 +160,11 @@ def schedule(program, machine, *, adjust_feeds=True, cancel=None):
         raise TypeError('schedule requires a typed Program')
     if not isinstance(machine.motion_policy, MotionPolicy):
         raise ValueError('configure Machine.motion_policy before scheduling')
-    if program.frame != machine.frame:
+    if getattr(machine, 'kinematics', None) is None and program.frame != machine.frame:
         raise ValueError('program and machine work frame differ')
     if len(program.events) > 1_000_000:
         raise ValueError('motion scheduling exceeds one million events')
-    settings = _settings(machine, adjust_feeds)
+    settings = _settings(machine, adjust_feeds, program.frame)
     if cancel is not None and cancel.is_cancelled():
         raise ValueError('motion scheduling cancelled; no result committed')
     report = json.loads(
