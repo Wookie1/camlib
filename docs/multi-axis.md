@@ -1322,11 +1322,7 @@ Both kinds of wall are delivered:
   solid an on-centre cutter makes, which the operation builds as its
   target: the wrapped region swept along the tool direction, not along
   radii. This is what engraving, shallow pockets and keyways want.
-  Where that solid has no closed form (leads and tabs, a carve of changing
-  depth, walls finished off centre, work that laps itself) it is a mesh
-  proven against the cutter at every place it goes (`src/wrap/envelope.rs`:
-  each facet is outside the cutter less the tolerance at every place, and
-  within the tolerance of it at one).
+  How that solid is made, and why its stated error is a bound, is 7.7.
 - **Radial walls** (`walls="radial"`). The wall is a ruled surface whose
   rulings are radii. A cylindrical cutter whose axis is parallel to the
   ruling and `R` off it along the wall's normal has its flank on the
@@ -1395,7 +1391,76 @@ the material check reports it as remaining, which is the truth.
 |---|---|
 | Cutter radius `R ≥ r` at the planning radius | (7.1) has no on-centre footprint: the cutter is wider than the cylinder there; geometrically impossible on centre |
 | A tool axis not square to the rotary axis | not reachable with one rotary joint (2.3) |
+| A target that cannot be proven at the error asked for within its budget of cells | 7.7: a fin or a sharp notch thinner than the error can hold apart; the message gives the place, or asks for a larger error |
 | `walls="parallel"` where (7.3) exceeds the tolerance against a target that has radial walls | an on-centre cutter cannot make that wall; the message gives (7.3) and names `walls="radial"` |
+
+### 7.7 The target and its error
+
+What the stock is compared with (`wrap::target`) is a closed triangle mesh
+of what the cutter leaves of the bar, with one number: `ε`, the error asked
+for. The number is a bound, for every kind of wrapped work and every part of
+the solid, floors included:
+
+> **Proven, for each target made.** Every point farther than `ε` from the
+> mesh is inside it if the work leaves it, and outside if the work takes it.
+> (A piece the work cuts loose all round falls off; nothing is claimed of
+> it.)
+
+The mesh is made by dual contouring and then judged without regard to how it
+was made (`src/wrap/envelope.rs`). Let `K` run over the cutters at every
+place of their centres, and `t` be a tolerance. Two facts are shown of every
+facet, whole:
+
+1. it touches no *core* of a `K`: a solid inside `K` with every point of `K`
+   within `t` of it; and it is at most `t` outside the bar;
+2. with every corner of the mesh moved once by at most `t`, the moved facet
+   lies wholly inside cutters or outside the bar.
+
+*A taken point `x` farther than `t` from the mesh.* `x` is in a `K`, so a
+point of its core is within `t`, reached without crossing the mesh. From
+there the way out along the cutter's axis stays in the core, crosses no facet
+by (1), and ends outside the bar by more than `t`, where there is no mesh. So
+the mesh does not go round `x`.
+
+*A left point `x` farther than `t` from the mesh.* Let every corner glide to
+its moved place: no point of the mesh moves more than `t`, so none passes
+`x`, and the moved mesh goes round `x` as often as the mesh does. The moved
+mesh has no point in what is left, by (2); what is left hangs together with
+the bar's middle; so along a path in it from `x` to the middle the number
+stays the same. At the middle it is 1, found from the solid angles of the
+facets (a whole number, so rounding cannot hide in it).
+
+Neither fact is sampled. The distance to a convex cutter is convex: the three
+corners of a facet inside one `K` put all of it there (2), and a plane with
+the facet on one side and the core on the other keeps them apart (1), one
+plane for a whole piece of a straight move, since in the cutter's own frame
+the corners run straight lines. Where neither is found the facet is halved,
+for the proof only; where the facet is wrong its cubes are divided and made
+again, until all are proven or the budget of cells is spent.
+
+A facet's corners, and any other places one cares to look at, may be exactly
+right with the solid somewhere else between them: across two V grooves whose
+bottoms are 0.02 rad apart at radius 19, a facet with its three corners and
+its middle on the grooves' sides passes 0.1301 mm under the ridge between
+(worked out in the tests). It fails (2): moved, it runs through the ridge.
+
+`ε` also holds what the places themselves are off by. Along a piece of a move
+that turns by `Δ` a point at radius `r` leaves its straight line in the
+cutter's frame by at most `r Δ²/8`; the pieces are cut until that is `ε/32`,
+which counts on both sides, so `t = ε (1 − 3/32)`. Lines the centres run are
+chords within `ε/32` at the bar's skin, and (2) asks that much more depth.
+The area a pocket's centres fill is not treated so: where two of its sides
+all but meet, a small error of the drawing moves the area's tip by any
+multiple of it. It is made twice, with the cutter's radius less and plus what
+the construction states it is off by; the true area lies between, and (1) is
+shown for the larger, (2) for the smaller.
+
+The places come from the drawing for a pocket and for a trace on its lines,
+and from the work's own plan where the work chooses them (leads, tabs, the
+carve of a V, paths beside a line, the pass round radial walls). Such a plan
+is first held to the drawing at places a quarter of a millimetre apart. That
+is an audit of the plan, and no part of `ε`: the target is then exactly, to
+`ε`, what that plan leaves.
 
 ---
 

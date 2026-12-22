@@ -112,18 +112,41 @@ fn plan(
     Ok((out, serde_json::to_value(plan.report()).unwrap()))
 }
 /// (along, angle from +Z toward +Y, distance from the axis) of the tip over
-/// the cutting moves, at both ends and the middle of each piece.
-fn tips(moves: &[Motion]) -> Vec<[f64; 3]> {
+/// the cutting moves, at both ends and the middle of each piece, every piece
+/// held to what it is written as (the head of `src/rotary.rs`): its ends are
+/// places on centre, and between them the tool turns evenly while its tip runs
+/// straight, never farther from the place the joints are at than the chord's
+/// share of the tolerance, a quarter.
+///
+/// So where the distance changes while the tool turns the middle is not on
+/// centre. With the ends r0 and r1 out and h either side of the middle's
+/// radius, half the way between the tips is (r1 - r0) / 2 sin h beside that
+/// radius and (r0 + r1) / 2 cos h along it. Down past a corner of the square
+/// from 13.803368 at 62 degrees to 13.514724 at 63.5 that is 0.0019 beside.
+fn tips(moves: &[Motion], tolerance_mm: f64) -> Vec<[f64; 3]> {
     let mut out = vec![];
     for m in moves.iter().filter(|m| m.kind == MoveKind::Cut) {
         let pose = PoseMove::of(m, &WorkFrame::identity(), 1e-3, None).unwrap();
-        for s in [0., 0.5, 1.] {
-            let p = pose.pose(s).unwrap();
-            let r = p.tip[1].hypot(p.tip[2]);
-            // On centre, throughout.
-            assert!((p.axis[1] * r - p.tip[1]).abs() < 1e-3, "{:?}", p.tip);
-            assert!((p.axis[2] * r - p.tip[2]).abs() < 1e-3, "{:?}", p.tip);
-            out.push([p.tip[0], p.tip[1].atan2(p.tip[2]), r]);
+        let at = [0., 0.5, 1.].map(|s| pose.pose(s).unwrap());
+        // Along the tool's own radius, and beside it the way angles grow.
+        let [from, middle, to] = at.map(|p| {
+            let ([_, y, z], [_, sin, cos]) = (p.tip, p.axis);
+            [y * sin + z * cos, y * cos - z * sin]
+        });
+        for end in [from, to] {
+            assert!(end[0] > 0. && end[1].abs() < 1e-9, "move {}: {end:?}", m.id);
+        }
+        let ([_, sin0, cos0], [_, sin1, cos1]) = (at[0].axis, at[2].axis);
+        let h = (sin1 * cos0 - cos1 * sin0).atan2(cos1 * cos0 + sin1 * sin0) / 2.;
+        let mean = (from[0] + to[0]) / 2.;
+        let worked = [mean * h.cos(), (to[0] - from[0]) / 2. * h.sin()];
+        for (is, by_hand) in middle.iter().zip(worked) {
+            assert!((is - by_hand).abs() < 1e-9, "move {}: {middle:?} {worked:?}", m.id);
+        }
+        let off = (middle[0] - mean).hypot(middle[1]);
+        assert!(off <= tolerance_mm / 4. + 1e-9, "move {}: {off}", m.id);
+        for p in at {
+            out.push([p.tip[0], p.tip[1].atan2(p.tip[2]), p.tip[1].hypot(p.tip[2])]);
         }
     }
     out
@@ -160,7 +183,7 @@ fn a_cam_is_finished_to_its_closed_form() {
             }),
         );
         let (moves, report) = plan(op, &tool(CutterShape::Ball, 6.), None).unwrap();
-        let cut = tips(&moves);
+        let cut = tips(&moves, 0.01);
         for [x, t, r] in &cut {
             let truth = tip(*t);
             // Never into the cam, and off it by the tolerance and the mesh's
@@ -287,7 +310,7 @@ fn a_square_bar_is_roughed_in_levels_and_finished() {
     };
     for rows in ["rings", "along"] {
         let (moves, report) = plan(rough(json!({ "rows": rows })), &flat, None).unwrap();
-        let cut = tips(&moves);
+        let cut = tips(&moves, 0.02);
         // Never nearer the square than the allowance.
         for [_, t, r] in &cut {
             let least = over_square(*t, 4., 0.3);
@@ -345,7 +368,7 @@ fn a_square_bar_is_roughed_in_levels_and_finished() {
         }),
     );
     let (moves, _) = plan(finish, &flat, None).unwrap();
-    for [_, t, r] in tips(&moves) {
+    for [_, t, r] in tips(&moves, 0.01) {
         assert!(r >= over_square(t, 4., 0.) - 1e-3, "{t}: {r}");
         let most = [-0.01, 0., 0.01]
             .map(|d| over_square(t + d, 4., 0.))
@@ -385,7 +408,7 @@ fn roughing_cuts_the_stock_that_is_left() {
     let (left, report) = plan(op.clone(), &flat, Some(&stock)).unwrap();
     assert_eq!(report["stock_read"], json!(true));
     let over_a_face = |moves: &[Motion]| {
-        tips(moves)
+        tips(moves, 0.01)
             .into_iter()
             .filter(|c| (4. * c[1]).cos() > 0.95)
             .map(|c| c[2])

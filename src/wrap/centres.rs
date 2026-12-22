@@ -5,19 +5,32 @@
 //! What comes from a plan is held to the drawing before it is used: no
 //! centre may cut into what the drawing keeps, and every place of its edge
 //! that the cutter can reach must be reached. So a plan that strays is
-//! refused here and never becomes its own target.
+//! refused here and never becomes its own target. (The edge is looked at
+//! every quarter of a millimetre: an audit of the plan. What the solid is off
+//! its cutters by is `envelope`'s, and proven.)
+//!
+//! Places are straight in the plane, so arcs are taken as chords. For a line
+//! the centres run, that moves the cutter by no more than the chord's error,
+//! which has its share of the solid's. For the area a pocket's centres fill
+//! it is not so simple: how far an outline moves when the drawing does is
+//! without bound where two of its sides all but meet. So the area is made
+//! twice, a little too large and a little too small, with the true one
+//! between them whatever the arcs do, and the solid is proven against both:
+//! nothing in it that the larger takes, nothing missing that the smaller
+//! leaves.
 use super::{
-    Walls, WrapOperation, WrapPlan, WrapWork, envelope, radial, refuse, scaled_region, target,
+    Walls, WrapOperation, WrapPlan, WrapWork, chords, envelope, radial, refuse, scaled_region,
 };
 use crate::{
     Point,
     contour::Boundaries,
     operation::OperationPlan,
-    planar::{ConstructionOptions, PlanarRegion, PreparedRegion},
-    pocket::Stroke,
+    planar::{ConstructionOptions, PlanarRegion},
+    pocket::{PocketOperation, Stroke},
     rotary::Station,
     stock::{CancelSignal, Stock, StockSpec, SweepOptions},
     tool::{CutterShape, PreparedCutter, ToolAssembly},
+    trace::{TraceOperation, TraceSide},
 };
 
 /// A work's cutter and its places, and the bar's skin over the work.
@@ -26,66 +39,191 @@ pub(super) struct Places {
     pub skin: f64,
 }
 
-/// `chord`: how far arcs of the drawing and of the plan may be from the
-/// chords they are taken as.
+/// Where the work's cutter goes on a bar between `x_mm`.
 pub(super) fn places(
     op: &WrapOperation,
     assembly: &ToolAssembly,
     x_mm: [f64; 2],
-    chord: f64,
+    shares: &envelope::Shares,
     cancel: &impl CancelSignal,
 ) -> Result<Places, String> {
     let tool = assembly.prepare()?;
     let cutter = tool.cutter();
     let skin = op.radius_mm + op.work.top(op.stock_radius_mm - op.radius_mm);
+    let (plane, _, _) = WrapPlan::plane(op, cutter)?;
+    // A centre that is off round the part takes what the cutter does at the
+    // skin along, farther than in the plane.
+    let chord = shares.chord * (plane / skin).min(1.);
     let mut run = envelope::Run {
         cutter: cutter.definition().clone(),
-        moves: vec![],
-        areas: vec![],
+        most: envelope::Reach::default(),
+        least: None,
     };
-    let on_centre_only = matches!(op.walls, Walls::Parallel { .. });
+    let parallel = matches!(op.walls, Walls::Parallel { .. });
+    // Whether the drawing alone said where.
+    let mut drawn = false;
     match (&*op.work, op.work.pocket()) {
-        (WrapWork::Trace(_), _) | (_, Some(_)) if on_centre_only => {
-            let (tip, centres, filled) = target::drawn_centres(op, cutter, x_mm, chord, cancel)?;
-            run.moves = on_centre(&centres, tip);
-            if filled {
-                run.areas.push((tip, centres));
-            }
-            return Ok(Places { run, skin });
+        (WrapWork::Trace(p), _) if parallel && p.side_offset.is_none() => {
+            run.most.moves = traced(op, p, plane, chord)?;
+            drawn = true;
         }
         (_, Some(p)) => {
-            // Up to the outline at the floor on centre, then the walls.
-            let tip = op.radius_mm + p.floor_z_mm + p.bottom_allowance_mm;
-            let radius = cutter.definition().diameter_mm / 2.;
-            let (plane, _, _) = WrapPlan::plane(op, cutter)?;
-            let (_, rings) = target::pocket_centres(op, p, radius, plane, chord)?;
-            let centres: Vec<[Point; 2]> = rings
-                .iter()
-                .flat_map(|ring| target::sides(ring))
-                .map(|ends| ends.map(|q| [q[0], q[1] / plane]))
-                .collect();
-            run.moves = on_centre(&centres, tip);
-            run.areas.push((tip, centres));
+            // Up to the outline, wherever the cutter fits; then any radial
+            // walls.
+            let [most, least] = pocketed(op, p, cutter, plane, chord)?;
+            run.most = most;
+            run.least = Some(least);
+            drawn = parallel;
         }
-        _ => run.moves = planned(op, assembly, chord, cancel)?,
+        _ => run.most.moves = planned(op, assembly, chord, cancel)?,
     }
     for pass in radial::passes(op, cutter, cancel)? {
         let mut from = pass.start;
-        run.moves.push([pass.lead, pass.start]);
+        let mut moves = vec![[pass.lead, pass.start]];
         for to in pass.round {
-            run.moves.push([from, to]);
+            moves.push([from, to]);
             from = to;
         }
+        if let Some(least) = &mut run.least {
+            least.moves.extend_from_slice(&moves);
+        }
+        run.most.moves.extend(moves);
     }
-    hold_to_drawing(op, cutter, &run, skin, x_mm, chord)?;
+    let radius = cutter.definition().diameter_mm / 2.;
+    let on_bar = |[a, b]: &[Station; 2]| {
+        a.x.min(b.x) - radius < x_mm[1] && a.x.max(b.x) + radius > x_mm[0]
+    };
+    if !run.most.moves.iter().any(on_bar) {
+        return refuse(&op.id, "the work lies off the bar".into());
+    }
+    if run.most.moves.iter().flatten().all(|s| s.r >= skin) {
+        return refuse(&op.id, "the work cuts nothing".into());
+    }
+    if !drawn {
+        hold_to_drawing(op, cutter, &run, skin, x_mm, shares)?;
+    }
     Ok(Places { run, skin })
 }
 
-fn on_centre(centres: &[[Point; 2]], tip: f64) -> Vec<[Station; 2]> {
-    centres
-        .iter()
-        .map(|ends| ends.map(|p| Station::on_centre(p[0], p[1], tip)))
-        .collect()
+/// The lines a trace's centres run: its paths.
+fn traced(
+    op: &WrapOperation,
+    p: &TraceOperation,
+    plane: f64,
+    chord: f64,
+) -> Result<Vec<[Station; 2]>, String> {
+    let tip = op.radius_mm + p.depth_z_mm;
+    let mut out = vec![];
+    for line in path_lines(op, p, plane, chord)? {
+        let place = |q: Point| Station::on_centre(q[0], q[1] / plane, tip);
+        out.extend(line.windows(2).map(|w| [place(w[0]), place(w[1])]));
+    }
+    Ok(out)
+}
+/// A trace's paths in the plane whose y is arc length at `plane`, arcs as
+/// chords.
+fn path_lines(
+    op: &WrapOperation,
+    p: &TraceOperation,
+    plane: f64,
+    chord: f64,
+) -> Result<Vec<Vec<Point>>, String> {
+    let scale = plane / op.radius_mm;
+    let mut out = vec![];
+    for (k, path) in p.paths.iter().enumerate() {
+        let (strokes, closed) = crate::trace::strokes(path, 16. * p.tolerance_mm)
+            .map_err(|e| format!("wrap {}: target: {e}", op.id))?;
+        let mut line: Vec<Point> = strokes.iter().take(1).map(|s| s.a).collect();
+        // Drawn out round the part, a chord is off by so much more.
+        let fine = chord / scale.max(1.);
+        line.extend(strokes.iter().flat_map(|s| chords(s, fine)));
+        if line.len() < 2 {
+            return refuse(&op.id, format!("path {k} has no length"));
+        }
+        if closed {
+            let last = line.len() - 1;
+            line[last] = line[0];
+        }
+        for q in &mut line {
+            q[1] *= scale;
+        }
+        out.push(line);
+    }
+    Ok(out)
+}
+/// Where a pocket's cutter may be centred, all of it and no less than all of
+/// it: its drawing in the plane the cutter is planned in, less the cutter's
+/// radius and what the making is off by, either way.
+///
+/// The outline that is offset is within some `a` of the drawing's (chords,
+/// and what the construction simplifies), and the area's outline that comes
+/// of it within some `b` of what it should be (the construction, and chords
+/// again). Taken as far as the radius less `a + b`, the area then holds every
+/// place whose cutter stays inside the drawing; as far as the radius and
+/// `a + b` more, only such places. The construction states `a + b` with its
+/// result, but for the last chords.
+fn pocketed(
+    op: &WrapOperation,
+    p: &PocketOperation,
+    cutter: &PreparedCutter,
+    plane: f64,
+    chord: f64,
+) -> Result<[envelope::Reach; 2], String> {
+    let named = |e: String| format!("wrap {}: target: {e}", op.id);
+    let fine = chord / 3.;
+    let tip = op.radius_mm + p.floor_z_mm + p.bottom_allowance_mm;
+    let gap = cutter.definition().diameter_mm / 2. + p.radial_allowance_mm;
+    let drawn = scaled_region(&p.region, plane / op.radius_mm, fine)
+        .prepare(ConstructionOptions {
+            // The finest a construction takes, at least.
+            tolerance_mm: (fine / 4.).max(1e-7),
+        })
+        .map_err(named)?;
+    let within = |way: f64| -> Result<envelope::Reach, String> {
+        let mut off = chord;
+        let inside = loop {
+            let made = drawn
+                .offset_prepared((gap + way * off).max(0.))
+                .map_err(named)?
+                .into_parts()
+                .1;
+            let stated = made.definition().boundary_error_mm - p.region.boundary_error_mm + fine;
+            if stated <= off {
+                break made;
+            }
+            // What it states is bounded, whatever the way: this ends.
+            off = stated + fine;
+        };
+        let mut centres: Vec<[Point; 2]> = vec![];
+        for c in &inside.definition().components {
+            for b in std::iter::once(&c.outer).chain(&c.holes) {
+                let ring: Vec<Point> = Stroke::from_boundary(b)
+                    .iter()
+                    .flat_map(|s| chords(s, fine))
+                    .map(|q| [q[0], q[1] / plane])
+                    .collect();
+                let next = ring.iter().cycle().skip(1);
+                centres.extend(ring.iter().zip(next).map(|(a, b)| [*a, *b]));
+            }
+        }
+        if centres.is_empty() {
+            // None in the lesser area alone: it has no width to speak of.
+            let why = if way < 0. {
+                "the cutter fits nowhere in the pocket"
+            } else {
+                "the pocket is hardly wider than the cutter, by less than a target with this error can tell; ask for a smaller error_mm, or cut it as a trace with the same cutter"
+            };
+            return refuse(&op.id, why.into());
+        }
+        Ok(envelope::Reach {
+            moves: centres
+                .iter()
+                .map(|ends| ends.map(|p| Station::on_centre(p[0], p[1], tip)))
+                .collect(),
+            areas: vec![(tip, centres)],
+        })
+    };
+    Ok([within(-1.)?, within(1.)?])
 }
 
 /// The box of a work's drawing in the unwrapped plane: least x and y, then
@@ -190,14 +328,19 @@ fn planned(
     Ok(out)
 }
 
+enum Drawing<'a> {
+    /// Some of a region's outlines.
+    Region(&'a PlanarRegion, Boundaries),
+    /// Paths the cutter runs beside.
+    Paths(&'a TraceOperation),
+}
 /// The edge a work leaves, and how its cutter meets it.
 struct Edge<'a> {
-    region: &'a PlanarRegion,
+    drawing: Drawing<'a>,
     /// The radius the plan's y is arc length at (7.2): in that plane what
     /// the cutter covers is its own disc.
     plane: f64,
-    boundaries: Boundaries,
-    /// The cutter is on the drawing's inside.
+    /// The cutter is to the left of the outlines: a region's inside.
     inside: bool,
     /// From the drawn outline to the edge, toward the cutter.
     off: f64,
@@ -224,15 +367,15 @@ fn edge<'a>(
     let share = WrapPlan::share(op);
     let top = op.radius_mm + op.work.top(op.stock_radius_mm - op.radius_mm);
     let floor = op.radius_mm + op.work.floor().unwrap_or(0.);
-    let path = op.tolerance_mm / 2. + chord;
+    // The path's own error, and that the places here are chords of it.
+    let path = op.tolerance_mm / 2. + 4. * chord;
     let open =
         |l: &Option<crate::limits::Limits>| l.as_ref().is_none_or(crate::limits::Limits::is_empty);
     // Drawn as arc length at the wrap radius, met at another.
     let scale = |r: f64, width: f64| (r / op.radius_mm - 1.).abs() * width;
-    let made = |region, boundaries, inside, off| Edge {
-        region,
+    let made = |drawing, inside, off| Edge {
+        drawing,
         plane,
-        boundaries,
         inside,
         off,
         radius: Some(radius),
@@ -242,17 +385,30 @@ fn edge<'a>(
         whole: true,
     };
     let mut out = match &*op.work {
-        WrapWork::Trace(_) => return Ok(None),
+        WrapWork::Trace(p) => {
+            let Some(side) = p.side_offset else {
+                return Ok(None);
+            };
+            let mut out = made(
+                Drawing::Paths(p),
+                side.side == TraceSide::Left,
+                side.radial_allowance_mm,
+            );
+            out.whole = open(&p.limits);
+            out
+        }
         WrapWork::Pocket(_) | WrapWork::AdaptivePocket(_) => {
             let Some(p) = op.work.pocket() else {
                 return Ok(None);
             };
-            let mut out = made(&p.region, Boundaries::All, true, p.radial_allowance_mm);
+            let drawing = Drawing::Region(&p.region, Boundaries::All);
+            let mut out = made(drawing, true, p.radial_allowance_mm);
             out.whole = open(&p.limits);
             out
         }
         WrapWork::Contour(p) => {
-            let mut out = made(&p.region, p.boundaries, false, p.radial_allowance_mm);
+            let drawing = Drawing::Region(&p.region, p.boundaries);
+            let mut out = made(drawing, false, p.radial_allowance_mm);
             out.short += p.boundary_tolerance_mm;
             out.whole = open(&p.limits) && p.tabs.is_none() && p.protect.is_none();
             out
@@ -264,7 +420,8 @@ fn edge<'a>(
             else {
                 return Ok(None);
             };
-            let mut out = made(&p.region, p.boundaries, false, -p.width_mm);
+            let drawing = Drawing::Region(&p.region, p.boundaries);
+            let mut out = made(drawing, false, -p.width_mm);
             let reach = tip_diameter_mm / 2. + p.tip_clearance_mm + p.width_mm;
             out.radius = Some(reach);
             out.at = vec![top];
@@ -274,7 +431,7 @@ fn edge<'a>(
             out
         }
         WrapWork::VCarve(p) => {
-            let mut out = made(&p.region, Boundaries::All, true, 0.);
+            let mut out = made(Drawing::Region(&p.region, Boundaries::All), true, 0.);
             out.radius = None;
             out.at = vec![top];
             // The carve runs straight from one of its samples to the next.
@@ -319,28 +476,54 @@ fn hold_to_drawing(
     run: &envelope::Run,
     skin: f64,
     x_mm: [f64; 2],
-    chord: f64,
+    shares: &envelope::Shares,
 ) -> Result<(), String> {
+    let chord = shares.chord;
     let Some(edge) = edge(op, cutter, chord)? else {
         return Ok(());
     };
     let named = |e: String| format!("wrap {}: target: {e}", op.id);
-    let cuts = envelope::Cuts::new(std::slice::from_ref(run), skin, x_mm, chord, chord / 4.)
-        .map_err(named)?;
-    let region: PreparedRegion = scaled_region(edge.region, edge.plane / op.radius_mm, chord)
-        .prepare(ConstructionOptions {
-            tolerance_mm: (chord / 4.).clamp(1e-7, 0.01),
-        })
-        .map_err(named)?;
+    let cuts = envelope::Cuts::new(std::slice::from_ref(run), skin, x_mm, shares).map_err(named)?;
+    // The outlines, and how far a place is from them on the cutter's side.
     let mut strokes: Vec<Stroke> = vec![];
-    for c in &region.definition().components {
-        if edge.boundaries != Boundaries::Holes {
-            strokes.extend(Stroke::from_boundary(&c.outer));
+    let region = match edge.drawing {
+        Drawing::Region(drawing, boundaries) => {
+            let region = scaled_region(drawing, edge.plane / op.radius_mm, chord)
+                .prepare(ConstructionOptions {
+                    tolerance_mm: (chord / 4.).clamp(1e-7, 0.01),
+                })
+                .map_err(named)?;
+            for c in &region.definition().components {
+                if boundaries != Boundaries::Holes {
+                    strokes.extend(Stroke::from_boundary(&c.outer));
+                }
+                if boundaries != Boundaries::Outer {
+                    strokes.extend(c.holes.iter().flat_map(Stroke::from_boundary));
+                }
+            }
+            Some(region)
         }
-        if edge.boundaries != Boundaries::Outer {
-            strokes.extend(c.holes.iter().flat_map(Stroke::from_boundary));
+        Drawing::Paths(p) => {
+            for line in path_lines(op, p, edge.plane, chord)? {
+                strokes.extend(line.windows(2).map(|w| Stroke::line(w[0], w[1])));
+            }
+            None
         }
-    }
+    };
+    let side = if edge.inside { 1. } else { -1. };
+    let clear = |c: Point| -> Result<f64, String> {
+        Ok(match &region {
+            Some(region) => region
+                .query(c)
+                .map_err(named)?
+                .signed_clearance_mm
+                .map_or(f64::NEG_INFINITY, |d| side * d),
+            None => strokes
+                .iter()
+                .map(|s| crate::profiles::stroke_nearest(s, c, 0.).0)
+                .fold(f64::INFINITY, f64::min),
+        })
+    };
     let long: f64 = strokes.iter().map(crate::profiles::stroke_length).sum();
     let step = (long / 2000.).max(0.25);
     for s in &strokes {
@@ -359,7 +542,6 @@ fn hold_to_drawing(
             if size == 0. {
                 continue;
             }
-            let side = if edge.inside { 1. } else { -1. };
             let out = [-side * ahead[1] / size, side * ahead[0] / size];
             let q = [p[0] + edge.off * out[0], p[1] + edge.off * out[1]];
             if q[0] <= x_mm[0] || q[0] >= x_mm[1] {
@@ -372,12 +554,7 @@ fn hold_to_drawing(
                 None => true,
                 Some(radius) => {
                     let gap = radius + edge.off;
-                    let c = [p[0] + gap * out[0], p[1] + gap * out[1]];
-                    region
-                        .query(c)
-                        .map_err(named)?
-                        .signed_clearance_mm
-                        .is_some_and(|d| side * d >= gap - chord)
+                    clear([p[0] + gap * out[0], p[1] + gap * out[1]])? >= gap - chord
                 }
             };
             for r in &edge.at {

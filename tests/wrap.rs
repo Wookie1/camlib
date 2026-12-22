@@ -751,20 +751,26 @@ fn a_keyway_target_is_the_solid_worked_by_hand() {
     let volume = closed_volume(&mesh);
     let bar = PI * 400. * 10.;
     let skin = TAU * 20. * 10. + 2. * PI * 400.;
-    // The mesh's flats are inside the round skin by less than its error.
+    // The mesh's flats lie about the round skin, within its error.
     assert!((bar - 175.485 - volume).abs() < skin * e / 4., "{volume}");
-    let mut on = [0usize; 3];
+    // Every corner of the mesh is on a face of that solid, to its error: the
+    // skin beside the key, the flat floor or a wall of the key, or an end of
+    // the bar where the key is not.
+    let mut on = [0usize; 4];
     for p in mesh.triangles.iter().flatten() {
         let r = p[1].hypot(p[2]);
-        if (r - 20.).abs() < 1e-6 {
-            // In the skin beside the key.
-            assert!(p[2] < 0. || p[1].abs() >= 3. - e, "{p:?}");
-            on[0] += 1;
-        } else if r > 1e-6 {
-            // On the flat floor, whose rims are the walls' feet.
-            assert!((p[2] - 17.).abs() < 2. * e && p[1].abs() <= 3. + e, "{p:?}");
-            on[1] += 1;
-            on[2] += usize::from((p[1].abs() - 3.).abs() < e);
+        let in_key = p[2] > 17. + e && p[1].abs() < 3. - e;
+        assert!(!in_key && r <= 20. + e, "{p:?}");
+        assert!((-e..=10. + e).contains(&p[0]), "{p:?}");
+        let faces = [
+            (r - 20.).abs() <= e,
+            (p[2] - 17.).abs() <= e && p[1].abs() <= 3. + e,
+            (p[1].abs() - 3.).abs() <= e && p[2] >= 17. - e,
+            p[0].min(10. - p[0]) <= e,
+        ];
+        assert!(faces.contains(&true), "{p:?}");
+        for (n, face) in on.iter_mut().zip(faces) {
+            *n += usize::from(face);
         }
     }
     assert!(on.iter().all(|n| *n > 10), "{on:?}");
@@ -783,13 +789,20 @@ fn a_groove_round_the_bar_and_a_pocket_have_their_targets() {
     let volume = closed_volume(&mesh);
     let bar = PI * 400. * 10.;
     assert!((bar - 2092.3 - volume).abs() < 30., "{volume}");
+    let mut on = [0usize; 2];
     for p in mesh.triangles.iter().flatten() {
         let r = p[1].hypot(p[2]);
-        if r > 1e-6 && r < 20. - 1e-6 {
-            assert!((r - 17.).abs() < 0.05, "{p:?}");
+        // Off the skin and the bar's ends: the floor, or a wall over it.
+        if r < 20. - 0.05 && p[0] > 0.05 && p[0] < 9.95 {
             assert!(p[0] >= 2. - 0.05 && p[0] <= 8. + 0.05, "{p:?}");
+            let floor = (r - 17.).abs() < 0.05;
+            let wall = (p[0] - 2.).abs().min((p[0] - 8.).abs()) < 0.05 && r > 17. - 0.05;
+            assert!(floor || wall, "{p:?}");
+            on[0] += usize::from(floor);
+            on[1] += usize::from(wall);
         }
     }
+    assert!(on.iter().all(|n| *n > 10), "{on:?}");
     // A pocket's walls along the bar are parallel to the cutter at them: at
     // the floor they are 0.42 mm wider than radii (7.3 at the flank's foot,
     // sqrt(17^2 + 3^2) = 17.263 from the axis: asin(3/17.263) - asin(3/20) =
@@ -1209,6 +1222,83 @@ fn radial_walls_have_the_drawing_swept_along_radii_as_their_target() {
     );
     let e = target(&refused, &mill, ends, 0.04, &|| false).unwrap_err();
     assert!(e.contains("lead_mm"), "{e}");
+}
+
+#[test]
+fn a_floor_between_its_facets_middles_is_within_the_stated_error_too() {
+    // Two passes along the bar with a sharp 90 degree point, their bottoms 19
+    // from the axis at 0.01 rad either side of the top. Between them a ridge
+    // stands, sin(0.01) 19 / tan(pi/4 - 0.01) = 0.1938350 over the bottoms:
+    // its top at 19.1928850. A floor made of facets with corners on the
+    // grooves' sides may be right at every corner and every middle and pass
+    // 0.13 under it (src/wrap/envelope.rs works that facet out); no error
+    // that is looked for at places it was not looked for at bounds it.
+    let line = |y: f64| json!({ "start_mm": [3., y], "segments": [{ "kind": "line", "end_mm": [9., y] }] });
+    let point = tool(
+        CutterShape::Chamfer {
+            included_angle_rad: PI / 2.,
+            tip_diameter_mm: 0.,
+        },
+        6.,
+    );
+    let op = wrap(trace(json!([line(-0.2), line(0.2)]), -1.), parallel());
+    let error = 0.02;
+    let mesh = target(&op, &point, [0., 12.], error, &|| false).unwrap();
+    assert_eq!(mesh.surface_error_mm, error);
+    closed_volume(&mesh);
+    for k in 0..=60 {
+        let x = 4. + 0.0667 * f64::from(k);
+        // A place 0.045 under the ridge's top is 0.045 sin(pi/4 - 0.01) =
+        // 0.0315 from the grooves, one over it 0.045 from the ridge; one
+        // 0.045 over a bottom is 0.045 sin(pi/4) = 0.0318 from its sides:
+        // more than the error, all of them.
+        assert!(inside(&mesh, [x, 0., 19.192_885 - 0.045]), "{x}");
+        assert!(!inside(&mesh, [x, 0., 19.192_885 + 0.045]), "{x}");
+        // The bottoms, at 19 along their own radii.
+        for turn in [-0.01, 0.01] {
+            assert!(inside(&mesh, on_bar(x, turn, 19. - 0.03)), "{x}");
+            assert!(!inside(&mesh, on_bar(x, turn, 19. + 0.045)), "{x}");
+        }
+    }
+}
+
+#[test]
+fn a_pocket_and_traces_leave_no_more_and_no_less_than_their_targets() {
+    // Everywhere about them, by brute force at every place the plan goes. The
+    // pocket has a round end, so that its area is known only between two.
+    let round = json!({
+        "version": 1, "units": "mm", "name": "slot", "boundary_error_mm": 0.,
+        // Half a turn from (12, -4) to (12, 4): a bulge of 1.
+        "components": [{ "outer": { "vertices":
+            [[4., -4., 0.], [12., -4., 1.], [12., 4., 0.], [4., 4., 0.]] }, "holes": [] }],
+    });
+    let mill = tool(CutterShape::Flat, 4.);
+    let ends = [0., 20.];
+    let op = wrap(pocket(round, -2.), parallel());
+    let mesh = target(&op, &mill, ends, 0.03, &|| false).unwrap();
+    let (moves, _) = plan(op, &mill).unwrap();
+    holds_what_is_left(&mesh, &moves, ends, 2., |p, q| depth_in(p, q, 2.));
+    let there = |x: f64, turn: f64, r: f64| inside(&mesh, on_bar(x, turn, r));
+    // The round end is 16 from the bar's end; the floor under it 18 out.
+    assert!(there(16.05, 0., 19.) && !there(15.95, 0., 19.));
+    assert!(there(8., 0., 17.95) && !there(8., 0., 18.05));
+    // Beside a path that turns back on itself, 0.5 off it.
+    let mut beside = trace(
+        json!([{ "start_mm": [4., -3.], "segments": [
+            { "kind": "line", "end_mm": [12., -3.] },
+            { "kind": "line", "end_mm": [8., 5.] },
+        ]}]),
+        -2.,
+    );
+    beside["side_offset"] = json!({ "side": "right", "radial_allowance_mm": 0.5 });
+    let op = wrap(beside, parallel());
+    let mesh = target(&op, &mill, ends, 0.03, &|| false).unwrap();
+    let (moves, _) = plan(op, &mill).unwrap();
+    holds_what_is_left(&mesh, &moves, ends, 2., |p, q| depth_in(p, q, 2.));
+    // Right of a line toward +x is the side of the lesser angle: the wall is
+    // at y -3.5, the kerf 4 wide.
+    let there = |x: f64, y: f64| inside(&mesh, on_bar(x, y / R, 19.9));
+    assert!(there(8., -3.4) && !there(8., -3.6) && !there(8., -7.4) && there(8., -7.6));
 }
 
 #[test]

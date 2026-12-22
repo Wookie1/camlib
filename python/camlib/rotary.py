@@ -159,11 +159,12 @@ class Wrap:
         ``after``: the ``Wrap`` works done to the bar before this one, round the same axis (the pocket whose edge this
         chamfers).
 
-        A pocket and a trace are built from the drawing and the cutter, not from the path. What a contour, a chamfer or
-        a V-carve leaves, and radial walls, depend on places the drawing does not give (leads, tabs, the carve's own
-        depths): those are taken from the plan, held to the drawing both ways, and the mesh is proven against every one
-        of them. So the stock may be checked against it (``DexelStockState.compare_solid``, in the part's
-        coordinates)."""
+        The stated error is ``error_mm``, and proven: every point farther than that from the mesh is on its right side,
+        at the floors as at the walls. (A piece the work cuts loose all round falls off and is no part of it.) Where the
+        cutter goes comes from the drawing for a pocket and for a trace on its lines. What a contour, a chamfer, a
+        V-carve, a trace beside its paths or a radial wall leaves depends on places the drawing does not give (leads,
+        tabs, the carve's own depths): those are taken from the plan, held to the drawing both ways. So the stock may be
+        checked against it (``DexelStockState.compare_solid``, in the part's coordinates)."""
         mesh = json.loads(
             native.wrap_target(
                 *self._with_tool(),

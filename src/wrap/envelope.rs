@@ -10,42 +10,61 @@
 //! data: Ju, Losasso, Schaefer and Warren, SIGGRAPH 2002). Such a mesh is
 //! closed, and keeps the edges of the solid sharp.
 //!
-//! How good it is does not follow from how it was made, so it is proven. For
-//! a tolerance `t`, each facet is shown
+//! How good it is does not follow from how it was made, so it is proven, and
+//! what is stated is what was proven. Claim: a point farther than `t` from
+//! every facet is inside the mesh when it is left and outside when it is
+//! taken. For that it is shown of each facet, whole:
 //!
-//! 1. to stay out of the *core* of every cutter at every place: the cutter
-//!    with every point of it within `t` of what is left (`Solid::core`);
-//! 2. to lie, all of it, within `g` of one place of a cutter or of the space
-//!    round the bar.
+//! 1. It does not touch the *core* of any cutter at any place: a solid inside
+//!    the cutter with every point of the cutter within `t` of it
+//!    (`Solid::core`); and it is not farther than `t` outside the bar.
+//! 2. Moved a little, it lies wholly in what is taken: inside a cutter, or
+//!    outside the bar. Each corner of the mesh is moved once, by at most `t`,
+//!    and its facets go with it.
 //!
-//! Then the solid is within `t` of the truth. From a place in the core of a
-//! cutter the way out along the cutter's axis stays in the core (it does not
-//! narrow toward the spindle) and ends outside the bar, so it would have to
-//! pass a facet, which (1) rules out: the solid holds no point of a core, and
-//! no point a cutter took is deeper in it than `t`. And a place farther than
-//! `g` from every cutter and from the outside is in the solid, for between
-//! it and the bar's own middle there is no facet by (2). `g` is `t` times the
-//! sine of half the sharpest angle two flanks of the cutter can leave between
-//! them, at most of half a right angle, so what is missing at a ridge or a
-//! rim is within `t` too. (Of a fin that two walls all but cut off, thinner
-//! than twice `g`, that much of its height may be missing.)
+//! And of the mesh, that it is closed, and by the angle its facets fill as
+//! seen from there that it goes once round the middle of the bar.
 //!
-//! Both are proven without samples: (1) by a plane between the facet and the
-//! core, one plane for the whole of a straight move, or by distance; (2)
-//! because the distance to a convex cutter is greatest at a corner of the
-//! facet. Where neither says enough the facet is halved for the proof; where
-//! the facet is wrong its cubes are divided and the mesh made again.
-use super::target::enclosed;
+//! *Taken points.* From a point of a core the way out along the cutter's axis
+//! stays in the core, which does not narrow toward the spindle, and ends
+//! outside the bar by more than `t`. By (1) it meets no facet, so the mesh
+//! does not go round that point. A point of a cutter that is farther than `t`
+//! from the mesh reaches a point of the core without meeting a facet: the
+//! mesh does not go round it either. (Nor one outside the bar: the mesh is
+//! nowhere more than `t` out, so straight out from there it is not met.)
+//!
+//! *Points left.* While the corners move, every point of the mesh moves by at
+//! most `t`, so the mesh never passes a point that is farther than `t` from
+//! it: the moved mesh goes round it as often as the mesh does. But by (2) the
+//! moved mesh has no point in what is left, and what is left is in one piece
+//! with the bar's middle: along a path in it nothing changes, and the mesh
+//! goes round the middle once. (A piece cut loose all round is not in one
+//! piece with it. It falls off, and nothing is claimed of it.)
+//!
+//! Nothing here is a sample. For (1) a plane is put between the facet and the
+//! core, one plane for the whole of a straight move, or they are farther
+//! apart than the facet is wide. For (2) the three corners are inside one
+//! cutter at one place, which is convex, or the facet's nearest place to the
+//! axis is outside the bar. Where neither says enough the facet is halved for
+//! the proof; where it is wrong its cubes are divided and the mesh made
+//! again.
+//!
+//! What the cutters' own places are off by is in it ([`Shares`]). Over a
+//! piece of a move a point is taken past the cutter on a straight line, up to
+//! `bow` from its way: that is added on both sides. Where the places are
+//! chords of the true ones, which moves a cutter by up to `chord`, (2) asks
+//! that much more depth. And where the true places are only known to be
+//! between two sets, (1) is shown for the larger and (2) for the smaller.
 use crate::{
     Point,
     motion::Vec3,
     rotary::{RoundAxis, Station},
     stock::CancelSignal,
-    tool::{Cutter, CutterShape, profile::Solid},
+    tool::{Cutter, profile::Solid},
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    f64::consts::{FRAC_1_SQRT_2, PI, TAU},
+    f64::consts::{PI, TAU},
 };
 
 /// Halvings of the first cube, which holds the whole bar.
@@ -79,22 +98,52 @@ fn mix(a: Vec3, b: Vec3, s: f64) -> Vec3 {
     std::array::from_fn(|i| a[i] + s * (b[i] - a[i]))
 }
 
-/// What a cutter does: it runs its centre along straight joint moves, and
-/// over the whole of areas at one distance from the axis.
-pub(super) struct Run {
-    pub cutter: Cutter,
+/// How a solid's error is spent.
+pub(super) struct Shares {
+    /// `t` of the module's description.
+    pub within: f64,
+    /// How far a point may leave its straight line past a cutter.
+    pub bow: f64,
+    /// How far chords for arcs may move a cutter.
+    pub chord: f64,
+}
+impl Shares {
+    /// Of an error: a point of a cutter is within `within` of its core, the
+    /// core's and the point's own places a bow off each, and the cutter's a
+    /// chord.
+    pub(super) fn of(error: f64) -> Self {
+        let (bow, chord) = (error / 32., error / 32.);
+        Self {
+            within: error - 2. * bow - chord,
+            bow,
+            chord,
+        }
+    }
+}
+
+/// Places a cutter's centre goes: along straight joint moves, and over the
+/// whole of areas at one distance from the axis, whose outlines are among the
+/// moves.
+#[derive(Clone, Default)]
+pub(super) struct Reach {
     pub moves: Vec<[Station; 2]>,
     /// The tip's distance from the axis, and the closed outlines of the area
     /// in (along the axis, angle), the cutter on centre.
     pub areas: Vec<(f64, Vec<[Point; 2]>)>,
+}
+/// What a cutter does.
+pub(super) struct Run {
+    pub cutter: Cutter,
+    /// Everywhere it goes, or more.
+    pub most: Reach,
+    /// Nowhere but where it goes; none where that is `most` itself.
+    pub least: Option<Reach>,
 }
 
 /// A cutter's profile, its flank carried on past the bar's skin.
 struct Blade {
     solid: Solid,
     core: Solid,
-    /// `g` of the module's description.
-    near: f64,
 }
 /// The cutter at one end of a piece. Coordinates here are along the axis,
 /// along the direction angles grow in at zero, and along the zero direction.
@@ -192,49 +241,59 @@ struct Nearest {
     normal: [f64; 2],
 }
 
+/// One set of the cutters' places.
+struct Places {
+    pieces: Vec<Piece>,
+    areas: Vec<Area>,
+    /// The pieces within the margin of each cell of (along, round).
+    cells: Vec<Vec<u32>>,
+}
 /// The bar and everything that is taken from it.
 pub(super) struct Cuts {
     blades: Vec<Blade>,
-    pieces: Vec<Piece>,
-    areas: Vec<Area>,
+    most: Places,
+    least: Option<Places>,
     skin: f64,
     ends: [f64; 2],
-    /// The least and the greatest `g`.
-    near: [f64; 2],
+    within: f64,
+    /// How deep in a cutter's place here a point is in it for certain.
+    sure: f64,
     /// Distances to the cutters are known up to this; beyond, that they are
     /// more.
     margin: f64,
     /// Nearer the axis than this no cutter is within the margin.
     core: f64,
     low: f64,
-    /// The pieces within the margin of each cell of (along, round).
+    /// The cells: the first column's start, their width, and their number
+    /// along and round.
     start: f64,
     width: f64,
     columns: usize,
     turns: usize,
-    cells: Vec<Vec<u32>>,
 }
 impl Cuts {
-    /// `within`: the tolerance `t` of the proof. `bow`: how far a point may
-    /// leave its straight line past a cutter over a piece.
     pub(super) fn new(
         runs: &[Run],
         skin: f64,
         ends: [f64; 2],
-        within: f64,
-        bow: f64,
+        shares: &Shares,
     ) -> Result<Self, String> {
-        let tips = |run: &Run| -> f64 {
-            run.moves
-                .iter()
-                .flatten()
-                .map(|s| s.r)
-                .chain(run.areas.iter().map(|a| a.0))
-                .fold(f64::INFINITY, f64::min)
-        };
-        let low = runs.iter().map(tips).fold(f64::INFINITY, f64::min);
-        if !low.is_finite() || low <= 0. {
-            return Err("the work has no place of a cutter outside the rotary axis".into());
+        let within = shares.within;
+        let low = runs
+            .iter()
+            .flat_map(|run| std::iter::once(&run.most).chain(&run.least))
+            .flat_map(|reach| {
+                let moves = reach.moves.iter().flatten().map(|s| s.r);
+                moves.chain(reach.areas.iter().map(|a| a.0))
+            })
+            .fold(f64::INFINITY, f64::min);
+        if !low.is_finite() || low <= 4. * within {
+            return Err(format!(
+                "the work comes to {low:.4} mm from the rotary axis, nearer than a target with this error can tell from it; ask for a smaller error_mm"
+            ));
+        }
+        if ends[1] - ends[0] <= 8. * within {
+            return Err("the bar's two ends are nearer than its target can tell apart".into());
         }
         let mut blades = vec![];
         for run in runs {
@@ -254,110 +313,99 @@ impl Cuts {
                     cutter.id
                 )
             })?;
-            let half = match cutter.shape {
-                CutterShape::Chamfer {
-                    included_angle_rad: angle,
-                    ..
-                }
-                | CutterShape::Drill {
-                    point_angle_rad: angle,
-                } => metallic::sin(angle / 2.),
-                _ => 1.,
-            };
-            blades.push(Blade {
-                solid,
-                core,
-                near: within * half.min(FRAC_1_SQRT_2),
-            });
+            blades.push(Blade { solid, core });
         }
-        let mut pieces = vec![];
-        for (blade, run) in runs.iter().enumerate() {
-            for [a, b] in &run.moves {
+        // Cells about as wide as the cutter, not more than a few million.
+        let margin = (low / 2.).min(1.);
+        let widest = blades.iter().map(|b| b.solid.rim()).fold(0., f64::max);
+        let start = ends[0] - margin;
+        let along = ends[1] - ends[0] + 2. * margin;
+        let width = widest.max(0.25).max(along / 2000.).max(TAU * skin / 2000.);
+        let mut cuts = Self {
+            blades,
+            most: Places {
+                pieces: vec![],
+                areas: vec![],
+                cells: vec![],
+            },
+            least: None,
+            skin,
+            ends,
+            within,
+            sure: shares.bow + shares.chord,
+            margin,
+            core: low - margin,
+            low,
+            start,
+            width,
+            columns: (along / width).ceil().max(1.) as usize,
+            turns: (TAU * low / width).floor().clamp(4., 2000.) as usize,
+        };
+        cuts.most = cuts.places(runs.iter().map(|run| &run.most), shares.bow)?;
+        if runs.iter().any(|run| run.least.is_some()) {
+            let least = runs
+                .iter()
+                .map(|run| run.least.as_ref().unwrap_or(&run.most));
+            cuts.least = Some(cuts.places(least, shares.bow)?);
+        }
+        Ok(cuts)
+    }
+    /// The places of each blade in turn, cut into pieces, every piece in the
+    /// cells of the points it may be within the margin of. A point at `r`, at
+    /// least `core` from the axis, is within the margin only if it is so near
+    /// the cutter's axis both along and round, on the cutter's own side of
+    /// the bar.
+    fn places<'a>(
+        &self,
+        reaches: impl Iterator<Item = &'a Reach>,
+        bow: f64,
+    ) -> Result<Places, String> {
+        let mut out = Places {
+            pieces: vec![],
+            areas: vec![],
+            cells: vec![vec![]; self.columns * self.turns],
+        };
+        for (blade, reach) in reaches.enumerate() {
+            for [a, b] in &reach.moves {
                 let turn = (b.turn - a.turn).abs();
-                let shift = (b.r - a.r).abs() + (b.side - a.side).abs();
-                let reach = skin + a.side.abs().max(b.side.abs());
-                // The rule of a piece in `rotary::Writer`.
-                let count = ((reach * turn * turn + 2. * shift * turn) / (8. * bow))
-                    .sqrt()
-                    .ceil()
-                    .max(1.);
-                if !count.is_finite() || pieces.len() as f64 + count > MOST_PIECES as f64 {
+                // As the cutter sees it a point at most the skin's radius out
+                // turns, and the cutter's own shifts are straight.
+                let count = (self.skin * turn * turn / (8. * bow)).sqrt().ceil().max(1.);
+                if !count.is_finite() || out.pieces.len() as f64 + count > MOST_PIECES as f64 {
                     return Err("the work goes too far round for a target this fine; ask for a larger error_mm".into());
                 }
                 let mut from = Place::new(a);
                 for k in 1..=count as usize {
                     let to = Place::new(&a.toward(b, k as f64 / count));
-                    pieces.push(Piece {
+                    out.pieces.push(Piece {
                         blade,
                         at: [from, to],
                     });
                     from = to;
                 }
             }
-        }
-        let areas = runs
-            .iter()
-            .enumerate()
-            .flat_map(|(blade, run)| run.areas.iter().map(move |a| (blade, a)))
-            .map(|(blade, (tip, edges))| Area {
+            out.areas.extend(reach.areas.iter().map(|(tip, edges)| Area {
                 blade,
                 tip: *tip,
                 edges: edges.clone(),
-                about: edges
-                    .iter()
-                    .flatten()
-                    .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], p| {
-                        [a.min(p[1]), b.max(p[1])]
-                    }),
-            })
-            .collect();
-        let margin = (low / 2.).min(1.);
-        let widest = blades.iter().map(|b| b.solid.rim()).fold(0., f64::max);
-        let near = blades.iter().fold([f64::INFINITY, 0f64], |[a, b], blade| {
-            [a.min(blade.near), b.max(blade.near)]
-        });
-        // Cells about as wide as the cutter, not more than a few million.
-        let start = ends[0] - margin;
-        let span = ends[1] - ends[0] + 2. * margin;
-        let width = widest.max(0.25).max(span / 2000.).max(TAU * skin / 2000.);
-        let columns = (span / width).ceil().max(1.) as usize;
-        let turns = (TAU * low / width).floor().clamp(4., 2000.) as usize;
-        let mut cuts = Self {
-            blades,
-            pieces,
-            areas,
-            skin,
-            ends,
-            near,
-            margin,
-            core: low - margin,
-            low,
-            start,
-            width,
-            columns,
-            turns,
-            cells: vec![vec![]; columns * turns],
-        };
-        cuts.sort();
-        Ok(cuts)
-    }
-    /// Enters every piece in the cells of the points it may be within the
-    /// margin of. A point at `r`, at least `core` from the axis, is within
-    /// the margin only if it is so near the cutter's axis both along and
-    /// round, on the cutter's own side of the bar.
-    fn sort(&mut self) {
-        for (i, piece) in self.pieces.iter().enumerate() {
+                about: edges.iter().flatten().fold(
+                    [f64::INFINITY, f64::NEG_INFINITY],
+                    |[a, b], p| [a.min(p[1]), b.max(p[1])],
+                ),
+            }));
+        }
+        for (i, piece) in out.pieces.iter().enumerate() {
             let [a, b] = &piece.at;
-            let reach = self.blades[piece.blade].solid.rim() + self.margin;
-            let round = (reach + a.side.abs().max(b.side.abs())) / self.core;
+            let wide = self.blades[piece.blade].solid.rim() + self.margin;
+            let round = (wide + a.side.abs().max(b.side.abs())) / self.core;
             let round = if round < 1. {
                 metallic::asin(round)
             } else {
                 PI
             };
             let column = |x: f64| ((x - self.start) / self.width).floor();
-            let first = column(a.x.min(b.x) - reach).max(0.);
-            let last = column(a.x.max(b.x) + reach).min(self.columns as f64 - 1.);
+            let first = column(a.x.min(b.x) - wide).max(0.);
+            let last = column(a.x.max(b.x) + wide).min(self.columns as f64 - 1.);
             if last < first {
                 continue;
             }
@@ -368,21 +416,30 @@ impl Cuts {
             for c in first as usize..=last as usize {
                 for t in low..=high {
                     let t = t.rem_euclid(self.turns as i64) as usize;
-                    self.cells[c * self.turns + t].push(i as u32);
+                    out.cells[c * self.turns + t].push(i as u32);
                 }
             }
         }
+        Ok(out)
     }
     fn turn_cell(&self, turn: f64) -> i64 {
         (turn / TAU * self.turns as f64).floor() as i64
     }
-    fn within_margin(&self, x: f64, turn: f64) -> &[u32] {
+    /// The pieces that may be within the margin of a place.
+    fn about<'a>(
+        &self,
+        places: &'a Places,
+        x: f64,
+        turn: f64,
+    ) -> impl Iterator<Item = &'a Piece> + use<'a> {
         let column = ((x - self.start) / self.width).floor();
-        if !(column >= 0. && column < self.columns as f64) {
-            return &[];
-        }
-        let turn = self.turn_cell(turn).rem_euclid(self.turns as i64) as usize;
-        &self.cells[column as usize * self.turns + turn]
+        let cell: &[u32] = if column >= 0. && column < self.columns as f64 {
+            let turn = self.turn_cell(turn).rem_euclid(self.turns as i64) as usize;
+            &places.cells[column as usize * self.turns + turn]
+        } else {
+            &[]
+        };
+        cell.iter().map(move |i| &places.pieces[*i as usize])
     }
 
     /// How far a point is from a cutter that runs a piece, unless that is
@@ -447,18 +504,21 @@ impl Cuts {
     }
 
     /// The signed distance from everything the cutters take (at most the
-    /// margin is told), and the way it is measured where that is less.
-    fn taken(&self, p: Vec3) -> (f64, Option<Vec3>) {
+    /// margin is told), and the way it is measured where that is less. With
+    /// `cores` from the cutters' cores instead.
+    fn taken(&self, p: Vec3, cores: bool) -> (f64, Option<Vec3>) {
         let r = metallic::hypot(p[1], p[2]);
         if r < self.core {
             return (self.low - r, None);
         }
+        let of = |blade: usize| {
+            let blade = &self.blades[blade];
+            if cores { &blade.core } else { &blade.solid }
+        };
         let turn = metallic::atan2(p[1], p[2]);
         let mut best = (self.margin, None);
-        for i in self.within_margin(p[0], turn) {
-            let piece = &self.pieces[*i as usize];
-            let solid = &self.blades[piece.blade].solid;
-            let Some(found) = self.nearest(piece, solid, p, best.0) else {
+        for piece in self.about(&self.most, p[0], turn) {
+            let Some(found) = self.nearest(piece, of(piece.blade), p, best.0) else {
                 continue;
             };
             let [a, b] = &piece.at;
@@ -475,10 +535,10 @@ impl Cuts {
                 Some([x, y * cos + up * sin, up * cos - y * sin]),
             );
         }
-        for area in &self.areas {
+        for area in &self.most.areas {
             // Of all centres of an area the one the point is over takes it
             // deepest.
-            let (depth, normal) = self.blades[area.blade].solid.separation([0., r - area.tip]);
+            let (depth, normal) = of(area.blade).separation([0., r - area.tip]);
             if depth < best.0 && area.holds(p[0], turn) {
                 let up = normal[1] / r;
                 best = (depth, Some([0., up * p[1], up * p[2]]));
@@ -490,7 +550,7 @@ impl Cuts {
     /// station; negative where they take it.
     pub(super) fn left_at(&self, x: f64, turn: f64, r: f64) -> f64 {
         let (sin, cos) = metallic::sincos(turn);
-        self.taken([x, r * sin, r * cos]).0
+        self.taken([x, r * sin, r * cos], false).0
     }
     /// The distance from the bar, by its nearest face, and that face's
     /// normal: exact inside, and never more than the distance outside.
@@ -511,7 +571,7 @@ impl Cuts {
     }
     /// Less than zero in what is left, with the way out of it.
     fn field(&self, p: Vec3) -> (f64, Vec3) {
-        let (bar, (taken, away)) = (self.bar(p), self.taken(p));
+        let (bar, (taken, away)) = (self.bar(p), self.taken(p, false));
         if -taken > bar.0 {
             // Without a direction it is far from every cut.
             (-taken, away.map_or(bar.1, |n| n.map(|v| -v)))
@@ -519,44 +579,65 @@ impl Cuts {
             bar
         }
     }
+    /// The way from a place on the surface, or near it, to where what is
+    /// taken is deepest: out of the bar, or to the nearest core.
+    fn way(&self, p: Vec3) -> Vec3 {
+        let bar = self.bar(p);
+        if bar.0 >= -self.taken(p, false).0 {
+            return bar.1;
+        }
+        let core = self.taken(p, true).1;
+        core.map_or([0.; 3], |n| n.map(|v| -v))
+    }
+    /// A corner of the mesh moved into what is taken, by at most the
+    /// tolerance. `ways`: the ways of the surfaces that meet there. Any place
+    /// so near will do for the proof; this one goes as deep as it can.
+    fn moved(&self, corner: Vec3, ways: &[Vec3]) -> Vec3 {
+        let mut ways = ways.to_vec();
+        let (mut best, mut deepest) = (corner, f64::NEG_INFINITY);
+        for _ in 0..6 {
+            let way = between(&ways);
+            let at: Vec3 = std::array::from_fn(|i| corner[i] + self.within * (1. - 1e-9) * way[i]);
+            let depth = self.field(at).0;
+            if depth > deepest {
+                (best, deepest) = (at, depth);
+            }
+            // A square corner lets it in by 0.71 of the way.
+            if depth >= 0.6 * self.within {
+                break;
+            }
+            // Something near the corner stands there: away from that too.
+            ways.push(self.way(at));
+        }
+        best
+    }
 
-    /// Whether a facet of the mesh is proven (the module's description).
-    fn proves(&self, facet: &[Vec3; 3]) -> bool {
+    /// Whether a facet of the mesh and the same facet moved are proven (the
+    /// module's description).
+    fn proves(&self, facet: &[Vec3; 3], moved: &[Vec3; 3]) -> bool {
         let n = cross(sub(facet[1], facet[0]), sub(facet[2], facet[0]));
         let size = length(n);
-        if size == 0. {
-            return true;
-        }
-        // Out of the bar by no more than what may be missing of it: the
-        // distance is convex.
-        facet.iter().all(|p| self.bar(*p).0 <= self.near[0])
-            && self.proves_part(facet, n.map(|v| v / size), PROOF_DEPTH)
-    }
-    fn proves_part(&self, facet: &[Vec3; 3], n: Vec3, depth: u32) -> bool {
-        let middle: Vec3 = std::array::from_fn(|i| (facet[0][i] + facet[1][i] + facet[2][i]) / 3.);
-        let size = facet
-            .iter()
-            .map(|p| length(sub(*p, middle)))
-            .fold(0., f64::max);
-        let Some(clear) = self.clear_of_cores(facet, n, middle, size) else {
-            return false;
+        // Only the way of a plane to try: a facet of no area takes any.
+        let n = if size > 0. {
+            n.map(|v| v / size)
+        } else {
+            [0., 0., 1.]
         };
-        if clear && self.beside_a_cut(facet, middle) {
-            return true;
+        // The distance from the bar is convex: greatest at a corner.
+        facet.iter().all(|p| self.bar(*p).0 <= self.within)
+            && self.clear(facet, n, PROOF_DEPTH)
+            && self.covered(moved, PROOF_DEPTH)
+    }
+    /// Whether no core touches any of a facet.
+    fn clear(&self, facet: &[Vec3; 3], n: Vec3, depth: u32) -> bool {
+        let (middle, size) = middle(facet);
+        match self.clear_of_cores(facet, n, middle, size) {
+            Some(true) => true,
+            Some(false) if depth > 0 && size > self.within / 64. => {
+                halves(facet).iter().all(|f| self.clear(f, n, depth - 1))
+            }
+            _ => false,
         }
-        // No proof, or its middle is simply off the surface.
-        if depth == 0
-            || size < self.near[0] / 8.
-            || self.taken(middle).0.min(-self.bar(middle).0) > self.near[1]
-        {
-            return false;
-        }
-        let long = |k: usize| length(sub(facet[(k + 1) % 3], facet[k]));
-        let k = (1..3).fold(0, |a, b| if long(b) > long(a) { b } else { a });
-        let (a, b, c) = (facet[k], facet[(k + 1) % 3], facet[(k + 2) % 3]);
-        let half = mix(a, b, 0.5);
-        self.proves_part(&[a, half, c], n, depth - 1)
-            && self.proves_part(&[half, b, c], n, depth - 1)
     }
     /// Whether no core comes to the facet: None where one holds its middle,
     /// false where it is not shown. `size`: the facet is within it of its
@@ -575,7 +656,7 @@ impl Cuts {
         }
         let (x, r) = (middle[0], metallic::hypot(middle[1], middle[2]));
         let turn = metallic::atan2(middle[1], middle[2]);
-        for area in &self.areas {
+        for area in &self.most.areas {
             // Over the area a cutter takes what is above its tip; a place
             // beside it is taken deepest from the area's own outline, which
             // the pieces run.
@@ -596,8 +677,7 @@ impl Cuts {
             }
         }
         let mut clear = true;
-        for i in self.within_margin(x, turn) {
-            let piece = &self.pieces[*i as usize];
+        for piece in self.about(&self.most, x, turn) {
             let core = &self.blades[piece.blade].core;
             let Some(found) = self.nearest(piece, core, middle, size) else {
                 continue;
@@ -635,19 +715,63 @@ impl Cuts {
         }
         Some(clear)
     }
-    /// Whether the whole facet is within `g` of the space round the bar, or
-    /// of one place of one cutter.
-    fn beside_a_cut(&self, facet: &[Vec3; 3], middle: Vec3) -> bool {
-        let near = self.near[0];
-        if facet.iter().all(|p| p[0] - self.ends[0] <= near)
-            || facet.iter().all(|p| self.ends[1] - p[0] <= near)
-        {
+    /// Whether all of a facet is in what is certainly taken.
+    fn covered(&self, facet: &[Vec3; 3], depth: u32) -> bool {
+        let (middle, size) = middle(facet);
+        self.outside(facet, size) || {
+            let r = metallic::hypot(middle[1], middle[2]);
+            let turn = metallic::atan2(middle[1], middle[2]);
+            let places = self.least.as_ref().unwrap_or(&self.most);
+            // The deepest place its middle has, of a run and of an area.
+            let mut best: Option<(&Piece, f64)> = None;
+            let mut deepest = -self.sure;
+            for piece in self.about(places, middle[0], turn) {
+                let solid = &self.blades[piece.blade].solid;
+                if let Some(found) = self.nearest(piece, solid, middle, deepest) {
+                    deepest = found.distance;
+                    best = Some((piece, found.share));
+                }
+            }
+            let inside = |solid: &Solid, sees: Vec3| {
+                let across = metallic::hypot(sees[0], sees[1]);
+                solid.separation([across, sees[2]]).0 < -self.sure
+            };
+            if let Some((piece, share)) = best {
+                let solid = &self.blades[piece.blade].solid;
+                let [a, b] = &piece.at;
+                let sees = |p: &Vec3| mix(a.sees(*p), b.sees(*p), share);
+                if facet.iter().all(|p| inside(solid, sees(p))) {
+                    return true;
+                }
+            }
+            let mut held = best.is_some();
+            for area in &places.areas {
+                let solid = &self.blades[area.blade].solid;
+                if r - area.tip <= self.sure || !area.holds(middle[0], turn) {
+                    continue;
+                }
+                let at = Place::new(&Station::on_centre(middle[0], turn, area.tip));
+                if facet.iter().all(|p| inside(solid, at.sees(*p))) {
+                    return true;
+                }
+                held = true;
+            }
+            // Its middle is neither in a cutter nor outside: no halving helps.
+            (held || self.bar(middle).0 > 0.)
+                && depth > 0
+                && size > self.within / 64.
+                && halves(facet).iter().all(|f| self.covered(f, depth - 1))
+        }
+    }
+    /// Whether all of a facet is outside the bar, by one of its faces.
+    fn outside(&self, facet: &[Vec3; 3], size: f64) -> bool {
+        if facet.iter().all(|p| p[0] < self.ends[0]) || facet.iter().all(|p| p[0] > self.ends[1]) {
             return true;
         }
-        // Seen along the axis the facet comes nearest to it on a side (it
-        // cannot hold it: the bar's middle is no cut's).
-        let inmost = (0..3)
-            .map(|k| {
+        // Seen along the axis the facet comes nearest to it on a side, unless
+        // it is so large that it goes round it.
+        size < self.skin
+            && (0..3).all(|k| {
                 let [a, b] = [facet[k], facet[(k + 1) % 3]].map(|p| [p[1], p[2]]);
                 let d = [b[0] - a[0], b[1] - a[1]];
                 let square = d[0] * d[0] + d[1] * d[1];
@@ -656,47 +780,65 @@ impl Cuts {
                 } else {
                     0.
                 };
-                metallic::hypot(a[0] + s * d[0], a[1] + s * d[1])
+                metallic::hypot(a[0] + s * d[0], a[1] + s * d[1]) > self.skin
             })
-            .fold(f64::INFINITY, f64::min);
-        if self.skin - inmost <= near {
-            return true;
+    }
+}
+
+/// The middle of a facet, and how far its corners are from it at most.
+fn middle(facet: &[Vec3; 3]) -> (Vec3, f64) {
+    let [a, b, c] = facet;
+    let middle: Vec3 = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.);
+    let size = facet
+        .iter()
+        .map(|p| length(sub(*p, middle)))
+        .fold(0., f64::max);
+    (middle, size)
+}
+/// A facet halved across its longest side.
+fn halves(facet: &[Vec3; 3]) -> [[Vec3; 3]; 2] {
+    let long = |k: usize| length(sub(facet[(k + 1) % 3], facet[k]));
+    let k = (1..3).fold(0, |a, b| if long(b) > long(a) { b } else { a });
+    let (a, b, c) = (facet[k], facet[(k + 1) % 3], facet[(k + 2) % 3]);
+    let half = mix(a, b, 0.5);
+    [[a, half, c], [half, b, c]]
+}
+/// The unit direction that is as much along every one of some as can be: the
+/// way to the point nearest the origin of all their mixtures, which steps
+/// toward the least of them, ever smaller, come to (Frank and Wolfe's method;
+/// the proof does not lean on how near). Nought where they cancel.
+fn between(ways: &[Vec3]) -> Vec3 {
+    let share = 1. / ways.len().max(1) as f64;
+    let mut at = ways
+        .iter()
+        .fold([0.; 3], |a, w| std::array::from_fn(|i| a[i] + share * w[i]));
+    for k in 2..42 {
+        let least = ways
+            .iter()
+            .min_by(|a, b| dot(**a, at).total_cmp(&dot(**b, at)));
+        if let Some(way) = least {
+            at = mix(at, *way, 1. / f64::from(k));
         }
-        let r = metallic::hypot(middle[1], middle[2]);
-        let turn = metallic::atan2(middle[1], middle[2]);
-        let mut best: Option<(&Piece, f64)> = None;
-        let mut least = self.near[1] * (1. + 1e-9);
-        for i in self.within_margin(middle[0], turn) {
-            let piece = &self.pieces[*i as usize];
-            let solid = &self.blades[piece.blade].solid;
-            if let Some(found) = self.nearest(piece, solid, middle, least) {
-                least = found.distance;
-                best = Some((piece, found.share));
-            }
-        }
-        if let Some((piece, share)) = best {
-            let blade = &self.blades[piece.blade];
-            let [a, b] = &piece.at;
-            if facet.iter().all(|p| {
-                let sees = mix(a.sees(*p), b.sees(*p), share);
-                let across = metallic::hypot(sees[0], sees[1]);
-                blade.solid.separation([across, sees[2]]).0 <= blade.near
-            }) {
-                return true;
-            }
-        }
-        self.areas.iter().any(|area| {
-            let blade = &self.blades[area.blade];
-            (r - area.tip).abs() <= self.margin && area.holds(middle[0], turn) && {
-                let at = Place::new(&Station::on_centre(middle[0], turn, area.tip));
-                facet.iter().all(|p| {
-                    let sees = at.sees(*p);
-                    let across = metallic::hypot(sees[0], sees[1]);
-                    blade.solid.separation([across, sees[2]]).0 <= blade.near
-                })
+    }
+    let size = length(at);
+    if size > 1e-9 {
+        at.map(|v| v / size)
+    } else {
+        [0.; 3]
+    }
+}
+/// Whether closed outlines hold a point: an odd number of them pass above it.
+fn enclosed(edges: impl Iterator<Item = [Point; 2]>, p: Point) -> bool {
+    edges
+        .filter(|[a, b]| {
+            (a[0] > p[0]) != (b[0] > p[0]) && {
+                let t = (p[0] - a[0]) / (b[0] - a[0]);
+                a[1] + t * (b[1] - a[1]) > p[1]
             }
         })
-    }
+        .count()
+        % 2
+        == 1
 }
 
 /// A cube of the division: its low corner in units of the finest cube, the
@@ -709,53 +851,52 @@ struct Cube {
     /// All of it is on one side of the surface.
     plain: bool,
 }
-/// Where the surface crosses the edges round a cube, for the corner of the
-/// mesh in it: sums over the crossings, relative to the cube's low corner.
-#[derive(Clone, Copy, Default)]
-struct Crossings {
-    count: f64,
-    place: Vec3,
-    square: [Vec3; 3],
-    along: Vec3,
+/// Where the surface crosses an edge of a cube, its normal there, and the way
+/// into what is taken ([`Cuts::way`]).
+#[derive(Clone, Copy)]
+struct Crossing {
+    at: Vec3,
+    normal: Vec3,
+    way: Vec3,
 }
-impl Crossings {
-    fn add(&mut self, p: Vec3, n: Vec3) {
-        let height = dot(n, p);
-        self.count += 1.;
-        self.place = std::array::from_fn(|i| self.place[i] + p[i]);
-        self.along = std::array::from_fn(|i| self.along[i] + n[i] * height);
-        self.square =
-            std::array::from_fn(|i| std::array::from_fn(|j| self.square[i][j] + n[i] * n[j]));
-    }
-    /// The place nearest to every plane through a crossing, square to its
-    /// normal, and no farther from the crossings' middle than that asks for;
-    /// inside the cube of width `size`.
-    fn corner(&self, size: f64) -> Vec3 {
-        let middle = self.place.map(|v| v / self.count);
-        let mut square = self.square;
-        let rest: Vec3 = std::array::from_fn(|i| self.along[i] - dot(self.square[i], middle));
-        for (i, row) in square.iter_mut().enumerate() {
-            // Holds the place where the planes leave it free.
-            row[i] += 1e-3 * self.count;
-        }
-        let whole = dot(square[0], cross(square[1], square[2]));
-        // The matrix is symmetric: Cramer's rule by rows.
-        let shift: Vec3 = std::array::from_fn(|i| {
-            let mut m = square;
-            m[i] = rest;
-            dot(m[0], cross(m[1], m[2])) / whole
+/// The corner of the mesh in the cube from `low`, `size` wide: the place
+/// nearest to every plane through a crossing, square to its normal, and no
+/// farther from the crossings' middle than that asks for. It may lie beside
+/// the cube by half its width, for an edge of the solid often passes just
+/// there.
+fn corner(crossings: &[Crossing], low: Vec3, size: f64) -> Vec3 {
+    let count = crossings.len() as f64;
+    let middle: Vec3 =
+        std::array::from_fn(|i| crossings.iter().map(|c| c.at[i]).sum::<f64>() / count);
+    let mut square = [[0.; 3]; 3];
+    let mut rest = [0.; 3];
+    for c in crossings {
+        let height = dot(c.normal, sub(c.at, middle));
+        rest = std::array::from_fn(|i| rest[i] + c.normal[i] * height);
+        square = std::array::from_fn(|i| {
+            std::array::from_fn(|j| square[i][j] + c.normal[i] * c.normal[j])
         });
-        let mut share = 1f64;
-        for (at, by) in middle.into_iter().zip(shift) {
-            if by > 0. {
-                share = share.min((size - at) / by);
-            } else if by < 0. {
-                share = share.min(-at / by);
-            }
-        }
-        let share = share.max(0.);
-        std::array::from_fn(|i| middle[i] + share * shift[i])
     }
+    for (i, row) in square.iter_mut().enumerate() {
+        // Holds the place where the planes leave it free.
+        row[i] += 1e-3 * count;
+    }
+    let whole = dot(square[0], cross(square[1], square[2]));
+    // The matrix is symmetric: Cramer's rule by rows.
+    let shift: Vec3 = std::array::from_fn(|i| {
+        let mut m = square;
+        m[i] = rest;
+        dot(m[0], cross(m[1], m[2])) / whole
+    });
+    let mut share = 1f64;
+    for ((at, by), low) in middle.into_iter().zip(shift).zip(low) {
+        if by > 0. {
+            share = share.min((low + 1.5 * size - at) / by);
+        } else if by < 0. {
+            share = share.min((low - 0.5 * size - at) / by);
+        }
+    }
+    std::array::from_fn(|i| middle[i] + share.max(0.) * shift[i])
 }
 
 struct Division<'a> {
@@ -766,9 +907,18 @@ struct Division<'a> {
     /// Cubes start this wide at most: on the bar's bare skin, and at a cut.
     first: [f64; 2],
     inside: HashMap<[u32; 3], bool>,
-    crossed: HashMap<([u32; 3], usize, u32), [Vec3; 2]>,
+    crossed: HashMap<([u32; 3], usize, u32), Crossing>,
+    /// By cube, the last corner of the mesh in it and where it was moved.
+    moved: HashMap<usize, [Vec3; 2]>,
 }
 type Facet = [u32; 3];
+/// The mesh as it is: its corners by cube, the same moved, and its facets,
+/// facing out of what is left.
+struct Mesh {
+    corners: Vec<Vec3>,
+    moved: Vec<Vec3>,
+    facets: Vec<Facet>,
+}
 impl<'a> Division<'a> {
     fn new(cuts: &'a Cuts, cancel: &impl CancelSignal) -> Result<Self, String> {
         let [a, b] = cuts.ends;
@@ -790,14 +940,16 @@ impl<'a> Division<'a> {
                 parts: None,
                 plain: false,
             }],
-            // A facet of a cube this wide keeps within `g` of the round skin
-            // (its sagitta), and half a cutter shows what the cutter did.
+            // A facet of a cube this wide keeps within the tolerance of the
+            // round skin (its sagitta), and half a cutter shows what the
+            // cutter did.
             first: [
-                0.6 * (8. * cuts.skin * cuts.near[0]).sqrt(),
-                (widest / 2.).max(8. * cuts.near[1]),
+                0.6 * (5.6 * cuts.skin * cuts.within).sqrt(),
+                (widest / 2.).max(8. * cuts.within),
             ],
             inside: HashMap::new(),
             crossed: HashMap::new(),
+            moved: HashMap::new(),
         };
         out.first[1] = out.first[1].min(out.first[0]);
         out.divide(0, cancel)?;
@@ -822,7 +974,7 @@ impl<'a> Division<'a> {
             // The distances change by no more than the way to a corner.
             let half = size * 3f64.sqrt() / 2.;
             let middle = self.at(corner.map(|v| v + (1 << level) / 2));
-            let (bar, taken) = (self.cuts.bar(middle).0, self.cuts.taken(middle).0);
+            let (bar, taken) = (self.cuts.bar(middle).0, self.cuts.taken(middle, false).0);
             if bar.max(-taken).abs() > half {
                 self.cubes[i].plain = true;
                 continue;
@@ -837,7 +989,7 @@ impl<'a> Division<'a> {
     /// The first of the eight parts.
     fn split(&mut self, i: usize) -> Result<usize, String> {
         let Cube { corner, level, .. } = self.cubes[i];
-        if level == 0 || self.size(level) < self.cuts.near[0] / 16. {
+        if level == 0 || self.size(level) < self.cuts.within / 16. {
             let p = self.at(corner);
             return Err(format!(
                 "the target's mesh could not be proven near x {:.4}, {:.4}° round; ask for a larger error_mm, or check the work against the part's own model",
@@ -888,10 +1040,9 @@ impl<'a> Division<'a> {
         self.inside.insert(c, inside);
         inside
     }
-    /// Where the surface crosses the edge of `level` from `a` along `axis`,
-    /// and its normal there. False position, halving the weight of an end
-    /// that stays.
-    fn crossing(&mut self, a: [u32; 3], axis: usize, level: u32) -> [Vec3; 2] {
+    /// Where the surface crosses the edge of `level` from `a` along `axis`.
+    /// False position, halving the weight of an end that stays.
+    fn crossing(&mut self, a: [u32; 3], axis: usize, level: u32) -> Crossing {
         if let Some(found) = self.crossed.get(&(a, axis, level)) {
             return *found;
         }
@@ -926,14 +1077,21 @@ impl<'a> Division<'a> {
             }
         }
         let at = mix(p, q, s);
-        let found = [at, self.cuts.field(at).1];
+        // The rim of a cutter leaves a surface as it goes that is square to
+        // neither its end nor its side: from a little outside the cutter the
+        // nearest place of it tells which way that one faces.
+        let mut beside = at;
+        beside[axis] += self.cuts.within / if inside { -20. } else { 20. };
+        let found = Crossing {
+            at,
+            normal: self.cuts.field(beside).1,
+            way: self.cuts.way(at),
+        };
         self.crossed.insert((a, axis, level), found);
         found
     }
-    /// The mesh of the division as it is: its corners, by cube, and facets
-    /// that face out of what is left.
-    fn mesh(&mut self, cancel: &impl CancelSignal) -> Result<(Vec<Vec3>, Vec<Facet>), String> {
-        let mut crossings = vec![Crossings::default(); self.cubes.len()];
+    fn mesh(&mut self, cancel: &impl CancelSignal) -> Result<Mesh, String> {
+        let mut crossings: Vec<Vec<Crossing>> = vec![vec![]; self.cubes.len()];
         let mut rings: Vec<([usize; 4], bool)> = vec![];
         for i in 0..self.cubes.len() {
             if i.is_multiple_of(4096) && cancel.is_cancelled() {
@@ -988,28 +1146,31 @@ impl<'a> Division<'a> {
                 {
                     continue;
                 }
-                let [at, normal] = self.crossing(from, axis, level);
+                let crossing = self.crossing(from, axis, level);
                 for (n, cube) in round.iter().enumerate() {
                     if !round[..n].contains(cube) {
-                        let low = self.at(self.cubes[*cube].corner);
-                        crossings[*cube].add(sub(at, low), normal);
+                        crossings[*cube].push(crossing);
                     }
                 }
                 rings.push((round, inside[k]));
             }
         }
-        let corners: Vec<Vec3> = crossings
-            .iter()
-            .zip(&self.cubes)
-            .map(|(c, cube)| {
-                let low = self.at(cube.corner);
-                if c.count == 0. {
-                    return low;
+        let mut corners = vec![[0.; 3]; self.cubes.len()];
+        let mut moved = corners.clone();
+        for (i, own) in crossings.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+            let cube = self.cubes[i];
+            let at = corner(own, self.at(cube.corner), self.size(cube.level));
+            corners[i] = at;
+            moved[i] = match self.moved.get(&i) {
+                Some([same, to]) if *same == at => *to,
+                _ => {
+                    let ways: Vec<Vec3> = own.iter().map(|c| c.way).collect();
+                    let to = self.cuts.moved(at, &ways);
+                    self.moved.insert(i, [at, to]);
+                    to
                 }
-                let p = c.corner(self.size(cube.level));
-                std::array::from_fn(|i| low[i] + p[i])
-            })
-            .collect();
+            };
+        }
         let mut facets: Vec<Facet> = vec![];
         for (round, inside) in rings {
             let mut ring: Vec<u32> = round.iter().map(|c| *c as u32).collect();
@@ -1037,7 +1198,11 @@ impl<'a> Division<'a> {
                 _ => {}
             }
         }
-        Ok((corners, facets))
+        Ok(Mesh {
+            corners,
+            moved,
+            facets,
+        })
     }
 }
 
@@ -1049,20 +1214,28 @@ pub(super) fn left(
     cancel: &impl CancelSignal,
 ) -> Result<Vec<[Vec3; 3]>, String> {
     let mut division = Division::new(cuts, cancel)?;
-    let mut proven: HashSet<[[u64; 3]; 3]> = HashSet::new();
+    let mut proven: HashSet<[[u64; 3]; 6]> = HashSet::new();
     loop {
-        let (corners, facets) = division.mesh(cancel)?;
+        let Mesh {
+            corners,
+            moved,
+            facets,
+        } = division.mesh(cancel)?;
         let mut open = BTreeSet::new();
         for (n, facet) in facets.iter().enumerate() {
             if n.is_multiple_of(256) && cancel.is_cancelled() {
                 return Err("target cancelled".into());
             }
             let at = facet.map(|i| corners[i as usize]);
-            let key = at.map(|p| p.map(f64::to_bits));
+            let to = facet.map(|i| moved[i as usize]);
+            let key = std::array::from_fn(|k| {
+                let p = if k < 3 { at[k] } else { to[k - 3] };
+                p.map(f64::to_bits)
+            });
             if proven.contains(&key) {
                 continue;
             }
-            if cuts.proves(&at) {
+            if cuts.proves(&at, &to) {
                 proven.insert(key);
                 continue;
             }
@@ -1072,8 +1245,10 @@ pub(super) fn left(
             open.extend(facet.iter().filter(|i| Some(level(i)) == widest).copied());
         }
         if open.is_empty() {
-            if facets.is_empty() {
-                return Err("the work leaves nothing of the bar".into());
+            let middle = [(cuts.ends[0] + cuts.ends[1]) / 2., 0., 0.];
+            let mesh = facets.iter().map(|f| f.map(|i| corners[i as usize]));
+            if !closed(&facets) || (times_round(mesh, middle) - 1.).abs() > 0.01 {
+                return Err("internal error: the target's mesh does not go round the bar".into());
             }
             let place = {
                 let point = axis.tip(&Station::on_centre(0., 0., 0.));
@@ -1099,9 +1274,36 @@ pub(super) fn left(
     }
 }
 
+/// Whether every side of a facet is run back by another's.
+fn closed(facets: &[Facet]) -> bool {
+    let mut sides: HashMap<[u32; 2], i32> = HashMap::new();
+    for [a, b, c] in facets {
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            let way = if from < to { 1 } else { -1 };
+            *sides.entry([*from.min(to), *from.max(to)]).or_default() += way;
+        }
+    }
+    sides.values().all(|n| *n == 0)
+}
+/// How many times a closed mesh goes round a point that is not on it: the
+/// solid angles its facets fill there (Van Oosterom and Strackee, IEEE
+/// Transactions on Biomedical Engineering 30, 1983), a whole number of
+/// spheres.
+fn times_round(mesh: impl Iterator<Item = [Vec3; 3]>, p: Vec3) -> f64 {
+    mesh.map(|facet| {
+        let [a, b, c] = facet.map(|q| sub(q, p));
+        let (la, lb, lc) = (length(a), length(b), length(c));
+        let below = la * lb * lc + dot(a, b) * lc + dot(b, c) * la + dot(c, a) * lb;
+        metallic::atan2(dot(a, cross(b, c)), below)
+    })
+    .sum::<f64>()
+        / TAU
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::CutterShape;
 
     fn cutter(shape: CutterShape, diameter: f64) -> Cutter {
         Cutter {
@@ -1142,58 +1344,159 @@ mod tests {
             .sum()
     }
 
+    fn along(shape: CutterShape, diameter: f64, lines: &[(f64, f64, [f64; 2])]) -> Run {
+        Run {
+            cutter: cutter(shape, diameter),
+            most: Reach {
+                moves: lines
+                    .iter()
+                    .map(|&(turn, r, x)| x.map(|x| Station::on_centre(x, turn, r)))
+                    .collect(),
+                areas: vec![],
+            },
+            least: None,
+        }
+    }
+    /// 6 wide, 3 deep in a 40 mm bar, off both ends of 10 mm.
+    fn keyway() -> Cuts {
+        let run = along(CutterShape::Flat, 6., &[(0., 17., [-8., 18.])]);
+        Cuts::new(&[run], 20., [0., 10.], &Shares::of(0.03)).unwrap()
+    }
+    /// The facet moved as its own corners would be.
+    fn proven(cuts: &Cuts, facet: [Vec3; 3]) -> bool {
+        let moved = facet.map(|p| cuts.moved(p, &[cuts.way(p)]));
+        cuts.proves(&facet, &moved)
+    }
+
     #[test]
     fn a_keyway_is_left_as_it_is_worked_by_hand() {
-        // 6 wide, 3 deep in a 40 mm bar, off both ends of 10 mm: the segment
-        // of the circle between y = +-3 above z = 17 is 17.5485 mm2
-        // (tests/wrap.rs works it out).
-        let run = Run {
-            cutter: cutter(CutterShape::Flat, 6.),
-            moves: vec![[
-                Station::on_centre(-8., 0., 17.),
-                Station::on_centre(18., 0., 17.),
-            ]],
-            areas: vec![],
-        };
-        let cuts = Cuts::new(&[run], 20., [0., 10.], 0.03, 0.002).unwrap();
-        let mesh = left(&cuts, &axis(), &|| false).unwrap();
+        // The segment of the circle between y = +-3 above z = 17 is 17.5485
+        // mm2 (tests/wrap.rs works it out).
+        let mesh = left(&keyway(), &axis(), &|| false).unwrap();
         let v = volume(&mesh);
         assert!((v - PI * 4000. + 175.485).abs() < 8., "{v}");
         // Its corner lines are sharp: every corner of the mesh in the key is
-        // on the floor or on a wall, within the tolerance.
+        // on the floor or on a wall, within the error.
         for p in mesh.iter().flatten() {
             if p[1].abs() < 2.9 && p[2] > 0. && p[0] > 0.1 && p[0] < 9.9 {
                 assert!((p[2] - 17.).abs() < 0.03, "{p:?}");
             }
         }
+        // Once round the middle, not at all round a place in the key.
+        let round = |p| times_round(mesh.iter().copied(), p);
+        assert!((round([5., 0., 0.]) - 1.).abs() < 1e-9);
+        assert!((round([5., 1., 16.9]) - 1.).abs() < 1e-9);
+        assert!(round([5., 1., 17.1]).abs() < 1e-9);
     }
 
     #[test]
     fn a_facet_that_is_off_is_not_proven() {
-        let run = Run {
-            cutter: cutter(CutterShape::Flat, 6.),
-            moves: vec![[
-                Station::on_centre(-8., 0., 17.),
-                Station::on_centre(18., 0., 17.),
-            ]],
-            areas: vec![],
-        };
-        let cuts = Cuts::new(&[run], 20., [0., 10.], 0.03, 0.002).unwrap();
+        let cuts = keyway();
         // On the key's floor, facing out; a hundredth off either way is
         // within the tolerance, a tenth is not.
         let floor = |z: f64| [[2., -1., z], [4., -1., z], [3., 1., z]];
         for z in [17., 16.99, 17.01] {
-            assert!(cuts.proves(&floor(z)), "{z}");
+            assert!(proven(&cuts, floor(z)), "{z}");
         }
         for z in [16.9, 17.1] {
-            assert!(!cuts.proves(&floor(z)), "{z}");
+            assert!(!proven(&cuts, floor(z)), "{z}");
         }
         // One that bridges the key from rim to rim; the skin beside it.
         let rim = 391f64.sqrt();
-        assert!(!cuts.proves(&[[2., -3., rim], [4., -3., rim], [3., 3., rim]]));
+        assert!(!proven(&cuts, [[2., -3., rim], [4., -3., rim], [3., 3., rim]]));
         let skin = |x: f64, turn: f64| [x, 20. * turn.sin(), 20. * turn.cos()];
-        assert!(cuts.proves(&[skin(2., 0.3), skin(3., 0.3), skin(2.5, 0.35)]));
-        assert!(!cuts.proves(&[skin(2., 0.1), skin(3., 0.1), skin(2.5, 0.3)]));
+        assert!(proven(&cuts, [skin(2., 0.3), skin(3., 0.3), skin(2.5, 0.35)]));
+        assert!(!proven(&cuts, [skin(2., 0.1), skin(3., 0.1), skin(2.5, 0.3)]));
+    }
+
+    #[test]
+    fn a_facet_right_at_its_corners_and_its_middle_may_be_wrong_between() {
+        // Two grooves along the bar with a sharp 90 degree point, their
+        // bottoms 19 from the axis at 0.01 rad either way of the top: s = 19
+        // sin 0.01 = 0.1899968 to the sides, 19 cos 0.01 = 18.9990500 up.
+        // Seen along the bar the left one's sides rise at 45 degrees and 0.01
+        // rad: d above its bottom they are at y = -s - d tan(pi/4 + 0.01) and
+        // -s + d tan(pi/4 - 0.01) = -s + 0.9801987 d, and the right one's
+        // inner side at the mirror image of that. A level line meets the
+        // three at y1, y2 and -y2, and y2 is a third of the way from y1 to
+        // -y2 where y1 = 2 y2: d = s / (1.0202013 + 2 x 0.9801987) =
+        // 0.0637444, z = 19.0627945, y2 = -0.1275146.
+        //
+        // A facet with two corners at y1 and one at -y2 has its middle at y2:
+        // right at all four, whatever looks there finds no error. Between
+        // them stands the ridge where the inner sides meet, s / 0.9801987 =
+        // 0.1938350 above the bottoms: 0.1300906 over the facet. That is what
+        // it is off by.
+        let point = CutterShape::Chamfer {
+            included_angle_rad: PI / 2.,
+            tip_diameter_mm: 0.,
+        };
+        let grooves = [(-0.01, 19., [2., 8.]), (0.01, 19., [2., 8.])];
+        let run = along(point, 6., &grooves);
+        let cuts = Cuts::new(&[run], 20., [0., 10.], &Shares::of(0.03)).unwrap();
+        let (z, y) = (19.0627945, 0.1275146);
+        let facet = [[4., -2. * y, z], [6., -2. * y, z], [5., y, z]];
+        let (at, _) = middle(&facet);
+        assert!((at[1] + y).abs() < 1e-9);
+        for p in facet.iter().chain([&at]) {
+            assert!(cuts.field(*p).0.abs() < 1e-6, "{p:?}");
+        }
+        assert!((cuts.field([5., 0., z + 0.1300906]).0).abs() < 1e-6);
+        assert!(cuts.field([5., 0., z]).0 < -0.08);
+        assert!(!proven(&cuts, facet));
+        // Nor halved, while a half still passes under the ridge; one on a
+        // side of a groove is.
+        assert!(!halves(&facet).iter().all(|f| proven(&cuts, *f)));
+        let side = |x: f64, d: f64| [x, d * 0.9801987 - 0.1899968, 18.99905 + d];
+        assert!(proven(&cuts, [side(4., 0.05), side(6., 0.05), side(5., 0.15)]));
+        // And the mesh has the ridge: 0.05 under its top a place is 0.035
+        // from either groove, more than the error.
+        let mesh = left(&cuts, &axis(), &|| false).unwrap();
+        volume(&mesh);
+        for k in 0..=40 {
+            let p = [4. + 0.05 * f64::from(k), 0., 19.192_885 - 0.05];
+            assert!((times_round(mesh.iter().copied(), p) - 1.).abs() < 1e-6, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_ridge_two_cuts_leave_cannot_be_left_out() {
+        // A wall 0.05 thick between two grooves round the bar: a target made
+        // to 0.03 without it would pass for the solid at its floor and its
+        // skin. The floor carried on under it is refused, for moved up it
+        // runs into the wall.
+        let round = |x: f64| [0., 1.].map(|turn| Station::on_centre(x, turn, 18.));
+        let run = Run {
+            cutter: cutter(CutterShape::Flat, 2.),
+            most: Reach {
+                moves: vec![round(3.), round(5.05)],
+                areas: vec![],
+            },
+            least: None,
+        };
+        let cuts = Cuts::new(&[run], 20., [0., 9.], &Shares::of(0.03)).unwrap();
+        let floor = |x: f64, turn: f64| [x, 18. * turn.sin(), 18. * turn.cos()];
+        let across = [floor(3.5, 0.5), floor(4.5, 0.5), floor(4.025, 0.52)];
+        assert!(!proven(&cuts, across));
+        assert!(proven(&cuts, [floor(3.2, 0.5), floor(3.8, 0.5), floor(3.5, 0.52)]));
+    }
+
+    #[test]
+    fn a_solid_is_held_between_what_is_surely_and_what_is_perhaps_taken() {
+        // A key somewhere between 6 and 6.02 wide: whichever it is, the mesh
+        // is its solid to within the error.
+        let mut run = along(
+            CutterShape::Flat,
+            6.,
+            &[(-5e-4, 17., [-8., 18.]), (5e-4, 17., [-8., 18.])],
+        );
+        run.least = Some(along(CutterShape::Flat, 6., &[(0., 17., [-8., 18.])]).most);
+        let cuts = Cuts::new(&[run], 20., [0., 10.], &Shares::of(0.04)).unwrap();
+        let wall = |y: f64| [[4., y, 18.], [6., y, 18.], [5., y, 19.]];
+        // Its walls are at 3 at least and 3 + 20 sin 0.0005 = 3.01 at most.
+        assert!(proven(&cuts, wall(3.005)));
+        assert!(!proven(&cuts, wall(2.95)) && !proven(&cuts, wall(3.08)));
+        left(&cuts, &axis(), &|| false).unwrap();
     }
 
     #[test]
@@ -1201,24 +1504,27 @@ mod tests {
         // Brute force over a turning move of a ball beside the radius.
         let run = Run {
             cutter: cutter(CutterShape::Ball, 3.),
-            moves: vec![[
-                Station {
-                    x: 2.,
-                    turn: 0.1,
-                    r: 18.,
-                    side: 0.5,
-                },
-                Station {
-                    x: 6.,
-                    turn: 0.4,
-                    r: 19.,
-                    side: -0.5,
-                },
-            ]],
-            areas: vec![],
+            most: Reach {
+                moves: vec![[
+                    Station {
+                        x: 2.,
+                        turn: 0.1,
+                        r: 18.,
+                        side: 0.5,
+                    },
+                    Station {
+                        x: 6.,
+                        turn: 0.4,
+                        r: 19.,
+                        side: -0.5,
+                    },
+                ]],
+                areas: vec![],
+            },
+            least: None,
         };
-        let [a, b] = run.moves[0];
-        let cuts = Cuts::new(&[run], 20., [0., 10.], 0.03, 0.0005).unwrap();
+        let [a, b] = run.most.moves[0];
+        let cuts = Cuts::new(&[run], 20., [0., 10.], &Shares::of(0.03)).unwrap();
         for k in 0..60 {
             let (i, j) = (f64::from(k % 6), f64::from(k / 6));
             let turn = 0.05 + 0.04 * j;
@@ -1239,7 +1545,7 @@ mod tests {
                     }
                 })
                 .fold(f64::INFINITY, f64::min);
-            let (found, _) = cuts.taken(p);
+            let (found, _) = cuts.taken(p, false);
             if truth < cuts.margin {
                 assert!((found - truth).abs() < 2e-3, "{p:?}: {found} {truth}");
             } else {
