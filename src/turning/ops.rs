@@ -942,7 +942,7 @@ fn bore_envelope(job: &TurningJob) -> Result<Option<Envelope>, String> {
 }
 
 /// The upper boundary of the stock's possible material as an envelope.
-pub(super) fn stock_envelope(stock: &TurnStock) -> Envelope {
+fn stock_envelope(stock: &TurnStock) -> Envelope {
     if stock.rings().is_empty() && stock.nose_rings().is_empty() {
         return bins_envelope(stock);
     }
@@ -983,7 +983,7 @@ fn bins_envelope(stock: &TurnStock) -> Envelope {
 /// Where the stock is gone the bore is unbounded. (Rapids were held to the
 /// bins alone: with an overhang known, its whole bin would count as not
 /// bored at all, and a bar that has just bored it could not leave.)
-pub(super) fn found_bore(stock: &TurnStock) -> Envelope {
+fn found_bore(stock: &TurnStock) -> Envelope {
     if stock.rings().is_empty() && stock.nose_rings().is_empty() {
         return runs(stock, |c| {
             if c.outer.upper_mm <= c.inner.lower_mm {
@@ -7928,6 +7928,16 @@ impl TurnReplay {
             rings: vec![],
             nose_rings: vec![],
         }))
+    }
+}
+
+impl TurnReplay {
+    /// Go on after moves this replay did not make (`range.rs` made them): on
+    /// the stock they left, from the tool and the controlled point ([radius,
+    /// z]) they stopped at.
+    pub(super) fn resume(&mut self, stock: TurnStock, last: Option<(String, [f64; 2])>) {
+        self.stock = Some(stock);
+        self.last = last;
     }
 }
 

@@ -786,13 +786,6 @@ fn insert_pieces(
     Ok((insert, flanks))
 }
 
-/// How the seat turns a point (x, z, y) of the insert whose face is
-/// `polygon`, about its nose center at the origin (`Seat`).
-pub(super) fn seat(body: &InsertBody, polygon: &[[f64; 2]]) -> impl Fn(&mut [f64; 3]) + use<> {
-    let seat = Seat::of(body, polygon);
-    move |v| seat.turn(v)
-}
-
 /// How the holder's seat turns an insert: rake about the major edge, then
 /// inclination about the in-plane direction across it (into the insert),
 /// both about the nose.

@@ -120,12 +120,23 @@ with `γ` the angle at the side's far end toward the other side's far end (the
 smallest the range allows; `cot γ` no less than 0).
 
 **The radius, straight moves.** `{(r, p) : |p - c(r)| <= r}` is a convex
-set, since `c` is affine. With the closed sides' ends, affine in `r` too, the set
-`{(r, p) : p in T(r) closed toward +x}` stays convex as long as the same feature
-is extreme in each downward direction at both ends of the range. That is
-checked on the tool, and a side that would break it is not credited. Adding a straight path
-keeps it convex. So `L(r; z)` is convex in `(r, z)` together, and its maximum
-over a radius range and a stock bin is **at a corner**: four evaluations, exact.
+set, since `c` is affine. The least insert `T(r)` is the hull of the disc and the ends
+of its two closed sides. The major side's end is `c + r n + l t`, affine in `r`. The minor's is taken
+where the line from the major's end, in one fixed direction, meets its side, which
+is affine in `r` too and no farther than the side goes. Whatever `r`, the same feature
+is then the extreme one in each direction, so `T` of a radius between two others is the
+same mixture of theirs, and `{(r, p) : p in T(r)}` is convex. Adding a straight path
+keeps it so. Two things follow. `L(r; z)` is convex in `(r, z)` together, and
+its maximum over a radius range and a stock bin is **at a corner**: four
+evaluations, exact. And whatever both end radii sweep, every radius between
+sweeps. The sides are credited only when both cut and the nose lies behind the
+line joining their ends; otherwise the disc alone is used.
+
+**What stands over the nose.** The sweep has a top as well as a floor. An edge that
+leans back from the nose (a side angle past 90 degrees) has not reached the bar over the
+nose where a pass stops. A bin is lowered only where the certain sweeps go
+through its whole length from its old surface down; beside an overhang the part
+certainly cleared is recorded inside the bin, on a straight outside cut.
 
 **The radius, arcs.** The surface behind an arc path is a circle of radius
 `ρ + r` in a fillet and `ρ - r` round a convex corner, about the shifted centre.
@@ -172,39 +183,56 @@ corners are left where they are, which is outward.
 ## Rubbing below the cutting face
 
 A part of the body may be where stock was found only while it is behind the
-cutting face **of the same insert** at that moment (`src/turning/rub.rs`).
-Comparing the largest body with the smallest face would report every insert as
-rubbing along its own edge by the width of the range.
+cutting face **of the same insert** at that moment, or in what that face has
+swept (`src/turning/rub.rs`). Two shortcuts are both wrong. Comparing the
+largest body with the smallest face reports every insert as rubbing along its
+own edge by the width of the range. Counting everything over the face as
+clear misses the bar an edge that leans back has yet to cut.
 
-The body is behind its own face when, for every downward normal `n` of the face,
+The body is behind its own face when, for every normal `n` all round the face,
 
 ```text
 n·(body point - centre) <= support of the face along n + guard.
 ```
 
-- Nose normals: the support is `r`. For a fixed `n`, both sides are affine in
-  `r`; it is enough to test the two ends, each with its own `r`.
-- A side turns with its insert, and so do the points it carries. In
-  `n(δ)·M p(δ)` only the seat's small foreshortening and tilt change with
-  `δ`: the second derivative is bounded by `4|M - 1||p| + |tilt|`, and the value
-  between the ends by the ends plus `W²/8` of that. In a bore the radial
-  image adds its own second derivative, bounded the same way.
-- Points carried by the other side, and far corners, are nowhere near this
-  side. They are tested with the first-order bound.
-- Every body point also satisfies `n·p <= r - d`, since the taper pulls it in.
-  Adding a multiple `ν` of that known slack to the test leaves it valid for any
-  `ν >= 0`, and three values are tried.
+Two tests, and either is enough:
 
-The normals are taken in steps `h`; between two of them a value grows by at
-most a factor `1 / cos(h/2)`, which is added.
+- **By offsets.** A body point `s` below the face is a point `p` of the face
+  pulled in by the taper, `d = s tan(clearance)`, then moved: by the seat's tilt, and to its
+  distance from the axis, `√(X² + s²)`. Pulled in, `p` has `n·p <= support - d` for
+  every unit `n`, whatever the outline. So `n·(offset) <= d + guard` for the
+  offsets of the outline's vertices puts every insert of the range behind its own
+  face, however long its sides and wherever its far corners stand.
+- **By places.** Nose normals: the support is `r`. Other normals: the end of the
+  nearer side, `r cos ψ + l sin ψ` at `ψ` from the side's normal. Both sides of the
+  inequality are affine in `r`, so the two ends are enough, each with its own
+  `r`. Half the known slack `d` may be taken off as well.
 
-Where a group of normals passes, no insert of the range has anything exposed
-there, exactly and without a false report. Where it fails, the body of the
-union beyond those normals' half-planes (taken at the ends of the group, for
-the least support of the range) is what may be exposed. The space the face
-has already swept is discounted as the move goes. That region's depth in the
-stock the move found is reported. It errs toward more rubbing. Along an arc only
-the face where it is at that moment counts.
+A side turns with its insert, and so do the points it carries. In
+`n(δ)·M p(δ)` only the seat's small foreshortening and tilt change with
+`δ`: the second derivative is bounded by `4|M - 1||p| + |tilt|`, and the value
+between the ends by the ends plus `W²/8` of that. The distance from the axis
+adds its own second derivative, bounded the same way. Any other point is taken at both
+ends of both turns, and what it can change by over half their widths is added. The
+normals are taken in steps `h`; between two of them a value grows by at most a
+factor `1 / cos(h/2)`, which is added.
+
+The feed counts as it does for one insert: material `s` below the face met it
+up to `s / (2πv)` of a turn before, `v` its distance from the axis, with the
+tool that share of the feed back. That much is added along the move; toward
+the axis the material's own radius falls behind by more, and nothing is added.
+
+Where every normal passes, no insert has anything exposed, and nothing is
+reported. Beyond a normal that fails, how far each vertex stands out is taken
+at each corner of the range **from that corner's own face**. That height is linear
+over the range and along the move up to the same small terms, so the exposed
+part is in the hull of the vertices beyond and of the crossings between them and
+the others. The space the face has swept is discounted as a straight move goes; along an
+arc only the face where it is at that moment counts. The part's depth in the
+stock the move found is reported. It errs toward more rubbing.
+
+The holder is held to what every insert's face has in common, `T(a) ∩ T(b)`, and a
+whole feed behind it.
 
 Not decided here: which insert left the stock a move finds. Between moves the
 stock cells carry the bounds, not the insert, so a pass over a surface the
