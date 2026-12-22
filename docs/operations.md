@@ -5811,6 +5811,14 @@ Premises and limits, stated rather than assumed:
   cycle (G70)"). The bounds are of the nose centre; the nose itself reaches
   one nose radius past them, outside the part.
 
+## Mill-turn: live tools on a lathe
+
+`camlib.millturn.MillTurnJob` runs turning and milling in one chucking on one
+stock: the milling operations of this page at a place on the part, on the face
+(`Face`), on the diameter with C held (`Radial`) or round it with C turning
+(`Round`), and `CentrelinePasses` for keyways and narrow flats without a Y
+axis. See [Mill-turn](mill-turn.md).
+
 ## Probing and tool setting
 
 camlib plans, simulates and posts probing cycles; it never reads their

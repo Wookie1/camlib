@@ -232,6 +232,21 @@ _EXPORTS = {
     "Kinematics": "kinematics",
     "RotaryJoint": "kinematics",
     "RotarySolution": "kinematics",
+    **dict.fromkeys(
+        (
+            "MillTurnJob",
+            "MillTurnMachine",
+            "LatheAxes",
+            "CAxis",
+            "RevolvedBody",
+            "LiveTool",
+            "Mill",
+            "CentrelinePasses",
+            "SpindleAxis",
+            "bolt_circle",
+        ),
+        "millturn",
+    ),
     **dict.fromkeys(("cutting_data", "CuttingData"), "cutting"),
     **dict.fromkeys(
         ('EngagementFeedBand', 'EngagementFeedPolicy', 'EngagementScheduledProgram', 'schedule_engagement'), 'cutting'

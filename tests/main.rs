@@ -45,6 +45,7 @@ modules! {
     material_budgets,
     material_resume,
     material_surface,
+    mill_turn,
     nesting,
     no_entry,
     parallel,
