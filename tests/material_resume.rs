@@ -233,7 +233,7 @@ fn finish(p: &mut StreamProducer, m: &StreamManifest) -> (serde_json::Value, Swe
     else {
         panic!("expected a material record")
     };
-    (serde_json::to_value(&report).unwrap(), sweep_proof.unwrap())
+    (serde_json::to_value(&report).unwrap(), *sweep_proof.unwrap())
 }
 
 fn push(p: &mut StreamProducer, motions: &[Motion]) {
