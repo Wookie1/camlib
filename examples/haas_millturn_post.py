@@ -36,8 +36,8 @@ Premises (declared, not checked on the machine):
 - C words are ends on an endless scale. Every index is made at the start position, clear of the work all round.
 - G112 begins at C0 with the tool on the centre line, as both examples of the manual do.
 - G0 runs each axis at its own rate, so rapids move one axis; inside G112 and G107 moves across are fed.
-- ``live_orient``: M219 is an option of the live tool drive. "M219 P270." is Haas's own example, and R holds two
-  decimals (www.haascnc.com, service, codes, lathe M219; the manual's p. 235 names it). Where the bar's edge points at
+- ``live_orient``: M219 is an option of the live tool drive. P is whole degrees, "M219 P270.", and R holds
+  two decimals, "M219 R123.45" (Lathe Operator's Manual, 2023, pp. 235-236 and 429). Where the bar's edge points at
   that angle depends on how the bar is set in its holder.
 - After T0505 the new tool's X and Z are said in full: its offset puts its tip somewhere else than the last tool's.
 - A repeated G195 stroke in one hole is not said to enter the thread already cut: peck tapping is refused.
