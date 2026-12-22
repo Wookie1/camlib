@@ -5278,7 +5278,12 @@ impl EngagementFrontPlan {
         }
         rest[0].0 = stroke_part(s, free, 1.).curve(z);
         self.report.certified_strokes += 1;
-        self.link(stock, [way.a[0], way.a[1], z], [way.b[0], way.b[1], z], cancel)?;
+        self.link(
+            stock,
+            [way.a[0], way.a[1], z],
+            [way.b[0], way.b[1], z],
+            cancel,
+        )?;
         self.pending.extend(rest);
         Ok(true)
     }
@@ -8361,18 +8366,14 @@ mod tests {
             for j in 0..180 {
                 for i in 0..260 {
                     let p = [-14.75 + 0.5 * i as f64, -14.75 + 0.5 * j as f64];
-                    let clear = [
-                        [8., 8., 30., 24.],
-                        [40., 6., x, 54.],
-                        [62., 30., 96., 56.],
-                    ]
-                    .iter()
-                    .map(|b: &[f64; 4]| {
-                        let dx = (b[0] - p[0]).max(p[0] - b[2]).max(0.);
-                        let dy = (b[1] - p[1]).max(p[1] - b[3]).max(0.);
-                        dx.hypot(dy)
-                    })
-                    .fold(f64::INFINITY, f64::min);
+                    let clear = [[8., 8., 30., 24.], [40., 6., x, 54.], [62., 30., 96., 56.]]
+                        .iter()
+                        .map(|b: &[f64; 4]| {
+                            let dx = (b[0] - p[0]).max(p[0] - b[2]).max(0.);
+                            let dy = (b[1] - p[1]).max(p[1] - b[3]).max(0.);
+                            dx.hypot(dy)
+                        })
+                        .fold(f64::INFINITY, f64::min);
                     if clear > 6.5 {
                         checked += 1;
                         assert!(
@@ -9046,6 +9047,9 @@ mod tests {
     pub(super) const SLOT_SIDE_ADVANCED: u8 = 1;
     pub(super) const SLOT_SIDE_IN_FOLLOW: u8 = 2;
 
+    /// Which strokes a forced outcome is for.
+    type StrokePick = fn(&Motion) -> bool;
+
     thread_local! {
         /// Test-only branch counters: rollback calls in the wall paths, and
         /// whole-loop wall cuts (`Wall::Whole`, as a pocket's wall pass).
@@ -9071,7 +9075,7 @@ mod tests {
             const { std::cell::Cell::new(usize::MAX) };
         static FORCED_SKIP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The strokes `force_where` forces (None: all of them).
-        static FORCED_STROKES: std::cell::Cell<Option<fn(&Motion) -> bool>> =
+        static FORCED_STROKES: std::cell::Cell<Option<StrokePick>> =
             const { std::cell::Cell::new(None) };
     }
 
@@ -9119,9 +9123,7 @@ mod tests {
     /// The reasons to force for a query of `motion`, and one query fewer left
     /// to force. Queries before `FORCED_SKIP` answer really, so a test can
     /// prove an earlier stroke and force a later one.
-    pub(super) fn review_reasons(
-        motion: &Motion,
-    ) -> Option<(UnresolvedReason, UnresolvedReason)> {
+    pub(super) fn review_reasons(motion: &Motion) -> Option<(UnresolvedReason, UnresolvedReason)> {
         if FORCED_STROKES
             .with(|f| f.get())
             .is_some_and(|forced| !forced(motion))
@@ -10606,7 +10608,11 @@ mod tests {
         let strokes = queued(&plan);
         assert_eq!(strokes.len(), 2);
         assert!(strokes[1].arc.is_none(), "{:?}", strokes[1]);
-        assert!(fit_strokes(&row, 0.025, 2000., end_tangent(&strokes[0]))[0].arc.is_some());
+        assert!(
+            fit_strokes(&row, 0.025, 2000., end_tangent(&strokes[0]))[0]
+                .arc
+                .is_some()
+        );
     }
 
     #[test]
