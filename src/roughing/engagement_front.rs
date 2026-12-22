@@ -5513,6 +5513,8 @@ impl EngagementFrontPlan {
         // Whether what is kept cleared any material: a pass that clears none
         // would be planned again from the same start for ever.
         let mut cleared = false;
+        // The points of the last stroke kept, for the next to go on from.
+        let mut tail: Vec<Point> = vec![];
         // Strokes queued before this index are proven already: premises only.
         let mut proven = from;
         loop {
@@ -5533,11 +5535,18 @@ impl EngagementFrontPlan {
                 self.rollback(&origin);
                 return Ok(PassOutcome::Nothing);
             }
-            self.emit_cuts(&pts).inspect_err(|_| self.rollback(&mark))?;
-            let proved = self
-                .prove(stock, from, proven, false, cancel)
+            let across = self
+                .emit_across(stock, &tail, &pts, from, proven, cancel)
                 .inspect_err(|_| self.rollback(&mark))?;
+            let proved = if across.is_some() {
+                None
+            } else {
+                self.emit_cuts(&pts).inspect_err(|_| self.rollback(&mark))?;
+                self.prove(stock, from, proven, false, cancel)
+                    .inspect_err(|_| self.rollback(&mark))?
+            };
             let Some((at, detail)) = proved else {
+                tail = self.points_of_last(across.as_ref().unwrap_or(&pts));
                 let (n, first) = (pts.len(), kept.is_empty());
                 let (before, last) = (pts[n - 2], pts[n - 1]);
                 kept.extend(pts.into_iter().skip(usize::from(!first)));
@@ -5613,6 +5622,7 @@ impl EngagementFrontPlan {
                     cleared |= layer.cut(*p, self.r) > 0;
                 }
                 self.emit_cuts(prefix)?;
+                tail = self.points_of_last(prefix);
                 let before = prefix[split - 1];
                 heading = metallic::atan2(at[1] - before[1], at[0] - before[0]);
                 start = at;
@@ -5620,6 +5630,76 @@ impl EngagementFrontPlan {
                 kept.extend(prefix.iter().copied().skip(usize::from(!kept.is_empty())));
             }
         }
+    }
+
+    /// The points of the last queued stroke, which `pts` end with, if it is a
+    /// cut; otherwise none.
+    fn points_of_last(&self, pts: &[Point]) -> Vec<Point> {
+        let Some((curve, MoveKind::Cut, _)) = self.pending.back() else {
+            return vec![];
+        };
+        let start = curve.start();
+        pts.iter()
+            .rposition(|p| *p == [start[0], start[1]])
+            .map_or(vec![], |i| pts[i..].to_vec())
+    }
+
+    /// Queue the cuts of a stretch (`pts`) with its first stroke fitted from
+    /// the start of the last one queued, whose points are `tail`.
+    ///
+    /// A pass is planned a stretch at a time, four steps where it had to be
+    /// narrowed, and the end of a stretch is no place for a stroke to end: a
+    /// smooth pass came out as a string of short arcs. Where one stroke fits
+    /// on across the joint, and it and the rest are proven like any other,
+    /// it takes the place of the last. Returns the points the strokes are
+    /// fitted to then, and otherwise `None`, with the queue as it was.
+    fn emit_across(
+        &mut self,
+        stock: &Stock,
+        tail: &[Point],
+        pts: &[Point],
+        from: usize,
+        proven: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Vec<Point>>, String> {
+        let Some(last) = self.pending.len().checked_sub(1).filter(|&i| i >= from) else {
+            return Ok(None);
+        };
+        let [head @ .., joint] = tail else {
+            return Ok(None);
+        };
+        if head.is_empty() || pts.first() != Some(joint) {
+            return Ok(None);
+        }
+        let report = self.report.clone();
+        let held = self.pending.pop_back().unwrap();
+        let mut points = head.to_vec();
+        points.extend_from_slice(pts);
+        let across = self.emit_cuts(&points).and_then(|()| {
+            let goes_on = self.pending.get(last).is_some_and(|(curve, _, _)| {
+                let end = curve.end();
+                !tail.contains(&[end[0], end[1]])
+            });
+            Ok(goes_on
+                && self
+                    .prove(stock, from, proven.min(last), false, cancel)?
+                    .is_none())
+        });
+        if matches!(across, Ok(true)) {
+            // The stroke that is gone was counted when it was queued.
+            self.report.certified_strokes -= 1;
+            if matches!(held.0, Curve::Arc { .. }) {
+                self.report.arcs -= 1;
+            }
+            if last < proven {
+                self.report.engagement_proved_strokes -= 1;
+            }
+            return Ok(Some(points));
+        }
+        self.pending.truncate(last);
+        self.pending.push_back(held);
+        self.report = report;
+        across.map(|_| None)
     }
 
     /// Where and how much, if the reachable material the first step of a pass
@@ -11360,6 +11440,55 @@ mod tests {
         for w in plan.pending.make_contiguous().windows(2) {
             assert_eq!(w[0].0.end(), w[1].0.start());
         }
+    }
+
+    #[test]
+    fn a_stroke_goes_on_across_the_stretches_of_a_pass() {
+        // Eight steps of 15 degrees round (7.5, 7.5) at 1 mm, where the rows
+        // cleared all round leave the cutter in air, planned as two stretches
+        // of four: one arc of 120 degrees, not two of 60.
+        let (mut plan, stock) = strip_along_the_wall();
+        let pts: Vec<Point> = (0..=8)
+            .map(|i| {
+                let a = PI / 12. * i as f64;
+                [7.5 + metallic::cos(a), 7.5 + metallic::sin(a)]
+            })
+            .collect();
+        plan.emit_cuts(&pts[..=4]).unwrap();
+        assert!(plan.prove(&stock, 0, 0, false, &NeverCancelled).unwrap().is_none());
+        let first = plan.pending.clone();
+        let report = serde_json::to_value(&plan.report).unwrap();
+        let tail = plan.points_of_last(&pts[..=4]);
+        assert_eq!(tail, pts[..=4]);
+
+        // Not where the longer stroke is not proven: all is as it was.
+        fn long(motion: &Motion) -> bool {
+            matches!(motion.curve, Curve::Arc { sweep_rad, .. } if sweep_rad > 1.2)
+        }
+        force_where(long, UnresolvedReason::Resolution);
+        let across = plan.emit_across(&stock, &tail, &pts[4..], 0, 1, &NeverCancelled);
+        force(None);
+        assert_eq!(across, Ok(None));
+        assert_eq!(plan.pending, first);
+        assert_eq!(serde_json::to_value(&plan.report).unwrap(), report);
+
+        let across = plan.emit_across(&stock, &tail, &pts[4..], 0, 1, &NeverCancelled);
+        assert_eq!(across, Ok(Some(pts.clone())));
+        assert_eq!(plan.pending.len(), 1);
+        let Curve::Arc { center, sweep_rad, .. } = plan.pending[0].0 else {
+            panic!("{:?}", plan.pending[0])
+        };
+        assert!((center[0] - 7.5).hypot(center[1] - 7.5) < 1e-9);
+        assert!((sweep_rad - 2. * PI / 3.).abs() < 1e-9, "{sweep_rad}");
+        // One stroke queued, certified and proven, and one arc.
+        let r = &plan.report;
+        assert_eq!((r.arcs, r.certified_strokes, r.engagement_proved_strokes), (1, 1, 1));
+        // A stretch that turns off at the joint is a stroke of its own.
+        let corner = [pts[8], [pts[8][0], pts[8][1] - 0.3], [pts[8][0], pts[8][1] - 0.6]];
+        let tail = plan.points_of_last(&pts);
+        let across = plan.emit_across(&stock, &tail, &corner, 0, 1, &NeverCancelled);
+        assert_eq!(across, Ok(None));
+        assert_eq!(plan.pending.len(), 1);
     }
 
     #[test]
