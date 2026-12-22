@@ -41,6 +41,7 @@ modules! {
     indexable,
     kinematics,
     machine,
+    machine_rotary,
     material,
     material_budgets,
     material_resume,

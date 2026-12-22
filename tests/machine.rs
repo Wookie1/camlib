@@ -126,6 +126,8 @@ fn model() -> Model {
             max_findings: 128,
             stock_contact: camlib::stock_contact::Options::default(),
         },
+        kinematics: None,
+        initial_rotary_rad: None,
     }
 }
 fn definition(m: &Model) -> serde_json::Value {

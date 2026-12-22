@@ -85,7 +85,8 @@ missing coverage requires explicit `accept={"unchecked_machine"}`. Head/table
 kinematics, convex mesh fixtures, independent-axis rapid envelopes, absolute
 travel limits and complete declared tool-change/indexing routes apply to actual
 decoded output. [Machine checking](docs/machine.md) explains conservative
-refusals, overhang/rotary limits (#1/#2), and external setup premises.
+refusals, turning tables and heads, overhang limits (#1), and external setup
+premises.
 
 Postprocessors: every machine is a `camlib.post.Machine` with a declared dialect
 (`GCodeDialect.linuxcnc()` for LinuxCNC). Documented Python controller posts:

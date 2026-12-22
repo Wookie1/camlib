@@ -241,6 +241,8 @@ fn machine_findings(m: &StreamManifest, moves: &[Motion], rapid_mode: RapidMode)
             max_findings: 128,
             stock_contact: camlib::stock_contact::Options::default(),
         },
+        kinematics: None,
+        initial_rotary_rad: None,
     };
     let definition = json!({"machine": {"frame": WorkFrame::identity(),
         "work_to_machine": model.work_to_machine, "work_offset": 1,
