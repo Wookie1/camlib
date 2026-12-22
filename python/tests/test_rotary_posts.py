@@ -1228,7 +1228,6 @@ class LoweredByTheEngine(unittest.TestCase):
                     s = sum((t - x) * v for t, x, v in zip(tip, tips[0], d)) / sum(v * v for v in d)
                     self.assertLess(math.dist(tip, [x + s * v for x, v in zip(tips[0], d)]), 0.01)
 
-
     def test_a_screw_round_the_bar_is_one_block(self):
         # A planner writes a straight joint move as a chain of short moves: three turns at 20 mm from the axis and 12
         # along, in 900. On a machine with one rotary joint that is one line, however many moves are read at a time.
