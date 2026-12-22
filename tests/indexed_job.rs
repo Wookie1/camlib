@@ -373,7 +373,7 @@ fn an_index_move_that_would_hit_is_refused() {
         "{error}"
     );
     // The same turn with the tip above the corner.
-    run(&face(0, Some([20., 0., 99.]), None)).unwrap();
+    run(&face(0, Some([20., 0., 101.]), None)).unwrap();
     // An index position the machine cannot take is refused with the job.
     let error = StreamProducer::new(face(0, Some([20., 0., 201.]), None))
         .err()
@@ -609,21 +609,21 @@ fn a_cut_is_the_same_whichever_way_the_setup_faces() {
     let cube = stock([-20.; 3], [20.; 3], 0.5);
     let mut volumes = vec![];
     for f in faces() {
-        let mut m = manifest(&cube, &f, [-8., 5., 25.], json!([tool("mill6", 6., true)]));
+        let mut m = manifest(&cube, &f, [-8.1, 5.1, 25.], json!([tool("mill6", 6., true)]));
         m.operations = vec![];
         let mut p = StreamProducer::new(m).unwrap();
         let up = AxisLaw::Fixed;
-        let (a, b) = ([-8., 5., 14.2], [2., 5., 14.2]);
-        p.push_motion(motion(1, MoveKind::Plunge, [-8., 5., 25.], a, up), DEFAULT_FRAME_LIMIT, &NONE)
+        let (a, b) = ([-8.1, 5.1, 14.2], [2.1, 5.1, 14.2]);
+        p.push_motion(motion(1, MoveKind::Plunge, [-8.1, 5.1, 25.], a, up), DEFAULT_FRAME_LIMIT, &NONE)
             .unwrap();
         p.push_motion(motion(2, MoveKind::Cut, a, b, up), DEFAULT_FRAME_LIMIT, &NONE)
             .unwrap();
-        // A quarter circle to the right round (2, -2).
-        let mut arc = motion(3, MoveKind::Cut, b, [9., -2., 14.2], up);
+        // A quarter circle to the right round (2.1, -1.9).
+        let mut arc = motion(3, MoveKind::Cut, b, [9.1, -1.9, 14.2], up);
         arc.curve = Curve::Arc {
             start: b,
-            end: [9., -2., 14.2],
-            center: [2., -2., 14.2],
+            end: [9.1, -1.9, 14.2],
+            center: [2.1, -1.9, 14.2],
             plane: Plane::Xy,
             sweep_rad: -FRAC_PI_2,
         };

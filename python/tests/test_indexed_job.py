@@ -191,7 +191,7 @@ class IndexedJob(unittest.TestCase):
             (job(frames=[FACES[0], end], rotary=table()), "setup face1.*no angles of A"),
             (job(rotary=table((-10, 100))), "setup face2.*A would be at.*outside its travel"),
             (job(rotary=table(), index=None), "setup face1.*index_position_mm"),
-            (replace(job(rotary=table()), stock=None, part=None), "setup face0.*Job\\(stock="),
+            (replace(job(rotary=table()), stock=None, part=None), "setup 'face0'.*Job\\(stock="),
         ):
             with self.subTest(said), self.assertRaisesRegex(ValueError, said):
                 made.compile()

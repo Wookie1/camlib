@@ -880,13 +880,13 @@ fn after_operation<C: CancelSignal>(
         .manifest()
         .operations
         .get(index)
-        .ok_or("operation index missing")?
-        .clone();
+        .ok_or("operation index missing")?;
     if let Some(motion) = producer.stand_up(op.id(), op.tool())? {
         let what = "standing the tool up along the setup's +Z";
-        push_between(producer, &op, what, motion, true, cancel, send)?;
+        push_between(producer, index, what, motion, true, cancel, send)?;
     }
     let manifest = producer.manifest();
+    let op = &manifest.operations[index];
     let last = index + 1 == manifest.operations.len();
     let mut moves = vec![];
     if let Some(next) = manifest.operations.get(index + 1)
@@ -909,11 +909,12 @@ fn after_operation<C: CancelSignal>(
         }
     }
     for (what, motion) in moves {
-        push_between(producer, &op, &what, motion, false, cancel, send)?;
+        push_between(producer, index, &what, motion, false, cancel, send)?;
     }
     if !last {
         return Ok(());
     }
+    let op = &producer.manifest().operations[index];
     // Planned and proven whole before the first of them is made. What
     // follows the "index" stage belongs to the way to the next setup.
     let steps = producer.index_steps(op.id(), op.tool(), cancel)?;
@@ -939,19 +940,22 @@ fn after_operation<C: CancelSignal>(
     for step in steps {
         match step {
             IndexStep::Move { what, motion } => {
-                push_between(producer, &op, &what, *motion, false, cancel, send)?;
+                push_between(producer, index, &what, *motion, false, cancel, send)?;
             }
-            IndexStep::Events(events) => send_events(producer, &op, events, send)?,
+            IndexStep::Events(events) => {
+                let op = &producer.manifest().operations[index];
+                send_events(producer, op, events, send)?;
+            }
         }
     }
     Ok(())
 }
-/// Check, commit and send one of the run's own moves. `prove`: refuse it when
-/// it is not shown clear of the stock, whatever checks are configured (a move
-/// no person stated).
+/// Check, commit and send one of the run's own moves after operation `index`.
+/// `prove`: refuse it when it is not shown clear of the stock, whatever checks
+/// are configured (a move no person stated).
 fn push_between<C: CancelSignal>(
     producer: &mut StreamProducer,
-    op: &Operation,
+    index: usize,
     what: &str,
     motion: Motion,
     prove: bool,
@@ -960,10 +964,11 @@ fn push_between<C: CancelSignal>(
 ) -> Result<(), String> {
     let (start, end) = (motion.curve.start(), motion.curve.end());
     let named = |e: String| format!("{what} (a rapid from {start:?} to {end:?}): {e}");
+    let manifest = producer.manifest();
+    let op = &manifest.operations[index];
     // An avoid area says where an upright tool may not go; a turning tool is
     // held to the fixtures' own bodies.
     if motion.axis.is_fixed() {
-        let manifest = producer.manifest();
         let tool = manifest
             .tools
             .iter()
