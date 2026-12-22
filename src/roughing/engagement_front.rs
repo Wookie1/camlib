@@ -1755,20 +1755,20 @@ enum LoadCell {
 /// The material cells gathered around `p` (`Layer::gather`) as the load
 /// sums of a step of length `ds` from `p` read them: in the same order,
 /// every run of cells that are half a cell or more inside the cutter at
-/// any point `ds` from `p` as one count, and the cells that are a cell and
-/// a half or more outside it at every such point left out.
+/// any point `ds` from `p` as one count, and the cells that are two cells
+/// and a half or more outside it at every such point left out.
 ///
 /// The steering tries some 26 directions for each step and sums over these
 /// cells for each. A cell within r - c/2 - ds of `p` is within r - c/2 of
 /// every centre tried (the triangle inequality, with `DISTANCE_SLACK` to
 /// spare), so it counts exactly 1 in the area and nothing in the ring each
 /// time: its distance need not be taken 26 times. Likewise a cell beyond
-/// r + 3c/2 + ds counts nothing. The sums are built in the same order with
+/// r + 5c/2 + ds counts nothing. The sums are built in the same order with
 /// the same terms (`add_ones` for a run of ones), so they are the same to
 /// the bit (#192).
 fn step_cells(cells: &[Point], p: Point, ds: f64, r: f64, c: f64, out: &mut Vec<LoadCell>) {
     out.clear();
-    let (inner, outer) = (r - 0.5 * c - ds, r + 1.5 * c + ds);
+    let (inner, outer) = (r - 0.5 * c - ds, r + 2.5 * c + ds);
     let full = if inner >= c {
         inner * inner * (1. - DISTANCE_SLACK)
     } else {
@@ -1819,10 +1819,35 @@ fn area_of(cells: &[LoadCell], p: Point, r: f64, c: f64) -> f64 {
     n * c * c
 }
 
+/// What a cell centre `d` from the cutter's centre counts in the rings of one
+/// cell and of the next cell outside the cutter; `within` is what it counts
+/// inside.
+fn ring_counts(d: f64, within: f64, r: f64, c: f64) -> [f64; 2] {
+    let near = ((r + c - d) / c + 0.5).clamp(0., 1.);
+    let far = ((r + 2. * c - d) / c + 0.5).clamp(0., 1.);
+    [near - within, far - near]
+}
+
+/// The contact angle (rad) at the cutter's rim from the cells counted in the
+/// two rings outside it (`ring_counts`).
+///
+/// A ring one cell wide reads the angle material spans half a cell outside
+/// the rim, not at it. Beside a straight front that is nearly the same, but a
+/// front that curves round the cutter, as every pass inside a pocket meets,
+/// runs close along the rim, and half a cell out the span is wider: by 4 to 7
+/// degrees where the path turns on under half the cutter radius. The next
+/// ring reads it a cell further out, so the rim's own angle is the first
+/// reading less half of what the second adds to it. Where the second reads
+/// less (a strip that ends there, a wall) the first stands.
+fn rim_contact(near: f64, far: f64, r: f64, c: f64) -> f64 {
+    let (first, second) = (near * c / (r + c / 2.), far * c / (r + 1.5 * c));
+    first - 0.5 * (second - first).max(0.)
+}
+
 /// `step_load` over a step's cells (`step_cells`).
 fn step_load_of(cells: &[LoadCell], p: Point, u: Point, r: f64, c: f64) -> (f64, f64) {
-    let (full, none) = smoothing_band(r, c, 1.5);
-    let (mut inside, mut ring) = (0., 0.);
+    let (full, none) = smoothing_band(r, c, 2.5);
+    let (mut inside, mut rings) = (0., [0.; 2]);
     for cell in cells {
         let q = match *cell {
             LoadCell::Full(k) => {
@@ -1844,10 +1869,12 @@ fn step_load_of(cells: &[LoadCell], p: Point, u: Point, r: f64, c: f64) -> (f64,
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
         if v[0] * u[0] + v[1] * u[1] >= 0. {
-            ring += ((r + c - d) / c + 0.5).clamp(0., 1.) - within;
+            let [near, far] = ring_counts(d, within, r, c);
+            rings[0] += near;
+            rings[1] += far;
         }
     }
-    (inside * c * c, ring * c / (r + c / 2.))
+    (inside * c * c, rim_contact(rings[0], rings[1], r, c))
 }
 
 /// Smoothed count of the cells inside the cutter disk at `p` that were not
@@ -1919,20 +1946,21 @@ fn area_plain(cells: &[Point], p: Point, r: f64, c: f64) -> f64 {
 
 /// One sweep over the cells for a step to `p` heading along `u`: the
 /// smoothed material area (mm2) inside the cutter disk, as `area`, and the
-/// estimated contact angle (rad): the material in the ring of one cell just
-/// outside the cutter's leading half, as arc length over its radius. (Behind
-/// the widest point the ring holds the wall the pass leaves beside its own
-/// trail, which the cutter no longer touches.) The exact bound is proven
-/// afterwards (`EngagementFrontPlan::prove`).
+/// estimated contact angle (rad): the material in the rings of one cell and
+/// of the next just outside the cutter's leading half, as arc length over
+/// their radii, taken to the rim (`rim_contact`). (Behind the widest point
+/// the rings hold the wall the pass leaves beside its own trail, which the
+/// cutter no longer touches.) The exact bound is proven afterwards
+/// (`EngagementFrontPlan::prove`).
 ///
 /// As in `area`, only the cells whose count depends on their distance are
-/// measured: those from half a cell inside the cutter to a cell and a half
-/// outside it. Nearer cells add 1 to the area and nothing to the ring;
+/// measured: those from half a cell inside the cutter to two cells and a half
+/// outside it. Nearer cells add 1 to the area and nothing to the rings;
 /// farther cells add nothing to either (`step_load_plain` is the formula).
 #[cfg(test)]
 fn step_load(cells: &[Point], p: Point, u: Point, r: f64, c: f64) -> (f64, f64) {
-    let (full, none) = smoothing_band(r, c, 1.5);
-    let (mut inside, mut ring) = (0., 0.);
+    let (full, none) = smoothing_band(r, c, 2.5);
+    let (mut inside, mut rings) = (0., [0.; 2]);
     for q in cells {
         let v = [q[0] - p[0], q[1] - p[1]];
         let d2 = v[0] * v[0] + v[1] * v[1];
@@ -1947,10 +1975,12 @@ fn step_load(cells: &[Point], p: Point, u: Point, r: f64, c: f64) -> (f64, f64) 
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
         if v[0] * u[0] + v[1] * u[1] >= 0. {
-            ring += ((r + c - d) / c + 0.5).clamp(0., 1.) - within;
+            let [near, far] = ring_counts(d, within, r, c);
+            rings[0] += near;
+            rings[1] += far;
         }
     }
-    let load = (inside * c * c, ring * c / (r + c / 2.));
+    let load = (inside * c * c, rim_contact(rings[0], rings[1], r, c));
     #[cfg(test)]
     {
         let plain = step_load_plain(cells, p, u, r, c);
@@ -1965,17 +1995,19 @@ fn step_load(cells: &[Point], p: Point, u: Point, r: f64, c: f64) -> (f64, f64) 
 /// `step_load` by its formula, every cell measured.
 #[cfg(test)]
 fn step_load_plain(cells: &[Point], p: Point, u: Point, r: f64, c: f64) -> (f64, f64) {
-    let (mut inside, mut ring) = (0., 0.);
+    let (mut inside, mut rings) = (0., [0.; 2]);
     for q in cells {
         let v = [q[0] - p[0], q[1] - p[1]];
         let d = v[0].hypot(v[1]);
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
         if v[0] * u[0] + v[1] * u[1] >= 0. {
-            ring += ((r + c - d) / c + 0.5).clamp(0., 1.) - within;
+            let [near, far] = ring_counts(d, within, r, c);
+            rings[0] += near;
+            rings[1] += far;
         }
     }
-    (inside * c * c, ring * c / (r + c / 2.))
+    (inside * c * c, rim_contact(rings[0], rings[1], r, c))
 }
 
 /// A signal that never fires: for a transform whose caller cannot cancel
@@ -3662,7 +3694,7 @@ impl EngagementFrontPlan {
                 end = 4;
                 break;
             }
-            layer.gather(p, r + ds + 2. * c, &mut cells);
+            layer.gather(p, r + ds + 3. * c, &mut cells);
             // Every sum of this step is taken at a point `ds` from `p`.
             step_cells(&cells, p, ds, r, c, &mut near);
             let f = |phi: f64, layer: &Layer| {
@@ -8397,7 +8429,7 @@ mod tests {
                     [random.next() - 0.5, random.next() - 0.5]
                 };
                 // Cells on the edges of the smoothing bands, exactly.
-                for edge in [r - 0.5 * c, r + 0.5 * c, r + 1.5 * c, r] {
+                for edge in [r - 0.5 * c, r + 0.5 * c, r + 1.5 * c, r + 2.5 * c, r] {
                     cells.push([p[0] + edge, p[1]]);
                     cells.push([p[0], p[1] - edge]);
                     cells.push([p[0] + 0.6 * edge, p[1] + 0.8 * edge]);
@@ -8554,7 +8586,7 @@ mod tests {
                     .iter()
                     .copied()
                     .filter(|q| (q[0] - p[0]) * a.cos() + (q[1] - p[1]) * a.sin() > cut - r)
-                    .filter(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= r + ds + 2. * c)
+                    .filter(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= r + ds + 3. * c)
                     .collect();
                 step_cells(&cells, p, ds, r, c, &mut near);
                 runs += near
@@ -8582,6 +8614,45 @@ mod tests {
                 }
             }
             assert!(runs > 100, "{runs}");
+        }
+    }
+
+    /// The contact a step reads off the grid against its closed form. The
+    /// cutter's centre runs on a circle of radius `path` round O and all
+    /// within `front` of O is cleared, so the rim meets material from the
+    /// point straight out from O to the angle phi where
+    /// front^2 = path^2 + r^2 + 2 path r cos(phi). For one path and phi, 24
+    /// places on the grid: single readings scatter by some degrees with where
+    /// the cells fall, and the steering's own bisection meets them all, so it
+    /// is their mean that must be true. (The nearest ring alone reads 3.4 to
+    /// 7.3 degrees too much on the two tighter paths.)
+    #[test]
+    fn a_steps_contact_is_read_at_the_rim_where_the_front_curves() {
+        for (r, c) in [(5., 0.25), (6., 0.25), (2., 0.1)] {
+            for path in [0.4 * r, 0.7 * r, 1.5 * r] {
+                for phi in [30f64, 45., 64.] {
+                    let front =
+                        (path * path + r * r + 2. * path * r * phi.to_radians().cos()).sqrt();
+                    let mut error = 0.;
+                    for place in 0..24 {
+                        let t = TAU * place as f64 / 24. + 0.03;
+                        let p = [0.11 * c * place as f64, 0.07 * c * place as f64];
+                        let o = [p[0] - path * t.cos(), p[1] - path * t.sin()];
+                        let n = ((r + 3. * c) / c) as i64 + 4;
+                        let cells: Vec<Point> = (-n..n)
+                            .flat_map(|i| (-n..n).map(move |j| (i, j)))
+                            .map(|(i, j)| [(i as f64 + 0.5) * c, (j as f64 + 0.5) * c])
+                            .filter(|q| (q[0] - o[0]).hypot(q[1] - o[1]) > front)
+                            .collect();
+                        let (_, contact) = step_load(&cells, p, [-t.sin(), t.cos()], r, c);
+                        error += (contact.to_degrees() - phi) / 24.;
+                    }
+                    assert!(
+                        error.abs() < 2.,
+                        "r {r}, c {c}, path {path}, {phi} degrees: read {error:+.2} off"
+                    );
+                }
+            }
         }
     }
 
