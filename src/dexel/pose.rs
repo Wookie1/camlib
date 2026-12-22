@@ -1915,7 +1915,7 @@ impl DexelStock {
             // body, shank and holder clear.
             if (indexable.is_none() || setup.is_none())
                 && !self.bodies_clear(&still, pose, fraction, options, &mut budget, cancel)?
-                && !self.follows_its_cut(tool, pose, fraction, options, &mut budget, cancel)?
+                && !self.pose_follows_its_cut(tool, pose, fraction, options, &mut budget, cancel)?
             {
                 self.clear_in_passes(
                     tool,
@@ -2068,7 +2068,7 @@ impl DexelStock {
     /// Whether a straight feed down the tool's own axis, whichever way that
     /// points, takes its neck only into the bore it cuts itself
     /// (`Profile::following`), and the rays show the rest clear.
-    fn follows_its_cut(
+    fn pose_follows_its_cut(
         &self,
         tool: &PreparedAssembly,
         pose: &PoseMove,
