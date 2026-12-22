@@ -14,7 +14,9 @@
 //! What the certificate does not see, every move is proven against by
 //! `ObliqueSurface::check_move` (8.4): the rest of the part, the floor under
 //! the cutter's end, and the shank and holder. The certified deviation is
-//! allowed on the wall itself and nowhere else.
+//! allowed on the wall itself and nowhere else. The checks of a run work the
+//! same certificate out again (`CertifiedWalls`) and allow it on the same
+//! faces of the finished part.
 //!
 //! [`place_on_rulings`] is the same placement for other operations, such as
 //! radial walls round a rotary axis (7.3).
@@ -28,7 +30,7 @@ use crate::{
     stock::{CancelSignal, Stock, StockSpec},
     surface::{
         SurfaceMesh,
-        oblique::{ObliqueSurface, PoseClearance},
+        oblique::{ObliqueSurface, PartPiece, PoseClearance},
     },
     tool::{PreparedAssembly, PreparedCutter, ToolAssembly, valid_id},
 };
@@ -614,22 +616,15 @@ struct Course {
     moves: Vec<(MoveKind, Pose, Pose, Option<f64>)>,
 }
 impl Course {
-    fn go(&mut self, kind: MoveKind, to: Pose, feed: Option<f64>) -> Result<(), String> {
-        let length = norm(sub(to.tip, self.at.tip));
-        if length < 1e-6 {
-            // Numeric safety: a turn of the axis this small moves no point of
-            // a tool by more than rounding.
-            if angle_between(self.at.axis, to.axis) < 1e-9 {
-                return Ok(());
-            }
-            return Err(format!(
-                "near ({:.3}, {:.3}, {:.3}) the cutter's tip stands still while its axis turns, so the move has no feed along a line; hold the cutter's end lower or higher",
-                to.tip[0], to.tip[1], to.tip[2]
-            ));
+    fn go(&mut self, kind: MoveKind, to: Pose, feed: Option<f64>) {
+        // Numeric safety: a step and a turn this small move no point of a
+        // tool by more than rounding. A tip may stand still while the axis
+        // turns: rulings that meet in one point.
+        if norm(sub(to.tip, self.at.tip)) < 1e-6 && angle_between(self.at.axis, to.axis) < 1e-9 {
+            return;
         }
         self.moves.push((kind, self.at, to, feed));
         self.at = to;
-        Ok(())
     }
 }
 
@@ -714,7 +709,7 @@ impl Travel {
         top.max(self.clearance_z).max(from.tip[2]).max(to.tip[2])
     }
     /// From one place outside the stock's box to another, over its top.
-    fn over(&self, course: &mut Course, to: Pose) -> Result<(), String> {
+    fn over(&self, course: &mut Course, to: Pose) {
         let from = course.at;
         let high = self.height(&from, &to);
         let above = |pose: &Pose, z: f64| Pose {
@@ -723,14 +718,14 @@ impl Travel {
         };
         let turns = angle_between(from.axis, to.axis) >= 1e-9;
         let aside = norm([to.tip[0] - from.tip[0], to.tip[1] - from.tip[1], 0.]);
-        course.go(MoveKind::Rapid, above(&from, high), None)?;
+        course.go(MoveKind::Rapid, above(&from, high), None);
         if turns && aside < self.margin {
             // The turn needs a line to go with: up first, then turning down
             // to the other place.
-            course.go(MoveKind::Rapid, above(&from, high + self.margin), None)?;
+            course.go(MoveKind::Rapid, above(&from, high + self.margin), None);
         }
-        course.go(MoveKind::Rapid, above(&to, high), None)?;
-        course.go(MoveKind::Rapid, to, None)
+        course.go(MoveKind::Rapid, above(&to, high), None);
+        course.go(MoveKind::Rapid, to, None);
     }
 }
 
@@ -747,25 +742,7 @@ impl SwarfPlan {
         let tool = assembly.prepare()?;
         check(&op, assembly, spec, initial, first_id)?;
         let body = Body::of(tool.cutter(), op.allowance_mm)?;
-        // The stations' own share of the deviation, first a small part of the
-        // tolerance and, where that is what fails it, a smaller one.
-        let mut laid = lay(&op, &body, op.wall_tolerance_mm / 16., cancel)?;
-        if off(laid.deviation) > op.wall_tolerance_mm {
-            let finer = lay(&op, &body, op.wall_tolerance_mm / 128., cancel)?;
-            if off(finer.deviation) < off(laid.deviation) {
-                laid = finer;
-            }
-        }
-        if off(laid.deviation) > op.wall_tolerance_mm {
-            return Err(if laid.wall_error_mm >= op.wall_tolerance_mm {
-                format!(
-                    "the wall itself is only known to {:.4} mm (its guides' or its face's own error), and wall_tolerance_mm allows {}; give it more closely, or allow more",
-                    laid.wall_error_mm, op.wall_tolerance_mm
-                )
-            } else {
-                too_far(tool.cutter(), op.fit, laid.deviation, op.wall_tolerance_mm)
-            });
-        }
+        let laid = lay_within(&op, tool.cutter(), &body, cancel)?;
         let course = drive(&op, &tool, spec, initial, &laid)?;
         let mut motions = vec![];
         let mut id = first_id;
@@ -981,6 +958,38 @@ fn check(
     )
 }
 
+/// The walls laid out for the cutter with a certified deviation within the
+/// operation's tolerance, or a refusal. It is decided by the operation and the
+/// cutter alone, so that a run's checks come to the same one
+/// (`CertifiedWalls`).
+fn lay_within(
+    op: &SwarfOperation,
+    cutter: &PreparedCutter,
+    body: &Body,
+    cancel: &impl CancelSignal,
+) -> Result<Laid, String> {
+    // The stations' own share of the deviation, first a small part of the
+    // tolerance and, where that is what fails it, a smaller one.
+    let mut laid = lay(op, body, op.wall_tolerance_mm / 16., cancel)?;
+    if off(laid.deviation) > op.wall_tolerance_mm {
+        let finer = lay(op, body, op.wall_tolerance_mm / 128., cancel)?;
+        if off(finer.deviation) < off(laid.deviation) {
+            laid = finer;
+        }
+    }
+    if off(laid.deviation) > op.wall_tolerance_mm {
+        return Err(if laid.wall_error_mm >= op.wall_tolerance_mm {
+            format!(
+                "the wall itself is only known to {:.4} mm (its guides' or its face's own error), and wall_tolerance_mm allows {}; give it more closely, or allow more",
+                laid.wall_error_mm, op.wall_tolerance_mm
+            )
+        } else {
+            too_far(cutter, op.fit, laid.deviation, op.wall_tolerance_mm)
+        });
+    }
+    Ok(laid)
+}
+
 /// Follow the walls with stations that take up to about `share_mm` of the
 /// tolerance, and certify the result.
 fn lay(
@@ -1175,6 +1184,11 @@ fn drive(
     let height = tool.cutter().definition().cutting_length_mm;
     let feed = |from: &Pose, to: &Pose| {
         let tip = norm(sub(to.tip, from.tip));
+        if tip < MIN_LINE_MM {
+            // The tip gives no speed: the lowering holds the tool's own swing
+            // about it to the feed.
+            return op.feed_mm_min;
+        }
         let end = |p: &Pose| along(p.tip, p.axis, height);
         op.feed_mm_min * tip / tip.max(norm(sub(end(to), end(from))))
     };
@@ -1182,16 +1196,16 @@ fn drive(
         let (Some(first), Some(last)) = (onto.first(), away.last()) else {
             return Err("a pass has no leads".into());
         };
-        travel.over(&mut course, travel.out(first))?;
-        course.go(MoveKind::Plunge, *first, Some(op.plunge_mm_min))?;
+        travel.over(&mut course, travel.out(first));
+        course.go(MoveKind::Plunge, *first, Some(op.plunge_mm_min));
         let lead = onto.iter().map(|p| (MoveKind::Lead, p));
         let cut = track.poses.iter().map(|p| (MoveKind::Cut, p));
         let leave = away.iter().map(|p| (MoveKind::Lead, p));
         for (kind, pose) in lead.chain(cut).chain(leave) {
             let feed = feed(&course.at, pose);
-            course.go(kind, *pose, Some(feed))?;
+            course.go(kind, *pose, Some(feed));
         }
-        course.go(MoveKind::Retract, travel.out(last), Some(op.feed_mm_min))?;
+        course.go(MoveKind::Retract, travel.out(last), Some(op.feed_mm_min));
     }
     // The tool ends upright, over where it left the stock.
     let mut end = Pose {
@@ -1199,8 +1213,14 @@ fn drive(
         axis: Z,
     };
     end.tip[2] = travel.height(&course.at, &end);
-    travel.over(&mut course, end)?;
+    travel.over(&mut course, end);
     Ok(course)
+}
+
+/// How deep the certified cut goes into the wall itself: the deviation is
+/// from the wall with its allowance.
+fn into_wall(op: &SwarfOperation, laid: &Laid) -> f64 {
+    (-laid.deviation[0] - op.allowance_mm).clamp(0., op.wall_tolerance_mm)
 }
 
 /// Every move against the part: its deviation allowed on the wall, the
@@ -1213,76 +1233,53 @@ fn prove(
     report: &mut SwarfReport,
     cancel: &impl CancelSignal,
 ) -> Result<(), String> {
-    let mesh = |triangles: Vec<[Vec3; 3]>, surface_error_mm: f64| SurfaceMesh {
-        version: 1,
-        units: "mm".into(),
-        triangles: triangles.into(),
-        surface_error_mm,
-        source: serde_json::Value::Null,
-    };
-    // The deviation is from the wall with its allowance.
-    let into = (-laid.deviation[0] - op.allowance_mm).max(0.);
-    let mut targets: Vec<(ObliqueSurface, f64, &str)> = vec![];
-    let mut add = |triangles: Vec<[Vec3; 3]>, error: f64, allowed: f64, name: &'static str| {
-        if triangles.is_empty() {
-            return Ok::<(), String>(());
-        }
-        let surface = ObliqueSurface::new(&mesh(triangles, error), cancel)?;
-        targets.push((surface, allowed, name));
-        Ok(())
-    };
-    if let Some(part) = &op.part {
-        // The wall's triangles are within this of its rulings; the cut goes
-        // `into` it, which counts the same errors again: they may lie the
-        // other way.
-        let near = into + laid.wall_error_mm + part.surface_error_mm + 1e-6;
-        let [wall, rest] = proof::split(&part.triangles, &laid.rulings, near, cancel)?;
-        add(wall, 0., near + op.gouge_tolerance_mm, "wall")?;
-        add(
-            rest,
-            part.surface_error_mm,
-            op.gouge_tolerance_mm,
-            "rest of the part",
-        )?;
+    let into = into_wall(op, laid);
+    let (whole, split) = if let Some(part) = &op.part {
+        let walls = CertifiedWalls::new(laid.rulings.clone(), into, laid.wall_error_mm);
+        (
+            ObliqueSurface::new(part, cancel)?,
+            walls.split(part, cancel)?,
+        )
     } else {
         let (triangles, bend) = faceted(&laid.rulings, op.gouge_tolerance_mm / 4.);
-        add(triangles, bend, into + op.gouge_tolerance_mm, "wall")?;
-    }
+        let mesh = mesh_of(triangles, bend);
+        let split = WallSplit {
+            into_mm: into,
+            wall: Some(ObliqueSurface::new(&mesh, cancel)?),
+            rest: None,
+        };
+        (ObliqueSurface::new(&mesh, cancel)?, split)
+    };
     let frame = WorkFrame::identity();
     for motion in motions {
         let pose = PoseMove::of(motion, &frame, op.tolerance_mm, None)?;
-        let mut proven = true;
-        for (surface, allowed, name) in &targets {
-            let found = surface.check_move(
-                tool,
-                &pose,
-                *allowed,
-                op.holder_clearance_mm,
-                PROOF_TESTS,
-                cancel,
-            )?;
-            match found {
-                PoseClearance::Clear => {}
-                PoseClearance::Gouge {
-                    depth_mm, point, ..
-                } => {
-                    return Err(format!(
-                        "swarf {}: near ({:.3}, {:.3}, {:.3}) the tool comes {depth_mm:.4} mm into the {name}, where {allowed:.4} mm is allowed: raise the cutter's end or hold it on the floor, use a smaller cutter or lead radius, or a longer stickout if it is the shank or holder",
-                        op.id, point[0], point[1], point[2]
-                    ));
-                }
-                PoseClearance::Unproven { reason, .. } => {
-                    proven = false;
-                    report
-                        .first_unproven
-                        .get_or_insert_with(|| format!("motion {}: {reason}", motion.id));
-                }
+        let (found, name) = split.check_move(
+            &whole,
+            tool,
+            &pose,
+            op.gouge_tolerance_mm,
+            op.holder_clearance_mm,
+            PROOF_TESTS,
+            cancel,
+        )?;
+        match found {
+            PoseClearance::Clear => report.proven_moves += 1,
+            PoseClearance::Gouge {
+                depth_mm, point, ..
+            } => {
+                let certified = if name == WALL { into } else { 0. };
+                let allowed = certified + op.gouge_tolerance_mm;
+                return Err(format!(
+                    "swarf {}: near ({:.3}, {:.3}, {:.3}) the tool comes {depth_mm:.4} mm into the {name}, where {allowed:.4} mm is allowed: raise the cutter's end or hold it on the floor, use a smaller cutter or lead radius, or a longer stickout if it is the shank or holder",
+                    op.id, point[0], point[1], point[2]
+                ));
             }
-        }
-        if proven {
-            report.proven_moves += 1;
-        } else {
-            report.unproven_moves += 1;
+            PoseClearance::Unproven { reason, .. } => {
+                report.unproven_moves += 1;
+                report
+                    .first_unproven
+                    .get_or_insert_with(|| format!("motion {}: {reason}", motion.id));
+            }
         }
     }
     Ok(())
@@ -1306,4 +1303,210 @@ fn faceted(rulings: &[[Vec3; 2]], error_mm: f64) -> (Vec<[Vec3; 3]>, f64) {
         }
     }
     (out, bend)
+}
+
+// What a run's own checks may know of a certificate.
+
+/// A swarf operation whose certificate a run's checks are to know of although
+/// the run does not plan it: a program read back, or walls that a setup before
+/// this one cut.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarfWalls<G = SurfaceMesh> {
+    pub operation: SwarfOperation<G>,
+    pub tool: ToolAssembly,
+    /// Places the operation's coordinates in the stock's.
+    pub frame: WorkFrame,
+    /// Cut by a setup before this run: no move of this run is its.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
+}
+impl<G> SwarfWalls<G> {
+    pub(crate) fn map_geometry<H, E>(
+        self,
+        f: &mut impl FnMut(G) -> Result<H, E>,
+    ) -> Result<SwarfWalls<H>, E> {
+        Ok(SwarfWalls {
+            operation: self.operation.map_geometry(f)?,
+            tool: self.tool,
+            frame: self.frame,
+            earlier: self.earlier,
+        })
+    }
+}
+
+/// A certified deviation that a run's checks allowed on a swarf operation's
+/// own walls, and nowhere else.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WallDeviation {
+    pub operation: String,
+    /// The operation is of a setup before this run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
+    /// The deepest its cut goes into its walls, certified.
+    pub certified_mm: f64,
+    /// The operation's own `wall_tolerance_mm`, which bounds it.
+    pub wall_tolerance_mm: f64,
+    /// The moves of this run (since it was resumed, if it was) that were
+    /// proven only with it.
+    pub moves: u64,
+}
+
+/// The walls of a swarf operation and how deep its cut goes into them, worked
+/// out again from the operation: a check takes no number from a report.
+#[derive(Clone, Debug)]
+pub(crate) struct CertifiedWalls {
+    rulings: Vec<[Vec3; 2]>,
+    /// The deepest cut into the walls, their own error included.
+    pub into_mm: f64,
+    /// The walls that were asked for are within this of the rulings'.
+    wall_error_mm: f64,
+    /// The box that holds the rulings.
+    low: Vec3,
+    high: Vec3,
+}
+impl CertifiedWalls {
+    fn new(rulings: Vec<[Vec3; 2]>, into_mm: f64, wall_error_mm: f64) -> Self {
+        let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in rulings.iter().flatten() {
+            for k in 0..3 {
+                low[k] = low[k].min(p[k]);
+                high[k] = high[k].max(p[k]);
+            }
+        }
+        Self {
+            rulings,
+            into_mm,
+            wall_error_mm,
+            low,
+            high,
+        }
+    }
+    /// The certificate of an operation, its walls in its own coordinates.
+    pub fn of(
+        op: &SwarfOperation,
+        assembly: &ToolAssembly,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let positive = |v: f64| v.is_finite() && v > 0. && v <= 1e6;
+        if op.walls.is_empty()
+            || op.tool != assembly.id
+            || ![op.wall_tolerance_mm, op.lead_radius_mm, op.lead_angle_deg]
+                .into_iter()
+                .chain(op.depth_mm)
+                .all(positive)
+            || op.lead_angle_deg > 90.
+            || !(0. ..=1e6).contains(&op.allowance_mm)
+            || !(1e-7..=0.01).contains(&op.tolerance_mm)
+        {
+            return Err(format!(
+                "swarf {}: its walls cannot be certified for the checks: it needs walls, its own tool, positive tolerances, leads and depth, and an allowance that is not negative",
+                op.id
+            ));
+        }
+        let tool = assembly.prepare()?;
+        let body = Body::of(tool.cutter(), op.allowance_mm)?;
+        let laid = lay_within(op, tool.cutter(), &body, cancel)?;
+        let into_mm = into_wall(op, &laid);
+        Ok(Self::new(laid.rulings, into_mm, laid.wall_error_mm))
+    }
+    /// The same walls in the coordinates `frame` places these in.
+    pub fn placed(&self, frame: &WorkFrame) -> Self {
+        let rulings = self.rulings.iter();
+        Self::new(
+            rulings.map(|r| r.map(|p| frame.to_design(p))).collect(),
+            self.into_mm,
+            self.wall_error_mm,
+        )
+    }
+    /// How far a place is beyond what the certified cut reaches of the walls,
+    /// at the least and at the most; infinite where that is far.
+    pub fn beyond(&self, x: Vec3) -> [f64; 2] {
+        // Numeric safety: a millimetre past that nothing asks how far.
+        let reach = self.into_mm + self.wall_error_mm + 1.;
+        let near = (0..3).all(|k| (self.low[k] - reach..=self.high[k] + reach).contains(&x[k]));
+        let found = near
+            .then(|| wall::nearest(&self.rulings, 0..self.rulings.len() - 1, x))
+            .flatten();
+        found.map_or([f64::INFINITY; 2], |f| {
+            let over = f.distance - self.into_mm;
+            [over - self.wall_error_mm, over + self.wall_error_mm]
+        })
+    }
+    /// A surface of the part sorted into these walls and the rest of it.
+    pub fn split(
+        &self,
+        surface: &SurfaceMesh,
+        cancel: &impl CancelSignal,
+    ) -> Result<WallSplit, String> {
+        let error = surface.surface_error_mm;
+        // The part's facets of the wall are within this of its rulings.
+        let near = self.into_mm + self.wall_error_mm + error + 1e-6;
+        let [wall, rest] = proof::split(&surface.triangles, &self.rulings, near, cancel)?;
+        let index = |triangles: Vec<[Vec3; 3]>| {
+            (!triangles.is_empty())
+                .then(|| ObliqueSurface::new(&mesh_of(triangles, error), cancel))
+                .transpose()
+        };
+        Ok(WallSplit {
+            into_mm: self.into_mm,
+            wall: index(wall)?,
+            rest: index(rest)?,
+        })
+    }
+}
+
+/// What a check calls the two sorts of a part's facets.
+const WALL: &str = "wall";
+const REST: &str = "rest of the part";
+
+/// The part's surface sorted into a swarf operation's own walls and the rest.
+pub(crate) struct WallSplit {
+    into_mm: f64,
+    wall: Option<ObliqueSurface>,
+    rest: Option<ObliqueSurface>,
+}
+impl WallSplit {
+    /// `ObliqueSurface::check_move` with the certified deviation allowed to
+    /// the cutter's side on the walls, on top of the gouge tolerance that
+    /// holds everywhere, and which facets it is about. `whole` is the surface
+    /// that was split.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_move(
+        &self,
+        whole: &ObliqueSurface,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        gouge_tolerance_mm: f64,
+        clearance_mm: f64,
+        max_tests: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<(PoseClearance, &'static str), String> {
+        // The rest first: a cut there is the one to report.
+        let rest = self.rest.as_ref().map(|surface| PartPiece {
+            name: REST,
+            surface,
+            depth_mm: gouge_tolerance_mm,
+            end_mm: None,
+        });
+        let wall = self.wall.as_ref().map(|surface| PartPiece {
+            name: WALL,
+            surface,
+            depth_mm: self.into_mm + gouge_tolerance_mm,
+            end_mm: Some(gouge_tolerance_mm),
+        });
+        let pieces: Vec<PartPiece<'_>> = rest.into_iter().chain(wall).collect();
+        whole.check_pieces(&pieces, tool, pose, clearance_mm, max_tests, cancel)
+    }
+}
+
+fn mesh_of(triangles: Vec<[Vec3; 3]>, surface_error_mm: f64) -> SurfaceMesh {
+    SurfaceMesh {
+        version: 1,
+        units: "mm".into(),
+        triangles: triangles.into(),
+        surface_error_mm,
+        source: serde_json::Value::Null,
+    }
 }

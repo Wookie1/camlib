@@ -57,6 +57,7 @@
 use super::*;
 use crate::flat::{Index, Section, enclosing_end, enclosing_sections};
 use crate::motion::{Curve, Motion, Plane, Vec3};
+use crate::multiaxis::swarf::{CertifiedWalls, WallDeviation};
 use crate::tool::PreparedAssembly;
 use std::collections::HashMap;
 
@@ -102,6 +103,18 @@ pub struct SweepProofReport {
     /// None when the proof decides every such cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undecided: Option<UndecidedCell>,
+    /// The certified deviations that swarf operations were allowed on their
+    /// own walls: their moves are proven with them, and a cell over such a
+    /// wall whose stock lies no deeper than they reach counts among the
+    /// report's possible-only gouge cells, for the proof to decide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certified: Vec<WallDeviation>,
+    /// Those cells.
+    #[serde(default, skip_serializing_if = "is_none_of_them")]
+    pub certified_cells: usize,
+}
+fn is_none_of_them(cells: &usize) -> bool {
+    *cells == 0
 }
 
 /// The most unproven moves a report lists; `unproven_moves` counts them all.
@@ -304,6 +317,9 @@ pub(crate) struct SweepProof {
     footprints_complete: bool,
     seen: Vec<u32>,
     stamp: u32,
+    /// The walls of swarf operations with what is certified of them, in the
+    /// stock's coordinates (`certify`).
+    certified: Vec<(CertifiedWalls, WallDeviation)>,
 }
 
 /// Why there is no proof, and the two numbers that give one (#668): the
@@ -496,6 +512,7 @@ impl SweepProof {
             footprints_complete: history_complete,
             seen,
             stamp: 0,
+            certified: Vec::new(),
         })
     }
 
@@ -523,6 +540,32 @@ impl SweepProof {
                 self.touched[cell] = false;
             }
         }
+    }
+
+    /// The walls whose certified deviation the check that follows allows.
+    pub(crate) fn certify(&mut self, walls: Vec<(CertifiedWalls, WallDeviation)>) {
+        self.certified = walls;
+    }
+    /// Whether a place in the part is no deeper than the tolerance beyond
+    /// what a swarf operation is certified to cut from its own wall.
+    pub(crate) fn is_certified(&self, x: Vec3) -> bool {
+        self.certified
+            .iter()
+            .any(|(walls, _)| walls.beyond(x)[1] <= self.tolerance)
+    }
+
+    /// Whether one motion is proven, without counting it.
+    pub(crate) fn proves(
+        &mut self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        tolerance_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        self.tool(tool)?;
+        Ok(self
+            .prove(&tool.definition().id, motion, tolerance_mm, cancel)?
+            .is_none())
     }
 
     fn tool(&mut self, tool: &PreparedAssembly) -> Result<(), String> {
@@ -699,8 +742,9 @@ impl SweepProof {
         Ok(())
     }
 
-    /// Count a motion whose tool axis turns, proven against the target's
-    /// facets elsewhere (`surface::oblique`, the same claim): `unproven_at` is
+    /// Count a motion proven against the target's facets elsewhere
+    /// (`surface::oblique`, the same claim), as one whose tool axis turns is,
+    /// or one of a swarf operation on its own wall: `unproven_at` is
     /// the tip where that proof stopped. The tilted assembly may be anywhere
     /// within its own length of the tip, so an unproven motion touches every
     /// cell that near.
@@ -1211,6 +1255,8 @@ impl SweepProof {
             unproven: (self.history_complete && self.footprints_complete)
                 .then(|| self.witnesses.clone()),
             undecided: None,
+            certified: self.certified.iter().map(|(_, d)| d.clone()).collect(),
+            certified_cells: 0,
         }
     }
 
@@ -1226,6 +1272,7 @@ impl SweepProof {
         let reaching = |g: &super::GougeCell| {
             self.moves_reaching(g.cell_index as usize, g.actual_height_mm[1])
         };
+        report.certified_cells = decided.certified;
         report.gouge_moves = deepest_gouge.and_then(reaching);
         report.undecided = decided.deepest_undecided.map(|cell| UndecidedCell {
             moves: reaching(&cell),

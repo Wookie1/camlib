@@ -182,7 +182,11 @@ class SolidCheck:
     Every move is proven not to cut the part deeper than ``gouge_tolerance_mm`` (``tolerance_mm`` when None), whichever
     way the tool points, and its neck, shank and holder to stay ``clearance_mm`` off it. At the end the finished stock
     is compared with the part to ``tolerance_mm``, undercuts included. The run's last verification record (kind
-    ``"solid"``) holds both. ``Job(part=...)`` takes one for the whole job."""
+    ``"solid"``) holds both. ``Job(part=...)`` takes one for the whole job.
+
+    A swarf operation cuts into a wall that twists by a certified deviation (``Swarf.wall_tolerance_mm`` bounds it).
+    That much more is allowed on that operation's own walls and nowhere else, and the record lists it
+    (``deviations``: ``operation``, ``certified_mm``, ``wall_tolerance_mm`` and how many ``moves`` needed it)."""
 
     id: str
     revision: str

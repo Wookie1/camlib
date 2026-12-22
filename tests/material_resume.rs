@@ -82,6 +82,7 @@ fn manifest() -> StreamManifest {
         verification: Some(Config {
             stock_contact: None,
             solid: None,
+            swarf: vec![],
             scene: None,
             material: vec![MaterialCheck {
                 after_operation: None,

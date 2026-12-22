@@ -690,6 +690,8 @@ class RecordedRun:
             # The run's last record: the finished part (SolidCheck).
             report = update.check["report"]
             result["solid"] = {k: report[k] for k in ("target_id", "status", "detail", "solid")}
+            if report.get("deviations"):
+                result["solid"]["deviations"] = report["deviations"]
 
         issue = low if entry[2] & 1 else entry[5]
         while issue and len(result["samples"]) < sample_limit:

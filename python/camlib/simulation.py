@@ -1068,6 +1068,7 @@ class VerificationUpdate:
                     source="solid",
                     moves=report["moves"],
                     solid=report["solid"],
+                    deviations=report.get("deviations", []),
                 )
             return
         if self.check["kind"] != "motion":

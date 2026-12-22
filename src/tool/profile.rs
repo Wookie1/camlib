@@ -374,10 +374,40 @@ impl Solid {
     /// face smaller than the shrink is first taken out by a solid around
     /// this one. None: nothing solid is left.
     pub(crate) fn core(&self, within: f64, top_share: f64) -> Option<Self> {
+        self.core_from(within, within, None, top_share)
+    }
+    /// As `core`, for a wall that the cutter's side is let into by `within`
+    /// where its end may come only `end` deep. A square corner that is moved
+    /// in alike on both its sides leaves each `1 / sqrt(2)` of the way; here a
+    /// flat end face is moved in no farther than `core(end)` has it, and the
+    /// sides get nearly all of `within`. It lies inside `core(end)`.
+    pub(crate) fn side_core(&self, within: f64, end: f64, top_share: f64) -> Option<Self> {
+        let first = self.rounds[0];
+        if first.radius > 0. || first.center[0] == 0. {
+            // No flat end with a corner to pay for.
+            return self.core(within, top_share);
+        }
+        let raised = self.core(end, top_share)?.heights()[0] - self.heights()[0];
+        // The corner moves by both, square to each other.
+        let by = ((within - raised) * (within + raised)).max(0.).sqrt();
+        self.core_from(
+            within,
+            by.max(raised) * (1. - 1e-12),
+            Some(raised),
+            top_share,
+        )
+        .or_else(|| self.core(within, top_share))
+    }
+    fn core_from(
+        &self,
+        within: f64,
+        mut by: f64,
+        end: Option<f64>,
+        top_share: f64,
+    ) -> Option<Self> {
         let mut outer = *self;
-        let mut by = within;
         for _ in 0..16 {
-            match outer.shrunk(by, by * top_share)? {
+            match outer.shrunk(by, by * top_share, end.unwrap_or(by))? {
                 Shrunk::Core(core, moved) if moved <= within => return Some(core),
                 Shrunk::Core(_, moved) => by *= within / moved * (1. - 1e-9),
                 Shrunk::Around(wider) => outer = wider,
@@ -392,7 +422,9 @@ impl Solid {
         out.rounds[at + 1..out.count].copy_from_slice(&self.rounds[at + 1 + drop..self.count]);
         out
     }
-    fn shrunk(&self, by: f64, top: f64) -> Option<Shrunk> {
+    /// Its sides moved in by `by`, its top face by `top` and a flat end face by
+    /// `end`.
+    fn shrunk(&self, by: f64, top: f64, end: f64) -> Option<Shrunk> {
         for (i, c) in self.rounds().iter().enumerate() {
             if c.radius > 0. && c.radius < by {
                 let at = meet(c.from, c.support(c.from), c.to, c.support(c.to))?;
@@ -404,7 +436,16 @@ impl Solid {
             }
         }
         // Where a side of normal `n` through `p` is once moved in.
-        let moved_in = |p: Pair, n: Pair| dot(p, n) - if n == UP { top } else { by };
+        let moved_in = |p: Pair, n: Pair| {
+            dot(p, n)
+                - if n == UP {
+                    top
+                } else if n == DOWN {
+                    end
+                } else {
+                    by
+                }
+        };
         let mut out = *self;
         for (i, c) in self.rounds().iter().enumerate() {
             if c.radius > 0. {
@@ -935,6 +976,47 @@ mod tests {
         let block = Solid::frustum([0., 5.], [3., 3.]).core(0.01, 0.).unwrap();
         assert!((block.support(OUT) - (3. - 0.01 / 2f64.sqrt())).abs() < 1e-9);
         assert_eq!(block.support(UP), 5.);
+    }
+
+    #[test]
+    fn a_side_core_gives_a_square_corner_its_whole_depth_on_the_side() {
+        // Let in by 0.07 mm where the end may come 0.015: the end is moved in
+        // by 0.015 / sqrt(2) = 0.010607, as for the rest of the part, and the
+        // sides by sqrt(0.07^2 - 0.010607^2) = 0.069192, not 0.07 / sqrt(2) =
+        // 0.0495.
+        let (within, end) = (0.07, 0.015);
+        let block = Solid::frustum([0., 5.], [3., 3.]);
+        let core = block.side_core(within, end, 0.).unwrap();
+        assert!((core.support(OUT) - (3. - 0.069_191_8)).abs() < 1e-6);
+        assert!((core.support(DOWN) + end / 2f64.sqrt()).abs() < 1e-9);
+        let taper = Solid::frustum([0., 20.], [3., 4.4]);
+        let ball = Solid::new(&[
+            Round {
+                center: [0., 3.],
+                radius: 3.,
+                from: DOWN,
+                to: OUT,
+            },
+            Round::sharp([3., 12.], OUT, UP),
+        ]);
+        for solid in [block, taper, ball] {
+            for (within, end) in [(0.07, 0.015), (0.02, 0.01), (0.0101, 0.01)] {
+                let core = solid.side_core(within, end, 0.).unwrap();
+                let rest = solid.core(end, 0.).unwrap();
+                for k in 0..=400 {
+                    let angle = std::f64::consts::PI * (k as f64 / 400. - 0.5);
+                    let n = [angle.cos().max(0.), angle.sin()];
+                    // No point of the solid is farther from it than allowed,
+                    // and it lies inside the core for the rest of the part.
+                    let (gap, _) = core.separation(solid.support_point(n));
+                    assert!(gap <= within * (1. + 1e-9), "{within} {end}: {gap}");
+                    let (depth, _) = rest.separation(core.support_point(n));
+                    assert!(depth <= 1e-9, "{within} {end}: {depth}");
+                }
+                let gain = solid.support(OUT) - core.support(OUT);
+                assert!(gain >= within * 0.7, "{within} {end}: {gain}");
+            }
+        }
     }
 
     /// The signed distance against the least distance to a finely sampled

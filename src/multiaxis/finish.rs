@@ -39,7 +39,9 @@ use super::{
 };
 use crate::{
     kinematics::{Kinematics, PreparedKinematics, angle_between},
-    motion::{Coolant, Curve, Event, Motion, MoveKind, SpindleDirection, Vec3, WorkFrame},
+    motion::{
+        Coolant, Curve, Event, MIN_LINE_MM, Motion, MoveKind, SpindleDirection, Vec3, WorkFrame,
+    },
     pocket::ResidualStatus,
     stock::{CancelSignal, Stock, StockSpec},
     surface::{SurfaceMesh, oblique::ObliqueSurface},
@@ -1801,15 +1803,17 @@ impl MultiaxisPlan {
 
 /// The tip's feed on a cut: the programmed one, or less where the contact
 /// point would run faster over the part than that (the axis swinging about
-/// a tip that hardly moves).
+/// a tip that hardly moves). A tip that stands still has no speed to give:
+/// the lowering holds the tool's own swing to the programmed feed then.
 fn cut_feed(feed: f64, tip: f64, contact: f64) -> f64 {
     let share = tip / contact.max(1e-300);
-    if share >= 0.999 {
+    if share >= 0.999 || tip < MIN_LINE_MM {
         return feed;
     }
-    // Down to a tenth of a mm/min, so rounding makes no feed of its own.
+    // Down to a tenth of a mm/min, so rounding makes no feed of its own; a
+    // share too small for that is taken as it is.
     let slower = (feed * share * 10.).floor() / 10.;
-    slower.max(feed * 1e-3)
+    if slower > 0. { slower } else { feed * share }
 }
 
 fn validate(
@@ -1973,6 +1977,12 @@ mod tests {
         assert_eq!(cut_feed(600., 1., 1.), 600.);
         // The tip covers a quarter of what the contact does.
         assert_eq!(cut_feed(600., 0.25, 1.), 150.);
-        assert_eq!(cut_feed(600., 0., 1.), 0.6);
+        // A thousandth of a millimetre while the contact goes one: a tenth
+        // of a second for it, as at 600 mm/min, and not the time of a tip
+        // feed that was rounded up.
+        assert_eq!(cut_feed(600., 1e-3, 1.), 0.6);
+        assert!((cut_feed(600., 1e-6, 1.) - 6e-4).abs() < 1e-15);
+        // A tip that stands still: the lowering times the turn.
+        assert_eq!(cut_feed(600., 0., 1.), 600.);
     }
 }

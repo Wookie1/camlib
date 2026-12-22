@@ -2,7 +2,9 @@
 
 `camlib.planning` compares explicitly supplied three-axis milling recipes using
 ordinary jobs, native toolpaths, actual decoded stock replay and the existing
-machine/release checks. It produces advice, never an NC release.
+machine/release checks. It produces advice, never an NC release. Machines with
+rotary joints are outside it: it compares scheduled feeds, which such a machine
+does not take.
 
 The caller still supplies stock, geometry, fixtures, tool assemblies and their
 register/calibration settings, cutting data, machine/controller declarations,

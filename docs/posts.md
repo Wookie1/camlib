@@ -639,7 +639,8 @@ The example posts build both from the control's settings
 (`<control>.rotary_words(...)`, `<control>.define_machine(...)`). What each
 control's words mean is quoted from its manual in
 [Multi-axis controllers](multi-axis-controllers.md); the mathematics is in
-[Multi-axis machining](multi-axis.md).
+[Multi-axis machining](multi-axis.md). Whole jobs, and how to check a machine's
+signs before it cuts, are in the [multi-axis guide](multi-axis-guide.md).
 
 `post_setups` writes one program from several setups of a part:
 
@@ -733,7 +734,9 @@ says so.
 ends, so that tip and axis stay within `Machine.tolerance_mm` and
 `RotaryWords.axis_tolerance_deg` over the whole block, and every joint within
 its rate. Blocks that turn an axis are timed with `G93` where the control has
-it, and otherwise by the control's own rule for `F`.
+it, and otherwise by the control's own rule for `F`. Where the tip stands still
+while the tool turns about it, the block is timed so that the spindle's gauge
+point keeps the programmed feed.
 
 **What is checked.** The decoder has the program's text and the declared
 machine alone. It keeps the control's modes, reads each rotary word by the
@@ -952,7 +955,9 @@ definition, arc output). A block that does not decode to its planned event is
 an error, as in Python: nothing is released.
 
 Not supported yet in Rust, and refused with a message: lathe setups (the
-turning replay) and `schedule_post_feeds`.
+turning replay), `schedule_post_feeds`, and on a machine with rotary axes a head
+that swivels, a tool that turns while it cuts, every mode but `joints`, and a
+control that reads its rotary words within a turn.
 
 ### Named controller posts
 

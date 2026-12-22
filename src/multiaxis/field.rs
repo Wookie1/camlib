@@ -224,6 +224,42 @@ pub struct Placed {
 /// passed.
 const MAX_TESTS: usize = 1 << 20;
 
+/// The search for the least tilt (`Placer::avoid`): how far apart its rings
+/// are, and the directions of a ring at most.
+const RING_RAD: f64 = std::f64::consts::PI / 90.;
+/// How near the tilt found is to the least that clears (degrees): the two
+/// steps of `FINE` that `Placer::settle` may leave, the one that `lower` does,
+/// and `ALIKE`.
+pub const TILT_ERROR_DEG: f64 = 0.1;
+const FINE: f64 = TILT_ERROR_DEG / 4. * std::f64::consts::PI / 180.;
+/// Two tilts nearer than this are alike.
+const ALIKE: f64 = FINE;
+
+/// A contact and the axis wanted there, with the directions to lean from it:
+/// `way` turns from `lead` toward `side`.
+struct Around<'a> {
+    contact: &'a Contact,
+    base: Vec3,
+    lead: Vec3,
+    side: Vec3,
+}
+impl Around<'_> {
+    fn axis(&self, way: f64, angle: f64) -> Vec3 {
+        let ((sw, cw), (s, c)) = (metallic::sincos(way), metallic::sincos(angle));
+        unit(std::array::from_fn(|i| {
+            c * self.base[i] + s * (cw * self.lead[i] + sw * self.side[i])
+        }))
+        .unwrap_or(self.base)
+    }
+}
+/// The tool turned from the wanted axis, standing clear.
+#[derive(Clone, Copy)]
+struct Leaning {
+    way: f64,
+    angle: f64,
+    placed: Placed,
+}
+
 /// The tool, the part and the machine a pose is judged with, all in the
 /// setup's coordinates.
 pub struct Placer {
@@ -342,17 +378,24 @@ impl Placer {
             PoseClearance::Clear
         ))
     }
-    /// The tool set on `contact` along `base`, or turned from it by the
-    /// least angle, within `limit` (radians), at which it stands clear.
+    /// The tool set on `contact` along `base`, or turned from it by the least
+    /// angle, within `limit` (radians), at which it stands clear.
     ///
-    /// The angle grows in rings of 2 degrees, each tried in 16 directions
-    /// from `prefer` (the lean of the contact before) or the plane that
-    /// holds the surface's normal. In the first ring that clears anywhere,
-    /// each direction that does is narrowed toward the ring before, and the
-    /// least angle taken; of angles alike the direction nearest the first.
-    /// Between two directions the least may be 2 % smaller
-    /// (1 / cos 11.25 degrees). What is returned is a pose that was proven,
-    /// not one interpolated to.
+    /// The angle grows in rings of 2 degrees, each tried in directions no more
+    /// than 2 degrees of arc apart and at least 16 of them, from `prefer` (the
+    /// lean of the contact before) or the plane that holds the surface's
+    /// normal. In the first ring that clears anywhere a least is near each
+    /// direction that needs no more than its two neighbours do: from there
+    /// `settle` follows it down between the directions. The ring after it is
+    /// looked at too, for a way out that was still narrower than the
+    /// directions are apart. Of angles within `ALIKE` of the least the first is
+    /// taken, outward from the first direction, so that neighbouring contacts
+    /// lean alike.
+    ///
+    /// What is returned is a pose that was proven, not one interpolated to.
+    /// Its angle is within `TILT_ERROR_DEG` of the least, wherever the way out
+    /// there is at least 2 degrees wide 2 degrees farther on; a narrower slot
+    /// between obstacles may be passed over.
     pub fn avoid(
         &self,
         contact: &Contact,
@@ -361,8 +404,6 @@ impl Placer {
         prefer: Option<Vec3>,
         cancel: &impl CancelSignal,
     ) -> Result<Result<Placed, Blocked>, String> {
-        const RINGS_RAD: f64 = std::f64::consts::PI / 90.;
-        const DIRECTIONS: usize = 16;
         let why = match self.place(contact, base, cancel)? {
             Ok(placed) => return Ok(Ok(placed)),
             Err(why) => why,
@@ -374,45 +415,138 @@ impl Placer {
             .and_then(|p| tangent(p, base))
             .or_else(|| tangent(contact.normal, base))
             .unwrap_or_else(|| square_to(base));
-        let side = cross(base, lead);
-        // Outward from the first direction to either side of it.
-        let directions: Vec<Vec3> = (0..DIRECTIONS)
-            .map(|k| {
-                let step = k.div_ceil(2) as f64 * if k % 2 == 1 { 1. } else { -1. };
-                let (s, c) = metallic::sincos(step * std::f64::consts::TAU / DIRECTIONS as f64);
-                std::array::from_fn(|i| c * lead[i] + s * side[i])
-            })
-            .collect();
-        let toward = |d: Vec3, angle: f64| {
-            let (s, c) = metallic::sincos(angle);
-            unit(std::array::from_fn(|i| c * base[i] + s * d[i])).unwrap_or(base)
+        let search = Around {
+            contact,
+            base,
+            lead,
+            side: cross(base, lead),
         };
-        let rings = (limit / RINGS_RAD).ceil() as usize;
+        let rings = (limit / RING_RAD).ceil() as usize;
+        let mut best: Option<Leaning> = None;
+        // The first ring that clears: what each of its directions needs.
+        let mut held: Vec<Option<Leaning>> = vec![];
         for ring in 1..=rings {
-            let angle = (ring as f64 * RINGS_RAD).min(limit);
-            let mut least: Option<(f64, Placed)> = None;
-            for &d in &directions {
-                let Ok(found) = self.place(contact, toward(d, angle), cancel)? else {
-                    continue;
-                };
-                let (mut low, mut high, mut best) = ((angle - RINGS_RAD).max(0.), angle, found);
-                for _ in 0..5 {
-                    let middle = (low + high) / 2.;
-                    match self.place(contact, toward(d, middle), cancel)? {
-                        Ok(nearer) => (high, best) = (middle, nearer),
-                        Err(_) => low = middle,
-                    }
-                }
-                // Alike: nearer than the narrowing resolves.
-                if least.is_none_or(|(so_far, _)| high < so_far - RINGS_RAD / 32.) {
-                    least = Some((high, best));
+            let angle = (ring as f64 * RING_RAD).min(limit);
+            let count = (std::f64::consts::TAU * metallic::sin(angle) / RING_RAD).ceil();
+            let count = (count as usize).max(16);
+            let step = std::f64::consts::TAU / count as f64;
+            // Each direction that clears, narrowed as far as tells which of
+            // its neighbours need more.
+            let mut clear: Vec<Option<Leaning>> = Vec::with_capacity(count);
+            let mut fresh = vec![false; count];
+            for (k, fresh) in fresh.iter_mut().enumerate() {
+                let shown = (!held.is_empty())
+                    .then(|| held[(k * held.len() + count / 2) / count % held.len()])
+                    .flatten();
+                clear.push(match shown {
+                    Some(shown) => Some(shown),
+                    None => match self.leaning(&search, k as f64 * step, angle, cancel)? {
+                        Some(found) => {
+                            *fresh = true;
+                            Some(self.lower(&search, found, RING_RAD / 8., cancel)?)
+                        }
+                        None => None,
+                    },
+                });
+            }
+            let needs = |k: usize| clear[k % count].map_or(f64::INFINITY, |c| c.angle);
+            let mut starts: Vec<(usize, Leaning)> = (0..count)
+                .filter(|&k| {
+                    fresh[k] && needs(k) <= needs(k + 1) && needs(k) <= needs(k + count - 1)
+                })
+                .filter_map(|k| Some((k, clear[k]?)))
+                .collect();
+            starts.sort_by_key(|(k, _)| (*k).min(count - k));
+            for (_, start) in starts {
+                let found = self.settle(&search, start, step, cancel)?;
+                if best.is_none_or(|b| found.angle < b.angle - ALIKE) {
+                    best = Some(found);
                 }
             }
-            if let Some((_, best)) = least {
-                return Ok(Ok(best));
+            if !held.is_empty() {
+                break;
+            }
+            if best.is_some() {
+                held = clear;
             }
         }
-        Ok(Err(why))
+        Ok(best.map(|b| b.placed).ok_or(why))
+    }
+    /// The tool turned by `angle` toward `way`, where it stands clear.
+    fn leaning(
+        &self,
+        search: &Around<'_>,
+        way: f64,
+        angle: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Leaning>, String> {
+        let found = self.place(search.contact, search.axis(way, angle), cancel)?;
+        Ok(found.ok().map(|placed| Leaning { way, angle, placed }))
+    }
+    /// Down one direction from an angle that clears, to within `width` of one
+    /// that does not: in steps that double, then by halves. The base itself
+    /// does not clear.
+    fn lower(
+        &self,
+        search: &Around<'_>,
+        from: Leaning,
+        width: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Leaning, String> {
+        let (mut clear, mut blocked, mut step) = (from, 0., width);
+        while clear.angle - step > 0. {
+            let to = clear.angle - step;
+            match self.leaning(search, from.way, to, cancel)? {
+                Some(found) => (clear, step) = (found, 2. * step),
+                None => {
+                    blocked = to;
+                    break;
+                }
+            }
+        }
+        while clear.angle - blocked > width {
+            let middle = (clear.angle + blocked) / 2.;
+            match self.leaning(search, from.way, middle, cancel)? {
+                Some(found) => clear = found,
+                None => blocked = middle,
+            }
+        }
+        Ok(clear)
+    }
+    /// The least angle near a direction whose neighbours, `apart` to either
+    /// side, need no less. A direction beside the present one that clears at
+    /// `FINE` less is gone over to and followed down; where neither side's
+    /// does, the step to them is halved, until it moves the axis by less than
+    /// half of `FINE`.
+    ///
+    /// How much each direction needs falls toward the least and rises beyond
+    /// it, and between obstacles it is not bent downward on the way. The least
+    /// is never farther off than two steps, so one of the steps tried goes at
+    /// least half way to it and gains at least half of what there is to gain:
+    /// what is missed is at most twice `FINE`. The last step leaves no more,
+    /// where the way out is as wide as it is deep.
+    fn settle(
+        &self,
+        search: &Around<'_>,
+        start: Leaning,
+        apart: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Leaning, String> {
+        let mut at = self.lower(search, start, FINE, cancel)?;
+        let mut step = apart / 2.;
+        while step * metallic::sin(at.angle) > FINE / 2. {
+            let mut better = None;
+            for way in [at.way + step, at.way - step] {
+                if at.angle > FINE && better.is_none() {
+                    better = self.leaning(search, way, at.angle - FINE, cancel)?;
+                }
+            }
+            match better {
+                Some(found) => at = self.lower(search, found, FINE, cancel)?,
+                None => step /= 2.,
+            }
+        }
+        Ok(at)
     }
     /// `placed` where `wanted` is not possible: the axis on the way from it
     /// to `wanted`, as far as the tool still stands clear (8.5, step 4).

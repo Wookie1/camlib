@@ -927,7 +927,7 @@ pub(crate) fn setup_pose(
     }
 }
 /// The frame that places the part in the setup's coordinates.
-fn inverse(frame: &WorkFrame) -> WorkFrame {
+pub(crate) fn inverse(frame: &WorkFrame) -> WorkFrame {
     let row = |k: usize| [frame.x[k], frame.y[k], frame.z[k]];
     WorkFrame {
         origin_mm: into_setup(frame, [0.; 3]),

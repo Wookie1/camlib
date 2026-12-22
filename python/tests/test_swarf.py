@@ -94,6 +94,22 @@ class SwarfTest(unittest.TestCase):
         volume = state.volume()
         self.assertAlmostEqual(volume["removed_lower_mm3"], removed, delta=0.08 * removed)
 
+    def test_an_avoid_area_is_no_use_to_a_leaning_tool(self):
+        options = swarf.twisted_setup()
+        clamp = camlib.PlanarRegion(
+            "clamp", (camlib.Component(camlib.Boundary.polygon(((0, 0), (5, 0), (5, 5), (0, 5)))),)
+        )
+        setup = camlib.Setup(
+            "top",
+            options["stock"],
+            options["tools"],
+            options["operations"],
+            options["initial_position_mm"],
+            avoid=(camlib.AvoidArea(clamp, 20),),
+        )
+        with self.assertRaisesRegex(ValueError, "wall: an avoid area.*a tool that leans"):
+            camlib.Job("avoid", "1", (setup,)).compile()
+
     def test_a_wall_the_cutter_cannot_follow_is_refused_with_its_number(self):
         # Square to the middle, the ends are cut into by about R l^2 t^2 / 2 = 4 * 8^2 * 0.00375^2 / 2 = 0.0018 mm.
         with self.assertRaisesRegex(SimulationError, r"twists too much.*and 0\.001 mm is allowed"):

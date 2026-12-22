@@ -801,6 +801,30 @@ fn a_table_turning_a_quarter_under_the_tip() {
 }
 
 #[test]
+fn a_cut_about_a_still_tip_keeps_the_tool_to_the_feed() {
+    // 0.1 rad about the tip at 600 mm/min: the gauge point, 87.5 mm up, goes 8.75 mm, which takes 0.875 s. The joint,
+    // at 1 rad/s, would do it in 0.1 s, and the end of a 20 mm flank would run at 1200 mm/min.
+    let law = turn_between([0., 0., 1.], trunnion_axis(0.1, 0.)).unwrap();
+    for law_of in [BlockLaw::TipLine, BlockLaw::Joints, BlockLaw::GreatCircle] {
+        for tip in [[0.; 3], [20., 0., 5.]] {
+            let mut plan = [motion(1, tip, tip, law)];
+            let blocks = run(&trunnion(), &plan, [0.; 2], &options(law_of)).unwrap();
+            let total: f64 = blocks.iter().map(|b| b.seconds).sum();
+            assert!((total - 0.875).abs() < 1e-6, "{law_of:?}: {total}");
+            for b in &blocks {
+                // Nothing of the machine's holds it back.
+                assert!(!b.limited && b.motion.feed_mm_min == Some(600.), "{b:?}");
+            }
+            // A rapid has no feed to keep: the joint's rate alone.
+            (plan[0].kind, plan[0].feed_mm_min) = (MoveKind::Rapid, None);
+            let blocks = run(&trunnion(), &plan, [0.; 2], &options(law_of)).unwrap();
+            let total: f64 = blocks.iter().map(|b| b.seconds).sum();
+            assert!((total - 0.1).abs() < 1e-6, "{law_of:?}: {total}");
+        }
+    }
+}
+
+#[test]
 fn feeds_are_lowered_only_past_a_limit_and_to_it() {
     // 10 mm at 600 mm/min is 1 s; A tilts 0.1 rad meanwhile.
     let law = turn_between([0., 0., 1.], trunnion_axis(0.1, 0.)).unwrap();

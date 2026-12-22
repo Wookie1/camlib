@@ -2205,10 +2205,23 @@ deeper refuses the operation, naming the place. A move whose proof runs out
 of work is counted (`unproven_moves`, `first_unproven`) and left to the run's
 own checks.
 
+**In the run's checks.** The checks of the finished part (`Job(part=...)`,
+`SolidCheck`, a surface `MaterialCheck`) allow the same: the moves and the stock
+may go into the wall's own faces by the certified deviation beyond the check's
+`gouge_tolerance_mm`, never by more than `wall_tolerance_mm`; a cut as deep
+anywhere else is a gouge. It holds for the moves as planned, for the posted
+program read back, and for the setups after it on a shared stock. The part's
+report lists it in `deviations`: `operation`, `certified_mm`,
+`wall_tolerance_mm`, how many `moves` needed it, and `earlier` for an operation
+of a setup before. `allowance_mm` is taken off first: a wall left with more stock
+than it is cut into is allowed nothing. Export does not ask for these moves to be
+accepted, and `PostedProgram.material["deviations"]` names them.
+
 A wall whose tool stands upright runs like any three-axis operation. Any
 other needs tri-dexel stock (`DexelStockSpec`) and a machine with the rotary
 joints. Avoid areas and containment do not apply to a tilted tool and are
-refused.
+refused, whether they are the operation's or the setup's: put what to keep off
+into `part`.
 
 ## Chamfer: `Chamfer`
 
@@ -3732,8 +3745,12 @@ with its corner, which leaves the scallops of a small ball.
 
 **Staying clear.** `avoid_tilt_deg` allows the tool to be turned from the
 field's axis where the assembly would touch the part. It is turned by the
-least angle that clears, found by trying 16 directions in 2 degree rings and
-narrowing each that works, and the turn is spread over the contacts beside
+least angle that clears, to within 0.1 degree: rings 2 degrees apart are tried
+in directions no more than 2 degrees apart, and in the first ring that clears,
+and the one after it, each way out is followed down between the directions. That
+holds wherever the way out is at least 2 degrees wide 2 degrees farther on; a
+narrower slot between obstacles may be passed over for a larger turn. The
+turn is spread over the contacts beside
 it. Allow what the job needs: a collision that needs more is reported with
 its place, not cut. A field that already leans the right way needs no turning
 and gives a steadier motion.
@@ -4114,6 +4131,9 @@ whole stock inside the linear travel; the sign `prefer` asks for; the least turn
 the stock, `linear_mm`, whether that whole range is in the travel, `whole_stock_in_travel`, and how the setup's X lies on
 the machine, `x_turn_deg`) and lists every other solution with its `reason`. `RotaryMachine(rotary_deg=...)` states the
 values instead.
+
+`index_position_mm` may be given to the first setup too: a program that is not told where the rotary joints stand at its
+start turns them to that setup there.
 
 ### What is refused, and when
 
@@ -6790,10 +6810,12 @@ gives the `effective_diameter_mm` it used. camlib does not pick cutting data.
 
 ## Not supported
 
-4/5-axis motion. Supplied toolpaths for turning and for plasma/laser cutting
-(`SuppliedToolpath` is three-axis milling). Surface finishing needs surfaces reachable from above (a
-part seen as a height map). Undercuts are cut with `Undercut` on tri-dexel
-stock only; lollipop finishing along an undercut edge (a surface strategy)
-is not supported yet.
+More than two rotary joints. Supplied toolpaths for turning, for plasma/laser
+cutting, or with a tool that turns (`SuppliedToolpath` is three-axis milling, the
+tool along its setup's Z). The finishing operations that keep the tool along the
+setup's Z (`Parallel`, `Waterline`, `Scallop` and the rest) need surfaces
+reachable from there (a part seen as a height map): a face that is not is
+finished from a tilted setup or with `MultiaxisFinish`. Undercuts are cut on
+tri-dexel stock only, with `Undercut` or a finishing pass whose tool leans.
 
 For opt-in drilling tool/rate proposals from explicit manufacturer or shop records, see [Declared drilling recommendations](drilling-cutting-data.md). Existing operations retain the ordinary validation and export path.
