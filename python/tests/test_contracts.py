@@ -65,9 +65,7 @@ class ContractsTest(unittest.TestCase):
         )
         # Tangent 3/4 a side off a ball of radius 2: from (1.6, 0.8) up 7.2 and out 5.4 to the 8 mm of flute.
         taper = math.degrees(math.atan(0.75))
-        tapered = TaperedBallEndMill(
-            "tapered", ball_diameter=4, taper_angle=taper, flute_length=8, overall_length=50
-        )
+        tapered = TaperedBallEndMill("tapered", ball_diameter=4, taper_angle=taper, flute_length=8, overall_length=50)
         self.assertAlmostEqual(tapered.diameter_mm, 14)
         # A 10 mm shank ends the taper 3.4 out, 0.8 + 3.4 / 0.75 up.
         shank = TaperedBallEndMill(
