@@ -983,7 +983,7 @@ class ToolCentrePoint(unittest.TestCase):
         blocks = self.short_blocks(machine.kinematics, lambda k: (10.0, 20.0))
         p = program('swarf', WorkFrame(), blocks, start=(10, 5, 0))
         done = post_setups([(p, CLEAR)], machine)
-        cuts = [line for line in done.lines if line.startswith('G1') and not re.search('[AC]', line)]
+        cuts = [line for line in done.lines if line.startswith('G1 ') and not re.search('[AC]', line)]
         self.assertEqual([numbers(line)['F'] for line in cuts], [900] * 8)
         # The third point, (10.2919, 5.2892), on three decimals.
         self.assertEqual(cuts[2], 'G1 X10.292 Y5.289 Z0 F900')
