@@ -1346,7 +1346,11 @@ class TurnThread:
     times the starts, and each start's passes begin one pitch further out
     along Z (the cut starts at the same spindle angle, so each groove is
     one start's share of a turn round from the last). ``passes`` and
-    ``spring_passes`` are each start's.
+    ``spring_passes`` are each start's. The insert's body is held to the
+    groove as it climbs with that lead (#252): on a lead steep for its
+    diameter a pass is refused where the insert's flank would rub, naming the
+    angle; more flank clearance, or a seat tilted by that angle
+    (``TurningSeat``'s ``inclination_deg``), clears it.
 
     ``alternate_flanks`` (#54) steps the passes down the two flanks in
     turn, by ``infeed_angle_deg``, so both edges of the insert wear alike

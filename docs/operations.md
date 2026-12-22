@@ -5104,23 +5104,40 @@ roughing setup its allowance.
     swept by then (#220). Material the same move cuts later is still there
     when another part of the tool arrives first. So a part may be where
     the move found stock only while it is in the space the face has
-    cleared: where the face is or has been on this move, and from there
-    toward the open side (outward outside; toward the axis in a bore),
-    because turning stock is a radius over z. Everything else must be out
-    of the stock the move found, within `tolerance_mm`. A straight move is
-    decided exactly, in closed form, with nothing sampled along it. An arc
-    is checked in pieces, each against everything the face has swept since
-    that piece began (#252): along the piece's chord, with the arc's
-    sagitta (at most a quarter of `tolerance_mm`) taken against the tool
-    both ways, so a part is admitted only where it is proven clear and
-    nothing is allowed for. On a threading pass the crests stay, so what
-    counts as cleared is the space under the tooth and the groove it cut
-    whole turns before: one, two, ... leads behind it, moved by the part of
-    a turn the material at that body point has made since it met the tooth
-    (a point 5 mm below the centre plane at radius 15 met it 0.05 of a turn
-    earlier). A part of the holder that reaches into that groove is
+    cleared: where the face is or has been on this move. Everything else
+    must be out of the stock the move found, within `tolerance_mm`. (The
+    space on the face's open side, outward of it outside and toward the
+    axis in a bore, was counted as cleared too until #252: a holder's head
+    over the nose, in front of a 95 degree edge that leans back from it,
+    stood in the uncut bar and was planned. A face grooving blade's body is
+    still held that way: only the part's own groove is checked beside it.)
+    A straight move is decided exactly, in closed form, with nothing
+    sampled along it. An arc is checked in pieces, each against everything
+    the face has swept since that piece began (#252): along the piece's
+    chord, with the arc's sagitta (at most a quarter of `tolerance_mm`)
+    taken against the tool both ways, so a part is admitted only where it
+    is proven clear and nothing is allowed for.
+
+    On a threading pass the crests stay, so what counts as cleared is the
+    groove as it climbs with the lead (#252). The work turns down past the
+    insert, so the material beside a point below its face met the face a
+    part of a turn earlier, when the tool was that part of the lead back (a
+    point 5 mm below the centre plane at radius 15 met it 0.05 of a turn
+    earlier: on a 12 mm lead, 0.6 mm back). Each point of the insert's body,
+    its seat and its holder is held to the groove where it is on that
+    helix, one, two, ... whole turns back as well, at the depth of each
+    pass, for both hands (the pass's direction), any number of starts (the
+    lead is the pitch times the starts), outside and in a bore, with the
+    insert seated as declared. So on a lead that is steep for its diameter
+    an insert with little flank clearance is refused ("the insert's body
+    below its cutting face would rub the stock"), with the angle the thread
+    climbs at: 12 mm a turn at radius 13.4 is 8.1 degrees. Give the insert
+    more clearance on its flanks, or a seat that tilts it by that angle, as
+    threading holders take shims for (`TurningSeat.inclination_deg`). A
+    part of the holder that reaches into the groove a lead behind is
     admitted; one that stands over a crest, or is ahead of the tooth, is
-    refused ("the holder would hit the stock"). Refused, for example:
+    refused ("the holder would hit the stock"). Refused on other moves, for
+    example:
     - a heel ahead of or beside its cutting edge (a seat whose rake or
       inclination swings the body past the insert's clearance): "the
       insert's body below its cutting face would rub the stock";
@@ -5140,17 +5157,23 @@ roughing setup its allowance.
     arc, outside or in a bore, or a drill's point (#509, #252). So where a
     pass stopped inside a bin, a part of the tool beside the face is held
     to what that pass left there: the wall where the insert's front was,
-    and the bin's old surface beyond it. The recorded removal lies wholly
-    inside the space the face swept (at most eight steps under its curved
+    and the bin's old surface beyond it. Where a pass's edge leans back
+    from its nose (a side angle past 90 degrees), the bar still hangs over
+    the nose where the pass stopped, by the lean times the height above the
+    nose: 0.09 mm per mm at 95 degrees. A bin that overhang is in keeps the
+    old surface as its bound (until #252 it was taken as cut to the nose),
+    and what the pass opened beside it is recorded. The recorded removal
+    lies wholly inside the space the face swept (in steps under its curved
     end, on the refusing side) and is credited only where it reaches the
-    surface: a lip left standing above the cut still counts for holder and
-    rapid clearance until an earlier cut accounts for it. For example, when
-    inch rounding leaves a groove wall 0.001 mm inside a bin, the shoulder
-    keeps its full height at that wall (#509). The records are part of the
-    stock: they come with each move, checkpoints keep them, and a move
-    shown partway or replayed is checked against them. Rapids in a bore,
-    and whether a finish's exit stands beside stock, still take each bin at
-    its bounds; a smaller `cell_mm` narrows those.
+    surface: the overhang, and the space under it, count as stock for the
+    body, the holder and rapids until a later cut takes it. (A rapid that
+    leaves the wall straight after a cut may pass through what that cut
+    swept.) For example, when inch rounding leaves a groove wall 0.001 mm
+    inside a bin, the shoulder keeps its full height at that wall (#509).
+    The records are part of the stock: they come with each move,
+    checkpoints keep them, and a move shown partway or replayed is checked
+    against them. Whether a finish's exit stands beside stock still takes
+    each bin at its bounds; a smaller `cell_mm` narrows those.
   - <a id="turning-insert-premises"></a>**Cutting radius and side directions.**
     The catalogue code supplies the nominal outline. The planner uses its
     nose radius to offset the path around tapers and fillets. To plan with

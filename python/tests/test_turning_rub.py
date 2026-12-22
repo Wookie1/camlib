@@ -325,5 +325,127 @@ class EarlierSweepsTest(unittest.TestCase):
             native.turn_plan_seconds("{}")
 
 
+class NotClearedTest(unittest.TestCase):
+    """What the cutting face has not cleared is not taken as clear (#252): the bar over the nose in front of an edge
+    that leans back from it, and a thread's groove under its tooth as if it ran square to the axis. Each case that rubs
+    was planned; beside each, a near twin that is clear still is."""
+
+    @staticmethod
+    def edge(height_mm):
+        """Where the 95 degree edge is (z from the nose center, radius 0.8) at a height above it."""
+        lean = math.radians(5)
+        return -0.8 / math.cos(lean) + height_mm * math.tan(lean)
+
+    def test_a_head_over_the_nose_in_front_of_the_edge_meets_the_bar(self):
+        # The first pass's nose center is at r 18.8 in the r 20 bar, the head's underside 1 mm above it. Between there
+        # and the bar's surface the edge has cut to z -0.716 .. -0.698 from the nose center; the nose's front is at
+        # -0.8. A head to -0.75 stands in the bar the edge has yet to cut, one to -0.6 follows the edge.
+        self.assertTrue(-0.8 < -0.75 < self.edge(1) < self.edge(1.2) < -0.6)
+        with self.assertRaisesRegex(
+            Exception,
+            r"rough: the holder would hit stock the cutting edge has not yet cut away \(.* moving to r 18\.800, z -48\.000",
+        ):
+            rough(with_head(-0.75, 1)).plan()
+        self.assertEqual(len(rough(with_head(-0.6, 1)).plan().reports), 1)
+
+    def after_a_pass(self, first, heel_front_mm):
+        """The bar turned to r 16 by ``first`` (nose center at r 16.8, its nose's front stopping at z -20.01), then a
+        tool whose heel leans 1.1934 mm ahead of its nose center, 0.5 farther out, to where its heel's front is at
+        ``heel_front_mm``."""
+        end = heel_front_mm + 1.1934
+        moves = (
+            move(1, "first", "flat", "rapid", ((30, 20), (16.8, 20))),
+            move(2, "first", "flat", "rapid", ((16.8, 20), (16.8, 4))),
+            move(3, "first", "flat", "cut", ((16.8, 4), (16.8, -19.21))),
+            move(4, "first", "flat", "retract", ((16.8, -19.21), (17.3, -18.71))),
+            move(5, "first", "flat", "rapid", ((17.3, -18.71), (30, -18.71))),
+            move(6, "first", "flat", "rapid", ((30, -18.71), (30, 20))),
+            move(7, "second", "raked", "rapid", ((30, 20), (17.3, 20))),
+            move(8, "second", "raked", "rapid", ((17.3, 20), (17.3, 4))),
+            move(9, "second", "raked", "cut", ((17.3, 4), (17.3, end))),
+        )
+        tools = (camlib.TurnToolSetting(first, 1, 1), camlib.TurnToolSetting(square("raked", 15), 2, 2))
+        with simulation(tools=tools, operations=EarlierSweepsTest.OPERATIONS) as sim:
+            list(sim.motions(moves))
+            return sim.state.stock()
+
+    def test_a_heel_meets_the_overhang_an_earlier_pass_left(self):
+        leaning = tool("flat", INSERT, nose_radius_mm=0.8, width_mm=20, length_mm=100)
+        # The bar stands over the first pass's nose up to where its edge was at the surface, 3.2 above the center.
+        overhang = -19.21 + self.edge(3.2)
+        self.assertAlmostEqual(overhang, -19.733, places=3)
+        c, s = math.cos(math.radians(15)), math.sin(math.radians(15))
+        self.assertAlmostEqual((0.8 - 3 * math.tan(math.radians(7))) * c + 3 * s, 1.1934, places=4)
+        self.assertTrue(-19.85 < overhang < -19.65)
+        with self.assertRaisesRegex(Exception, "second: the insert's body below its cutting face would rub the stock"):
+            self.after_a_pass(leaning, -19.85)
+        stock = self.after_a_pass(leaning, -19.65)
+        # The bins the overhang is in keep the bar's radius; beside it the stock says what the pass opened.
+        cells = {-60 + 0.25 * k: cell["outer"]["upper_mm"] for k, cell in enumerate(stock["cells"])}
+        self.assertEqual([cells[z] for z in (-20.25, -20, -19.75)], [20] * 3)
+        self.assertLess(cells[-19.5], 16.8)
+        self.assertTrue(any(abs(r[0] - overhang) < 1e-3 and r[2] < 16.8 and r[3] == 20 for r in stock["nose_rings"]))
+        # Behind an edge square to the axis there is none, and the same place is clear.
+        self.after_a_pass(square("flat", 0), -19.85)
+
+    @staticmethod
+    def three_starts(clearance_deg, inclination_deg, starts=3):
+        """A thread 1.6 deep on an r 15 bar, 4 mm pitch: with three starts, 12 mm a turn."""
+        cutter = tool(
+            "thread60",
+            camlib.ThreadInsert(60, 3),
+            nose_radius_mm=0.1,
+            width_mm=16,
+            length_mm=60,
+            seat=camlib.TurningSeat(0, inclination_deg),
+            insert_clearance_deg=clearance_deg,
+        )
+        return job(
+            stock=camlib.TurnStockSpec(-60, 0, 15),
+            profile=((0, 0, 0), (15, 0, 0), (15, -40, 0)),
+            tools=(camlib.TurnToolSetting(cutter, 1, 1),),
+            operations=(camlib.TurnThread("thread", "thread60", 0, -30, 15, 4, 1.6, 1, 0, 0, rpm=200, starts=starts),),
+        )
+
+    @staticmethod
+    def flank_in_the_wall(clearance_deg, inclination_deg, lead_mm):
+        """How far the flank of that insert's bottom, 3 mm below its face and 1.15 above its nose center (r 13.5), is
+        in the wall of the groove: along the axis, on the side the pass leads with (toward -Z). The bar beside it
+        turned through ``turn`` since it was in the plane of the face, at the radius it is at, and the tool went
+        ``lead_mm`` a turn."""
+        half = math.radians(30)
+        recede = 3 * math.tan(math.radians(clearance_deg))
+        r = 14.65
+        x = -(1.15 * math.tan(half) + (0.1 - recede) / math.cos(half))
+        tilt = math.radians(-inclination_deg)
+        z, y = x * math.cos(tilt) + 3 * math.sin(tilt), x * math.sin(tilt) - 3 * math.cos(tilt)
+        # In the plane y = z tan(tilt), the tool then turn / 2 pi of a lead back.
+        turn = 0
+        for _ in range(50):
+            then = z - lead_mm * turn / math.tau
+            turn = math.asin(then * math.tan(tilt) / math.hypot(r, y)) - math.atan2(y, r)
+        then = z - lead_mm * turn / math.tau
+        above = 1.15 + math.hypot(r, y) * math.cos(math.atan2(y, r) + turn) - r
+        return -then / math.cos(tilt) - (above * math.tan(half) + 0.1 / math.cos(half))
+
+    def test_a_steep_leads_groove_is_in_the_flank_under_the_leading_edge(self):
+        self.assertGreater(self.flank_in_the_wall(2, 0, 12), 0.05)
+        with self.assertRaisesRegex(
+            Exception,
+            r"thread: the insert's body below its cutting face would rub the stock \(.* the thread climbs 12\.000 mm a "
+            r"turn, 8\.11 degrees at its root",
+        ):
+            self.three_starts(2, 0).plan()
+
+    def test_clearance_or_a_seat_at_the_threads_angle_clears_it(self):
+        for clearance, inclination in ((12, 0), (2, -8.11)):
+            with self.subTest(clearance=clearance, inclination=inclination):
+                self.assertLess(self.flank_in_the_wall(clearance, inclination, 12), -0.05)
+                self.assertEqual(self.three_starts(clearance, inclination).plan().reports[0]["passes"], 3)
+        # One start of the same pitch, the usual insert: far from it.
+        self.assertLess(self.flank_in_the_wall(7, 0, 4), -0.2)
+        self.assertEqual(self.three_starts(7, 0, starts=1).plan().reports[0]["passes"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

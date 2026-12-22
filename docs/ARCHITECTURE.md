@@ -183,8 +183,13 @@ can say clear, violation or uncertain honestly.
   where it covers the bin only in part, #509 and #252: a wall a rounding short
   of a bin boundary leaves only its sliver at full height, and a pass that
   stops inside a bin leaves the bin's old surface only beyond its front).
+  A move's previews lower a bin to the bottom of the cut; it stays lowered
+  only where the face swept the bin's whole length through to the old surface
+  (`TurnStock::hold_up`). An edge past square leaves the bar hanging over the
+  nose where a pass stopped: that bin keeps its old bound, and the records
+  hold what was opened beside the overhang.
   Those partial-bin records are rectangles inside the space the certain part
-  of the cutting face swept (`TurnStock::line_rings`, `region_rings`; along an
+  of the cutting face swept (`TurnStock::line_rings`, `opened_rings`; along an
   arc, inside the sweep along its chord of the face drawn in by the sagitta),
   above the cell's lower OD bound or within its bore's upper bound, and they
   count only from the known surface inward (`outer_top`, `inner_open`): what
@@ -203,8 +208,9 @@ can say clear, violation or uncertain honestly.
   then, so a part ahead of or beside the face cannot pass through material
   the same move removes later (`src/turning/rub.rs` states the condition,
   its closed form for a straight move, the enclosure of an arc piece's by its
-  chord, and a threading pass's, whose groove is clear only whole turns
-  back). An arc is checked in pieces
+  chord, and a threading pass's, whose groove climbs: each piece of the body
+  is traced back round the axis, the tool back along the lead, to where its
+  neighbouring material met the seated face). An arc is checked in pieces
   (each inside the triangle of its ends and their tangents' corner, within a
   quarter of the tolerance), each against the stock the pieces before it
   leave, and committed as one move. The insert that is checked is its body
