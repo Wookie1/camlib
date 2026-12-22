@@ -264,6 +264,14 @@ fn column(polygon: &[[f64; 2]], c: f64) -> Option<[f64; 2]> {
 /// Rounding of the swept regions' corners (mm): regions this close touch.
 const HAIR: f64 = 1e-9;
 
+/// A recorded clearance's bound on a grid of 1e-9 mm. It moves by less than
+/// `HAIR`, and what one cut cleared is then recorded with the same digits
+/// whichever of an edge's points it was worked out from (an insert's edges
+/// are drawn to a length its size tolerance changes).
+fn snapped(v: f64) -> f64 {
+    (v * 1e9).round() / 1e9
+}
+
 /// Space the cutting face certainly swept on one step (`TurnStock::hold_up`).
 pub(crate) enum Swept {
     /// A nose: the ends (r, z) of the line its centre moved along, and the
@@ -866,7 +874,7 @@ impl TurnStock {
         let mut rings = vec![];
         for i in bins {
             let [za, zb] = self.bin(i);
-            let (p, q) = (za.max(lo + INSET), zb.min(hi - INSET));
+            let (p, q) = (za.max(snapped(lo + INSET)), zb.min(snapped(hi - INSET)));
             // Spanned whole, and no overhang left in it: the cell's bounds
             // already hold it.
             if q <= p || (p == za && q == zb && !held.contains(&i)) {
@@ -877,7 +885,7 @@ impl TurnStock {
             self.bin_surface(i, side, &self.rings_of(i), &mut now);
             let mut cuts: Vec<f64> = region
                 .iter()
-                .map(|v| v[0])
+                .map(|v| snapped(v[0]))
                 .chain([0.25, 0.5, 0.75].map(|k| p + k * (q - p)))
                 .filter(|z| *z > p && *z < q)
                 .chain([p, q])
@@ -908,7 +916,11 @@ impl TurnStock {
                 let (Some(a), Some(b)) = (column(region, s), column(region, t)) else {
                     continue;
                 };
-                let (low, high) = (a[0].max(b[0]) + INSET, a[1].min(b[1]) - INSET);
+                // (On the grid, half a step at most: still inside.)
+                let (low, high) = (
+                    snapped(a[0].max(b[0]) + INSET),
+                    snapped(a[1].min(b[1]) - INSET),
+                );
                 // As far as the bin's own bound: beyond it nothing stands.
                 let (low, high) = match side {
                     TurnSide::Outer => {
@@ -1041,7 +1053,7 @@ impl TurnStock {
                 TurnSide::Inner => (0., cell.inner.upper_mm),
             };
             for [low, high] in free.into_iter().map(mirrored) {
-                let (low, high) = (low.max(least), high.min(most));
+                let (low, high) = (snapped(low).max(least), snapped(high).min(most));
                 if low < high {
                     under.push([za, zb, low, high]);
                 }
@@ -2170,6 +2182,43 @@ mod tests {
             let (held, over, beside) = cut(lip);
             assert_eq!((over, beside), (floor, wall), "{side:?} {lip:?}");
             assert!(held.is_empty(), "{side:?} {lip:?} {held:?}");
+        }
+    }
+
+    #[test]
+    fn an_edges_far_end_changes_no_digit_of_what_a_pass_cleared() {
+        // The same pass, by an edge leaning back 5 degrees whose far end is
+        // drawn farther or nearer than the bar's surface needs (an insert
+        // with a size tolerance): on the edge's line every point is worked
+        // out from that end. The bar is left the same, to the last digit.
+        let (rn, r, z) = (0.8, 16.8, -19.37);
+        let (cos, tan) = (5f64.to_radians().cos(), 5f64.to_radians().tan());
+        let cleared = |top: f64| {
+            let mut region = vec![[z - rn / cos + top * tan, r + top]];
+            region.extend((0..=38).map(|i| {
+                let a = (-5. + 95. * i as f64 / 38.).to_radians();
+                [z - rn * a.cos(), r - rn * a.sin()]
+            }));
+            region.extend([[1., r - rn], [1., r + top]]);
+            let pass = line([r, 1.], [r, z]);
+            let mut s = TurnStock::new(spec()).unwrap();
+            let before = s.cells().to_vec();
+            s.apply(&s.preview(&pass, rn, TurnSide::Outer, 1e-4).unwrap())
+                .unwrap();
+            let mut swept = swept_by_nose(&pass, rn, 1e-4, 0.).unwrap();
+            swept.push(Swept::Region(region.clone()));
+            let held = s.hold_up(&before, TurnSide::Outer, &swept);
+            for ring in s.opened_rings(&region, TurnSide::Outer, &held) {
+                s.record_nose_ring(ring);
+            }
+            s
+        };
+        let first = cleared(12.);
+        assert!(!first.nose_rings().is_empty());
+        for top in [11.87, 11.9, 12.13, 12.7, 13.1] {
+            let other = cleared(top);
+            assert_eq!(first.nose_rings(), other.nose_rings(), "{top}");
+            assert_eq!(first.cells(), other.cells(), "{top}");
         }
     }
 

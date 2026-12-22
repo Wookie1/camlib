@@ -1376,9 +1376,13 @@ class TurningTest(unittest.TestCase):
 
     def test_refusals(self):
         # A back taper the insert cannot follow: bridged since #458, so on
-        # the uncut bar the finish ends in stock and its exit is refused.
+        # the uncut bar the finish ends in stock and its exit is refused. (A
+        # bar sawn to length: with 2 mm in front of the face the finish would
+        # start by cutting to the axis under a holder that stands in the bar
+        # from r 12.024, where the insert ends, out to 20, refused for that.)
         with self.assertRaisesRegex(Exception, "depth of cut reaches the insert's back"):
             job(
+                stock=camlib.TurnStockSpec(-60, 0, 20),
                 profile=((0, 0, 0), (15, 0, 0), (15, -10, 0), (10, -13, 0), (10, -40, 0)),
                 operations=(camlib.TurnFinish("finish", "cnmg", feed_mm_rev=0.1, rpm=1200),),
             ).plan()

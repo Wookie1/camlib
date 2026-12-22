@@ -5983,6 +5983,10 @@ roughing setup its allowance.
     - a solid boring bar's head away from its cutting edge, where the hole
       is not yet open.
 
+    A refusal that only the feed makes says so, with the feed a turn (250 mm a
+    turn, a feed a minute given as one a turn, puts the holder in bar no turn
+    has cut yet).
+
     Each refusal names the part and the move (`moving to r, z`: the nose
     center's end) and gives the depth in the stock as the move found it.
     A bar or shank that follows its insert through what the pass has

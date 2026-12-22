@@ -2353,6 +2353,13 @@ impl Planner<'_> {
                     .fold(self.job.stock.outer_radius_mm, f64::min)
             });
             let plunging = ways.iter().map(|w| -w[0]).fold(0., f64::max);
+            // The same step at no feed: whether the feed alone is what makes
+            // a refusal.
+            let no_feed = super::rub::Feed {
+                ways: vec![],
+                hole,
+                least: tool.rn,
+            };
             let feed = super::rub::Feed {
                 ways,
                 hole,
@@ -2393,13 +2400,16 @@ impl Planner<'_> {
                 let out = plunged.iter().map(past).fold(f64::INFINITY, f64::min);
                 if out > 0. { rub.min(out) } else { rub }
             };
-            let exposed = |piece: &[[f64; 3]], swept: &[[f64; 2]], insert: bool| -> f64 {
+            // (`fed`: with the feed counted. The depth is never more than the
+            // piece is in the stock where it is: what the feed adds ahead of
+            // it says where stock may stand, not how deep the piece is.)
+            let exposed = |piece: &[[f64; 3]], swept: &[[f64; 2]], insert: bool, fed: bool| -> f64 {
                 let whole = into(swept);
                 if whole <= 0. {
                     return whole;
                 }
                 if let Some(thread) = &thread {
-                    return thread.rub(piece, &into);
+                    return thread.rub(piece, &into).min(whole);
                 }
                 let worst = |parts: Vec<Vec<[f64; 2]>>| {
                     parts
@@ -2457,21 +2467,27 @@ impl Planner<'_> {
                         .fold(f64::NEG_INFINITY, f64::max)
                 };
                 if insert && let Some(curve) = &tool.curve {
-                    return measure(&|c| curve.radii(piece, c, plunging));
+                    let plunging = if fed { plunging } else { 0. };
+                    return measure(&|c| curve.radii(piece, c, plunging)).min(whole);
                 }
                 // Every radius the piece is at, not its image alone: a point
                 // off the centre plane is farther out than it looks, and an
                 // overhang may stand on either side of it.
+                let feed = if fed { &feed } else { &no_feed };
                 feed.lagging(piece, &tool.seat, points, insert)
                     .iter()
                     .map(|part| measure(&|c| super::rub::lagging_radii(part, c)))
                     .fold(f64::NEG_INFINITY, f64::max)
+                    .min(whole)
             };
-            let reach = |pieces: &[Vec<[f64; 3]>], swept: &[Vec<[f64; 2]>], insert: bool| {
+            let reach = |pieces: &[Vec<[f64; 3]>],
+                         swept: &[Vec<[f64; 2]>],
+                         insert: bool,
+                         fed: bool| {
                 pieces
                     .iter()
                     .zip(swept)
-                    .map(|(piece, swept)| exposed(piece, swept, insert))
+                    .map(|(piece, swept)| exposed(piece, swept, insert, fed))
                     .fold(f64::NEG_INFINITY, f64::max)
             };
             if kind != MoveKind::Rapid {
@@ -2696,7 +2712,7 @@ impl Planner<'_> {
             // stock it finds, but for the groove itself (#252).
             let holder_hit = if kind == MoveKind::Thread {
                 let _lap = self.rub_time.as_deref().map(Lap::start);
-                reach(&tool.holder_body, &holder, false)
+                reach(&tool.holder_body, &holder, false, true)
             } else {
                 holder
                     .iter()
@@ -2753,26 +2769,39 @@ impl Planner<'_> {
                 let holder_rub = if kind == MoveKind::Thread {
                     f64::NEG_INFINITY
                 } else {
-                    reach(&tool.holder_body, &holder, false)
+                    reach(&tool.holder_body, &holder, false, true)
+                };
+                // Where only the feed brings a part into the stock, that is
+                // what to correct (a feed a minute given as a feed a turn).
+                let by_feed = |still: f64| {
+                    if advance > 0. && still <= 0. {
+                        format!(
+                            "; only the feed of {advance} mm a turn brings it there (the work beside it was cut up to a turn before, with the tool that much farther back): check the feed first"
+                        )
+                    } else {
+                        String::new()
+                    }
                 };
                 if holder_rub > 0. {
+                    let fed = by_feed(reach(&tool.holder_body, &holder, false, false));
                     return Err(format!(
-                        "{op}: the holder would hit stock the cutting edge has not yet cut away ({holder_rub:.4} mm into the stock as this move finds it) moving to r {:.3}, z {:.3}: that part of it is ahead of or beside the insert's cutting face, not behind it; take less per pass, or use a holder that stays behind its insert here",
+                        "{op}: the holder would hit stock the cutting edge has not yet cut away ({holder_rub:.4} mm into the stock as this move finds it) moving to r {:.3}, z {:.3}: that part of it is ahead of or beside the insert's cutting face, not behind it; take less per pass, or use a holder that stays behind its insert here{fed}",
                         to[1], to[0]
                     ));
                 }
-                let body_rub = reach(&tool.insert_body, &insert, true);
+                let body_rub = reach(&tool.insert_body, &insert, true, true);
                 if body_rub > 0. {
+                    let fed = by_feed(reach(&tool.insert_body, &insert, true, false));
                     let flank_rub = |piece: &[Vec<[f64; 3]>]| -> Option<f64> {
                         let swept = image(piece, tool.inner);
-                        (swept[0].len() >= 3).then(|| exposed(&piece[0], &swept[0], true))
+                        (swept[0].len() >= 3).then(|| exposed(&piece[0], &swept[0], true, true))
                     };
                     let note = flank_note(0., &flank_rub);
                     // With a size tolerance (#113): say so when the insert
                     // at its nominal size would have cleared.
                     let size = match &tool.nominal_body {
                         Some((nominal, [d, m]))
-                            if reach(nominal, &image(nominal, tool.inner), true) <= 0. =>
+                            if reach(nominal, &image(nominal, tool.inner), true, true) <= 0. =>
                         {
                             format!(
                                 "; at its nominal size the insert clears: this is the reach of the largest insert its size tolerance allows (inscribed circle ±{d} mm, corner dimension m ±{m} mm), relative to its measured nose"
@@ -2812,7 +2841,7 @@ impl Planner<'_> {
                         None => String::new(),
                     };
                     return Err(format!(
-                        "{op}: {what} would rub the stock ({body_rub:.4} mm into stock the cutting edge has not cut away at that moment, measured in the stock as this move finds it) moving to r {:.3}, z {:.3}; it needs more clearance here ({fix}){climb}{note}{size}",
+                        "{op}: {what} would rub the stock ({body_rub:.4} mm into stock the cutting edge has not cut away at that moment, measured in the stock as this move finds it) moving to r {:.3}, z {:.3}; it needs more clearance here ({fix}){climb}{fed}{note}{size}",
                         to[1], to[0]
                     ));
                 }
@@ -7459,15 +7488,20 @@ impl<'a> TurnSession<'a> {
                 // The move is a cut for every check (it may skim the wall)
                 // and one feed block in the program. Whether stock stands
                 // there is the rapid's own test, asked of the pose one
-                // clearance out: where a rapid from it would be refused,
-                // the feed goes on; everywhere else the exit is what it
-                // always was.
+                // clearance out: where a rapid from it would be refused, the
+                // feed goes on; everywhere else the exit is what it always
+                // was. It is asked of the stock the exit itself leaves: the
+                // bar an edge past square left hanging over the nose goes
+                // with that move.
                 let out = pos[1] + job.clearance_mm;
-                let out = if planner.beside_stock(&geom, &id, [pos[0], out], &report) {
-                    out.max(safe_r)
-                } else {
-                    out
-                };
+                let (mark, kept) = (planner.mark(), report.clone());
+                let stands = planner
+                    .emit(&geom, &id, [pos[0], out], MoveKind::Retract, feed, &mut report)
+                    .is_ok()
+                    && planner.beside_stock(&geom, &id, [pos[0], out], &report);
+                planner.back_to(mark);
+                report = kept;
+                let out = if stands { out.max(safe_r) } else { out };
                 planner.emit(
                     &geom,
                     &id,
@@ -8727,6 +8761,43 @@ mod tests {
             tool_change: TurnToolChange::TipKept,
             face_grooves: vec![],
         }
+    }
+
+    #[test]
+    fn facing_to_the_centre_is_planned_at_any_feed_the_holder_can_follow() {
+        // A holder flush with the nose centre, over an insert that reaches
+        // 12.024 mm out from it: with the nose on the axis it stands over r
+        // 12.024 and out in front of the face, on bars well past that. The
+        // face has cut there on its way in, at every angle of the bar: each
+        // place was under the 12.8 mm of insert for that long a feed. So at
+        // any feed a turn up to about that the holder follows.
+        for (bar, feed) in [(20., 0.05), (20., 0.15), (20., 0.6), (20., 5.), (40., 0.15)] {
+            let mut j = job();
+            j.stock.outer_radius_mm = bar;
+            j.initial_position_mm = [60., 20.];
+            j.operations.truncate(1);
+            if let TurnOperation::Face { feed_mm_rev, .. } = &mut j.operations[0] {
+                *feed_mm_rev = feed;
+            }
+            assert_eq!(plan(&j).unwrap().reports[0].passes, 2, "{bar} {feed}");
+        }
+        // 250 mm a turn (a feed a minute, given as one a turn): the cut in,
+        // some 24 mm, is over in a tenth of a turn. What then stands above
+        // the insert's face has not met it yet, and the holder, 2 mm of it
+        // above that plane, is in the bar from r 12.024 out to 20: 7.975 mm,
+        // less the guard. (Not the 258 mm that counting the feed as a depth
+        // gave.) The feed is named.
+        let mut j = job();
+        j.operations.truncate(1);
+        if let TurnOperation::Face { feed_mm_rev, .. } = &mut j.operations[0] {
+            *feed_mm_rev = 250.;
+        }
+        let err = plan_err(&j);
+        assert!(
+            err.starts_with("face: the holder would hit stock the cutting edge has not yet cut away (7.9749 mm")
+                && err.contains("only the feed of 250 mm a turn brings it there"),
+            "{err}"
+        );
     }
 
     #[test]
