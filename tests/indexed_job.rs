@@ -534,6 +534,89 @@ fn holes_normal_to_two_compound_angles_are_drilled_in_one_job() {
     }
 }
 
+/// A pocket over `x` by `y` from the setup's own planner, two levels of 1.5 mm
+/// down to `floor`.
+fn pocket(x: [f64; 2], y: [f64; 2], floor: f64) -> Operation {
+    serde_json::from_value(json!({
+        "kind": "pocket", "id": "op", "tool": "mill6", "top_z_mm": floor + 3., "floor_z_mm": floor,
+        "stepdown_mm": 1.5, "stepover_mm": 2.5, "radial_allowance_mm": 0., "bottom_allowance_mm": 0.,
+        "feed_mm_min": 600., "plunge_mm_min": 150., "spindle_rpm": 8000., "work_offset": 1, "tool_number": 1,
+        "length_register": 1, "coolant": "off", "clearance_z_mm": floor + 13., "tolerance_mm": 1e-5,
+        "region": {"version": 1, "units": "mm", "name": "area", "boundary_error_mm": 0., "components": [{"outer":
+            {"vertices": [[x[0], y[0], 0.], [x[1], y[0], 0.], [x[1], y[1], 0.], [x[0], y[1], 0.]]}, "holes": []}]},
+    }))
+    .unwrap()
+}
+#[test]
+fn planned_pockets_run_clear_whichever_way_the_setup_faces() {
+    let tools = json!([tool("mill6", 6., true)]);
+    // In a side of the bar, beside walls: the tool is fed out of the cut to
+    // the face, level with the stock round it, and leaves from there at rapid.
+    let bar = stock(BAR[0], BAR[1], 0.5);
+    let mut side = manifest(&bar, &faces()[1], [20., 0., 40.], tools.clone());
+    side.operations = vec![pocket([10., 30.], [-6., 6.], 17.)];
+    let cut = (20. * 12. - (4. - PI) * 9.) * 3.;
+    // Along the block's edge at +X, Z 20, 3 mm down the setup's own axis: it
+    // cuts the top 4 mm from its zero and the side 2.25 mm, so a wedge 6.25
+    // wide and 3 high over the 40 mm of the edge. The pocket goes past it all
+    // round, and is left straight up from its floor.
+    let block = stock(BLOCK[0], BLOCK[1], 0.5);
+    let edge = frame([38.2, 20., 17.6], [0.8, 0., -0.6], [0., 1., 0.], [0.6, 0., 0.8]);
+    let mut flat = manifest(&block, &edge, [0., 0., 40.], tools);
+    flat.operations = vec![pocket([-8., 6.], [-24., 24.], 0.)];
+    for (what, mut m, whole, cut) in [
+        ("side", side, 64_000., cut),
+        ("flat", flat, 32_000., 6.25 * 3. / 2. * 40.),
+    ] {
+        check(&mut m, contact());
+        let ran = run(&m).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let leaves = |m: &Motion| m.kind == MoveKind::Rapid && m.curve.end()[2] > m.curve.start()[2];
+        assert!(ran.motions.iter().any(leaves), "{what}: nothing leaves at rapid");
+        for (c, m) in ran.checks.iter().zip(&ran.motions) {
+            assert_eq!(c.motion_status(), Some(Status::Clear), "{what} {m:?}: {c:?}");
+        }
+        let v = ran.stock().volume();
+        assert!(
+            v.remaining_lower_mm3 <= whole - cut && whole - cut <= v.remaining_upper_mm3,
+            "{what}: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tool_leaves_at_rapid_from_where_its_cut_left_it() {
+    // A slot 6 mm deep in a side of the bar, whose face is 20 up.
+    let bar = stock(BAR[0], BAR[1], 0.5);
+    let start = [20., 0., 40.];
+    let mut m = manifest(&bar, &faces()[1], start, json!([tool("mill6", 6., true)]));
+    check(&mut m, contact());
+    let binding = Binding::new(&m).unwrap();
+    let mut p = StreamProducer::new(m).unwrap();
+    let mut at = start;
+    let mut id = 0;
+    let mut status = |kind, end| {
+        id += 1;
+        let m = motion(id, kind, at, end, AxisLaw::Fixed);
+        at = end;
+        let (_, record) = p
+            .push_checked_motion(m.clone(), DEFAULT_FRAME_LIMIT, &NONE)
+            .unwrap();
+        let record = binding.decode(&record.unwrap(), id, Some(&m)).unwrap();
+        record.check.motion_status()
+    };
+    let clear = Some(Status::Clear);
+    assert_eq!(status(MoveKind::Plunge, [20., 0., 14.]), clear);
+    assert_eq!(status(MoveKind::Cut, [30., 0., 14.]), clear);
+    // Fed to the face, the tool stands level with the stock beside it: above
+    // it is nothing.
+    assert_eq!(status(MoveKind::Retract, [30., 0., 20.]), clear);
+    assert_eq!(status(MoveKind::Rapid, [30., 0., 40.]), clear);
+    // Beside the slot the same height was reached by no cut, and a millimetre
+    // lower is the bar.
+    assert_eq!(status(MoveKind::Rapid, [30., 6., 40.]), clear);
+    assert_ne!(status(MoveKind::Rapid, [30., 6., 19.]), clear);
+}
+
 #[test]
 fn a_later_setup_plans_on_what_the_first_one_cut() {
     let bar = stock(BAR[0], BAR[1], 0.5);

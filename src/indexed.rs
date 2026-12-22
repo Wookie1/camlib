@@ -1084,7 +1084,9 @@ pub(crate) fn sweep(
 ///
 /// - a tool that goes where its own cut along the same line already took it
 ///   touches nothing: the cut removed what the cutting part met, the rest of
-///   the assembly was proven clear, and stock is only ever lost;
+///   the assembly was proven clear, and stock is only ever lost. From where
+///   a cut left it, it goes straight up into nothing but what stands above it
+///   there, which the setup's height view or the rays decide;
 /// - a flat cutter of radius `R` fed along its axis from tip height `d` to
 ///   `c` leaves the cylinder of radius `R` from `c` to `d` plus its cutting
 ///   length empty, and a bar inside that cylinder touches nothing.
@@ -1103,6 +1105,9 @@ pub(crate) struct Bored {
     line: Option<Retrace>,
     /// The bore the oriented-spindle shifts of the moment are in.
     shift: Option<(String, [f64; 2])>,
+    /// The tool and its tip where the last move ended, when that was a cut
+    /// with the tool along the setup's Z.
+    stands: Option<(String, Vec3)>,
 }
 #[derive(Clone, Copy, Debug)]
 struct Bore {
@@ -1205,8 +1210,12 @@ impl Bored {
             return;
         }
         self.shift = None;
+        self.stands = None;
         if !motion.kind.cuts() {
             return;
+        }
+        if motion.axis.is_fixed() {
+            self.stands = Some((motion.tool.clone(), motion.curve.end()));
         }
         if let Some([a, b]) = Self::axial(motion) {
             let cut = [a[2].min(b[2]), a[2].max(b[2])];
@@ -1318,13 +1327,16 @@ impl Bored {
     }
     /// Whether the whole assembly is shown clear of the stock along
     /// `motion`. `ceiling_mm`: no stock above this height (setup
-    /// coordinates). `prove` shows a move clear from the stock's rays.
+    /// coordinates). `open`: no stock stands above the assembly with its tip
+    /// at a place, by the setup's height view (`Lifts::bounds_clear`).
+    /// `prove` shows a move clear from the stock's rays.
     pub(crate) fn clear(
         &self,
         tool: &PreparedAssembly,
         motion: &Motion,
         ceiling_mm: f64,
         tolerance_mm: f64,
+        open: impl Fn(Vec3) -> Result<bool, String>,
         prove: impl Fn(&Motion) -> Result<bool, String>,
     ) -> Result<bool, String> {
         if motion.kind == MoveKind::Shift {
@@ -1334,19 +1346,35 @@ impl Bored {
             return Ok(self.retraced(motion, &prove)? == Some(true) || prove(motion)?);
         };
         let (low, high) = (a[2].min(b[2]), a[2].max(b[2]));
-        match self.held(&motion.tool, a) {
-            Some([c, d]) if c <= low && high <= d => Ok(true),
-            // Along the cut as far as it goes; the rest by the rays.
-            Some([c, d]) if c <= low && low < d => prove(&Motion {
+        let place = match self.held(&motion.tool, a) {
+            Some([c, d]) if c <= low && high <= d => return Ok(true),
+            // Along the cut as far as it goes.
+            Some([c, d]) if c <= low && low <= d + GUARD_MM => d,
+            _ if a[2] <= b[2] && self.stands_at(&motion.tool, a) => a[2],
+            _ => return prove(motion),
+        };
+        // From there up. The place itself is empty, and what the tool enters
+        // above it is what stands above it. It may stand on a face it has cut,
+        // or level with the stock's own beside it, which the errors of any
+        // proof reach into: the rays are asked from clear of those, a few
+        // tolerances up, where the tool holds all that it has entered on the
+        // way.
+        let from = place + 4. * tolerance_mm;
+        Ok(open([a[0], a[1], place])?
+            || prove(&Motion {
                 curve: Curve::Line {
-                    start: [a[0], a[1], d],
+                    start: [a[0], a[1], from],
                     // Never too short to be a line.
-                    end: [a[0], a[1], high.max(d + 1e-6)],
+                    end: [a[0], a[1], high.max(from + 1e-6)],
                 },
                 ..motion.clone()
-            }),
-            _ => prove(motion),
-        }
+            })?)
+    }
+    /// Whether the tool's last cut ended with its tip here.
+    fn stands_at(&self, tool: &str, p: Vec3) -> bool {
+        self.stands
+            .as_ref()
+            .is_some_and(|(t, at)| t == tool && length(sub(p, *at)) <= GUARD_MM)
     }
     fn shift_clear(
         &self,

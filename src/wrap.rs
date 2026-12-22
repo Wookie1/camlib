@@ -174,6 +174,14 @@ impl WrapWork {
             Self::VCarve(p) => common!(p),
         }
     }
+    /// The pocket of a planned work, to plan it from a higher top.
+    fn pocket_of(op: &mut Operation) -> Option<&mut PocketOperation> {
+        match op {
+            Operation::Pocket(p) => Some(p),
+            Operation::AdaptivePocket(p) => Some(&mut p.pocket),
+            _ => None,
+        }
+    }
     fn pocket(&self) -> Option<&PocketOperation> {
         match self {
             Self::Pocket(p) => Some(p),
@@ -454,6 +462,9 @@ pub struct WrapReport {
     /// The stock was read from the run's solid stock, not taken as a full
     /// bar of the stated radius.
     pub stock_read: bool,
+    /// Where the depths of a pocket start, when that is above its drawn top:
+    /// the highest the run's stock may reach over it.
+    pub work_top_mm: Option<f64>,
     pub moves: usize,
     pub machining_scope: &'static str,
     /// The planar plan's own report, in the unwrapped plane with y at the
@@ -626,6 +637,7 @@ impl WrapPlan {
             path_error_mm: op.tolerance_mm,
             turn_rad: [extent[1] / op.radius_mm, extent[3] / op.radius_mm],
             stock_read: false,
+            work_top_mm: None,
             moves: 0,
             machining_scope: "the work as drawn in the unwrapped plane, cut by a cutter on centre; its walls stand as `walls` states",
             work: serde_json::Value::Null,
@@ -852,10 +864,9 @@ impl WrapPlan {
         // holds the drawing's own top all the same. Work whose stock is all
         // gone keeps the stated radius.
         if let Some(solid) = &self.solid {
-            let highest = solid.highest_within(
-                [min[0], max[0]],
-                [min[1] / self.plane, max[1] / self.plane],
-            ) - self.op.radius_mm;
+            let highest = solid
+                .highest_within([min[0], max[0]], [min[1] / self.plane, max[1] / self.plane])
+                - self.op.radius_mm;
             if highest > self.op.work.floor().unwrap_or(min[2]) {
                 max[2] = max[2].min(highest.max(self.op.work.top(highest)));
             }
@@ -873,6 +884,7 @@ impl WrapPlan {
             max_cells: cells(0) * cells(1),
         };
         let mut stock = Stock::new(spec.clone())?;
+        let mut flat = self.flat.clone();
         if let Some(solid) = &self.solid {
             let ([nx, ny], [dx, dy]) = (stock.dimensions(), stock.cell_widths_mm());
             let mut bounds = Vec::with_capacity(nx * ny);
@@ -889,6 +901,17 @@ impl WrapPlan {
                 }
             }
             stock = Stock::from_initial_cells(spec, bounds)?;
+            // The stock is known to its cells, and the face of a bar that is
+            // not round, or a cell's corner, stands above the wrap radius.
+            // The depths start from there: the first is no deeper than a
+            // stepdown wherever material may be.
+            if let Some(pocket) = WrapWork::pocket_of(&mut flat) {
+                let top = stock.highest_within_box([e[0], e[1]], [e[2], e[3]], 0., cancel)?;
+                if top > pocket.top_z_mm {
+                    pocket.top_z_mm = top;
+                    self.report.work_top_mm = Some(top);
+                }
+            }
         }
         // Onto the centre at the tool's height, then to the turn of the angle
         // nearest the middle of the work.
@@ -902,7 +925,7 @@ impl WrapPlan {
         let at = self.writer.at;
         let start = [at.x, at.turn * self.plane, at.r - self.op.radius_mm];
         let mut plan = Box::new(OperationPlan::prepare_with_stock(
-            self.flat.clone(),
+            flat,
             &self.assembly,
             &stock,
             start,

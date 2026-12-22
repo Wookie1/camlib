@@ -9,9 +9,9 @@
 //! stepped along the surface itself, and the constant-stepover passes are
 //! `finishing`'s exact geodesic ones, laid out from a stated side.
 use super::{
-    along,
+    OPPOSITE, along,
     contact::{Contact, DriveSurface},
-    cross, distance, dot, lerp, norm, square_to, sub, unit,
+    cross, distance, dot, lerp, norm, square_to, sub, tangent, unit,
 };
 use crate::{finishing::GeodesicSeed, motion::Vec3, stock::CancelSignal, surface::SurfaceMesh};
 use serde::{Deserialize, Serialize};
@@ -663,7 +663,9 @@ fn given(
 /// The contacts along a pass, at most `step` apart: its points brought onto
 /// the surface, with the normal there and the way the pass goes. The line
 /// through them is within `aside` of the pass, seen square to the surface,
-/// so its corners are kept. A closed pass ends on its first contact.
+/// so its corners are kept. A closed pass ends on its first contact. Where a
+/// pass turns straight back (the tip of a spur) the contact there goes to the
+/// left, half way round.
 pub(crate) fn contacts(
     surface: &DriveSurface,
     stroke: &Stroke,
@@ -744,7 +746,14 @@ pub(crate) fn contacts(
         // Halfway between the way in and the way out, however far apart
         // the neighbours are.
         let way = |from: Vec3, to: Vec3| unit(sub(to, from)).unwrap_or([0.; 3]);
-        let ahead = along(way(before, point), way(point, after), 1.);
+        let (come, go) = (way(before, point), way(point, after));
+        let ahead = if dot(come, go) < OPPOSITE
+            && let Some(come) = tangent(come, normal)
+        {
+            cross(normal, come)
+        } else {
+            along(come, go, 1.)
+        };
         // A contact whose neighbours lie straight above and below it has no
         // direction along the surface; its neighbours carry the pass.
         if let Some(c) = Contact::new(point, normal, ahead) {
@@ -1011,6 +1020,20 @@ mod tests {
             .expect("the corner is kept");
         let half = std::f64::consts::FRAC_1_SQRT_2;
         assert!(distance(at.feed, [half, half, 0.]) < 1e-12);
+        // Out and back: the tip of the spur is kept, and goes to the left of
+        // the way it was come to by.
+        let spur = Stroke {
+            points: vec![[1., 5., 0.], [5., 5., 0.], [2., 5., 0.]],
+            ..corner
+        };
+        let got = contacts(&s, &spur, 3., 0.001);
+        let tip = got
+            .iter()
+            .position(|c| distance(c.point, [5., 5., 0.]) < 1e-12)
+            .expect("the tip is kept");
+        assert!(distance(got[tip - 1].feed, [1., 0., 0.]) < 1e-12);
+        assert!(distance(got[tip].feed, [0., 1., 0.]) < 1e-12);
+        assert!(distance(got[tip + 1].feed, [-1., 0., 0.]) < 1e-12);
     }
 
     #[test]

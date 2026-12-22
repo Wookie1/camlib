@@ -2403,93 +2403,92 @@ impl Planner<'_> {
             // (`fed`: with the feed counted. The depth is never more than the
             // piece is in the stock where it is: what the feed adds ahead of
             // it says where stock may stand, not how deep the piece is.)
-            let exposed = |piece: &[[f64; 3]], swept: &[[f64; 2]], insert: bool, fed: bool| -> f64 {
-                let whole = into(swept);
-                if whole <= 0. {
-                    return whole;
-                }
-                if let Some(thread) = &thread {
-                    return thread.rub(piece, &into).min(whole);
-                }
-                let worst = |parts: Vec<Vec<[f64; 2]>>| {
-                    parts
-                        .into_iter()
-                        .flat_map(|part| super::rub::outside_of(part, &opened))
-                        .map(|part| {
-                            let rub = into(&part);
-                            if rub > 0. && tool.axial && insert {
-                                beside(&part, rub)
-                            } else {
-                                rub
-                            }
-                        })
-                        .fold(f64::NEG_INFINITY, f64::max)
-                };
-                // `pose`: where the piece is with the nose center at a point.
-                let measure = |pose: &dyn Fn([f64; 2]) -> Vec<[f64; 2]>| {
-                    if let [a, b] = points[..] {
-                        let by = [b[0] - a[0], b[1] - a[1]];
-                        let start = hull(pose(a));
-                        // At one radius the image moves as it is.
-                        let end = if by[1] == 0. {
-                            start.iter().map(|p| [p[0] + by[0], p[1]]).collect()
-                        } else {
-                            hull(pose(b))
-                        };
-                        return worst(super::rub::exposed_line(&start, &end, &shields, a, by));
+            let exposed =
+                |piece: &[[f64; 3]], swept: &[[f64; 2]], insert: bool, fed: bool| -> f64 {
+                    let whole = into(swept);
+                    if whole <= 0. {
+                        return whole;
                     }
-                    // An arc piece: what of the piece is never under the face
-                    // where the face is, carried along the step; and of each
-                    // such part that reaches the stock, only while the face's
-                    // sweep along the arc has not come by (#252). The piece is
-                    // taken in the tool's frame at any of its poses (a point's
-                    // radius relative to the nose is a convex function of the
-                    // nose's: highest at one of the step's points).
-                    let local: Vec<[f64; 2]> = points
-                        .iter()
-                        .flat_map(|c| {
-                            pose(*c)
-                                .into_iter()
-                                .map(move |q| [q[0] - c[0], q[1] - c[1]])
-                        })
-                        .collect();
-                    super::rub::exposed_fixed(&local, &shields)
-                        .iter()
-                        .map(|part| {
-                            let rub = into(&carried(part, points));
-                            match &bowed {
-                                Some(arc) if rub > 0. => {
-                                    rub.min(worst(super::rub::exposed_arc(part, &shields, arc)))
+                    if let Some(thread) = &thread {
+                        return thread.rub(piece, &into).min(whole);
+                    }
+                    let worst = |parts: Vec<Vec<[f64; 2]>>| {
+                        parts
+                            .into_iter()
+                            .flat_map(|part| super::rub::outside_of(part, &opened))
+                            .map(|part| {
+                                let rub = into(&part);
+                                if rub > 0. && tool.axial && insert {
+                                    beside(&part, rub)
+                                } else {
+                                    rub
                                 }
-                                _ => rub,
-                            }
-                        })
+                            })
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    };
+                    // `pose`: where the piece is with the nose center at a point.
+                    let measure = |pose: &dyn Fn([f64; 2]) -> Vec<[f64; 2]>| {
+                        if let [a, b] = points[..] {
+                            let by = [b[0] - a[0], b[1] - a[1]];
+                            let start = hull(pose(a));
+                            // At one radius the image moves as it is.
+                            let end = if by[1] == 0. {
+                                start.iter().map(|p| [p[0] + by[0], p[1]]).collect()
+                            } else {
+                                hull(pose(b))
+                            };
+                            return worst(super::rub::exposed_line(&start, &end, &shields, a, by));
+                        }
+                        // An arc piece: what of the piece is never under the face
+                        // where the face is, carried along the step; and of each
+                        // such part that reaches the stock, only while the face's
+                        // sweep along the arc has not come by (#252). The piece is
+                        // taken in the tool's frame at any of its poses (a point's
+                        // radius relative to the nose is a convex function of the
+                        // nose's: highest at one of the step's points).
+                        let local: Vec<[f64; 2]> = points
+                            .iter()
+                            .flat_map(|c| {
+                                pose(*c)
+                                    .into_iter()
+                                    .map(move |q| [q[0] - c[0], q[1] - c[1]])
+                            })
+                            .collect();
+                        super::rub::exposed_fixed(&local, &shields)
+                            .iter()
+                            .map(|part| {
+                                let rub = into(&carried(part, points));
+                                match &bowed {
+                                    Some(arc) if rub > 0. => {
+                                        rub.min(worst(super::rub::exposed_arc(part, &shields, arc)))
+                                    }
+                                    _ => rub,
+                                }
+                            })
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    };
+                    if insert && let Some(curve) = &tool.curve {
+                        let plunging = if fed { plunging } else { 0. };
+                        return measure(&|c| curve.radii(piece, c, plunging)).min(whole);
+                    }
+                    // Every radius the piece is at, not its image alone: a point
+                    // off the centre plane is farther out than it looks, and an
+                    // overhang may stand on either side of it.
+                    let feed = if fed { &feed } else { &no_feed };
+                    feed.lagging(piece, &tool.seat, points, insert)
+                        .iter()
+                        .map(|part| measure(&|c| super::rub::lagging_radii(part, c)))
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .min(whole)
+                };
+            let reach =
+                |pieces: &[Vec<[f64; 3]>], swept: &[Vec<[f64; 2]>], insert: bool, fed: bool| {
+                    pieces
+                        .iter()
+                        .zip(swept)
+                        .map(|(piece, swept)| exposed(piece, swept, insert, fed))
                         .fold(f64::NEG_INFINITY, f64::max)
                 };
-                if insert && let Some(curve) = &tool.curve {
-                    let plunging = if fed { plunging } else { 0. };
-                    return measure(&|c| curve.radii(piece, c, plunging)).min(whole);
-                }
-                // Every radius the piece is at, not its image alone: a point
-                // off the centre plane is farther out than it looks, and an
-                // overhang may stand on either side of it.
-                let feed = if fed { &feed } else { &no_feed };
-                feed.lagging(piece, &tool.seat, points, insert)
-                    .iter()
-                    .map(|part| measure(&|c| super::rub::lagging_radii(part, c)))
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    .min(whole)
-            };
-            let reach = |pieces: &[Vec<[f64; 3]>],
-                         swept: &[Vec<[f64; 2]>],
-                         insert: bool,
-                         fed: bool| {
-                pieces
-                    .iter()
-                    .zip(swept)
-                    .map(|(piece, swept)| exposed(piece, swept, insert, fed))
-                    .fold(f64::NEG_INFINITY, f64::max)
-            };
             if kind != MoveKind::Rapid {
                 // One nose; a grooving blade sweeps both corner noses and
                 // its flat bottom (at both ends of the move).
@@ -7496,7 +7495,14 @@ impl<'a> TurnSession<'a> {
                 let out = pos[1] + job.clearance_mm;
                 let (mark, kept) = (planner.mark(), report.clone());
                 let stands = planner
-                    .emit(&geom, &id, [pos[0], out], MoveKind::Retract, feed, &mut report)
+                    .emit(
+                        &geom,
+                        &id,
+                        [pos[0], out],
+                        MoveKind::Retract,
+                        feed,
+                        &mut report,
+                    )
                     .is_ok()
                     && planner.beside_stock(&geom, &id, [pos[0], out], &report);
                 planner.back_to(mark);
@@ -8794,8 +8800,9 @@ mod tests {
         }
         let err = plan_err(&j);
         assert!(
-            err.starts_with("face: the holder would hit stock the cutting edge has not yet cut away (7.9749 mm")
-                && err.contains("only the feed of 250 mm a turn brings it there"),
+            err.starts_with(
+                "face: the holder would hit stock the cutting edge has not yet cut away (7.9749 mm"
+            ) && err.contains("only the feed of 250 mm a turn brings it there"),
             "{err}"
         );
     }

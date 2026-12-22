@@ -2618,6 +2618,25 @@ impl Stock {
         }
     }
 
+    /// For a setup's view of a shared stock: `motion` was made whole on the
+    /// stock itself and lowers nothing here. It claims no more than any wire
+    /// change does, and says to the planner that asked (`SweepReceipt`) which
+    /// move that was.
+    pub(crate) fn followed_delta(&self, tool: &PreparedAssembly, motion: &Motion) -> StockDelta {
+        let receipt = self.receipt_requested.load(Ordering::Relaxed).then(|| {
+            Arc::new(SweepReceipt {
+                base_identity: self.identity,
+                motion: motion.clone(),
+                tool: tool.definition().clone(),
+                fraction: 1.,
+            })
+        });
+        StockDelta {
+            receipt,
+            ..self.wire_delta(motion, 1., vec![])
+        }
+    }
+
     pub fn apply_delta(&mut self, delta: &StockDelta) -> Result<(), String> {
         self.commit(delta, false)
     }

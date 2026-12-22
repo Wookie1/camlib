@@ -55,7 +55,10 @@ class SwarfTest(unittest.TestCase):
             camlib.GuideWall([(0, 0, math.nan), (1, 0, 0)], [(0, 0, 5), (1, 0, 5)]).to_dict()
 
     def test_a_twisted_wall_leaves_the_part(self):
-        moves, report, state = run(swarf.twisted_setup())
+        # The tool leans by up to atan(1.2 / 16), so its flat end rises toward the wall: held at the foot it would leave
+        # a wedge on the bottom of the box beside the wall, 3 * 1.2 / 16 = 0.225 mm high at the box's edge and up to
+        # 3 mm from the part. Held 0.4 mm under the foot it leaves nothing.
+        moves, report, state = run(swarf.twisted_setup(end=camlib.FootEnd(below_mm=0.4)))
         self.assertEqual(report["strategy"], "swarf")
         self.assertEqual(report["unproven_moves"], 0, report)
         least, greatest = report["deviation_mm"]

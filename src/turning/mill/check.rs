@@ -1129,6 +1129,8 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                     &s.motion,
                     ceiling,
                     sweep.tolerance_mm,
+                    // A mill-turn stock has no height view along the tool.
+                    |_| Ok(false),
                     |m: &Motion| {
                         if s.plain {
                             return stock.proves_clear(&tool.tool, m, sweep, self.cancel);
@@ -1572,9 +1574,14 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 // line, such as a feed back out of its bore: nothing is left
                 // there to take or to touch.
                 if s.motion.axis.is_fixed()
-                    && self
-                        .bored
-                        .clear(tool, &s.motion, ceiling, sweep.tolerance_mm, |_| Ok(false))?
+                    && self.bored.clear(
+                        tool,
+                        &s.motion,
+                        ceiling,
+                        sweep.tolerance_mm,
+                        |_| Ok(false),
+                        |_| Ok(false),
+                    )?
                 {
                     self.bored.record(&s.motion);
                     told.push((s.shown, vec![]));
