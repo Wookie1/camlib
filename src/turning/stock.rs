@@ -2130,7 +2130,14 @@ mod tests {
                 [15.01, 25.],
                 15.01,
             ),
-            (TurnSide::Inner, tube.clone(), [12., 16.], 8., [5., 12.], 16.),
+            (
+                TurnSide::Inner,
+                tube.clone(),
+                [12., 16.],
+                8.,
+                [5., 12.],
+                16.,
+            ),
             (TurnSide::Inner, tube, [12., 16.], 8., [5., 11.99], 11.99),
         ] {
             let mut s = TurnStock::new(spec).unwrap();

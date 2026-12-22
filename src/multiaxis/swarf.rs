@@ -1132,6 +1132,10 @@ fn lay(
             op.lead_radius_mm,
             op.lead_angle_deg.to_radians(),
             share_mm,
+            match &op.end {
+                SwarfEnd::Floor { normal, .. } => Some(*normal),
+                SwarfEnd::Foot { .. } => None,
+            },
         )?;
         let deepest = Sweep::new(body, &[&pair[0], &pair[1]])?
             .deepest(&patches, -found[0], resolution, cancel)?;

@@ -53,6 +53,7 @@ use crate::{
     stock::{CancelSignal, Stock, StockSpec},
     tool::{CutterShape, ToolAssembly, valid_id},
 };
+pub(crate) use proof::apart_along;
 use proof::{Kerfs, Near, Parts};
 use serde::{Deserialize, Serialize};
 use shape::{Course, Edge, P2, Plane, Profile};

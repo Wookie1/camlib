@@ -2936,7 +2936,9 @@ fn legs(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
         return points.windows(2).map(leg).collect();
     }
     points
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .flat_map(|triangle| triangle.windows(2).map(leg))
         .collect()
 }
@@ -11059,8 +11061,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
         assert_eq!(plan(&job_with(1., [1., 15.])).unwrap().reports[1].passes, 2);
         let e = plan_err(&job_with(0., [0., 15.]));
         assert!(
-            e.contains("would rub the stock")
-                && e.contains(", 0 degrees of clearance"),
+            e.contains("would rub the stock") && e.contains(", 0 degrees of clearance"),
             "{e}"
         );
         // The same angles with the sides swapped: the outer side rubs.

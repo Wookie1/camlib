@@ -2190,7 +2190,7 @@ wall; deviations are then from the wall with it.
 **Leads and links.** The cutter comes onto the wall and leaves it on an arc of
 `lead_radius_mm` through `lead_angle_deg` (at most 90), tangent to the cut, so
 it neither stops nor turns on the wall. On a closed wall the arc also follows
-the wall. A lead that cuts deeper than the tolerance is refused. Down to the
+the wall, and over a floor it stays level with the floor. A lead that cuts deeper than the tolerance is refused. Down to the
 lead and back up the tool moves along its own axis, at feed inside the stock's
 box; it travels over the stock at `approach_mm` or more from the box, turning
 its axis there, and starts and ends upright at or above `clearance_z_mm`.

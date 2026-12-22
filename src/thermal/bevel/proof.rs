@@ -80,6 +80,12 @@ fn nearest(points: &[Vec3]) -> (Vec3, Vec<Vec3>) {
 /// and above. The lower one is the gap a found direction leaves between
 /// them, so it holds whether or not the search came to its end.
 pub(super) fn separation(a: &[Vec3], b: &[Vec3]) -> (f64, f64) {
+    let (low, high, _) = apart_along(a, b);
+    (low, high)
+}
+/// [`separation`], and the way from the second hull's nearest point to the
+/// first's (as long as the greater of the two distances).
+pub(crate) fn apart_along(a: &[Vec3], b: &[Vec3]) -> (f64, f64, Vec3) {
     // The corner of the difference of the two hulls furthest against `v`.
     let furthest = |v: Vec3| {
         let least = |set: &[Vec3], sign: f64| {
@@ -100,7 +106,7 @@ pub(super) fn separation(a: &[Vec3], b: &[Vec3]) -> (f64, f64) {
     for _ in 0..64 {
         let n = norm(v);
         if n <= 1e-12 {
-            return (0., n);
+            return (0., n, v);
         }
         let w = furthest(v);
         let gap = dot(w, v) / n;
@@ -115,7 +121,7 @@ pub(super) fn separation(a: &[Vec3], b: &[Vec3]) -> (f64, f64) {
         }
         (v, simplex) = (point, corners);
     }
-    (low, norm(v))
+    (low, norm(v), v)
 }
 
 /// The side faces of every part, by part and loop.

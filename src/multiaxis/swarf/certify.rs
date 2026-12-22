@@ -25,8 +25,14 @@
 //! ```
 //!
 //! which is a lower bound of the deviation over the whole cell. The direction
-//! only decides how good it is: the wall's own normal and the direction from
-//! the cell's middle to its nearest ball are tried.
+//! only decides how good it is: the wall's own normal, the direction from a
+//! place of the cell to its deepest ball, and the way between the nearest
+//! points of the two hulls are tried. The last is exact for a cylinder: the
+//! least of `n·(c - X)` over two convex bodies is greatest along it, and is
+//! their distance. So a cell is as good as its two hulls are thin: a bilinear
+//! patch is within a quarter of `|X_00 - X_10 - X_01 + X_11|` of its corners'
+//! hull's flat, and that is what is halved, not the longest side (a wall that
+//! does not twist is one cell from foot to head).
 //!
 //! **Left.** Give the corners `X_k` of a wall cell a ball `c_k = T(t_k) +
 //! h_k a(t_k)` each, all in one straight move. A point of the cell is
@@ -55,6 +61,7 @@ use crate::{
     kinematics::{Pose, rotate, turn_between},
     motion::{AxisLaw, Vec3},
     stock::CancelSignal,
+    thermal::bevel::apart_along,
 };
 
 /// Numeric safety: far above the rounding of the sums here at coordinates
@@ -546,8 +553,7 @@ impl<'a> Sweep<'a> {
                 }));
                 while let Some(pair) = pairs.pop() {
                     work = work.saturating_sub(1);
-                    let (bound, depth) = self.cut_bound(patch, &pair);
-                    found = found.max(depth);
+                    let bound = self.cut_bound(patch, &pair, &mut found, resolution);
                     if bound <= found + resolution || pair.depth >= DEPTH || work == 0 {
                         result = result.max(bound);
                         continue;
@@ -559,7 +565,9 @@ impl<'a> Sweep<'a> {
         Ok(result + ROUNDING_MM)
     }
 
-    /// Halve the longest of the four sides of a pair of cells.
+    /// Halve a pair of cells where that tightens its bound most: across the
+    /// one of its two patches that is further from flat, or, where both are
+    /// flat enough, the longest of the four sides.
     fn split(&self, patch: &Patch, pair: Pair, pairs: &mut Vec<Pair>) {
         let step = &self.steps[pair.step];
         let of = |a: [f64; 2]| a[1] - a[0];
@@ -569,15 +577,27 @@ impl<'a> Sweep<'a> {
             2. * step.travel * of(pair.t),
             of(pair.h),
         ];
-        let mut longest = 0;
-        for (i, side) in sides.iter().enumerate() {
-            if *side > sides[longest] {
-                longest = i;
-            }
-        }
+        let twist = |p: [Vec3; 4]| {
+            let off: Vec3 = std::array::from_fn(|i| p[0][i] - p[1][i] - p[2][i] + p[3][i]);
+            norm(off) / 4.
+        };
+        let wall = twist(corners(patch, pair.s, pair.v));
+        let (centres, bow) = self.centres(&pair);
+        let motion = twist(centres);
+        let longer = |a: usize, b: usize| if sides[a] >= sides[b] { a } else { b };
+        let worst = wall.max(motion).max(bow);
+        let which = if worst <= ROUNDING_MM {
+            longer(longer(0, 1), longer(2, 3))
+        } else if worst == wall {
+            longer(0, 1)
+        } else if worst == bow {
+            2
+        } else {
+            longer(2, 3)
+        };
         let depth = pair.depth + 1;
         let cut = |i: usize, a: [f64; 2], half: usize| {
-            if i == longest { halves(a)[half] } else { a }
+            if i == which { halves(a)[half] } else { a }
         };
         pairs.extend([0, 1].map(|half| Pair {
             s: cut(0, pair.s, half),
@@ -589,32 +609,32 @@ impl<'a> Sweep<'a> {
         }));
     }
 
-    /// How deep the balls of a stretch of the motion can reach into a cell of
-    /// the wall, and how deep one of them does.
-    fn cut_bound(&self, patch: &Patch, pair: &Pair) -> (f64, f64) {
+    /// The ball centres at the corners of a stretch of the motion (the second
+    /// index the height), and how far any between them is from the bilinear
+    /// patch through those.
+    fn centres(&self, pair: &Pair) -> ([Vec3; 4], f64) {
         let step = &self.steps[pair.step];
-        let chain = &self.body.chains[pair.chain];
-        let wall = corners(patch, pair.s, pair.v);
         let poses = pair.t.map(|t| step.pose(t));
-        let centres: [Vec3; 4] = std::array::from_fn(|k| {
+        let centres = std::array::from_fn(|k| {
             let pose = &poses[k / 2];
             super::along(pose.tip, pose.axis, pair.h[k % 2])
         });
-        let radii: [f64; 4] = std::array::from_fn(|k| chain.radius(pair.h[k % 2]));
         let turn = step.angle * (pair.t[1] - pair.t[0]);
-        let bow = pair.h[1] * turn * turn / 8.;
+        (centres, pair.h[1] * turn * turn / 8.)
+    }
+
+    /// How deep the balls of a stretch of the motion can reach into a cell of
+    /// the wall. `found` rises to the deepest that one of them is seen to.
+    fn cut_bound(&self, patch: &Patch, pair: &Pair, found: &mut f64, resolution: f64) -> f64 {
+        let step = &self.steps[pair.step];
+        let chain = &self.body.chains[pair.chain];
+        let wall = corners(patch, pair.s, pair.v);
+        let (centres, bow) = self.centres(pair);
+        let radii: [f64; 4] = std::array::from_fn(|k| chain.radius(pair.h[k % 2]));
         let bound = |n: Vec3| {
             let inner = least(std::array::from_fn(|k| dot(n, centres[k]) - radii[k]));
             largest(wall.map(|x| dot(n, x))) - inner + bow
         };
-        // The nearest ball to the middle of the cell, in the middle of the
-        // move.
-        let x = patch.at(middle(pair.s), middle(pair.v));
-        let pose = step.pose(middle(pair.t));
-        let (up, radial) = cylindrical(x, &pose);
-        let height = chain.free_height(up, radial).clamp(pair.h[0], pair.h[1]);
-        let d = sub(super::along(pose.tip, pose.axis, height), x);
-        let depth = chain.radius(height) - norm(d);
         let along_s = std::array::from_fn(|i| wall[1][i] + wall[3][i] - wall[0][i] - wall[2][i]);
         let along_v = std::array::from_fn(|i| wall[2][i] + wall[3][i] - wall[0][i] - wall[1][i]);
         let normal = unit(cross(along_s, along_v)).map_or(patch.normal, |n| {
@@ -624,7 +644,37 @@ impl<'a> Sweep<'a> {
                 n
             }
         });
-        let most = unit(d).map_or(f64::INFINITY, bound).min(bound(normal));
-        (most, depth)
+        // The nearest ball to the middle of the cell, in the middle of the
+        // move, and to its corners at the move's ends: the deepest place of
+        // two flat pieces is at a corner of theirs, or as deep in the middle.
+        let mut deepest = (f64::NEG_INFINITY, [0.; 3]);
+        let mut look = |x: Vec3, t: f64| {
+            let pose = step.pose(t);
+            let (up, radial) = cylindrical(x, &pose);
+            let height = chain.free_height(up, radial).clamp(pair.h[0], pair.h[1]);
+            let d = sub(super::along(pose.tip, pose.axis, height), x);
+            let depth = chain.radius(height) - norm(d);
+            if depth > deepest.0 {
+                deepest = (depth, d);
+            }
+        };
+        look(patch.at(middle(pair.s), middle(pair.v)), middle(pair.t));
+        for x in wall {
+            look(x, pair.t[0]);
+            look(x, pair.t[1]);
+        }
+        *found = found.max(deepest.0);
+        let mut most = bound(normal);
+        if most > *found + resolution
+            && let Some(n) = unit(deepest.1)
+        {
+            most = most.min(bound(n));
+        }
+        if most > *found + resolution
+            && let Some(n) = unit(apart_along(&centres, &wall).2)
+        {
+            most = most.min(bound(n));
+        }
+        most
     }
 }

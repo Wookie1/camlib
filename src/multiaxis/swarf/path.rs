@@ -534,14 +534,21 @@ pub(super) fn patch(a: &[Vec3; 2], b: &[Vec3; 2], normal: Vec3, band: &Band) -> 
 /// A quarter turn or less onto the wall and off it, the axis as
 /// it is on the wall. On an open wall the arc runs on past the wall's end; on
 /// a closed one it follows the wall while it moves away, so that a twisted
-/// wall is not cut by a cutter that leaves it on a tangent.
+/// wall is not cut by a cutter that leaves it on a tangent. Along a floor
+/// (`floor`: its normal) both ways of the lead are level with it: straight off
+/// a wall that hangs over goes down.
 pub(super) fn leads(
     track: &Track,
     closed: bool,
     radius_mm: f64,
     angle_rad: f64,
     chord_mm: f64,
+    floor: Option<Vec3>,
 ) -> Result<[Vec<Pose>; 2], String> {
+    let level = |v: Vec3| match floor {
+        Some(f) => unit(along(v, f, -dot(v, f) / dot(f, f))).unwrap_or(v),
+        None => v,
+    };
     let turn = 2. * metallic::acos((1. - chord_mm / radius_mm).max(0.));
     let parts = (angle_rad / turn).ceil().max(3.) as usize;
     let count = track.poses.len();
@@ -569,7 +576,7 @@ pub(super) fn leads(
             // Where rulings meet in one point the tip may stand still while
             // the rest of the cutter goes round it.
             let d = way(0.);
-            unit(if norm(d) < 1e-6 { way(1.) } else { d })
+            unit(if norm(d) < 1e-6 { way(1.) } else { d }).map(level)
         };
         for k in 0..=parts {
             let (sin, cos) = metallic::sincos(angle_rad * k as f64 / parts as f64);
@@ -618,7 +625,7 @@ pub(super) fn leads(
                 )
             };
             poses.push(Pose {
-                tip: along(pose.tip, normal, off),
+                tip: along(pose.tip, level(normal), off),
                 axis: pose.axis,
             });
         }
