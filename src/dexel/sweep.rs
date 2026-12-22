@@ -29,10 +29,16 @@
 //! non-cutting sweep may meet possible material (before the move) is
 //! refused, unless one grid proves that sweep empty (or the height view's
 //! native proof that committed cutter sweeps hold it,
-//! `Stock::history_clearance`).
-use super::{DexelDelta, DexelGrid, DexelStock, RayChange, Spans, intersect, normalize, subtract};
+//! `Stock::history_clearance`; off +Z the same proof in the setup's own
+//! frame, `super::setup`).
+//!
+//! A tool along no stock axis, or turning, is `super::pose`.
+use super::{
+    DexelDelta, DexelGrid, DexelStock, RayChange, Spans, intersect, normalize, setup::SetupDelta,
+    subtract,
+};
 use crate::{
-    motion::{Curve, Motion, Plane, Vec3},
+    motion::{Curve, Motion, Plane, PreparedCurve, Vec3, WorkFrame},
     stock::{CancelSignal, SweepOptions, cancelled, segments},
     tool::{CutterShape, PreparedAssembly, valid_id},
 };
@@ -40,8 +46,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A fixed tool axis along a signed stock axis: the direction from the tool
-/// tip toward the spindle. Runs use `PosZ` (three-axis milling); the other
-/// axes are for indexed machining once orientations can be declared (#2, #5).
+/// tip toward the spindle. Three-axis milling is `PosZ`; the others are
+/// setups indexed by a quarter turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Axis {
@@ -65,6 +71,131 @@ impl Axis {
             Self::NegY => ([2, 0, 1], [1., -1., -1.]),
         }
     }
+    /// The signed stock axis a frame's z lies along, exactly: its x and y
+    /// then have no part along it, and a level move stays level.
+    pub(super) fn of(frame: &WorkFrame) -> Option<Self> {
+        let w = (0..3).find(|k| frame.z[*k].abs() == 1.)?;
+        if frame.x[w] != 0. || frame.y[w] != 0. || (0..3).any(|k| k != w && frame.z[k] != 0.) {
+            return None;
+        }
+        Some(match (w, frame.z[w] > 0.) {
+            (0, true) => Self::PosX,
+            (0, false) => Self::NegX,
+            (1, true) => Self::PosY,
+            (1, false) => Self::NegY,
+            (_, true) => Self::PosZ,
+            (_, false) => Self::NegZ,
+        })
+    }
+    /// The motion in the tool's frame, where the tool is along +Z, and that
+    /// frame placed in the stock.
+    fn setup(self, motion: &Motion) -> Result<(Motion, WorkFrame), String> {
+        let (perm, sign) = self.frame();
+        let axes: [Vec3; 3] = std::array::from_fn(|i| {
+            let mut a = [0.; 3];
+            a[perm[i]] = sign[i];
+            a
+        });
+        let [x, y, z] = axes;
+        let back = |i: usize| -> Vec3 { std::array::from_fn(|k| axes[k][i]) };
+        let into = WorkFrame {
+            origin_mm: [0.; 3],
+            x: back(0),
+            y: back(1),
+            z: back(2),
+        };
+        Ok((
+            Motion {
+                curve: placed_curve(&motion.curve, &into)
+                    .ok_or("a curve in a stock plane has no place in the tool's frame")?,
+                ..motion.clone()
+            },
+            WorkFrame {
+                origin_mm: [0.; 3],
+                x,
+                y,
+                z,
+            },
+        ))
+    }
+}
+
+/// A curve in the coordinates `frame` places its own in. None: an arc or
+/// helix whose plane is none of the three there.
+pub(super) fn placed_curve(curve: &Curve, frame: &WorkFrame) -> Option<Curve> {
+    let turned = |center: Vec3, plane: Plane, sweep_rad: f64| {
+        let axes = [frame.x, frame.y, frame.z];
+        let [u, v, w] = plane.axes();
+        let k = (0..3).find(|k| axes[w][*k].abs() == 1.)?;
+        if axes[u][k] != 0. || axes[v][k] != 0. {
+            return None;
+        }
+        let plane = [Plane::Yz, Plane::Xz, Plane::Xy][k];
+        Some((
+            frame.to_design(center),
+            plane,
+            sweep_rad * axes[w][k].signum(),
+        ))
+    };
+    let (start, end) = (
+        frame.to_design(curve.start()),
+        frame.to_design(curve.end()),
+    );
+    Some(match *curve {
+        Curve::Line { .. } => Curve::Line { start, end },
+        Curve::Arc {
+            center,
+            plane,
+            sweep_rad,
+            ..
+        } => {
+            let (center, plane, sweep_rad) = turned(center, plane, sweep_rad)?;
+            Curve::Arc {
+                start,
+                end,
+                center,
+                plane,
+                sweep_rad,
+            }
+        }
+        Curve::Helix {
+            center,
+            plane,
+            sweep_rad,
+            ..
+        } => {
+            let (center, plane, sweep_rad) = turned(center, plane, sweep_rad)?;
+            Curve::Helix {
+                start,
+                end,
+                center,
+                plane,
+                sweep_rad,
+            }
+        }
+    })
+}
+
+/// Whether a move is one the exact flat kernel and the clearance history
+/// take: a flat end mill at one height along a line or an XY arc.
+pub(super) fn level_flat(tool: &PreparedAssembly, motion: &Motion) -> bool {
+    matches!(tool.cutter().definition().shape, CutterShape::Flat)
+        && motion.curve.start()[2] == motion.curve.end()[2]
+        && matches!(
+            motion.curve,
+            Curve::Line { .. }
+                | Curve::Arc {
+                    plane: Plane::Xy,
+                    ..
+                }
+        )
+}
+
+pub(super) fn assembly_contact(motion: &Motion) -> String {
+    format!(
+        "the tool's neck, shank or holder may touch stock material in motion {} ({}): no dexel grid proves the non-cutting part of the assembly clear of possible material; clear the material first, retract above it, or use a tool whose cutting length reaches it",
+        motion.id, motion.operation
+    )
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -83,9 +214,9 @@ pub struct DexelSweepStats {
 
 /// One linear piece of the non-cutting envelope, tip-relative.
 #[derive(Clone, Copy)]
-struct Piece {
-    h: [f64; 2],
-    r: [f64; 2],
+pub(super) struct Piece {
+    pub(super) h: [f64; 2],
+    pub(super) r: [f64; 2],
 }
 impl Piece {
     fn radius_max(&self, h0: f64, h1: f64) -> Option<f64> {
@@ -111,15 +242,15 @@ impl Piece {
 /// toward the spindle (unimodal: every `CutterShape` but `Beam`; lollipop and
 /// dovetail cutters narrow), then non-cutting pieces (neck, shank, holder
 /// sections).
-struct Profile<'a> {
+pub(super) struct Profile<'a> {
     tool: &'a PreparedAssembly,
-    radius: f64,
-    cutting: f64,
-    pieces: Vec<Piece>,
+    pub(super) radius: f64,
+    pub(super) cutting: f64,
+    pub(super) pieces: Vec<Piece>,
     reach: f64,
 }
 impl<'a> Profile<'a> {
-    fn new(tool: &'a PreparedAssembly) -> Result<Self, String> {
+    pub(super) fn new(tool: &'a PreparedAssembly) -> Result<Self, String> {
         let def = tool.definition();
         let c = &def.cutter;
         if matches!(c.shape, CutterShape::Beam) {
@@ -397,6 +528,52 @@ impl Kernel<'_> {
         }
         Ok(())
     }
+    /// The chords of the first `fraction` of a curve, in the tool frame.
+    fn chords(
+        &self,
+        curve: &Curve,
+        prepared: &PreparedCurve,
+        fraction: f64,
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<Chord>, String> {
+        let Curve::Line { start, end } = *curve else {
+            return Ok(
+                segments(curve, prepared, fraction, options, self.guard, cancel)?
+                    .into_iter()
+                    .map(|s| Chord {
+                        a: self.local(s.a),
+                        b: self.local(s.b),
+                        e: s.error,
+                    })
+                    .collect(),
+            );
+        };
+        // A line climbs only along the tool axis: chords at most
+        // `max_tip_step_mm` apart along it (the height field's layout
+        // for +Z, in the tool's frame for every axis).
+        let (a, b) = (self.local(start), self.local(end));
+        let count = ((b[2] - a[2]).abs() / options.max_tip_step_mm)
+            .ceil()
+            .max(1.) as usize;
+        if count > options.max_segments {
+            return Err("sweep segment budget exceeded".into());
+        }
+        let mut chords = vec![];
+        for i in 0..count {
+            let from = i as f64 / count as f64;
+            if from >= fraction {
+                break;
+            }
+            let to = ((i + 1) as f64 / count as f64).min(fraction);
+            chords.push(Chord {
+                a: self.local(prepared.position(from)?),
+                b: self.local(prepared.position(to)?),
+                e: self.guard,
+            });
+        }
+        Ok(chords)
+    }
     fn possible(&self, ray: &LocalRay) -> &[[f64; 2]] {
         self.stock.rays[ray.axis][ray.index].possible.as_slice()
     }
@@ -446,21 +623,31 @@ impl DexelStock {
             );
         }
         let prepared = motion.curve.prepare(options.tolerance_mm)?;
-        motion.validate_feed(None)?;
+        // Off +Z, what is defined along the tool (a level air move, a depth
+        // of cut) is read in the tool's own frame.
+        let setup = if axis == Axis::PosZ {
+            None
+        } else {
+            Some(axis.setup(motion)?)
+        };
+        setup
+            .as_ref()
+            .map_or(motion, |(local, _)| local)
+            .validate_feed(None)?;
+        let mut proven = SetupDelta::default();
         if tool.cutter().indexable().is_some() {
-            if axis != Axis::PosZ {
-                return Err(
-                    "indexable milling currently requires the tool axis along stock +Z".into(),
-                );
-            }
             // Shared mandatory body, actual-depth and entry admission. The
             // height view encloses the tri-dexel stock; uncertainty refuses.
-            self.view
-                .preview_sweep(tool, motion, fraction, options, cancel)?;
+            if let Some((local, frame)) = &setup {
+                proven = self.admit_indexable(tool, local, frame, fraction, options, cancel)?;
+            } else {
+                self.view
+                    .preview_sweep(tool, motion, fraction, options, cancel)?;
+            }
         }
         let profile = Profile::new(tool)?;
         let mut stats = DexelSweepStats::default();
-        let empty = |stats: DexelSweepStats| DexelDelta {
+        let empty = |stats: DexelSweepStats, setup: SetupDelta| DexelDelta {
             base_generation: self.generation,
             motion_id: motion.id,
             operation: motion.operation.clone(),
@@ -477,17 +664,20 @@ impl DexelStock {
                 options.tolerance_mm,
             ),
             stats,
+            setup,
         };
         if fraction > 0. && motion.kind == crate::motion::MoveKind::Air {
-            if axis != Axis::PosZ {
-                return Err("air clearance requires the declared flat cutter along stock Z".into());
+            if let Some((local, frame)) = &setup {
+                self.require_setup_air(tool, local, frame, options, cancel)?;
+            } else {
+                self.view
+                    .require_air_clearance(tool, motion, options, cancel)?;
             }
-            self.view
-                .require_air_clearance(tool, motion, options, cancel)?;
-            return Ok(empty(stats));
+            return Ok(empty(stats, proven));
         }
-        if fraction == 0. || motion.kind.is_rapid() {
-            return Ok(empty(stats));
+        // Rapids, oriented shifts and probing moves never remove stock.
+        if fraction == 0. || !motion.kind.cuts() {
+            return Ok(empty(stats, proven));
         }
         let bounds = prepared.bounds();
         let magnitude = self
@@ -509,41 +699,7 @@ impl DexelStock {
             visits: 0,
             max_visits: options.max_cell_visits,
         };
-        let chords: Vec<Chord> = if let Curve::Line { start, end } = motion.curve {
-            // A line climbs only along the tool axis: chords at most
-            // `max_tip_step_mm` apart along it (the height field's layout
-            // for +Z, in the tool's frame for every axis).
-            let (a, b) = (kernel.local(start), kernel.local(end));
-            let count = ((b[2] - a[2]).abs() / options.max_tip_step_mm)
-                .ceil()
-                .max(1.) as usize;
-            if count > options.max_segments {
-                return Err("sweep segment budget exceeded".into());
-            }
-            let mut chords = vec![];
-            for i in 0..count {
-                let from = i as f64 / count as f64;
-                if from >= fraction {
-                    break;
-                }
-                let to = ((i + 1) as f64 / count as f64).min(fraction);
-                chords.push(Chord {
-                    a: kernel.local(prepared.position(from)?),
-                    b: kernel.local(prepared.position(to)?),
-                    e: guard,
-                });
-            }
-            chords
-        } else {
-            segments(&motion.curve, &prepared, fraction, options, guard, cancel)?
-                .into_iter()
-                .map(|s| Chord {
-                    a: kernel.local(s.a),
-                    b: kernel.local(s.b),
-                    e: s.error,
-                })
-                .collect()
-        };
+        let chords = kernel.chords(&motion.curve, &prepared, fraction, options, cancel)?;
         stats.segments = chords.len();
         stats.max_path_error_mm = chords.iter().map(|c| c.e).fold(0., f64::max);
         // The lowest tip of the whole motion in the tool frame (exact, from
@@ -590,21 +746,19 @@ impl DexelStock {
         }
         stats.undercut_columns = undercut;
         if high > 0 {
-            self.prove_clearance(&mut kernel, &profile, &chords, motion, &mut stats, cancel)?;
+            self.prove_clearance(
+                &mut kernel,
+                &profile,
+                &chords,
+                motion,
+                setup.as_ref(),
+                &mut stats,
+                cancel,
+            )?;
         }
         // Cutting removal.
         let mut hits: [BTreeMap<usize, Hits>; 3] = Default::default();
-        let analytic = axis == Axis::PosZ
-            && matches!(tool.cutter().definition().shape, CutterShape::Flat)
-            && motion.curve.start()[2] == motion.curve.end()[2]
-            && matches!(
-                motion.curve,
-                Curve::Line { .. }
-                    | Curve::Arc {
-                        plane: Plane::Xy,
-                        ..
-                    }
-            );
+        let analytic = axis == Axis::PosZ && level_flat(tool, motion);
         if analytic {
             self.columns_analytic(
                 &mut kernel,
@@ -675,6 +829,21 @@ impl DexelStock {
             u64::from(buried).max(undercut),
             options.tolerance_mm,
         );
+        if let Some((local, frame)) = &setup
+            && fraction == 1.
+            && level_flat(tool, local)
+            && (undercut == 0
+                || self.cleared_above(
+                    local,
+                    frame,
+                    [profile.radius, profile.cutting],
+                    options.max_cell_visits,
+                    cancel,
+                )?)
+        {
+            // Nothing stands above this pass in its footprint.
+            self.record_clearance(&mut proven, tool, local, frame, options);
+        }
         cancelled(cancel)?;
         Ok(DexelDelta {
             base_generation: self.generation,
@@ -684,18 +853,21 @@ impl DexelStock {
             changes,
             view,
             stats,
+            setup: proven,
         })
     }
 
     /// The neck, shank and holder must not meet possible material: proven
     /// when one grid shows their sweep empty, or by the height view's native
-    /// proof that the same path was cleared before.
+    /// proof that the same path was cleared before (off +Z, the setup's).
+    #[allow(clippy::too_many_arguments)]
     fn prove_clearance(
         &self,
         kernel: &mut Kernel,
         profile: &Profile,
         chords: &[Chord],
         motion: &Motion,
+        setup: Option<&(Motion, WorkFrame)>,
         stats: &mut DexelSweepStats,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
@@ -705,7 +877,27 @@ impl DexelStock {
         if clear {
             return Ok(());
         }
-        if kernel.perm == [0, 1, 2] && kernel.sign[2] > 0. {
+        if let Some((local, frame)) = setup {
+            // The cleared passes hold what is no wider than the cutter; a
+            // wider part (a holder) still needs the rays.
+            let wide: Vec<Piece> = profile
+                .pieces
+                .iter()
+                .filter(|p| p.r[0].max(p.r[1]) > profile.radius)
+                .copied()
+                .collect();
+            let work = kernel.max_visits.saturating_sub(kernel.visits);
+            if self.cleared_above(
+                local,
+                frame,
+                [profile.radius, profile.cutting],
+                work,
+                cancel,
+            )? && (wide.is_empty() || Self::grid_clear(kernel, &wide, chords, cancel)?)
+            {
+                return Ok(());
+            }
+        } else {
             let mut work = kernel.max_visits.saturating_sub(kernel.visits);
             if self.view.history_clearance(
                 motion,
@@ -717,10 +909,7 @@ impl DexelStock {
                 return Ok(());
             }
         }
-        Err(format!(
-            "the tool's neck, shank or holder may touch stock material in motion {} ({}): no dexel grid proves the non-cutting part of the assembly clear of possible material; clear the material first, retract above it, or use a tool whose cutting length reaches it",
-            motion.id, motion.operation
-        ))
+        Err(assembly_contact(motion))
     }
 
     /// Whether one grid proves the sweep of the envelope `pieces` (tip
@@ -788,6 +977,18 @@ impl DexelStock {
         options: SweepOptions,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
+        self.proves_clear_axis(tool, motion, Axis::PosZ, options, cancel)
+    }
+
+    /// As `proves_clear`, with the tool axis along `axis`.
+    pub fn proves_clear_axis(
+        &self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        axis: Axis,
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
         options.validate()?;
         let prepared = motion.curve.prepare(options.tolerance_mm)?;
         let profile = Profile::new(tool)?;
@@ -802,7 +1003,7 @@ impl DexelStock {
             .map(|v| v.abs())
             .fold(1., f64::max);
         let guard = options.tolerance_mm.max(512. * f64::EPSILON * magnitude);
-        let (perm, sign) = Axis::PosZ.frame();
+        let (perm, sign) = axis.frame();
         let mut kernel = Kernel {
             stock: self,
             perm,
@@ -811,14 +1012,7 @@ impl DexelStock {
             visits: 0,
             max_visits: options.max_cell_visits,
         };
-        let chords: Vec<Chord> = segments(&motion.curve, &prepared, 1., options, guard, cancel)?
-            .into_iter()
-            .map(|s| Chord {
-                a: s.a,
-                b: s.b,
-                e: s.error,
-            })
-            .collect();
+        let chords = kernel.chords(&motion.curve, &prepared, 1., options, cancel)?;
         let mut pieces = vec![Piece {
             h: [0., profile.cutting],
             r: [profile.radius; 2],

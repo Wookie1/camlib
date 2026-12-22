@@ -931,6 +931,16 @@ impl PoseMove {
         }
     }
 
+    /// For a tool along the program's +Z throughout (three-axis and indexed
+    /// work): its tip curve in the program's coordinates, and the frame that
+    /// places them.
+    pub fn upright(&self) -> Option<(&PreparedCurve, &WorkFrame)> {
+        match &self.law {
+            Law::Fixed { curve, .. } => Some((curve, &self.frame)),
+            _ => None,
+        }
+    }
+
     fn own_axis(&self, s: f64) -> Vec3 {
         match &self.law {
             Law::Fixed { axis, .. } => *axis,
