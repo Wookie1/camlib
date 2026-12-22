@@ -672,9 +672,8 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   first. A pocket whose walls need an even skin for the last cut gets it from
   a finishing `Contour`, as after any roughing.
 - **A pass starts where it meets material**: the stay-down link before it
-  goes on to the first contact, proven to meet nothing on the way, so no
-  cutting move runs through air and the link feed, where one is declared,
-  covers it.
+  goes straight on to the first contact, or as far towards it as that way is
+  proven to meet nothing. No cutting move runs through air from end to end.
 - **Corner engagement (#25):** for a pocket where a hard angle is required,
   use `AdaptivePocket(..., max_corner_engagement_deg=150)`. The limit
   (1–170 degrees) applies to horizontal cutting and stay-down links, including

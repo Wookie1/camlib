@@ -437,6 +437,20 @@ enum PassEntry {
     Front,
 }
 
+/// The way queued to a pass (`queue_approach`).
+struct Arrival {
+    /// Where the pass starts.
+    start: Point,
+    /// The straight links at depth that lead there. Each is whole: with a link
+    /// feed one is queued as several moves, and what is planned must not
+    /// depend on that.
+    legs: Vec<Stroke>,
+    /// Where in the queue the last of them begins.
+    last_leg: usize,
+    /// Whether the cutter comes down for the pass instead of staying down.
+    comes_down: bool,
+}
+
 /// What came of planning one pass (`proven_pass`).
 enum PassOutcome {
     /// The pass's points: its strokes are queued, each proven or, where the
@@ -4270,26 +4284,37 @@ impl EngagementFrontPlan {
         let mut prefix_samples = 0usize;
         let mut widest: f64 = 0.;
         let mut at = 0;
+        let jump = |from: usize, to: usize| {
+            self.link_samples(chain[from], chain[to]).filter(|_| {
+                self.guides
+                    .stroke_geometry_fits_radius(Stroke::line(chain[from], chain[to]), r)
+            })
+        };
         while at + 1 < chain.len() {
-            let mut best = None;
-            let mut hi = chain.len() - 1;
-            loop {
-                if let Some((s, wd)) = self.link_samples(chain[at], chain[hi])
-                    && self
-                        .guides
-                        .stroke_geometry_fits_radius(Stroke::line(chain[at], chain[hi]), r)
-                {
-                    best = Some((hi, s, wd));
-                    break;
-                }
-                if hi == at + 1 {
-                    break;
-                }
-                hi = at + 1 + (hi - at - 1) / 2;
+            // Halve the jump until one holds, then reach on from there towards
+            // the last that did not: the halving alone stops up to half short
+            // and leaves a corner as a string of short moves.
+            let mut next = chain.len() - 1;
+            let mut refused = chain.len();
+            let mut best = jump(at, next);
+            while best.is_none() && next > at + 1 {
+                refused = next;
+                next = at + 1 + (next - at - 1) / 2;
+                best = jump(at, next);
             }
-            let Some((next, s, wd)) = best else {
+            let Some((mut s, mut wd)) = best else {
                 return Ok(None);
             };
+            while refused - next > 1 {
+                let middle = next + (refused - next) / 2;
+                match jump(at, middle) {
+                    Some(longer) => {
+                        (s, wd) = longer;
+                        next = middle;
+                    }
+                    None => refused = middle,
+                }
+            }
             prefix_samples = samples.len();
             samples.extend(s);
             widest = widest.max(wd);
@@ -4741,7 +4766,10 @@ impl EngagementFrontPlan {
             if self.heights.feed.min(at + d) > stop - 1. {
                 continue;
             }
-            let Some((samples, _)) = self.link_samples(p, q) else {
+            // Nothing may be met on the way across: with this option or
+            // without it the passes are the same.
+            let Some((samples, _)) = self.link_samples(p, q).filter(|(_, widest)| *widest == 0.)
+            else {
                 continue;
             };
             return Ok(Some((p, Some(at), samples)));
@@ -5044,24 +5072,24 @@ impl EngagementFrontPlan {
             self.layer.as_mut().unwrap().journal.clear();
             let base = self.checkpoint();
             let mut front = q_front;
-            let outcome = loop {
-                let pass_start = self
+            let (outcome, arrival) = loop {
+                let arrival = self
                     .queue_approach(stock, &approach, q, front, cancel)
                     .inspect_err(|_| self.rollback(&base))?;
-                let entry = if pass_start != q {
+                let entry = if arrival.start != q {
                     PassEntry::Front
                 } else {
                     PassEntry::Standoff
                 };
                 match self
-                    .proven_pass(stock, pass_start, heading, entry, base.pending, cancel)
+                    .proven_pass(stock, arrival.start, heading, entry, base.pending, cancel)
                     .inspect_err(|_| self.rollback(&base))?
                 {
                     PassOutcome::FrontUnproven => {
                         self.rollback(&base);
                         front = None;
                     }
-                    outcome => break outcome,
+                    outcome => break (outcome, arrival),
                 }
             };
             let pts = match outcome {
@@ -5082,9 +5110,11 @@ impl EngagementFrontPlan {
                 }
             };
             if !self
-                .start_at_contact(stock, &base, cancel)
+                .start_at_contact(stock, &base, &arrival, cancel)
                 .inspect_err(|_| self.rollback(&base))?
             {
+                // The grid changed: what is left is to be looked for again.
+                refreshed = false;
                 continue;
             }
             if std::mem::take(&mut self.remnant) {
@@ -5127,30 +5157,45 @@ impl EngagementFrontPlan {
         }
     }
 
-    /// Add the queued move `i`, if it is a cut or a link at depth, to what
-    /// `scene` holds cleared.
-    fn clear_queued(&self, scene: &mut EngagementScene, i: usize) -> Result<(), String> {
-        let (curve, kind, _) = &self.pending[i];
-        match flat_stroke(curve) {
-            Some(s) if matches!(kind, MoveKind::Link | MoveKind::Cut) => {
-                let motion = self.link_motion(s);
-                let sweep = ClearedSweep::from_motion(&motion, self.r, self.op.tolerance_mm)?;
-                scene.append(sweep)
-            }
-            _ => Ok(()),
-        }
+    /// Whether the cutter can go straight from `a` to `b` at this level inside
+    /// the region and meet nothing, with what `scene` holds cleared.
+    fn clear_way(
+        &self,
+        scene: &EngagementScene,
+        a: Point,
+        b: Point,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let way = Stroke::line(a, b);
+        Ok(a != b
+            && self.guides.stroke_geometry_fits_radius(way, self.r)
+            && self.meets_nothing(scene, way, cancel)?)
+    }
+
+    /// Add what the cutter sweeps along `s` at this level to what `scene`
+    /// holds cleared.
+    fn sweep_along(&self, scene: &mut EngagementScene, s: Stroke) -> Result<(), String> {
+        let motion = self.link_motion(s);
+        let sweep = ClearedSweep::from_motion(&motion, self.r, self.op.tolerance_mm)?;
+        scene.append(sweep)
     }
 
     /// Start the pass queued since `base` where it first meets material.
     ///
     /// The steering grid knows the front to about a cell, so a pass starts a
     /// little off it and its first strokes, or the first part of one, go
-    /// through air. What the exact proof shows to meet nothing is not cut:
-    /// the link to the pass goes on to where the contact begins, straight
-    /// there from its last corner if that way is proven to meet nothing
-    /// either, and otherwise from where the pass started. What the pass cuts
-    /// is unchanged: the rest of its strokes, every one proven already. So
-    /// are the marks on the grid: what is no longer passed over was clear.
+    /// through air. What the exact proof shows to meet nothing is not cut: the
+    /// last leg of the link to the pass goes straight on to where the contact
+    /// begins, or as far towards it as that way is proven to meet nothing. No
+    /// move is added for it, so what little air is left in a stroke that also
+    /// cuts stays there where no such leg is found. Only where whole strokes
+    /// would run through air, or the cutter comes down for the pass, is there
+    /// a link of its own.
+    ///
+    /// What the pass cuts is unchanged: the rest of its strokes, every one
+    /// proven already. So are the marks on the grid: what is no longer passed
+    /// over was clear. And none of it depends on the link feed or on how the
+    /// cutter comes down (`Arrival`).
     ///
     /// Returns whether the pass stands. One that meets nothing from end to
     /// end (the grid held cells for material that the cuts beside them had
@@ -5159,6 +5204,7 @@ impl EngagementFrontPlan {
         &mut self,
         stock: &Stock,
         base: &PassMark,
+        arrival: &Arrival,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
         let (r, z) = (self.r, self.z);
@@ -5167,24 +5213,22 @@ impl EngagementFrontPlan {
         else {
             return Ok(true);
         };
-        let link = first
-            .checked_sub(1)
-            .filter(|&i| i >= base.pending && self.pending[i].1 == MoveKind::Link);
         let (mut scene, cursor) = self.committed_scene(stock, cancel)?;
         let committed = scene.mark();
-        // Whether the links to the pass meet nothing either, all but the last.
+        let last = arrival.legs.last().copied();
+        // Whether the legs before the last meet nothing.
         let mut idle = true;
-        for i in base.pending..link.unwrap_or(first) {
-            if self.pending[i].1 == MoveKind::Link
-                && let Some(s) = flat_stroke(&self.pending[i].0)
-            {
-                idle = idle && self.meets_nothing(&scene, s, cancel)?;
-            }
-            self.clear_queued(&mut scene, i)?;
+        for &leg in &arrival.legs[..arrival.legs.len().saturating_sub(1)] {
+            idle = idle && self.meets_nothing(&scene, leg, cancel)?;
+            self.sweep_along(&mut scene, leg)?;
         }
-        let before_link = scene.mark();
-        if let Some(i) = link {
-            self.clear_queued(&mut scene, i)?;
+        let before_last = scene.mark();
+        let last_idle = match last {
+            Some(leg) => self.meets_nothing(&scene, leg, cancel)?,
+            None => true,
+        };
+        if let Some(leg) = last {
+            self.sweep_along(&mut scene, leg)?;
         }
         let at_start = scene.mark();
         // The first stroke that is not proven free, and how much of it is.
@@ -5194,7 +5238,7 @@ impl EngagementFrontPlan {
             && let Some(s) = flat_stroke(curve)
         {
             if self.meets_nothing(&scene, s, cancel)? {
-                self.clear_queued(&mut scene, at)?;
+                self.sweep_along(&mut scene, s)?;
                 at += 1;
                 continue;
             }
@@ -5210,55 +5254,57 @@ impl EngagementFrontPlan {
             contact = Some((s, free));
             break;
         }
-        if at == self.pending.len() && idle {
-            scene.restore(before_link);
-            let old = link.and_then(|i| flat_stroke(&self.pending[i].0));
-            let nothing = match old {
-                Some(s) => self.meets_nothing(&scene, s, cancel)?,
-                None => true,
-            };
+        if at == self.pending.len() && idle && last_idle {
             scene.restore(committed);
             self.proof = Some((scene, cursor));
-            if nothing {
-                self.pending.truncate(base.pending);
-                let replans = self.report.engagement_replans;
-                self.report = base.report.clone();
-                self.report.engagement_replans = replans;
-                self.position = base.position;
-            }
-            return Ok(!nothing);
+            self.pending.truncate(base.pending);
+            let replans = self.report.engagement_replans;
+            self.report = base.report.clone();
+            self.report.engagement_replans = replans;
+            self.position = base.position;
+            return Ok(false);
         }
-        let start = self.pending[first].0.start();
-        let start = [start[0], start[1]];
-        // The way there: from the link's last corner, or from the start.
+        // The stroke the cut starts on, how much of it is left out, the link
+        // that takes its place, and the first of the moves that replaces.
         let mut way = None;
         if let Some((s, free)) = contact {
-            let to = stroke_part(s, 0., free).b;
-            if metallic::hypot(to[0] - start[0], to[1] - start[1]) > 0.01 * r {
+            let to = |share: f64| stroke_part(s, 0., share).b;
+            let moved = to(free);
+            let from = arrival.start;
+            if metallic::hypot(moved[0] - from[0], moved[1] - from[1]) > 0.01 * r {
                 scene.restore(at_start);
-                let step = Stroke::line(start, to);
-                if self.guides.stroke_geometry_fits_radius(step, r)
-                    && self.meets_nothing(&scene, step, cancel)?
-                {
-                    way = Some((s, free, step, first));
-                }
-                scene.restore(before_link);
-                if let Some(i) = link
-                    && let Some(old) = flat_stroke(&self.pending[i].0)
-                {
-                    let leg = Stroke::line(old.a, to);
-                    if self.guides.stroke_geometry_fits_radius(leg, r)
-                        && self.meets_nothing(&scene, leg, cancel)?
-                        && self.meets_nothing(&scene, old, cancel)?
-                    {
-                        way = Some((s, free, leg, i));
+                let step = self.clear_way(&scene, from, moved, cancel)?;
+                scene.restore(before_last);
+                if arrival.comes_down {
+                    if step {
+                        way = Some((s, free, Stroke::line(from, moved), first));
+                        if let Some(leg) = last
+                            && last_idle
+                            && self.clear_way(&scene, leg.a, moved, cancel)?
+                        {
+                            way = Some((s, free, Stroke::line(leg.a, moved), arrival.last_leg));
+                        }
                     }
+                } else if let Some(leg) = last
+                    && last_idle
+                {
+                    for part in [1., 0.75, 0.5, 0.25] {
+                        let end = to(part * free);
+                        if self.clear_way(&scene, leg.a, end, cancel)? {
+                            let link = Stroke::line(leg.a, end);
+                            way = Some((s, part * free, link, arrival.last_leg));
+                            break;
+                        }
+                    }
+                }
+                if way.is_none() && step && at > first {
+                    way = Some((s, free, Stroke::line(from, moved), first));
                 }
             }
         }
         scene.restore(committed);
         self.proof = Some((scene, cursor));
-        let Some((s, free, way, from)) = way else {
+        let Some((s, free, link, from)) = way else {
             return Ok(true);
         };
         let mut rest = self.pending.split_off(from);
@@ -5280,8 +5326,8 @@ impl EngagementFrontPlan {
         self.report.certified_strokes += 1;
         self.link(
             stock,
-            [way.a[0], way.a[1], z],
-            [way.b[0], way.b[1], z],
+            [link.a[0], link.a[1], z],
+            [link.b[0], link.b[1], z],
             cancel,
         )?;
         self.pending.extend(rest);
@@ -5302,9 +5348,11 @@ impl EngagementFrontPlan {
 
     /// Queue the way to a pass that starts at `q` (`choose_approach`) and
     /// mark what it clears. Where `front`, a point closer to the material,
-    /// can be reached instead with nothing met on the way, the last leg goes
-    /// straight there. Returns where the pass starts: `front`, or `q`. What
-    /// an error leaves queued is the caller's to roll back.
+    /// can be reached instead by a stay-down link with nothing met on the way,
+    /// its last leg goes straight there. Where the cutter comes down the pass
+    /// starts at `q`, whether it plunges there or beside it: the entry options
+    /// decide which, and they change no pass. What an error leaves queued is
+    /// the caller's to roll back.
     fn queue_approach(
         &mut self,
         stock: &Stock,
@@ -5312,10 +5360,15 @@ impl EngagementFrontPlan {
         q: Point,
         front: Option<Point>,
         cancel: &impl CancelSignal,
-    ) -> Result<Point, String> {
+    ) -> Result<Arrival, String> {
         let (r, z) = (self.r, self.z);
         let here = self.position;
-        let mut start = q;
+        let mut arrival = Arrival {
+            start: q,
+            legs: vec![],
+            last_leg: self.pending.len(),
+            comes_down: matches!(approach, ApproachChoice::Vertical { .. }),
+        };
         match approach {
             ApproachChoice::StayDown(link) => {
                 let legs = link.waypoints.len();
@@ -5337,7 +5390,7 @@ impl EngagementFrontPlan {
                         layer.cut(*p, r);
                     }
                     waypoints[legs - 1] = to;
-                    start = to;
+                    arrival.start = to;
                 } else {
                     for p in &link.samples {
                         layer.cut(*p, r);
@@ -5353,6 +5406,10 @@ impl EngagementFrontPlan {
                 for w in waypoints {
                     self.report.certified_strokes += 1;
                     let next = [w[0], w[1], z];
+                    if at != next {
+                        arrival.last_leg = self.pending.len();
+                        arrival.legs.push(Stroke::line([at[0], at[1]], w));
+                    }
                     self.link(stock, at, next, cancel)?;
                     at = next;
                 }
@@ -5366,20 +5423,14 @@ impl EngagementFrontPlan {
                 let p = *p;
                 let above = self.travel(stock, here, p, *proven_p, z);
                 self.line(above, [p[0], p[1], z], MoveKind::Plunge);
-                let merged = self.leg_to_front(p, front);
                 let layer = self.layer.as_mut().unwrap();
-                if let Some((to, samples)) = merged {
-                    for s in samples {
-                        layer.cut(s, r);
-                    }
-                    start = to;
-                } else {
-                    for s in samples {
-                        layer.cut(*s, r);
-                    }
+                for s in samples {
+                    layer.cut(*s, r);
                 }
                 self.report.certified_strokes += 1;
-                self.link(stock, [p[0], p[1], z], [start[0], start[1], z], cancel)?;
+                arrival.last_leg = self.pending.len();
+                arrival.legs.push(Stroke::line(p, q));
+                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], cancel)?;
                 self.report.lifts += 1;
                 self.report.stock_edge_entries += 1;
                 self.report.offset_descents += 1;
@@ -5394,7 +5445,7 @@ impl EngagementFrontPlan {
                 self.report.stock_edge_entries += 1;
             }
         }
-        Ok(start)
+        Ok(arrival)
     }
 
     /// Everything a planned pass changes, to undo it: the queued strokes,
@@ -11269,7 +11320,8 @@ mod tests {
         // wall pass is refused as before, but not with what was left for it:
         // the passes take that up first, and only then are the walls refused.
         fn on_the_offset(motion: &Motion) -> bool {
-            let on = |v: f64| (v - 4.).abs() < 1e-6 || (v - 26.).abs() < 1e-6;
+            // (The offset has 0.17 um of guard; no pass comes within 0.18 mm.)
+            let on = |v: f64| (v - 4.).abs() < 1e-3 || (v - 26.).abs() < 1e-3;
             let (a, b) = (motion.curve.start(), motion.curve.end());
             (0..2).any(|k| on(a[k]) && on(b[k]))
         }
@@ -11311,6 +11363,26 @@ mod tests {
     }
 
     #[test]
+    fn a_routed_link_is_no_string_of_short_moves() {
+        // Round the L-pocket's inner corner from one arm to the other. The
+        // way round is an arc of the grid's nearest centres, which straight
+        // moves follow in four to six; halving each jump until one held, and
+        // stopping there, made eight and nine of it.
+        let (plan, _) = strip_along_the_wall();
+        for (a, b, most) in [
+            ([18.5, 7.], [6.2, 20.2], 6),
+            ([20., 8.8], [8.8, 20.], 7),
+        ] {
+            let link = plan
+                .routed_link(a, b, 18. * plan.r, &NeverCancelled)
+                .unwrap()
+                .unwrap();
+            let legs = link.waypoints.len();
+            assert!((2..=most).contains(&legs), "{legs} legs: {:?}", link.waypoints);
+        }
+    }
+
+    #[test]
     fn a_pass_that_meets_nothing_is_not_made() {
         // The grid is told of the strip again after the stock has lost it:
         // cells left standing for material that is gone. No move is made for
@@ -11338,6 +11410,7 @@ mod tests {
         stock.apply_delta(&delta).unwrap();
         let here = plan.position;
         assert!(plan.refresh(&NeverCancelled).unwrap() > 5.);
+        // (One call takes several such passes, each looked for anew.)
         assert!(!plan.plan_pass(&stock, &NeverCancelled).unwrap());
         assert!(plan.pending.is_empty(), "{:?}", plan.pending);
         assert_eq!((plan.report.passes, plan.position), (0, here));
