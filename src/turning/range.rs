@@ -1472,7 +1472,7 @@ impl Family {
                                     let end = mix(n, r, t, length);
                                     center + dot(normal, end) - norm(end) * (1. - cos)
                                 })
-                                .collect()
+                                .collect::<Vec<f64>>()
                         } else {
                             vec![center + r]
                         }
@@ -2228,9 +2228,7 @@ impl RangeReplay {
         } else {
             family.failing.clone()
         };
-        Self::exposed(family, piece, found, &bodies, |by| {
-            family.planes(&failing, by)
-        })
+        Self::exposed(family, piece, found, &bodies, |by| family.planes(&failing, by))
     }
 
     /// A rapid from where the same insert's cut ended: only what leaves the
@@ -2266,9 +2264,7 @@ impl RangeReplay {
                 hull(points)
             })
             .collect();
-        Self::exposed(family, piece, found, &bodies, |_| {
-            family.planes(&facets, None)
-        })
+        Self::exposed(family, piece, found, &bodies, |_| family.planes(&facets, None))
     }
 
     /// How far the parts of a shape beyond any of `planes` reach into the
