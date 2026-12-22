@@ -69,6 +69,7 @@ modules! {
     ramp_entry_front,
     recessed_finishing,
     regeneration,
+    rotary,
     roughing,
     rust_carvera_post,
     rust_haas_post,
@@ -101,6 +102,7 @@ modules! {
     waterline_flat_shadow,
     waterline_reach,
     waterline_support,
+    wrap,
 }
 
 #[test]

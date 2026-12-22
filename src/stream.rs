@@ -1268,6 +1268,10 @@ impl StreamProducer {
     pub fn tool_axis(&self) -> Vec3 {
         self.state.axis
     }
+    /// The run's tri-dexel stock, for work that reads it round an axis (#4).
+    pub(crate) fn solid_stock(&self) -> Option<&DexelStock> {
+        self.state.stock.dexel().ok()
+    }
     /// Prepare the native evolving-stock hierarchy for an independent
     /// decoded-program machine check, without configuring a second tracker.
     pub fn enable_contact_queries(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {

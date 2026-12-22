@@ -696,6 +696,68 @@ def _vcarve_flat_bottom():
     )
 
 
+# --- milling: round a rotary axis --------------------------------------------
+
+
+def _rotary_options(tools, operations, half, length):
+    import camlib
+
+    return dict(
+        stock=camlib.DexelStockSpec((0, -half, -half), (length, half, half), 0.4),
+        tools=tools,
+        operations=operations,
+        revision="bench",
+        initial_position_mm=(0, 0, 45),
+    )
+
+
+def _wrap_engrave():
+    import camlib
+    import test_rotary as t
+
+    # The Mondrian panel of the flat engraving, 40 mm of it along and 40 round a 60 mm bar.
+    ball = camlib.ToolAssembly(
+        "ball1",
+        camlib.BallEndMill("ball1", diameter=1, flute_length=4, overall_length=60),
+        30,
+        70,
+        (camlib.HolderSection(30, 70, 8, 8),),
+    )
+    flat = camlib.mondrian_trace("engrave", ball, (2, 2), 40, 0, -0.2, 0.5, 5, **CUT, tool_number=1, length_register=1)
+    return _rotary_options((ball,), (camlib.Wrap(flat, t.AXIS, 30, stock_radius_mm=30),), 30, 44)
+
+
+def _wrap_pocket():
+    import camlib
+    import test_rotary as t
+
+    tool = t.end_mill(6)
+    return _rotary_options((tool,), (camlib.Wrap(t.pocket(tool), t.AXIS, 20, walls=camlib.RadialWalls(1)),), 20, 18)
+
+
+def _rotary_square():
+    import camlib
+    import test_rotary as t
+
+    tool = t.end_mill(8)
+    common = dict(
+        t.CUT,
+        tool=tool,
+        surface=t.square_bar(10, 40),
+        axis=t.AXIS,
+        x_mm=(0, 40),
+        floor_radius_mm=5,
+        clearance_radius_mm=25,
+    )
+    operations = (
+        camlib.RotaryRoughing(
+            "rough", stock_radius_mm=17, stepdown_mm=2, stepover_mm=3, allowance_mm=0.4, rows="along", **common
+        ),
+        camlib.RotaryFinishing("finish", stepover=camlib.PassDistance(3), pattern="helix", **common),
+    )
+    return _rotary_options((tool,), operations, 12, 40)
+
+
 # --- milling: surfaces ------------------------------------------------------
 
 
@@ -1832,6 +1894,27 @@ WORKLOADS = (
         "Flat-bottom V-carve of a plaque: an end mill for the middle, the V bit for the border and corners",
         {"plaque-flat": ("Pocket", 37), "plaque-carve": ("VCarve", 37)},
         _vcarve_flat_bottom,
+    ),
+    Workload(
+        "wrap-engrave",
+        "mill",
+        "Engrave a 40 mm Mondrian panel round a 60 mm bar",
+        {"engrave": ("Wrap", 4)},
+        _wrap_engrave,
+    ),
+    Workload(
+        "wrap-pocket-radial",
+        "mill",
+        "Pocket round a 40 mm bar, its walls finished along radii off centre",
+        {"slot": ("Wrap", 4)},
+        _wrap_pocket,
+    ),
+    Workload(
+        "rotary-square-bar",
+        "mill",
+        "Rough a square bar round from square stock, then finish it in one helix",
+        {"rough": ("RotaryRoughing", 4), "finish": ("RotaryFinishing", 4)},
+        _rotary_square,
     ),
     Workload("flat", "mill", "Flat areas of a stepped part", {"flats": ("Flat", 38)}, _flat, _stepped_target),
     Workload(

@@ -65,6 +65,11 @@ pub enum Operation<G = crate::surface::SurfaceMesh> {
     SuppliedToolpath(crate::supplied::SuppliedToolpathOperation),
     /// Ruled walls cut with the side of a cutter whose axis turns (#6).
     Swarf(crate::multiaxis::swarf::SwarfOperation<G>),
+    /// Planar work wrapped onto a cylinder, and a mesh roughed and finished
+    /// round a rotary axis (#4).
+    Wrap(crate::wrap::WrapOperation),
+    RotaryRough(crate::rotary::RotaryRoughOperation<G>),
+    RotaryFinish(crate::rotary::RotaryFinishOperation<G>),
 }
 impl<G> Operation<G> {
     /// Hole operations whose retract feed is a declared process parameter
@@ -113,6 +118,9 @@ impl<G> Operation<G> {
             Self::Probe(op) => Operation::Probe(op),
             Self::SuppliedToolpath(op) => Operation::SuppliedToolpath(op),
             Self::Swarf(op) => Operation::Swarf(op.map_geometry(f)?),
+            Self::Wrap(op) => Operation::Wrap(op),
+            Self::RotaryRough(op) => Operation::RotaryRough(op.map_geometry(f)?),
+            Self::RotaryFinish(op) => Operation::RotaryFinish(op.map_geometry(f)?),
         })
     }
 }
@@ -152,6 +160,9 @@ impl Operation {
             Self::Probe(p) => &p.id,
             Self::SuppliedToolpath(p) => &p.id,
             Self::Swarf(p) => &p.id,
+            Self::Wrap(p) => &p.id,
+            Self::RotaryRough(p) => &p.id,
+            Self::RotaryFinish(p) => &p.id,
         }
     }
     pub fn tool(&self) -> &str {
@@ -182,6 +193,9 @@ impl Operation {
             Self::Probe(p) => &p.tool,
             Self::SuppliedToolpath(p) => &p.tool,
             Self::Swarf(p) => &p.tool,
+            Self::Wrap(p) => &p.tool,
+            Self::RotaryRough(p) => &p.tool,
+            Self::RotaryFinish(p) => &p.tool,
         }
     }
     /// The operation's machining limits, if any.
@@ -212,6 +226,9 @@ impl Operation {
             Self::Probe(p) => p.limits.as_ref(),
             Self::SuppliedToolpath(p) => p.limits.as_ref(),
             Self::Swarf(_) => None,
+            Self::Wrap(p) => p.limits.as_ref(),
+            Self::RotaryRough(p) => p.limits.as_ref(),
+            Self::RotaryFinish(p) => p.limits.as_ref(),
         }
         .filter(|l| !l.is_empty())
     }
@@ -243,6 +260,9 @@ impl Operation {
             Self::Probe(p) => p.work_offset,
             Self::SuppliedToolpath(p) => p.work_offset,
             Self::Swarf(p) => p.work_offset,
+            Self::Wrap(p) => p.work_offset(),
+            Self::RotaryRough(p) => p.work_offset,
+            Self::RotaryFinish(p) => p.work_offset,
         }
     }
 }

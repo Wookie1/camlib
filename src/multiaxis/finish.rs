@@ -106,7 +106,7 @@ pub struct MultiaxisFinishOperation<G = SurfaceMesh> {
     pub surface: G,
     /// The rest of the part, which the whole tool stays off. None: the
     /// surface is all there is to hit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
     pub part: Option<G>,
     pub pattern: ContactPattern,
     /// The distance between passes along the surface.

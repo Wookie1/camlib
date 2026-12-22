@@ -38,7 +38,7 @@ pub struct MultiaxisContourOperation<G = SurfaceMesh> {
     pub tool: String,
     /// The face being cut along the curves.
     pub surface: G,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
     pub part: Option<G>,
     /// Curves on that face, each followed from its first point.
     pub curves: Vec<ContactCurve>,
