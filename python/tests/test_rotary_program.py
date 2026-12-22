@@ -575,9 +575,12 @@ class Brakes(unittest.TestCase):
         events = (RotaryClamp('A', False), Dwell(0.5), RotaryClamp('A', True))
         done = post_setups(
             [(program('front', FRONT, (*cutting(), *events)), RotarySetup(index_position_mm=(0, 0, 200)))],
-            lathe_or_mill(kin, words()),
+            # The program asks for the dwell between the brakes, and a dwell is written only for a control whose longest
+            # one is declared.
+            lathe_or_mill(kin, words(), dwell_max_s=10),
         )
         self.assertEqual(done.setups[0]['events'][-3:], list(events))
+        self.assertIn('G4 P0.5', done.lines)
         self.assertEqual(picked(done.lines, 'M10|M11|G4')[-3:][::2], ['M11', 'M10'])
 
     def test_a_machine_without_rotary_axes_has_no_brake(self):

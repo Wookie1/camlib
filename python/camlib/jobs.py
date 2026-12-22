@@ -670,11 +670,14 @@ class CompiledSetup:
         from .posted import PostedRun, OperationEvents, check_tool_change_pose
 
         config = self.simulation_options(cache, stock_before=stock_before)
+        header = self.program_header()
         if 'indexed' in config:
             # The program is this setup's alone: turning the machine to the
             # next one is that one's, written by the post.
             config['indexed'].pop('next', None)
             machine = self._machine(machine)
+            if self.rotary is None:
+                header, machine = self._set_up_by_hand(header, machine)
             options['indexed'] = config['indexed']
             options['planned_tool_change'] = _given_change(config)
         check_tool_change_pose(machine, config)
@@ -695,7 +698,7 @@ class CompiledSetup:
                 options['initial_stock'] = config['initial_stock']
             if 'turning' in config:
                 options['turning'] = config['turning']
-            return PostedRun(self.program_header(), source, machine=machine, stock=config['stock'], **options)
+            return PostedRun(header, source, machine=machine, stock=config['stock'], **options)
         except BaseException:
             source.close()
             raise
@@ -719,6 +722,18 @@ class CompiledSetup:
                 '(Setup.rotary)'
             )
         return replace(machine, rotary_setup=self._rotary_setup(machine.rotary_setup))
+
+    def _set_up_by_hand(self, header, machine):
+        """The program and its machine where the operator has turned the part: this setup's Z is up, so the program is an
+        ordinary one in the setup's own coordinates. Where they lie in the part is the shared stock's to know (the
+        ``indexed`` frame of its replay and of the machine check)."""
+        own = WorkFrame()
+        if machine.frame not in (own, self.frame):
+            raise ValueError(
+                f'setup {self.id!r} and Machine.frame differ: the part is turned by hand to this setup, so leave '
+                'Machine.frame out, or give it the setup\'s own frame'
+            )
+        return replace(header, frame=own), replace(machine, frame=own)
 
     def _rotary_setup(self, stated=None):
         from .postprocessor import RotarySetup

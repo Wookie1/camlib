@@ -1037,6 +1037,40 @@ class ToolCentrePoint(unittest.TestCase):
         done = post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
         self.assertIn('G1 X0 Y0 Z20 A0.501 F17964.0718', done.lines)
 
+    def along_the_axis(self, feed, turn=5.0, end=(10.0006, 0.0, 0.0)):
+        """A cut along the table's own axis, where turning leaves the tip: 10.0006 mm, written X10.001."""
+        rad = (math.radians(turn), 0.0)
+        motion = Motion(2, 'ring', 't1', Line((0.0, 0.0, 0.0), end), feed, 'cut', AxisJoints((0.0, 0.0), rad, False))
+        joints = (((0.0, 0.0, 60.0), (0.0,)), ((end[0], end[1], 60.0), (turn,)))
+        block = PoseBlock(motion, joints, 60 * math.hypot(*end) / feed)
+        return program('ring', WorkFrame(), (move(1, (0, 0, 40), (0, 0, 0), op='ring'), block), start=(0, 0, 40))
+
+    def test_a_block_at_a_highest_feed_has_the_time_its_words_ask(self):
+        # Inverse time for the 10.001 mm that are written, rounded down: 10000 / 10.001 = 999.90001 at the machine's
+        # highest feed, 6000 / 10.001 = 599.94001 at machine X's own. For the planned 10.0006 mm it would be F999.94
+        # and F599.964, at which the 10.001 mm are run at 10000.4 and 6000.24 mm/min.
+        kin, rw, setup = one_axis(), words(wrapped=(False,)), RotarySetup(start_rotary_deg=(0,))
+        for feed, limits, word, says in (
+            (10000, {}, 'F999.9', "machine's maximum is 10000"),
+            (6000, dict(max_axis_feed_mm_min=(6000, 7000, 8000)), 'F599.94', 'moves machine X at .* it reaches 6000'),
+        ):
+            with self.subTest(feed=feed):
+                machine = lathe_or_mill(kin, rw, **limits)
+                done = post_setups([(self.along_the_axis(feed), setup)], machine)
+                self.assertIn(f'G1 X10.001 Y0 Z0 A5 {word}', done.lines)
+                # A plan that is itself too fast is not slowed down.
+                with self.assertRaisesRegex(ValueError, says):
+                    post_setups([(self.along_the_axis(feed * 1.01), setup)], machine)
+
+    def test_a_block_that_turns_nothing_keeps_an_axis_to_its_speed(self):
+        # X at its 600 mm/min, over 0.1006 mm of X and 0.1004 of Y: 847.685 along the way. Written X0.101 Y0.1, X has
+        # more of the way, and would run at 602.38; the way is fed at 600 hypot(0.101, 0.1) / 0.101 = 844.338.
+        way = math.hypot(0.1006, 0.1004)
+        p = self.along_the_axis(600 * way / 0.1006, turn=0.0, end=(0.1006, 0.1004, 0.0))
+        machine = lathe_or_mill(one_axis(), words(wrapped=(False,)), max_axis_feed_mm_min=(600, 700, 800))
+        done = post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+        self.assertIn('G1 X0.101 Y0.1 Z0 F844.338', done.lines)
+
 
 # The time of a block of 0.0973 and 0.0964 mm at 900 mm/min.
 SHORT = 60 * math.hypot(0.0973, 0.0964) / 900

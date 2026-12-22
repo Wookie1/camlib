@@ -3013,6 +3013,12 @@ class RotaryPostEngine(PostEngine):
         speed = 60 * run / out.seconds if still and run > _SAME else None
         start = (tuple(d.q), tuple(d.rot), d.tip)
         rapid = motion.kind == 'rapid' and motion.feed_mm_min is None and self._rapid_runs_straight()
+        if not rapid and self.mode in ('joints', 'cylindrical', 'tool_centre_point'):
+            least, way = self._least_seconds(out, words, (q, rot, tip))
+            if speed is None:
+                seconds = max(seconds, least)
+            elif least > 0:
+                speed = min(speed, 60 * way / least)
         row = _Row([])
         if rapid:
             lines = post.block(post.on_straight, True, (0, 1, 2), list(words), tuple(rotary), None)
@@ -3062,6 +3068,49 @@ class RotaryPostEngine(PostEngine):
             if need <= out.seconds + step * (1 + 1e-6):
                 seconds = max(seconds, need)
         return seconds
+
+    def _least_seconds(self, out, words, end):
+        """(the least time the machine's highest path feed and axis speeds leave a block between its words as they are
+        written, the tip's way there). Rounding both ends makes a block up to a step longer than its plan, and one
+        planned at a limit has the time for that. A limit the plan itself breaks asks for nothing here: the program as
+        read back is refused."""
+        m, d, gauge = self.machine, self.decoder, self.decoder._gauge()
+        law = self._law()
+
+        def block(a, z, seconds):
+            path = _joints_path(self.kin, a[0], a[1], z[0], z[1], gauge) if law == 'joints' else None
+            return DecodedBlock(a[0], z[0], a[1], z[1], law, seconds, False, gauge, a[2], z[2], None, path_mm=path)
+
+        first, at, _ = out.pieces[0]
+        planned = block(self._piece_state(first, at), end, out.seconds)
+        written = block((tuple(d.q), tuple(d.rot), d.tip), self._written_state(words, end[2]), 1.0)
+        run = planned.run_mm
+        if any(b.path_mm is not None for b, _, _ in out.pieces):
+            run = sum(b.run_mm * (last - start) for b, start, last in out.pieces)
+        least = 0.0
+        if 60 * run <= m.max_feed_mm_min * out.seconds * (1 + 1e-9):
+            least = 60 * written.run_mm / m.max_feed_mm_min
+        if m.max_axis_feed_mm_min is not None:
+            # In one second: the speed over the limit is the time it takes.
+            speeds = zip(m.max_axis_feed_mm_min, self._axis_speeds(planned), self._axis_speeds(written))
+            for limit, asked, reached in speeds:
+                if asked <= limit * (1 + 1e-6):
+                    least = max(least, reached / limit)
+        return least, written.run_mm
+
+    def _written_state(self, words, tip):
+        """(machine position, rotary degrees, setup tip) at the end of a block, by its words as they are written."""
+        d, gauge, goal = self.decoder, self.decoder._gauge(), tuple(self._next_angles)
+        letters = self._surface_axes(words) if self.mode == 'cylindrical' else (0, 1, 2)
+        place = list(d.position)
+        for i, value in zip(letters, self._written(letters, [words[i] for i in letters])):
+            place[i] = value
+        if self.mode == 'tool_centre_point':
+            tip = self._written_tip(tip, words, place)
+            f = self.program.frame
+            return self.kin.linear(_add(f.origin_mm, _combine(_axes(f), tip)), goal, gauge), goal, tip
+        q = _add(place, d._joint_offset())
+        return q, goal, d.to_setup(self.kin.pose(q, goal, gauge)[0])
 
     def _law_gap(self, out, start, end):
         """How far the law the control runs may be from the law the plan's motion states, between equal ends."""

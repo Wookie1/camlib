@@ -718,15 +718,18 @@ Rules that follow, each **Proven** from the quoted definition:
   rate asks for it. It is written on every block (required by LinuxCNC,
   Haas and Centroid) and says the time whatever the position words round
   to. A joint that the plan turns at its greatest rate has the time for the
-  turn its rounded words ask, up to one step of the word more. The
-  dialect declares the largest F (Haas: 45000) and a block shorter than
-  `F_tip / F_max` is merged or, if it cannot be, refused by name.
+  turn its rounded words ask, up to one step of the word more. So has a
+  block planned at the machine's highest path feed or axis speed, for the
+  way between its rounded words. The dialect declares the largest F
+  (Haas: 45000) and a block shorter than `F_tip / F_max` is merged or, if
+  it cannot be, refused by name.
 - **Tool-centre-point mode, `G94`.** `F = F_tip`: the controlled point is
   the tip and the feed is its speed in the programmed coordinates. This is
   the definition for LinuxCNC (the programmed XYZ are work coordinates
   under tool-centre-point kinematics) and stated for Haas; for Siemens it
   holds when the path group is the geometry axes (`FGROUP()` default).
-  A block that turns no joint is written so, whatever its words round to.
+  A block that turns no joint is written so, whatever its words round to,
+  and slower only where they would take an axis beyond its speed.
   One that turns a joint is written for its planned time, as with inverse
   time: `F = l' / T`, `l'` the length between the *rounded* points, which
   is the one the control times.

@@ -162,10 +162,13 @@ def post_job_input(job, setup_id, *, machine, lowering=None, accept=(), run_id=N
         raise TypeError('post_job_input needs a camlib.post.Machine')
     setup = job.compile().setup(setup_id)
     options = setup.simulation_options()
+    header = setup.program_header()
+    if 'indexed' in options and setup.rotary is None and machine.kinematics is None:
+        header, machine = setup._set_up_by_hand(header, machine)
     data = dict(
         manifest=simulation_manifest(**options),
         program_id=setup.id,
-        frame=asdict(setup.frame),
+        frame=asdict(header.frame),
         machine=machine.to_dict(),
         accept=sorted(accepted(accept)),
     )
