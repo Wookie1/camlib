@@ -2116,10 +2116,14 @@ impl Planner<'_> {
             // `measure` (given a piece's image the checks use and its radial
             // image), among those reaching beyond `floor` (refused on their
             // own). A corner shares its ends with the front and a side: it
-            // is named only when it reaches farther than both.
+            // is named only when it reaches farther than both. Where two
+            // flanks meet in the point that reaches farthest, the one that
+            // stands in the material there is named, not the one that only
+            // ends in it: of the two drawn a little toward their own middles,
+            // that one still reaches farther.
             let flank_note = |floor: f64, measure: &FlankMeasure| -> String {
                 let mut best = floor;
-                let mut named: Vec<&str> = vec![];
+                let mut named: Vec<(&str, &[[f64; 3]])> = vec![];
                 // The front and the sides first, the corners last.
                 for corner in [false, true] {
                     for (name, points) in &tool.flanks {
@@ -2131,18 +2135,42 @@ impl Planner<'_> {
                         };
                         if reach > best + 1e-9 {
                             best = reach;
-                            named = vec![name];
+                            named = vec![(name.as_str(), points.as_slice())];
                         } else if reach > floor && reach >= best - 1e-9 && !corner {
-                            named.push(name);
+                            named.push((name.as_str(), points.as_slice()));
                         }
                     }
+                }
+                if named.len() > 1 {
+                    let drawn_in = |points: &[[f64; 3]]| {
+                        let n = points.len() as f64;
+                        let middle: [f64; 3] =
+                            std::array::from_fn(|k| points.iter().map(|p| p[k]).sum::<f64>() / n);
+                        points
+                            .iter()
+                            .map(|p| std::array::from_fn(|k| p[k] + 0.01 * (middle[k] - p[k])))
+                            .collect::<Vec<[f64; 3]>>()
+                    };
+                    let within: Vec<f64> = named
+                        .iter()
+                        .map(|(_, points)| {
+                            measure(&[drawn_in(points)]).unwrap_or(f64::NEG_INFINITY)
+                        })
+                        .collect();
+                    let most = within.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let mut stands = within.iter().map(|w| *w >= most - 1e-9);
+                    named.retain(|_| stands.next() == Some(true));
                 }
                 if named.is_empty() {
                     String::new()
                 } else {
                     format!(
                         "; the body below the cutting face reaches farthest at the blade's {}",
-                        named.join(" and its ")
+                        named
+                            .iter()
+                            .map(|(name, _)| *name)
+                            .collect::<Vec<_>>()
+                            .join(" and its ")
                     )
                 }
             };
@@ -2263,9 +2291,14 @@ impl Planner<'_> {
                 }
             });
             drop(lap);
-            // How far a polygon reaches into it.
+            // How far a polygon reaches into it. In a bore it is a polygon by
+            // radius (`rub::radii`), below 0 only where the hull of a piece
+            // that crosses the axis goes on there: nothing of the tool is at
+            // such a place, and what is past the axis is in the polygon at
+            // its radius too. (Taken for the tool on the far side, it stood in
+            // the wall whatever the pass had opened there.)
             let into = |polygon: &[[f64; 2]]| match &found {
-                Some(found) if tool.inner => outside(found, polygon, self.guard),
+                Some(found) if tool.inner => found.excess(polygon, self.guard),
                 Some(found) => found.penetration(polygon, self.guard),
                 None => f64::NEG_INFINITY,
             };
@@ -2499,7 +2532,13 @@ impl Planner<'_> {
                         if !leads {
                             continue;
                         }
-                        depth = depth.max(into(&carried(piece, points)));
+                        let zone = carried(piece, points);
+                        depth = depth.max(into(&zone));
+                        if tool.inner {
+                            // In the plane of the face, on either side of
+                            // the axis.
+                            depth = depth.max(into(&mirrored(&zone)));
+                        }
                     }
                     if depth > 0. {
                         return Err(format!(
@@ -2647,7 +2686,7 @@ impl Planner<'_> {
                 if tool.inner {
                     // The bar or drill body inside the bore the stock has
                     // opened.
-                    outside(&left, piece, self.guard)
+                    left.excess(piece, self.guard)
                 } else {
                     left.penetration(piece, self.guard)
                 }
@@ -11122,7 +11161,9 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             assert!(
                 error.contains("the insert's body below its cutting face would rub the stock")
                     && error.contains("the blade's outer side flank, 13 degrees of clearance")
-                    && !error.contains("(0.0000 mm"),
+                    && !error.contains("front flank")
+                    // 6.0966 - 6, less the guard of 0.001.
+                    && error.contains("(0.0956 mm"),
                 "{error}"
             );
             let mut replay = TurnReplay::new(j).unwrap();
