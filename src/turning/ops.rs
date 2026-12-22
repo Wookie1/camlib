@@ -11067,6 +11067,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 },
                 kind,
                 feed_mm_min: (kind != MoveKind::Rapid).then_some(18.),
+                axis: Default::default(),
             };
             let error = TurnReplay::new(j.clone())
                 .unwrap()
@@ -11206,6 +11207,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
             },
             kind: MoveKind::Plunge,
             feed_mm_min: Some(18.),
+            axis: Default::default(),
         };
         let error = TurnReplay::new(j).unwrap().motion(&plunge).unwrap_err();
         assert!(error.contains("would rub the stock"), "{error}");
@@ -13578,6 +13580,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 },
                 kind,
                 feed_mm_min: (kind != MoveKind::Rapid).then_some(100.),
+                axis: Default::default(),
             }
         }
 
@@ -13945,6 +13948,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                 },
                 kind: MoveKind::Cut,
                 feed_mm_min: Some(100.),
+                axis: Default::default(),
             };
             (j, motion)
         }
