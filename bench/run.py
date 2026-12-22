@@ -17,7 +17,9 @@ Toolpath data (deterministic for the same inputs):
 Engine performance (wall clock, median of --repeat runs):
   total run time (planning plus streamed simulation), time to the first move,
   each operation's time from its begin to its end in the stream, posting time,
-  and the process's peak memory.
+  and the process's peak memory. For the lathe workloads also the planning time
+  alone and the part of it the rub checks take (the tool's body and holder
+  against the stock at each instant of a cutting move).
 """
 
 from __future__ import annotations
@@ -250,6 +252,27 @@ def _run_once(workload):
     )
 
 
+def _plan_seconds(manifest):
+    """(planning, its rub checks) of a lathe run's operations, planned once in this process, in seconds."""
+    from camlib._buffers import native
+
+    return native.turn_plan_seconds(manifest.decode())
+
+
+def _rub_check(manifest, repeat, plan_seconds=_plan_seconds):
+    """How long a lathe run's rub checks take (#252): its operations (the run's canonical manifest) planned again,
+    with the checks that hold the tool's body and holder to the stock at each instant timed. Medians of
+    ``repeat`` plans, in seconds, and the checks' share of the planning time. Outside every other figure."""
+    plans = [plan_seconds(manifest) for _ in range(repeat)]
+    planning = statistics.median(p[0] for p in plans)
+    rub = statistics.median(p[1] for p in plans)
+    return dict(
+        planning_seconds=round(planning, 6),
+        rub_check_seconds=round(rub, 6),
+        rub_check_share=round(rub / planning, 4) if planning else None,
+    )
+
+
 def _engagement(run):
     """{operation id: its engagement record}, and the seconds measuring took
     (after the run: none of it is engine time)."""
@@ -349,6 +372,9 @@ def measure(name, repeat):
             # Time spent on the contact-angle measure, outside every timed
             # figure above.
             engagement_measure_seconds=round(engagement_seconds, 3) if engagement else None,
+            # A lathe run's planning time and its rub checks' part of it
+            # (`_rub_check`); absent for milling and thermal runs.
+            **(_rub_check(run["state"].canonical_manifest, repeat) if workload.family == "lathe" else {}),
         ),
     )
 
