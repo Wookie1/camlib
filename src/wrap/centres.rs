@@ -43,9 +43,9 @@ pub(super) fn places(
         moves: vec![],
         areas: vec![],
     };
-    let radial = matches!(op.walls, Walls::Radial { .. });
+    let on_centre_only = matches!(op.walls, Walls::Parallel { .. });
     match (&*op.work, op.work.pocket()) {
-        (WrapWork::Trace(_), _) | (_, Some(_)) if !radial => {
+        (WrapWork::Trace(_), _) | (_, Some(_)) if on_centre_only => {
             let (tip, centres, filled) = target::drawn_centres(op, cutter, x_mm, chord, cancel)?;
             run.moves = on_centre(&centres, tip);
             if filled {
@@ -122,6 +122,10 @@ fn planned(
     cancel: &impl CancelSignal,
 ) -> Result<Vec<[Station; 2]>, String> {
     let named = |e: String| format!("wrap {}: target: {e}", op.id);
+    // What it leaves is asked, not whether it may come down there: a cutter
+    // that needs its tip cleared had it cleared.
+    let mut assembly = assembly.clone();
+    assembly.cutter.center_cutting = true;
     let tool = assembly.prepare()?;
     let (plane, _, _) = WrapPlan::plane(op, tool.cutter())?;
     let share = WrapPlan::share(op);
@@ -146,18 +150,11 @@ fn planned(
         max_cells: 10_000,
     })
     .map_err(named)?;
-    // What it leaves is asked, not whether it may come down there: a cutter
-    // that needs its tip cleared had it cleared.
-    let mut assembly = assembly.clone();
-    assembly.cutter.center_cutting = true;
     let start = [e[0], e[1] * scale, op.work.common().clearance_z];
     let mut plan = OperationPlan::prepare_with_stock(flat, &assembly, &stock, start, 1, cancel)
         .map_err(named)?;
     let mut out = vec![];
-    while let Some(m) = plan
-        .next_motion_with_stock(&stock, cancel)
-        .map_err(named)?
-    {
+    while let Some(m) = plan.next_motion_with_stock(&stock, cancel).map_err(named)? {
         let options = SweepOptions {
             max_cell_visits: 1_000_000_000,
             ..Default::default()
@@ -182,11 +179,7 @@ fn planned(
         let count = (curve.chord_error(1.) / chord).sqrt().ceil().max(1.) as usize;
         let mut from = place(start);
         for k in 1..=count {
-            let to = place(
-                curve
-                    .position(k as f64 / count as f64)
-                    .map_err(named)?,
-            );
+            let to = place(curve.position(k as f64 / count as f64).map_err(named)?);
             out.push([from, to]);
             from = to;
         }

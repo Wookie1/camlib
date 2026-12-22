@@ -249,7 +249,10 @@ impl Cuts {
                 .filter(|_| !run.cutter.shape.undercuts())
                 .ok_or("a target needs a milling cutter that does not narrow toward the spindle")?;
             let core = solid.core(within, 0.).ok_or_else(|| {
-                format!("cutter {} is too thin for a target this rough; ask for a smaller error_mm", cutter.id)
+                format!(
+                    "cutter {} is too thin for a target this rough; ask for a smaller error_mm",
+                    cutter.id
+                )
             })?;
             let half = match cutter.shape {
                 CutterShape::Chamfer {
@@ -553,7 +556,8 @@ impl Cuts {
         let k = (1..3).fold(0, |a, b| if long(b) > long(a) { b } else { a });
         let (a, b, c) = (facet[k], facet[(k + 1) % 3], facet[(k + 2) % 3]);
         let half = mix(a, b, 0.5);
-        self.proves_part(&[a, half, c], n, depth - 1) && self.proves_part(&[half, b, c], n, depth - 1)
+        self.proves_part(&[a, half, c], n, depth - 1)
+            && self.proves_part(&[half, b, c], n, depth - 1)
     }
     /// Whether no core comes to the facet: None where one holds its middle,
     /// false where it is not shown. `size`: the facet is within it of its

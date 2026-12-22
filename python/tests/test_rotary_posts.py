@@ -1229,6 +1229,49 @@ class LoweredByTheEngine(unittest.TestCase):
                     self.assertLess(math.dist(tip, [x + s * v for x, v in zip(tips[0], d)]), 0.01)
 
 
+    def test_a_screw_round_the_bar_is_one_block(self):
+        # A planner writes a straight joint move as a chain of short moves: three turns at 20 mm from the axis and 12
+        # along, in 900. On a machine with one rotary joint that is one line, however many moves are read at a time.
+        count, turns = 900, 3
+        step = math.tau * turns / count
+
+        def out(k):
+            return 0.0, math.sin(k * step), math.cos(k * step)
+
+        def tip(k):
+            return 12 * k / count, 20 * out(k)[1], 20 * out(k)[2]
+
+        chain = [
+            Motion(k + 2, 'screw', 't1', Line(tip(k), tip(k + 1)), 400, 'cut', AxisTurn(out(k), (-1.0, 0.0, 0.0), step))
+            for k in range(count)
+        ]
+        down = move(1, (0, 0, 40), (0, 0, 20), 100, 'plunge', 'screw')
+        p = program('screw', WorkFrame(), (down, *chain), start=(0, 0, 40))
+        machine = lathe_or_mill(one_axis(), words(wrapped=(False,)))
+        done = post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+        lines = [numbers(line) for line in done.lines if line.startswith('G1') and 'A' in line]
+        self.assertEqual(len(lines), 1)
+        # The joint turns about -X, the tool's angle grows from +Z to +Y: the table goes back three turns.
+        for word, value in zip('XYZA', (12, 0, 20, -1080)):
+            self.assertAlmostEqual(lines[0][word], value, places=6)
+        # 12 along and 120 pi round are 377.182 mm: at 400 mm/min 56.577 s, F 1.0605 to the minute. From end to end the
+        # tip goes 12 mm, and the time is not that of 12 mm.
+        way = math.hypot(12, 120 * math.pi)
+        self.assertAlmostEqual(lines[0]['F'], 400 / way, delta=2e-4)
+        cut = [e for e in done.setups[0]['events'] if isinstance(e, Motion) and e.kind == 'cut']
+        self.assertEqual(len(cut), 1)
+        self.assertAlmostEqual(cut[0].feed_mm_min, 400, delta=0.15)
+        turned = done.setups[0]['blocks'][-1]
+        self.assertAlmostEqual(turned.path_mm, way, delta=2e-4 * way)
+        # A wrong time is still found, though the block's ends are 12 mm apart.
+        with self.assertRaisesRegex(ValueError, 'F word gives the block'):
+            post_setups(
+                [(p, RotarySetup(start_rotary_deg=(0,)))],
+                machine,
+                post=changed(RotaryGCodePost, lambda v: re.sub(r'(A-1080 F)1[.0-9]*', r'\g<1>1.062', v)),
+            )
+
+
 class ThreeAxisUnchanged(unittest.TestCase):
     """The posts of machines without rotary axes write what they wrote."""
 

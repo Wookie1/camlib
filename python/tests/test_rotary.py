@@ -88,6 +88,51 @@ class Wrapped(unittest.TestCase):
         self.assertAlmostEqual(math.pi * 400 * 18 - volume, cut, delta=2262 * mesh.surface_error_mm / 3)
         self.assertLess(mesh.surface_error_mm, 0.05)
 
+    def test_radial_walls_and_a_chamfer_have_targets_too(self):
+        # Between radial walls 0.5 rad apart, 12 long, from 17 to 20: 12 x 0.25 x (20^2 - 17^2) = 333 mm3, less what a
+        # 3 mm radius leaves in the four corners, (4 - pi) 9 x 3 = 23.2 (a little more, for the oval). Parallel walls
+        # held at the surface would take 2 x 12 x 0.42 x 3 / 2 = 15 more.
+        walls = camlib.RadialWalls(lead_mm=1)
+        slot = camlib.Wrap(pocket(end_mill()), AXIS, 20, walls=walls)
+        mesh = slot.target((0, 18), 0.03)
+        self.assertEqual(mesh.surface_error_mm, 0.03)
+        volume = 0.0
+        for a, b, d in mesh.triangles:
+            volume += (
+                a[0] * (b[1] * d[2] - b[2] * d[1])
+                + a[1] * (b[2] * d[0] - b[0] * d[2])
+                + a[2] * (b[0] * d[1] - b[1] * d[0])
+            ) / 6
+        self.assertAlmostEqual(math.pi * 400 * 18 - volume, 333 - 24, delta=9)
+        # The pocket's edge broken all round afterwards: one target of both.
+        mill = camlib.ToolAssembly(
+            "v8",
+            camlib.ChamferMill("v8", diameter=8, tip_diameter=1, flute_length=16, overall_length=70),
+            45,
+            80,
+            (camlib.HolderSection(45, 80, 10, 10),),
+        )
+        around = PlanarRegion(
+            "edge",
+            (
+                Component(
+                    Boundary.polygon([(-20, -20), (40, -20), (40, 20), (-20, 20)]),
+                    (Boundary.polygon([(3, -5), (3, 5), (15, 5), (15, -5)]),),
+                ),
+            ),
+        )
+        edge = camlib.Wrap(
+            camlib.Chamfer(
+                "edge", mill, around, 0, 0.4, 5, boundaries="holes", tip_clearance_mm=1, **dict(CUT, tool_number=2)
+            ),
+            AXIS,
+            20,
+        )
+        both = edge.target((0, 18), 0.03, after=(slot,))
+        self.assertEqual(both.source["after"], ["slot"])
+        with self.assertRaisesRegex(ValueError, "tool itself"):
+            camlib.Wrap(pocket("em6"), AXIS, 20).target((0, 18))
+
     def test_walls_no_centred_cutter_makes_are_refused(self):
         op = camlib.Wrap(pocket(end_mill()), AXIS, 20, walls=camlib.ParallelWalls(tolerance_mm=0.05))
         options = dict(

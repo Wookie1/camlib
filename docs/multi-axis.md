@@ -1322,6 +1322,11 @@ Both kinds of wall are delivered:
   solid an on-centre cutter makes, which the operation builds as its
   target: the wrapped region swept along the tool direction, not along
   radii. This is what engraving, shallow pockets and keyways want.
+  Where that solid has no closed form (leads and tabs, a carve of changing
+  depth, walls finished off centre, work that laps itself) it is a mesh
+  proven against the cutter at every place it goes (`src/wrap/envelope.rs`:
+  each facet is outside the cutter less the tolerance at every place, and
+  within the tolerance of it at one).
 - **Radial walls** (`walls="radial"`). The wall is a ruled surface whose
   rulings are radii. A cylindrical cutter whose axis is parallel to the
   ruling and `R` off it along the wall's normal has its flank on the
