@@ -85,7 +85,9 @@ def w2_wrap_does_not_stretch():
         p, q = rng.uniform(-200, 200, size=(2, 2))
         d3 = np.linalg.norm(wrapped(p[0], p[1], r, r_wrap) - wrapped(q[0], q[1], r, r_wrap))
         worst = max(worst, d3 / np.linalg.norm(p - q))
-    return report("W2 wrapped distance over plane distance, r <= wrap radius", worst <= 1.0 + 1e-12, f"largest ratio {worst:.6f}")
+    return report(
+        "W2 wrapped distance over plane distance, r <= wrap radius", worst <= 1.0 + 1e-12, f"largest ratio {worst:.6f}"
+    )
 
 
 def w3_footprint():
@@ -196,7 +198,9 @@ def w6_axial_pass_cusp():
             hit = np.abs(r * np.tan(d)) <= R
             left = np.where(hit & (np.abs(d) < np.pi / 2), np.minimum(left, r / np.cos(d)), left)
         worst = max(worst, abs((left - r).max() - formula) / formula)
-    return report("W6 cusp between axial passes of a flat cutter", worst < 1e-6, f"worst relative difference {worst:.2e}")
+    return report(
+        "W6 cusp between axial passes of a flat cutter", worst < 1e-6, f"worst relative difference {worst:.2e}"
+    )
 
 
 def w7_effective_radius():

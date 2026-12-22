@@ -152,9 +152,7 @@ def trench_z(x, y):
 
 def cavity_job(cell_mm=0.25):
     """A trench's rounded floor under a 40 mm wall the holder reaches over: the tool has to lean away beside it."""
-    tool = assembly(
-        camlib.BallEndMill("ball8", diameter=8, flute_length=16, overall_length=70), stickout=30, holder=14
-    )
+    tool = assembly(camlib.BallEndMill("ball8", diameter=8, flute_length=16, overall_length=70), stickout=30, holder=14)
     xs = steps(0, 16, 8)
     # Cells of 0.5 mm across a curvature of 1/30: sag 0.25 / 240.
     surface = camlib.SurfaceMesh(height_field(trench_z, xs, steps(-10, 9, 38)), 0.0012)

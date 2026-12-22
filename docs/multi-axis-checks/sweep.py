@@ -59,7 +59,9 @@ def frustum_interval(c, e, b0, d, k, h0, h1, A, m, tol=1e-9, witness=False):
     if abs(a22) > 1e-14:
         # s = -(a12 x + b2) / a22
         p, q = -a12 / a22, -b2 / a22
-        for x in roots(a11 + 2 * a12 * p + a22 * p * p, 2 * (a12 * q + a22 * p * q + b1 + b2 * p), a22 * q * q + 2 * b2 * q + c0):
+        for x in roots(
+            a11 + 2 * a12 * p + a22 * p * p, 2 * (a12 * q + a22 * p * q + b1 + b2 * p), a22 * q * q + 2 * b2 * q + c0
+        ):
             cand.append((x, p * x + q))
     # 2. The conic on each boundary line; 3. the lines' corners.
     fixed_s = [0.0, 1.0]
@@ -67,7 +69,11 @@ def frustum_interval(c, e, b0, d, k, h0, h1, A, m, tol=1e-9, witness=False):
         if abs(be) > 1e-12:
             # x = (hc - al + ga s) / be
             p, q = ga / be, (hc - al) / be
-            for s in roots(a11 * p * p + 2 * a12 * p + a22, 2 * (a11 * p * q + a12 * q + b1 * p + b2), a11 * q * q + 2 * b1 * q + c0):
+            for s in roots(
+                a11 * p * p + 2 * a12 * p + a22,
+                2 * (a11 * p * q + a12 * q + b1 * p + b2),
+                a11 * q * q + 2 * b1 * q + c0,
+            ):
                 cand.append((p * s + q, s))
             for s in (0.0, 1.0):
                 cand.append((p * s + q, s))
@@ -212,7 +218,9 @@ def v2_window_lemma():
         x = c + u[:, None] * a + rr[:, None] * (np.cos(ph)[:, None] * m1 + np.sin(ph)[:, None] * m2)
         xi = (x - cr) @ abar
         rad = np.linalg.norm((x - cr) - xi[:, None] * abar, axis=1)
-        worst_out = max(worst_out, (rad / (R + e + U * np.sin(delta))).max(), (np.abs(xi) / (U + e + R * np.sin(delta))).max())
+        worst_out = max(
+            worst_out, (rad / (R + e + U * np.sin(delta))).max(), (np.abs(xi) / (U + e + R * np.sin(delta))).max()
+        )
     return report(
         "V2 window lemma",
         worst_in <= 1.0 + 1e-12 and worst_out <= 1.0 + 1e-12,

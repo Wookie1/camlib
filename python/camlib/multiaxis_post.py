@@ -662,9 +662,7 @@ class RotaryDecoder:
             # cancelling of the offset itself) feeds nothing.
             if None in before or math.dist(before, q) > self.machine.tolerance_mm:
                 raise ValueError('NC motion without a tool length offset')
-        moved = [
-            i for i in range(3) if q[i] is not None and (before[i] is None or abs(q[i] - before[i]) > _SAME)
-        ]
+        moved = [i for i in range(3) if q[i] is not None and (before[i] is None or abs(q[i] - before[i]) > _SAME)]
         tip_mode = self.mode == 'tool_centre_point' and not machine
         loose = rapid and (rw.rapids == 'independent' or tip_mode and not rw.tool_centre_rapids)
         if loose and moved and len(moved) + len(turning) > 1:
@@ -772,9 +770,7 @@ class RotaryDecoder:
 
     def _axis_law(self, before_rot, law):
         start, end = self.setup_axis(before_rot), self.setup_axis()
-        if math.dist(start, (0, 0, 1)) <= _SAME and all(
-            abs(a - b) <= _SAME for a, b in zip(before_rot, self.rot)
-        ):
+        if math.dist(start, (0, 0, 1)) <= _SAME and all(abs(a - b) <= _SAME for a, b in zip(before_rot, self.rot)):
             return None
         if law == 'great_circle':
             angle = _between(start, end)
@@ -1695,9 +1691,7 @@ class RotaryPostEngine(PostEngine):
         for k in range(1, parts + 1):
             goal = target if k == parts else tuple(post.grid_angle(v) for v in _mix(start, target, k / parts))
             words = [
-                post.rotary_word(j.word, a, b)
-                for j, a, b in zip(self.kin.joints, goal, d.rot)
-                if abs(a - b) > _SAME
+                post.rotary_word(j.word, a, b) for j, a, b in zip(self.kin.joints, goal, d.rot) if abs(a - b) > _SAME
             ]
             if words:
                 self._own(row, post.block(post.on_turn, words), rotary=goal)
@@ -1818,9 +1812,7 @@ class RotaryPostEngine(PostEngine):
         if mode == 'joints' and d.mode == 'joints' and d.comp != 'off':
             return
         origin, columns = self._plane()
-        entry = ModeEntry(
-            mode, d.active.length_register, tuple(d.rot), origin, columns, self.setup.cylinder_radius_mm
-        )
+        entry = ModeEntry(mode, d.active.length_register, tuple(d.rot), origin, columns, self.setup.cylinder_radius_mm)
         q = tuple(d.q)
         lines = post.block(post.enter_mode, entry)
         if lines:
@@ -1948,12 +1940,8 @@ class RotaryPostEngine(PostEngine):
             goal = target if k == steps else tuple(post.grid_angle(v) for v in _mix(start, target, k / steps))
             part, _ = self.kin.pose(q, goal, gauge)
             tip = d.to_setup(part)
-            seconds = max(
-                60 * abs(a - b) / j.max_rate_deg_min for j, a, b in zip(self.kin.joints, goal, d.rot)
-            )
-            run, _ = _linear_bound(
-                self.kin, self.kin.pose(d.q, d.rot, gauge)[0], d.rot, part, goal, gauge
-            )
+            seconds = max(60 * abs(a - b) / j.max_rate_deg_min for j, a, b in zip(self.kin.joints, goal, d.rot))
+            run, _ = _linear_bound(self.kin, self.kin.pose(d.q, d.rot, gauge)[0], d.rot, part, goal, gauge)
             seconds = max(seconds, 60 * run / self._clear_feed())
             words = self._words_for(tip, rotary=goal)
             rotary = [
@@ -2341,9 +2329,7 @@ class RotaryPostEngine(PostEngine):
         for block in blocks:
             self._check_block(block)
             self.setups[-1]['blocks'].append(block)
-            if self.mode != 'polar' and any(
-                abs(x - y) > _SAME for x, y in zip(block.rotary_start, block.rotary_end)
-            ):
+            if self.mode != 'polar' and any(abs(x - y) > _SAME for x, y in zip(block.rotary_start, block.rotary_end)):
                 raise ValueError(f'{source.operation}: the program turns a rotary axis in a move that has none')
         if motion.kind != source.kind or motion.tool != source.tool:
             raise ValueError(f'{source.operation}: a {source.kind} move was read as {motion.kind}')
@@ -2546,9 +2532,7 @@ class RotaryPostEngine(PostEngine):
                 (tuple(j['linear_mm']), tuple(math.degrees(v) for v in j['rotary_rad'][:n])) for j in b['joints']
             )
             motion = _typed(dict(kind='motion', motion=b['motion']))
-            out.append(
-                PoseBlock(motion, joints, b['seconds'], b['limited'], b['reposition'], asked.get(motion.id))
-            )
+            out.append(PoseBlock(motion, joints, b['seconds'], b['limited'], b['reposition'], asked.get(motion.id)))
         return out
 
     def _pose_blocks(self, blocks):
@@ -2879,8 +2863,10 @@ class RotaryPostEngine(PostEngine):
         m = self.machine
         for j, a, z in zip(self.kin.joints, b.rotary_start, b.rotary_end):
             for v in (a, z):
-                if v is not None and j.travel_deg is not None and not (
-                    j.travel_deg[0] - _SAME <= v <= j.travel_deg[1] + _SAME
+                if (
+                    v is not None
+                    and j.travel_deg is not None
+                    and not (j.travel_deg[0] - _SAME <= v <= j.travel_deg[1] + _SAME)
                 ):
                     raise ValueError(
                         f'the program turns {j.word} to {v:g} degrees, outside its travel {j.travel_deg[0]:g} to '
@@ -2890,8 +2876,7 @@ class RotaryPostEngine(PostEngine):
                 rate = 60 * abs(z - a) / b.seconds
                 if rate > j.max_rate_deg_min * (1 + 1e-6):
                     raise ValueError(
-                        f'the program turns {j.word} at {rate:.6g} degrees a minute; it reaches '
-                        f'{j.max_rate_deg_min:g}'
+                        f'the program turns {j.word} at {rate:.6g} degrees a minute; it reaches {j.max_rate_deg_min:g}'
                     )
         if None not in b.end and m.gauge_travel_mm is not None:
             self._check_travel(b)
@@ -2998,9 +2983,7 @@ class RotaryPostEngine(PostEngine):
         while stack:
             s0, a, s1, z, depth = stack.pop()
             _, bend = _linear_bound(self.kin, a[0], a[1], z[0], z[1], gauge)
-            room = min(
-                min(q[i] + g[i] - low[i], high[i] - q[i] - g[i]) for q in (a[2], z[2]) for i in range(3)
-            )
+            room = min(min(q[i] + g[i] - low[i], high[i] - q[i] - g[i]) for q in (a[2], z[2]) for i in range(3))
             if bend / 8 <= room + _SAME:
                 continue
             middle = state((s0 + s1) / 2)

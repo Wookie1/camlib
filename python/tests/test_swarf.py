@@ -44,9 +44,7 @@ class SwarfTest(unittest.TestCase):
         self.assertEqual(data["tool"], "em")
         self.assertNotIn("part", data)
         self.assertNotIn("depth_mm", data)
-        self.assertEqual(
-            data["end"], {"at": "floor", "point_mm": [0, 0, 0], "normal": [0, 0, 1], "clearance_mm": 0.1}
-        )
+        self.assertEqual(data["end"], {"at": "floor", "point_mm": [0, 0, 0], "normal": [0, 0, 1], "clearance_mm": 0.1})
         (wall,) = data["walls"]
         self.assertEqual(wall["kind"], "guides")
         self.assertEqual(wall["foot"]["curves"], [{"kind": "line", "start": [0, 0, 0], "end": [40, 0, 0]}])

@@ -250,9 +250,7 @@ class FanucRotaryPost(RotaryPost, GCodePost):
         return m.traverse_feed_mm_min or min(m.rapid_mm_min, m.max_feed_mm_min)
 
     def _vector(self, v):
-        return [
-            letter + self.fixed(_VECTOR * c, self.machine.decimals)[0] for letter, c in zip(('I', 'J', 'K'), v)
-        ]
+        return [letter + self.fixed(_VECTOR * c, self.machine.decimals)[0] for letter, c in zip(('I', 'J', 'K'), v)]
 
     def leave_mode(self, mode, control_words):
         if mode in ('plane', 'tool_centre_point'):
@@ -545,7 +543,5 @@ class FanucRotaryDecoder(RotaryDecoder, NativeGCodeDecoder):
         if self._rapid_modal is not False:
             raise ValueError('G7.1 cannot be specified in the positioning mode (G00)')
         self.enter_mode('cylindrical', comp=self.comp, keep_offset=True, unstated='')
-        self.start_cylinder(
-            0, number[letter] * self.units, letter, degrees=not self.rw.option('cylinder_distance')
-        )
+        self.start_cylinder(0, number[letter] * self.units, letter, degrees=not self.rw.option('cylinder_distance'))
         return []

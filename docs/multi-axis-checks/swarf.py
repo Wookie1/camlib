@@ -104,7 +104,9 @@ class Positions:
 
 
 def axis_surface_normal(s, R, u, lam, shift=0.0):
-    du = (axis_point(s, R, u + H, shift) + lam * s.t(u + H) - axis_point(s, R, u - H, shift) - lam * s.t(u - H)) / (2 * H)
+    du = (axis_point(s, R, u + H, shift) + lam * s.t(u + H) - axis_point(s, R, u - H, shift) - lam * s.t(u - H)) / (
+        2 * H
+    )
     n = unit(np.cross(du, s.t(u)))
     return n if n @ s.normal(u, 0.0) > 0 else -n
 

@@ -43,7 +43,9 @@ def cutter(kind):
         )
     if kind == "flat":
         R = rng.uniform(3.0, 10.0)
-        return dict(kind=kind, arcs=[(R, 0.0, 0.0, -1.0, 0.0)], lines=[(0.0, 0.0, R, 0.0), (R, 0.0, R, 4 * R)], top=4 * R)
+        return dict(
+            kind=kind, arcs=[(R, 0.0, 0.0, -1.0, 0.0)], lines=[(0.0, 0.0, R, 0.0), (R, 0.0, R, 4 * R)], top=4 * R
+        )
     if kind == "barrel":
         # A flank arc of large radius between heights h0 and h1, widest at hm.
         Rm, rho = rng.uniform(4.0, 8.0), rng.uniform(40.0, 250.0)
@@ -52,7 +54,11 @@ def cutter(kind):
         return dict(
             kind=kind,
             arcs=[(Rm - rho, hm, rho, (h0 - hm) / rho, (h1 - hm) / rho)],
-            lines=[(0.0, 0.0, r_at(h0) - 1.0, 0.0), (r_at(h0) - 1.0, 0.0, r_at(h0), h0), (r_at(h1), h1, r_at(h1) - 1.5, 20.0)],
+            lines=[
+                (0.0, 0.0, r_at(h0) - 1.0, 0.0),
+                (r_at(h0) - 1.0, 0.0, r_at(h0), h0),
+                (r_at(h1), h1, r_at(h1) - 1.5, 20.0),
+            ],
             top=20.0,
         )
     if kind == "taper":
@@ -302,7 +308,8 @@ def c4_scallop():
             if len(lines) < 3 and surface not in [x[0] for x in lines]:
                 lines.append((surface, R, rho, L, exact, approx))
     text = "; ".join(
-        f"{s}: R {R:.2f} rho {rho:.1f} step {L:.3f}: exact {ex:.6f}, L^2/8 form {ap:.6f}" for s, R, rho, L, ex, ap in lines
+        f"{s}: R {R:.2f} rho {rho:.1f} step {L:.3f}: exact {ex:.6f}, L^2/8 form {ap:.6f}"
+        for s, R, rho, L, ex, ap in lines
     )
     return report("C4 scallop height, ball", worst < 1e-6, f"worst relative difference exact/brute {worst:.2e}; {text}")
 

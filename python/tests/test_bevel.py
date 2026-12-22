@@ -21,9 +21,7 @@ def plate():
 
 def torch():
     # A slim nozzle: what is tilted over the sheet is what must clear it.
-    return camlib.Torch(
-        "torch", kerf_width=1.5, nozzle_diameter=4, nozzle_length=40, body_diameter=16, body_length=60
-    )
+    return camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=4, nozzle_length=40, body_diameter=16, body_length=60)
 
 
 def cut(**changes):

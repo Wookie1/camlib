@@ -1027,9 +1027,7 @@ class OnThePart(unittest.TestCase):
 
     def test_haas_g107(self):
         kin = one_axis()
-        rw = haas_words(
-            kin, modes=('joints', 'cylindrical'), plane_function=None, cylinder=dict(sense=1, zero_deg=0)
-        )
+        rw = haas_words(kin, modes=('joints', 'cylindrical'), plane_function=None, cylinder=dict(sense=1, zero_deg=0))
         done = self.wrapped(haas_machine(kin, rw), HAAS)
         self.assertIn('G107 A0. Y0. R20.', done.lines)
         line = next(v for v in done.lines if 'Y31.416' in v)
@@ -1095,14 +1093,10 @@ class OnThePart(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'disagree'):
             machine(None, 'radius')
         with self.assertRaisesRegex(ValueError, 'polar mode'):
-            self.faced(
-                machine('radius', 'radius'), FANUC, post=changed(fanuc.FanucRotaryPost, swap('G13.1', None))
-            )
+            self.faced(machine('radius', 'radius'), FANUC, post=changed(fanuc.FanucRotaryPost, swap('G13.1', None)))
 
     def test_siemens_transmit(self):
-        machine = siemens_machine(
-            spindle_c(), modes=('joints', 'polar'), swivel=None, face=dict(sense=1, zero_deg=0)
-        )
+        machine = siemens_machine(spindle_c(), modes=('joints', 'polar'), swivel=None, face=dict(sense=1, zero_deg=0))
         done = self.faced(machine, SIEMENS)
         self.assertEqual(after(done.lines, 'TRANSMIT')[1], 'G54')
         self.assertIn('G1 X0 Y30 Z-1 F200', done.lines)
