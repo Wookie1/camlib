@@ -226,6 +226,7 @@ _EXPORTS = {
     **dict.fromkeys(
         ("perfect_mondrian_rectangles", "perfect_mondrian_paths", "mondrian_trace", "mondrian_mark"), "mondrian"
     ),
+    **dict.fromkeys(("Swarf", "GuideWall", "FaceWall", "FootEnd", "FloorEnd"), "swarf"),
     "WorkFrame": "motion",
     "AxisTurn": "motion",
     "AxisJoints": "motion",

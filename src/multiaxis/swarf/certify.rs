@@ -1,0 +1,632 @@
+//! How far a cutter's flank leaves the wall it was set to, proven between the
+//! samples (`docs/multi-axis.md` 8.6, 8.9).
+//!
+//! The deviation of a wall point `X` is `min |X - c| - r` over the balls
+//! `(c, r)` of the cutter over its whole motion: negative where `X` is cut
+//! away, positive where material is left. Its two extremes over the wall are
+//! bounded separately, by cutting the wall and the motion into cells until
+//! the bounds are within `resolution` of a deviation that was found.
+//!
+//! The document's own bound (8.9) adds the grid's spacing to the largest
+//! sampled deviation, `ε` being 1-Lipschitz. On a 100 x 40 mm wall that needs
+//! 40 million samples for 0.01 mm. The two bounds here fall with the square
+//! of the cell:
+//!
+//! **Cut away.** Over a cell the wall is bilinear in `(s, v)`, so it lies in
+//! the hull of its four corners. The ball centres `c(t, h) = T(t) + h a(t)`
+//! lie within `h (Ω Δt)²/8` of the bilinear interpolant of their four corners
+//! (the tip is linear in `t`; `|a''| = Ω²`), and the radius is linear in `h`.
+//! So for **any** unit vector `n`
+//!
+//! ```text
+//! |X - c| - r >= n·(c - X) - r
+//!             >= min over the corners (n·c_k - r_k) - max over the corners n·X_j
+//!                - h_max (Ω Δt)²/8
+//! ```
+//!
+//! which is a lower bound of the deviation over the whole cell. The direction
+//! only decides how good it is: the wall's own normal and the direction from
+//! the cell's middle to its nearest ball are tried.
+//!
+//! **Left.** Give the corners `X_k` of a wall cell a ball `c_k = T(t_k) +
+//! h_k a(t_k)` each, all in one straight move. A point of the cell is
+//! `Σ w_k X_k` with the bilinear weights. Compare it with the ball at
+//! `t = Σ w_k t_k`, `h = Σ w_k h_k`, whose radius is `Σ w_k r_k`:
+//!
+//! ```text
+//! Σ w_k h_k a(t_k) - h a(t) = a'(t) Σ w_k h_k (t_k - t) + O
+//!   |Σ w_k h_k (t_k - t)| <= Δh Δt / 4      (a covariance: Grüss)
+//!   |O| <= h_max Ω² Σ w_k (t_k - t)² / 2 <= h_max (Ω Δt)²/8   (Popoviciu)
+//! ```
+//!
+//! so `ε <= max_k (|X_k - c_k| - r_k) + Ω Δh Δt/4 + h_max (Ω Δt)²/8`: a norm
+//! is convex. That is the distance to the flank taken as endless. Where the
+//! point is over the flank's own length it is the distance to the cutter:
+//! its height up the axis is within
+//! `h_max (Ω Δt)²/2 + Ω Δt ΔB/4 + (Ω Δt)³ B_max/6` of `Σ w_k H_k` (`H_k` the
+//! corner's own height, `B_k` its part along the turn's direction), and a
+//! point beyond an end by `o` is at most `o / cos γ` further off.
+use super::{
+    cross, dot,
+    flank::{Body, cylindrical},
+    lerp, norm, sub, unit,
+};
+use crate::{
+    kinematics::{Pose, rotate, turn_between},
+    motion::{AxisLaw, Vec3},
+    stock::CancelSignal,
+};
+
+/// Numeric safety: far above the rounding of the sums here at coordinates
+/// within ±1e6 mm, far below any tolerance.
+const ROUNDING_MM: f64 = 1e-9;
+/// Cells looked at in one certificate. When they are used up the bounds
+/// found so far stand: they are true, only wider.
+const WORK: usize = 1 << 24;
+/// A cell halved this often is at the rounding of its own corners.
+const DEPTH: u32 = 48;
+
+/// The wall between two neighbouring rulings: each point the straight
+/// mixture of the points at one share of both.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Patch {
+    pub foot: [Vec3; 2],
+    pub head: [Vec3; 2],
+    /// Out of the material.
+    pub normal: Vec3,
+    /// The shares of the rulings, from the foot, that are to be cut.
+    pub band: [f64; 2],
+    /// The shares of the way between the rulings that are to be cut: less
+    /// than all of it where an inside corner keeps the cutter away.
+    pub span: [f64; 2],
+}
+impl Patch {
+    pub fn at(&self, s: f64, v: f64) -> Vec3 {
+        lerp(
+            lerp(self.foot[0], self.foot[1], s),
+            lerp(self.head[0], self.head[1], s),
+            v,
+        )
+    }
+    fn width(&self) -> f64 {
+        norm(sub(self.foot[1], self.foot[0])).max(norm(sub(self.head[1], self.head[0])))
+    }
+    fn height(&self) -> f64 {
+        norm(sub(self.head[0], self.foot[0])).max(norm(sub(self.head[1], self.foot[1])))
+    }
+}
+
+/// One straight move of the tip with the axis turning at a constant rate:
+/// the law the move is planned, swept and proven with.
+struct Step {
+    tip: [Vec3; 2],
+    start: Vec3,
+    about: Vec3,
+    angle: f64,
+    middle: Pose,
+    /// No point of the axis moves further than this from where it is in the
+    /// middle of the move.
+    travel: f64,
+}
+impl Step {
+    fn axis(&self, t: f64) -> Vec3 {
+        if self.angle == 0. {
+            return self.start;
+        }
+        rotate(self.about, t * self.angle, self.start)
+    }
+    fn pose(&self, t: f64) -> Pose {
+        Pose {
+            tip: lerp(self.tip[0], self.tip[1], t),
+            axis: self.axis(t),
+        }
+    }
+}
+
+/// A ball round every ball of some neighbouring moves.
+struct Node {
+    centre: Vec3,
+    radius: f64,
+    first: usize,
+    children: Option<[usize; 2]>,
+}
+
+/// Which balls a distance is to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Of {
+    /// The whole cutting part.
+    Whole,
+    /// The flank, with what a point beyond its ends is further off.
+    Flank,
+}
+
+/// The ball of the cutter nearest a point.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Near {
+    pub step: usize,
+    pub t: f64,
+    pub height: f64,
+    pub centre: Vec3,
+    /// The distance to the ball: negative inside.
+    pub gap: f64,
+    /// The point's own height up the axis.
+    up: f64,
+    /// [`Self::gap`], and with [`Of::Flank`] the distance past its ends.
+    pub score: f64,
+}
+
+/// A cutter's motion along a wall.
+pub(super) struct Sweep<'a> {
+    body: &'a Body,
+    steps: Vec<Step>,
+    nodes: Vec<Node>,
+    root: usize,
+    /// The highest ball centre over the tip.
+    top: f64,
+}
+
+struct Cell {
+    s: [f64; 2],
+    v: [f64; 2],
+    step: Option<usize>,
+    depth: u32,
+}
+struct Pair {
+    s: [f64; 2],
+    v: [f64; 2],
+    t: [f64; 2],
+    h: [f64; 2],
+    step: usize,
+    chain: usize,
+    depth: u32,
+}
+
+fn middle(a: [f64; 2]) -> f64 {
+    (a[0] + a[1]) / 2.
+}
+fn halves(a: [f64; 2]) -> [[f64; 2]; 2] {
+    let m = middle(a);
+    [[a[0], m], [m, a[1]]]
+}
+fn corners(patch: &Patch, s: [f64; 2], v: [f64; 2]) -> [Vec3; 4] {
+    [
+        patch.at(s[0], v[0]),
+        patch.at(s[1], v[0]),
+        patch.at(s[0], v[1]),
+        patch.at(s[1], v[1]),
+    ]
+}
+fn spread(v: [f64; 4]) -> f64 {
+    v.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - v.iter().copied().fold(f64::INFINITY, f64::min)
+}
+fn largest(v: [f64; 4]) -> f64 {
+    v.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+fn least(v: [f64; 4]) -> f64 {
+    v.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+impl<'a> Sweep<'a> {
+    /// The motion through each run of poses in turn. Nothing joins one run
+    /// to the next.
+    pub fn new(body: &'a Body, runs: &[&[Pose]]) -> Result<Self, String> {
+        let (mut top, mut bottom, mut radius) = (0f64, f64::INFINITY, 0f64);
+        for chain in &body.chains {
+            top = top.max(chain.h[1]);
+            bottom = bottom.min(chain.h[0]);
+            radius = radius.max(chain.r[0]).max(chain.r[1]);
+        }
+        let mut steps = vec![];
+        for run in runs {
+            for pair in run.windows(2) {
+                let AxisLaw::Turn {
+                    start,
+                    about,
+                    angle_rad,
+                } = turn_between(pair[0].axis, pair[1].axis)?
+                else {
+                    return Err("a planned turn of the tool axis has a start and a direction".into());
+                };
+                let mut step = Step {
+                    tip: [pair[0].tip, pair[1].tip],
+                    start,
+                    about,
+                    angle: angle_rad,
+                    middle: pair[0],
+                    travel: (norm(sub(pair[1].tip, pair[0].tip)) + top * angle_rad.abs()) / 2.,
+                };
+                step.middle = step.pose(0.5);
+                steps.push(step);
+            }
+        }
+        if steps.is_empty() {
+            return Err("a wall is cut along at least two rulings".into());
+        }
+        let mut sweep = Self {
+            body,
+            steps,
+            nodes: vec![],
+            root: 0,
+            top,
+        };
+        sweep.root = sweep.build(0, sweep.steps.len(), bottom, radius);
+        Ok(sweep)
+    }
+
+    fn build(&mut self, first: usize, end: usize, bottom: f64, radius: f64) -> usize {
+        let node = if end - first == 1 {
+            let step = &self.steps[first];
+            Node {
+                centre: super::along(
+                    step.middle.tip,
+                    step.middle.axis,
+                    (bottom + self.top) / 2.,
+                ),
+                radius: (self.top - bottom) / 2. + step.travel + radius,
+                first,
+                children: None,
+            }
+        } else {
+            let half = first + (end - first) / 2;
+            let a = self.build(first, half, bottom, radius);
+            let b = self.build(half, end, bottom, radius);
+            let centre = lerp(self.nodes[a].centre, self.nodes[b].centre, 0.5);
+            let reach = |n: &Node| norm(sub(n.centre, centre)) + n.radius;
+            Node {
+                centre,
+                radius: reach(&self.nodes[a]).max(reach(&self.nodes[b])),
+                first,
+                children: Some([a, b]),
+            }
+        };
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    fn measure(&self, of: Of, x: Vec3, step: usize, t: f64, pose: &Pose) -> Near {
+        let (up, radial) = cylindrical(x, pose);
+        let ball = |height: f64, radius: f64| {
+            let off = up - height;
+            (radial * radial + off * off).sqrt() - radius
+        };
+        let (height, gap, score) = match of {
+            Of::Whole => {
+                let mut best = (0., f64::INFINITY);
+                for chain in &self.body.chains {
+                    let height = chain.free_height(up, radial).clamp(chain.h[0], chain.h[1]);
+                    let gap = ball(height, chain.radius(height));
+                    if gap < best.1 {
+                        best = (height, gap);
+                    }
+                }
+                (best.0, best.1, best.1)
+            }
+            Of::Flank => {
+                let flank = &self.body.flank;
+                let height = flank.chain.free_height(up, radial);
+                let gap = ball(height, flank.chain.radius(height));
+                (height, gap, self.with_ends(gap, up, up))
+            }
+        };
+        Near {
+            step,
+            t,
+            height,
+            centre: super::along(pose.tip, pose.axis, height),
+            gap,
+            up,
+            score,
+        }
+    }
+    /// The distance to the flank between its two ends, of a point `gap` from
+    /// the endless one whose height up the axis is from `low` to `high`.
+    fn with_ends(&self, gap: f64, low: f64, high: f64) -> f64 {
+        let flank = &self.body.flank;
+        // Outside the cone the nearest point of its flank is higher than the
+        // point by `gap sin`; inside it the point's own height decides.
+        let out = (flank.y[0] - low).max(high + gap.max(0.) * flank.sin - flank.y[1]);
+        if out > 0. {
+            gap.max(0.) + out / flank.cos
+        } else {
+            gap
+        }
+    }
+
+    /// The nearest place of one move: a true distance to the cutter at some
+    /// place of the move, so at worst larger than the least.
+    fn on_step(&self, of: Of, x: Vec3, index: usize) -> Near {
+        let step = &self.steps[index];
+        let mut best = self.measure(of, x, index, 0.5, &step.middle);
+        for t in [0., 1.] {
+            let near = self.measure(of, x, index, t, &step.pose(t));
+            if near.score < best.score {
+                best = near;
+            }
+        }
+        let mut near = best;
+        for _ in 0..8 {
+            let d = sub(near.centre, x);
+            let length = norm(d);
+            if length < 1e-12 {
+                break;
+            }
+            let axis = step.axis(near.t);
+            let speed = super::along(
+                sub(step.tip[1], step.tip[0]),
+                cross(step.about, axis),
+                near.height * step.angle,
+            );
+            let (toward, up) = (dot(speed, d) / length, dot(speed, axis));
+            let across = dot(speed, speed) - toward * toward - up * up;
+            if across <= 1e-18 {
+                break;
+            }
+            let t = (near.t - toward * length / across).clamp(0., 1.);
+            if (t - near.t).abs() < 1e-12 {
+                break;
+            }
+            near = self.measure(of, x, index, t, &step.pose(t));
+            if near.score < best.score {
+                best = near;
+            }
+        }
+        best
+    }
+
+    /// The nearest place of the whole motion, looked for from the move
+    /// `hint` on.
+    pub fn nearest(&self, of: Of, x: Vec3, hint: usize) -> Near {
+        let mut best = self.on_step(of, x, hint.min(self.steps.len() - 1));
+        let mut stack = vec![self.root];
+        let far = |n: &Node| norm(sub(x, n.centre)) - n.radius;
+        while let Some(index) = stack.pop() {
+            let node = &self.nodes[index];
+            if far(node) >= best.score {
+                continue;
+            }
+            match node.children {
+                Some([a, b]) => {
+                    let near_first = far(&self.nodes[a]) <= far(&self.nodes[b]);
+                    stack.extend(if near_first { [b, a] } else { [a, b] });
+                }
+                None => {
+                    let step = &self.steps[node.first];
+                    // The balls hold the flank, and none moves further than
+                    // the move's travel from its middle.
+                    let middle = self.measure(Of::Whole, x, node.first, 0.5, &step.middle);
+                    if middle.gap - step.travel < best.score {
+                        let near = self.on_step(of, x, node.first);
+                        if near.score < best.score {
+                            best = near;
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Certified bounds of the deviation over `patches`: nothing is cut
+    /// deeper than minus the first, nothing left higher than the second.
+    /// `found`: deviations known to occur, which only make it quicker.
+    pub fn certify(
+        &self,
+        patches: &[Patch],
+        found: [f64; 2],
+        resolution_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<[f64; 2], String> {
+        let over = self.deepest(patches, -found[0], resolution_mm, cancel)?;
+        let left = self.left(patches, found[1], resolution_mm, cancel)?;
+        Ok([-over, left])
+    }
+
+    /// The most that is left standing on the bands of `patches`.
+    fn left(
+        &self,
+        patches: &[Patch],
+        mut found: f64,
+        resolution: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<f64, String> {
+        let mut result = f64::NEG_INFINITY;
+        let mut work = WORK;
+        let mut hint = 0;
+        for patch in patches {
+            if cancel.is_cancelled() {
+                return Err("wall certificate cancelled".into());
+            }
+            if patch.span[1] <= patch.span[0] || patch.band[1] <= patch.band[0] {
+                continue;
+            }
+            let mut stack = vec![Cell {
+                s: patch.span,
+                v: patch.band,
+                step: None,
+                depth: 0,
+            }];
+            while let Some(cell) = stack.pop() {
+                work = work.saturating_sub(1);
+                let centre = patch.at(middle(cell.s), middle(cell.v));
+                let near = self.nearest(Of::Flank, centre, cell.step.unwrap_or(hint));
+                hint = near.step;
+                found = found.max(near.score);
+                let bound = self.left_bound(patch, &cell, near.step);
+                if bound <= found + resolution || cell.depth >= DEPTH || work == 0 {
+                    result = result.max(bound);
+                    continue;
+                }
+                let wide = patch.width() * (cell.s[1] - cell.s[0]);
+                let high = patch.height() * (cell.v[1] - cell.v[0]);
+                let depth = cell.depth + 1;
+                let step = Some(near.step);
+                if wide >= high {
+                    let [a, b] = halves(cell.s);
+                    stack.extend([b, a].map(|s| Cell {
+                        s,
+                        v: cell.v,
+                        step,
+                        depth,
+                    }));
+                } else {
+                    let [a, b] = halves(cell.v);
+                    stack.extend([b, a].map(|v| Cell {
+                        s: cell.s,
+                        v,
+                        step,
+                        depth,
+                    }));
+                }
+            }
+        }
+        Ok(result + ROUNDING_MM)
+    }
+
+    fn left_bound(&self, patch: &Patch, cell: &Cell, index: usize) -> f64 {
+        let step = &self.steps[index];
+        let points = corners(patch, cell.s, cell.v);
+        let near = points.map(|x| self.on_step(Of::Flank, x, index));
+        let turn = step.angle.abs() * spread(near.map(|n| n.t));
+        let high = near.iter().fold(0f64, |m, n| m.max(n.height.abs()));
+        let gap = largest(near.map(|n| n.gap))
+            + turn * spread(near.map(|n| n.height)) / 4.
+            + high * turn * turn / 8.;
+        // The height of a point of the cell up the axis there.
+        let mut sideways = [0.; 4];
+        for ((side, x), n) in sideways.iter_mut().zip(points).zip(&near) {
+            let from_tip = sub(x, lerp(step.tip[0], step.tip[1], n.t));
+            *side = dot(from_tip, cross(step.about, step.axis(n.t)));
+        }
+        let up = near.map(|n| n.up);
+        let highest = up.iter().fold(0f64, |m, v| m.max(v.abs()));
+        let most = sideways.iter().fold(0f64, |m, v| m.max(v.abs()));
+        let slack = highest * turn * turn / 2.
+            + turn * spread(sideways) / 4.
+            + turn * turn * turn * most / 6.;
+        self.with_ends(gap, least(up) - slack, largest(up) + slack)
+    }
+
+    /// The most that is cut away anywhere on `patches`, whole rulings.
+    pub fn deepest(
+        &self,
+        patches: &[Patch],
+        mut found: f64,
+        resolution: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<f64, String> {
+        let mut result = f64::NEG_INFINITY;
+        let mut work = WORK;
+        let mut nodes = vec![];
+        let mut pairs: Vec<Pair> = vec![];
+        for patch in patches {
+            if cancel.is_cancelled() {
+                return Err("wall certificate cancelled".into());
+            }
+            let centre = patch.at(0.5, 0.5);
+            let radius = largest(corners(patch, [0., 1.], [0., 1.]).map(|x| norm(sub(x, centre))));
+            nodes.push(self.root);
+            while let Some(index) = nodes.pop() {
+                let node = &self.nodes[index];
+                let bound = radius + node.radius - norm(sub(centre, node.centre));
+                if bound <= found + resolution {
+                    result = result.max(bound);
+                    continue;
+                }
+                if let Some(children) = node.children {
+                    nodes.extend(children);
+                    continue;
+                }
+                pairs.extend(self.body.chains.iter().enumerate().map(|(chain, c)| Pair {
+                    s: [0., 1.],
+                    v: [0., 1.],
+                    t: [0., 1.],
+                    h: c.h,
+                    step: node.first,
+                    chain,
+                    depth: 0,
+                }));
+                while let Some(pair) = pairs.pop() {
+                    work = work.saturating_sub(1);
+                    let (bound, depth) = self.cut_bound(patch, &pair);
+                    found = found.max(depth);
+                    if bound <= found + resolution || pair.depth >= DEPTH || work == 0 {
+                        result = result.max(bound);
+                        continue;
+                    }
+                    self.split(patch, pair, &mut pairs);
+                }
+            }
+        }
+        Ok(result + ROUNDING_MM)
+    }
+
+    /// Halve the longest of the four sides of a pair of cells.
+    fn split(&self, patch: &Patch, pair: Pair, pairs: &mut Vec<Pair>) {
+        let step = &self.steps[pair.step];
+        let of = |a: [f64; 2]| a[1] - a[0];
+        let sides = [
+            patch.width() * of(pair.s),
+            patch.height() * of(pair.v),
+            2. * step.travel * of(pair.t),
+            of(pair.h),
+        ];
+        let mut longest = 0;
+        for (i, side) in sides.iter().enumerate() {
+            if *side > sides[longest] {
+                longest = i;
+            }
+        }
+        let depth = pair.depth + 1;
+        let cut = |i: usize, a: [f64; 2], half: usize| {
+            if i == longest { halves(a)[half] } else { a }
+        };
+        pairs.extend([0, 1].map(|half| Pair {
+            s: cut(0, pair.s, half),
+            v: cut(1, pair.v, half),
+            t: cut(2, pair.t, half),
+            h: cut(3, pair.h, half),
+            depth,
+            ..pair
+        }));
+    }
+
+    /// How deep the balls of a stretch of the motion can reach into a cell of
+    /// the wall, and how deep one of them does.
+    fn cut_bound(&self, patch: &Patch, pair: &Pair) -> (f64, f64) {
+        let step = &self.steps[pair.step];
+        let chain = &self.body.chains[pair.chain];
+        let wall = corners(patch, pair.s, pair.v);
+        let poses = pair.t.map(|t| step.pose(t));
+        let centres: [Vec3; 4] = std::array::from_fn(|k| {
+            let pose = &poses[k / 2];
+            super::along(pose.tip, pose.axis, pair.h[k % 2])
+        });
+        let radii: [f64; 4] = std::array::from_fn(|k| chain.radius(pair.h[k % 2]));
+        let turn = step.angle * (pair.t[1] - pair.t[0]);
+        let bow = pair.h[1] * turn * turn / 8.;
+        let bound = |n: Vec3| {
+            let inner = least(std::array::from_fn(|k| dot(n, centres[k]) - radii[k]));
+            largest(wall.map(|x| dot(n, x))) - inner + bow
+        };
+        // The nearest ball to the middle of the cell, in the middle of the
+        // move.
+        let x = patch.at(middle(pair.s), middle(pair.v));
+        let pose = step.pose(middle(pair.t));
+        let (up, radial) = cylindrical(x, &pose);
+        let height = chain.free_height(up, radial).clamp(pair.h[0], pair.h[1]);
+        let d = sub(super::along(pose.tip, pose.axis, height), x);
+        let depth = chain.radius(height) - norm(d);
+        let along_s = std::array::from_fn(|i| wall[1][i] + wall[3][i] - wall[0][i] - wall[2][i]);
+        let along_v = std::array::from_fn(|i| wall[2][i] + wall[3][i] - wall[0][i] - wall[1][i]);
+        let normal = unit(cross(along_s, along_v)).map_or(patch.normal, |n| {
+            if dot(n, patch.normal) < 0. {
+                n.map(|v| -v)
+            } else {
+                n
+            }
+        });
+        let most = unit(d).map_or(f64::INFINITY, bound).min(bound(normal));
+        (most, depth)
+    }
+}

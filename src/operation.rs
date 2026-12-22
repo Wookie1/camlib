@@ -48,6 +48,7 @@ pub enum OperationReport<'a> {
     ThermalMark(&'a crate::thermal_mark::ThermalMarkReport),
     Probe(&'a crate::probe::ProbeReport),
     SuppliedToolpath(&'a crate::supplied::SuppliedToolpathReport),
+    Swarf(&'a crate::multiaxis::swarf::SwarfReport),
 }
 pub enum OperationPlan {
     Roughing(Box<RoughingPlan>),
@@ -75,6 +76,7 @@ pub enum OperationPlan {
     Probe(Box<crate::probe::ProbePlan>),
     /// The caller's own moves, run unchanged (#157).
     SuppliedToolpath(Box<crate::supplied::SuppliedToolpathPlan>),
+    Swarf(Box<crate::multiaxis::swarf::SwarfPlan>),
 }
 /// Holes take no part of their footprint into an avoid area or out of the
 /// containment: such a hole is refused, never skipped.
@@ -306,7 +308,8 @@ impl OperationPlan {
     /// reach of the tool, then lift the rest, which the run's retract policy
     /// makes a rapid. Operations that declare their retract feed (hole
     /// cycles, supplied moves) and plans that never lift out of a cut in a
-    /// height field (thermal, probing, lathe, undercut) keep their retracts.
+    /// height field (thermal, probing, lathe, undercut, swarf) keep their
+    /// retracts.
     pub(crate) fn split_lifts(&mut self, lifts: crate::lift::Lifts) {
         match self {
             Self::Roughing(p) => p.split_lifts(lifts),
@@ -331,7 +334,8 @@ impl OperationPlan {
             | Self::ThermalCut(_)
             | Self::ThermalMark(_)
             | Self::Probe(_)
-            | Self::SuppliedToolpath(_) => {}
+            | Self::SuppliedToolpath(_)
+            | Self::Swarf(_) => {}
         }
     }
     pub fn prepare(
@@ -350,6 +354,11 @@ impl OperationPlan {
             )?))),
             Operation::SuppliedToolpath(p) => Ok(Self::SuppliedToolpath(Box::new(
                 crate::supplied::SuppliedToolpathPlan::prepare(
+                    p, tool, stock, initial, first_id, cancel,
+                )?,
+            ))),
+            Operation::Swarf(p) => Ok(Self::Swarf(Box::new(
+                crate::multiaxis::swarf::SwarfPlan::prepare(
                     p, tool, stock, initial, first_id, cancel,
                 )?,
             ))),
@@ -448,6 +457,7 @@ impl OperationPlan {
             Self::ThermalMark(p) => OperationReport::ThermalMark(p.report()),
             Self::Probe(p) => OperationReport::Probe(p.report()),
             Self::SuppliedToolpath(p) => OperationReport::SuppliedToolpath(p.report()),
+            Self::Swarf(p) => OperationReport::Swarf(p.report()),
         }
     }
     /// Planning progress (#198): where the planner stands in its own
@@ -490,6 +500,7 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.prefix_events(),
             Self::Probe(p) => p.prefix_events(),
             Self::SuppliedToolpath(p) => p.prefix_events(),
+            Self::Swarf(p) => p.prefix_events(),
         }
     }
     pub fn suffix_events(&self) -> Vec<Event> {
@@ -517,6 +528,7 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.suffix_events(),
             Self::Probe(p) => p.suffix_events(),
             Self::SuppliedToolpath(p) => p.suffix_events(),
+            Self::Swarf(p) => p.suffix_events(),
         }
     }
     pub fn next_motion_with_stock(
@@ -548,6 +560,7 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.next_motion_with_stock(stock, cancel),
             Self::Probe(p) => p.next_motion_with_stock(stock, cancel),
             Self::SuppliedToolpath(p) => p.next_motion_with_stock(stock, cancel),
+            Self::Swarf(p) => p.next_motion_with_stock(stock, cancel),
         }
     }
     /// Events due after the motion just handed out (e.g. a dwell at the
@@ -591,6 +604,7 @@ impl OperationPlan {
             Self::ThermalMark(p) => p.finish_report(cancel),
             Self::Probe(p) => p.finish_report(cancel),
             Self::SuppliedToolpath(p) => p.finish_report(cancel),
+            Self::Swarf(p) => p.finish_report(cancel),
         }
     }
 }

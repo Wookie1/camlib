@@ -2222,6 +2222,20 @@ WORKLOADS = (
         _lathe_second_chucking,
     ),
     Workload(
+        "swarf-twisted",
+        "mill",
+        "A twisted wall cut with the side of an end mill whose axis follows it, on tri-dexel stock",
+        {"wall": ("Swarf", 6)},
+        lambda: _support("swarf").twisted_setup(),
+    ),
+    Workload(
+        "swarf-upright",
+        "mill",
+        "The same operation round an upright boss, where the axis never turns",
+        {"boss": ("Swarf", 6)},
+        lambda: _support("swarf").upright_setup(),
+    ),
+    Workload(
         "lathe-bar-over-size",
         "lathe",
         "First chucking from a bar well over the largest diameter: the finish feeds out up the wall roughing left",

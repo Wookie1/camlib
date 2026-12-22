@@ -76,6 +76,7 @@ modules! {
     stream,
     supplied,
     surface_validation,
+    swarf,
     tapping,
     thermal,
     thermal_common_line,
