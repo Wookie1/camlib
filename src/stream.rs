@@ -558,6 +558,14 @@ impl StreamManifest {
                 {
                     return Err("undercut cutters (lollipop, dovetail, a barrel cutting above its widest height) and undercut operations cut under material a height field cannot hold; use tri-dexel stock (DexelStockSpec)".into());
                 }
+                if self.operations.iter().any(|op| {
+                    matches!(
+                        op,
+                        Operation::MultiaxisFinish(_) | Operation::MultiaxisContour(_)
+                    )
+                }) {
+                    return Err("multi-axis operations turn the tool while it cuts, which leaves shapes a height field cannot hold; use tri-dexel stock (DexelStockSpec)".into());
+                }
             }
             RunStockSpec::Dexel(spec) => {
                 spec.grid()?;

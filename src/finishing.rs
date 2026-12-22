@@ -13,6 +13,7 @@ mod geodesic;
 mod patterns;
 mod pencil;
 mod scallop;
+pub(crate) use geodesic::contact_paths;
 pub use patterns::{FinishPattern, GeodesicSeed};
 /// One XY polyline of a scan pattern.
 type Pass = Vec<[f64; 2]>;

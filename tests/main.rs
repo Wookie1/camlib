@@ -49,6 +49,7 @@ modules! {
     material_budgets,
     material_resume,
     material_surface,
+    multiaxis,
     nesting,
     no_entry,
     oblique,

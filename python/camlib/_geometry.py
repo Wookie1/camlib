@@ -12,6 +12,10 @@ def _slots(manifest):
         key = 'target' if op.get('kind') == 'roughing' else 'surface'
         if op.get('kind') in ('roughing', 'parallel', 'waterline', 'flat', 'deburr') and key in op:
             yield op, key
+        if op.get('kind') in ('multiaxis_finish', 'multiaxis_contour'):
+            for key in ('surface', 'part'):
+                if key in op:
+                    yield op, key
     config = manifest.get('verification') or {}
     for check in config.get('material', ()):
         target = check['target']

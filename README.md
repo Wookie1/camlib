@@ -56,6 +56,7 @@ and writes G-code through a postprocessor you can read and change.
 | Perfect Mondrian partition panel | A pattern: a square divided into 42 rectangles of equal area, no two the same shape (a published, machine-checked partition), its lines engraved (`mondrian_trace`) or marked on sheet (`mondrian_mark`), each line once; no machining benefit claimed |
 | Undercut | T-slot, keyseat, lollipop and dovetail cutters under material, on tri-dexel stock (3D stock that holds undercuts) |
 | Swarf milling | Ruled walls cut with the side of an end mill whose axis follows them, from guide curves or a face of the part; the deviation on a twisted wall certified and held to a stated tolerance |
+| Five-axis finishing, multi-axis contouring | Surfaces and edges with the tool's axis turning: lead and tilt, through a point or curve, tilted away from collisions, smoothed for the machine; ball, bull-nose, flat, barrel and tapered ball cutters, on tri-dexel stock ([how to choose](docs/operations.md#five-axis-finishing-multiaxisfinish-multiaxiscontour)) |
 | Supplied toolpath | Moves planned elsewhere, run unchanged as one operation of the job: same stock simulation, checks, export gate and posting; malformed moves refused by index |
 | Flat-area finishing | Horizontal faces at their exact heights, flat end mills |
 | Parallel, spiral, radial, project, pencil, scallop, waterline, ramp, steep-and-shallow, morph, flow finishing | Triangle-mesh surfaces: ball (certified error), flat and bull-nose end mills; slope limits; rest finishing from the stock |

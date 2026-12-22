@@ -39,6 +39,7 @@ pub enum OperationReport<'a> {
     Waterline(&'a WaterlineReport),
     Trace(&'a TraceReport),
     Undercut(&'a UndercutReport),
+    Multiaxis(&'a crate::multiaxis::finish::MultiaxisReport),
     ThreadMill(&'a ThreadMillReport),
     Tapping(&'a TappingReport),
     Reaming(&'a ReamingReport),
@@ -66,6 +67,8 @@ pub enum OperationPlan {
     Waterline(Box<WaterlinePlan>),
     Trace(Box<TracePlan>),
     Undercut(Box<UndercutPlan>),
+    /// Finishing and contouring with the tool's axis turning (#6).
+    Multiaxis(Box<crate::multiaxis::finish::MultiaxisPlan>),
     ThreadMill(Box<ThreadMillPlan>),
     Tapping(Box<TappingPlan>),
     Reaming(Box<ReamingPlan>),
@@ -258,6 +261,20 @@ impl OperationPlan {
             Operation::Chamfer(p) => Ok(Self::Chamfer(Box::new(ChamferPlan::prepare_with_stock(
                 p, tool, stock, initial, first_id, cancel,
             )?))),
+            // Rest finishing reads the stock left by the operations before.
+            Operation::MultiaxisFinish(p) => Ok(Self::Multiaxis(Box::new(
+                crate::multiaxis::finish::MultiaxisPlan::prepare_with_stock(
+                    p, tool, stock, initial, first_id, cancel,
+                )?,
+            ))),
+            Operation::MultiaxisContour(p) => Ok(Self::Multiaxis(Box::new(p.plan(
+                tool,
+                stock.spec(),
+                Some(stock),
+                initial,
+                first_id,
+                cancel,
+            )?))),
             other => Self::prepare(other, tool, stock.spec(), initial, first_id, cancel),
         }
     }
@@ -331,6 +348,7 @@ impl OperationPlan {
             | Self::Tapping(_)
             | Self::Reaming(_)
             | Self::Undercut(_)
+            | Self::Multiaxis(_)
             | Self::ThermalCut(_)
             | Self::ThermalMark(_)
             | Self::Probe(_)
@@ -391,6 +409,14 @@ impl OperationPlan {
             Operation::Undercut(p) => Ok(Self::Undercut(Box::new(UndercutPlan::prepare(
                 p, tool, stock, initial, first_id, cancel,
             )?))),
+            Operation::MultiaxisFinish(p) => Ok(Self::Multiaxis(Box::new(
+                crate::multiaxis::finish::MultiaxisPlan::prepare(
+                    p, tool, stock, initial, first_id, cancel,
+                )?,
+            ))),
+            Operation::MultiaxisContour(p) => Ok(Self::Multiaxis(Box::new(p.plan(
+                tool, stock, None, initial, first_id, cancel,
+            )?))),
             Operation::Trace(p) => Ok(Self::Trace(Box::new(TracePlan::prepare(
                 p, tool, stock, initial, first_id, cancel,
             )?))),
@@ -448,6 +474,7 @@ impl OperationPlan {
             Self::Waterline(p) => OperationReport::Waterline(p.report()),
             Self::Trace(p) => OperationReport::Trace(p.report()),
             Self::Undercut(p) => OperationReport::Undercut(p.report()),
+            Self::Multiaxis(p) => OperationReport::Multiaxis(p.report()),
             Self::ThreadMill(p) => OperationReport::ThreadMill(p.report()),
             Self::Tapping(p) => OperationReport::Tapping(p.report()),
             Self::Reaming(p) => OperationReport::Reaming(p.report()),
@@ -491,6 +518,7 @@ impl OperationPlan {
             Self::Waterline(p) => p.prefix_events(),
             Self::Trace(p) => p.prefix_events(),
             Self::Undercut(p) => p.prefix_events(),
+            Self::Multiaxis(p) => p.prefix_events(),
             Self::ThreadMill(p) => p.prefix_events(),
             Self::Tapping(p) => p.prefix_events(),
             Self::Reaming(p) => p.prefix_events(),
@@ -519,6 +547,7 @@ impl OperationPlan {
             Self::Waterline(p) => p.suffix_events(),
             Self::Trace(p) => p.suffix_events(),
             Self::Undercut(p) => p.suffix_events(),
+            Self::Multiaxis(p) => p.suffix_events(),
             Self::ThreadMill(p) => p.suffix_events(),
             Self::Tapping(p) => p.suffix_events(),
             Self::Reaming(p) => p.suffix_events(),
@@ -551,6 +580,7 @@ impl OperationPlan {
             Self::Waterline(p) => p.next_motion_with_stock(stock, cancel),
             Self::Trace(p) => p.next_motion_with_stock(stock, cancel),
             Self::Undercut(p) => p.next_motion_with_stock(stock, cancel),
+            Self::Multiaxis(p) => p.next_motion_with_stock(stock, cancel),
             Self::ThreadMill(p) => p.next_motion_with_stock(stock, cancel),
             Self::Tapping(p) => p.next_motion_with_stock(stock, cancel),
             Self::Reaming(p) => p.next_motion_with_stock(stock, cancel),
@@ -595,6 +625,7 @@ impl OperationPlan {
             Self::Waterline(p) => p.finish_report(cancel),
             Self::Trace(p) => p.finish_report(cancel),
             Self::Undercut(p) => p.finish_report(cancel),
+            Self::Multiaxis(p) => p.finish_report(cancel),
             Self::ThreadMill(p) => p.finish_report(cancel),
             Self::Tapping(p) => p.finish_report(cancel),
             Self::Reaming(p) => p.finish_report(cancel),
