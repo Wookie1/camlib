@@ -2274,12 +2274,7 @@ fn free_fit(q: &[Point], tol: f64, max_radius: f64) -> Option<Fit> {
 /// The line or arc from the first point of `q` to its last that leaves in the
 /// unit direction `t` and passes within `tol` of every point in their order.
 /// `None`: there is none, or it would run through the points backwards.
-fn tangent_fit(
-    q: &[Point],
-    t: Point,
-    tol: f64,
-    max_radius: f64,
-) -> Option<Fit> {
+fn tangent_fit(q: &[Point], t: Point, tol: f64, max_radius: f64) -> Option<Fit> {
     let (a, b) = (q[0], *q.last().unwrap());
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let l = metallic::hypot(dx, dy);
