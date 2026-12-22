@@ -31,15 +31,23 @@
 //! follow milling (`TurnStock::turned_rays`).
 //!
 //! [`plan`] writes [`MillTurnEvent`]s; [`replay`] runs a list of them, such as
-//! a posted program read back, through the same checks from the start.
+//! a posted program read back, through the same checks from the start; and a
+//! streamed run ([`MillTurnJob::manifest`]) plans them the same way and shows
+//! every move with the stock it takes.
+//!
+//! With a [`CrashModel`] every move, index and tool change is also checked on
+//! the declared machine: the chuck, its jaws, the tailstock, and the turret
+//! with every tool on it, beside the part as it is then.
 use super::{
     ops::{TurnOperation, TurnSession, TurningJob},
     stock::TurnStock,
 };
 use crate::{
     dexel::DexelStock,
+    holes::ReamingOperation,
     kinematics::{Joints, Kinematics, RotaryJoint, Side},
     limits::LinkGuard,
+    machine::Model,
     motion::{
         AxisLaw, Coolant, Curve, Event, Motion, MoveKind, Plane, PreparedCurve, SpindleDirection,
         Vec3, WorkFrame,
@@ -52,11 +60,16 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::{
+    collections::BTreeMap,
+    f64::consts::{FRAC_PI_2, PI, TAU},
+};
 
 mod check;
 mod clear;
+mod follow;
 use check::Checker;
+pub(crate) use follow::Follower;
 
 /// Numeric safety: two places nearer than this (mm) are one place, and two
 /// angles nearer than this (rad) one angle.
@@ -236,6 +249,28 @@ impl LatheAxes {
     }
 }
 
+/// A turret: it takes a tool to work by turning about an axis of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Turret {
+    /// The direction it indexes about, and a point of that line, in the
+    /// machine model's coordinates with every axis at zero.
+    pub axis: Vec3,
+    pub point_mm: Vec3,
+    /// The angle it stands at with each tool of the job at work.
+    pub stations_rad: BTreeMap<String, f64>,
+}
+
+/// The machine a program is checked on ([`crate::machine`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrashModel {
+    pub model: Box<Model>,
+    /// None: every tool stands on the cross slide, side by side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turret: Option<Turret>,
+}
+
 /// How the face is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -371,9 +406,23 @@ pub struct MillTurnJob {
     pub tolerance_mm: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<TargetPart>,
+    /// Where tools are changed, C is indexed and the spindle changes to the C
+    /// axis and back, [radius, z]: a place where the whole turret is clear.
+    /// None: the turning setup's start position, where the program starts and
+    /// ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_change_position_mm: Option<[f64; 2]>,
+    /// The machine's own bodies, for the check of every move against them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_model: Option<CrashModel>,
 }
 
 impl MillTurnJob {
+    /// [radius, z] of the place every tool is parked at between operations.
+    pub fn change_position(&self) -> [f64; 2] {
+        self.tool_change_position_mm
+            .unwrap_or(self.turning.initial_position_mm)
+    }
     pub fn validate(&self) -> Result<(), String> {
         self.machine.validate()?;
         if !self.turning.operations.is_empty() {
@@ -383,7 +432,14 @@ impl MillTurnJob {
             );
         }
         if !self.turning.tool_change.is_tip_kept() {
-            return Err("a mill-turn job parks every tool at the start position for its change: leave the turning setup's tool_change out".into());
+            return Err("a mill-turn job parks every tool at one position for its change (tool_change_position_mm): leave the turning setup's tool_change out".into());
+        }
+        if self
+            .change_position()
+            .iter()
+            .any(|v| !(v.is_finite() && v.abs() <= 1e6))
+        {
+            return Err("the tool change position is a finite radius and z".into());
         }
         if !(1e-6..=0.1).contains(&self.tolerance_mm) {
             return Err("mill-turn tolerance_mm must be 1e-6..0.1".into());
@@ -467,6 +523,7 @@ impl MillTurnJob {
         Ok(TurningJob {
             stock: spec,
             operations,
+            initial_position_mm: self.change_position(),
             ..self.turning.clone()
         })
     }
@@ -502,6 +559,11 @@ pub enum MillTurnEvent {
     /// have x a radius and y zero.
     Program {
         event: Event,
+    },
+    /// The mounted tool, its spindle and the work's stopped, by rapid between
+    /// the start position and the tool change position.
+    Travel {
+        motion: Motion,
     },
     /// The spindle to C axis and back.
     SpindleMode {
@@ -565,6 +627,8 @@ impl MillTurnRun {
             "operations": self.reports,
             "turning": super::ops::material_report(&job.turning, &self.turned)?,
             "turned_volume_mm3": self.turned.volume(),
+            // Whether the declared machine's bodies were checked.
+            "machine_checked": job.crash_model.is_some(),
         });
         if let Some(stock) = &self.stock {
             let v = stock.volume();
@@ -713,16 +777,36 @@ fn chords(curve: &PreparedCurve, tolerance: f64) -> Result<usize, String> {
 
 /// Plan the job: every operation in order on one stock, checked move by move.
 pub fn plan<C: CancelSignal>(job: &MillTurnJob, cancel: &C) -> Result<MillTurnRun, String> {
+    run(job, cancel, None)
+}
+
+/// [`plan`], telling `follower` of every operation, event and move with the
+/// stock it takes as it is made.
+pub(crate) fn follow<C: CancelSignal>(
+    job: &MillTurnJob,
+    cancel: &C,
+    follower: &mut dyn Follower,
+) -> Result<(), String> {
+    run(job, cancel, Some(follower)).map(|_| ())
+}
+
+fn run<'a, C: CancelSignal>(
+    job: &'a MillTurnJob,
+    cancel: &'a C,
+    follower: Option<&'a mut (dyn Follower + 'a)>,
+) -> Result<MillTurnRun, String> {
     job.validate()?;
     let mut planner = Planner {
         job,
         cancel,
-        check: Checker::new(job, cancel)?,
+        check: Checker::new(job, cancel, follower.is_some())?,
+        follower,
+        current: None,
         events: vec![],
         reports: vec![],
+        told: 0,
         next_id: 1,
-        // The controlled point's start, [radius, z].
-        home: job.turning.initial_position_mm,
+        home: job.change_position(),
         coolant: Coolant::Off,
         live: (0., SpindleDirection::Cw, false),
         run: None,
@@ -740,15 +824,18 @@ pub fn plan<C: CancelSignal>(job: &MillTurnJob, cancel: &C) -> Result<MillTurnRu
                     _ => None,
                 })
                 .collect();
-            k += run.len();
-            planner.turn(run)?;
+            let count = run.len();
+            planner.turn(run, k)?;
+            k += count;
             continue;
         }
         let next = job.operations.get(k + 1);
+        planner.begin(k)?;
         planner.mill(&job.operations[k])?;
         if !next.is_some_and(|n| n.tool() == job.operations[k].tool()) {
             planner.put_away()?;
         }
+        planner.end(k)?;
         k += 1;
     }
     planner.mode(SpindleMode::Turning)?;
@@ -770,7 +857,7 @@ pub fn replay<C: CancelSignal>(
     cancel: &C,
 ) -> Result<MillTurnRun, String> {
     job.validate()?;
-    let mut check = Checker::new(job, cancel)?;
+    let mut check = Checker::new(job, cancel, false)?;
     for event in &events {
         check.event(event, true)?;
     }
@@ -788,9 +875,15 @@ struct Planner<'a, C: CancelSignal> {
     job: &'a MillTurnJob,
     cancel: &'a C,
     check: Checker<'a, C>,
+    follower: Option<&'a mut (dyn Follower + 'a)>,
+    /// The operation being planned.
+    current: Option<String>,
     events: Vec<MillTurnEvent>,
     reports: Vec<Value>,
+    /// How many of `reports` came before the present operation.
+    told: usize,
     next_id: u64,
+    /// The tool change position, [radius, z].
     home: [f64; 2],
     coolant: Coolant,
     live: (f64, SpindleDirection, bool),
@@ -827,7 +920,123 @@ enum Lay {
 impl<'a, C: CancelSignal> Planner<'a, C> {
     fn push(&mut self, event: MillTurnEvent) -> Result<(), String> {
         self.check.event(&event, false)?;
+        self.show()?;
+        if self.current.is_some()
+            && let Some(follower) = &mut self.follower
+            && let Some(shown) = follow::shown_event(&event)
+        {
+            follower.event(shown)?;
+        }
         self.events.push(event);
+        Ok(())
+    }
+    /// The moves made since the last call, to whoever follows the run.
+    fn show(&mut self) -> Result<(), String> {
+        if let Some(follower) = &mut self.follower {
+            for (motion, changes) in self.check.take_shown() {
+                follower.motion(motion, changes)?;
+            }
+        }
+        Ok(())
+    }
+    /// Operation `k` begins; the first one on the way from the start.
+    fn begin(&mut self, k: usize) -> Result<(), String> {
+        let id = self.job.operations[k].id();
+        self.told = self.reports.len();
+        if let Some(follower) = &mut self.follower {
+            follower.begin(id, k)?;
+        }
+        self.current = Some(id.to_string());
+        if k == 0 {
+            self.arrive()?;
+        }
+        Ok(())
+    }
+    /// Operation `k` is done; the last one brings the tool back.
+    fn end(&mut self, k: usize) -> Result<(), String> {
+        if k + 1 == self.job.operations.len() {
+            self.travel(self.job.turning.initial_position_mm)?;
+        }
+        self.current = None;
+        if let Some(follower) = &mut self.follower {
+            let of = |v: &Value| v.get("report").unwrap_or(v).clone();
+            let made = &self.reports[self.told..];
+            follower.end(match made {
+                [one] => of(one),
+                all => json!({"placements": all.iter().map(of).collect::<Vec<_>>()}),
+            })?;
+        }
+        Ok(())
+    }
+    /// From the start position to the tool change position with the first
+    /// tool, which is mounted where the program starts.
+    fn arrive(&mut self) -> Result<(), String> {
+        let job = self.job;
+        let start = job.turning.initial_position_mm;
+        if start == self.home {
+            return Ok(());
+        }
+        let op = &job.operations[0];
+        let turning = job.turning.tools.iter().find(|t| t.tool.id == op.tool());
+        let (number, offset) = match turning {
+            Some(t) => (t.number, t.offset),
+            None => {
+                let t = job.live_tool(op.id(), op.tool())?;
+                self.mode(SpindleMode::CAxis)?;
+                (t.number, t.offset)
+            }
+        };
+        self.change(op.tool(), number, offset, start)?;
+        self.travel(self.home)
+    }
+    fn change(
+        &mut self,
+        tool: &str,
+        number: u32,
+        offset: u32,
+        at: [f64; 2],
+    ) -> Result<(), String> {
+        self.push(MillTurnEvent::Program {
+            event: Event::ToolChange {
+                tool: tool.into(),
+                number,
+                length_register: offset,
+                position_after_mm: [at[0], 0., at[1]],
+            },
+        })
+    }
+    /// The parked tool by rapid to `to`, [radius, z]: where the machine's
+    /// rapids run each axis at its own rate, out first and in last.
+    fn travel(&mut self, to: [f64; 2]) -> Result<(), String> {
+        let (from, end) = (self.check.tip(), [to[0], 0., to[1]]);
+        let mut ends = vec![end];
+        if self.job.machine.independent_rapids && from[0] != end[0] && from[2] != end[2] {
+            ends.insert(
+                0,
+                if end[0] > from[0] {
+                    [end[0], 0., from[2]]
+                } else {
+                    [from[0], 0., end[2]]
+                },
+            );
+        }
+        for end in ends {
+            let start = self.check.tip();
+            if distance(start, end) < SAME {
+                continue;
+            }
+            let motion = Motion {
+                id: self.next_id,
+                operation: self.current.clone().unwrap_or_default(),
+                tool: self.check.tool().unwrap_or_default().to_string(),
+                kind: MoveKind::Rapid,
+                curve: straight(start, end),
+                feed_mm_min: None,
+                axis: AxisLaw::Fixed,
+            };
+            self.next_id += 1;
+            self.push(MillTurnEvent::Travel { motion })?;
+        }
         Ok(())
     }
     fn mode(&mut self, mode: SpindleMode) -> Result<(), String> {
@@ -838,36 +1047,61 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
     }
 
     /// An unbroken run of turning operations, planned by the lathe planner on
-    /// the turned body so far. It starts and ends at the start position with
-    /// the spindle stopped.
-    fn turn(&mut self, operations: Vec<TurnOperation>) -> Result<(), String> {
-        self.mode(SpindleMode::Turning)?;
+    /// the turned body so far; `first` is its first one's place in the job.
+    /// It starts and ends at the tool change position with the spindle
+    /// stopped.
+    fn turn(&mut self, operations: Vec<TurnOperation>, first: usize) -> Result<(), String> {
         let job = self.job.turning_job(operations, self.check.turned())?;
         let mut session = TurnSession::new(&job, self.cancel)?;
-        let mut events = vec![];
+        let count = job.operations.len();
         for (k, op) in job.operations.iter().enumerate() {
-            session.operation(op, job.operations.get(k + 1).map(|o| o.tool()))?;
-            events.extend(session.take_events());
-        }
-        session.finish()?;
-        events.extend(session.take_events());
-        for mut event in events {
-            match &mut event {
-                // One work offset for the whole program, stated at its start.
-                Event::WorkOffset { .. } => continue,
-                Event::Motion { motion } => {
-                    motion.id = self.next_id;
-                    self.next_id += 1;
-                }
-                _ => {}
+            self.begin(first + k)?;
+            if k == 0 {
+                self.mode(SpindleMode::Turning)?;
+                self.check.begin_run(&job)?;
             }
-            self.push(MillTurnEvent::Program { event })?;
-        }
-        for report in session.reports() {
+            session.operation(op, job.operations.get(k + 1).map(|o| o.tool()))?;
+            if k + 1 == count {
+                session.finish()?;
+            }
+            let events = session.take_events();
+            let mut deltas = session.take_deltas().into_iter();
+            for event in events {
+                match event {
+                    // One work offset for the whole program, stated at its
+                    // start.
+                    Event::WorkOffset { .. } => {}
+                    // Mounted at the start position.
+                    Event::ToolChange { tool, .. } if self.check.tool() == Some(tool.as_str()) => {}
+                    Event::Motion { mut motion } => {
+                        motion.id = self.next_id;
+                        self.next_id += 1;
+                        let delta = deltas
+                            .next()
+                            .ok_or("internal error: a turning move without its stock change")?;
+                        self.push(MillTurnEvent::Program {
+                            event: Event::Motion {
+                                motion: motion.clone(),
+                            },
+                        })?;
+                        self.check.turned_by(&motion, &delta)?;
+                        self.show()?;
+                    }
+                    event => self.push(MillTurnEvent::Program { event })?,
+                }
+            }
+            let report = session
+                .reports()
+                .last()
+                .ok_or("internal error: a turning operation without its report")?;
             self.reports
                 .push(serde_json::to_value(report).map_err(|e| e.to_string())?);
+            if k + 1 == count {
+                self.check.end_run()?;
+            }
+            self.end(first + k)?;
         }
-        self.check.adopt(session.stock().clone())
+        Ok(())
     }
 
     /// One milling operation, at every angle it is asked for.
@@ -904,19 +1138,18 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         }
         self.mode(SpindleMode::CAxis)?;
         if self.check.tool() != Some(tool.tool.id.as_str()) {
-            let [r, z] = self.home;
-            self.push(MillTurnEvent::Program {
-                event: Event::ToolChange {
-                    tool: tool.tool.id.clone(),
-                    number: tool.number,
-                    length_register: tool.offset,
-                    position_after_mm: [r, 0., z],
-                },
-            })?;
+            self.change(&tool.tool.id, tool.number, tool.offset, self.home)?;
         }
-        for angle in angles {
+        for (angle, bore) in self.seats(op, &place, &angles)? {
             let lay = match &place {
-                Place::Face { path, .. } => Lay::Face { angle, path: *path },
+                Place::Face { path, .. } => Lay::Face {
+                    angle,
+                    path: if bore.is_some() {
+                        FacePath::Indexed
+                    } else {
+                        *path
+                    },
+                },
                 Place::Radial { .. } => Lay::Radial,
                 Place::Round { path } => Lay::Round(*path),
             };
@@ -927,7 +1160,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 holes: matches!(op, MillTurnOperation::Mill { operation, .. }
                     if matches!(**operation, Operation::Drilling(_) | Operation::Tapping(_) | Operation::Reaming(_))),
             };
-            // C to where the work begins, with the tool at the start
+            // C to where the work begins, with the tool at the change
             // position. The control's own modes begin at C0 (Haas lathe
             // manual 96-8910 rev. T, p. 224 and 366: both start at C0).
             let c = match lay {
@@ -978,6 +1211,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             }
             let end = match op {
                 MillTurnOperation::Mill { operation, .. } => {
+                    let operation = bore.as_deref().unwrap_or(operation);
                     self.planar(operation, &place, &seat, mode)?
                 }
                 MillTurnOperation::Centreline { operation } => self.centreline(operation, &seat)?,
@@ -992,6 +1226,78 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             self.clamp(false)?;
         }
         Ok(())
+    }
+
+    /// The angles an operation runs at. A bar that is bored with and then
+    /// shifted off the wall has its edge where its own spindle stopped, in
+    /// the lathe's axes and not the part's: on the face by C and X each bore
+    /// is an operation of its own then, brought under the tool by C.
+    fn seats(
+        &self,
+        op: &MillTurnOperation,
+        place: &Place,
+        angles: &[f64],
+    ) -> Result<Vec<(f64, Option<Box<Operation>>)>, String> {
+        let whole = || angles.iter().map(|a| (*a, None)).collect();
+        let Some(bore) = fine_bored(op) else {
+            return Ok(whole());
+        };
+        let Some(shift) = &bore.fine_bore else {
+            return Ok(whole());
+        };
+        let id = &bore.id;
+        let (sin, cos) = metallic::sincos(shift.edge_angle_deg.to_radians());
+        let no_y = self.job.machine.y_travel_mm.is_none();
+        match place {
+            Place::Radial { .. } => {
+                if no_y && (shift.shift_mm * cos).abs() > SAME {
+                    return Err(format!(
+                        "{id}: the bar would shift round the part, and the lathe has no Y axis: set the bar so that its edge points along the spindle (edge_angle_deg 90 or -90)"
+                    ));
+                }
+                Ok(whole())
+            }
+            Place::Round { .. }
+            | Place::Face {
+                path: FacePath::Polar,
+                ..
+            } => Err(format!(
+                "{id}: fine boring needs the work held: bore on the diameter with a radial place, or on the face with the joints or indexed path"
+            )),
+            Place::Face { path, .. } => {
+                if no_y && (shift.shift_mm * sin).abs() > SAME {
+                    return Err(format!(
+                        "{id}: the bar would shift along Y, and the lathe has no Y axis: set the bar so that its edge points along X (edge_angle_deg 0 or 180)"
+                    ));
+                }
+                if *path == FacePath::Indexed {
+                    return Ok(whole());
+                }
+                if bore.ordering.is_some() {
+                    return Err(format!(
+                        "{id}: bores on the face are made in the order given, each with C held: leave ordering out"
+                    ));
+                }
+                Ok(angles
+                    .iter()
+                    .flat_map(|angle| {
+                        bore.centers_mm.iter().map(move |c| {
+                            let r = metallic::hypot(c[0], c[1]);
+                            let at = if r < SAME {
+                                0.
+                            } else {
+                                metallic::atan2(c[1], c[0])
+                            };
+                            let one = Operation::Reaming(ReamingOperation {
+                                centers_mm: vec![[r, 0.]],
+                                ..bore.clone()
+                            });
+                            (angle + at, Some(Box::new(one)))
+                        })
+                    })
+                    .collect())
+            }
+        }
     }
 
     fn clamp(&mut self, on: bool) -> Result<(), String> {
@@ -1121,13 +1427,13 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
     /// A rapid of the joints, one axis at a time where the machine's rapids
     /// run each axis at its own rate: the tool's own axis first when it
     /// leaves the work, last when it comes to it.
-    fn rapid(&mut self, seat: &Seat, to: Vec3, c: f64) -> Result<(), String> {
+    fn rapid(&mut self, seat: &Seat, kind: MoveKind, to: Vec3, c: f64) -> Result<(), String> {
         let (from, c0) = (self.check.tip(), self.check.c());
         if from == to && c0 == c {
             return Ok(());
         }
         if !self.job.machine.independent_rapids {
-            return self.block(seat, MoveKind::Rapid, straight(from, to), [c0, c], None);
+            return self.block(seat, kind, straight(from, to), [c0, c], None);
         }
         let tool = match seat.tool.station {
             Station::Radial => 0,
@@ -1144,12 +1450,12 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             let now = self.check.c();
             if k == 3 {
                 if now != c {
-                    self.block(seat, MoveKind::Rapid, straight(at, at), [now, c], None)?;
+                    self.block(seat, kind, straight(at, at), [now, c], None)?;
                 }
             } else if at[k] != to[k] {
                 let mut next = at;
                 next[k] = to[k];
-                self.block(seat, MoveKind::Rapid, straight(at, next), [now, now], None)?;
+                self.block(seat, kind, straight(at, next), [now, now], None)?;
             }
         }
         Ok(())
@@ -1190,9 +1496,11 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 })
             }
             Event::Dwell { .. } | Event::Stop { .. } => self.push(MillTurnEvent::Program { event }),
-            Event::SpindleOrient { .. } => Err(format!(
-                "{op}: fine boring stops the tool at an angle, which no live spindle here is declared to do; bore without the shift (retract at feed)"
-            )),
+            Event::SpindleOrient { .. } => {
+                // It stands at its angle: what comes next is a start.
+                self.live.0 = 0.;
+                self.push(MillTurnEvent::Program { event })
+            }
             Event::CutterCompensation { .. } => Err(format!(
                 "{op}: cutter compensation in the control is not written for live tools; use compensation=\"computer\""
             )),
@@ -1431,7 +1739,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 None => {
                     let to = turned(curve.end(), angle);
                     let (x, c) = self.face_joints(seat, to, self.check.c(), 1.)?;
-                    self.rapid(seat, [x, 0., to[2]], c)
+                    self.rapid(seat, MoveKind::Rapid, [x, 0., to[2]], c)
                 }
                 Some(feed) => {
                     // Circles square to Z turn with the plan; others have no
@@ -1486,6 +1794,20 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
     /// A move with C held: the plan is the lathe's own, moved among its axes.
     fn held(&mut self, motion: &Motion, seat: &Seat, curve: Curve) -> Result<(), String> {
         let c = self.check.c();
+        let curve = match curve {
+            // Without a Y axis a last digit beside the centre line is none.
+            Curve::Line { start, end }
+                if self.job.machine.y_travel_mm.is_none()
+                    && start[1].abs() <= SAME
+                    && end[1].abs() <= SAME =>
+            {
+                straight([start[0], 0., start[2]], [end[0], 0., end[2]])
+            }
+            curve => curve,
+        };
+        if matches!(curve, Curve::Line { start, end } if distance(start, end) < SAME) {
+            return Ok(());
+        }
         let prepared = curve.prepare(self.job.sweep.tolerance_mm)?;
         let b = prepared.bounds();
         if self.job.machine.y_travel_mm.is_none() && b.min[1].abs().max(b.max[1].abs()) > SAME {
@@ -1506,7 +1828,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             });
         }
         match motion.feed_mm_min {
-            None => self.rapid(seat, curve.end(), c),
+            None => self.rapid(seat, motion.kind, curve.end(), c),
             Some(feed) => {
                 let length = prepared.length_mm();
                 self.block(seat, motion.kind, curve, [c, c], Some((length, feed)))
@@ -1807,7 +2129,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                     Some((length, feed)),
                 )
             }
-            None => self.rapid(seat, end, c),
+            None => self.rapid(seat, MoveKind::Rapid, end, c),
         }
     }
 
@@ -1960,6 +2282,17 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             },
         }));
         Ok(at)
+    }
+}
+
+/// The operation as fine boring, when it is that.
+fn fine_bored(op: &MillTurnOperation) -> Option<&ReamingOperation> {
+    match op {
+        MillTurnOperation::Mill { operation, .. } => match &**operation {
+            Operation::Reaming(bore) if bore.fine_bore.is_some() => Some(bore),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

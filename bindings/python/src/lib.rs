@@ -1825,7 +1825,7 @@ impl DexelReceiver {
         let stock = py
             .detach(|| {
                 self.inner
-                    .preview_dexel(&chunk.motion, fraction, &AtomicBool::new(false))
+                    .preview_chunk(&chunk, fraction, &AtomicBool::new(false))
             })
             .map_err(PyValueError::new_err)?;
         Ok(DexelView { stock })
@@ -3272,6 +3272,21 @@ impl MillTurnRun {
             Ok::<_, String>(Self { job, run })
         })
         .map_err(PyValueError::new_err)
+    }
+    /// The stream manifest (JSON) of a run that plans a `MillTurnJob` (JSON)
+    /// in the simulation process and streams it as it does.
+    #[staticmethod]
+    fn manifest(job: &str, run: &str, revision: &str) -> PyResult<String> {
+        serde_json::from_str::<camlib::turning::mill::MillTurnJob>(job)
+            .map_err(|e| format!("mill-turn job: {e}"))
+            .and_then(|job| {
+                job.manifest(camlib::stream::RunIdentity {
+                    id: run.into(),
+                    revision: revision.into(),
+                })
+            })
+            .and_then(|m| serde_json::to_string(&m).map_err(|e| e.to_string()))
+            .map_err(PyValueError::new_err)
     }
     /// Run a program's events (JSON) through every check of the job.
     #[staticmethod]

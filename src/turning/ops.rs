@@ -863,7 +863,7 @@ pub struct TurnPlan {
 
 /// A milling-style assembly standing in for a turning tool in the program
 /// header (id, gauge length for posting); not used for geometry.
-fn proxy(t: &TurningTool) -> ToolAssembly {
+pub(super) fn proxy(t: &TurningTool) -> ToolAssembly {
     let d = (2. * t.nose_radius_mm).max(0.01);
     ToolAssembly {
         id: t.id.clone(),

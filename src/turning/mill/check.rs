@@ -1,20 +1,23 @@
 //! What every event of a mill-turn program is held to, planned or read back:
 //! the machine's modes, its travel, the tool clear of the chuck, the tailstock
-//! and the stock, and the stock itself, cut move by move.
+//! and the stock, the declared machine's bodies clear of each other, and the
+//! stock itself, cut move by move.
 use super::{
-    FRAC_PI_2, Interpolation, MillBlock, MillTurnEvent, MillTurnJob, SAME, SpindleMode, Station,
-    TAU, chords, clear, distance, flat_circle, nearest_to_axis, nearest_turn, off_diameter,
-    quarter_exact, turned_curve,
+    FRAC_PI_2, Interpolation, MillBlock, MillTurnEvent, MillTurnJob, PI, SAME, SpindleMode,
+    Station, TAU, chords, clear, distance, flat_circle, nearest_to_axis, nearest_turn,
+    off_diameter, quarter_exact, straight, turned_curve,
 };
 use crate::{
-    dexel::DexelStock,
+    dexel::{DexelStock, RayChange},
+    indexed::Bored,
     kinematics::{Joints, PoseMove, PreparedKinematics},
-    motion::{AxisLaw, Curve, Event, Motion, MoveKind, Vec3, WorkFrame},
+    machine::{Lathe, LathePath, LatheStock, LatheTool, WorkSpindle},
+    motion::{AxisLaw, Curve, Event, MIN_LINE_MM, Motion, MoveKind, PreparedCurve, Vec3, WorkFrame},
     stock::CancelSignal,
     surface::oblique::{ObliqueSurface, PoseClearance},
     tool::PreparedAssembly,
     turning::{
-        ops::{TurnOperation, TurnReplay, hull, tool_geometry},
+        ops::{TurnDelta, TurnOperation, TurnReplay, TurningJob, hull, tool_geometry},
         stock::TurnStock,
     },
 };
@@ -24,6 +27,9 @@ use crate::{
 const JOINED: f64 = 1e-6;
 /// How often a move is halved to show it clear of a body.
 const HALVED: u32 = 10;
+/// The most C turns (rad) over a piece of a path in the control's polar mode,
+/// whose X and C are then taken as anywhere between their ends.
+const POLAR_PIECE: f64 = PI / 12.;
 
 struct Live {
     station: Station,
@@ -37,6 +43,17 @@ struct Live {
 struct Fixed {
     id: String,
     pieces: Vec<Vec<[f64; 2]>>,
+}
+/// A stretch of a milling move over the work.
+struct Stretch {
+    /// In the coordinates of `frame`, or (`plain`) the part's.
+    motion: Motion,
+    frame: WorkFrame,
+    pose: PoseMove,
+    /// Three-axis work along the part's Z.
+    plain: bool,
+    /// The same move as a stream tells it, in the part's coordinates.
+    shown: Motion,
 }
 
 pub(super) struct Checker<'a, C: CancelSignal> {
@@ -66,11 +83,27 @@ pub(super) struct Checker<'a, C: CancelSignal> {
     tool: Option<String>,
     last_id: u64,
     last_turn: Option<Motion>,
+    /// The live spindle stands at an angle, for a shift off the wall.
+    oriented: bool,
+    /// What the mounted live tool's cuts along itself have emptied, with C
+    /// where it is.
+    bored: Bored,
+
+    /// The declared machine, and how many moves it was asked about.
+    lathe: Option<Lathe>,
+    asked: u64,
+
+    /// Someone follows the run: every move is told with the rays it changed.
+    showing: bool,
+    shown: Vec<(Motion, Vec<RayChange>)>,
+    /// The tool and place the last of them ended with, and its number.
+    shown_at: Option<(String, Vec3)>,
+    shown_id: u64,
 
     /// The job's runs of turning, the one a replay is in, and its state.
     runs: Vec<Vec<TurnOperation>>,
     run: usize,
-    replay: Option<(TurnReplay, TurnStock)>,
+    replay: Option<TurnReplay>,
 }
 
 /// The part's frame turned by `angle` about the spindle.
@@ -96,7 +129,11 @@ fn extent_of(stock: &TurnStock) -> [f64; 2] {
 }
 
 impl<'a, C: CancelSignal> Checker<'a, C> {
-    pub(super) fn new(job: &'a MillTurnJob, cancel: &'a C) -> Result<Self, String> {
+    pub(super) fn new(
+        job: &'a MillTurnJob,
+        cancel: &'a C,
+        showing: bool,
+    ) -> Result<Self, String> {
         let turned = TurnStock::new(job.turning.stock.clone())?;
         let [r, z] = job.turning.initial_position_mm;
         let mut live_tools = vec![];
@@ -111,28 +148,54 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             });
         }
         let mut lathe_tools = vec![];
-        if !job.machine.bodies.is_empty() {
-            for t in &job.turning.tools {
-                let geometry = tool_geometry(&t.tool, job.turning.controlled_point)?;
-                // From the nose centre to the controlled point.
-                let tip = geometry.tip;
-                lathe_tools.push(Fixed {
-                    id: t.tool.id.clone(),
-                    pieces: geometry
-                        .insert_body
-                        .iter()
-                        .chain(&geometry.holder_body)
-                        .map(|piece| {
-                            piece
-                                .iter()
-                                .map(|p| [p[0] - tip[0], p[1] - tip[1]])
-                                .collect()
-                        })
-                        .collect(),
-                });
-            }
+        for t in &job.turning.tools {
+            let geometry = tool_geometry(&t.tool, job.turning.controlled_point)?;
+            // From the nose centre to the controlled point.
+            let tip = geometry.tip;
+            lathe_tools.push(Fixed {
+                id: t.tool.id.clone(),
+                pieces: geometry
+                    .insert_body
+                    .iter()
+                    .chain(&geometry.holder_body)
+                    .map(|piece| {
+                        piece
+                            .iter()
+                            .map(|p| [p[0] - tip[0], p[1] - tip[1]])
+                            .collect()
+                    })
+                    .collect(),
+            });
         }
-        Ok(Self {
+        let lathe = match &job.crash_model {
+            None => None,
+            Some(declared) => {
+                let turning = job.turning.tools.iter().map(|t| {
+                    let tool = LatheTool::Turning {
+                        tool: &t.tool,
+                        controlled_point: job.turning.controlled_point,
+                    };
+                    (t.offset, tool)
+                });
+                let live = job.live_tools.iter().zip(&live_tools).map(|(t, prepared)| {
+                    let tool = LatheTool::Live {
+                        tool: &prepared.tool,
+                        axis: job.machine.kinematics(t.station).tool_axis,
+                    };
+                    (t.offset, tool)
+                });
+                let tools: Vec<_> = turning.chain(live).collect();
+                Some(Lathe::new(
+                    &declared.model,
+                    declared.turret.as_ref(),
+                    &job.machine.kinematics(Station::Radial).joints[0],
+                    job.machine.independent_rapids,
+                    &tools,
+                    cancel,
+                )?)
+            }
+        };
+        let mut check = Self {
             radial: job.machine.kinematics(Station::Radial).prepare()?,
             axial: job.machine.kinematics(Station::Axial).prepare()?,
             live_tools,
@@ -157,12 +220,25 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             tool: None,
             last_id: 0,
             last_turn: None,
+            oriented: false,
+            bored: Bored::default(),
+            lathe,
+            asked: 0,
+            showing,
+            shown: vec![],
+            shown_at: None,
+            shown_id: 0,
             runs: job.turning_runs(),
             run: 0,
             replay: None,
             job,
             cancel,
-        })
+        };
+        if showing {
+            // A stream has one stock from its first move.
+            check.milled_stock()?;
+        }
+        Ok(check)
     }
 
     pub(super) fn mode(&self) -> SpindleMode {
@@ -215,11 +291,63 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         Ok(())
     }
 
-    /// The turned body as a run of turning leaves it, cut from what milling
-    /// left.
-    pub(super) fn adopt(&mut self, stock: TurnStock) -> Result<(), String> {
+    /// A run of turning begins, on the body it was given.
+    pub(super) fn begin_run(&mut self, job: &TurningJob) -> Result<(), String> {
+        self.turned = TurnStock::new(job.stock.clone())?;
+        Ok(())
+    }
+    /// One turning move's cut on the turned body, and where the run is shown
+    /// on the rays it reached.
+    pub(super) fn turned_by(&mut self, motion: &Motion, delta: &TurnDelta) -> Result<(), String> {
+        let mut changes = vec![];
+        let rings = || delta.rings.iter().chain(&delta.nose_rings);
+        if !delta.changes.is_empty() || rings().next().is_some() {
+            self.turned
+                .apply_with_nose(&delta.changes, &delta.rings, &delta.nose_rings)?;
+            self.extent = extent_of(&self.turned);
+            if self.showing {
+                // The length and the radii the move changed anything at.
+                let mut reach = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+                let mut take = |z: [f64; 2], r: [f64; 2]| {
+                    for (of, by) in reach.iter_mut().zip([z, r]) {
+                        *of = [of[0].min(by[0]), of[1].max(by[1])];
+                    }
+                };
+                for c in &delta.changes {
+                    let (a, b) = (c.before, c.after);
+                    let z = self.turned.bin(c.index);
+                    if a.outer != b.outer {
+                        take(z, [b.outer.lower_mm, a.outer.upper_mm]);
+                    }
+                    if a.inner != b.inner {
+                        take(z, [a.inner.lower_mm, b.inner.upper_mm]);
+                    }
+                }
+                for r in rings() {
+                    take([r[0], r[1]], [r[2], r[3]]);
+                }
+                let stock = self
+                    .milled
+                    .as_mut()
+                    .ok_or("internal error: no stock to show")?;
+                changes = self
+                    .turned
+                    .turned_rays_in(stock, Some(reach), self.cancel)?;
+                if !changes.is_empty() {
+                    stock.apply_changes(motion, 1., &changes)?;
+                }
+            }
+        }
+        self.show(motion.clone(), changes)
+    }
+    /// The run of turning is over: what it turned away is gone from the
+    /// milled stock too.
+    pub(super) fn end_run(&mut self) -> Result<(), String> {
+        if self.showing {
+            return Ok(());
+        }
         if let Some(milled) = &mut self.milled {
-            let changes = stock.turned_rays(milled, self.cancel)?;
+            let changes = self.turned.turned_rays(milled, self.cancel)?;
             if !changes.is_empty() {
                 let motion = self
                     .last_turn
@@ -228,27 +356,74 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                 milled.apply_changes(motion, 1., &changes)?;
             }
         }
-        self.extent = extent_of(&stock);
-        self.turned = stock;
         Ok(())
     }
 
     /// Close the run of turning a replay is in.
     fn settle(&mut self) -> Result<(), String> {
-        if let Some((_, stock)) = self.replay.take() {
+        if self.replay.take().is_some() {
             self.run += 1;
-            self.adopt(stock)?;
+            self.end_run()?;
         }
         Ok(())
     }
 
-    /// At the start position, up to what the words were rounded by.
+    /// The moves made since the last call and the rays each changed.
+    pub(super) fn take_shown(&mut self) -> Vec<(Motion, Vec<RayChange>)> {
+        std::mem::take(&mut self.shown)
+    }
+    /// A move for whoever follows the run, beginning to the last digit where
+    /// the one before it ended.
+    fn show(&mut self, mut motion: Motion, changes: Vec<RayChange>) -> Result<(), String> {
+        if !self.showing {
+            return Ok(());
+        }
+        if motion.feed_mm_min.is_none() && !motion.kind.is_rapid() {
+            // C turning the work under a tool that stands on its axis.
+            motion.kind = MoveKind::Rapid;
+        }
+        if let Some((tool, at)) = &self.shown_at
+            && *tool == motion.tool
+            && motion.curve.start() != *at
+        {
+            match &mut motion.curve {
+                Curve::Line { start, .. } if distance(*start, *at) <= JOINED => *start = *at,
+                _ => return Err("internal error: a move is not shown from where the tool is".into()),
+            }
+        }
+        let still = match motion.curve {
+            Curve::Line { start, end } => distance(start, end) < MIN_LINE_MM,
+            _ => false,
+        };
+        let held = match motion.axis {
+            AxisLaw::Joints { from_rad, to_rad } => from_rad == to_rad,
+            _ => true,
+        };
+        if still && held && changes.is_empty() {
+            return Ok(());
+        }
+        self.shown_id += 1;
+        motion.id = self.shown_id;
+        self.shown_at = Some((motion.tool.clone(), motion.curve.end()));
+        self.shown.push((motion, changes));
+        Ok(())
+    }
+
+    /// At a place where tools are parked, up to what the words were rounded
+    /// by.
     fn at_home(&self, what: &str) -> Result<(), String> {
-        let [r, z] = self.job.turning.initial_position_mm;
-        let off = distance(self.tip, [r, 0., z]);
+        let places = [
+            self.job.change_position(),
+            self.job.turning.initial_position_mm,
+        ];
+        let off = places
+            .iter()
+            .map(|[r, z]| distance(self.tip, [*r, 0., *z]))
+            .fold(f64::INFINITY, f64::min);
         if off > self.job.tolerance_mm + JOINED {
+            let [r, z] = places[0];
             return Err(format!(
-                "{what} with the tool at X {:.3} (radius), Y {:.3}, Z {:.3}: it must be parked at the start position (radius {r}, z {z}) first",
+                "{what} with the tool at X {:.3} (radius), Y {:.3}, Z {:.3}: it must be parked at the tool change position (radius {r}, z {z}) or the start position first",
                 self.tip[0], self.tip[1], self.tip[2]
             ));
         }
@@ -263,6 +438,9 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         }
         match event {
             MillTurnEvent::Program { event } => self.program(event, replay),
+            MillTurnEvent::Travel { motion } => self
+                .travel(motion)
+                .map_err(|e| format!("{} (move {}): {e}", motion.operation, motion.id)),
             MillTurnEvent::SpindleMode { mode } => {
                 if *mode == self.mode {
                     return Err("the spindle is already in the mode asked for".into());
@@ -300,6 +478,7 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                     return Err("select a live tool before its spindle starts".into());
                 }
                 self.live_rpm = *rpm;
+                self.oriented = false;
                 Ok(())
             }
             MillTurnEvent::Clamp { on } => {
@@ -420,9 +599,27 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                         }
                     ));
                 }
-                self.tool = Some(tool.clone());
-                self.tip = *position_after_mm;
-                self.at_home(&format!("tool change to {tool:?}"))
+                let before = self.tool.replace(tool.clone());
+                let from = std::mem::replace(&mut self.tip, *position_after_mm);
+                self.at_home(&format!("tool change to {tool:?}"))?;
+                (self.oriented, self.bored) = (false, Bored::default());
+                let c = (self.mode == SpindleMode::CAxis && self.c_known).then_some(self.c);
+                let tip = self.tip;
+                self.on_machine(|lathe, stock, made, cancel| {
+                    let before = before.as_deref().map(|t| (t, from));
+                    lathe.change(before, tool, tip, c, stock, made, cancel)
+                })
+                .map_err(|e| format!("tool change to {tool:?}: {e}"))
+            }
+            Event::SpindleOrient { .. } => {
+                if self.live().is_none()
+                    || self.mode != SpindleMode::CAxis
+                    || self.interpolation != Interpolation::Joints
+                {
+                    return Err("only a live tool's spindle is stopped at an angle here, with the work held".into());
+                }
+                (self.live_rpm, self.oriented) = (0., true);
+                Ok(())
             }
             Event::Spindle { rpm, .. } => {
                 if *rpm > 0. && self.mode != SpindleMode::Turning {
@@ -505,37 +702,31 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             self.job.machine.z_travel_mm,
             [bounds.min[2], bounds.max[2]],
         )?;
-        if let Some(tool) = self.lathe_tools.iter().find(|t| t.id == motion.tool) {
-            // Every place of the move lies in the hull of these.
-            let places: Vec<[f64; 2]> = match motion.curve {
-                Curve::Line { .. } => vec![[start[2], start[0]], [end[2], end[0]]],
-                _ => vec![
-                    [bounds.min[2], bounds.min[0]],
-                    [bounds.min[2], bounds.max[0]],
-                    [bounds.max[2], bounds.min[0]],
-                    [bounds.max[2], bounds.max[0]],
-                ],
+        // The chuck is the lathe planner's own check.
+        self.lathe_tool_clear(motion, 1, false)?;
+        let rapid = motion.kind.is_rapid() && self.job.machine.independent_rapids;
+        let apart = rapid && start[0] != end[0] && start[2] != end[2];
+        let curve = motion.curve.prepare(self.job.sweep.tolerance_mm.max(1e-3))?;
+        self.on_machine(|lathe, stock, made, cancel| {
+            let path = match motion.curve {
+                Curve::Line { .. } => LathePath::Line {
+                    ends: [start, end],
+                    independent: apart,
+                },
+                _ => LathePath::Curve(&curve),
             };
-            for piece in &tool.pieces {
-                let swept = hull(
-                    places
-                        .iter()
-                        .flat_map(|c| piece.iter().map(move |p| [p[0] + c[0], p[1] + c[1]]))
-                        .collect(),
-                );
-                // The chuck is the lathe planner's own check.
-                for body in self.bodies.iter().skip(1) {
-                    if clear::least_radius(&swept, body.z)
-                        .is_some_and(|r| r < body.r + self.job.tolerance_mm)
-                    {
-                        return Err(format!(
-                            "the tool would touch {} near z {:.3} moving to radius {:.3}, z {:.3}",
-                            body.name, body.z[0], end[0], end[2]
-                        ));
-                    }
-                }
-            }
-        }
+            lathe.check(
+                &motion.tool,
+                &path,
+                WorkSpindle::Any,
+                stock,
+                apart,
+                made,
+                cancel,
+            )
+        })?;
+        // Before the cut: the milled stock is changed in its name.
+        self.last_turn = Some(motion.clone());
         if replay {
             if self.replay.is_none() {
                 let ops = self
@@ -544,8 +735,8 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                     .cloned()
                     .ok_or("the job turns nothing more here")?;
                 let job = self.job.turning_job(ops, &self.turned)?;
-                let stock = TurnStock::new(job.stock.clone())?;
-                self.replay = Some((TurnReplay::new(job)?, stock));
+                self.begin_run(&job)?;
+                self.replay = Some(TurnReplay::new(job)?);
             }
             let known = self
                 .runs
@@ -554,14 +745,172 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             if !known {
                 return Err("the operation is not one of this run of turning".into());
             }
-            if let Some((replay, stock)) = &mut self.replay {
+            if let Some(replay) = &mut self.replay {
                 let delta = replay.motion(motion)?;
-                stock.apply_with_nose(&delta.changes, &delta.rings, &delta.nose_rings)?;
+                self.turned_by(motion, &delta)?;
             }
         }
         self.tip = end;
-        self.last_turn = Some(motion.clone());
         Ok(())
+    }
+
+    /// A turning tool clear of the bodies about the spindle from the `first`
+    /// on, and (`stock`) of the turned body, however the work stands.
+    fn lathe_tool_clear(&self, motion: &Motion, first: usize, stock: bool) -> Result<(), String> {
+        let Some(tool) = self.lathe_tools.iter().find(|t| t.id == motion.tool) else {
+            return Ok(());
+        };
+        if self.bodies.len() <= first && !stock {
+            return Ok(());
+        }
+        let (start, end) = (motion.curve.start(), motion.curve.end());
+        // Every place of the move lies in the hull of these.
+        let places: Vec<[f64; 2]> = match motion.curve {
+            Curve::Line { .. } => vec![[start[2], start[0]], [end[2], end[0]]],
+            _ => {
+                let bounds = motion
+                    .curve
+                    .prepare(self.job.sweep.tolerance_mm.max(1e-3))?
+                    .bounds();
+                vec![
+                    [bounds.min[2], bounds.min[0]],
+                    [bounds.min[2], bounds.max[0]],
+                    [bounds.max[2], bounds.min[0]],
+                    [bounds.max[2], bounds.max[0]],
+                ]
+            }
+        };
+        let tops = if stock { self.turned.outer_top() } else { vec![] };
+        for piece in &tool.pieces {
+            let swept = hull(
+                places
+                    .iter()
+                    .flat_map(|c| piece.iter().map(move |p| [p[0] + c[0], p[1] + c[1]]))
+                    .collect(),
+            );
+            let meets = |z: [f64; 2], r: f64| {
+                clear::least_radius(&swept, z).is_some_and(|near| near < r + self.job.tolerance_mm)
+            };
+            for body in self.bodies.iter().skip(first) {
+                if meets(body.z, body.r) {
+                    // The chuck has no near end.
+                    let at = if body.z[0] < -1e6 {
+                        body.z[1]
+                    } else {
+                        body.z[0]
+                    };
+                    return Err(format!(
+                        "the tool would touch {} near z {at:.3} moving to radius {:.3}, z {:.3}",
+                        body.name, end[0], end[2]
+                    ));
+                }
+            }
+            if let Some([z, ..]) = tops.iter().find(|t| t[2] > 0. && meets([t[0], t[1]], t[2])) {
+                return Err(format!(
+                    "the tool would touch the stock near z {z:.3} moving to radius {:.3}, z {:.3}",
+                    end[0], end[2]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The parked tool between the start and the tool change position:
+    /// everything stopped, and clear of all of it.
+    fn travel(&mut self, motion: &Motion) -> Result<(), String> {
+        self.number(motion.id)?;
+        if self.tool.as_deref() != Some(motion.tool.as_str()) {
+            return Err(format!("tool {:?} is not the one mounted", motion.tool));
+        }
+        if self.spindle || self.live_rpm != 0. || self.interpolation != Interpolation::Joints {
+            return Err("the spindles stop, and the polar or cylindrical mode ends, before a tool travels to or from its change".into());
+        }
+        let Curve::Line { start, end } = motion.curve else {
+            return Err("a tool travels to its change in a line".into());
+        };
+        if motion.kind != MoveKind::Rapid || motion.feed_mm_min.is_some() {
+            return Err("a tool travels to its change by rapid".into());
+        }
+        if distance(start, self.tip) > JOINED {
+            return Err("the move does not start where the one before it ended".into());
+        }
+        if start[1].abs().max(end[1].abs()) > SAME {
+            return Err("a tool travels to its change on the spindle's centre line".into());
+        }
+        let machine = &self.job.machine;
+        if machine.independent_rapids && start[0] != end[0] && start[2] != end[2] {
+            return Err("a rapid runs each axis at its own rate, and this one moves X and Z".into());
+        }
+        let span = |k: usize| [start[k].min(end[k]), start[k].max(end[k])];
+        self.within("X", machine.x_travel_mm, span(0))?;
+        self.within("Z", machine.z_travel_mm, span(2))?;
+        let known = self.mode == SpindleMode::CAxis && self.c_known;
+        let mut shown = motion.clone();
+        match self.live() {
+            None => self.lathe_tool_clear(motion, 0, true)?,
+            Some(k) => {
+                let station = self.live_tools[k].station;
+                self.off_bodies(k, station, &[[start, end]])?;
+                self.milled_stock()?;
+                let b = MillBlock {
+                    id: motion.id,
+                    operation: motion.operation.clone(),
+                    tool: motion.tool.clone(),
+                    kind: MoveKind::Rapid,
+                    curve: motion.curve.clone(),
+                    c_rad: [self.c; 2],
+                    feed_mm_min: None,
+                    seconds: 0.,
+                    tip_mm: [[0.; 3]; 2],
+                };
+                let clear = if known {
+                    self.clear(k, &b, station)?
+                } else {
+                    self.clear_all_round(k, [start, end])
+                };
+                if !clear {
+                    return Err(format!(
+                        "the rapid to X {:.3} (radius), Z {:.3} may touch the stock: choose another tool change position",
+                        end[0], end[2]
+                    ));
+                }
+                if let Some(stretch) = self.stretches(&b, station)?.pop() {
+                    shown = stretch.shown;
+                }
+            }
+        }
+        let spindle = if known {
+            WorkSpindle::At([self.c; 2])
+        } else {
+            WorkSpindle::Any
+        };
+        self.on_machine(|lathe, stock, made, cancel| {
+            let path = LathePath::Line {
+                ends: [start, end],
+                independent: false,
+            };
+            lathe.check(&motion.tool, &path, spindle, stock, false, made, cancel)
+        })?;
+        self.tip = end;
+        self.show(shown, vec![])
+    }
+
+    /// The declared machine asked about one move, beside the stock as it is.
+    fn on_machine(
+        &mut self,
+        ask: impl FnOnce(&mut Lathe, LatheStock<'_>, u64, &C) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(lathe) = &mut self.lathe else {
+            return Ok(());
+        };
+        self.asked += 1;
+        // While the spindle turns the turned body is the one that is cut move
+        // by move; it still counts what was milled off it.
+        let stock = match &self.milled {
+            Some(milled) if self.mode == SpindleMode::CAxis => LatheStock::Milled(milled),
+            _ => LatheStock::Turned(&self.turned),
+        };
+        ask(lathe, stock, self.asked, self.cancel)
     }
 
     /// The tool along the part's X at this angle of C, as a frame whose z is
@@ -604,13 +953,8 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
     }
 
     /// The tool's own motion over the work, in stretches C turns a quarter at
-    /// most in: the move, its pose, and whether it is plain three-axis work
-    /// along the part's Z.
-    fn stretches(
-        &self,
-        b: &MillBlock,
-        station: Station,
-    ) -> Result<Vec<(Motion, PoseMove, bool)>, String> {
+    /// most in.
+    fn stretches(&self, b: &MillBlock, station: Station) -> Result<Vec<Stretch>, String> {
         let motion = |curve: Curve, axis: AxisLaw| Motion {
             id: b.id,
             operation: b.operation.clone(),
@@ -629,16 +973,60 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             } else {
                 self.part_angle(b.c_rad[0])
             };
-            let (curve, frame, plain) = match station {
-                Station::Radial => (off_diameter(&b.curve), self.radial_frame(b.c_rad[0]), false),
-                Station::Axial if angle == 0. || flat_circle(&b.curve) => {
-                    (turned_curve(&b.curve, angle), WorkFrame::identity(), true)
+            if station == Station::Axial && (angle == 0. || flat_circle(&b.curve)) {
+                let motion = motion(turned_curve(&b.curve, angle), AxisLaw::Fixed);
+                let frame = WorkFrame::identity();
+                return Ok(vec![Stretch {
+                    pose: PoseMove::of(&motion, &frame, tolerance, None)?,
+                    frame,
+                    plain: true,
+                    shown: motion.clone(),
+                    motion,
+                }]);
+            }
+            let (curve, frame, axis) = match station {
+                Station::Radial => {
+                    let c = [b.c_rad[0], 0.];
+                    let axis = AxisLaw::Joints {
+                        from_rad: c,
+                        to_rad: c,
+                    };
+                    (off_diameter(&b.curve), self.radial_frame(b.c_rad[0]), axis)
                 }
-                Station::Axial => (b.curve.clone(), turned_frame(angle), false),
+                Station::Axial => (b.curve.clone(), turned_frame(angle), AxisLaw::Fixed),
             };
-            let motion = motion(curve, AxisLaw::Fixed);
-            let pose = PoseMove::of(&motion, &frame, tolerance, None)?;
-            return Ok(vec![(motion, pose, plain)]);
+            // A circle in a plane the part's axes do not span has no word in
+            // the part's coordinates: it is shown, and then cut, in arcs whose
+            // chords are within the tolerance of it.
+            let mut pieces = vec![curve.clone()];
+            if self.showing && !matches!(curve, Curve::Line { .. }) {
+                let prepared = curve.prepare(tolerance)?;
+                let n = chords(&prepared, self.job.tolerance_mm)?;
+                pieces = (0..n)
+                    .map(|k| part_of(&prepared, k as f64 / n as f64, (k + 1) as f64 / n as f64))
+                    .collect::<Result<_, _>>()?;
+            }
+            return pieces
+                .into_iter()
+                .map(|curve| {
+                    let chord = straight(
+                        frame.to_design(curve.start()),
+                        frame.to_design(curve.end()),
+                    );
+                    let motion = motion(curve, AxisLaw::Fixed);
+                    Ok(Stretch {
+                        pose: PoseMove::of(&motion, &frame, tolerance, None)?,
+                        frame: frame.clone(),
+                        plain: false,
+                        shown: Motion {
+                            curve: chord,
+                            axis,
+                            ..motion.clone()
+                        },
+                        motion,
+                    })
+                })
+                .collect();
         }
         let kinematics = self.kinematics(station);
         let (p, q) = (b.curve.start(), b.curve.end());
@@ -660,22 +1048,23 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             .map(|k| {
                 let (from, to) = (at(k), at(k + 1));
                 let motion = motion(
-                    Curve::Line {
-                        start: kinematics.forward(&from, 0.).tip,
-                        end: kinematics.forward(&to, 0.).tip,
-                    },
+                    straight(
+                        kinematics.forward(&from, 0.).tip,
+                        kinematics.forward(&to, 0.).tip,
+                    ),
                     AxisLaw::Joints {
                         from_rad: from.rotary_rad,
                         to_rad: to.rotary_rad,
                     },
                 );
-                let pose = PoseMove::of(
-                    &motion,
-                    &WorkFrame::identity(),
-                    tolerance,
-                    Some((kinematics, 0.)),
-                )?;
-                Ok((motion, pose, false))
+                let frame = WorkFrame::identity();
+                Ok(Stretch {
+                    pose: PoseMove::of(&motion, &frame, tolerance, Some((kinematics, 0.)))?,
+                    frame,
+                    plain: false,
+                    shown: motion.clone(),
+                    motion,
+                })
             })
             .collect()
     }
@@ -717,23 +1106,210 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
     }
     fn clear(&self, k: usize, b: &MillBlock, station: Station) -> Result<bool, String> {
         let tool = &self.live_tools[k];
-        if self.outside(tool, &self.lines(&b.curve)?) {
+        if b.kind != MoveKind::Shift && self.outside(tool, &self.lines(&b.curve)?) {
             return Ok(true);
         }
         let Some(stock) = &self.milled else {
             return Ok(false);
         };
-        for (motion, pose, plain) in self.stretches(b, station)? {
-            let clear = if plain {
-                stock.proves_clear(&tool.tool, &motion, self.job.sweep, self.cancel)?
+        let sweep = self.job.sweep;
+        let ceiling = self.ceiling(tool, &self.lines(&b.curve)?);
+        for s in self.stretches(b, station)? {
+            let clear = if s.motion.axis.is_fixed() {
+                // Back out of a bore, or beside its wall with the bar
+                // shifted: by the cut that emptied it, then by the rays.
+                self.bored.clear(
+                    &tool.tool,
+                    &s.motion,
+                    ceiling,
+                    sweep.tolerance_mm,
+                    |m: &Motion| {
+                        if s.plain {
+                            return stock.proves_clear(&tool.tool, m, sweep, self.cancel);
+                        }
+                        let pose = PoseMove::of(m, &s.frame, sweep.tolerance_mm, None)?;
+                        stock.proves_clear_pose(&tool.tool, &pose, sweep, self.cancel)
+                    },
+                )?
             } else {
-                stock.proves_clear_pose(&tool.tool, &pose, self.job.sweep, self.cancel)?
+                stock.proves_clear_pose(&tool.tool, &s.pose, sweep, self.cancel)?
             };
             if !clear {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+    /// How far out along the tool there may be stock anywhere beside it.
+    fn ceiling(&self, tool: &Live, lines: &[[Vec3; 2]]) -> f64 {
+        let reach = tool.reach + self.job.tolerance_mm;
+        let bins = self.turned.outer_top();
+        let tops = bins.iter().filter(|t| t[2] > 0.);
+        match tool.station {
+            Station::Radial => {
+                let along = || lines.iter().flatten().map(|p| p[2]);
+                let near = along().fold(f64::INFINITY, f64::min);
+                let far = along().fold(f64::NEG_INFINITY, f64::max);
+                tops.filter(|t| t[1] > near - reach && t[0] < far + reach)
+                    .map(|t| t[2])
+                    .fold(f64::NEG_INFINITY, f64::max)
+            }
+            Station::Axial => {
+                let near = lines
+                    .iter()
+                    .map(|[a, b]| nearest_to_axis(*a, *b))
+                    .fold(f64::INFINITY, f64::min);
+                tops.filter(|t| t[2] > near - reach)
+                    .map(|t| t[1])
+                    .fold(f64::NEG_INFINITY, f64::max)
+            }
+        }
+    }
+    /// Whether a live tool's line is clear of the turned body wherever the
+    /// spindle stands: each part of it past the front or past the radius.
+    fn clear_all_round(&self, k: usize, line: [Vec3; 2]) -> bool {
+        let mut stack = vec![(line, 0)];
+        while let Some(([p, q], halved)) = stack.pop() {
+            if self.outside(&self.live_tools[k], &[[p, q]]) {
+                continue;
+            }
+            if halved == HALVED {
+                return false;
+            }
+            let m = std::array::from_fn(|i| (p[i] + q[i]) / 2.);
+            stack.extend([([p, m], halved + 1), ([m, q], halved + 1)]);
+        }
+        true
+    }
+
+    /// The live tool clear of the chuck and the other bodies of revolution.
+    fn off_bodies(&self, k: usize, station: Station, lines: &[[Vec3; 2]]) -> Result<(), String> {
+        let tool = &self.live_tools[k];
+        for body in &self.bodies {
+            let clear = lines.iter().all(|[p, q]| {
+                tool.pieces.iter().all(|piece| {
+                    clear::clear_of(
+                        piece,
+                        body,
+                        station,
+                        *p,
+                        *q,
+                        2. * self.job.tolerance_mm,
+                        HALVED,
+                    )
+                })
+            });
+            if !clear {
+                let to = lines.last().map_or([0.; 3], |l| l[1]);
+                return Err(format!(
+                    "the tool may touch {} moving to X {:.3} (radius), Y {:.3}, Z {:.3}",
+                    body.name, to[0], to[1], to[2]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A milling block on the declared machine.
+    fn block_on_machine(&mut self, b: &MillBlock, lines: &[[Vec3; 2]]) -> Result<(), String> {
+        if self.lathe.is_none() {
+            return Ok(());
+        }
+        if self.interpolation == Interpolation::Polar {
+            let bow = if matches!(b.curve, Curve::Line { .. }) {
+                0.
+            } else {
+                self.job.tolerance_mm
+            };
+            for piece in self.polar_pieces(lines, bow, b.c_rad[0]) {
+                self.on_machine(|lathe, stock, made, cancel| {
+                    let path = LathePath::Line {
+                        ends: piece.0,
+                        independent: true,
+                    };
+                    let spindle = WorkSpindle::At(piece.1);
+                    lathe.check(&b.tool, &path, spindle, stock, false, made, cancel)
+                })?;
+            }
+            return Ok(());
+        }
+        let ends = [b.curve.start(), b.curve.end()];
+        let moving = (0..3).filter(|i| ends[0][*i] != ends[1][*i]).count()
+            + usize::from(b.c_rad[0] != b.c_rad[1]);
+        let apart = self.job.machine.independent_rapids
+            && b.kind.is_rapid()
+            && b.feed_mm_min.is_none()
+            && moving > 1;
+        let spindle = if self.c_known {
+            WorkSpindle::At(b.c_rad)
+        } else {
+            WorkSpindle::Any
+        };
+        let curve: Option<PreparedCurve> = match b.curve {
+            Curve::Line { .. } => None,
+            _ => Some(b.curve.prepare(self.job.sweep.tolerance_mm)?),
+        };
+        self.on_machine(|lathe, stock, made, cancel| {
+            let path = match &curve {
+                Some(curve) => LathePath::Curve(curve),
+                None => LathePath::Line {
+                    ends,
+                    independent: apart,
+                },
+            };
+            lathe.check(&b.tool, &path, spindle, stock, apart, made, cancel)
+        })
+    }
+    /// The X and C of a path in the control's polar mode, in pieces over each
+    /// of which both run one way: X, Y and Z at its ends, and C. `bow` is how
+    /// far the path may be from `lines`.
+    #[allow(clippy::type_complexity)]
+    fn polar_pieces(
+        &self,
+        lines: &[[Vec3; 2]],
+        bow: f64,
+        start: f64,
+    ) -> Vec<([Vec3; 2], [f64; 2])> {
+        let mut c = start;
+        let mut out = vec![];
+        let radius = |p: Vec3| metallic::hypot(p[0], p[1]);
+        for [a, b] in lines {
+            let at = |t: f64| -> Vec3 { std::array::from_fn(|i| a[i] + t * (b[i] - a[i])) };
+            // Nearest the axis X turns back.
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l = d[0] * d[0] + d[1] * d[1];
+            let foot = if l > 0. {
+                (-(a[0] * d[0] + a[1] * d[1]) / l).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let mut stack = vec![[foot, 1.], [0., foot]];
+            while let Some([s, t]) = stack.pop() {
+                if t <= s {
+                    continue;
+                }
+                let (p, q) = (at(s), at(t));
+                let under = |p: Vec3| self.part_angle(metallic::atan2(p[1], p[0]));
+                let from = nearest_turn(under(p), c);
+                let to = nearest_turn(under(q), from);
+                if (to - from).abs() > POLAR_PIECE && t - s > SAME {
+                    let m = (s + t) / 2.;
+                    stack.extend([[m, t], [s, m]]);
+                    continue;
+                }
+                let (r0, r1) = (radius(p), radius(q));
+                // asin(x) <= x pi / 2.
+                let slack = (FRAC_PI_2 * bow / r0.min(r1)).min(PI);
+                let way = |v: f64| if v >= 0. { 1. } else { -1. };
+                let (x, turn) = (way(r1 - r0) * bow, way(to - from) * slack);
+                out.push((
+                    [[r0 - x, 0., p[2]], [r1 + x, 0., q[2]]],
+                    [from - turn, to + turn],
+                ));
+                c = to;
+            }
+        }
+        out
     }
 
     fn block(&mut self, b: &MillBlock) -> Result<(), String> {
@@ -800,6 +1376,16 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
         }
         if b.kind.cuts() && self.live_rpm == 0. {
             return Err("a cutting move with the live spindle stopped".into());
+        }
+        if (b.kind == MoveKind::Shift) != self.oriented {
+            return Err(if self.oriented {
+                "the live spindle stands at its angle: only a shift off the wall and back runs before it is started again".into()
+            } else {
+                "a shift off the wall needs the live spindle stopped at its angle first".into()
+            });
+        }
+        if b.kind == MoveKind::Shift && turns {
+            return Err("C cannot turn during a shift off the wall".into());
         }
 
         // Where the axes go.
@@ -887,29 +1473,10 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             return Err("its joints and its stated tip on the part are not one place".into());
         }
 
-        // The chuck and the other bodies about the spindle.
-        let tool = &self.live_tools[k];
-        for body in &self.bodies {
-            let clear = lines.iter().all(|[p, q]| {
-                tool.pieces.iter().all(|piece| {
-                    clear::clear_of(
-                        piece,
-                        body,
-                        station,
-                        *p,
-                        *q,
-                        2. * self.job.tolerance_mm,
-                        HALVED,
-                    )
-                })
-            });
-            if !clear {
-                return Err(format!(
-                    "the tool may touch {} moving to X {:.3} (radius), Y {:.3}, Z {:.3}",
-                    body.name, to[0], to[1], to[2]
-                ));
-            }
-        }
+        // The chuck and the other bodies about the spindle, and the rest of
+        // the declared machine.
+        self.off_bodies(k, station, &lines)?;
+        self.block_on_machine(b, &lines)?;
 
         // The stock and the part. The cutter turning on the spindle's own
         // axis is a body of revolution about it: the work turning under it
@@ -918,9 +1485,13 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
             && turns
             && station == Station::Axial
             && metallic::hypot(from[0], from[1]) <= JOINED;
+        let mut told: Vec<(Motion, Vec<RayChange>)> = vec![];
+        let on_axis_shown = on_axis && self.showing;
         if !on_axis {
             self.milled_stock()?;
-            if b.kind.is_rapid() {
+        }
+        if on_axis_shown || !on_axis && b.kind.is_rapid() {
+            if !on_axis {
                 // Before C's place is known it may turn any way to get there.
                 let whole;
                 let b = if self.c_known {
@@ -941,56 +1512,75 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                         c1.to_degrees()
                     ));
                 }
+            }
+            // C said where it already is moves nothing.
+            let made = if still && !turns {
+                vec![]
             } else {
-                let stretches = self.stretches(b, station)?;
-                let tool = &self.live_tools[k].tool;
-                if let (Some(surface), Some(part)) = (&self.surface, &self.job.part) {
-                    for (_, pose, _) in &stretches {
-                        match surface.check_move(
-                            tool,
-                            pose,
-                            part.gouge_tolerance_mm,
-                            self.job.tolerance_mm,
-                            part.max_tests,
-                            self.cancel,
-                        )? {
-                            PoseClearance::Clear => {}
-                            PoseClearance::Gouge {
-                                depth_mm, point, ..
-                            } => {
-                                return Err(format!(
-                                    "it would cut {depth_mm:.4} mm into the finished part at ({:.3}, {:.3}, {:.3})",
-                                    point[0], point[1], point[2]
-                                ));
-                            }
-                            PoseClearance::Unproven { reason, .. } => {
-                                return Err(format!(
-                                    "it is not proven clear of the finished part: {reason}"
-                                ));
-                            }
+                self.stretches(b, station)?
+            };
+            for s in made {
+                if s.motion.axis.is_fixed() {
+                    self.bored.record(&s.motion);
+                }
+                told.push((s.shown, vec![]));
+            }
+        } else if !on_axis {
+            let stretches = self.stretches(b, station)?;
+            let tool = &self.live_tools[k].tool;
+            if let (Some(surface), Some(part)) = (&self.surface, &self.job.part) {
+                for s in &stretches {
+                    match surface.check_move(
+                        tool,
+                        &s.pose,
+                        part.gouge_tolerance_mm,
+                        self.job.tolerance_mm,
+                        part.max_tests,
+                        self.cancel,
+                    )? {
+                        PoseClearance::Clear => {}
+                        PoseClearance::Gouge {
+                            depth_mm, point, ..
+                        } => {
+                            return Err(format!(
+                                "it would cut {depth_mm:.4} mm into the finished part at ({:.3}, {:.3}, {:.3})",
+                                point[0], point[1], point[2]
+                            ));
+                        }
+                        PoseClearance::Unproven { reason, .. } => {
+                            return Err(format!(
+                                "it is not proven clear of the finished part: {reason}"
+                            ));
                         }
                     }
                 }
-                let stock = self
-                    .milled
-                    .as_mut()
-                    .ok_or("internal error: no milling stock")?;
-                for (motion, pose, plain) in &stretches {
-                    let delta = if *plain {
-                        stock.preview_sweep(tool, motion, 1., self.job.sweep, self.cancel)?
-                    } else {
-                        stock.preview_sweep_pose(
-                            tool,
-                            motion,
-                            pose,
-                            1.,
-                            self.job.sweep,
-                            self.cancel,
-                        )?
-                    };
-                    stock.apply_delta(&delta)?;
+            }
+            let stock = self
+                .milled
+                .as_mut()
+                .ok_or("internal error: no milling stock")?;
+            for s in stretches {
+                let sweep = self.job.sweep;
+                let delta = if s.plain {
+                    stock.preview_sweep(tool, &s.motion, 1., sweep, self.cancel)?
+                } else {
+                    stock.preview_sweep_pose(tool, &s.motion, &s.pose, 1., sweep, self.cancel)?
+                };
+                stock.apply_delta(&delta)?;
+                if s.motion.axis.is_fixed() {
+                    self.bored.record(&s.motion);
+                }
+                if self.showing {
+                    told.push((s.shown, delta.changes().to_vec()));
                 }
             }
+        }
+        for (motion, changes) in told {
+            self.show(motion, changes)?;
+        }
+        if turns {
+            // The bores it made are under another angle now.
+            self.bored = Bored::default();
         }
         self.tip = to;
         self.c = c1;
@@ -1012,6 +1602,49 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                     .into(),
             );
         }
+        let [r, z] = self.job.turning.initial_position_mm;
+        if distance(self.tip, [r, 0., z]) > self.job.tolerance_mm + JOINED {
+            return Err(format!(
+                "the program ends with the tool at X {:.3} (radius), Z {:.3}, not at its start position (radius {r}, z {z})",
+                self.tip[0], self.tip[2]
+            ));
+        }
         Ok(())
     }
+}
+
+/// A curve's stretch between two shares of it.
+fn part_of(whole: &PreparedCurve, from: f64, to: f64) -> Result<Curve, String> {
+    let (start, end) = (whole.position(from)?, whole.position(to)?);
+    Ok(match *whole.curve() {
+        Curve::Line { .. } => straight(start, end),
+        Curve::Arc {
+            center,
+            plane,
+            sweep_rad,
+            ..
+        } => Curve::Arc {
+            start,
+            end,
+            center,
+            plane,
+            sweep_rad: sweep_rad * (to - from),
+        },
+        Curve::Helix {
+            mut center,
+            plane,
+            sweep_rad,
+            ..
+        } => {
+            let along = plane.axes()[2];
+            center[along] = start[along];
+            Curve::Helix {
+                start,
+                end,
+                center,
+                plane,
+                sweep_rad: sweep_rad * (to - from),
+            }
+        }
+    })
 }

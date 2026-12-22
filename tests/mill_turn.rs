@@ -6,9 +6,17 @@
 use camlib::{
     dexel::{Axis, DexelGrid, DexelStock, Ray},
     holes::{DepthReference, DrillingOperation, PeckMode},
+    machine::{
+        AllowedContact, Axis as MachineAxis, Body, Drive, Model, Mount, Options, Process,
+        RapidMode, Solid, ToolCalibration,
+    },
     motion::*,
     pocket::Operation,
     stock::SweepOptions,
+    stream::{
+        DEFAULT_FRAME_LIMIT, RunIdentity, StreamManifest, StreamProducer, StreamReceiver,
+        decode_dexel_chunk_frame, decode_operation_control,
+    },
     supplied::{SuppliedMove, SuppliedToolpathOperation},
     tool::*,
     turning::{
@@ -497,6 +505,8 @@ fn job(operations: Vec<MillTurnOperation>) -> MillTurnJob {
         sweep: SweepOptions::default(),
         tolerance_mm: 0.005,
         part: None,
+        tool_change_position_mm: None,
+        crash_model: None,
     }
 }
 fn turn(operation: TurnOperation) -> MillTurnOperation {
@@ -1110,4 +1120,615 @@ fn a_cut_beside_the_centre_line_needs_y() {
     for i in 0..3 {
         assert!((p[i] - want[i]).abs() < 1e-9, "{p:?} is not {want:?}");
     }
+}
+
+// The declared machine.
+
+fn block(lo: Vec3, hi: Vec3) -> Solid {
+    Solid::Box {
+        min_mm: lo,
+        max_mm: hi,
+    }
+}
+fn body(id: &str, component: &str, mount: Mount, solid: Solid) -> Body {
+    Body {
+        id: id.into(),
+        component: component.into(),
+        mount,
+        solids: vec![solid],
+        indexed_solids: Default::default(),
+    }
+}
+/// Every tool of `job()` on a turret whose axis is parallel to the spindle's:
+/// where each tool's tip is from the middle of the turret (against X for a
+/// tool that points at the spindle, and against Z for one that points at the
+/// chuck), and the angle the turret stands at with it.
+const STATIONS: [(&str, Vec3, f64); 4] = [
+    ("cross", [100., 0., 0.], 0.),
+    ("cnmg", [100., 0., 0.], FRAC_PI_2),
+    ("keymill", [100., 0., 0.], PI),
+    ("face", [100., 0., 50.], -FRAC_PI_2),
+];
+/// Declares a synthetic lathe round `j`: a chuck 90 square that turns with C,
+/// a turret 80 square and 30 thick, and `extra`. `first` is in the working
+/// position at the start.
+fn on_a_lathe(
+    mut j: MillTurnJob,
+    first: &str,
+    stations: &[(&str, Vec3, f64)],
+    extra: Vec<Body>,
+) -> MillTurnJob {
+    let offset = |id: &str| {
+        j.turning
+            .tools
+            .iter()
+            .map(|t| (&t.tool.id, t.offset))
+            .chain(j.live_tools.iter().map(|t| (&t.tool.id, t.offset)))
+            .find(|(tool, _)| *tool == id)
+            .unwrap()
+            .1
+    };
+    let mut bodies = vec![
+        body(
+            "chuck",
+            "chuck",
+            Mount::Rotary { joint: 0 },
+            block([-45., -45., -120.], [45., 45., j.turning.chuck_z_mm]),
+        ),
+        body(
+            "turret",
+            "turret",
+            Mount::Head,
+            block([-40., -40., -15.], [40., 40., 15.]),
+        ),
+    ];
+    bodies.extend(extra);
+    let absent = [
+        "other_tools",
+        "tailstock",
+        "quill",
+        "steady_rest",
+        "bed",
+        "enclosure",
+    ];
+    let [r, z] = j.turning.initial_position_mm;
+    let gauge = stations.iter().find(|s| s.0 == first).unwrap().1;
+    let model = Model {
+        version: 1,
+        units: "mm".into(),
+        id: "synthetic-mill-turn".into(),
+        revision: "1".into(),
+        process: Process::Turning,
+        axes: std::array::from_fn(|k| MachineAxis {
+            drive: if k == 1 { Drive::Fixed } else { Drive::Head },
+            min_mm: if k == 1 { 0. } else { -500. },
+            max_mm: if k == 1 { 0. } else { 500. },
+        }),
+        work_offset: 1,
+        work_to_machine: WorkFrame::identity(),
+        work_error_min_mm: [0.; 3],
+        work_error_max_mm: [0.; 3],
+        initial_axes_mm: [r + gauge[0], 0., z + gauge[2]],
+        initial_tool: Some(first.into()),
+        rapid_mode: RapidMode::Linear,
+        controller_reference: "synthetic controller, exact stop".into(),
+        tools: stations
+            .iter()
+            .map(|(id, gauge, _)| ToolCalibration {
+                tool: (*id).into(),
+                length_register: offset(id),
+                body_solids: vec![],
+                gauge_offset_min_mm: *gauge,
+                gauge_offset_max_mm: *gauge,
+            })
+            .collect(),
+        absent_components: absent
+            .into_iter()
+            .filter(|c| !bodies.iter().any(|b| b.component == *c))
+            .map(|c| (c.to_string(), "synthetic lathe without one".to_string()))
+            .collect(),
+        bodies,
+        allowed_contacts: Vec::<AllowedContact>::new(),
+        tool_change_routes: Default::default(),
+        program_end_route_mm: vec![],
+        options: Options {
+            tolerance_mm: 1e-5,
+            spatial_resolution_mm: 0.05,
+            max_axis_tests: 20_000_000,
+            max_findings: 16,
+            stock_contact: Default::default(),
+        },
+        kinematics: Some(j.machine.kinematics(Station::Radial)),
+        initial_rotary_rad: None,
+    };
+    j.crash_model = Some(CrashModel {
+        model: Box::new(model),
+        turret: Some(Turret {
+            axis: [0., 0., 1.],
+            point_mm: [0.; 3],
+            stations_rad: stations
+                .iter()
+                .map(|(id, _, angle)| ((*id).to_string(), *angle))
+                .collect(),
+        }),
+    });
+    j
+}
+/// A cut with the cross tool from outside down to radius `x` at `z`, 2 long.
+fn down_to(x: f64, z: f64, angle: f64) -> MillTurnJob {
+    let points = [[0., z, 23.], [0., z, x], [0., z + 2., x], [0., z + 2., 23.]];
+    supplied(
+        "cross",
+        &points,
+        Place::Radial {
+            angles_rad: vec![angle],
+            z_mm: None,
+        },
+    )
+}
+
+/// The turret case. A stub tool stands 12 degrees round from the one that
+/// cuts, pointing at the chuck. With the cutting tool's tip at radius X, the
+/// middle of the turret is at X + 100, and the stub's own axis passes the
+/// spindle's at (X + 100 - 100 cos 12, 100 sin 12) = (X + 2.185, 20.791). Its
+/// holder is 6 in radius and the bar 20, so they meet where
+/// (X + 2.185)^2 + 20.791^2 < 26^2: below X 13.43.
+#[test]
+fn another_tool_of_the_turret_that_would_hit_the_part_is_refused_by_name() {
+    let with_stub = |x: f64, side: f64| {
+        let mut j = down_to(x, -10., 0.);
+        j.cell_size_mm = 0.5;
+        j.live_tools
+            .push(live(end_mill("stub", 6., 4., 5.), 8, Station::Axial));
+        let mut stations = STATIONS.to_vec();
+        // From z 15 before the turret's middle back to 20 behind it.
+        stations.push(("stub", [100., 0., 15.], side * 12f64.to_radians()));
+        on_a_lathe(j, "cnmg", &stations, vec![])
+    };
+    for side in [1., -1.] {
+        plan(&with_stub(16., side), &never).unwrap();
+        let e = plan(&with_stub(12., side), &never).err().unwrap();
+        assert!(e.contains("tool stub") && e.contains("the part"), "{e}");
+    }
+    // The same job with the stub taken out of the turret runs, and its
+    // program read back does too.
+    let j = on_a_lathe(down_to(12., -10., 0.), "cnmg", &STATIONS, vec![]);
+    let run = plan(&j, &never).unwrap();
+    replay(&j, run.events.clone(), &never).unwrap();
+    // A program that was planned without the stub is refused on the lathe
+    // that has it: what is checked is the program and not its planner.
+    let e = replay(&with_stub(12., 1.), run.events, &never).err().unwrap();
+    assert!(e.contains("tool stub"), "{e}");
+    // Every tool on the turret has to be accounted for.
+    let mut unknown = with_stub(16., 1.);
+    unknown
+        .crash_model
+        .as_mut()
+        .unwrap()
+        .turret
+        .as_mut()
+        .unwrap()
+        .stations_rad
+        .remove("stub");
+    let e = plan(&unknown, &never).err().unwrap();
+    assert!(e.contains("no station for tool \"stub\""), "{e}");
+}
+
+/// A clamp on the chuck at the part's +Y turns with C: a tool that works at
+/// angle 0 or -90 passes it, and one at +90 runs into it, whichever way a
+/// positive C turns the work.
+#[test]
+fn what_turns_with_the_chuck_is_where_c_puts_it() {
+    for positive in [true, false] {
+        for (angle, hits) in [(0., false), (-FRAC_PI_2, false), (FRAC_PI_2, true)] {
+            let mut j = down_to(19., -24., angle);
+            j.turning.initial_position_mm = [40., 30.];
+            j.machine.c.positive_about_z = positive;
+            let clamp = body(
+                "clamp",
+                "fixture",
+                Mount::Rotary { joint: 0 },
+                block([-5., 21., -34.], [5., 36., -21.]),
+            );
+            let j = on_a_lathe(j, "cnmg", &STATIONS, vec![clamp]);
+            match plan(&j, &never) {
+                Ok(_) => assert!(!hits, "at {angle} the clamp is under the tool"),
+                Err(e) => {
+                    assert!(hits, "{e}");
+                    assert!(e.contains("clamp") && e.contains("tool cross"), "{e}");
+                }
+            }
+        }
+    }
+    // A machine model whose C turns the other way is another lathe.
+    let mut j = on_a_lathe(down_to(19., -10., 0.), "cnmg", &STATIONS, vec![]);
+    j.machine.c.positive_about_z = false;
+    let e = plan(&j, &never).err().unwrap();
+    assert!(e.contains("C axis is not the job's"), "{e}");
+}
+
+/// The start position is close in, where the turret cannot index: the long
+/// face tool, 50 before the turret's middle, would swing through the chuck.
+/// With a safe position declared the tool goes out there first, every change
+/// is made there, and it comes back at the end.
+#[test]
+fn tools_are_changed_at_the_declared_safe_position() {
+    let two_tools = |change: Option<[f64; 2]>, independent: bool| {
+        let mut j = down_to(19., -10., 0.);
+        let mut second = down_to(19.5, -20., PI).operations.remove(0);
+        if let MillTurnOperation::Mill { operation, .. } = &mut second
+            && let Operation::SuppliedToolpath(op) = &mut **operation
+        {
+            (op.id, op.tool) = ("second".into(), "keymill".into());
+        }
+        j.operations.push(second);
+        j.turning.initial_position_mm = [30., 5.];
+        j.tool_change_position_mm = change;
+        j.machine.independent_rapids = independent;
+        let mut j = on_a_lathe(j, "cross", &STATIONS, vec![]);
+        if independent {
+            j.crash_model.as_mut().unwrap().model.rapid_mode = RapidMode::AxisIndependent;
+        }
+        j
+    };
+    let e = plan(&two_tools(None, false), &never).err().unwrap();
+    assert!(
+        e.contains("tool face") && e.contains("chuck") && e.contains("tool_change_position_mm"),
+        "{e}"
+    );
+    for independent in [false, true] {
+        let j = two_tools(Some([40., 30.]), independent);
+        let run = plan(&j, &never).unwrap();
+        let ways: Vec<(Vec3, Vec3)> = run
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                MillTurnEvent::Travel { motion } => {
+                    assert_eq!((motion.kind, motion.feed_mm_min), (MoveKind::Rapid, None));
+                    Some((motion.curve.start(), motion.curve.end()))
+                }
+                _ => None,
+            })
+            .collect();
+        let (near, far) = ([30., 0., 5.], [40., 0., 30.]);
+        // Each axis on its own: out along X first, and in along X last.
+        let want = if independent {
+            let corner = [40., 0., 5.];
+            vec![(near, corner), (corner, far), (far, corner), (corner, near)]
+        } else {
+            vec![(near, far), (far, near)]
+        };
+        assert_eq!(ways, want);
+        let changes: Vec<(&str, Vec3)> = run
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                MillTurnEvent::Program {
+                    event:
+                        Event::ToolChange {
+                            tool,
+                            position_after_mm,
+                            ..
+                        },
+                } => Some((tool.as_str(), *position_after_mm)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes, [("cross", near), ("keymill", far)]);
+        replay(&j, run.events.clone(), &never).unwrap();
+        // The way out left out: the change would be made close in again.
+        let mut short = run.events;
+        short.retain(|e| !matches!(e, MillTurnEvent::Travel { .. }));
+        assert!(replay(&j, short, &never).is_err());
+    }
+}
+
+// The run as a stream.
+
+/// The stream's frames of a job, and its producer.
+fn streamed(j: &MillTurnJob) -> (StreamManifest, Vec<Vec<u8>>, StreamProducer) {
+    let manifest = j
+        .manifest(RunIdentity {
+            id: "mill-turn".into(),
+            revision: "1".into(),
+        })
+        .unwrap();
+    let mut producer = StreamProducer::new(manifest.clone()).unwrap();
+    let mut frames = vec![];
+    camlib::regeneration::run_mill_turn(&mut producer, &never, |frame| {
+        frames.push(frame.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    (manifest, frames, producer)
+}
+fn frame_kind(frame: &[u8]) -> u16 {
+    u16::from_le_bytes([frame[10], frame[11]])
+}
+
+/// Turned, milled, then turned again, streamed: every frame is taken by an
+/// ordinary receiver, which holds each move to the one before it; the stock
+/// it ends with is the plan's; and between two moves a turning cut is shown
+/// gone only as far as the insert has come.
+#[test]
+fn a_run_that_turns_mills_and_turns_again_is_streamed() {
+    let [facing, rough] = face_and_rough();
+    let mut j = job(vec![facing, rough, cross_hole(FRAC_PI_2), flat(PI), finish()]);
+    j.tool_change_position_mm = Some([45., 25.]);
+    let planned = plan(&j, &never).unwrap();
+    replay(&j, planned.events.clone(), &never).unwrap();
+    let (manifest, frames, producer) = streamed(&j);
+    let mut receiver = StreamReceiver::new(manifest.clone()).unwrap();
+    let raw = receiver.run_stock().dexel().unwrap().volume();
+    // The bar, 20 in radius and 62 long, before the first move.
+    let bar = PI * 400. * 62.;
+    assert!(raw.remaining_lower_mm3 <= bar && bar <= raw.remaining_upper_mm3);
+    let mut order = vec![];
+    let mut halfway = 0;
+    let mut first = None;
+    for frame in &frames {
+        match frame_kind(frame) {
+            7 => {
+                let c = decode_operation_control(&manifest, frame, DEFAULT_FRAME_LIMIT).unwrap();
+                if c["stage"] == "begin" {
+                    order.push(c["operation"].as_str().unwrap().to_string());
+                }
+                if c["stage"] == "end" {
+                    assert!(c["report"]["geometric_residual_status"].is_string());
+                }
+            }
+            11 => {
+                let chunk =
+                    decode_dexel_chunk_frame(&manifest, frame, DEFAULT_FRAME_LIMIT).unwrap();
+                let (a, b) = (chunk.motion.curve.start(), chunk.motion.curve.end());
+                assert_eq!(Some(&chunk.motion.operation), order.last());
+                first.get_or_insert(a);
+                let drilled = chunk.motion.kind == MoveKind::Plunge;
+                if chunk.motion.operation == "cross-hole" && drilled {
+                    // The hole at +90 degrees, its tip 12 past the axis.
+                    let want = [0., -12., -10.];
+                    assert!((0..3).all(|i| (b[i] - want[i]).abs() < 1e-9), "{b:?}");
+                    let axis = receiver_axis(&j, &chunk.motion);
+                    assert!((0..3).all(|i| (axis[i] - [0., 1., 0.][i]).abs() < 1e-9));
+                }
+                // A long pass toward the chuck, half made.
+                let long = chunk.motion.operation == "rough" && a[0] == b[0] && a[2] - b[2] > 10.;
+                if long && !chunk.changes.is_empty() {
+                    let before = receiver.run_stock().dexel().unwrap().clone();
+                    let half = receiver.preview_chunk(&chunk, 0.5, &never).unwrap();
+                    receiver.accept(frame, DEFAULT_FRAME_LIMIT).unwrap();
+                    let after = receiver.run_stock().dexel().unwrap();
+                    let at = |share: f64| a[2] + share * (b[2] - a[2]);
+                    let outside = |s: &DexelStock, z: f64| {
+                        ray(s, 0, [0.25, z]).possible.as_slice().last().unwrap()[1]
+                    };
+                    let (gone, left) = (at(0.25), at(0.8));
+                    assert!((outside(&half, gone) - outside(after, gone)).abs() < 0.03);
+                    assert!(outside(&half, gone) < outside(&before, gone) - 0.05);
+                    assert_eq!(outside(&half, left), outside(&before, left));
+                    assert!(outside(after, left) < outside(&half, left) - 0.05);
+                    halfway += 1;
+                    continue;
+                }
+                receiver.accept(frame, DEFAULT_FRAME_LIMIT).unwrap();
+            }
+            4 => receiver.accept_end(frame, DEFAULT_FRAME_LIMIT).unwrap(),
+            kind => panic!("a frame of kind {kind}"),
+        }
+    }
+    assert!(halfway > 0 && receiver.is_finished());
+    assert_eq!(order, ["facing", "rough", "cross-hole", "flat", "finish"]);
+    assert_eq!(first, Some([40., 0., 20.]));
+    assert_eq!(receiver.position(), [40., 0., 20.]);
+    // Taken move by move or a run of turning at a time, it is one stock.
+    let stock = receiver.run_stock().dexel().unwrap();
+    let (a, b) = (stock.volume(), planned.stock.as_ref().unwrap().volume());
+    for (a, b) in [
+        (a.remaining_lower_mm3, b.remaining_lower_mm3),
+        (a.remaining_upper_mm3, b.remaining_upper_mm3),
+    ] {
+        assert!((a - b).abs() < 1e-3 * b, "{a} is not {b}");
+    }
+    assert!(ray(stock, 1, [-10.25, 0.25]).possible.is_empty());
+    let r = ray(stock, 0, [0.25, -4.25]).possible.as_slice();
+    assert!((r[0][0] + 9.).abs() < 0.36 && (r[0][1] - 10.).abs() < 0.05, "{r:?}");
+    // A checkpoint holds it, for a seek or a saved run.
+    let saved = producer.checkpoint(DEFAULT_FRAME_LIMIT).unwrap();
+    let opened = StreamReceiver::from_checkpoint(manifest, &saved, DEFAULT_FRAME_LIMIT).unwrap();
+    same_rays(opened.run_stock().dexel().unwrap(), stock);
+}
+/// Where a shown move's tool points at its end, by the lathe turning the work.
+fn receiver_axis(j: &MillTurnJob, motion: &Motion) -> Vec3 {
+    let AxisLaw::Joints { to_rad, .. } = motion.axis else {
+        panic!("a radial tool's move states C: {motion:?}");
+    };
+    on_part([1., 0., 0.], to_rad[0], j.machine.c.positive_about_z)
+}
+
+/// Cancelled in the middle, a stream stops at once: what was committed stays,
+/// and nothing says it is whole.
+#[test]
+fn a_streamed_run_is_cancelled_at_once() {
+    let [facing, rough] = face_and_rough();
+    let j = job(vec![facing, rough, cross_hole(0.)]);
+    let manifest = j
+        .manifest(RunIdentity {
+            id: "mill-turn".into(),
+            revision: "1".into(),
+        })
+        .unwrap();
+    let mut producer = StreamProducer::new(manifest).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut moves = 0;
+    let e = camlib::regeneration::run_mill_turn(&mut producer, &cancel, |frame| {
+        moves += u64::from(frame_kind(frame) == 11);
+        assert_ne!(frame_kind(frame), 4, "the run is not whole");
+        if moves == 5 {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(e.contains("cancelled"), "{e}");
+    assert_eq!((moves, producer.completed()), (5, 5));
+}
+
+// Fine boring.
+
+/// A boring bar as the engine models it: the bore's diameter over 1 mm on a
+/// bar thinner than it.
+fn boring_bar(id: &str, diameter: f64, bar: f64) -> ToolAssembly {
+    let mut tool = end_mill(id, diameter, 1., 45.);
+    tool.cutter.flutes = 1;
+    tool.cutter.center_cutting = false;
+    tool.cutter.shank_diameter_mm = diameter;
+    tool.cutter.neck = Some(Neck {
+        diameter_mm: bar,
+        length_mm: 40.,
+    });
+    tool
+}
+/// `sizes`: the pilot's diameter, the depth, the clearance and the shift.
+fn fine_bore(
+    tool: &str,
+    centers: &[[f64; 2]],
+    sizes: [f64; 4],
+    edge: f64,
+    at: Place,
+) -> MillTurnOperation {
+    let [pilot, depth, clearance, shift] = sizes;
+    let operation = serde_json::from_value(serde_json::json!({
+        "kind": "reaming",
+        "id": "bore",
+        "tool": tool,
+        "centers_mm": centers,
+        "pilot_diameter_mm": pilot,
+        "depth_z_mm": depth,
+        "clearance_z_mm": clearance,
+        "feed_mm_min": 60.,
+        "retract_feed_mm_min": 60.,
+        "spindle_rpm": 1000.,
+        "tolerance_mm": 1e-4,
+        "work_offset": 1,
+        "tool_number": 8,
+        "length_register": 8,
+        "coolant": "flood",
+        "fine_bore": {"shift_mm": shift, "edge_angle_deg": edge},
+    }))
+    .unwrap();
+    MillTurnOperation::Mill {
+        operation: Box::new(operation),
+        at,
+    }
+}
+
+/// The 6 mm cross hole bored to 7: the bar's edge points along the spindle
+/// (+90 in the operation's plane is +Z), so it shifts 0.5 the other way, to
+/// z -10.5, comes out there and goes back over the hole.
+#[test]
+fn a_cross_hole_is_fine_bored_with_a_live_tool() {
+    let radial = Place::Radial {
+        angles_rad: vec![0.],
+        z_mm: None,
+    };
+    let with_edge = |edge: f64| {
+        let [facing, rough] = face_and_rough();
+        let sizes = [6., -11., 25., 0.5];
+        let bore = fine_bore("bar", &[[0., -10.]], sizes, edge, radial.clone());
+        let mut j = job(vec![facing, rough, finish(), cross_hole(0.), bore]);
+        j.live_tools
+            .push(live(boring_bar("bar", 7., 5.), 8, Station::Radial));
+        j
+    };
+    let j = with_edge(90.);
+    let run = plan(&j, &never).unwrap();
+    let shifts: Vec<&MillBlock> = blocks(&run.events)
+        .into_iter()
+        .filter(|b| b.kind == MoveKind::Shift)
+        .collect();
+    assert_eq!(shifts.len(), 3);
+    let places = [
+        [-11., 0., -10.],
+        [-11., 0., -10.5],
+        [25., 0., -10.5],
+        [25., 0., -10.],
+    ];
+    for (k, b) in shifts.iter().enumerate() {
+        for (p, want) in [(b.curve.start(), places[k]), (b.curve.end(), places[k + 1])] {
+            assert!((0..3).all(|i| (p[i] - want[i]).abs() < 1e-9), "{p:?} for {want:?}");
+        }
+    }
+    // Along the spindle beside its centre line the bore is open from 3.5 to
+    // 3.5 of its axis.
+    let r = ray(run.stock.as_ref().unwrap(), 2, [5.25, 0.25]);
+    let r = r.possible.as_slice();
+    let (below, above) = (r[0][1], r[1][0]);
+    assert!((below + 13.5).abs() < 0.36 && (above + 6.5).abs() < 0.36, "{r:?}");
+    replay(&j, run.events.clone(), &never).unwrap();
+    // The bar pulled out without its spindle stopped at the angle.
+    let mut turning = run.events;
+    turning.retain(|e| {
+        !matches!(
+            e,
+            MillTurnEvent::Program {
+                event: Event::SpindleOrient { .. }
+            }
+        )
+    });
+    let e = replay(&j, turning, &never).err().unwrap();
+    assert!(e.contains("stopped at its angle"), "{e}");
+    // Set with its edge round the part, the bar would have to leave the
+    // centre line.
+    let e = plan(&with_edge(0.), &never).err().unwrap();
+    assert!(e.contains("no Y axis"), "{e}");
+}
+
+/// Two bores on the face without a Y axis: C brings each under the tool at X
+/// 6, whose edge points along X there, so both shift to X 5.7.
+#[test]
+fn holes_of_the_face_are_fine_bored_by_c_and_x() {
+    let face = || Place::Face {
+        angles_rad: vec![0.],
+        path: FacePath::Joints,
+    };
+    let centers = [[6., 0.], [0., 6.]];
+    let mut pilots = cross_hole(0.);
+    if let MillTurnOperation::Mill { operation, at } = &mut pilots
+        && let Operation::Drilling(op) = &mut **operation
+    {
+        op.id = "pilots".into();
+        op.tool = "face".into();
+        op.centers_mm = centers.to_vec();
+        (op.depth_z_mm, op.clearance_z_mm) = (-6., 5.);
+        *at = face();
+    }
+    let bore = fine_bore("bar", &centers, [4., -5., 5., 0.3], 0., face());
+    let [facing, rough] = face_and_rough();
+    let mut j = job(vec![facing, rough, finish(), pilots, bore]);
+    j.live_tools
+        .push(live(boring_bar("bar", 5., 3.), 8, Station::Axial));
+    let run = plan(&j, &never).unwrap();
+    let shifts: Vec<&MillBlock> = blocks(&run.events)
+        .into_iter()
+        .filter(|b| b.kind == MoveKind::Shift)
+        .collect();
+    assert_eq!(shifts.len(), 6);
+    for (hole, moves) in shifts.chunks(3).enumerate() {
+        // A positive C turns the work about +Z, so the hole at 90 degrees
+        // comes to X at C -90.
+        let c = -FRAC_PI_2 * hole as f64;
+        for b in moves {
+            for v in b.c_rad {
+                let turns = (v - c) / TAU;
+                assert!((turns - turns.round()).abs() < 1e-9, "C {v} for hole {hole}");
+            }
+        }
+        let shifted = moves[0].curve.end();
+        assert!((shifted[0] - 5.7).abs() < 1e-9 && shifted[1] == 0., "{shifted:?}");
+        let on = on_part(moves[0].curve.start(), moves[0].c_rad[0], true);
+        for i in 0..2 {
+            assert!((on[i] - centers[hole][i]).abs() < 1e-9, "{on:?}");
+        }
+    }
+    replay(&j, run.events, &never).unwrap();
 }

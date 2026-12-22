@@ -106,6 +106,25 @@ pub struct TurnChange {
 }
 
 impl TurnStockSpec {
+    /// The box of tri-dexel rays that [`TurnStock::to_dexel`] puts round it.
+    pub fn dexel_spec(
+        &self,
+        cell_size_mm: f64,
+        max_rays: usize,
+        max_intervals: usize,
+    ) -> DexelStockSpec {
+        let r = self.outer_radius_mm;
+        DexelStockSpec {
+            version: 1,
+            units: "mm".into(),
+            model: DexelModel::TriDexel,
+            min_mm: [-r, -r, self.z_min_mm],
+            max_mm: [r, r, self.z_max_mm],
+            cell_size_mm,
+            max_rays,
+            max_intervals,
+        }
+    }
     pub fn validate(&self) -> Result<usize, String> {
         let finite = [
             self.z_min_mm,
@@ -1339,17 +1358,7 @@ impl TurnStock {
         max_intervals: usize,
         cancel: &impl CancelSignal,
     ) -> Result<DexelStock, String> {
-        let r = self.spec.outer_radius_mm;
-        let spec = DexelStockSpec {
-            version: 1,
-            units: "mm".into(),
-            model: DexelModel::TriDexel,
-            min_mm: [-r, -r, self.spec.z_min_mm],
-            max_mm: [r, r, self.spec.z_max_mm],
-            cell_size_mm,
-            max_rays,
-            max_intervals,
-        };
+        let spec = self.spec.dexel_spec(cell_size_mm, max_rays, max_intervals);
         let block = DexelStock::new(spec.clone())?;
         let body = Revolved::new(self);
         let mut rays: [Vec<Ray>; 3] = Default::default();
@@ -1378,14 +1387,47 @@ impl TurnStock {
         stock: &DexelStock,
         cancel: &impl CancelSignal,
     ) -> Result<Vec<RayChange>, String> {
+        self.turned_rays_in(stock, None, cancel)
+    }
+    /// [`TurnStock::turned_rays`] where one move changed the body only: over
+    /// `reach`, a length [z0, z1] and the radii [r0, r1] there. None: all of
+    /// it.
+    pub(crate) fn turned_rays_in(
+        &self,
+        stock: &DexelStock,
+        reach: Option<[[f64; 2]; 2]>,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<RayChange>, String> {
         let body = Revolved::new(self);
+        let grid = stock.grid();
+        // The distances from the axis of a cell of the grid, and its heights.
+        let span = |w: usize, i: usize| [stock.cell_bound(w, i), stock.cell_bound(w, i + 1)];
+        let apart = |a: [f64; 2], b: [f64; 2]| a[1] < b[0] - JOIN || a[0] > b[1] + JOIN;
+        let untouched = |axis: usize, index: usize| {
+            let Some([z, r]) = reach else { return false };
+            let [u, v] = DexelGrid::cross(axis);
+            let (cu, cv) = (span(u, index % grid.cells[u]), span(v, index / grid.cells[u]));
+            match axis {
+                // Across the axis: past the reach along it, or beside the
+                // widest radius of it.
+                0 => apart(cv, z) || distances(cu[0], cu[1])[0] > r[1] + JOIN,
+                1 => apart(cu, z) || distances(cv[0], cv[1])[0] > r[1] + JOIN,
+                _ => {
+                    let (x, y) = (distances(cu[0], cu[1]), distances(cv[0], cv[1]));
+                    apart(
+                        [metallic::hypot(x[0], y[0]), metallic::hypot(x[1], y[1])],
+                        r,
+                    )
+                }
+            }
+        };
         let mut changes = vec![];
         for axis in 0..3 {
             for (index, before) in stock.rays(axis).iter().enumerate() {
                 if index % 1024 == 0 && cancel.is_cancelled() {
                     return Err("turning cut on tri-dexel stock cancelled".into());
                 }
-                if before.possible.is_empty() {
+                if before.possible.is_empty() || untouched(axis, index) {
                     continue;
                 }
                 let [may, must] = body.ray(stock, axis, index);
