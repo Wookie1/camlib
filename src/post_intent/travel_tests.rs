@@ -47,7 +47,7 @@ fn planned(frame: &WorkFrame, curve: &Curve) -> bool {
         .verify_motion(
             &header.tools[0].clone().prepare().unwrap(),
             &motion(curve.clone()),
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
     assert!(report.coverage.machine_tip_travel_examined);
@@ -97,7 +97,7 @@ fn posted(frame: &WorkFrame, source: &Curve, decoded: &Curve) -> Result<(), Stri
             &expected,
             &actual.into_iter().map(|e| vec![e]).collect::<Vec<_>>(),
             &vec![vec!["BLOCK".into()]; expected.len()],
-            &|| false,
+            &crate::stock::NEVER,
         )
         .map(|_| ())
 }
@@ -221,12 +221,12 @@ fn machine_model(
         initial_rotary_rad: None,
     };
     let definition = serde_json::json!({"machine":{"frame":WorkFrame::identity(),"work_to_machine":frame,"work_offset":1,"tools":[{"tool":"t1","length_register":1}]}});
-    let mut session = Session::new(model, manifest, &definition, &|| false).unwrap();
+    let mut session = Session::new(model, manifest, &definition, &crate::stock::NEVER).unwrap();
     let mut events = 0;
     if curve.start() != home {
         let approach = motion(line(home, curve.start()));
         session
-            .event(Event::Motion { motion: approach }, 0, &|| false)
+            .event(Event::Motion { motion: approach }, 0, &crate::stock::NEVER)
             .unwrap();
         events += 1;
     }
@@ -234,10 +234,10 @@ fn machine_model(
     let mut checked = motion(curve.clone());
     checked.id = 2;
     session
-        .event(Event::Motion { motion: checked }, 1, &|| false)
+        .event(Event::Motion { motion: checked }, 1, &crate::stock::NEVER)
         .unwrap();
     session
-        .finish(events + 1, &|| false)
+        .finish(events + 1, &crate::stock::NEVER)
         .unwrap()
         .findings
         .iter()
@@ -604,9 +604,13 @@ fn bounded_lathe_regroup_checks_whole_region_against_tip_travel() {
         }
         if lower {
             for e in events {
-                checker.start(e.clone(), &|| false)?;
-                checker
-                    .check_lowered(&[[0., 1.]], &[vec![e]], &[vec!["BLOCK".into()]], &|| false)?;
+                checker.start(e.clone(), &crate::stock::NEVER)?;
+                checker.check_lowered(
+                    &[[0., 1.]],
+                    &[vec![e]],
+                    &[vec!["BLOCK".into()]],
+                    &crate::stock::NEVER,
+                )?;
             }
             Ok(())
         } else {
@@ -615,7 +619,7 @@ fn bounded_lathe_regroup_checks_whole_region_against_tip_travel() {
                     &events,
                     &events.iter().cloned().map(|e| vec![e]).collect::<Vec<_>>(),
                     &vec![vec!["BLOCK".into()]; events.len()],
-                    &|| false,
+                    &crate::stock::NEVER,
                 )
                 .map(|_| ())
         }
@@ -788,12 +792,17 @@ fn rust_engine_enforces_lathe_regroup_tip_travel() {
     let post_with = |travel: Option<[Vec3; 2]>| -> Result<Vec<String>, String> {
         let mut m = base_machine.clone();
         m.tip_travel_mm = travel;
-        let (mut engine, first) =
-            crate::gcode::Engine::begin(&header, m, None, "lathe-travel".into(), &|| false)?;
+        let (mut engine, first) = crate::gcode::Engine::begin(
+            &header,
+            m,
+            None,
+            "lathe-travel".into(),
+            &crate::stock::NEVER,
+        )?;
         let mut lines: Vec<String> = first.chunk.lines.into_iter().map(|l| l.text).collect();
-        let out = engine.consume(&program.events, &|| false)?;
+        let out = engine.consume(&program.events, &crate::stock::NEVER)?;
         lines.extend(out.chunk.lines.into_iter().map(|l| l.text));
-        let end = engine.finish(&|| false)?;
+        let end = engine.finish(&crate::stock::NEVER)?;
         lines.extend(end.chunk.lines.into_iter().map(|l| l.text));
         Ok(lines)
     };

@@ -964,7 +964,7 @@ mod index_update_tests {
             upper_mm: 10.,
         };
         let mut cells = vec![top; nx * ny];
-        let mut index = HeightIndex::new(&spec, &cells, true, &|| false).unwrap();
+        let mut index = HeightIndex::new(&spec, &cells, true, &crate::stock::NEVER).unwrap();
         for positions in [
             vec![0],
             (0..16).map(|i| (nx * 17) + 32 + i).collect(),
@@ -991,7 +991,7 @@ mod index_update_tests {
                     }
                 }
                 index.update(&cells, nx, &changes);
-                let rebuilt = HeightIndex::new(&spec, &cells, false, &|| false).unwrap();
+                let rebuilt = HeightIndex::new(&spec, &cells, false, &crate::stock::NEVER).unwrap();
                 for (a, b) in index.nodes.iter().zip(&rebuilt.nodes) {
                     assert_eq!((a.lower, a.upper), (b.lower, b.upper));
                 }

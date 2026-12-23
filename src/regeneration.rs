@@ -1563,7 +1563,13 @@ mod clearance_key_tests {
                 axis: Default::default(),
             };
             let delta = stock
-                .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)
+                .preview_sweep(
+                    &prepared,
+                    &motion,
+                    1.,
+                    SweepOptions::default(),
+                    &crate::stock::NEVER,
+                )
                 .unwrap();
             stock.apply_delta(&delta).unwrap();
             stock

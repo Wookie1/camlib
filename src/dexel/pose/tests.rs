@@ -467,11 +467,19 @@ fn the_general_kernel_agrees_with_the_signed_axes() {
                 let local = motion(curve);
                 let pose = PoseMove::of(&local, &frame, 1e-5, None).unwrap();
                 let exact = base
-                    .preview_sweep_pose(&tool, &local, &pose, 1., options, &|| false)
+                    .preview_sweep_pose(&tool, &local, &pose, 1., options, &crate::stock::NEVER)
                     .unwrap();
                 let setup = (local.clone(), frame.clone());
                 let general = base
-                    .sweep_pose(&tool, &local, Some(&setup), &pose, 1., options, &|| false)
+                    .sweep_pose(
+                        &tool,
+                        &local,
+                        Some(&setup),
+                        &pose,
+                        1.,
+                        options,
+                        &crate::stock::NEVER,
+                    )
                     .unwrap();
                 let mut cut = [base.clone(), base.clone()];
                 cut[0].apply_delta(&exact).unwrap();

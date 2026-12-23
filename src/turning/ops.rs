@@ -10293,7 +10293,7 @@ mod tests {
         });
         *chip_break_lift_mm = Some(0.5);
         *through_tool_flood = true;
-        let result = super::plan(&scheduled, &|| false).unwrap();
+        let result = super::plan(&scheduled, &crate::stock::NEVER).unwrap();
         let plunges: Vec<_> = result
             .events
             .iter()
@@ -13565,7 +13565,7 @@ test_tool("groove_in".into(), Insert::Groove { width_mm: 3.,
                     })
                     .to_vec();
             }
-            let session = TurnSession::new(&j, &|| false).unwrap();
+            let session = TurnSession::new(&j, &crate::stock::NEVER).unwrap();
             let mut reach = finish_reach(
                 j.part.reach(0.8).unwrap().path,
                 0.8,

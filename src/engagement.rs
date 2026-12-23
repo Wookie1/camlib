@@ -509,7 +509,7 @@ enum Metric {
 
 impl EngagementScene {
     pub fn new(stock: StockSpec, supports: Vec<ClearedSweep>) -> Result<Self, String> {
-        Self::new_with_cancel(stock, supports, &|| false)
+        Self::new_with_cancel(stock, supports, &crate::stock::NEVER)
     }
     pub fn new_with_cancel(
         stock: StockSpec,
@@ -2541,14 +2541,18 @@ mod leading_tests {
                 let expected = (1. - w / r).acos().to_degrees();
                 let leading = least(|max| {
                     scene
-                        .check_leading(&pass, r, max, options, &|| false)
+                        .check_leading(&pass, r, max, options, &crate::stock::NEVER)
                         .unwrap()
                 });
                 assert!(
                     (leading - expected).abs() < 0.1,
                     "r {r} w {w}: leading {leading} against {expected}"
                 );
-                let total = least(|max| scene.check(&pass, r, max, options, &|| false).unwrap());
+                let total = least(|max| {
+                    scene
+                        .check(&pass, r, max, options, &crate::stock::NEVER)
+                        .unwrap()
+                });
                 assert!(
                     (total - 2. * expected).abs() < 0.1,
                     "r {r} w {w}: total {total} against {}",
@@ -2567,7 +2571,7 @@ mod leading_tests {
         let slot = line([50., 50.], [150., 50.]);
         let bound = least(|max| {
             scene
-                .check_leading(&slot, 5., max, options, &|| false)
+                .check_leading(&slot, 5., max, options, &crate::stock::NEVER)
                 .unwrap()
         });
         assert!((bound - 180.).abs() < 0.1, "{bound}");
@@ -2575,7 +2579,7 @@ mod leading_tests {
         let air = line([50., -6.], [150., -6.]);
         assert_eq!(
             scene
-                .check_leading(&air, 5., 0., options, &|| false)
+                .check_leading(&air, 5., 0., options, &crate::stock::NEVER)
                 .unwrap()
                 .status,
             EngagementStatus::Bounded
@@ -2626,7 +2630,7 @@ mod leading_tests {
                 );
                 assert!(crate::verification::path_error(&pass, options.tolerance_mm) > 0.);
                 let report = scene
-                    .check_leading(&pass, 2., 180., options, &|| false)
+                    .check_leading(&pass, 2., 180., options, &crate::stock::NEVER)
                     .unwrap();
                 assert_eq!(
                     report.status,
@@ -2642,11 +2646,11 @@ mod leading_tests {
         let virgin = EngagementScene::new(stock(), vec![]).unwrap();
         let boundary = line([50., 50.], [150., 50.]);
         let below = virgin
-            .check_leading(&boundary, 5., 179.999, options, &|| false)
+            .check_leading(&boundary, 5., 179.999, options, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(below.status, EngagementStatus::Unresolved, "{below:?}");
         let exact = virgin
-            .check_leading(&boundary, 5., 180., options, &|| false)
+            .check_leading(&boundary, 5., 180., options, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(exact.status, EngagementStatus::Bounded, "{exact:?}");
         assert_eq!(exact.upper_angle_deg, 180.);
@@ -2665,9 +2669,13 @@ mod leading_tests {
         };
         let scene = EngagementScene::new(stock(), vec![]).unwrap();
         let pass = line([50., 50.], [150., 50.]);
-        let total = scene.check(&pass, 5., 180., options, &|| false).unwrap();
+        let total = scene
+            .check(&pass, 5., 180., options, &crate::stock::NEVER)
+            .unwrap();
         assert_eq!(total.status, EngagementStatus::Unresolved, "{total:?}");
-        let total_bound = scene.check(&pass, 5., 360., options, &|| false).unwrap();
+        let total_bound = scene
+            .check(&pass, 5., 360., options, &crate::stock::NEVER)
+            .unwrap();
         assert_eq!(
             total_bound.status,
             EngagementStatus::Bounded,
@@ -2683,7 +2691,7 @@ mod leading_tests {
             sweep_rad: PI / 2.,
         });
         let curved = scene
-            .check_leading(&arc, 5., 180., options, &|| false)
+            .check_leading(&arc, 5., 180., options, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(curved.status, EngagementStatus::Unresolved, "{curved:?}");
     }
@@ -2721,7 +2729,7 @@ mod leading_tests {
             .unwrap();
             let leading = least(|max| {
                 scene
-                    .check_leading(&whole, r, max, options, &|| false)
+                    .check_leading(&whole, r, max, options, &crate::stock::NEVER)
                     .unwrap()
             });
             let pieces = 400;
@@ -2755,7 +2763,9 @@ mod leading_tests {
                 // The first pieces have no trail of their own yet.
                 if i > 20 {
                     worst = worst.max(least(|max| {
-                        stepped.check(&piece, r, max, options, &|| false).unwrap()
+                        stepped
+                            .check(&piece, r, max, options, &crate::stock::NEVER)
+                            .unwrap()
                     }));
                 }
                 stepped
@@ -2776,7 +2786,7 @@ mod leading_tests {
         let pass = line([20., 53.], [180., 53.]);
         let before = least(|max| {
             scene
-                .check_leading(&pass, 5., max, options, &|| false)
+                .check_leading(&pass, 5., max, options, &crate::stock::NEVER)
                 .unwrap()
         });
         for n in [1, 2, 5, 9] {
@@ -2791,14 +2801,14 @@ mod leading_tests {
             }
             let with = least(|max| {
                 scene
-                    .check_leading(&pass, 5., max, options, &|| false)
+                    .check_leading(&pass, 5., max, options, &crate::stock::NEVER)
                     .unwrap()
             });
             assert!(with < before - 60., "{with} {before}");
             scene.restore(mark);
             let after = least(|max| {
                 scene
-                    .check_leading(&pass, 5., max, options, &|| false)
+                    .check_leading(&pass, 5., max, options, &crate::stock::NEVER)
                     .unwrap()
             });
             assert_eq!(after, before);
@@ -2815,7 +2825,15 @@ mod full_column_tests {
         let joined = scene(&[([-1., 0.], 0.5, 5.), ([1., 0.], 0.5, 5.)], 1.);
         assert!(
             joined
-                .clear_line([-1., 0.], [1., 0.], 0.7, 5., 1e-5, &mut 100000, &|| false)
+                .clear_line(
+                    [-1., 0.],
+                    [1., 0.],
+                    0.7,
+                    5.,
+                    1e-5,
+                    &mut 100000,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
@@ -2829,13 +2847,21 @@ mod full_column_tests {
         for p in [[-2., 0.], [2., 0.]] {
             assert!(
                 separated
-                    .clear_disk(p, 0.7, 5., 1e-5, &mut 100000, &|| false)
+                    .clear_disk(p, 0.7, 5., 1e-5, &mut 100000, &crate::stock::NEVER)
                     .unwrap()
             );
         }
         assert!(
             !separated
-                .clear_line([-2., 0.], [2., 0.], 0.7, 5., 1e-5, &mut 100000, &|| false)
+                .clear_line(
+                    [-2., 0.],
+                    [2., 0.],
+                    0.7,
+                    5.,
+                    1e-5,
+                    &mut 100000,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         // The ends lie in a genuinely cleared annulus, but the connecting
@@ -2843,12 +2869,28 @@ mod full_column_tests {
         let annulus = scene(&[([0., 0.], 3., 5.)], 1.);
         assert!(
             !annulus
-                .clear_line([-3., 0.], [3., 0.], 0.5, 5., 1e-5, &mut 100000, &|| false)
+                .clear_line(
+                    [-3., 0.],
+                    [3., 0.],
+                    0.5,
+                    5.,
+                    1e-5,
+                    &mut 100000,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
             joined
-                .clear_line([-1., 0.], [1., 0.], 0.7, 5., 1e-5, &mut 0, &|| false)
+                .clear_line(
+                    [-1., 0.],
+                    [1., 0.],
+                    0.7,
+                    5.,
+                    1e-5,
+                    &mut 0,
+                    &crate::stock::NEVER
+                )
                 .is_err()
         );
         assert!(
@@ -2907,17 +2949,17 @@ mod full_column_tests {
         let history = scene(&disks, 0.03);
         assert!(
             history
-                .disk_may_be_clear([0., 0.], 1., 5., &mut 10000, &|| false)
+                .disk_may_be_clear([0., 0.], 1., 5., &mut 10000, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             !history
-                .clear_disk([0., 0.], 1., 5., 1e-5, &mut 100000, &|| false)
+                .clear_disk([0., 0.], 1., 5., 1e-5, &mut 100000, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             history
-                .disk_may_be_clear([0., 0.], 1., 5., &mut 0, &|| false)
+                .disk_may_be_clear([0., 0.], 1., 5., &mut 0, &crate::stock::NEVER)
                 .is_err()
         );
         assert!(
@@ -3057,7 +3099,7 @@ mod full_column_tests {
                                 angle,
                                 options,
                                 metric,
-                                &|| false,
+                                &crate::stock::NEVER,
                             )
                             .map_err(|e| e.to_string()),
                         scene
@@ -3067,7 +3109,7 @@ mod full_column_tests {
                                 angle,
                                 options,
                                 metric,
-                                &|| false,
+                                &crate::stock::NEVER,
                             )
                             .map_err(|e| e.to_string()),
                     );
@@ -3138,9 +3180,11 @@ mod full_column_tests {
                         max_nodes: 1,
                         ..Default::default()
                     };
-                    let total = scene.check(&query, 1., 90., options, &|| false).unwrap();
+                    let total = scene
+                        .check(&query, 1., 90., options, &crate::stock::NEVER)
+                        .unwrap();
                     let side = scene
-                        .check_material_side(&query, 1., right, options, &|| false)
+                        .check_material_side(&query, 1., right, options, &crate::stock::NEVER)
                         .unwrap();
                     for bound in [&total, &side] {
                         assert_eq!(bound.status, EngagementStatus::Bounded, "{bound:?}");
@@ -3170,10 +3214,10 @@ mod full_column_tests {
                         ..Default::default()
                     };
                     for refused in [
-                        scene.check(&query, 1., 60., full, &|| false),
-                        scene.check(&query, 1., 90., none, &|| false),
-                        scene.check_material_side(&query, 1., !right, full, &|| false),
-                        scene.check_material_side(&lower, 1., right, full, &|| false),
+                        scene.check(&query, 1., 60., full, &crate::stock::NEVER),
+                        scene.check(&query, 1., 90., none, &crate::stock::NEVER),
+                        scene.check_material_side(&query, 1., !right, full, &crate::stock::NEVER),
+                        scene.check_material_side(&lower, 1., right, full, &crate::stock::NEVER),
                     ] {
                         assert_eq!(refused.unwrap().status, EngagementStatus::Unresolved);
                     }
@@ -3205,7 +3249,7 @@ mod full_column_tests {
                             1.,
                             true,
                             EngagementOptions::default(),
-                            &|| false,
+                            &crate::stock::NEVER,
                         )
                         .unwrap()
                         .status,
@@ -3278,12 +3322,14 @@ mod full_column_tests {
                             ..Default::default()
                         };
                         let side = filled
-                            .check_material_side(&query, 1., right, options, &|| false)
+                            .check_material_side(&query, 1., right, options, &crate::stock::NEVER)
                             .unwrap();
                         assert_eq!(side.status, EngagementStatus::Bounded, "{query:?}");
                         assert_eq!(side.upper_angle_deg, 0.);
                         assert_eq!(side.support_tests + side.index_visits, 2);
-                        let total = filled.check(&query, 1., 100., options, &|| false).unwrap();
+                        let total = filled
+                            .check(&query, 1., 100., options, &crate::stock::NEVER)
+                            .unwrap();
                         assert_eq!(total.status, EngagementStatus::Bounded);
                         assert!(total.upper_angle_deg > 1., "whole cutter is NOT clear");
                         assert_eq!(
@@ -3293,7 +3339,7 @@ mod full_column_tests {
                                     1.,
                                     !right,
                                     EngagementOptions::default(),
-                                    &|| false
+                                    &crate::stock::NEVER
                                 )
                                 .unwrap()
                                 .status,
@@ -3310,7 +3356,7 @@ mod full_column_tests {
                                         max_work: 0,
                                         ..options
                                     },
-                                    &|| false
+                                    &crate::stock::NEVER
                                 )
                                 .unwrap()
                                 .status,
@@ -3361,7 +3407,13 @@ mod full_column_tests {
         };
         assert_eq!(
             annular
-                .check_material_side(&query, 1., true, EngagementOptions::default(), &|| false)
+                .check_material_side(
+                    &query,
+                    1.,
+                    true,
+                    EngagementOptions::default(),
+                    &crate::stock::NEVER
+                )
                 .unwrap()
                 .status,
             EngagementStatus::Unresolved,
@@ -3406,13 +3458,21 @@ mod full_column_tests {
                 ..Default::default()
             };
             let side = history
-                .check_material_side(&query, 1., right, root_only, &|| false)
+                .check_material_side(&query, 1., right, root_only, &crate::stock::NEVER)
                 .unwrap();
             assert_eq!(side.status, EngagementStatus::Bounded, "{side:?}");
-            let incomplete = history.check(&query, 1., 1., root_only, &|| false).unwrap();
+            let incomplete = history
+                .check(&query, 1., 1., root_only, &crate::stock::NEVER)
+                .unwrap();
             assert_eq!(incomplete.status, EngagementStatus::Unresolved);
             let complete = history
-                .check(&query, 1., 1., EngagementOptions::default(), &|| false)
+                .check(
+                    &query,
+                    1.,
+                    1.,
+                    EngagementOptions::default(),
+                    &crate::stock::NEVER,
+                )
                 .unwrap();
             assert_eq!(complete.status, EngagementStatus::Bounded);
             assert!(complete.maximum_depth > 0 && complete.nodes > 4);
@@ -3445,38 +3505,53 @@ mod full_column_tests {
         let mut work = 2_000_000;
         assert!(
             filled
-                .clear_box([[-1., -1.], [1., 1.]], 5., &mut work, &|| false)
+                .clear_box([[-1., -1.], [1., 1.]], 5., &mut work, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             filled
-                .clear_disk([0., 0.], 1.49, 5., 1e-5, &mut work, &|| false)
+                .clear_disk([0., 0.], 1.49, 5., 1e-5, &mut work, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             !filled
-                .clear_disk([0., 0.], 1.5, 5., 1e-5, &mut work, &|| false)
+                .clear_disk([0., 0.], 1.5, 5., 1e-5, &mut work, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             !filled
-                .clear_box([[-0.1, -0.1], [0.1, 0.1]], 4., &mut work, &|| false)
+                .clear_box(
+                    [[-0.1, -0.1], [0.1, 0.1]],
+                    4.,
+                    &mut work,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         let annulus = scene(&[([0., 0.], 2., 5.)], 0.5);
         assert!(
             !annulus
-                .clear_box([[-0.1, -0.1], [0.1, 0.1]], 5., &mut work, &|| false)
+                .clear_box(
+                    [[-0.1, -0.1], [0.1, 0.1]],
+                    5.,
+                    &mut work,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
             !annulus
-                .clear_disk([0., 0.], 0.1, 5., 1e-5, &mut work, &|| false)
+                .clear_disk([0., 0.], 0.1, 5., 1e-5, &mut work, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             annulus
-                .clear_box([[1.9, -0.1], [2.1, 0.1]], 5., &mut work, &|| false)
+                .clear_box(
+                    [[1.9, -0.1], [2.1, 0.1]],
+                    5.,
+                    &mut work,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
     }
@@ -3486,17 +3561,17 @@ mod full_column_tests {
         let mut work = 2_000_000;
         assert!(
             !union
-                .clear_ball_witness([0., 0.], 0.8, 5., &mut work, &|| false)
+                .clear_ball_witness([0., 0.], 0.8, 5., &mut work, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             union
-                .clear_disk([0., 0.], 0.8, 5., 1e-5, &mut work, &|| false)
+                .clear_disk([0., 0.], 0.8, 5., 1e-5, &mut work, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             union
-                .clear_disk([0., 0.], 0.8, 5., 1e-5, &mut 0, &|| false)
+                .clear_disk([0., 0.], 0.8, 5., 1e-5, &mut 0, &crate::stock::NEVER)
                 .is_err()
         );
         assert!(
@@ -3510,7 +3585,11 @@ mod full_column_tests {
         let mut history = scene(&vec![([0., 0.], 0.5, 9.); 4096], 1.);
         let bounds = [[-0.1, -0.1], [0.1, 0.1]];
         let mut work = 4;
-        assert!(!history.clear_box(bounds, 8., &mut work, &|| false).unwrap());
+        assert!(
+            !history
+                .clear_box(bounds, 8., &mut work, &crate::stock::NEVER)
+                .unwrap()
+        );
         assert_eq!(
             work, 3,
             "one entire high-floor subtree should cost one visit"
@@ -3518,7 +3597,7 @@ mod full_column_tests {
         let mut work = 4;
         assert_eq!(
             history
-                .point_near_cleared_sweep([0., 0.], 8., 0., &mut work, &|| false)
+                .point_near_cleared_sweep([0., 0.], 8., 0., &mut work, &crate::stock::NEVER)
                 .unwrap(),
             Some(false)
         );
@@ -3540,7 +3619,9 @@ mod full_column_tests {
             max_nodes: 1,
             ..Default::default()
         };
-        let unknown = history.check(&query, 0.5, 90., options, &|| false).unwrap();
+        let unknown = history
+            .check(&query, 0.5, 90., options, &crate::stock::NEVER)
+            .unwrap();
         assert_eq!(unknown.status, EngagementStatus::Unresolved);
         assert_eq!(unknown.support_tests, 0);
         assert_eq!(unknown.index_visits, 1);
@@ -3550,10 +3631,14 @@ mod full_column_tests {
         for support in lower.supports {
             history.append(support).unwrap();
         }
-        assert!(history.clear_box(bounds, 8., &mut 16, &|| false).unwrap());
+        assert!(
+            history
+                .clear_box(bounds, 8., &mut 16, &crate::stock::NEVER)
+                .unwrap()
+        );
         assert_eq!(
             history
-                .point_near_cleared_sweep([0., 0.], 8., 0., &mut 16, &|| false)
+                .point_near_cleared_sweep([0., 0.], 8., 0., &mut 16, &crate::stock::NEVER)
                 .unwrap(),
             Some(true)
         );
@@ -3566,7 +3651,7 @@ mod full_column_tests {
                     max_work: 32,
                     ..Default::default()
                 },
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         assert_eq!(clear.status, EngagementStatus::Bounded);
@@ -3582,19 +3667,23 @@ mod full_column_tests {
                         max_work: 32,
                         ..Default::default()
                     },
-                    &|| false
+                    &crate::stock::NEVER
                 )
                 .unwrap()
                 .status,
             EngagementStatus::Bounded
         );
-        assert!(!history.clear_box(bounds, 7., &mut 16, &|| false).unwrap());
+        assert!(
+            !history
+                .clear_box(bounds, 7., &mut 16, &crate::stock::NEVER)
+                .unwrap()
+        );
     }
     #[test]
     fn clipped_disk_capsule_proof_covers_stock_edge_without_filling_arc_holes() {
         let mut edge = scene(&[], 1.);
         assert!(
-            edge.clear_disk([-25., 0.], 0.1, 5., 1e-5, &mut 0, &|| false)
+            edge.clear_disk([-25., 0.], 0.1, 5., 1e-5, &mut 0, &crate::stock::NEVER)
                 .is_err()
         );
         assert!(
@@ -3602,7 +3691,7 @@ mod full_column_tests {
                 .is_err()
         );
         assert!(
-            edge.clear_disk([-25., 0.], 0.1, 5., 1e-5, &mut 1, &|| false)
+            edge.clear_disk([-25., 0.], 0.1, 5., 1e-5, &mut 1, &crate::stock::NEVER)
                 .unwrap()
         );
         let line = Motion {
@@ -3621,13 +3710,20 @@ mod full_column_tests {
             .unwrap();
         assert!(
             !edge
-                .clear_ball_witness([-20.81, 5.], 1.00064, 5., &mut 100, &|| false)
+                .clear_ball_witness([-20.81, 5.], 1.00064, 5., &mut 100, &crate::stock::NEVER)
                 .unwrap()
         );
         let mut work = 64;
         assert!(
-            edge.clear_disk([-20.81, 5.], 1.00064, 5., 1e-5, &mut work, &|| false)
-                .unwrap()
+            edge.clear_disk(
+                [-20.81, 5.],
+                1.00064,
+                5.,
+                1e-5,
+                &mut work,
+                &crate::stock::NEVER
+            )
+            .unwrap()
         );
         assert!(
             work > 50,
@@ -3635,22 +3731,50 @@ mod full_column_tests {
         );
         assert!(
             !edge
-                .clear_disk([-20.79, 5.], 1.00064, 5., 1e-5, &mut 200000, &|| false)
+                .clear_disk(
+                    [-20.79, 5.],
+                    1.00064,
+                    5.,
+                    1e-5,
+                    &mut 200000,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
             !edge
-                .clear_disk([-20.81, 10.9], 1.00064, 5., 1e-5, &mut 200000, &|| false)
+                .clear_disk(
+                    [-20.81, 10.9],
+                    1.00064,
+                    5.,
+                    1e-5,
+                    &mut 200000,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
             !edge
-                .clear_disk([-20.81, 5.], 1.00064, 4., 1e-5, &mut 200000, &|| false)
+                .clear_disk(
+                    [-20.81, 5.],
+                    1.00064,
+                    4.,
+                    1e-5,
+                    &mut 200000,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
-            edge.clear_disk([-20.81, 5.], 1.00064, 5., 1e-5, &mut 0, &|| false)
-                .is_err()
+            edge.clear_disk(
+                [-20.81, 5.],
+                1.00064,
+                5.,
+                1e-5,
+                &mut 0,
+                &crate::stock::NEVER
+            )
+            .is_err()
         );
         assert!(
             edge.clear_disk([-20.81, 5.], 1.00064, 5., 1e-5, &mut 200000, &|| true)
@@ -3659,7 +3783,7 @@ mod full_column_tests {
         let annulus = scene(&[([0., 0.], 2., 5.)], 0.5);
         assert!(
             !annulus
-                .clear_disk([0., 0.], 0.1, 5., 1e-5, &mut 200000, &|| false)
+                .clear_disk([0., 0.], 0.1, 5., 1e-5, &mut 200000, &crate::stock::NEVER)
                 .unwrap()
         );
         // Dense independent corroboration of the max enclosure, including
@@ -3733,7 +3857,7 @@ mod full_column_tests {
         let mut work = 1;
         assert!(
             !repeated
-                .clear_ball_witness([0., 0.], 2., 5., &mut work, &|| false)
+                .clear_ball_witness([0., 0.], 2., 5., &mut work, &crate::stock::NEVER)
                 .unwrap()
         );
         assert_eq!(
@@ -3742,12 +3866,12 @@ mod full_column_tests {
         );
         assert!(
             repeated
-                .clear_ball_witness([0., 0.], 1.49, 5., &mut 16, &|| false)
+                .clear_ball_witness([0., 0.], 1.49, 5., &mut 16, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
             repeated
-                .clear_ball_witness([0., 0.], 1.49, 5., &mut 0, &|| false)
+                .clear_ball_witness([0., 0.], 1.49, 5., &mut 0, &crate::stock::NEVER)
                 .is_err()
         );
         assert!(
@@ -3778,7 +3902,7 @@ mod full_column_tests {
         }
         assert!(
             !narrow
-                .clear_ball_witness([0., 0.], 2., 5., &mut 1, &|| false)
+                .clear_ball_witness([0., 0.], 2., 5., &mut 1, &crate::stock::NEVER)
                 .unwrap()
         );
         // A later larger filled disk must widen every merged ancestor bound.
@@ -3787,7 +3911,7 @@ mod full_column_tests {
         }
         assert!(
             narrow
-                .clear_ball_witness([0., 0.], 2.5, 5., &mut 100, &|| false)
+                .clear_ball_witness([0., 0.], 2.5, 5., &mut 100, &crate::stock::NEVER)
                 .unwrap()
         );
         for shift in [[0., 0.], [100_000., -200_000.]] {
@@ -3872,7 +3996,7 @@ mod full_column_tests {
                         });
                         assert_eq!(
                             history
-                                .clear_ball_witness(p, extent, z, &mut 10000, &|| false)
+                                .clear_ball_witness(p, extent, z, &mut 10000, &crate::stock::NEVER)
                                 .unwrap(),
                             expected,
                             "{p:?}/{extent}/{z}"

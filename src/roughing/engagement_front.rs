@@ -7325,15 +7325,17 @@ mod tests {
             &stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         let mut motions = 0;
         while motions < limit
-            && let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap()
+            && let Some(motion) = plan
+                .next_motion_with_stock(&stock, &crate::stock::NEVER)
+                .unwrap()
         {
             let delta = stock
-                .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+                .preview_sweep(&tool, &motion, 1., m.sweep, &crate::stock::NEVER)
                 .unwrap();
             stock.apply_delta(&delta).unwrap();
             motions += 1;
@@ -7355,16 +7357,16 @@ mod tests {
             &stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         let mut motions = 0;
         while motions < limit {
-            match plan.next_motion_with_stock(&stock, &|| false) {
+            match plan.next_motion_with_stock(&stock, &crate::stock::NEVER) {
                 Ok(None) => return String::new(),
                 Ok(Some(motion)) => {
                     let delta = stock
-                        .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+                        .preview_sweep(&tool, &motion, 1., m.sweep, &crate::stock::NEVER)
                         .unwrap();
                     stock.apply_delta(&delta).unwrap();
                     motions += 1;
@@ -8386,16 +8388,16 @@ mod tests {
                 &stock,
                 m.initial_position_mm,
                 1,
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
             force(Some((reason, reason)));
             let error = loop {
-                match plan.next_motion_with_stock(&stock, &|| false) {
+                match plan.next_motion_with_stock(&stock, &crate::stock::NEVER) {
                     Err(error) => break error,
                     Ok(Some(motion)) => {
                         let delta = stock
-                            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+                            .preview_sweep(&tool, &motion, 1., m.sweep, &crate::stock::NEVER)
                             .unwrap();
                         stock.apply_delta(&delta).unwrap();
                     }
@@ -8567,7 +8569,7 @@ mod tests {
             .unwrap()
         {
             let delta = stock
-                .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+                .preview_sweep(&tool, &motion, 1., m.sweep, &crate::stock::NEVER)
                 .unwrap();
             stock.apply_delta(&delta).unwrap();
         }
@@ -8704,7 +8706,7 @@ mod tests {
                 axis: Default::default(),
             };
             let delta = stock
-                .preview_sweep(&tool, &pre, 1., m.sweep, &|| false)
+                .preview_sweep(&tool, &pre, 1., m.sweep, &crate::stock::NEVER)
                 .unwrap();
             stock.apply_delta(&delta).unwrap();
         }
@@ -8730,7 +8732,7 @@ mod tests {
             .unwrap()
         {
             let delta = stock
-                .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+                .preview_sweep(&tool, &motion, 1., m.sweep, &crate::stock::NEVER)
                 .unwrap();
             stock.apply_delta(&delta).unwrap();
         }
@@ -8831,16 +8833,16 @@ mod tests {
             &stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         force(Some((UnresolvedReason::Work, UnresolvedReason::Work)));
         let first = loop {
-            match plan.next_motion_with_stock(&stock, &|| false) {
+            match plan.next_motion_with_stock(&stock, &crate::stock::NEVER) {
                 Err(error) => break error,
                 Ok(Some(motion)) => {
                     let delta = stock
-                        .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+                        .preview_sweep(&tool, &motion, 1., m.sweep, &crate::stock::NEVER)
                         .unwrap();
                     stock.apply_delta(&delta).unwrap();
                 }
@@ -8851,7 +8853,7 @@ mod tests {
         // The rejected moves are not published on the calls that follow,
         // with the stock properly committed as the caller would.
         for _ in 0..1000 {
-            match plan.next_motion_with_stock(&stock, &|| false) {
+            match plan.next_motion_with_stock(&stock, &crate::stock::NEVER) {
                 Err(_) => break,
                 Ok(Some(motion)) => {
                     assert_ne!(
@@ -8860,7 +8862,7 @@ mod tests {
                         "a refused operation published an unproven cut: {motion:?}"
                     );
                     let delta = stock
-                        .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+                        .preview_sweep(&tool, &motion, 1., m.sweep, &crate::stock::NEVER)
                         .unwrap();
                     stock.apply_delta(&delta).unwrap();
                 }
@@ -9076,7 +9078,7 @@ mod tests {
             m.initial_position_mm,
             1.5,
             true,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         (plan, Stock::new(spec.clone()).unwrap())

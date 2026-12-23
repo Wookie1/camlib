@@ -77,7 +77,7 @@ fn post(checker: &mut IntentChecker, source: &Event, decoded: &Event) -> Result<
         std::slice::from_ref(source),
         &[vec![decoded.clone()]],
         &[vec![format!("G1 X{x} Y{y} Z{z} F{f}")]],
-        &|| false,
+        &crate::stock::NEVER,
     )
 }
 

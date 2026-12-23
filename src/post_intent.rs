@@ -2420,13 +2420,13 @@ mod normal_limit_tests {
     pub(super) fn initialize(checker: &mut IntentChecker, init: &[Event], lower: bool) {
         if lower {
             for event in init {
-                checker.start(event.clone(), &|| false).unwrap();
+                checker.start(event.clone(), &crate::stock::NEVER).unwrap();
                 checker
                     .check_lowered(
                         &[[0., 1.]],
                         &[vec![event.clone()]],
                         &[vec!["CONTROL".into()]],
-                        &|| false,
+                        &crate::stock::NEVER,
                     )
                     .unwrap();
             }
@@ -2436,7 +2436,7 @@ mod normal_limit_tests {
                     init,
                     &init.iter().cloned().map(|e| vec![e]).collect::<Vec<_>>(),
                     &vec![vec!["CONTROL".into()]; init.len()],
-                    &|| false,
+                    &crate::stock::NEVER,
                 )
                 .unwrap();
         }
@@ -2484,7 +2484,7 @@ mod normal_limit_tests {
                 &[tiny],
                 &[vec![]],
                 &[vec!["G1 X2 Y0 Z5 F600".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         assert!(out.chunk.checked[0].motion.is_none());
@@ -2511,7 +2511,7 @@ mod normal_limit_tests {
                     std::slice::from_ref(&far),
                     &[vec![]],
                     &[vec!["G1 X2 Y0 Z5 F600".into()]],
-                    &|| false
+                    &crate::stock::NEVER
                 )
                 .is_err()
         );
@@ -2527,7 +2527,7 @@ mod normal_limit_tests {
                 &[far],
                 &[vec![actual]],
                 &[vec!["G1 X3 Y0 Z5 F600".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         let (mut checker, init, _) = fixture(None, false);
@@ -2551,7 +2551,12 @@ mod normal_limit_tests {
         };
         assert!(
             checker
-                .consume(&[turn], &[vec![]], &[vec!["NO MOTION".into()]], &|| false)
+                .consume(
+                    &[turn],
+                    &[vec![]],
+                    &[vec!["NO MOTION".into()]],
+                    &crate::stock::NEVER
+                )
                 .err()
                 .unwrap()
                 .contains("circular")
@@ -2692,7 +2697,7 @@ mod normal_limit_tests {
                 std::slice::from_ref(&good),
                 &[vec![good.clone()]],
                 &[vec!["GOOD".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         let checks = result.nominal_normal_acceleration.unwrap();
@@ -2715,7 +2720,7 @@ mod normal_limit_tests {
                     std::slice::from_ref(&source),
                     &[vec![decoded]],
                     &[vec!["ROUNDED".into()]],
-                    &|| false
+                    &crate::stock::NEVER
                 )
                 .err()
                 .unwrap()
@@ -2734,7 +2739,7 @@ mod normal_limit_tests {
                 std::slice::from_ref(&source),
                 &[vec![source.clone()]],
                 &[vec!["EXACT".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
 
@@ -2747,7 +2752,7 @@ mod normal_limit_tests {
                     std::slice::from_ref(&at_limit),
                     &[vec![at_limit.clone()]],
                     &[vec!["LIMIT".into()]],
-                    &|| false
+                    &crate::stock::NEVER
                 )
                 .err()
                 .unwrap()
@@ -2775,7 +2780,7 @@ mod normal_limit_tests {
                 std::slice::from_ref(&source),
                 &[vec![decoded]],
                 &[vec!["ARC".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
         };
         let e = post(arc(0., -2., 599.)).err().unwrap();
@@ -2788,7 +2793,7 @@ mod normal_limit_tests {
         initialize(&mut checker, &init, true);
         assert!(
             checker
-                .start(arc(0., -2., 600.), &|| false)
+                .start(arc(0., -2., 600.), &crate::stock::NEVER)
                 .err()
                 .unwrap()
                 .contains("source motion")
@@ -2802,7 +2807,9 @@ mod normal_limit_tests {
                 .source_feed_curves_checked,
             0
         );
-        checker.start(arc(0., -2., 480.), &|| false).unwrap();
+        checker
+            .start(arc(0., -2., 480.), &crate::stock::NEVER)
+            .unwrap();
         assert!(checker.has_pending());
         assert_eq!(
             checker
@@ -2820,7 +2827,7 @@ mod normal_limit_tests {
                 std::slice::from_ref(&fast),
                 &[vec![fast.clone()]],
                 &[vec!["FAST".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         assert!(out.nominal_normal_acceleration.is_none());
@@ -2913,7 +2920,7 @@ mod gauge_travel_tests {
                 &events,
                 &events.iter().cloned().map(|e| vec![e]).collect::<Vec<_>>(),
                 &vec![vec!["BLOCK".into()]; events.len()],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .map(|_| ())
     }

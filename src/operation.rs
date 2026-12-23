@@ -14,7 +14,7 @@ use crate::{
     pocket::{Operation, PocketPlan, PocketReport},
     roughing::{RoughingPlan, RoughingReport},
     slot::{SlotPlan, SlotReport},
-    stock::{CancelSignal, Stock, StockSpec},
+    stock::{CancelSignal, Signal, Stock, StockSpec},
     tool::ToolAssembly,
     trace::{TracePlan, TraceReport},
     undercut::{UndercutPlan, UndercutReport},
@@ -228,6 +228,7 @@ impl OperationPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        let cancel = &Signal(cancel);
         let op = hole_limits(op, tool)?;
         probe_only_probes(&op, tool)?;
         match op {
@@ -393,6 +394,7 @@ impl OperationPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        let cancel = &Signal(cancel);
         let op = hole_limits(op, tool)?;
         probe_only_probes(&op, tool)?;
         match op {
@@ -623,6 +625,7 @@ impl OperationPlan {
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
+        let cancel = &Signal(cancel);
         match self {
             Self::Roughing(p) => p.next_motion_with_stock(stock, cancel),
             Self::AdaptiveFront(p) => p.next_motion_with_stock(stock, cancel),
@@ -666,6 +669,7 @@ impl OperationPlan {
         frame: &crate::motion::WorkFrame,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
+        let cancel = &Signal(cancel);
         match self {
             Self::Wrap(p) => p.read_solid(stock, frame, cancel),
             Self::RotaryRough(p) => p.read_solid(stock, frame, cancel),
@@ -688,6 +692,7 @@ impl OperationPlan {
         }
     }
     pub fn finish_report(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
+        let cancel = &Signal(cancel);
         match self {
             Self::Roughing(p) => p.finish_report(cancel),
             Self::AdaptiveFront(p) => p.finish_report(cancel),

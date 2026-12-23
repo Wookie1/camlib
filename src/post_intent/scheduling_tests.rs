@@ -54,7 +54,7 @@ fn stream_policy_preview_bad_output_and_late_cancel_are_atomic() {
     let before = summary(&c);
     let first_line = c.line;
     let prepared = c
-        .preview_source(std::slice::from_ref(&event), &|| false)
+        .preview_source(std::slice::from_ref(&event), &crate::stock::NEVER)
         .unwrap();
     assert_eq!(summary(&c), before);
     assert!(
@@ -62,7 +62,7 @@ fn stream_policy_preview_bad_output_and_late_cancel_are_atomic() {
             std::slice::from_ref(&event),
             &[vec![event.clone()]],
             &[vec!["BAD".into()]],
-            &|| false
+            &crate::stock::NEVER
         )
         .is_err()
     );
@@ -74,7 +74,7 @@ fn stream_policy_preview_bad_output_and_late_cancel_are_atomic() {
             std::slice::from_ref(&event),
             &[prepared],
             &[vec!["GOOD".into()]],
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&event).unwrap()));
@@ -94,7 +94,7 @@ fn stream_policy_preview_bad_output_and_late_cancel_are_atomic() {
     );
     let next = line(2, 12., 22.);
     let prepared = c
-        .preview_source(std::slice::from_ref(&next), &|| false)
+        .preview_source(std::slice::from_ref(&next), &crate::stock::NEVER)
         .unwrap();
     let before = summary(&c);
     let count = Cell::new(0);
@@ -112,8 +112,13 @@ fn stream_policy_preview_bad_output_and_late_cancel_are_atomic() {
     );
     assert_eq!(summary(&c), before);
     assert_eq!(c.source.summary.events, 4);
-    c.consume(&[next], &[prepared], &[vec!["MOVE".into()]], &|| false)
-        .unwrap();
+    c.consume(
+        &[next],
+        &[prepared],
+        &[vec!["MOVE".into()]],
+        &crate::stock::NEVER,
+    )
+    .unwrap();
     assert_eq!(c.scheduling.unwrap().summary.completed_source_motions, 2);
 }
 #[test]
@@ -137,9 +142,9 @@ fn stream_policy_lowered_original_is_limited_once_and_committed_only_on_completi
         },
     };
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&event).unwrap()));
-    c.start(event, &|| false).unwrap();
+    c.start(event, &crate::stock::NEVER).unwrap();
     let before = summary(&c);
-    let preview = c.preview(2, &|| false).unwrap();
+    let preview = c.preview(2, &crate::stock::NEVER).unwrap();
     let mut bad = preview[0].event.clone();
     if let Event::Motion { motion } = &mut bad {
         motion.feed_mm_min = Some(299.);
@@ -149,7 +154,7 @@ fn stream_policy_lowered_original_is_limited_once_and_committed_only_on_completi
             &[preview[0].source_fraction_interval],
             &[vec![bad]],
             &[vec!["BAD".into()]],
-            &|| false
+            &crate::stock::NEVER
         )
         .is_err()
     );
@@ -158,7 +163,7 @@ fn stream_policy_lowered_original_is_limited_once_and_committed_only_on_completi
     let mut feed = None;
     let mut rows = 0;
     while c.has_pending() {
-        let p = c.preview(2, &|| false).unwrap();
+        let p = c.preview(2, &crate::stock::NEVER).unwrap();
         let ranges: Vec<_> = p.iter().map(|p| p.source_fraction_interval).collect();
         let actual: Vec<_> = p.into_iter().map(|p| vec![p.event]).collect();
         let out = c
@@ -166,7 +171,7 @@ fn stream_policy_lowered_original_is_limited_once_and_committed_only_on_completi
                 &ranges,
                 &actual,
                 &vec![vec!["MOVE".into()]; ranges.len()],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         let report = out.motion_scheduling.unwrap();
@@ -208,8 +213,12 @@ fn stream_policy_rejects_mismatched_machine_limits_and_preview_lifecycle() {
         .max_feed_mm_min = 500.;
     assert!(IntentChecker::begin(&header, c.settings, &["BEGIN".into()]).is_err());
     let mut c = fixture(false, None);
-    c.finish(&["END".into()], &|| false).unwrap();
-    assert!(c.preview_source(&[], &|| false).is_err());
-    assert!(fixture(true, None).preview_source(&[], &|| false).is_err());
+    c.finish(&["END".into()], &crate::stock::NEVER).unwrap();
+    assert!(c.preview_source(&[], &crate::stock::NEVER).is_err());
+    assert!(
+        fixture(true, None)
+            .preview_source(&[], &crate::stock::NEVER)
+            .is_err()
+    );
     assert!(old.scheduling.is_none());
 }

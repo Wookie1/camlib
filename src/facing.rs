@@ -1123,7 +1123,8 @@ mod tests {
         let mut spec = manifest.stock.height().unwrap().clone();
         spec.max_mm[1] = spec.max_mm[0];
         op.axis = TraverseAxis::Auto;
-        let prepare = |op| FacingPlan::prepare(op, tool, &spec, [0., 0., 12.], 1, &|| false);
+        let prepare =
+            |op| FacingPlan::prepare(op, tool, &spec, [0., 0., 12.], 1, &crate::stock::NEVER);
         assert!(
             prepare(op.clone())
                 .err()
@@ -1155,8 +1156,15 @@ mod tests {
         op.floor_z_mm = 9.;
         // On this square the initial diagonal rapid decides the near tie.
         let initial = [0.058823529411764705, 0.05882345679234425, 12.];
-        let plan =
-            FacingPlan::prepare(op, &manifest.tools[0], &spec, initial, 1, &|| false).unwrap();
+        let plan = FacingPlan::prepare(
+            op,
+            &manifest.tools[0],
+            &spec,
+            initial,
+            1,
+            &crate::stock::NEVER,
+        )
+        .unwrap();
         assert_eq!(plan.report().axis, TraverseAxis::X);
     }
 
@@ -1180,8 +1188,16 @@ mod tests {
             let mut spec = m.stock.height().unwrap().clone();
             spec.min_mm[..2].copy_from_slice(&min);
             spec.max_mm[..2].copy_from_slice(&max);
-            let prepare =
-                |op| FacingPlan::prepare(op, tool, &spec, m.initial_position_mm, 1, &|| false);
+            let prepare = |op| {
+                FacingPlan::prepare(
+                    op,
+                    tool,
+                    &spec,
+                    m.initial_position_mm,
+                    1,
+                    &crate::stock::NEVER,
+                )
+            };
             let mut op = base.clone();
             op.stepover_mm = pitch;
             op.axis = TraverseAxis::Auto;
@@ -1205,8 +1221,8 @@ mod tests {
             op.auto_rapid_mm_min = None;
             let mut explicit = prepare(op).unwrap();
             loop {
-                let a = auto.next_motion(None, &|| false).unwrap();
-                let b = explicit.next_motion(None, &|| false).unwrap();
+                let a = auto.next_motion(None, &crate::stock::NEVER).unwrap();
+                let b = explicit.next_motion(None, &crate::stock::NEVER).unwrap();
                 assert_eq!(
                     serde_json::to_value(&a).unwrap(),
                     serde_json::to_value(b).unwrap()
@@ -1249,12 +1265,12 @@ mod tests {
             manifest.stock.height().unwrap(),
             manifest.initial_position_mm,
             u64::MAX - 1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         let mut stock = Stock::new(manifest.stock.height().unwrap().clone()).unwrap();
         let motion = plan
-            .next_motion_with_stock(&stock, &|| false)
+            .next_motion_with_stock(&stock, &crate::stock::NEVER)
             .unwrap()
             .unwrap();
         assert_eq!(motion.id, u64::MAX - 1);
@@ -1264,13 +1280,15 @@ mod tests {
                 &motion,
                 1.,
                 manifest.sweep,
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         let position = plan.position;
 
-        let error = plan.next_motion_with_stock(&stock, &|| false).unwrap_err();
+        let error = plan
+            .next_motion_with_stock(&stock, &crate::stock::NEVER)
+            .unwrap_err();
         assert!(error.contains("motion IDs overflow"), "{error}");
         assert_eq!(plan.position, position);
         assert_eq!(plan.next_id, u64::MAX);

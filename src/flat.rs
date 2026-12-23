@@ -1278,7 +1278,7 @@ impl Index {
         seen: &mut [u32],
         stamp: &mut u32,
     ) -> f64 {
-        self.max_sections_cancel(p, sections, seen, stamp, &|| false)
+        self.max_sections_cancel(p, sections, seen, stamp, &crate::stock::NEVER)
             .expect("uncancelled section query")
     }
     /// Pessimistic traversal and facet/section work, including duplicate bin entries.
@@ -1513,7 +1513,7 @@ impl Index {
         stamp: &mut u32,
         f: impl FnMut(&Tri) -> bool,
     ) {
-        self.visit_cancel(p, q, r, seen, stamp, &|| false, f)
+        self.visit_cancel(p, q, r, seen, stamp, &crate::stock::NEVER, f)
             .expect("uncancelled triangle query");
     }
     #[allow(clippy::too_many_arguments)]
@@ -6193,7 +6193,7 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::json!({}),
         };
-        let index = Index::new(&mesh, -1., 3., &|| false).unwrap();
+        let index = Index::new(&mesh, -1., 3., &crate::stock::NEVER).unwrap();
         let mut seen = vec![0; index.len()];
         let mut stamp = 0;
         let mut checked = (0, 0);
@@ -6400,7 +6400,7 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::json!({}),
         };
-        let index = Index::new(&mesh, -1., 3., &|| false).unwrap();
+        let index = Index::new(&mesh, -1., 3., &crate::stock::NEVER).unwrap();
         let mut seen = vec![0; index.len()];
         let mut stamp = 0;
         let cone = [Section {
@@ -6487,7 +6487,9 @@ mod tests {
             source: serde_json::Value::Null,
         };
         let error = crate::resources::with_memory_budget(1_048_576, || {
-            Index::new(&mesh, 0., 1., &|| false).err().unwrap()
+            Index::new(&mesh, 0., 1., &crate::stock::NEVER)
+                .err()
+                .unwrap()
         });
         assert!(error.contains("triangle index needs"), "{error}");
     }
@@ -6513,7 +6515,7 @@ mod tests {
                 .contains("cancelled")
         );
         assert_eq!(polls.get(), 300);
-        let index = Index::new(&mesh, 0., 1., &|| false).unwrap();
+        let index = Index::new(&mesh, 0., 1., &crate::stock::NEVER).unwrap();
         polls.set(0);
         let error = index
             .max_sections_cancel(

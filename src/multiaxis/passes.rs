@@ -903,7 +903,10 @@ mod tests {
             surface_error_mm,
             source: serde_json::Value::Null,
         };
-        (DriveSurface::new(&mesh, &|| false).unwrap(), mesh)
+        (
+            DriveSurface::new(&mesh, &crate::stock::NEVER).unwrap(),
+            mesh,
+        )
     }
     /// A square plate from the origin, tilted by `slope` along Y.
     fn plate(side: f64, slope: f64) -> Vec<[Vec3; 3]> {
@@ -924,7 +927,16 @@ mod tests {
         let pattern = ContactPattern::Parallel {
             across: [0., 1., 0.],
         };
-        let got = strokes(&s, &m, &pattern, &|_, _| Ok(2.5), 1., 0.005, &|| false).unwrap();
+        let got = strokes(
+            &s,
+            &m,
+            &pattern,
+            &|_, _| Ok(2.5),
+            1.,
+            0.005,
+            &crate::stock::NEVER,
+        )
+        .unwrap();
         assert_eq!(got.len(), 20);
         for (k, row) in got.iter().enumerate() {
             for p in &row.points {
@@ -958,7 +970,7 @@ mod tests {
                 &|_, _| Ok(1.),
                 1.,
                 0.005,
-                &|| false,
+                &crate::stock::NEVER,
             )
         };
         let e = rows([0., 1., 0.]).err().unwrap();
@@ -984,7 +996,16 @@ mod tests {
         let pattern = ContactPattern::Parallel {
             across: unit([1., 0.3, 0.2]).unwrap(),
         };
-        let got = strokes(&s, &m, &pattern, &|_, _| Ok(1.), 1., 0.005, &|| false).unwrap();
+        let got = strokes(
+            &s,
+            &m,
+            &pattern,
+            &|_, _| Ok(1.),
+            1.,
+            0.005,
+            &crate::stock::NEVER,
+        )
+        .unwrap();
         assert!(got.len() > 8);
         assert!(got.iter().all(Stroke::closed));
     }
@@ -1044,7 +1065,16 @@ mod tests {
             from_mm: vec![[0., 0., 0.], [30., 0., 0.]],
             to_mm: vec![[0., 10., 0.], [30., 20., 0.]],
         };
-        let got = strokes(&s, &m, &pattern, &|_, _| Ok(2.), 1., 0.005, &|| false).unwrap();
+        let got = strokes(
+            &s,
+            &m,
+            &pattern,
+            &|_, _| Ok(2.),
+            1.,
+            0.005,
+            &crate::stock::NEVER,
+        )
+        .unwrap();
         // The widest line is straight across the far end: 20 mm, 10 steps.
         assert_eq!(got.len(), 11);
         for (k, pass) in got.iter().enumerate() {

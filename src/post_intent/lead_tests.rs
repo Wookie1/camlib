@@ -50,7 +50,7 @@ fn decoded_at(offset: f64) -> IntentChecker {
             end: [10., 0., 5.],
         },
     );
-    c.start(line.clone(), &|| false).unwrap();
+    c.start(line.clone(), &crate::stock::NEVER).unwrap();
     let mut actual = line;
     if let Event::Motion { motion } = &mut actual {
         motion.curve = Curve::Line {
@@ -62,7 +62,7 @@ fn decoded_at(offset: f64) -> IntentChecker {
         &[[0., 1.]],
         &[vec![actual]],
         &[vec!["LINE".into()]],
-        &|| false,
+        &crate::stock::NEVER,
     )
     .unwrap();
     assert_eq!(c.decoded.summary.final_position_mm, [10., offset, 5.]);
@@ -74,7 +74,7 @@ fn decoded_at(offset: f64) -> IntentChecker {
 fn lower(c: &mut IntentChecker) -> Result<Vec<([f64; 2], f64)>, String> {
     let mut out = vec![];
     while c.has_pending() {
-        let preview = c.preview(64, &|| false)?;
+        let preview = c.preview(64, &crate::stock::NEVER)?;
         let ranges: Vec<_> = preview.iter().map(|p| p.source_fraction_interval).collect();
         let mut at = c.decoded.summary.final_position_mm;
         let actual: Vec<_> = preview
@@ -92,7 +92,7 @@ fn lower(c: &mut IntentChecker) -> Result<Vec<([f64; 2], f64)>, String> {
             })
             .collect();
         let lines = vec![vec!["CHORD".to_string()]; ranges.len()];
-        let checked = c.check_lowered(&ranges, &actual, &lines, &|| false)?;
+        let checked = c.check_lowered(&ranges, &actual, &lines, &crate::stock::NEVER)?;
         for m in checked.mappings {
             out.push((
                 m.source_fraction_interval.unwrap(),
@@ -130,7 +130,7 @@ fn an_arc_lowered_from_a_moved_start_leads_with_a_shorter_chord() {
     assert!(bound > 0.01, "{bound}");
 
     let mut c = decoded_at(0.008);
-    c.start(quarter(), &|| false).unwrap();
+    c.start(quarter(), &crate::stock::NEVER).unwrap();
     let lowered = lower(&mut c).unwrap();
     // One lead chord, then the uniform plan from its first boundary on.
     assert_eq!(lowered.len(), uniform as usize + 1);
@@ -155,7 +155,7 @@ fn an_arc_lowered_from_its_own_start_keeps_the_uniform_plan() {
     // A start within rounding of the planned one leaves the plan as it was.
     for offset in [0., 0.0005] {
         let mut c = decoded_at(offset);
-        c.start(quarter(), &|| false).unwrap();
+        c.start(quarter(), &crate::stock::NEVER).unwrap();
         let lowered = lower(&mut c).unwrap();
         assert_eq!(lowered.len(), 25);
         for (k, (range, bound)) in lowered.iter().enumerate() {
@@ -179,8 +179,8 @@ fn a_curve_queued_behind_another_keeps_the_uniform_plan() {
             end: [10., 0., 5.],
         },
     );
-    c.start(line, &|| false).unwrap();
-    c.start(quarter(), &|| false).unwrap();
+    c.start(line, &crate::stock::NEVER).unwrap();
+    c.start(quarter(), &crate::stock::NEVER).unwrap();
     let lowered = lower(&mut c).unwrap();
     assert_eq!(lowered.len(), 26);
     assert_eq!(lowered[1].0, [0., 1. / 25.]);

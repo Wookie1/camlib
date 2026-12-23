@@ -611,7 +611,7 @@ mod tests {
             },
             STOCK,
             &mut work,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         (proven, (1 << 40) - work)
@@ -641,7 +641,7 @@ mod tests {
                 },
                 STOCK,
                 &mut work,
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
             assert!(
@@ -806,7 +806,7 @@ mod tests {
             bottom: B,
             error: 2e-5,
         };
-        assert!(!contains(&all, section, STOCK, &mut 0, &|| false).unwrap());
+        assert!(!contains(&all, section, STOCK, &mut 0, &crate::stock::NEVER).unwrap());
     }
 
     /// No margin at all: the section runs on the passes' own paths, across
@@ -957,9 +957,9 @@ mod tests {
             bottom: B,
             error: 2e-5,
         };
-        assert!(contains(&all, section(), STOCK, &mut 1_000, &|| false).unwrap());
-        assert!(!contains(&all, section(), STOCK, &mut 1, &|| false).unwrap());
+        assert!(contains(&all, section(), STOCK, &mut 1_000, &crate::stock::NEVER).unwrap());
+        assert!(!contains(&all, section(), STOCK, &mut 1, &crate::stock::NEVER).unwrap());
         assert!(contains(&all, section(), STOCK, &mut 1_000, &|| true).is_err());
-        assert!(!contains(&[], section(), STOCK, &mut 1_000, &|| false).unwrap());
+        assert!(!contains(&[], section(), STOCK, &mut 1_000, &crate::stock::NEVER).unwrap());
     }
 }

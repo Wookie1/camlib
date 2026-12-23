@@ -3998,7 +3998,8 @@ mod stock_top_tests {
             boundary_slack_mm: 0.,
         };
         let stock = walled();
-        let (spec, bound) = StockTop::prepare(&stock, 8., 1e-5, &scope, &|| false).unwrap();
+        let (spec, bound) =
+            StockTop::prepare(&stock, 8., 1e-5, &scope, &crate::stock::NEVER).unwrap();
         assert_eq!(spec.max_mm[2], 8.);
         let mut bound = bound.unwrap();
         assert_eq!(bound.report.outside_upper_z_mm, Some(60.));
@@ -4011,9 +4012,11 @@ mod stock_top_tests {
         }
         replacement.cells[40 * 120 + 30].upper_mm = 8.0001;
         let replacement = Stock::from_snapshot(replacement).unwrap();
-        let error = bound.validate(&replacement, &|| false).unwrap_err();
+        let error = bound
+            .validate(&replacement, &crate::stock::NEVER)
+            .unwrap_err();
         assert!(error.contains("stock changed after planning"), "{error}");
-        bound.validate(&stock, &|| false).unwrap();
+        bound.validate(&stock, &crate::stock::NEVER).unwrap();
         // Inside the centre set (3 mm in from the edge) at any planned depth.
         bound
             .admit(&motion(MoveKind::Cut, [13., 13., 4.], [19., 27., 4.]))
@@ -4050,15 +4053,15 @@ mod stock_top_tests {
                 &cut,
                 1.,
                 crate::stock::SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
-        bound.validate(&stock, &|| false).unwrap();
+        bound.validate(&stock, &crate::stock::NEVER).unwrap();
         let restored = Stock::from_snapshot(stock.snapshot()).unwrap();
-        let error = bound.validate(&restored, &|| false).unwrap_err();
+        let error = bound.validate(&restored, &crate::stock::NEVER).unwrap_err();
         assert!(error.contains("stock changed during planning"), "{error}");
-        bound.validate(&stock, &|| false).unwrap();
+        bound.validate(&stock, &crate::stock::NEVER).unwrap();
     }
 
     #[test]

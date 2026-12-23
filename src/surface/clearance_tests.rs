@@ -10,7 +10,7 @@ fn prepare(triangles: Vec<[Vec3; 3]>, floor: f64) -> PreparedSurface {
         surface_error_mm: 0.,
         source: serde_json::Value::Null,
     }
-    .prepare(floor, 1e-5, &|| false)
+    .prepare(floor, 1e-5, &crate::stock::NEVER)
     .unwrap()
 }
 
@@ -79,7 +79,7 @@ fn nearest_first_preserves_exhaustive_distances_inside_base_filters_and_ties() {
                         let p = point(x, y, z);
                         let expected = exhaustive_distance(&surface, p, cutoff);
                         let actual = surface
-                            .distance(p, cutoff, &mut SurfaceWork::default(), &|| false)
+                            .distance(p, cutoff, &mut SurfaceWork::default(), &crate::stock::NEVER)
                             .unwrap();
                         match (actual, expected) {
                             (Some(a), Some(b)) => {
@@ -120,7 +120,11 @@ fn nearest_first_keeps_final_budget_and_cancellation_checks() {
         ..Default::default()
     };
     // Work is counted, never capped: a large prior count still completes.
-    assert!(surface.point_distance(p, &mut exhausted, &|| false).is_ok());
+    assert!(
+        surface
+            .point_distance(p, &mut exhausted, &crate::stock::NEVER)
+            .is_ok()
+    );
     assert!(exhausted.nodes + exhausted.distance_tests + exhausted.contact_tests >= 20_000_000);
     for limit in [1, polls.get() / 2, polls.get()] {
         let calls = Cell::new(0);
@@ -215,7 +219,7 @@ fn whole_triangle_plane_bounds_match_exhaustive_disconnected_sloped_and_vertical
                                         query,
                                         radius,
                                         &mut SurfaceWork::default(),
-                                        &|| false,
+                                        &crate::stock::NEVER,
                                     )
                                     .unwrap();
                                 assert_eq!(
@@ -254,7 +258,7 @@ fn plane_encloses_entire_prisms_and_near_contact_uses_original_facet_checks() {
             ];
             assert_eq!(
                 surface
-                    .triangle_clear(query, 1., &mut SurfaceWork::default(), &|| false)
+                    .triangle_clear(query, 1., &mut SurfaceWork::default(), &crate::stock::NEVER)
                     .unwrap(),
                 exhaustive(&surface, query, 1.)
             );
@@ -273,7 +277,7 @@ fn plane_encloses_entire_prisms_and_near_contact_uses_original_facet_checks() {
         let crossing = [point(-4., -3., 4.), point(4., -3., 4.), point(0., 4., 4.)];
         for p in crossing {
             assert!(
-                peak.point_distance(p, &mut SurfaceWork::default(), &|| false)
+                peak.point_distance(p, &mut SurfaceWork::default(), &crate::stock::NEVER)
                     .unwrap()
                     .distance_mm
                     > 1.
@@ -281,7 +285,12 @@ fn plane_encloses_entire_prisms_and_near_contact_uses_original_facet_checks() {
         }
         assert!(
             !peak
-                .triangle_clear(crossing, 1., &mut SurfaceWork::default(), &|| false)
+                .triangle_clear(
+                    crossing,
+                    1.,
+                    &mut SurfaceWork::default(),
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
     }
@@ -299,7 +308,7 @@ fn query_directed_finite_prism_plane_saves_facet_work_and_preserves_limits() {
     let mut point_work = SurfaceWork::default();
     assert!(
         surface
-            .point_distance(query[0], &mut point_work, &|| false)
+            .point_distance(query[0], &mut point_work, &crate::stock::NEVER)
             .unwrap()
             .distance_mm
             > 2.
@@ -307,7 +316,7 @@ fn query_directed_finite_prism_plane_saves_facet_work_and_preserves_limits() {
     let mut whole_work = SurfaceWork::default();
     assert!(
         surface
-            .triangle_clear(query, 2., &mut whole_work, &|| false)
+            .triangle_clear(query, 2., &mut whole_work, &crate::stock::NEVER)
             .unwrap()
     );
     assert!(whole_work.nodes <= point_work.nodes);
@@ -323,7 +332,7 @@ fn query_directed_finite_prism_plane_saves_facet_work_and_preserves_limits() {
                     nodes: 20_000_000,
                     ..SurfaceWork::default()
                 },
-                &|| false
+                &crate::stock::NEVER
             )
             .is_ok()
     );
@@ -348,20 +357,35 @@ fn query_directed_finite_prism_plane_saves_facet_work_and_preserves_limits() {
     invalid[1][0] = f64::NAN;
     assert!(
         surface
-            .triangle_clear(invalid, 1., &mut SurfaceWork::default(), &|| false)
+            .triangle_clear(
+                invalid,
+                1.,
+                &mut SurfaceWork::default(),
+                &crate::stock::NEVER
+            )
             .is_err()
     );
     let mut outside = query;
     outside[0][0] = 1e6 + 1.;
     assert!(
         surface
-            .triangle_clear(outside, 1., &mut SurfaceWork::default(), &|| false)
+            .triangle_clear(
+                outside,
+                1.,
+                &mut SurfaceWork::default(),
+                &crate::stock::NEVER
+            )
             .is_err()
     );
     for radius in [0., -1., f64::INFINITY, f64::NAN] {
         assert!(
             surface
-                .triangle_clear(query, radius, &mut SurfaceWork::default(), &|| false)
+                .triangle_clear(
+                    query,
+                    radius,
+                    &mut SurfaceWork::default(),
+                    &crate::stock::NEVER
+                )
                 .is_err()
         );
     }
@@ -411,7 +435,13 @@ fn full_segment_plane_pruning_matches_exhaustive_prism_sweeps() {
                         }
                     }
                     let actual = surface
-                        .segment_clear(a, b, radius, &mut SurfaceWork::default(), &|| false)
+                        .segment_clear(
+                            a,
+                            b,
+                            radius,
+                            &mut SurfaceWork::default(),
+                            &crate::stock::NEVER,
+                        )
                         .unwrap();
                     assert_eq!(actual, expected, "{a:?} {b:?} r={radius}");
                 }
@@ -505,7 +535,7 @@ fn grouped_contact_plane_and_order_match_every_facet_on_nonconvex_surfaces() {
                     let reference = exhaustive_contact(&surface, xy, radius);
                     let mut work = SurfaceWork::default();
                     let actual = surface
-                        .contact(xy, radius, &mut work, &|| false)
+                        .contact(xy, radius, &mut work, &crate::stock::NEVER)
                         .unwrap()
                         .center_z;
                     assert!(
@@ -541,7 +571,14 @@ fn horizontal_interval_union_bounds_seams_real_gaps_and_translations() {
             let a = [shift[0], shift[1] + 5., shift[2] + 7.001];
             let b = [shift[0] + 20., shift[1] + 5., shift[2] + 7.001];
             let bound = surface
-                .horizontal_excess_bound(a, b, 2., 0.005, &mut SurfaceWork::default(), &|| false)
+                .horizontal_excess_bound(
+                    a,
+                    b,
+                    2.,
+                    0.005,
+                    &mut SurfaceWork::default(),
+                    &crate::stock::NEVER,
+                )
                 .unwrap();
             if gap <= 0.02 {
                 let bound = bound.expect("flat triangle seams should not force short cuts");
@@ -552,7 +589,7 @@ fn horizontal_interval_union_bounds_seams_real_gaps_and_translations() {
                 );
                 assert!(
                     surface
-                        .segment_clear(a, b, 2., &mut SurfaceWork::default(), &|| false)
+                        .segment_clear(a, b, 2., &mut SurfaceWork::default(), &crate::stock::NEVER)
                         .unwrap()
                 );
             } else {
@@ -589,7 +626,7 @@ fn segment_boxes_fall_back_at_contact_and_enclose_downward_prisms() {
             let distance = a[0] - p(1., 0., 0.)[0];
             assert_eq!(
                 surface
-                    .segment_clear(a, b, 1., &mut SurfaceWork::default(), &|| false)
+                    .segment_clear(a, b, 1., &mut SurfaceWork::default(), &crate::stock::NEVER)
                     .unwrap(),
                 distance >= 1.,
             );

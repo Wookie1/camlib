@@ -201,6 +201,19 @@ const MAX_CELLS: usize = u32::MAX as usize;
 pub trait CancelSignal {
     fn is_cancelled(&self) -> bool;
 }
+/// A caller's signal in one type of its own. The engine is generic over its
+/// signal, so every type of signal it is called with has it compiled again in
+/// the crate that calls (#194): an entry to a whole planner hands this on, and
+/// what is behind it is compiled once whatever its callers pass.
+#[derive(Clone, Copy)]
+pub(crate) struct Signal<'a>(pub(crate) &'a dyn CancelSignal);
+impl CancelSignal for Signal<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+/// A run nobody stops.
+pub(crate) const NEVER: fn() -> bool = || false;
 impl CancelSignal for AtomicBool {
     fn is_cancelled(&self) -> bool {
         self.load(Ordering::Relaxed)
@@ -3093,7 +3106,13 @@ pub(crate) mod front_coverage_tests {
         let (mut stock, mut tool, motion) = native_fixture();
         let options = SweepOptions::default();
         let delta = stock
-            .preview_sweep(&tool.prepare().unwrap(), &motion, 1., options, &|| false)
+            .preview_sweep(
+                &tool.prepare().unwrap(),
+                &motion,
+                1.,
+                options,
+                &crate::stock::NEVER,
+            )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         tool.cutter.cutting_length_mm = 2.;
@@ -3104,14 +3123,15 @@ pub(crate) mod front_coverage_tests {
             end: [18., 13., 4.],
         };
         let check = |s: &Stock, m: &Motion, r, h| {
-            s.history_clearance(m, r, h, &mut 1000, &|| false).unwrap()
+            s.history_clearance(m, r, h, &mut 1000, &crate::stock::NEVER)
+                .unwrap()
         };
         assert!(check(&stock, &deeper, 2., 2.));
         assert!(!check(&stock, &deeper, 2.001, 2.));
         assert!(!check(&stock, &deeper, 2., 0.));
         assert!(
             !stock
-                .history_clearance(&deeper, 2., 2., &mut 0, &|| false)
+                .history_clearance(&deeper, 2., 2., &mut 0, &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
@@ -3129,7 +3149,13 @@ pub(crate) mod front_coverage_tests {
         assert!(!check(&stock, &shifted, 2., 2.));
         assert!(
             stock
-                .preview_sweep(&tool.prepare().unwrap(), &deeper, 1., options, &|| false)
+                .preview_sweep(
+                    &tool.prepare().unwrap(),
+                    &deeper,
+                    1.,
+                    options,
+                    &crate::stock::NEVER
+                )
                 .is_ok()
         );
         // Wire transactions cannot create native empty-column authority.
@@ -3178,7 +3204,7 @@ pub(crate) mod front_coverage_tests {
                 end: [x1, y, z],
             };
             let delta = stock
-                .preview_sweep(&tool, &m, 1., SweepOptions::default(), &|| false)
+                .preview_sweep(&tool, &m, 1., SweepOptions::default(), &crate::stock::NEVER)
                 .unwrap();
             union += delta.stats().union_cells;
             stock.apply_delta(&delta).unwrap();
@@ -3205,7 +3231,7 @@ pub(crate) mod front_coverage_tests {
                 end: [x1, y, z],
             };
             let d = stock
-                .preview_sweep(&tool, &m, 1., SweepOptions::default(), &|| false)
+                .preview_sweep(&tool, &m, 1., SweepOptions::default(), &crate::stock::NEVER)
                 .unwrap();
             stock.apply_delta(&d).unwrap();
             stock
@@ -3321,7 +3347,7 @@ pub(crate) mod front_coverage_tests {
             end: [22., 13., 5.],
         };
         let first = stock
-            .preview_sweep(&tool, &a, 1., options, &|| false)
+            .preview_sweep(&tool, &a, 1., options, &crate::stock::NEVER)
             .unwrap();
         stock.apply_delta(&first).unwrap();
         let mut b = motion.clone();
@@ -3332,12 +3358,12 @@ pub(crate) mod front_coverage_tests {
             end: [22., 16.8, 5.],
         };
         let other = stock
-            .preview_sweep(&tool, &b, 1., options, &|| false)
+            .preview_sweep(&tool, &b, 1., options, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(other.stats().union_cells, 0);
         b.operation = a.operation.clone();
         let same = stock
-            .preview_sweep(&tool, &b, 1., options, &|| false)
+            .preview_sweep(&tool, &b, 1., options, &crate::stock::NEVER)
             .unwrap();
         assert!(same.stats().union_cells > 0);
     }
@@ -3354,7 +3380,7 @@ pub(crate) mod front_coverage_tests {
             end: [22., 13., 5.],
         };
         let first = stock
-            .preview_sweep(&tool, &a, 1., options, &|| false)
+            .preview_sweep(&tool, &a, 1., options, &crate::stock::NEVER)
             .unwrap();
         stock.apply_delta(&first).unwrap();
         let mut probe = stock.clone();
@@ -3367,11 +3393,11 @@ pub(crate) mod front_coverage_tests {
             end: [22., 16.8, 5.],
         };
         let native = stock
-            .preview_sweep(&tool, &b, 1., options, &|| false)
+            .preview_sweep(&tool, &b, 1., options, &crate::stock::NEVER)
             .unwrap();
         assert!(native.stats().union_cells > 0);
         let replayed = probe
-            .preview_sweep(&tool, &b, 1., options, &|| false)
+            .preview_sweep(&tool, &b, 1., options, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(replayed.stats().union_cells, 0);
     }
@@ -3379,10 +3405,12 @@ pub(crate) mod front_coverage_tests {
     fn known_box(stock: &Stock, bounds: [[f64; 2]; 2], floor: f64) -> bool {
         EngagementScene::new(
             stock.spec().clone(),
-            stock.committed_clearance(1e-5, &|| false).unwrap(),
+            stock
+                .committed_clearance(1e-5, &crate::stock::NEVER)
+                .unwrap(),
         )
         .unwrap()
-        .clear_box(bounds, floor, &mut 10000, &|| false)
+        .clear_box(bounds, floor, &mut 10000, &crate::stock::NEVER)
         .unwrap()
     }
 
@@ -3396,7 +3424,7 @@ pub(crate) mod front_coverage_tests {
                 &motion,
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         let bounds = [[12.5, 12.5], [13.5, 13.5]];
@@ -3416,13 +3444,13 @@ pub(crate) mod front_coverage_tests {
         assert_eq!(stock.snapshot(), foreign.snapshot());
         assert!(
             !stock
-                .bounds_clear(bounds, 5., &mut 1000, &|| false)
+                .bounds_clear(bounds, 5., &mut 1000, &crate::stock::NEVER)
                 .unwrap(),
             "native support does not relax the height upper's guard"
         );
         assert!(
             stock
-                .committed_clearance(1e-6, &|| false)
+                .committed_clearance(1e-6, &crate::stock::NEVER)
                 .unwrap()
                 .is_empty()
         );
@@ -3444,7 +3472,7 @@ pub(crate) mod front_coverage_tests {
                 &lower,
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         fork.apply_delta(&delta).unwrap();
@@ -3476,7 +3504,7 @@ pub(crate) mod front_coverage_tests {
                 &rapid,
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
@@ -3490,7 +3518,7 @@ pub(crate) mod front_coverage_tests {
                 &rapid,
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         let wire = serde_json::to_string(&delta).unwrap();
@@ -3510,7 +3538,13 @@ pub(crate) mod front_coverage_tests {
         tool.cutter.shank_diameter_mm = 8.;
         let prepared = tool.prepare().unwrap();
         let delta = stock
-            .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)
+            .preview_sweep(
+                &prepared,
+                &motion,
+                1.,
+                SweepOptions::default(),
+                &crate::stock::NEVER,
+            )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         assert!(
@@ -3522,7 +3556,13 @@ pub(crate) mod front_coverage_tests {
             end: [18., 22., 5.],
         };
         let delta = stock
-            .preview_sweep(&prepared, &motion, 0.5, SweepOptions::default(), &|| false)
+            .preview_sweep(
+                &prepared,
+                &motion,
+                0.5,
+                SweepOptions::default(),
+                &crate::stock::NEVER,
+            )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         assert!(!known_box(&stock, [[14., 22.], [15., 22.1]], 5.));
@@ -3533,7 +3573,7 @@ pub(crate) mod front_coverage_tests {
                 &motion,
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
@@ -3543,7 +3583,13 @@ pub(crate) mod front_coverage_tests {
             end: [18., 22., 5.],
         };
         let delta = stock
-            .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)
+            .preview_sweep(
+                &prepared,
+                &motion,
+                1.,
+                SweepOptions::default(),
+                &crate::stock::NEVER,
+            )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         assert!(!known_box(&stock, [[14., 22.], [15., 22.1]], 5.));
@@ -3574,7 +3620,7 @@ pub(crate) mod front_coverage_tests {
                     &motion,
                     1.,
                     SweepOptions::default(),
-                    &|| false,
+                    &crate::stock::NEVER,
                 )
                 .unwrap();
             let raw = serde_json::to_string(&native).unwrap();
@@ -3586,7 +3632,7 @@ pub(crate) mod front_coverage_tests {
                     &tool.prepare().unwrap(),
                     &motion,
                     SweepOptions::default(),
-                    &|| false,
+                    &crate::stock::NEVER,
                 )
                 .unwrap();
             assert_eq!(checked.columns, 1);
@@ -3616,7 +3662,7 @@ pub(crate) mod front_coverage_tests {
             let decoded: StockDelta = serde_json::from_str(&raw).unwrap();
             wire.apply_delta(&decoded).unwrap();
             assert!(
-                wire.committed_clearance(1e-5, &|| false)
+                wire.committed_clearance(1e-5, &crate::stock::NEVER)
                     .unwrap()
                     .is_empty(),
                 "plain decoded data cannot obtain the private certificate"
@@ -3646,7 +3692,7 @@ pub(crate) mod front_coverage_tests {
                     &rapid,
                     1.,
                     SweepOptions::default(),
-                    &|| false,
+                    &crate::stock::NEVER,
                 )
                 .unwrap();
             let mut d: StockDelta =
@@ -3658,7 +3704,7 @@ pub(crate) mod front_coverage_tests {
                     &tool.prepare().unwrap(),
                     &rapid,
                     SweepOptions::default(),
-                    &|| false,
+                    &crate::stock::NEVER,
                 )
                 .unwrap();
             assert_eq!(checked.columns, 0);
@@ -3679,7 +3725,13 @@ pub(crate) mod front_coverage_tests {
         });
         let mut cold = Stock::from_snapshot(snapshot.clone()).unwrap();
         let delta = cold
-            .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)
+            .preview_sweep(
+                &prepared,
+                &motion,
+                1.,
+                SweepOptions::default(),
+                &crate::stock::NEVER,
+            )
             .unwrap();
         let raw = serde_json::to_string(&delta).unwrap();
         let mut replay = Stock::from_snapshot(snapshot.clone()).unwrap();
@@ -3690,7 +3742,7 @@ pub(crate) mod front_coverage_tests {
                 &prepared,
                 &motion,
                 SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         assert_eq!(stats.columns, 1);
@@ -3742,7 +3794,7 @@ pub(crate) mod front_coverage_tests {
                     &prepared,
                     &motion,
                     SweepOptions::default(),
-                    &|| false
+                    &crate::stock::NEVER
                 )
                 .unwrap_err()
                 .contains("cutting length")
@@ -3766,7 +3818,13 @@ pub(crate) mod front_coverage_tests {
                 let mut m = original.clone();
                 m.id = i as u64 + 1;
                 let delta = target
-                    .preview_sweep(&prepared, &m, 1., SweepOptions::default(), &|| false)
+                    .preview_sweep(
+                        &prepared,
+                        &m,
+                        1.,
+                        SweepOptions::default(),
+                        &crate::stock::NEVER,
+                    )
                     .unwrap();
                 target.apply_delta(&delta).unwrap();
             }
@@ -3804,7 +3862,7 @@ pub(crate) mod front_coverage_tests {
                 &motion,
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
@@ -3828,7 +3886,7 @@ pub(crate) mod front_coverage_tests {
                 &motion,
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         partial.apply_delta(&delta).unwrap();
@@ -3860,17 +3918,27 @@ pub(crate) mod front_coverage_tests {
             sweep: ClearedSweep::from_motion(&motion, 2., 1e-5).unwrap(),
             tolerance_mm: 1e-5,
         });
-        let supports = history.collect(1e-5, &|| false).unwrap();
+        let supports = history.collect(1e-5, &crate::stock::NEVER).unwrap();
         assert_eq!(supports.len(), MAX_COMMITTED_COLUMNS);
         let scene = EngagementScene::new(stock.spec().clone(), supports).unwrap();
         assert!(
             scene
-                .clear_box([[12.5, 12.5], [13.5, 13.5]], 5., &mut 1000, &|| false)
+                .clear_box(
+                    [[12.5, 12.5], [13.5, 13.5]],
+                    5.,
+                    &mut 1000,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
             !scene
-                .clear_box([[10., 21.5], [16., 22.5]], 5., &mut 1000, &|| false)
+                .clear_box(
+                    [[10., 21.5], [16., 22.5]],
+                    5.,
+                    &mut 1000,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         drop(history);
@@ -3907,11 +3975,13 @@ pub(crate) mod front_coverage_tests {
                 i += 1;
             }
             let (rebuild, new) = stock
-                .committed_clearance_since(&mut cursor, 1e-5, &|| false)
+                .committed_clearance_since(&mut cursor, 1e-5, &crate::stock::NEVER)
                 .unwrap();
             assert!(!rebuild || seen.is_empty());
             seen.extend(new);
-            let full = stock.committed_clearance(1e-5, &|| false).unwrap();
+            let full = stock
+                .committed_clearance(1e-5, &crate::stock::NEVER)
+                .unwrap();
             assert_eq!(prints(&seen), prints(&full));
             for k in 0..stock.committed_columns.count {
                 let ColumnNode::Leaf { column, .. } =
@@ -3919,7 +3989,10 @@ pub(crate) mod front_coverage_tests {
                 else {
                     panic!("leaf lookup returned a branch")
                 };
-                let all = stock.committed_columns.collect(1., &|| false).unwrap();
+                let all = stock
+                    .committed_columns
+                    .collect(1., &crate::stock::NEVER)
+                    .unwrap();
                 assert_eq!(column.sweep.fingerprint(), all[k].fingerprint());
                 if k > 40 {
                     break;
@@ -3928,11 +4001,11 @@ pub(crate) mod front_coverage_tests {
         }
         // A different tolerance is a different filter: rebuild.
         let (rebuild, _) = stock
-            .committed_clearance_since(&mut cursor, 2e-5, &|| false)
+            .committed_clearance_since(&mut cursor, 2e-5, &crate::stock::NEVER)
             .unwrap();
         assert!(rebuild);
         let (rebuild, _) = stock
-            .committed_clearance_since(&mut cursor, 1e-5, &|| false)
+            .committed_clearance_since(&mut cursor, 1e-5, &crate::stock::NEVER)
             .unwrap();
         assert!(rebuild);
         // A fork that diverged before the consumed prefix ends must rebuild;
@@ -3942,7 +4015,7 @@ pub(crate) mod front_coverage_tests {
         fork.committed_columns
             .append(column(&mut motion, 5000, 1e-5));
         let (rebuild, new) = fork
-            .committed_clearance_since(&mut shared, 1e-5, &|| false)
+            .committed_clearance_since(&mut shared, 1e-5, &crate::stock::NEVER)
             .unwrap();
         assert!(!rebuild);
         assert_eq!(new.len(), 1);
@@ -3954,7 +4027,7 @@ pub(crate) mod front_coverage_tests {
                 .append(column(&mut motion, k, 1e-5));
         }
         let (rebuild, all) = diverged
-            .committed_clearance_since(&mut cursor, 1e-5, &|| false)
+            .committed_clearance_since(&mut cursor, 1e-5, &crate::stock::NEVER)
             .unwrap();
         assert!(
             rebuild,
@@ -3964,7 +4037,7 @@ pub(crate) mod front_coverage_tests {
         // Undo/foreign deltas reset the history: rebuild from what remains.
         stock.committed_columns = CommittedColumns::default();
         let (rebuild, all) = stock
-            .committed_clearance_since(&mut cursor, 1e-5, &|| false)
+            .committed_clearance_since(&mut cursor, 1e-5, &crate::stock::NEVER)
             .unwrap();
         assert!(rebuild && all.is_empty());
     }
@@ -4000,22 +4073,37 @@ pub(crate) mod front_coverage_tests {
         let mut work = 100;
         assert!(
             stock
-                .bounds_clear([[1.01, 0.1], [1.99, 0.9]], 5., &mut work, &|| false)
+                .bounds_clear(
+                    [[1.01, 0.1], [1.99, 0.9]],
+                    5.,
+                    &mut work,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
             !stock
-                .bounds_clear([[1., 0.1], [1.99, 0.9]], 5., &mut work, &|| false)
+                .bounds_clear(
+                    [[1., 0.1], [1.99, 0.9]],
+                    5.,
+                    &mut work,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
             !stock
-                .bounds_clear([[0.1, 0.1], [0.9, 0.9]], 5., &mut work, &|| false)
+                .bounds_clear(
+                    [[0.1, 0.1], [0.9, 0.9]],
+                    5.,
+                    &mut work,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
         );
         assert!(
             stock
-                .bounds_clear([[1.01, 0.1], [1.99, 0.9]], 5., &mut 0, &|| false)
+                .bounds_clear([[1.01, 0.1], [1.99, 0.9]], 5., &mut 0, &crate::stock::NEVER)
                 .is_err()
         );
         assert!(

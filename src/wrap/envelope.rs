@@ -1376,7 +1376,7 @@ mod tests {
     fn a_keyway_is_left_as_it_is_worked_by_hand() {
         // The segment of the circle between y = +-3 above z = 17 is 17.5485
         // mm2 (tests/wrap.rs works it out).
-        let mesh = left(&keyway(), &axis(), &|| false).unwrap();
+        let mesh = left(&keyway(), &axis(), &crate::stock::NEVER).unwrap();
         let v = volume(&mesh);
         assert!((v - PI * 4000. + 175.485).abs() < 8., "{v}");
         // Its corner lines are sharp: every corner of the mesh in the key is
@@ -1467,7 +1467,7 @@ mod tests {
         ));
         // And the mesh has the ridge: 0.05 under its top a place is 0.035
         // from either groove, more than the error.
-        let mesh = left(&cuts, &axis(), &|| false).unwrap();
+        let mesh = left(&cuts, &axis(), &crate::stock::NEVER).unwrap();
         volume(&mesh);
         for k in 0..=40 {
             let p = [4. + 0.05 * f64::from(k), 0., 19.192_885 - 0.05];
@@ -1518,7 +1518,7 @@ mod tests {
         // Its walls are at 3 at least and 3 + 20 sin 0.0005 = 3.01 at most.
         assert!(proven(&cuts, wall(3.005)));
         assert!(!proven(&cuts, wall(2.95)) && !proven(&cuts, wall(3.08)));
-        left(&cuts, &axis(), &|| false).unwrap();
+        left(&cuts, &axis(), &crate::stock::NEVER).unwrap();
     }
 
     #[test]

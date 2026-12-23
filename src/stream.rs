@@ -2441,8 +2441,8 @@ impl StreamReceiver {
                 RunStock::Dexel(Box::new(before.restore(spec)?))
             }
             _ => match manifest.mill_turn() {
-                Some(job) => RunStock::Dexel(Box::new(job.starting_stock(&|| false)?)),
-                None => manifest.stock.initial_stock(&|| false)?,
+                Some(job) => RunStock::Dexel(Box::new(job.starting_stock(&crate::stock::NEVER)?)),
+                None => manifest.stock.initial_stock(&crate::stock::NEVER)?,
             },
         };
         let identity = identity_bytes(&manifest)?;
@@ -4630,29 +4630,34 @@ mod tests {
                 &motion,
                 1.,
                 manifest.sweep,
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         let delta: StockDelta =
             serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
-        wire.push_cached_motion(motion.clone(), delta, DEFAULT_FRAME_LIMIT, &|| false)
-            .unwrap();
+        wire.push_cached_motion(
+            motion.clone(),
+            delta,
+            DEFAULT_FRAME_LIMIT,
+            &crate::stock::NEVER,
+        )
+        .unwrap();
         assert!(
             wire.stock()
                 .unwrap()
-                .committed_clearance(1e-5, &|| false)
+                .committed_clearance(1e-5, &crate::stock::NEVER)
                 .unwrap()
                 .is_empty()
         );
         let mut native = StreamProducer::new(manifest).unwrap();
         native
-            .push_motion(motion, DEFAULT_FRAME_LIMIT, &|| false)
+            .push_motion(motion, DEFAULT_FRAME_LIMIT, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(
             native
                 .stock()
                 .unwrap()
-                .committed_clearance(1e-5, &|| false)
+                .committed_clearance(1e-5, &crate::stock::NEVER)
                 .unwrap()
                 .len(),
             1

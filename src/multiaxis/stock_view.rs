@@ -192,7 +192,14 @@ mod tests {
         let mut sides = [0, 0];
         for k in 0..40 {
             let tip = [14. + 0.35 * k as f64, 10., 21.];
-            let got = clear(&stock, &tool, (tip, axis), (tip, axis), &|| false).unwrap();
+            let got = clear(
+                &stock,
+                &tool,
+                (tip, axis),
+                (tip, axis),
+                &crate::stock::NEVER,
+            )
+            .unwrap();
             let mut meets = false;
             let side = [0., 1., 0.];
             let up = [-axis[2], 0., axis[0]];
@@ -228,15 +235,42 @@ mod tests {
         let left = unit([-1., 0., 0.05]).unwrap();
         let right = unit([1., 0., 0.05]).unwrap();
         let tip = [10., 10., 22.];
-        assert!(clear(&stock, &tool, (tip, left), (tip, right), &|| false).unwrap());
+        assert!(
+            clear(
+                &stock,
+                &tool,
+                (tip, left),
+                (tip, right),
+                &crate::stock::NEVER
+            )
+            .unwrap()
+        );
         // Beside it, leaning away at both ends, but swung through the
         // block between them.
         let beside = [25., 10., 10.];
         let front = unit([-0.05, -1., 0.]).unwrap();
         let back = unit([-0.05, 1., 0.]).unwrap();
         for a in [front, back] {
-            assert!(clear(&stock, &tool, (beside, a), (beside, a), &|| false).unwrap());
+            assert!(
+                clear(
+                    &stock,
+                    &tool,
+                    (beside, a),
+                    (beside, a),
+                    &crate::stock::NEVER
+                )
+                .unwrap()
+            );
         }
-        assert!(!clear(&stock, &tool, (beside, front), (beside, back), &|| false).unwrap());
+        assert!(
+            !clear(
+                &stock,
+                &tool,
+                (beside, front),
+                (beside, back),
+                &crate::stock::NEVER
+            )
+            .unwrap()
+        );
     }
 }

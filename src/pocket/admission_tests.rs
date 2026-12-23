@@ -76,7 +76,7 @@ fn fixture(
         m.stock.height().unwrap(),
         [lo[0] - 21., lo[1] - 21., 12.],
         1,
-        &|| false,
+        &crate::stock::NEVER,
     )
     .unwrap()
 }

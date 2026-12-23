@@ -625,7 +625,7 @@ mod tests {
     fn a_fan_round_a_hole_becomes_even_triangles_of_the_same_surface() {
         let (mut v, mut t) = plate(40., 20., 256);
         let (v0, t0) = (v.clone(), t.clone());
-        let done = flats(&mut v, &mut t, 4., 1e-9, &|| false).unwrap();
+        let done = flats(&mut v, &mut t, 4., 1e-9, &crate::stock::NEVER).unwrap();
         assert_eq!(done.patches, 1);
         assert_eq!(done.triangles_before, t0.len());
         assert_eq!(done.triangles_after, t.len());
@@ -700,7 +700,7 @@ mod tests {
         assert!(held < t.len() / 20, "{held} of {}", t.len());
         // The same again from the same input.
         let (mut v2, mut t2) = (v0.clone(), t0.clone());
-        flats(&mut v2, &mut t2, 4., 1e-9, &|| false).unwrap();
+        flats(&mut v2, &mut t2, 4., 1e-9, &crate::stock::NEVER).unwrap();
         assert_eq!((v2, t2), (v, t));
     }
 
@@ -715,7 +715,7 @@ mod tests {
         ];
         let mut t = vec![[0, 1, 2], [0, 2, 3]];
         assert_eq!(
-            flats(&mut v, &mut t, 1., 1e-9, &|| false).unwrap(),
+            flats(&mut v, &mut t, 1., 1e-9, &crate::stock::NEVER).unwrap(),
             Remeshed::default()
         );
         // A fan of long triangles that is not flat: a cone's side.
@@ -730,14 +730,14 @@ mod tests {
             .collect();
         let before = t.clone();
         assert_eq!(
-            flats(&mut v, &mut t, 1., 1e-9, &|| false).unwrap(),
+            flats(&mut v, &mut t, 1., 1e-9, &crate::stock::NEVER).unwrap(),
             Remeshed::default()
         );
         assert_eq!(t, before);
         // A flat fan whose triangles are not long for the size asked.
         let (mut v, mut t) = plate(40., 20., 256);
         assert_eq!(
-            flats(&mut v, &mut t, 30., 1e-9, &|| false).unwrap(),
+            flats(&mut v, &mut t, 30., 1e-9, &crate::stock::NEVER).unwrap(),
             Remeshed::default()
         );
     }
@@ -759,7 +759,7 @@ mod tests {
         let mut v: Vec<Vec3> = v0.iter().map(|&p| turn(p)).collect();
         let mut t = t0.clone();
         let given = v.clone();
-        let done = flats(&mut v, &mut t, 4., 1e-9, &|| false).unwrap();
+        let done = flats(&mut v, &mut t, 4., 1e-9, &crate::stock::NEVER).unwrap();
         assert_eq!(done.patches, 1);
         assert!((area(&v, &t) - area(&given, &t0)).abs() < 1e-8);
         let n = turn([0., 0., 1.]);

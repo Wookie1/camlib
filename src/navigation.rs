@@ -268,7 +268,7 @@ mod tests {
             &stock,
             manifest.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         let points = competing_bridge_points();
@@ -279,7 +279,7 @@ mod tests {
                 (Stroke::line(points[2], points[3]), 1.),
             ],
             GraphOptions { starting_work: 0 },
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         assert_eq!(result.tours.len(), 1);
@@ -312,11 +312,20 @@ mod tests {
         groups.join(0, 1);
         groups.join(2, 3);
         let radii = [1.; 4];
-        let mut search = pairs::Pairs::new(&points, &radii, &mut groups, &|| false).unwrap();
-        let (_, length, a, b) = search.next(&mut groups, &|| false).unwrap().unwrap();
+        let mut search =
+            pairs::Pairs::new(&points, &radii, &mut groups, &crate::stock::NEVER).unwrap();
+        let (_, length, a, b) = search
+            .next(&mut groups, &crate::stock::NEVER)
+            .unwrap()
+            .unwrap();
         assert_eq!((a, b), (0, 2));
         assert_eq!(length.to_bits(), 4630074070701655572);
         groups.join(a, b);
-        assert!(search.next(&mut groups, &|| false).unwrap().is_none());
+        assert!(
+            search
+                .next(&mut groups, &crate::stock::NEVER)
+                .unwrap()
+                .is_none()
+        );
     }
 }

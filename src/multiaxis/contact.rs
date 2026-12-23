@@ -629,7 +629,7 @@ mod tests {
         // (2 x/100, 6 y/100, 1), and at the origin S is diag(-0.02, -0.06).
         // Cells of 1 mm: the diagonal's sag is at most 0.06 * 2 / 8 = 0.015.
         let z = |x: f64, y: f64| -(x * x + 3. * y * y) / 100.;
-        let s = DriveSurface::new(&mesh(field(20, 10., z), 0.015), &|| false).unwrap();
+        let s = DriveSurface::new(&mesh(field(20, 10., z), 0.015), &crate::stock::NEVER).unwrap();
         for p in [[0.3, 0.4], [-4.7, 2.2], [6.1, -5.9]] {
             let foot = s.nearest([p[0], p[1], z(p[0], p[1])]);
             let q = foot.point;
@@ -647,7 +647,7 @@ mod tests {
         // A roof: 45 degrees either side of a ridge. Its edge is a crease,
         // so the normal beside it is the face's own.
         let roof = field(4, 4., |x, _| -x.abs());
-        let s = DriveSurface::new(&mesh(roof, 0.01), &|| false).unwrap();
+        let s = DriveSurface::new(&mesh(roof, 0.01), &crate::stock::NEVER).unwrap();
         let foot = s.nearest([0.001, 0.5, -0.001]);
         let face = unit([1., 0., 1.]).unwrap();
         assert!(angle_between(s.normal(&foot), face) < 1e-12);
@@ -658,14 +658,16 @@ mod tests {
     fn facets_that_disagree_on_the_outside_are_refused() {
         let mut t = field(2, 1., |_, _| 0.);
         t[3].swap(0, 1);
-        let e = DriveSurface::new(&mesh(t, 0.), &|| false).err().unwrap();
+        let e = DriveSurface::new(&mesh(t, 0.), &crate::stock::NEVER)
+            .err()
+            .unwrap();
         assert!(e.contains("which side"), "{e}");
     }
 
     #[test]
     fn the_nearest_point_is_the_nearest_of_every_facet() {
         let t = field(9, 5., |x, y| (x * 0.7).sin() + 0.2 * y);
-        let s = DriveSurface::new(&mesh(t.clone(), 0.05), &|| false).unwrap();
+        let s = DriveSurface::new(&mesh(t.clone(), 0.05), &crate::stock::NEVER).unwrap();
         for k in 0..40 {
             let a = k as f64;
             let p = [

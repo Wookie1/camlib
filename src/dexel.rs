@@ -409,7 +409,7 @@ fn volumes(grid: DexelGrid, rays: &[Vec<Ray>; 3]) -> ([[f64; 2]; 3], [f64; 2]) {
 
 impl DexelStock {
     pub fn new(spec: DexelStockSpec) -> Result<Self, String> {
-        Self::start(spec, &|| false)
+        Self::start(spec, &crate::stock::NEVER)
     }
     /// The stock before the first cut: the box, or the blank in it.
     pub fn start(spec: DexelStockSpec, cancel: &impl CancelSignal) -> Result<Self, String> {
@@ -596,7 +596,7 @@ impl DexelStock {
         let grid = spec.grid()?;
         let mut start_mm3 = [spec.box_mm3(); 2];
         if let Some(blank) = &spec.blank {
-            let start = blank.rays(&spec, grid, &|| false)?;
+            let start = blank.rays(&spec, grid, &crate::stock::NEVER)?;
             start_mm3 = volumes(grid, &start).1;
             let within = |a: &Spans, b: &Spans| contains(a.as_slice(), b.as_slice());
             for (start, list) in start.iter().zip(&rays) {

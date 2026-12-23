@@ -2042,7 +2042,7 @@ mod preparation_tests {
     #[test]
     fn node_capacity_covers_exactly_the_balanced_tree_without_reallocation() {
         for count in 1..=257 {
-            let prepared = mesh(count).prepare(0., 1e-6, &|| false).unwrap();
+            let prepared = mesh(count).prepare(0., 1e-6, &crate::stock::NEVER).unwrap();
             assert_eq!(
                 prepared.nodes.capacity(),
                 prepared.nodes.len(),

@@ -495,7 +495,7 @@ mod tests {
     fn translated_boxes_check_entire_paths_and_offset_ranges() {
         let mut work = Budget {
             remaining: 100000,
-            cancel: &|| false,
+            cancel: &crate::stock::NEVER,
         };
         let a = Solid::Box {
             min_mm: [-1.; 3],

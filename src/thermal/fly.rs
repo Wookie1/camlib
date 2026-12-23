@@ -491,7 +491,7 @@ mod tests {
         }
     }
     fn sweeps(edges: &[Edge], fly: &FlyCut) -> Vec<Sweep> {
-        plan(edges, fly, [0., 0.], GUARD, &|| false).unwrap()
+        plan(edges, fly, [0., 0.], GUARD, &crate::stock::NEVER).unwrap()
     }
     fn all_steps(sweeps: &[Sweep], z_travel: Option<f64>) -> Vec<Step> {
         let mut pos = [0., 0., 7.];

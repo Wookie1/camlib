@@ -2576,7 +2576,7 @@ mod tests {
             blank: None,
         })
         .unwrap();
-        let mut s = RadialStock::read(&stock, &axis(), &|| false).unwrap();
+        let mut s = RadialStock::read(&stock, &axis(), &crate::stock::NEVER).unwrap();
         // Never below the square, and above it by less than a cell and a
         // half (a cell's own corner, over the width of the cells it meets).
         for k in 0..720 {

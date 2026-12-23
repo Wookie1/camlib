@@ -272,7 +272,9 @@ mod tests {
             z: [0., -0.6, 0.8],
         };
         let spec = stock.setup_box(&frame, Some(0.25));
-        let view = stock.setup_view(&spec, &frame, &|| false).unwrap();
+        let view = stock
+            .setup_view(&spec, &frame, &crate::stock::NEVER)
+            .unwrap();
         let [nx, ny] = view.dimensions();
         let step = view.cell_widths_mm();
         let mut seen = 0;
