@@ -459,8 +459,7 @@ enum PassOutcome {
     /// There was nothing to cut from its start.
     Nothing,
     /// No width was proven from a start moved up to the front
-    /// (`PassEntry::Front`). The link that brings the cutter there is no
-    /// narrower for a narrower pass, so the pass is to stand off instead.
+    /// (`PassEntry::Front`): the pass is to stand off instead.
     FrontUnproven,
     /// No width was proven, and less material is within the cutter's reach
     /// than one step of the narrowest pass takes: it is left, and the text
@@ -4387,18 +4386,27 @@ impl EngagementFrontPlan {
     fn line(&mut self, a: Vec3, b: Vec3, kind: MoveKind) {
         self.queue(Curve::Line { start: a, end: b }, kind, None);
     }
-    /// A stay-down link at depth. With a link feed, the stretches whose
-    /// whole cutter footprint the committed stock's whole-cell upper bounds
-    /// prove clear of stock (`Stock::may_remove_material`, the bounds the
-    /// stream's stock checks read) run at the link feed; every other stretch
-    /// keeps the cutting feed, and the fast stretch ends before the cutter
-    /// could reach possible stock. Stretches are at most `LINK_PIECE` long
-    /// so a link that only grazes stock near one end is fast elsewhere.
+    /// A stay-down link at depth. With a link feed, the stretches proven clear
+    /// of stock run at it, and every other keeps the cutting feed. A stretch
+    /// is clear where the committed stock's whole-cell upper bounds hold
+    /// nothing under the cutter (`Stock::may_remove_material`, the bounds the
+    /// stream's stock checks read), or where the committed sweeps prove the
+    /// whole tool clear along it (`cleared_link`) and no cell it touches may
+    /// be found cut by it (`Stock::cells_a_sweep_may_settle`: a cell that two
+    /// earlier cuts cleared between them can keep its bound until a third
+    /// move crosses it, which would then count as the one that cut it).
+    ///
+    /// Where the link leads `onto` a cut, its last bit, a step of the front
+    /// long, keeps the cutting feed whatever is proven: the cutter comes to
+    /// the material at the feed it cuts it with. The rest is judged in
+    /// stretches of at most `LINK_PIECE`, so a link that only grazes stock
+    /// near one end is fast elsewhere.
     fn link(
         &mut self,
         stock: &Stock,
         a: Vec3,
         b: Vec3,
+        onto: bool,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         let Some(fast) = self.link_feed else {
@@ -4409,65 +4417,108 @@ impl EngagementFrontPlan {
         if length == 0. {
             return Ok(());
         }
-        let n = (length / LINK_PIECE).ceil().max(1.) as usize;
-        let at = |i: usize| -> Vec3 {
-            let t = i as f64 / n as f64;
+        let last = if onto {
+            self.step_mm(self.layer.as_ref().unwrap().g.c)
+        } else {
+            0.
+        };
+        // (Not a stretch of nothing before it.)
+        let judged = if length - last > 1e-3 { length - last } else { 0. };
+        let last = length - judged;
+        let at = |d: f64| -> Vec3 {
+            if d >= length {
+                return b;
+            }
+            let t = d / length;
             [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2]]
         };
-        let mut runs: Vec<(Vec3, Vec3, Option<f64>)> = vec![];
+        let n = (judged / LINK_PIECE).ceil() as usize;
+        let end = |i: usize| {
+            if i == n {
+                judged
+            } else {
+                judged * i as f64 / n as f64
+            }
+        };
         // Cells this layer cut keep an upper bound a path error above its
         // depth: material no thicker than the layer's material guard (16
         // tolerances, as `Layer::material`) counts as none.
         let skin = (16. * self.op.tolerance_mm).min(0.1);
+        let [wx, wy] = stock.cell_widths_mm();
+        let touch = self.r + 0.5 * wx.hypot(wy) + 64. * self.op.tolerance_mm;
+        // The cells the whole link may settle, asked for when a stretch needs
+        // it: with what is queued before it, which is committed by then.
+        let mut settled: Option<Vec<Point>> = None;
+        let mut runs: Vec<(Vec3, Vec3, Option<f64>)> = vec![];
         for i in 0..n {
-            let (p, q) = (at(i), if i + 1 == n { b } else { at(i + 1) });
-            let probe = Motion {
-                id: 0,
-                operation: self.op.id.clone(),
-                tool: self.op.tool.clone(),
-                kind: MoveKind::Link,
-                curve: Curve::Line { start: p, end: q },
-                feed_mm_min: Some(fast),
-            };
+            let (p, q) = (at(end(i)), at(end(i + 1)));
+            let stretch = Stroke::line([p[0], p[1]], [q[0], q[1]]);
+            let probe = self.link_motion(stretch);
             let mut work = 1usize << 20;
-            // Fast when whole-cell stock bounds prove the full cutter footprint
-            // clear, or when exact committed sweeps prove the cutter clear and
-            // every stock cell wholly under the cutter (`dist <= r - 0.5*min(wx,wy)`)
-            // is already down at this depth (so no stock cell bound changes).
-            let [wx, wy] = stock.cell_widths_mm();
-            let inner_r = self.r - 0.5 * wx.hypot(wy) - 0.5 * wx.min(wy);
-            let air = !stock.may_remove_material(
+            let empty = !stock.may_remove_material(
                 &probe,
                 self.r,
                 skin,
                 self.op.tolerance_mm,
                 &mut work,
                 cancel,
-            )? || (self.guides.cleared_link(
-                [p[0], p[1]],
-                [q[0], q[1]],
-                p[2],
-                stock,
-                cancel,
-            )? && inner_r > 0.
-                && !stock.may_remove_material(
-                    &probe,
-                    inner_r,
-                    skin,
-                    self.op.tolerance_mm,
-                    &mut work,
-                    cancel,
-                )?);
-            let feed = if air {
+            )?;
+            let quiet = empty || {
+                if settled.is_none() {
+                    let queued: Vec<Motion> = self
+                        .pending
+                        .iter()
+                        .filter(|(curve, kind, _)| {
+                            matches!(kind, MoveKind::Cut | MoveKind::Lead | MoveKind::Link)
+                                && curve.start()[2] == a[2]
+                                && curve.end()[2] == a[2]
+                        })
+                        .filter_map(|(curve, _, _)| flat_stroke(curve))
+                        .map(|s| self.link_motion(s))
+                        .collect();
+                    settled = Some(stock.cells_a_sweep_may_settle(
+                        &self.link_motion(Stroke::line([a[0], a[1]], [b[0], b[1]])),
+                        self.r,
+                        skin,
+                        self.op.tolerance_mm,
+                        &queued,
+                        cancel,
+                    )?);
+                }
+                let path = probe.curve.prepare(self.op.tolerance_mm)?;
+                let axis = crate::verification::AxisSpan::new(&probe, &path, [0., 1.])
+                    .ok_or("engagement_front: a link stretch is not a straight move")?;
+                let cells = settled.as_deref().unwrap_or_default();
+                !cells.iter().any(|c| axis.distance(*c) <= touch)
+            };
+            let clear = empty
+                || (quiet
+                    && self.guides.cleared_link(
+                        stretch.a,
+                        stretch.b,
+                        p[2],
+                        stock,
+                        cancel,
+                    )?);
+            let feed = if clear {
                 Some(fast)
             } else if self.chip_thinning {
+                // Light contact may bring the thinned feed up to the link
+                // feed; not where the stretch may be found to have cut.
                 self.thinned_feed(stock, p, q, skin, fast)
+                    .filter(|feed| *feed < fast || quiet)
             } else {
                 None
             };
             match runs.last_mut() {
                 Some(run) if run.2 == feed => run.1 = q,
                 _ => runs.push((p, q, feed)),
+            }
+        }
+        if last > 0. {
+            match runs.last_mut() {
+                Some(run) if run.2.is_none() => run.1 = b,
+                _ => runs.push((at(judged), b, None)),
             }
         }
         for (p, q, feed) in runs {
@@ -4821,8 +4872,20 @@ impl EngagementFrontPlan {
         if let Some(link) = link {
             return Ok(Some(ApproachChoice::StayDown(link)));
         }
-        // No stay-down link: vertical entry needs the committed sweeps (or
-        // air outside the original stock) to prove the whole column clear.
+        self.come_down(stock, q, toward, cancel)
+    }
+
+    /// A vertical entry at `q`, which needs the committed sweeps (or air
+    /// outside the original stock) to prove the whole column clear. `None`:
+    /// they do not.
+    fn come_down(
+        &self,
+        stock: &Stock,
+        q: Point,
+        toward: Point,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<ApproachChoice>, String> {
+        let z = self.z;
         let (height, _) = self
             .guides
             .cleared_entry_start(q, 0., z, Some(stock), cancel)?;
@@ -5072,10 +5135,38 @@ impl EngagementFrontPlan {
             self.layer.as_mut().unwrap().journal.clear();
             let base = self.checkpoint();
             let mut front = q_front;
-            let (outcome, arrival) = loop {
+            let mut approach = approach;
+            let planned = loop {
                 let arrival = self
                     .queue_approach(stock, &approach, q, front, cancel)
                     .inspect_err(|_| self.rollback(&base))?;
+                // The way is chosen on the grid, which only estimates what a
+                // link grazes, and no narrower pass changes the way to it. So
+                // it is proven first: failing that it ends at the standoff,
+                // and failing that the cutter lifts and comes down there.
+                if !self
+                    .legs_are_proven(stock, &arrival, base.pending, cancel)
+                    .inspect_err(|_| self.rollback(&base))?
+                {
+                    self.rollback(&base);
+                    if arrival.start != q {
+                        front = None;
+                        continue;
+                    }
+                    approach = match approach {
+                        ApproachChoice::StayDown(_) => {
+                            match self.come_down(stock, q, dir, cancel)? {
+                                Some(vertical) => vertical,
+                                None => break None,
+                            }
+                        }
+                        ApproachChoice::Vertical { proven, .. } => ApproachChoice::Vertical {
+                            proven,
+                            descent: None,
+                        },
+                    };
+                    continue;
+                }
                 let entry = if arrival.start != q {
                     PassEntry::Front
                 } else {
@@ -5089,8 +5180,13 @@ impl EngagementFrontPlan {
                         self.rollback(&base);
                         front = None;
                     }
-                    outcome => break (outcome, arrival),
+                    outcome => break Some((outcome, arrival)),
                 }
+            };
+            let Some((outcome, arrival)) = planned else {
+                self.report.unproven_air_starts += 1;
+                self.mark_dead(q, 1);
+                continue;
             };
             let pts = match outcome {
                 PassOutcome::Cut(pts) => pts,
@@ -5125,6 +5221,54 @@ impl EngagementFrontPlan {
             self.report.passes += 1;
             return Ok(true);
         }
+    }
+
+    /// Whether every link of the way queued to a pass (since `from`) is proven
+    /// within the engagement limit, each leg whole (`Arrival`). Counted in
+    /// the report as `prove` counts them.
+    fn legs_are_proven(
+        &mut self,
+        stock: &Stock,
+        arrival: &Arrival,
+        from: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        if arrival.legs.is_empty() {
+            return Ok(true);
+        }
+        let corner = self.max_corner_engagement_deg.unwrap_or(180.);
+        let limit = self.report.engagement_limit_deg.min(corner);
+        let (mut scene, cursor) = self.committed_scene(stock, cancel)?;
+        let committed = scene.mark();
+        let (mut proven, mut upper) = (true, 0f64);
+        for &leg in &arrival.legs {
+            let motion = self.link_motion(leg);
+            let options = EngagementOptions::default();
+            let report = scene.check_leading(&motion, self.r, limit, options, cancel)?;
+            #[cfg(test)]
+            let report = match tests::review_reasons(&motion) {
+                Some((reason, _)) => tests::forced_report(reason),
+                None => report,
+            };
+            if report.status != EngagementStatus::Bounded {
+                proven = false;
+                break;
+            }
+            upper = upper.max(report.upper_angle_deg);
+            self.sweep_along(&mut scene, leg)?;
+        }
+        scene.restore(committed);
+        self.proof = Some((scene, cursor));
+        if proven {
+            let links = self.pending.iter().skip(from);
+            self.report.engagement_proved_strokes +=
+                links.filter(|(_, kind, _)| *kind == MoveKind::Link).count();
+            if upper > self.report.proven_max_engagement_deg {
+                self.report.proven_max_engagement_deg = upper;
+                self.report.proven_max_engagement_mm = self.r * (1. - upper.to_radians().cos());
+            }
+        }
+        Ok(proven)
     }
 
     /// Whether the exact proof finds no contact at all along `s` at this
@@ -5192,9 +5336,11 @@ impl EngagementFrontPlan {
     /// would run through air, or the cutter comes down for the pass, is there
     /// a link of its own.
     ///
-    /// What the pass cuts is unchanged: the rest of its strokes, every one
-    /// proven already. So are the marks on the grid: what is no longer passed
-    /// over was clear. And none of it depends on the link feed or on how the
+    /// What the pass cuts is unchanged: the rest of its strokes, proven again
+    /// without the moves that are left out where those come near them
+    /// (`proven_without`); if one is not, the pass stays as it was. The marks
+    /// on the grid are unchanged too: what is no longer passed over was
+    /// clear. And none of it depends on the link feed or on how the
     /// cutter comes down (`Arrival`).
     ///
     /// Returns whether the pass stands. One that meets nothing from end to
@@ -5275,18 +5421,9 @@ impl EngagementFrontPlan {
                 scene.restore(at_start);
                 let step = self.clear_way(&scene, from, moved, cancel)?;
                 scene.restore(before_last);
-                if arrival.comes_down {
-                    if step {
-                        way = Some((s, free, Stroke::line(from, moved), first));
-                        if let Some(leg) = last
-                            && last_idle
-                            && self.clear_way(&scene, leg.a, moved, cancel)?
-                        {
-                            way = Some((s, free, Stroke::line(leg.a, moved), arrival.last_leg));
-                        }
-                    }
-                } else if let Some(leg) = last
+                if let Some(leg) = last
                     && last_idle
+                    && !arrival.comes_down
                 {
                     for part in [1., 0.75, 0.5, 0.25] {
                         let end = to(part * free);
@@ -5297,7 +5434,7 @@ impl EngagementFrontPlan {
                         }
                     }
                 }
-                if way.is_none() && step && at > first {
+                if way.is_none() && step && (at > first || arrival.comes_down) {
                     way = Some((s, free, Stroke::line(from, moved), first));
                 }
             }
@@ -5308,30 +5445,111 @@ impl EngagementFrontPlan {
             return Ok(true);
         };
         let mut rest = self.pending.split_off(from);
+        let undo = (rest.clone(), self.report.clone());
+        // Where the cutter no longer goes.
+        let mut gone = vec![stroke_part(s, 0., free)];
         for (curve, _, feed) in rest.drain(..at - from) {
-            let gone = flat_stroke(&curve).map_or(0., stroke_length);
+            let stroke = flat_stroke(&curve);
+            let length = stroke.map_or(0., stroke_length);
+            gone.extend(stroke);
             if matches!(curve, Curve::Arc { .. }) {
                 self.report.arcs -= 1;
             }
+            self.report.engagement_proved_strokes -= 1;
             // `link` counts the leg that replaces this one.
             if feed.is_some() && feed == self.link_feed {
                 self.report.fast_links -= 1;
-                self.report.fast_link_mm -= gone;
+                self.report.fast_link_mm -= length;
             } else if feed.is_some() {
                 self.report.thinned_links -= 1;
-                self.report.thinned_link_mm -= gone;
+                self.report.thinned_link_mm -= length;
             }
         }
         rest[0].0 = stroke_part(s, free, 1.).curve(z);
+        // One link for the strokes left out and, where it replaces it, the
+        // last leg, whatever number of moves that was queued as.
         self.report.certified_strokes += 1;
+        self.report.certified_strokes -= (at - first) + usize::from(from < first);
         self.link(
             stock,
             [link.a[0], link.a[1], z],
             [link.b[0], link.b[1], z],
+            true,
             cancel,
         )?;
+        self.report.engagement_proved_strokes += self.pending.len() - from;
         self.pending.extend(rest);
+        if !self.proven_without(stock, base.pending, from, &gone, cancel)? {
+            self.pending.truncate(from);
+            self.pending.extend(undo.0);
+            self.report = undo.1;
+        }
         Ok(true)
+    }
+
+    /// Whether the strokes queued from `changed` on are proven within the
+    /// engagement limit as the queue stands now. Their proofs were made with
+    /// the cutter going along `gone` before them: that cleared nothing, but a
+    /// proof took it for cleared, so each stroke that comes near enough to
+    /// have used it is proven again without it. Strokes queued since `from`
+    /// are the premises, as in `prove`.
+    fn proven_without(
+        &mut self,
+        stock: &Stock,
+        from: usize,
+        changed: usize,
+        gone: &[Stroke],
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let tolerance = self.op.tolerance_mm;
+        let corner = self.max_corner_engagement_deg.unwrap_or(180.);
+        let limit = self.report.engagement_limit_deg.min(corner);
+        let extent = |s: Stroke| -> Result<[Vec3; 2], String> {
+            let bounds = s.curve(0.).prepare(tolerance)?.bounds();
+            Ok([bounds.min, bounds.max])
+        };
+        let gone = gone
+            .iter()
+            .filter(|s| stroke_length(**s) > 0.)
+            .map(|s| extent(*s))
+            .collect::<Result<Vec<_>, String>>()?;
+        let near = 2. * self.r + 64. * tolerance;
+        let (mut scene, cursor) = self.committed_scene(stock, cancel)?;
+        let committed = scene.mark();
+        let mut proven = true;
+        for i in from..self.pending.len() {
+            let (curve, kind, _) = &self.pending[i];
+            let kind = *kind;
+            if !matches!(kind, MoveKind::Cut | MoveKind::Link | MoveKind::Lead)
+                || curve.start()[2] != curve.end()[2]
+            {
+                continue;
+            }
+            let Some(s) = flat_stroke(curve) else {
+                continue;
+            };
+            if i >= changed && kind != MoveKind::Lead {
+                let [low, high] = extent(s)?;
+                let reaches = gone.iter().any(|[a, b]| {
+                    (0..2).all(|k| low[k] <= b[k] + near && a[k] <= high[k] + near)
+                });
+                let options = EngagementOptions::default();
+                let motion = self.link_motion(s);
+                if reaches
+                    && scene
+                        .check_leading(&motion, self.r, limit, options, cancel)?
+                        .status
+                        != EngagementStatus::Bounded
+                {
+                    proven = false;
+                    break;
+                }
+            }
+            self.sweep_along(&mut scene, s)?;
+        }
+        scene.restore(committed);
+        self.proof = Some((scene, cursor));
+        Ok(proven)
     }
 
     /// A straight last leg from `a` to `front`, if there is one that meets
@@ -5403,14 +5621,14 @@ impl EngagementFrontPlan {
                     self.report.routed_links += 1;
                 }
                 let mut at = here;
-                for w in waypoints {
+                for (i, w) in waypoints.into_iter().enumerate() {
                     self.report.certified_strokes += 1;
                     let next = [w[0], w[1], z];
                     if at != next {
                         arrival.last_leg = self.pending.len();
                         arrival.legs.push(Stroke::line([at[0], at[1]], w));
                     }
-                    self.link(stock, at, next, cancel)?;
+                    self.link(stock, at, next, i + 1 == legs, cancel)?;
                     at = next;
                 }
             }
@@ -5430,7 +5648,7 @@ impl EngagementFrontPlan {
                 self.report.certified_strokes += 1;
                 arrival.last_leg = self.pending.len();
                 arrival.legs.push(Stroke::line(p, q));
-                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], cancel)?;
+                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], true, cancel)?;
                 self.report.lifts += 1;
                 self.report.stock_edge_entries += 1;
                 self.report.offset_descents += 1;
@@ -5480,9 +5698,9 @@ impl EngagementFrontPlan {
         (self.width - STEER_MARGIN_CELLS * c).max(0.5 * self.width)
     }
 
-    /// Follow the front from `start`, emit its cuts and prove every feed
-    /// stroke queued since `from` (the link or entry before them included)
-    /// within the engagement limit. A pass with an unproven stroke is
+    /// Follow the front from `start`, emit its cuts and prove each of them
+    /// within the engagement limit, with the strokes queued since `from` (the
+    /// link or entry before them) as premises. A pass with an unproven stroke is
     /// planned again with a narrower steering width.
     ///
     /// Where none is proven down to half the width the pass has run into
@@ -5515,8 +5733,9 @@ impl EngagementFrontPlan {
         let mut cleared = false;
         // The points of the last stroke kept, for the next to go on from.
         let mut tail: Vec<Point> = vec![];
-        // Strokes queued before this index are proven already: premises only.
-        let mut proven = from;
+        // Strokes queued before this index are premises only: what brought
+        // the cutter to `start` is entry motion or proven by the caller.
+        let mut proven = self.pending.len();
         loop {
             let mark = self.checkpoint();
             // Every error below leaves the attempt: what follow, emit_cuts
@@ -5652,7 +5871,8 @@ impl EngagementFrontPlan {
     /// smooth pass came out as a string of short arcs. Where one stroke fits
     /// on across the joint, and it and the rest are proven like any other,
     /// it takes the place of the last. Returns the points the strokes are
-    /// fitted to then, and otherwise `None`, with the queue as it was.
+    /// fitted to then, and otherwise `None`, with the queue as it was: a
+    /// longer stroke whose own proof is not bounded is never queued.
     fn emit_across(
         &mut self,
         stock: &Stock,
@@ -5699,6 +5919,8 @@ impl EngagementFrontPlan {
         self.pending.truncate(last);
         self.pending.push_back(held);
         self.report = report;
+        // The strokes tried are not queued, so nor are their proofs kept.
+        self.proof_memo.strokes.truncate(last - from);
         across.map(|_| None)
     }
 
@@ -6354,10 +6576,11 @@ impl EngagementFrontPlan {
                     self.report.routed_links += 1;
                 }
                 let mut at = here;
-                for w in link.waypoints {
+                let legs = link.waypoints.len();
+                for (i, w) in link.waypoints.into_iter().enumerate() {
                     self.report.certified_strokes += 1;
                     let next = [w[0], w[1], z];
-                    self.link(stock, at, next, cancel)?;
+                    self.link(stock, at, next, i + 1 == legs, cancel)?;
                     at = next;
                 }
                 Ok(true)
@@ -6373,7 +6596,7 @@ impl EngagementFrontPlan {
                     layer.cut(s, r);
                 }
                 self.report.certified_strokes += 1;
-                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], cancel)?;
+                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], true, cancel)?;
                 self.report.offset_descents += 1;
                 self.report.lifts += 1;
                 Ok(true)
@@ -10210,13 +10433,22 @@ mod tests {
         side: f64,
         vertices: Option<serde_json::Value>,
     ) -> (EngagementFrontPlan, Stock) {
+        grid_plan(side, vertices, 5.)
+    }
+
+    /// `bounded_grid_plan` on a stock of cells about `cell` mm wide.
+    fn grid_plan(
+        side: f64,
+        vertices: Option<serde_json::Value>,
+        cell: f64,
+    ) -> (EngagementFrontPlan, Stock) {
         let mut value: serde_json::Value = serde_json::from_str(include_str!(
             "../../fixtures/operations/adaptive-pocket.json"
         ))
         .unwrap();
         value["stock"]["min_mm"] = serde_json::json!([0., 0., 0.]);
         value["stock"]["max_mm"] = serde_json::json!([side, side, 10.]);
-        value["stock"]["cell_size_mm"] = 5.into();
+        value["stock"]["cell_size_mm"] = cell.into();
         if let Some(vertices) = vertices {
             value["operations"][0]["region"]["components"][0]["outer"]["vertices"] = vertices;
         }
@@ -11107,7 +11339,12 @@ mod tests {
     /// up), with the cutter in the far arm at (18.5, 7): the next pass is
     /// along the strip, and the way to it leads round the inner corner.
     fn strip_along_the_wall() -> (EngagementFrontPlan, Stock) {
-        let (mut plan, mut stock) = bounded_grid_plan(26., None);
+        strip_in_cells(5.)
+    }
+
+    /// `strip_along_the_wall` in a stock of cells about `cell` mm wide.
+    fn strip_in_cells(cell: f64) -> (EngagementFrontPlan, Stock) {
+        let (mut plan, mut stock) = grid_plan(26., None, cell);
         let m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
             "../../fixtures/operations/adaptive-pocket.json"
         ))
@@ -11503,6 +11740,96 @@ mod tests {
         let across = plan.emit_across(&stock, &tail, &corner, 0, 1, &NeverCancelled);
         assert_eq!(across, Ok(None));
         assert_eq!(plan.pending.len(), 1);
+    }
+
+    #[test]
+    fn a_link_feed_ends_before_the_cut_and_settles_no_cell() {
+        // Stock cells of 0.4 mm, as the pocket's own job has: the floor the
+        // rows cleared is known clear, and the link to the strip crosses it
+        // fast. Committed move by move, no fast link changes a cell, and the
+        // last bit before the cut has the cutting feed.
+        let (plan, mut stock) = strip_in_cells(0.4);
+        let mut plan = plan.with_link_feed(Some(3000.), false);
+        assert!(plan.plan_pass(&stock, &NeverCancelled).unwrap());
+        let m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let tool = m.tools[0].prepare().unwrap();
+        let first = plan.pending.iter().position(|p| p.1 == MoveKind::Cut);
+        let last = &plan.pending[first.unwrap() - 1];
+        assert_eq!((last.1, last.2), (MoveKind::Link, None));
+        let [a, b] = [last.0.start(), last.0.end()];
+        assert!((b[0] - a[0]).hypot(b[1] - a[1]) >= 0.2 - 1e-9, "{last:?}");
+        let mut fast = 0.;
+        for (id, (curve, kind, feed)) in plan.pending.iter().enumerate() {
+            let motion = Motion {
+                id: 100 + id as u64,
+                operation: plan.op.id.clone(),
+                tool: plan.op.tool.clone(),
+                kind: *kind,
+                curve: curve.clone(),
+                feed_mm_min: feed.or(Some(plan.op.feed_mm_min)),
+            };
+            let delta = stock
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NeverCancelled)
+                .unwrap();
+            if *feed == Some(3000.) {
+                assert_eq!(*kind, MoveKind::Link);
+                assert_eq!(delta.stats().changed_cells, 0, "{motion:?}");
+                fast += curve.prepare(1e-5).unwrap().length_mm();
+            }
+            stock.apply_delta(&delta).unwrap();
+        }
+        assert!(fast > 5., "{fast} mm at the link feed");
+    }
+
+    #[test]
+    fn a_link_nothing_proves_is_replaced_by_a_lift() {
+        // No bound is found for any link. No width of pass changes that, so
+        // it is no reason to refuse the level: the cutter lifts and comes
+        // down where the pass starts, a column the rows cleared.
+        fn any_link(motion: &Motion) -> bool {
+            motion.kind == MoveKind::Link
+        }
+        let (mut plan, stock) = strip_along_the_wall();
+        force_where(any_link, UnresolvedReason::Resolution);
+        let planned = plan.plan_pass(&stock, &NeverCancelled);
+        force(None);
+        assert_eq!(planned, Ok(true));
+        assert!(plan.pending.iter().all(|p| p.1 != MoveKind::Link));
+        assert!(plan.pending.iter().any(|p| p.1 == MoveKind::Cut));
+        assert_eq!((plan.report.lifts, plan.report.stay_down_links), (1, 0));
+        for w in plan.pending.make_contiguous().windows(2) {
+            assert_eq!(w[0].0.end(), w[1].0.start());
+        }
+    }
+
+    #[test]
+    fn a_descent_beside_the_entry_changes_no_cut() {
+        // The cutter comes down for the strip from above, in 0.4 mm cells.
+        // The strip's face, x = 4, is the edge of a column of cells: the row
+        // at x = 6 only just touches it, so that column (4 to 4.4) keeps the
+        // stock top, Z10. The pass starts at x = 6.15 or 6.25, two cells of
+        // 0.1 mm off the face, where the 2 mm cutter reaches over it: a rapid
+        // there must stop above Z10, 2 mm over the floor. Two stock cells
+        // back, at x = 7 or so, it reaches no further than x = 5 and may come
+        // down to the floor. So with a rapid descent the cutter comes down
+        // there and feeds across, and without one it plunges at the entry.
+        let cuts = |descent: Option<f64>, beside: usize| -> Vec<Curve> {
+            let (plan, stock) = strip_in_cells(0.4);
+            let mut plan = plan.with_rapid_descent(descent);
+            plan.position = [18.5, 7., 12.];
+            assert!(plan.plan_pass(&stock, &NeverCancelled).unwrap());
+            assert_eq!(plan.report.offset_descents, beside, "{:?}", plan.pending);
+            let all = plan.pending.iter();
+            all.filter(|p| p.1 == MoveKind::Cut)
+                .map(|p| p.0.clone())
+                .collect()
+        };
+        let (plunged, beside) = (cuts(None, 0), cuts(Some(0.25), 1));
+        assert!(!plunged.is_empty());
+        assert_eq!(plunged, beside);
     }
 
     #[test]

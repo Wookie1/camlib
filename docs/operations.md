@@ -755,9 +755,12 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   - `link_feed_mm_min`: between passes the cutter returns at depth across
     stock it has already cut (a stay-down link). Without this option those
     links run at `feed_mm_min`. With it, each stretch of a link (at most
-    2 mm) whose whole cutter footprint the committed stock's cell bounds
-    prove clear of stock runs at this feed; a stretch that may touch stock
-    (beside a wall's skin, or entering the next pass) keeps `feed_mm_min`.
+    2 mm) proven clear of stock runs at this feed: by the committed stock's
+    cell bounds under the whole cutter, or by the committed cuts themselves
+    where no stock cell can change either. A stretch that may touch stock
+    keeps `feed_mm_min`, and so does the last bit of a link that leads onto
+    a cut, whatever is proven: the cutter comes to the material at the feed
+    it cuts it with.
     There is no default: declare the feed your machine should reposition at.
     On a 50 x 30 x 8 mm pocket (10 mm cutter, 3 mm stepover, 600 mm/min) the
     links are 705 mm against 1,333 mm of cutting; see
@@ -1028,9 +1031,11 @@ refused with its location: export the mesh with shared edge vertices
   `feed_mm_min`. Reported per layer as `cleared_links` and
   `cleared_link_mm` (#643). For engagement-front clearing,
   `link_feed_mm_min` (opt-in, on `Roughing`) feeds the stay-down links at
-  that rate wherever the committed stock's whole-cell upper bounds prove the
-  cutter's footprint clear of stock (checked in stretches of at most 2 mm);
-  any stretch that may touch stock keeps `feed_mm_min`. Reported per layer as
+  that rate wherever the committed stock's whole-cell upper bounds, or the
+  committed cuts where no cell can change either, prove the cutter's
+  footprint clear of stock (checked in stretches of at most 2 mm); any
+  stretch that may touch stock keeps `feed_mm_min`, and so does the last bit
+  of a link before the cut it leads onto. Reported per layer as
   `fast_links` and `fast_link_mm`. `link_chip_thinning` (opt-in, needs
   `link_feed_mm_min`) also speeds up stretches that may touch stock lightly:
   a tooth at angle t from the feed direction cuts a chip fz·cos(t) and meets

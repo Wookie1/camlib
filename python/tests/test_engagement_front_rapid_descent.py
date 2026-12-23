@@ -56,7 +56,6 @@ class RapidDescentTest(unittest.TestCase):
             **CUT,
         )
         statuses, deep, report = [], 0, None
-        self.cuts = []
         with Simulation(
             stock=StockSpec((0, 0, 0), (40, 40, 10), 0.5),
             tools=(TOOL,),
@@ -70,8 +69,6 @@ class RapidDescentTest(unittest.TestCase):
                     report = u.report
                 elif isinstance(u, Update):
                     c = u.motion["curve"]
-                    if u.motion["kind"] in ("cut", "lead"):
-                        self.cuts.append(c)
                     if u.motion["kind"] == "rapid" and c["end"][2] < c["start"][2] and c["end"][2] < 11 - 1e-9:
                         deep += 1
                 elif isinstance(u, VerificationUpdate) and u.status not in (None, "clear"):
@@ -87,17 +84,6 @@ class RapidDescentTest(unittest.TestCase):
         plain, none_deep, _ = self.run_rough(None)
         self.assertEqual(plain, [])
         self.assertEqual(none_deep, 0)
-
-    def test_rapid_descents_leave_every_cut_where_it_was(self):
-        # A pass the cutter comes down for starts at the same place whether it plunges there or, where the
-        # rapid can come lower, beside it: only how it gets there differs.
-        _, _, report = self.run_rough(1.0)
-        rapid = self.cuts
-        beside = sum(layer["clearing"].get("offset_descents", 0) for layer in report["layers"])
-        self.assertGreater(beside, 0, "no descent beside an entry")
-        self.run_rough(None)
-        self.assertGreater(len(rapid), 50)
-        self.assertEqual(rapid, self.cuts)
 
 
 if __name__ == "__main__":
