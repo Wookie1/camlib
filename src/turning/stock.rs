@@ -132,6 +132,7 @@ impl TurnStockSpec {
             cell_size_mm,
             max_rays,
             max_intervals,
+            blank: None,
         }
     }
     pub fn validate(&self) -> Result<usize, String> {

@@ -19,7 +19,7 @@
 //! A swarf cut goes into its own wall by a certified depth. The caller says
 //! how far a place is beyond that ([`Beyond`]); an over-cut within tolerance
 //! of it is within tolerance too, and one anywhere else is held to the part.
-use super::{DexelGrid, DexelStock, intersect, normalize, subtract};
+use super::{DexelGrid, DexelStock, DexelStockSpec, intersect, normalize, subtract};
 use crate::{motion::Vec3, stock::CancelSignal};
 use serde::{Deserialize, Serialize};
 
@@ -164,6 +164,93 @@ fn clipped_extent(t: &[Vec3; 3], a: usize, u: usize, v: usize, b: [f64; 4]) -> O
     Some([lo, hi])
 }
 
+/// Whether a facet stands square to the rays along `a`.
+fn square(t: &[Vec3; 3], a: usize) -> bool {
+    t[0][a] == t[1][a] && t[1][a] == t[2][a]
+}
+
+/// Per ray along `a`, the facets whose footprint, grown by `pad`, can reach
+/// its cross-section.
+fn facets_near(
+    spec: &DexelStockSpec,
+    grid: DexelGrid,
+    a: usize,
+    triangles: &[[Vec3; 3]],
+    pad: f64,
+) -> Vec<Vec<u32>> {
+    let [u, v] = DexelGrid::cross(a);
+    let (nu, nv) = (grid.cells[u], grid.cells[v]);
+    let mut bins: Vec<Vec<u32>> = vec![vec![]; nu * nv];
+    for (i, t) in triangles.iter().enumerate() {
+        let range = |w: usize, n: usize| {
+            let (min, max) = t.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, p| {
+                (m.0.min(p[w]), m.1.max(p[w]))
+            });
+            let cell = |x: f64| ((x - spec.min_mm[w]) / grid.step_mm[w]).floor();
+            let (i0, i1) = (cell(min - pad), cell(max + pad));
+            (i1 >= 0. && i0 < n as f64).then(|| (i0.max(0.) as usize, (i1 as usize).min(n - 1)))
+        };
+        if let (Some((u0, u1)), Some((v0, v1))) = (range(u, nu), range(v, nv)) {
+            for iv in v0..=v1 {
+                for iu in u0..=u1 {
+                    bins[iv * nu + iu].push(i as u32);
+                }
+            }
+        }
+    }
+    bins
+}
+
+/// An exact closed mesh along every ray of grid `a`: [certain, possible].
+/// Where no line through a ray's cross-section misses the mesh's edges and
+/// vertices, nothing is certain and all between its facets is possible.
+pub(super) fn solid_rays(
+    spec: &DexelStockSpec,
+    grid: DexelGrid,
+    a: usize,
+    triangles: &[[Vec3; 3]],
+    cancel: &impl CancelSignal,
+) -> Result<Vec<[Vec<[f64; 2]>; 2]>, String> {
+    let magnitude = triangles
+        .iter()
+        .flatten()
+        .flatten()
+        .map(|x| x.abs())
+        .fold(1., f64::max);
+    let guard = 1e-9_f64.max(512. * f64::EPSILON * magnitude);
+    let [u, v] = DexelGrid::cross(a);
+    let nu = grid.cells[u];
+    let near = facets_near(spec, grid, a, triangles, guard);
+    let mut out = Vec::with_capacity(near.len());
+    for (index, facets) in near.iter().enumerate() {
+        if index.is_multiple_of(1024) && cancel.is_cancelled() {
+            return Err("mesh stock conversion cancelled".into());
+        }
+        if facets.is_empty() {
+            out.push([vec![], vec![]]);
+            continue;
+        }
+        let ([u0, u1], [v0, v1]) = (
+            spec.cell_span(grid, u, index % nu),
+            spec.cell_span(grid, v, index / nu),
+        );
+        let found = part_intervals(triangles, facets, a, [u0, u1, v0, v1], 0., guard)?;
+        out.push(match found {
+            Some((certain, possible)) => [certain, possible],
+            None => {
+                let along = facets
+                    .iter()
+                    .flat_map(|i| triangles[*i as usize].iter().map(|p| p[a]));
+                let (lo, hi) = along.fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| {
+                    (m.0.min(x), m.1.max(x))
+                });
+                [vec![], vec![[lo, hi]]]
+            }
+        });
+    }
+    Ok(out)
+}
+
 /// (certainly inside, possibly inside) along a ray.
 type PartIntervals = (Vec<[f64; 2]>, Vec<[f64; 2]>);
 
@@ -183,7 +270,14 @@ fn part_intervals(
     let mut band = vec![];
     for &i in candidates {
         let grown = [b[0] - error, b[1] + error, b[2] - error, b[3] + error];
-        if let Some(e) = clipped_extent(&triangles[i as usize], a, u, v, grown) {
+        let t = &triangles[i as usize];
+        // An exact facet square to the ray needs no room for rounding.
+        let guard = if error == 0. && square(t, a) {
+            0.
+        } else {
+            guard
+        };
+        if let Some(e) = clipped_extent(t, a, u, v, grown) {
             band.push([e[0] - error - guard, e[1] + error + guard]);
         }
     }
@@ -225,7 +319,11 @@ fn part_intervals(
                 // Barycentric weights from the orientations (o[1] weighs the
                 // first vertex): the crossing's position along the ray.
                 let w = o.map(|x| x / (o[0] + o[1] + o[2]));
-                found.push(w[1] * t[0][a] + w[2] * t[1][a] + w[0] * t[2][a]);
+                found.push(if square(t, a) {
+                    t[0][a]
+                } else {
+                    w[1] * t[0][a] + w[2] * t[1][a] + w[0] * t[2][a]
+                });
             }
         }
         crossings = Some(found);
@@ -482,33 +580,16 @@ impl DexelStock {
         let mut near_z = vec![];
         for a in 0..3 {
             let [u, v] = DexelGrid::cross(a);
-            let (nu, nv) = (self.grid.cells[u], self.grid.cells[v]);
-            let (su, sv) = (self.grid.step_mm[u], self.grid.step_mm[v]);
+            let nu = self.grid.cells[u];
             let (lo, hi) = (self.spec.min_mm[a], self.spec.max_mm[a]);
-            let area = su * sv;
-            // Facets binned by the rays their grown footprint can reach.
-            let mut bins: Vec<Vec<u32>> = vec![vec![]; nu * nv];
-            for (i, t) in triangles.iter().enumerate() {
-                let range = |w: usize, n: usize, s: f64| {
-                    let (min, max) = t.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, p| {
-                        (m.0.min(p[w]), m.1.max(p[w]))
-                    });
-                    let cell = |x: f64| ((x - self.spec.min_mm[w]) / s).floor();
-                    let (i0, i1) = (
-                        cell(min - surface_error_mm - guard),
-                        cell(max + surface_error_mm + guard),
-                    );
-                    (i1 >= 0. && i0 < n as f64)
-                        .then(|| (i0.max(0.) as usize, (i1 as usize).min(n - 1)))
-                };
-                if let (Some((u0, u1)), Some((v0, v1))) = (range(u, nu, su), range(v, nv, sv)) {
-                    for iv in v0..=v1 {
-                        for iu in u0..=u1 {
-                            bins[iv * nu + iu].push(i as u32);
-                        }
-                    }
-                }
-            }
+            let area = self.grid.step_mm[u] * self.grid.step_mm[v];
+            let bins = facets_near(
+                &self.spec,
+                self.grid,
+                a,
+                triangles,
+                surface_error_mm + guard,
+            );
             if a == 2 {
                 near_z = bins.clone();
             }
@@ -629,6 +710,7 @@ mod tests {
             cell_size_mm: 0.5,
             max_rays: 10_000,
             max_intervals: 100_000,
+            blank: None,
         };
         let cells = spec.grid().unwrap().cells;
         let ray = |possible, certain| Ray { possible, certain };

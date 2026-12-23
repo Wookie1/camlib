@@ -637,24 +637,25 @@ fn radial_walls_are_finished_off_centre() {
     assert_eq!(report["diagnostics"], json!([]));
 }
 
-#[test]
-fn a_radial_wall_round_an_arc_is_as_far_off_as_it_says() {
-    // A slot 8 wide with a round end of 4, a cutter of 3: beside the arc it is
-    // parallel to one radius of the bar and the walls on either side are along
-    // others, so it goes round clear of them and stays off by some.
+/// The slot of the two tests below, 4 to either side and with a round end of 4
+/// about x 12: how many places the pass goes through, and what it says, each
+/// place `on` the round (an angle from the axis) held against it.
+fn round_end(outer: Value, on: &[f64]) -> (usize, Value) {
     let region = json!({
         "version": 1, "units": "mm", "name": "slot", "boundary_error_mm": 0.,
-        "components": [{ "outer": { "vertices":
-            [[4., -4., 0.], [12., -4., 1.], [12., 4., 0.], [4., 4., 0.]] }, "holes": [] }],
+        "components": [{ "outer": { "vertices": outer }, "holes": [] }],
     });
     let walls = json!({ "kind": "radial", "tolerance_mm": 0.02, "lead_mm": 0.5 });
     let (moves, report) =
         plan(wrap(pocket(region, -3.), walls), &tool(CutterShape::Flat, 6.)).unwrap();
     let stated = report["wall_deviation_mm"].as_f64().unwrap();
-    assert!(stated > 0. && stated < 0.02, "{stated}");
+    let stated = report["wall_stock"]["stock_mm"]
+        .as_f64()
+        .map_or(stated, |stock| stock.max(stated));
+    assert!(stated > 0. && stated <= 0.02, "{stated}");
     let cut = places(&moves, MoveKind::cuts, 0.1);
-    for k in -8..=8 {
-        let (sin, cos) = (f64::from(k) / 6.).sin_cos();
+    for angle in on {
+        let (sin, cos) = angle.sin_cos();
         for r in [17.3, 18.5, 19.95] {
             let q = on_bar(12. + 4. * cos, 4. * sin / R, r);
             let deepest = cut
@@ -662,9 +663,35 @@ fn a_radial_wall_round_an_arc_is_as_far_off_as_it_says() {
                 .map(|p| depth_in(p, q, 3.))
                 .fold(f64::NEG_INFINITY, f64::max);
             // The path's error is 0.004.
-            assert!(deepest.abs() <= stated + 0.004, "{k} {r}: {deepest} {stated}");
+            assert!(deepest.abs() <= stated + 0.004, "{angle} {r}: {deepest} {stated}");
         }
     }
+    // Within what the walls may be off by nothing needs to be done.
+    assert_eq!(report["diagnostics"], json!([]));
+    (moves.len(), report)
+}
+
+#[test]
+fn a_radial_wall_round_an_arc_is_as_far_off_as_it_says() {
+    // A cutter of 3 in a round of 4: beside the arc it is parallel to one
+    // radius of the bar and the walls on either side are along others, so it
+    // goes round clear of them and stays off by some.
+    let on: Vec<f64> = (-8..=8).map(|k| f64::from(k) / 6.).collect();
+    round_end(json!([[4., -4., 0.], [12., -4., 1.], [12., 4., 0.], [4., 4., 0.]]), &on);
+}
+
+#[test]
+fn a_curve_drawn_as_lines_is_one_round_and_not_a_row_of_corners() {
+    // The same end as 24 lines, 7.5 degrees apart: in each bend a cutter of 3
+    // leaves 3 (sec 3.75 - 1) = 0.0064, which these walls may be off by.
+    let on: Vec<f64> = (0..=24).map(|k| (7.5 * f64::from(k) - 90.).to_radians()).collect();
+    let mut outer = vec![[4., -4., 0.]];
+    outer.extend(on.iter().map(|a| [12. + 4. * a.cos(), 4. * a.sin(), 0.]));
+    outer.push([4., 4., 0.]);
+    let (moves, report) = round_end(json!(outer), &on);
+    let stock = report["wall_stock"]["stock_mm"].as_f64().unwrap();
+    assert!(stock > 0.0064, "{stock}");
+    assert!(moves < 250, "{moves}");
 }
 
 #[test]
@@ -679,7 +706,7 @@ fn a_slanted_radial_wall_is_as_far_off_as_it_says() {
         [40., 14.],
         [0., 14.],
     ]]);
-    let walls = json!({ "kind": "radial", "tolerance_mm": 0.1, "lead_mm": 1. });
+    let walls = json!({ "kind": "radial", "tolerance_mm": 0.05, "lead_mm": 1. });
     let (moves, report) = plan(
         wrap(pocket(region, -6.), walls),
         &tool(CutterShape::Flat, 12.),
@@ -743,7 +770,9 @@ fn a_slanted_radial_wall_is_as_far_off_as_it_says() {
     let number = |key: &str| told[key].as_f64().unwrap();
     let stock = number("stock_mm");
     assert!(most > 0.03, "{most}");
-    assert!(stock >= most - 1e-6 && stock <= most + 0.02, "{stock} {most}");
+    // No less, and more by the path's own error, a quarter of the tolerance,
+    // and an eighth at most.
+    assert!(stock >= most - 1e-6 && stock <= most + 0.0375, "{stock} {most}");
     assert!((number("x_mm") - 40.).abs() < 1e-6, "{told}");
     assert!((number("radius_mm") - 14.).abs() < 0.1, "{told}");
     assert!((number("turn_rad") - 0.3054).abs() < 0.02, "{told}");
@@ -922,6 +951,7 @@ fn bar(length: f64, radius: f64, cell: f64) -> DexelStock {
         cell_size_mm: cell,
         max_rays: 1_000_000,
         max_intervals: 10_000_000,
+            blank: None,
     };
     let full = DexelStock::new(spec.clone()).unwrap();
     let grid = full.grid();

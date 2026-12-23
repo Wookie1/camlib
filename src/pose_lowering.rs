@@ -693,6 +693,23 @@ impl Follower {
             Ok((on_line(part, u), self.carry(&on, from)?))
         })
     }
+    /// The way out of the pole for which the outer joint turns least from
+    /// where it stands, and its angle there.
+    fn leave_nearest(
+        &self,
+        swing: &Swing,
+        s: [f64; 2],
+        at: [f64; 2],
+        outer: usize,
+    ) -> Result<(i8, f64), String> {
+        let [one, other] = [1, -1].map(|branch| {
+            let leaves = self.leave(swing, s, branch)?;
+            Ok::<_, String>((branch, nearest(leaves[outer], at[outer])))
+        });
+        let (one, other) = (one?, other?);
+        let away = |way: (i8, f64)| (way.1 - at[outer]).abs();
+        Ok(if away(other) < away(one) { other } else { one })
+    }
     /// The joints at the end of a swing run without stopping: through the
     /// pole the outer joint keeps its angle and the tilt goes on.
     fn carry(&self, swing: &Swing, from: [f64; 2]) -> Result<[f64; 2], String> {
@@ -706,18 +723,11 @@ impl Follower {
                 continue;
             }
             let branch = if let (true, Wrist::Two { outer, .. }) = (stretch.pole[0], &self.wrist) {
-                let mut best: Option<(i8, f64)> = None;
-                for b in [1, -1] {
-                    let leaves = self.leave(swing, stretch.s, b)?;
-                    let away = (nearest(leaves[*outer], at[*outer]) - at[*outer]).abs();
-                    if best.is_none_or(|b| away < b.1) {
-                        best = Some((b, away));
-                    }
+                let (branch, leaves) = self.leave_nearest(swing, stretch.s, at, *outer)?;
+                if (leaves - at[*outer]).abs() > START_RAD {
+                    return Err("the tool axis leaves the outer rotary joint's own axis in a direction that joint is not turned to: it must turn in place first (lower the planned move for this machine)".into());
                 }
-                match best {
-                    Some((b, away)) if away <= START_RAD => b,
-                    _ => return Err("the tool axis leaves the outer rotary joint's own axis in a direction that joint is not turned to: it must turn in place first (lower the planned move for this machine)".into()),
-                }
+                branch
             } else {
                 match self.branch(swing.at(stretch.s[0]), at)?.0 {
                     // At the edge of reach either branch leaves from the same
@@ -2771,6 +2781,28 @@ impl RotaryTrack {
     pub fn advance(&mut self, motion: &Motion) -> Result<(), String> {
         self.rotary = self.ends(motion)?[1];
         Ok(())
+    }
+    /// Turns the outer joint in place where a planned move leaves the pole in
+    /// a direction it is not turned to, as `lower` does there with a block of
+    /// its own (2.5): how far each joint turns for it.
+    pub fn turn_in_place(&mut self, motion: &Motion) -> Result<[f64; 2], String> {
+        let mut turned = [0.; 2];
+        if let (AxisLaw::Turn { .. }, Wrist::Two { outer, .. }) = (&motion.axis, &self.follow.wrist)
+        {
+            let outer = *outer;
+            let swing = self.swing(motion)?;
+            if let Some(first) = self.follow.stretches(&swing).first()
+                && first.pole[0]
+                && !first.held
+            {
+                let (_, leaves) = self
+                    .follow
+                    .leave_nearest(&swing, first.s, self.rotary, outer)?;
+                turned[outer] = (leaves - self.rotary[outer]).abs();
+                self.rotary[outer] = leaves;
+            }
+        }
+        Ok(turned)
     }
     /// How each rotary joint turns over a move, with its sign.
     pub fn turned(&self, motion: &Motion) -> Result<[f64; 2], String> {

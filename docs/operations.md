@@ -3924,10 +3924,11 @@ whole turn; there is no seam.
   two corners, which the cutter has no room to run beside upright, is cut while
   it turns from the one corner to the other, and once more a little higher where
   that does not reach it all the way. Material that still stays on a wall between
-  its corners, more than `wall_deviation_mm` and `path_error_mm`, is told as
-  that: `wall_stock` is the most there is and where (`stock_mm`, `x_mm`,
-  `turn_rad`, `radius_mm`), never less than what stands, and `diagnostics` says
-  it in words. A smaller cutter takes it.
+  its corners, or where a curve drawn as lines bends, more than
+  `wall_deviation_mm` and `path_error_mm`, is told as that: `wall_stock` is the
+  most there is and where (`stock_mm`, `x_mm`, `turn_rad`, `radius_mm`), never
+  less than what stands. Above the walls' tolerance `diagnostics` says it in
+  words too. A smaller cutter takes it.
 - **Floors.** Every place the cutter's centre passes over is at the drawn
   depth. A flat end leaves a flat beside walls that run along the axis.
 - **`Wrap.target(x_mm, error_mm=0.02, after=())`** is the solid the work leaves
@@ -4117,6 +4118,9 @@ job = camlib.Job(
 )
 ```
 
+- The stock is the box, or what stands in it: `DexelStockSpec.round_bar(radius_mm, from_mm, to_mm, cell_size_mm, axis=,
+  point_mm=)` for a round bar, `DexelStockSpec.from_mesh(StockMesh(...), cell_size_mm)` for any closed solid (a casting,
+  a forging, a pre-machined blank) with its undercuts and holes. Rapids, entries and rest cuts see it as it is.
 - `Setup.frame` places a setup in the part: its origin and directions in the part's coordinates, its z the way the tool
   points (tip to spindle). Every operation is written in the setup's own coordinates, as in any setup, with +Z up.
 - Leave `Setup.stock` `None`. Planners work from a height view of the shared stock along the setup's Z, on a grid over
@@ -4229,7 +4233,8 @@ model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too,
 `job.programs()` gives the planned programs to a post of your own, each with a `RotarySetup`: its joint values, its index
 position and the planned way to it (`index_moves`).
 
-Not supported: lathe setups, declared blanks (`InitialStock`) and the regeneration cache on a shared stock.
+Not supported: lathe setups, per-cell blank bounds (`InitialStock`: give the blank's solid to the job's stock) and the
+regeneration cache on a shared stock.
 
 ## Plasma and laser cutting: `ThermalCut`
 

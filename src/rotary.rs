@@ -2573,6 +2573,7 @@ mod tests {
             cell_size_mm: 1.,
             max_rays: 100_000,
             max_intervals: 1_000_000,
+            blank: None,
         })
         .unwrap();
         let mut s = RadialStock::read(&stock, &axis(), &|| false).unwrap();

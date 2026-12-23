@@ -459,8 +459,8 @@ pub struct WrapReport {
     /// corners, from the corner to the cutter (its own radius stays).
     pub wall_corner_stock_mm: Option<f64>,
     /// Radial walls, once they are cut: where the most stays on a wall between
-    /// its corners, and how much. None: nowhere more than `wall_deviation_mm`
-    /// and the path's error.
+    /// its corners, or where a curve drawn as lines bends, and how much. None:
+    /// nowhere more than `wall_deviation_mm` and the path's error.
     pub wall_stock: Option<WallStock>,
     /// What whoever cuts it should know.
     pub diagnostics: Vec<String>,
@@ -1082,7 +1082,13 @@ impl WrapPlan {
                     // on either side, which are along other radii than it is.
                     let off = &mut self.report.wall_deviation_mm;
                     *off = off.map(|off| off.max(left.arcs));
-                    if let Some(s) = &left.wall {
+                    // Up to what the walls may be off by it is told, and no
+                    // reason to warn.
+                    let allowed = match self.op.walls {
+                        Walls::Radial { tolerance_mm, .. } => tolerance_mm,
+                        _ => 0.,
+                    };
+                    if let Some(s) = left.wall.filter(|s| s.stock_mm > allowed) {
                         self.report.diagnostics.push(format!(
                             "a wall keeps up to {:.4} mm of material near x {:.4}, {:.3}° round, {:.4} mm from the rotary axis: beside the walls next to it the cutter is too wide to come to it there. Finish it with a smaller cutter, or leave the stock where it does no harm",
                             s.stock_mm,

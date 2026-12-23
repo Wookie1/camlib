@@ -55,7 +55,8 @@ fn short_insert_ring_cut_preserves_the_center_in_both_stock_models() {
         assert_eq!(at(&h, 0., 0.).upper_mm, 6.);
         let s = spec();
         let mut d = DexelStock::new(DexelStockSpec { version: 1, units: "mm".into(), model: DexelModel::TriDexel,
-            min_mm: s.min_mm, max_mm: s.max_mm, cell_size_mm: s.cell_size_mm, max_rays: 100_000, max_intervals: 1_000_000 }).unwrap();
+            min_mm: s.min_mm, max_mm: s.max_mm, cell_size_mm: s.cell_size_mm, max_rays: 100_000, max_intervals: 1_000_000,
+            blank: None, }).unwrap();
         let delta = d.preview_sweep(&t.prepare().unwrap(), &m, 1., SweepOptions::default(), &|| false).unwrap();
         d.apply_delta(&delta).unwrap();
         assert_eq!(at(d.view(), 0., 0.).lower_mm, 6.);
@@ -123,7 +124,8 @@ fn all_three_dexel_grids_enclose_the_analytic_swept_ring() {
     let t = tool(false);
     let s = spec();
     let mut d = DexelStock::new(DexelStockSpec { version: 1, units: "mm".into(), model: DexelModel::TriDexel,
-        min_mm: s.min_mm, max_mm: s.max_mm, cell_size_mm: 0.5, max_rays: 100_000, max_intervals: 1_000_000 }).unwrap();
+        min_mm: s.min_mm, max_mm: s.max_mm, cell_size_mm: 0.5, max_rays: 100_000, max_intervals: 1_000_000,
+            blank: None, }).unwrap();
     let m = motion([-2., 0., 5.25], [2., 0., 5.25]);
     let delta = d.preview_sweep(&t.prepare().unwrap(), &m, 1., SweepOptions::default(), &|| false).unwrap();
     d.apply_delta(&delta).unwrap();

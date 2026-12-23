@@ -69,14 +69,24 @@ fn rings(op: &WrapOperation) -> Vec<Ring> {
 pub(super) struct Corners {
     pub corners: f64,
     pub arcs: f64,
+    /// Where the drawing's lines bend so little that the pass goes round them
+    /// as round an arc (`shallow`).
+    pub bends: Option<WallStock>,
+}
+/// Whether two ways along the outline bend so little that a cutter beside both
+/// leaves no more between them than the walls may be off by.
+pub(super) fn shallow(u: Point, v: Point, radius: f64, allowed: f64) -> bool {
+    let bend = metallic::atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1]).abs();
+    radius * (1. / metallic::cos(bend / 2.).max(1e-9) - 1.) <= allowed
 }
 /// Looked for at every corner of the outline, of which the chords make an arc
 /// a row, at the foot, the middle and the head of the wall. The places are the
 /// pass' own corners, so it is no less than what stays there.
-pub(super) fn in_corners(op: &WrapOperation, w: &Wall, passes: &[Pass]) -> Corners {
+pub(super) fn in_corners(op: &WrapOperation, w: &Wall, passes: &[Pass], allowed: f64) -> Corners {
     let mut left = Corners {
         corners: 0.,
         arcs: 0.,
+        bends: None,
     };
     let near = |p: Point, r: f64| {
         passes
@@ -90,26 +100,46 @@ pub(super) fn in_corners(op: &WrapOperation, w: &Wall, passes: &[Pass]) -> Corne
             })
             .fold(f64::INFINITY, f64::min)
     };
-    let fits = |p: Point| {
+    // `more`: by how much farther off a bend of the lines it stands.
+    let fits = |p: Point, more: f64| {
         let p = [p[0], p[1] * w.middle / op.radius_mm];
         passes.iter().any(|pass| {
-            pass.ring
-                .iter()
-                .any(|s| crate::profiles::stroke_nearest(s, p, 0.).0 <= pass.gap + 2. * w.chord)
+            pass.ring.iter().any(|s| {
+                crate::profiles::stroke_nearest(s, p, 0.).0 <= pass.gap + 2. * w.chord + more
+            })
         })
     };
-    for s in rings(op).iter().flat_map(|ring| &ring.strokes) {
-        let points = chords(s, w.chord);
-        for (k, p) in points.iter().enumerate() {
-            let most = if k + 1 < points.len() && fits(*p) {
-                &mut left.arcs
-            } else {
-                &mut left.corners
-            };
-            for r in [w.r[0], w.middle, w.r[1]] {
-                let near = near(*p, r);
-                if near <= 4. * w.radius {
-                    *most = most.max(near - w.radius - w.allowance);
+    for ring in rings(op) {
+        let count = ring.strokes.len();
+        for (at, s) in ring.strokes.iter().enumerate() {
+            let next = &ring.strokes[(at + 1) % count];
+            let round = shallow(ahead(s, true), ahead(next, false), w.radius, allowed);
+            let points = chords(s, w.chord);
+            for (k, p) in points.iter().enumerate() {
+                let arc = k + 1 < points.len();
+                let beside = if arc {
+                    fits(*p, 0.)
+                } else {
+                    round && fits(*p, allowed)
+                };
+                for r in [w.r[0], w.middle, w.r[1]] {
+                    let near = near(*p, r);
+                    if near > 4. * w.radius {
+                        continue;
+                    }
+                    let stays = near - w.radius - w.allowance;
+                    if !beside {
+                        left.corners = left.corners.max(stays);
+                    } else if arc {
+                        left.arcs = left.arcs.max(stays);
+                    } else if left.bends.is_none_or(|b| stays > b.stock_mm) {
+                        left.bends = Some(WallStock {
+                            x_mm: p[0],
+                            turn_rad: p[1] / op.radius_mm,
+                            radius_mm: r,
+                            stock_mm: stays,
+                        });
+                    }
                 }
             }
         }
@@ -168,12 +198,10 @@ fn ahead(s: &Stroke, end: bool) -> Point {
     }
 }
 
-/// A patch of a wall: a stretch of heights and one of shares, halved so many
-/// times, and the places of the cutter that may be nearest to some of it.
+/// A patch of a wall: a stretch of heights and one of shares, and the places of the cutter that may be nearest to some of it.
 struct Patch {
     r: [f64; 2],
     share: [f64; 2],
-    halved: u32,
     near: Vec<Station>,
 }
 
@@ -217,9 +245,13 @@ pub(super) fn on_walls(
             (s.r - r * cos).max(0.),
         )
     };
-    let mut most: Option<WallStock> = None;
-    // What some corner of a patch keeps for certain, once that is too much.
-    let mut certain = stated;
+    // The number is no nearer to the truth than this, but for the slack.
+    let fine = op.tolerance_mm / 8.;
+    // The most that some place on the walls is known to keep and where, once
+    // that may be too much; and the greatest bound of all that was let go.
+    let mut certain = stated - slack - fine;
+    let mut place: Option<[f64; 3]> = None;
+    let mut bound = f64::NEG_INFINITY;
     for ring in rings(op) {
         let count = ring.strokes.len();
         for (k, s) in ring.strokes.iter().enumerate() {
@@ -250,7 +282,6 @@ pub(super) fn on_walls(
             let mut open = vec![Patch {
                 r: w.r,
                 share: shares(w.r),
-                halved: 0,
                 near: places.clone(),
             }];
             while let Some(patch) = open.pop() {
@@ -262,33 +293,38 @@ pub(super) fn on_walls(
                 let middle = [x, turn, (patch.r[0] + patch.r[1]) / 2.];
                 let wide = long * (patch.share[1] - patch.share[0]);
                 let high = patch.r[1] - patch.r[0];
-                let mut least = [f64::INFINITY; 4];
                 let mut whole = f64::INFINITY;
                 let mut centres = Vec::with_capacity(patch.near.len());
                 for s in &patch.near {
-                    let far = corners.map(|p| distance(p, s));
-                    whole = whole.min(far.into_iter().fold(0., f64::max));
-                    for (least, far) in least.iter_mut().zip(far) {
-                        *least = least.min(far);
-                    }
+                    whole = whole.min(corners.iter().map(|p| distance(*p, s)).fold(0., f64::max));
                     centres.push(distance(middle, s));
                 }
                 let bend = turns * (patch.share[1] - patch.share[0]);
-                let whole = whole + patch.r[1] * bend * bend / 8. + slack - w.allowance;
-                if whole <= stated || most.is_some_and(|m| whole <= m.stock_mm) {
-                    continue;
+                let whole = whole + patch.r[1] * bend * bend / 8. - w.allowance;
+                // The place of the patch' middle height that is on the wall
+                // between its corners there: a patch may take in some of a
+                // corner's round.
+                let [first, last] = wall.between_corners(middle[2]);
+                let share = ((patch.share[0] + patch.share[1]) / 2.).clamp(first, last);
+                if whole > certain + fine && (patch.share[0]..=patch.share[1]).contains(&share) {
+                    let [x, turn] = wall.at(share);
+                    let at = [x, turn, middle[2]];
+                    let keeps = patch
+                        .near
+                        .iter()
+                        .map(|s| distance(at, s))
+                        .fold(f64::INFINITY, f64::min)
+                        - w.allowance;
+                    if keeps > certain {
+                        (certain, place) = (keeps, Some(at));
+                    }
                 }
-                certain = least
-                    .into_iter()
-                    .fold(certain, |a, b| a.max(b - w.allowance));
-                let known = certain > stated && whole <= certain + op.tolerance_mm / 2.;
-                if known || patch.halved >= 40 {
-                    most = Some(WallStock {
-                        x_mm: middle[0],
-                        turn_rad: middle[1],
-                        radius_mm: middle[2],
-                        stock_mm: whole,
-                    });
+                // It cannot change the number by more than `fine`.
+                if whole <= certain + fine || metallic::hypot(wide, high) <= fine {
+                    if whole + slack > stated && whole > bound {
+                        bound = whole;
+                        place.get_or_insert(middle);
+                    }
                     continue;
                 }
                 // Nearer to all of the patch than these is another place.
@@ -300,7 +336,6 @@ pub(super) fn on_walls(
                     .filter(|(_, d)| **d <= whole + w.allowance + reach)
                     .map(|(s, _)| *s)
                     .collect();
-                let halved = patch.halved + 1;
                 let halves = if high > wide {
                     [[patch.r[0], middle[2]], [middle[2], patch.r[1]]].map(|r| {
                         let [low, high] = shares(r);
@@ -315,7 +350,6 @@ pub(super) fn on_walls(
                         open.push(Patch {
                             r,
                             share,
-                            halved,
                             near: near.clone(),
                         });
                     }
@@ -323,5 +357,12 @@ pub(super) fn on_walls(
             }
         }
     }
-    most
+    place
+        .filter(|_| bound + slack > stated)
+        .map(|[x_mm, turn_rad, radius_mm]| WallStock {
+            x_mm,
+            turn_rad,
+            radius_mm,
+            stock_mm: bound + slack,
+        })
 }

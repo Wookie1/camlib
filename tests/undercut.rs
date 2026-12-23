@@ -138,6 +138,7 @@ fn undercut_cutters_remove_within_their_bounds() {
             cell_size_mm: 0.25,
             max_rays: 1_000_000,
             max_intervals: 10_000_000,
+            blank: None,
         };
         let mut stock = DexelStock::new(spec.clone()).unwrap();
         // Side cuts where the narrowing part of the cutter lies inside the

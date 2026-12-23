@@ -306,14 +306,21 @@ pub(super) fn cut(
     let plunge = Some(op.work.common().plunge);
     let passes = passes(op, cutter, cancel)?;
     let w = wall(op, cutter)?;
-    let corners = left::in_corners(op, &w, &passes);
+    let allowed = match op.walls {
+        Walls::Radial { tolerance_mm, .. } => tolerance_mm,
+        _ => 0.,
+    };
+    let corners = left::in_corners(op, &w, &passes, allowed);
     let stated = deviation(op, cutter)?.max(corners.arcs) + op.tolerance_mm;
     // The path between the places is chords within a quarter of the tolerance.
     let slack = op.tolerance_mm / 4.;
     let left = Left {
         corners: corners.corners,
         arcs: corners.arcs,
-        wall: left::on_walls(op, &w, &passes, stated, slack),
+        wall: left::on_walls(op, &w, &passes, stated, slack)
+            .into_iter()
+            .chain(corners.bends.filter(|b| b.stock_mm > stated))
+            .max_by(|a, b| a.stock_mm.total_cmp(&b.stock_mm)),
     };
     for pass in passes {
         if writer.at.r < clear {
@@ -411,6 +418,7 @@ pub(super) fn passes(
         edges: &edges,
         w: &w,
         depth,
+        allowed: tolerance_mm,
     };
     let mut out = vec![];
     for ring in &loops {
@@ -463,14 +471,18 @@ pub(super) fn passes(
             let (before, leg) = (&legs[k - 1], &legs[k % legs.len()]);
             let after = &legs[(k + 1) % legs.len()];
             let from = *round.last().unwrap_or(&start);
-            if let (true, Some(wall)) = (leg.hidden && k < legs.len(), &leg.wall) {
+            // Turning in a corner the cutter is to touch both its walls; one
+            // of a row that makes a round is no wall of its own, and the
+            // cutter goes round clear of them all. What stays is measured.
+            let corner = way.corner(before.wall, leg.wall);
+            if let (true, Some(wall)) = (leg.hidden && k < legs.len(), &leg.wall)
+                && (corner.is_some() || way.corner(leg.wall, after.wall).is_some())
+            {
                 let next = [before.wall, after.wall];
                 way.lean_on(wall, next, [from, after.at(after.span[0])], &mut round)?;
                 continue;
             }
-            // Turning in a corner the cutter is to touch both its walls.
-            let walls: Vec<Stroke> = before.wall.into_iter().chain(leg.wall).collect();
-            let both = if walls.len() == 2 { &walls[..] } else { &[] };
+            let both = corner.as_ref().map_or(&[][..], |walls| &walls[..]);
             way.turn([from, leg.at(leg.span[0])], both, HALVINGS, &mut round)?;
             if k < legs.len() {
                 round.push(leg.at(leg.span[1]));
@@ -485,7 +497,7 @@ pub(super) fn passes(
             gap,
         });
     }
-    let off = left::in_corners(op, &w, &out).arcs;
+    let off = left::in_corners(op, &w, &out, tolerance_mm).arcs;
     if off > tolerance_mm + op.tolerance_mm {
         return refuse(
             &op.id,
@@ -506,10 +518,21 @@ struct Way<'a> {
     edges: &'a [Stroke],
     w: &'a Wall,
     depth: Depth,
+    /// What the walls may be off by.
+    allowed: f64,
 }
 impl Way<'_> {
     fn contact(&self, s: &Station) -> Contact {
         contact(s, self.edges, self.w)
+    }
+    /// Two walls that meet in a corner: not where they bend so little, as the
+    /// chords of an arc and the lines a curve was drawn with do, that the
+    /// cutter beside both leaves no more between them than the walls may be
+    /// off by.
+    fn corner(&self, a: Option<Stroke>, b: Option<Stroke>) -> Option<[Stroke; 2]> {
+        let (a, b) = (a?, b?);
+        let (u, v) = (direction(a.a, a.b)?.0, direction(b.a, b.b)?.0);
+        (!left::shallow(u, v, self.w.radius, self.allowed)).then_some([a, b])
     }
     /// How far a wall is from the cutter; none where it has no height the
     /// cutter's side is at.
@@ -601,6 +624,7 @@ impl Way<'_> {
     /// are, or to the least there is between them.
     fn beside(&self, mut s: Station, walls: &[Stroke]) -> Option<(Station, f64)> {
         let mut best: Option<(Station, f64)> = None;
+        let mut both = walls.len() == 2;
         for _ in 0..60 {
             let Some(clear) = self.off_walls(s) else {
                 break;
@@ -615,8 +639,33 @@ impl Way<'_> {
             if gain > 0. {
                 best = Some((s, far));
             }
-            if far <= 0. || gain < 1e-5 {
+            if far <= 0. {
                 break;
+            }
+            if gain < 1e-5 {
+                // Another wall is in the way of the place on both: on from
+                // the best so far, from one to the other in turn.
+                let Some((place, _)) = best.filter(|_| both) else {
+                    break;
+                };
+                (both, s) = (false, place);
+            }
+            // Two walls at once: on each its side is a line there, as good as,
+            // and the place on both is where these cross. Beside walls that
+            // bend little, from one to the other and back hardly moves.
+            if let ([a, b], true) = (walls, both) {
+                let [a, b] = [a, b].map(|wall| contact(&s, std::slice::from_ref(wall), self.w));
+                let across = a.away[0] * b.away[1] - a.away[1] * b.away[0];
+                if across.abs() > 1e-6 && a.deep.is_finite() && b.deep.is_finite() {
+                    let x = (a.deep * b.away[1] - b.deep * a.away[1]) / across;
+                    let side = (b.deep * a.away[0] - a.deep * b.away[0]) / across;
+                    // Not where they cross far off: they are no lines so far.
+                    if metallic::hypot(x, side) <= self.w.radius {
+                        s.x += x;
+                        s.side += side;
+                        continue;
+                    }
+                }
             }
             for wall in walls {
                 let c = contact(&s, std::slice::from_ref(wall), self.w);
@@ -905,7 +954,10 @@ fn contact(s: &Station, edges: &[Stroke], w: &Wall) -> Contact {
         let at = best.0 as f64;
         let mut a = ((at - 1.) / samples).max(0.);
         let mut b = ((at + 1.) / samples).min(1.);
-        for _ in 0..48 {
+        let ends = [a, b];
+        // To 1e-4 of the stretch between two samples: beside a wall the gap
+        // is off by the square of that.
+        for _ in 0..24 {
             let (m, n) = (a + (b - a) / 3., b - (b - a) / 3.);
             if gap(m) <= gap(n) {
                 b = n;
@@ -913,7 +965,7 @@ fn contact(s: &Station, edges: &[Stroke], w: &Wall) -> Contact {
                 a = m;
             }
         }
-        let v = [(a + b) / 2., at / samples]
+        let v = [(a + b) / 2., at / samples, ends[0], ends[1]]
             .into_iter()
             .min_by(|a, b| gap(*a).total_cmp(&gap(*b)))
             .unwrap_or(0.);

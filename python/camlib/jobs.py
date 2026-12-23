@@ -815,7 +815,9 @@ class Job:
         requests = []
         for setup in setups:
             if setup.turning is not None or setup.initial_stock is not None:
-                raise ValueError(f"setup {setup.id!r}: a lathe setup, or one with its own blank, shares no stock")
+                raise ValueError(
+                    f"setup {setup.id!r}: a lathe setup, or one with its own blank, shares no stock (give the blank to Job(stock=...))"
+                )
             if setup.stock is not None and (not isinstance(setup.stock, StockSpec) or setup.stock.mesh is not None):
                 raise ValueError(
                     f"setup {setup.id!r}: the job's stock is shared; leave the setup's stock None, or give the grid it "

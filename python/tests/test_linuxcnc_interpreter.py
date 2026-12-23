@@ -635,7 +635,7 @@ class RotaryProgramsTest(unittest.TestCase):
         swarf = posts.program("swarf", WorkFrame(), (first, *posts.tilted_blocks(kin)), start=(10, 5, 30))
         done = post_setups([(swarf, posts.CLEAR)], posts.lathe_or_mill(kin, words))
         given = dict(tool_length_mm=posts.LENGTH, offset_mm=posts.PART, start=(1, 2, 90))
-        with self.assertRaisesRegex(AssertionError, "Unknown m code used: M428"):
+        with self.assertRaisesRegex(AssertionError, r"M-code greater than 199: M428"):
             linuxcnc.interpret_rotary(done.text, **given)
         text = "".join(line + "\n" for line in done.lines if line not in ("M428", "M429"))
         fed = [m for m in linuxcnc.interpret_rotary(text, **given) if m["kind"] == "feed"]

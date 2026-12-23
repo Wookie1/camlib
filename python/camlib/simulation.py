@@ -465,11 +465,36 @@ class InitialStock:
 
 
 @dataclass(frozen=True)
+class RoundBar:
+    """A round bar as tri-dexel stock's ``blank``: a cylinder of ``radius_mm``
+    about ``axis`` ("x", "y" or "z") through ``point_mm``, as long as the
+    stock box. A box that reaches less far than the bar cuts it."""
+
+    radius_mm: float
+    axis: str = "x"
+    point_mm: tuple = (0.0, 0.0, 0.0)
+
+    def __post_init__(self):
+        if self.axis not in ("x", "y", "z"):
+            raise ValueError("a round bar's axis is 'x', 'y' or 'z'")
+        if not _point(self.point_mm):
+            raise ValueError("a round bar's point_mm is three finite coordinates")
+
+    def to_dict(self):
+        return {"kind": "round_bar", "axis": self.axis, "point_mm": self.point_mm, "radius_mm": self.radius_mm}
+
+
+@dataclass(frozen=True)
 class DexelStockSpec:
     """Tri-dexel stock (issue #1): three grids of rays through the stock box,
     along X, Y and Z, each ray holding its possible and certain material as
     intervals. It holds undercuts (material below empty space), which the
     height field of ``StockSpec`` cannot.
+
+    ``blank`` is what stands in the box before the first cut: None, all of it;
+    a ``RoundBar``; or a ``StockMesh``, any closed solid inside the box (a
+    casting, a forging, a pre-machined blank), undercuts and holes included.
+    ``round_bar`` and ``from_mesh`` make the box for them.
 
     Budgets: ``max_rays`` bounds the three grids together (an uncut box has
     nx*ny + ny*nz + nz*nx rays; the default is the format invariant, u32 ray
@@ -483,9 +508,46 @@ class DexelStockSpec:
     cell_size_mm: float = 0.1
     max_rays: int = 0xFFFFFFFF
     max_intervals: int = 1 << 40
+    blank: RoundBar | StockMesh | None = None
+
+    def __post_init__(self):
+        if self.blank is not None and not isinstance(self.blank, (RoundBar, StockMesh)):
+            raise TypeError("DexelStockSpec blank is a RoundBar or a StockMesh")
+
+    @classmethod
+    def round_bar(cls, radius_mm, from_mm, to_mm, cell_size_mm=0.1, *, axis="x", point_mm=(0.0, 0.0, 0.0), **budgets):
+        """A round bar about ``axis`` through ``point_mm``, from ``from_mm`` to
+        ``to_mm`` along it."""
+        bar = RoundBar(radius_mm, axis, point_mm)
+        along = "xyz".index(axis)
+        lo, hi = ([v + side * radius_mm for v in bar.point_mm] for side in (-1, 1))
+        lo[along], hi[along] = from_mm, to_mm
+        return cls(tuple(lo), tuple(hi), cell_size_mm, **budgets, blank=bar)
+
+    @classmethod
+    def from_mesh(cls, mesh, cell_size_mm=0.1, **budgets):
+        """Stock given as a closed mesh, in the box of its own bounds."""
+        if not isinstance(mesh, StockMesh):
+            raise TypeError("DexelStockSpec.from_mesh needs a StockMesh")
+        lo, hi = mesh.bounds
+        return cls(tuple(lo), tuple(hi), cell_size_mm, **budgets, blank=mesh)
 
     def to_dict(self):
-        return {"version": 1, "units": "mm", "model": "tri_dexel", **asdict(self)}
+        result = {
+            "version": 1,
+            "units": "mm",
+            "model": "tri_dexel",
+            "min_mm": self.min_mm,
+            "max_mm": self.max_mm,
+            "cell_size_mm": self.cell_size_mm,
+            "max_rays": self.max_rays,
+            "max_intervals": self.max_intervals,
+        }
+        if isinstance(self.blank, StockMesh):
+            result["blank"] = {"kind": "mesh", "mesh": self.blank.to_dict()}
+        elif self.blank is not None:
+            result["blank"] = self.blank.to_dict()
+        return result
 
 
 @dataclass(frozen=True)

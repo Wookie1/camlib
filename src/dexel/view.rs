@@ -261,6 +261,7 @@ mod tests {
             cell_size_mm: 0.25,
             max_rays: 100_000,
             max_intervals: 1_000_000,
+            blank: None,
         })
         .unwrap();
         // Turned about X by the angle of the 3-4-5 triangle.

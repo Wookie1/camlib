@@ -283,7 +283,10 @@ gives an indexed setup the stock's heights along its own Z
 and height-field checks read the run's height view (a valid height-field
 bound of the same material), so three-axis jobs plan the same toolpaths on
 either stock; the rays decide stock contact the height view leaves
-uncertain. Tri-dexel runs take no regeneration cache. Memory and time
+uncertain. It starts as its box, as a round bar
+(`DexelStockSpec.round_bar`) or as any closed mesh
+(`DexelStockSpec.from_mesh`: a casting, a forging, a pre-machined blank), whose
+undercuts, holes and voids it keeps; what is removed is counted from that blank. Tri-dexel runs take no regeneration cache. Memory and time
 against the height field are in [Tri-dexel benchmarks](benchmarks-dexel.md).
 
 Configured checks examine every line/arc/helix continuously (not just its

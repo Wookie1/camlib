@@ -1377,7 +1377,14 @@ impl ObliqueSurface {
             stop.at,
             self.deepest(&body.real, &check.pose.pose(stop.at)?),
         );
-        for i in 0..=SAMPLES {
+        // A tool that stands is as deep at any one share of its move as at
+        // another: a third and a half of the way tell it from a full circle.
+        let start = check.pose.pose(0.)?;
+        let mut stands = check.fixed;
+        for share in [1. / 3., 0.5, 1.] {
+            stands &= check.pose.pose(share)?.tip == start.tip;
+        }
+        for i in (0..=SAMPLES).filter(|_| !stands) {
             cancelled(check.cancel)?;
             let s = i as f64 / SAMPLES as f64;
             let found = self.deepest(&body.real, &check.pose.pose(s)?);
@@ -1388,7 +1395,7 @@ impl ObliqueSurface {
         // Between the positions either side of the deepest one.
         let reach = 1. / SAMPLES as f64;
         let (mut low, mut high) = ((worst.0 - reach).max(0.), (worst.0 + reach).min(1.));
-        for _ in 0..24 {
+        for _ in (0..24).filter(|_| !stands) {
             cancelled(check.cancel)?;
             let third = (high - low) / 3.;
             let tries = [low + third, high - third];

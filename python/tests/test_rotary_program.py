@@ -28,7 +28,7 @@ from camlib.machine import (
     ToolCalibration,
     ToolChangeRoute,
 )
-from camlib.motion import AxisJoints, Dwell, Line, Motion, RotaryClamp, ToolChange, WorkFrame
+from camlib.motion import AxisJoints, AxisTurn, Dwell, Line, Motion, RotaryClamp, ToolChange, WorkFrame
 from camlib.multiaxis_post import PoseBlock, RotaryGCodePost
 from camlib.post import PostEngine, RotarySetup, ToolSetting, post_setups
 from camlib.verification import StockContactOptions
@@ -555,6 +555,27 @@ class Times(unittest.TestCase):
         joint = replace(one_axis().joints[0], max_acceleration_deg_s2=100)
         slow = replace(machine, kinematics=camlib.Kinematics((joint,)))
         self.assertAlmostEqual(slow.schedule(p).motion_seconds, 0.7 + 2 * math.sqrt(0.9))
+
+    def test_a_tool_that_leans_from_upright_waits_for_the_table_to_turn(self):
+        # 10 mm at 20 mm/s and 100 mm/s2 takes 0.7 s, the tool leaning by 10 degrees on the way. Toward the part's -Y
+        # the cradle A does that alone. Toward +X the table C must first stand a quarter turn on, 0.9 s at 6000 degrees
+        # a minute, either way round.
+        policy = MotionPolicy(100, 6000, feed_reserve_fraction=0)
+        machine = lathe_or_mill(trunnion(), words(), motion_policy=policy)
+        for about, seconds in (((1.0, 0.0, 0.0), 0.7), ((0.0, 1.0, 0.0), 0.7 + 0.9), ((0.0, -1.0, 0.0), 0.7 + 0.9)):
+            lean = Motion(
+                1,
+                'lean',
+                't1',
+                Line((0.0, 0.0, 0.0), (10.0, 0.0, 0.0)),
+                1200,
+                'cut',
+                AxisTurn((0.0, 0.0, 1.0), about, math.radians(10)),
+            )
+            with self.subTest(about=about):
+                done = machine.schedule(program('lean', WorkFrame(), (lean,), start=(0, 0, 0)))
+                self.assertAlmostEqual(done.motion_seconds, seconds)
+                self.assertAlmostEqual(done.report['segments'][0]['seconds'], seconds)
 
     def test_a_program_in_a_tilted_setup_starts_at_the_setups_angles(self):
         policy = MotionPolicy(100, 6000)

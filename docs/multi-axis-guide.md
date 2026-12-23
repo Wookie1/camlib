@@ -252,6 +252,13 @@ A at -45 with C at -90 would point the same way and is outside A's travel.
 radius while the part turns; `Wrap` puts a flat drawing on the cylinder. All in one
 setup, whose Z is square to the axis.
 
+State the stock as it is in the chuck. Square stock is the box
+(`DexelStockSpec(min, max, cell)`); a round bar is
+`DexelStockSpec.round_bar(radius_mm, from_mm, to_mm, cell_size_mm)`, about X unless
+`axis=` and `point_mm=` say otherwise. A bar given as its box has four corners that
+are not there: the rapids must clear them, and the first levels cut air. A casting or
+a pre-machined blank is `DexelStockSpec.from_mesh(StockMesh(...), cell_size_mm)`.
+
 ```python
 def cylinder(radius, length, n=96):
     """A closed bar along X; its flats lie inside the circle by up to its stated error."""

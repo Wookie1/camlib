@@ -604,6 +604,7 @@ fn plunges_remove_the_cutters_own_volume() {
             cell_size_mm: 0.2,
             max_rays: 10_000_000,
             max_intervals: 100_000_000,
+            blank: None,
         };
         let mut stock = DexelStock::new(spec.clone()).unwrap();
         let motion = Motion {

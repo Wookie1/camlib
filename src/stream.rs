@@ -186,7 +186,9 @@ impl RunStockSpec {
             Self::Height(spec) => RunStock::Height(Box::new(Stock::new(spec.clone())?)),
             Self::Mesh(spec) => RunStock::Height(Box::new(spec.initial_stock(cancel)?)),
             Self::Turn(spec) => RunStock::Turn(TurnStock::new(spec.clone())?),
-            Self::Dexel(spec) => RunStock::Dexel(Box::new(DexelStock::new(spec.clone())?)),
+            Self::Dexel(spec) => {
+                RunStock::Dexel(Box::new(DexelStock::start(spec.clone(), cancel)?))
+            }
         })
     }
 }
@@ -586,7 +588,7 @@ impl StreamManifest {
                 spec.grid()?;
                 if self.initial_stock.is_some() {
                     return Err(
-                        "declared initial stock bounds are whole height-field cells; tri-dexel stock starts from its box"
+                        "declared initial stock bounds are whole height-field cells; tri-dexel stock starts from its box or its own blank (DexelStockSpec.blank: a round bar or a closed mesh)"
                             .into(),
                     );
                 }

@@ -400,6 +400,7 @@ fn roughing_cuts_the_stock_that_is_left() {
         cell_size_mm: 0.5,
         max_rays: 100_000,
         max_intervals: 1_000_000,
+            blank: None,
     })
     .unwrap();
     let op = operation(

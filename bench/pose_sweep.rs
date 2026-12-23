@@ -125,6 +125,7 @@ fn main() {
             cell_size_mm: cell,
             max_rays: 100_000_000,
             max_intervals: 1_000_000_000,
+            blank: None,
         })
         .unwrap();
         let (mut looked, mut changed, mut cut) = (0, 0, 0);

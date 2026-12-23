@@ -70,6 +70,7 @@ fn block(min: Vec3, max: Vec3, cell: f64) -> DexelStock {
         cell_size_mm: cell,
         max_rays: 10_000_000,
         max_intervals: 100_000_000,
+            blank: None,
     })
     .unwrap()
 }

@@ -165,6 +165,7 @@ _EXPORTS = {
             "InitialStock",
             "StockMesh",
             "DexelStockSpec",
+            "RoundBar",
             "SweepOptions",
             "SimulationError",
             "ReachRefusal",

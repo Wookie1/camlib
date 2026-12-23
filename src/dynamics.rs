@@ -738,6 +738,8 @@ pub fn schedule(
     let mut previous: Option<(usize, Vec3)> = None;
     let mut limited = 0;
     let mut unmodeled = 0;
+    // The turns in place that lead into a segment, as time.
+    let mut in_place: Vec<(usize, f64)> = vec![];
     let mut identity = Sha256::new();
     identity.update(b"camlib-motion-policy-v1\0");
     identity.update(serde_json::to_vec(&settings).map_err(|e| e.to_string())?);
@@ -769,6 +771,17 @@ pub fn schedule(
             unmodeled += 1;
             continue;
         };
+        if let Some(track) = &mut track {
+            let turned = track.turn_in_place(motion)?;
+            if turned != [0.; 2] {
+                previous = None;
+                let seconds = turning_seconds(turned, track.machine());
+                in_place.push((
+                    segments.len(),
+                    add_seconds(seconds, settings.policy.per_block_s, motion.id)?,
+                ));
+            }
+        }
         let (segment, accel) = match &track {
             None => (
                 capped_segment(motion, index, program.tolerance_mm, &settings)?,
@@ -855,6 +868,7 @@ pub fn schedule(
         ));
     }
     let mut seconds = 0.;
+    let mut in_place = in_place.into_iter().peekable();
     for (i, s) in segments.iter_mut().enumerate() {
         cancelled(cancel)?;
         // A move of the rotary joints alone has its whole time already.
@@ -863,6 +877,9 @@ pub fn schedule(
             if joins[i + 1] == 0. {
                 s.seconds = add_seconds(s.seconds, settings.policy.per_block_s, s.motion_id)?;
             }
+        }
+        if let Some((_, turn)) = in_place.next_if(|(at, _)| *at == i) {
+            s.seconds = add_seconds(s.seconds, turn, s.motion_id)?;
         }
         seconds = add_seconds(seconds, s.seconds, s.motion_id)?;
         identity.update(s.scheduled_feed_mm_min.unwrap_or(0.).to_le_bytes());
@@ -877,7 +894,7 @@ pub fn schedule(
         unmodeled_state_events: unmodeled,
         segments,
         scope: if track.is_some() {
-            "Nominal tip path of a program on a rotary machine; constant scalar tangential acceleration lowered to each rotary joint's own, every linear and rotary joint's declared rate, no jerk or linear axis-acceleration model. Stops at state events, rapid boundaries and non-tangent corners; each stop adds the policy's per-block seconds. A move of the rotary joints alone takes their rest-to-rest time. Rapid speed is an authored estimate. Excludes tool-change/spindle/operator dwell, endpoint correction and controller behavior; not physical cycle time."
+            "Nominal tip path of a program on a rotary machine; constant scalar tangential acceleration lowered to each rotary joint's own, every linear and rotary joint's declared rate, no jerk or linear axis-acceleration model. Stops at state events, rapid boundaries and non-tangent corners; each stop adds the policy's per-block seconds. A move of the rotary joints alone takes their rest-to-rest time, as does the outer joint's turn in place where a planned tool axis leaves that joint's own axis, counted with the move it leads into. Rapid speed is an authored estimate. Excludes tool-change/spindle/operator dwell, endpoint correction and controller behavior; not physical cycle time."
         } else {
             "Nominal line/arc/helix path; constant scalar tangential acceleration, optional separate normal/axis-speed limits, no jerk or axis-acceleration model. Stops at state events (a beam power change on the move is none), rapid boundaries and non-tangent corners; each stop adds the policy's per-block seconds. Rapid speed is an authored estimate. Excludes tool-change/spindle/operator dwell, endpoint correction and controller behavior; not physical cycle time."
         },

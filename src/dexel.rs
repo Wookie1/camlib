@@ -25,15 +25,17 @@
 //! sound, on dexel stock. The view is derived, never sent.
 use crate::{
     motion::{Motion, Vec3},
-    stock::{CellChange, HeightBounds, Stock, StockDelta, StockSnapshot, StockSpec},
+    stock::{CancelSignal, CellChange, HeightBounds, Stock, StockDelta, StockSnapshot, StockSpec},
 };
 use serde::{Deserialize, Serialize};
 
+mod blank;
 mod material;
 mod pose;
 mod setup;
 mod sweep;
 mod view;
+pub use blank::{BarAxis, DexelBlank};
 pub use material::{SolidAssessment, SolidExcess, SolidReport};
 pub use sweep::{Axis, DexelSweepStats};
 
@@ -46,7 +48,7 @@ pub enum DexelModel {
     TriDexel,
 }
 
-/// A tri-dexel stock box. `max_rays` bounds the three grids together;
+/// A tri-dexel stock box and the blank in it. `max_rays` bounds the three grids together;
 /// `max_intervals` bounds the stored intervals (possible and certain, all
 /// rays): an uncut box holds two per ray, and cuts that leave material on
 /// both sides of a ray add more.
@@ -61,6 +63,9 @@ pub struct DexelStockSpec {
     pub cell_size_mm: f64,
     pub max_rays: usize,
     pub max_intervals: usize,
+    /// What stands in the box before the first cut. None: all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blank: Option<DexelBlank>,
 }
 
 /// The ray grids of a spec: cells per axis and their widths.
@@ -139,7 +144,25 @@ impl DexelStockSpec {
         {
             return Err("dexel cells are below supported numerical resolution".into());
         }
+        if let Some(blank) = &self.blank {
+            blank.validate(self)?;
+        }
         Ok(DexelGrid { cells, step_mm })
+    }
+    fn box_mm3(&self) -> f64 {
+        (0..3).map(|k| self.max_mm[k] - self.min_mm[k]).product()
+    }
+    /// Cell `i` along axis `w`: the box's own faces at both ends, exactly.
+    fn cell_span(&self, grid: DexelGrid, w: usize, i: usize) -> [f64; 2] {
+        [i, i + 1].map(|i| {
+            if i == 0 {
+                self.min_mm[w]
+            } else if i >= grid.cells[w] {
+                self.max_mm[w]
+            } else {
+                self.min_mm[w] + i as f64 * grid.step_mm[w]
+            }
+        })
     }
     /// The height-field view's spec: the Z rays' cells.
     pub fn view_spec(&self) -> Result<StockSpec, String> {
@@ -362,16 +385,46 @@ pub struct DexelStock {
     generation: u64,
     view: Stock,
     setup: Option<setup::Setup>,
+    /// The blank's volume, [certain, possible]: what removal is counted from.
+    start_mm3: [f64; 2],
+}
+
+/// The volume of three grids of rays, [certain, possible]: per grid, and what
+/// all three allow.
+fn volumes(grid: DexelGrid, rays: &[Vec<Ray>; 3]) -> ([[f64; 2]; 3], [f64; 2]) {
+    let per: [[f64; 2]; 3] = std::array::from_fn(|a| {
+        let [u, v] = DexelGrid::cross(a);
+        let area = grid.step_mm[u] * grid.step_mm[v];
+        rays[a].iter().fold([0.; 2], |g, r| {
+            [
+                g[0] + r.certain.length() * area,
+                g[1] + r.possible.length() * area,
+            ]
+        })
+    });
+    let lower = per.iter().map(|g| g[0]).fold(0., f64::max);
+    let upper = per.iter().map(|g| g[1]).fold(f64::INFINITY, f64::min);
+    (per, [lower, upper])
 }
 
 impl DexelStock {
     pub fn new(spec: DexelStockSpec) -> Result<Self, String> {
+        Self::start(spec, &|| false)
+    }
+    /// The stock before the first cut: the box, or the blank in it.
+    pub fn start(spec: DexelStockSpec, cancel: &impl CancelSignal) -> Result<Self, String> {
         let grid = spec.grid()?;
+        let total = spec.box_mm3();
         crate::resources::check_memory(
             grid.total_rays() as u128 * std::mem::size_of::<Ray>() as u128
                 + grid.rays(2) as u128 * std::mem::size_of::<HeightBounds>() as u128,
             "dexel stock",
         )?;
+        if let Some(blank) = &spec.blank {
+            let rays = blank.rays(&spec, grid, cancel)?;
+            let (_, start_mm3) = volumes(grid, &rays);
+            return Self::of_rays(spec, 0, rays, start_mm3);
+        }
         let rays =
             std::array::from_fn(|a| vec![Ray::full(spec.min_mm[a], spec.max_mm[a]); grid.rays(a)]);
         let view = Stock::new(spec.view_spec()?)?;
@@ -383,6 +436,7 @@ impl DexelStock {
             generation: 0,
             view,
             setup: None,
+            start_mm3: [total; 2],
         })
     }
     pub fn spec(&self) -> &DexelStockSpec {
@@ -420,35 +474,17 @@ impl DexelStock {
     /// The boundary between cells `i - 1` and `i` along axis `w`: the
     /// box's own faces at both ends, exactly.
     pub fn cell_bound(&self, w: usize, i: usize) -> f64 {
-        if i == 0 {
-            self.spec.min_mm[w]
-        } else if i >= self.grid.cells[w] {
-            self.spec.max_mm[w]
-        } else {
-            self.spec.min_mm[w] + i as f64 * self.grid.step_mm[w]
-        }
+        self.spec.cell_span(self.grid, w, i)[0]
     }
     pub fn volume(&self) -> DexelVolume {
-        let mut grids_mm3 = [[0.; 2]; 3];
-        for (a, g) in grids_mm3.iter_mut().enumerate() {
-            let [u, v] = DexelGrid::cross(a);
-            let area = self.grid.step_mm[u] * self.grid.step_mm[v];
-            for r in &self.rays[a] {
-                g[0] += r.certain.length() * area;
-                g[1] += r.possible.length() * area;
-            }
-        }
-        let total: f64 = (0..3)
-            .map(|k| self.spec.max_mm[k] - self.spec.min_mm[k])
-            .product();
-        let lower = grids_mm3.iter().map(|g| g[0]).fold(0., f64::max);
-        let upper = grids_mm3.iter().map(|g| g[1]).fold(f64::INFINITY, f64::min);
+        let (grids_mm3, [lower, upper]) = volumes(self.grid, &self.rays);
+        let start = self.start_mm3;
         DexelVolume {
             grids_mm3,
             remaining_lower_mm3: lower,
             remaining_upper_mm3: upper,
-            removed_lower_mm3: (total - upper).max(0.),
-            removed_upper_mm3: (total - lower).max(0.),
+            removed_lower_mm3: (start[0] - upper).max(0.),
+            removed_upper_mm3: (start[1] - lower).max(0.),
         }
     }
 
@@ -551,11 +587,35 @@ impl DexelStock {
     }
 
     /// Restore from checkpoint lists (validated, removal-only against the
-    /// uncut box), at `generation`.
+    /// uncut blank), at `generation`.
     pub fn from_parts(
         spec: DexelStockSpec,
         generation: u64,
         rays: [Vec<Ray>; 3],
+    ) -> Result<Self, String> {
+        let grid = spec.grid()?;
+        let mut start_mm3 = [spec.box_mm3(); 2];
+        if let Some(blank) = &spec.blank {
+            let start = blank.rays(&spec, grid, &|| false)?;
+            start_mm3 = volumes(grid, &start).1;
+            let within = |a: &Spans, b: &Spans| contains(a.as_slice(), b.as_slice());
+            for (start, list) in start.iter().zip(&rays) {
+                if start.len() == list.len()
+                    && !start.iter().zip(list).all(|(s, r)| {
+                        within(&s.possible, &r.possible) && within(&s.certain, &r.certain)
+                    })
+                {
+                    return Err("dexel checkpoint holds material outside the blank".into());
+                }
+            }
+        }
+        Self::of_rays(spec, generation, rays, start_mm3)
+    }
+    fn of_rays(
+        spec: DexelStockSpec,
+        generation: u64,
+        rays: [Vec<Ray>; 3],
+        start_mm3: [f64; 2],
     ) -> Result<Self, String> {
         let grid = spec.grid()?;
         let mut intervals = 0usize;
@@ -588,6 +648,7 @@ impl DexelStock {
             generation,
             view,
             setup: None,
+            start_mm3,
         })
     }
 }
@@ -624,6 +685,7 @@ mod tests {
             cell_size_mm: 1.,
             max_rays: 1000,
             max_intervals: 1000,
+            blank: None,
         };
         let grid = spec.grid().unwrap();
         assert_eq!(grid.cells, [10, 5, 2]);

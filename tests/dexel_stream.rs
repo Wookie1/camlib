@@ -25,6 +25,7 @@ fn manifest() -> StreamManifest {
             cell_size_mm: 0.25,
             max_rays: 1_000_000,
             max_intervals: 10_000_000,
+            blank: None,
         }),
         tools: vec![ToolAssembly {
             id: "t1".into(),

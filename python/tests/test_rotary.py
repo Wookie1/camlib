@@ -148,6 +148,30 @@ class Wrapped(unittest.TestCase):
 
 
 class RoundTheBar(unittest.TestCase):
+    def test_a_round_bar_is_engraved_and_pocketed_to_its_wrapped_target(self):
+        # A 40 mm bar in a chuck: no corners to clear. The rapids run 5 mm above its skin, where square stock of the
+        # same size reaches 28.3 mm and would be in their way.
+        tool = end_mill()
+        op = camlib.Wrap(pocket(tool), AXIS, 20, walls=camlib.RadialWalls(1))
+        options = dict(tools=(tool,), operations=(op,), revision="1", initial_position_mm=(0, 0, 45))
+        bar = camlib.DexelStockSpec.round_bar(20, 0, 18, 0.4)
+        self.assertEqual((bar.min_mm, bar.max_mm), ((0, -20, -20), (18, 20, 20)))
+        with Simulation(stock=bar, **options) as sim:
+            before = sim.state.volume()
+            list(sim.run_operations())
+            volume = sim.state.volume()
+            check = sim.state.compare_solid(op.target((0, 18), 0.03), 1.0)
+        self.assertEqual(before["removed_lower_mm3"], 0)
+        # 333 less the corners, as above; the rays' bounds are a cell wide round the whole skin.
+        self.assertLess(volume["removed_lower_mm3"], 310)
+        self.assertGreater(volume["removed_upper_mm3"], 310)
+        self.assertEqual(check["gouge"]["assessment"], "within_tolerance")
+        self.assertNotEqual(check["residual"]["assessment"], "definite_excess")
+        square = camlib.DexelStockSpec((0, -20, -20), (18, 20, 20), 1)
+        with self.assertRaisesRegex(SimulationError, "28.2843 mm from the rotary axis"):
+            with Simulation(stock=square, **options) as sim:
+                list(sim.run_operations())
+
     def test_a_square_bar_is_roughed_and_finished_from_square_stock(self):
         tool = end_mill(8)
         part = square_bar(10, 12)

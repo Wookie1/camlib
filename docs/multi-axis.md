@@ -15,8 +15,9 @@ three marks:
 - **Checked**: confirmed numerically only (a leading-order estimate, or a
   statement about floating point).
 - **Assumed**: a premise the machine's owner declares, or a controller
-  behaviour taken from its manual. **UNVERIFIED** marks one that could not
-  be read in the maker's own manual.
+  behaviour taken from its manual. What each maker's manual says, quoted
+  with its page, is in [multi-axis-controllers.md](multi-axis-controllers.md);
+  where it corrects a table here (its section 7), it holds.
 
 Units: mm, radians (degrees only in controller words), mm/min for feeds.
 Vectors are columns in right-handed frames. `Rot(u, t)` is the rotation by
@@ -494,7 +495,7 @@ What each controller interpolates (10 gives the modes and words):
 | Siemens | `TRAORI` with `ORIAXES`, or `ORIMKS` | P3: "linear interpolation takes place between the rotary axis positions" | [Siemens PGA, 6.2.6] |
 | Haas | `G234` | tip line: "maintains a static tool tip position through rotary feed moves"; the axis law between block ends is not stated. Taken as P3 (the program gives rotary angles). **Assumed** | [Haas UMC, ch. 4] |
 | Centroid | `G43.4` | tip line: "the tip of the tool moves in a straight line"; axis law not stated. Taken as P3. **Assumed** | [Centroid mill, 12.17] |
-| FANUC | `G43.4`, `G43.5` | **UNVERIFIED**: no FANUC manual for a five-axis control could be opened from FANUC | 13, Q1 |
+| FANUC 30i-B | `G43.4` | with posture control (`P1`) the great circle, P2; without (`P0`) linear rotary axes, P3; the tip is on the line within parameter 19752 with CRS = 1 | [multi-axis-controllers.md](multi-axis-controllers.md), 1 |
 | any, without the mode | none | P4 | |
 
 An assumed law is not a risk left open: the decoder rebuilds the block with
@@ -738,7 +739,7 @@ look-ahead is not modelled.
 | Haas | `G94`, one rotary axis | the control turns mm/min into an angular rate with Setting 34, "4th Axis Diameter" | [Haas mill, p. 448] |
 | Siemens | `G94` with rotary axes in `FGROUP` | path feed in the linear unit, a rotary axis counted at its reference radius `FGREF` (default: 1 degree = 1 mm, radius 57.296 mm) | [Siemens PG, 7.1] |
 | Centroid | `G93` | minutes by default; bit 3 of machine parameter 56 selects inverse seconds | [Centroid mill, 12.40, 15.3.41] |
-| FANUC | any | **UNVERIFIED** | 13, Q1 |
+| FANUC 30i-B | `G93`, `G94` | inverse time in minutes, which is what is posted for a block that turns an axis; per minute takes millimetres and degrees in one root | [multi-axis-controllers.md](multi-axis-controllers.md), 1 |
 
 Rules that follow, each **Proven** from the quoted definition:
 
@@ -1225,15 +1226,15 @@ the controller does the rest.
 | Controller | Function | What the words then mean | Status |
 |---|---|---|---|
 | Haas | `G254` after positioning the rotaries, `G255` to cancel | X Y Z are in the active work offset, "the appropriate offsets" applied for the table's angles: the word is `Rw Fr w` (the work point from the offset's origin, in machine directions at the table's angles), and the controller adds where the origin went. Rules: "All rotary motion must be complete before G254 is commanded"; "After G254 is invoked, you must specify an X-, Y-, and Z-Axis position prior to any cutting command", X and Y in one block and Z in another; "Cancel G254 with G255 immediately after use and before ANY rotary motion"; "The B-Axis value of the work offset ... MUST be zero"; retract with `G53` before rotary motion | Read [Haas UMC, ch. 5] |
-| Siemens | `CYCLE800` (swivel) | the manual read shows only its reset form `CYCLE800()`; its parameters are in the cycles manual, not opened | **UNVERIFIED** |
-| FANUC | `G68.2` with `G53.1`, `G69` | | **UNVERIFIED** |
+| Siemens | `CYCLE800` (swivel), `CYCLE800()` to cancel | the plane by its point and three turns; the control turns the tables | Read [multi-axis-controllers.md](multi-axis-controllers.md), 2.1 |
+| FANUC 30i-B | `G68.2` with `G53.1`, `G69` | the plane by two vectors (`P3`); `G53.1` turns the tool square to it | Read [multi-axis-controllers.md](multi-axis-controllers.md), 1 |
+| Haas mill | `G268`, `G269` | a true tilted plane, for heads and for controls that have it | Read [multi-axis-controllers.md](multi-axis-controllers.md), 3.3 |
 | LinuxCNC | none in the 2.9 G-code reference (no `G68.2`, `G53.1` or tilted-plane word in it) | explicit positions only | Read [LinuxCNC G-code] |
 | Centroid | "TWCS (Transformed WCS)" for articulated-head machines is named in the parameter list; its programming is not described there | explicit positions | Partly read [Centroid mill, 15.3.67] |
 
-A plane function that is UNVERIFIED is not posted: the dialect cannot
-declare it until its semantics are entered from the manual with a
-citation, which is rule 1 of AGENTS.md. The explicit way covers every
-controller meanwhile; nothing in #3 or #5 depends on a plane function.
+A plane function is declared with its semantics from the manual, cited
+(rule 1 of AGENTS.md); the FANUC, Siemens and Haas posts write theirs. The
+explicit way covers every other controller.
 
 **Decoding.** The decoder keeps the rotary joints as modal state. For each
 block it forms `q` from the linear words and the active offsets, then the
@@ -1408,8 +1409,8 @@ Both kinds of wall are delivered:
   should stay. The distance to a cutter at one place is convex, so over a flat
   patch it is greatest at a corner of it; the least of that over the places,
   the patch's bow round the axis `r Δθ²/8` and the path's own chords added, is
-  a bound for the patch, and patches are halved until the greatest is known to
-  half the path's tolerance. Above the stated deviation it is `wall_stock`:
+  a bound for the patch, and patches are halved until none can keep more than
+  an eighth of the path's tolerance above a place that is known. Above the stated deviation it is `wall_stock`:
   how much, and where (`src/wrap/left.rs`).
 
 ### 7.4 Floors
@@ -2049,7 +2050,7 @@ long way if that is what the numbers say.
 - `TRACYL(d)` cylinder transformation, `TRANSMIT` face transformation,
   both ended by `TRAFOOF`.
 - Feed: `G93` "Inverse-time feedrate"; `G94` with `FGROUP`/`FGREF` (4.4).
-- `CYCLE800`: **UNVERIFIED** (6.4).
+- `CYCLE800`: the tilted plane (6.4).
 
 **Centroid CNC12 v4.20, mill** [Centroid mill]
 
@@ -2066,11 +2067,11 @@ long way if that is what the numbers say.
   **Assumed**.
 - No plane function read.
 
-**FANUC**: nothing for rotary axes could be read from FANUC. `G43.4`,
-`G43.5`, `G68.2`, `G53.1`, `G7.1`, `G12.1`, the roll-over parameters and
-the feed rule with rotary axes are all **UNVERIFIED**. A FANUC dialect
-cannot declare rotary behaviour until they are entered from the manual of
-the control in question (13, Q1). No ticket's acceptance needs FANUC.
+**FANUC 30i-B**: `G43.4` with and without posture control, `G68.2` with
+`G53.1`, `G93`/`G94` with rotary axes and the parameters each depends on are
+read, with pages, in [multi-axis-controllers.md](multi-axis-controllers.md) 1,
+and written by the [FANUC post](fanuc-rotary-post.md). `G43.5` (the axis by a
+vector) says nothing `G43.4` does not, and is not written.
 
 ### 10.4 Cylindrical and polar modes
 
@@ -2089,7 +2090,7 @@ compares with the plan like any block.
 | A canned cycle with rotary motion, or in a plane that is not a principal plane of the mode in force | LinuxCNC forbids the first; the second has no word. Written as its moves instead (existing mechanism), not refused |
 | An arc or helix not in a principal plane of the mode in force | lowered to checked lines (existing mechanism), not refused |
 | A `G93` block shorter than `F_tip / F_max` that cannot be merged | the controller's largest F word; refused naming the block |
-| Any word whose semantics are UNVERIFIED | would risk hitting the machine: an unread word is a guess (AGENTS.md rule 1) |
+| Any word whose semantics were not read in its control's manual | would risk hitting the machine: an unread word is a guess (AGENTS.md rule 1) |
 
 ### 10.6 Rounding
 
@@ -2227,8 +2228,7 @@ affect acceptance: #6 "The tip path stays the existing certified one"
 (8.5), and #15 "exact: a solid of revolution is a dexel set" (9.1). #4's
 "plan in the unwrapped plane ... the new part is the mapping" needs 7.2.
 #3 and #5 name "the controller's own frame rotation" and `G68.2`,
-`CYCLE800`: only Haas `G254` could be read (6.4), and neither acceptance
-depends on them.
+`CYCLE800`: read and posted (6.4).
 
 ### 12.4 In, refused, out
 
@@ -2242,9 +2242,6 @@ prove, which is today's rule.
 
 **Out**, and why:
 
-- Words and functions marked UNVERIFIED (FANUC's rotary functions,
-  Siemens `CYCLE800`): AGENTS.md rule 1 forbids posting a controller
-  behaviour that was not read. They come in when the manual does.
 - Machines outside premise K-a or with more than two rotary joints: no
   ticket asks for them (13, Q3).
 - A jerk limit: the engine has no jerk model for any axis (4.1).
@@ -2255,16 +2252,16 @@ prove, which is today's rule.
 
 | # | Question | Recommendation |
 |---|---|---|
-| Q1 | FANUC's five-axis and rotary functions could not be read from FANUC. | Obtain the operator's manual of the target control (the 30i-B series manual covers `G43.4`, `G68.2`, `G53.1`) and enter each function with page citations before a FANUC rotary dialect exists. Do not infer from other controllers. |
+| Q1 | FANUC's five-axis and rotary functions. | Answered: read in the 30i-B manuals ([multi-axis-controllers.md](multi-axis-controllers.md), 1) and posted. |
 | Q2 | Haas `G234` and Centroid `G43.4` say the tip moves in a line; neither says how the tool axis moves between block ends. | Declare P3 for both. It is the law with the larger deviation, so the plan stays inside the proven bound either way; confirm on a machine under #20. |
 | Q3 | Machines with a linear slide carried by a rotary joint (premise K-a), or with three rotary joints. | Not in any ticket. The formulation extends (the carried slide's direction becomes `Rot · d` in (2.1), still solved for `q` after the angles), so add it when a machine is declared that needs it; refuse such a declaration by name until then. |
-| Q4 | Turning after milling in one mill-turn setup. | Not needed by #15's acceptance, and small: one primitive (a ray against a solid of revolution on tri-dexel stock). Build it inside package 18. |
+| Q4 | Turning after milling in one mill-turn setup. | Built: turning cuts the milled stock (9.1). |
 | Q5 | Siemens `$MC_TRAFO5_POLE_LIMIT` lets the control change the tool axis near the pole. | Make it a required dialect field for `TRAORI`; 10.3 states how it is used. |
 | Q6 | How LinuxCNC configurations switch between identity and tool-centre-point kinematics was not read (it is per configuration). | A declared dialect command pair; refuse tool-centre-point posting when it is not declared. |
 | Q7 | How the tolerance is shared. | Checks run on the lowered motion (3.1), so the lowering tolerance is not part of the gouge budget; it only decides the plan's fidelity. Keep three separate declared values: `Machine.tolerance_mm` (decode and lowering), `SweepOptions.axis_error_mm` (stock bounds), `Options.gouge_tolerance_mm` (the proof). |
 | Q8 | Rotary word decimals. | A required dialect field; 10.6 makes the post refuse a program whose rounding exceeds the tolerance, so a coarse rotary word is found before export. |
 | Q9 | The speed of the general sweep and proof. | Unknown until built. Packages 7, 9 and 10 each add a benchmark workload and are judged on it (AGENTS.md rule 7); nothing in this plan claims a speed. |
-| Q10 | Bevel heads' controllers. | None was read. The bevel package posts through the general head-head path; a specific cutting controller's height control and pierce words need its manual. |
+| Q10 | Bevel heads' controllers. | Answered for EDGE Connect ([multi-axis-controllers.md](multi-axis-controllers.md), 6) and LinuxCNC; both are posted. Another control needs its own manual. |
 | Q11 | ISO 841 was not opened. | The engine cites NIST's statement of the same convention and declares every axis vector explicitly, so nothing depends on the standard's text. Buy it only if a customer contract names it. |
 
 ---

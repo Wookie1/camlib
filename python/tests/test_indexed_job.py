@@ -105,7 +105,7 @@ def slotted_bar():
 PART = camlib.SolidCheck("bar", "1", slotted_bar(), tolerance_mm=0.8, gouge_tolerance_mm=0.05)
 
 
-def job(frames=FACES, rotary=None, floors=None, part=PART, index=(20, 0, 150)):
+def job(frames=FACES, rotary=None, floors=None, part=PART, index=(20, 0, 150), stock=BAR):
     floors = floors or [15] * len(frames)
     setups = tuple(
         camlib.Setup(
@@ -121,7 +121,7 @@ def job(frames=FACES, rotary=None, floors=None, part=PART, index=(20, 0, 150)):
         )
         for k, (frame, floor) in enumerate(zip(frames, floors))
     )
-    return camlib.Job("bar", "1", setups, stock=BAR, part=part)
+    return camlib.Job("bar", "1", setups, stock=stock, part=part)
 
 
 def run(job):
@@ -157,6 +157,22 @@ class IndexedJob(unittest.TestCase):
         self.assertEqual(done.part["status"], "clear", done.part)
         for side in ("gouge", "residual"):
             self.assertEqual(done.part["solid"][side]["assessment"], "within_tolerance", done.part["solid"])
+
+    def test_the_job_starts_from_the_blank_in_the_chuck(self):
+        # The same slots in a round bar 40 mm thick: each takes the circle over 6 mm less the 15 mm under its floor,
+        # 3 sqrt(400 - 9) + 400 asin(3 / 20) - 90 = 29.5485 mm2, from 1256.6371.
+        round_bar = camlib.DexelStockSpec.round_bar(20, 0, 40, 0.5)
+        r = run(job(rotary=table(), part=None, stock=round_bar))
+        self.assertEqual(r.status, "clear")
+        for k in range(4):
+            self.holds(r.results[f"face{k}"].state, 40 * (1256.6371 - (k + 1) * 29.5485))
+        # And a bar that came with its slots: there is nothing left to cut, and the finished part is there.
+        slots = camlib.StockMesh.from_triangles(slotted_bar().triangles)
+        made = camlib.DexelStockSpec.from_mesh(slots, 0.5)
+        r = run(job(rotary=table(), stock=made))
+        self.assertEqual(r.status, "clear")
+        self.holds(r.results["face3"].state, 40 * (1600 - 4 * 30))
+        self.assertEqual(r.results["face3"].state.volume()["removed_lower_mm3"], 0)
 
     def test_the_part_set_up_by_hand_is_the_same_stock(self):
         # Top and bottom, the operator turning the bar over between them.

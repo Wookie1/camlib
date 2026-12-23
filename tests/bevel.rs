@@ -938,6 +938,7 @@ fn the_simulated_edge_has_its_bevel_at_the_top_and_the_bottom() {
         cell_size_mm: CELL,
         max_rays: 1 << 24,
         max_intervals: 1 << 26,
+            blank: None,
     };
     let tool = torch();
     let prepared = tool.prepare().unwrap();
@@ -1084,6 +1085,7 @@ fn a_straight_beam_cuts_the_same_sheet_on_both_kinds_of_stock() {
         cell_size_mm: 0.25,
         max_rays: 1 << 22,
         max_intervals: 1 << 24,
+            blank: None,
     };
     let tool = torch().prepare().unwrap();
     let cut = Motion {

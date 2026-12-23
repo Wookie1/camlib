@@ -11,11 +11,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from camlib import DexelStockSpec
+from camlib import DexelStockSpec, RoundBar, StockMesh
 from camlib.dexel_state import DexelStockState, heights_at
 from camlib.persistence import open_run, save_run
 from camlib.playback import Cursor, Player
-from camlib.simulation import OperationUpdate, ProtocolError, StockState, Update, stock_state
+from camlib.simulation import OperationUpdate, ProtocolError, Simulation, StockState, Update, stock_state
+from test_simulation import tool
 
 
 @lru_cache(None)
@@ -52,6 +53,49 @@ def run(job):
                 checks.append(u.check.get("status"))
         assert r.finished
         return dict(motions=motions, checks=checks, reports=reports, state=r.states["top"])
+
+
+class Blanks(unittest.TestCase):
+    """What the stock box holds before the first cut."""
+
+    def test_a_mesh_blank_keeps_its_undercut(self):
+        # A block 10 x 8 x 6 with a tunnel 4 wide and 2 high along Y under its top: a height field fills it.
+        def prism(ring, y0, y1):
+            n = len(ring)
+            out = []
+            for k in range(n):
+                (xa, za), (xb, zb) = ring[k], ring[(k + 1) % n]
+                a, b, c, d = (xa, y0, za), (xb, y0, zb), (xb, y1, zb), (xa, y1, za)
+                out += [(a, c, b), (a, d, c)]
+            return out
+
+        outer = [(0, 0), (10, 0), (10, 6), (0, 6)]
+        inner = [(3, 2), (7, 2), (7, 4), (3, 4)]
+        triangles = prism(outer, 0, 8) + [t[::-1] for t in prism(inner, 0, 8)]
+        for y, flip in ((0, False), (8, True)):
+            for k in range(4):
+                a, b = ((*p,) for p in (outer[k], outer[(k + 1) % 4]))
+                c, d = inner[(k + 1) % 4], inner[k]
+                q = [(p[0], y, p[1]) for p in (a, b, c, d)]
+                for t in ((q[0], q[1], q[2]), (q[0], q[2], q[3])):
+                    triangles.append(t[::-1] if flip else t)
+        mesh = StockMesh.from_triangles(triangles)
+        self.assertAlmostEqual(mesh.volume_mm3, 480 - 64)
+        stock = DexelStockSpec.from_mesh(mesh, 0.5)
+        with Simulation(stock=stock, tools=(tool(),), revision="1", initial_position_mm=(0, 0, 20)) as sim:
+            volume = sim.state.volume()
+        self.assertAlmostEqual(volume["remaining_lower_mm3"], 416, delta=1e-6)
+        self.assertAlmostEqual(volume["remaining_upper_mm3"], 416, delta=1e-6)
+        self.assertAlmostEqual(volume["removed_lower_mm3"], 0, delta=1e-6)
+
+    def test_only_a_bar_or_a_mesh(self):
+        with self.assertRaises(TypeError):
+            DexelStockSpec((0, 0, 0), (1, 1, 1), blank="bar")
+        with self.assertRaisesRegex(ValueError, "'x', 'y' or 'z'"):
+            RoundBar(5, "a")
+        with self.assertRaises(TypeError):
+            DexelStockSpec.from_mesh("bar.stl")
+        self.assertNotIn("blank", DexelStockSpec((0, 0, 0), (1, 1, 1)).to_dict())
 
 
 class DexelJobs(unittest.TestCase):

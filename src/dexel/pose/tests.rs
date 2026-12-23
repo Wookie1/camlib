@@ -385,6 +385,7 @@ fn stock(cell: f64) -> DexelStock {
         cell_size_mm: cell,
         max_rays: 1_000_000,
         max_intervals: 10_000_000,
+        blank: None,
     })
     .unwrap()
 }

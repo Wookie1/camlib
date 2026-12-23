@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import UTC, datetime
+import itertools
 import json
 import os
 import platform
@@ -58,14 +59,16 @@ def _machine(family, program):
     for e in program.events:
         if isinstance(e, ToolChange):
             numbers.setdefault(e.tool, (e.number, e.length_register))
+    # A tool no change calls (one a lathe holds in its turret for other work) gets a number of its own.
+    free = (n for n in itertools.count(1) if all(n not in pair for pair in numbers.values()))
+    for t in program.tools:
+        if t.id not in numbers:
+            numbers[t.id] = (next(free),) * 2
     tools = tuple(
         ToolSetting.for_tool(
-            t,
-            number=numbers.get(t.id, (i, i))[0],
-            length_register=numbers.get(t.id, (i, i))[1],
-            position_after_mm=program.initial_position_mm,
+            t, number=numbers[t.id][0], length_register=numbers[t.id][1], position_after_mm=program.initial_position_mm
         )
-        for i, t in enumerate(program.tools, 1)
+        for t in program.tools
     )
     if family == "lathe":
         # LinuxCNC lathe: radius-mode X, spindle-synchronized threading (G33, its lead word K along the
@@ -289,20 +292,6 @@ def _engagement(run):
     return records, time.perf_counter() - started
 
 
-def _tip_seconds(program):
-    """{total, per operation} seconds of the tip along its path at the programmed feeds, rapids at the benchmark's
-    rate: no acceleration, no rotary joint."""
-    from camlib.motion import Motion
-    from camlib.simulation import curve_length
-
-    per_op = defaultdict(float)
-    for m in program.events:
-        if isinstance(m, Motion):
-            seconds = curve_length(m.to_dict()["motion"]["curve"]) / (m.feed_mm_min or RAPID_MM_MIN) * 60
-            per_op[m.operation] += seconds
-    return dict(total=sum(per_op.values()), per_op=per_op)
-
-
 def measure(name, repeat):
     workload = BY_NAME[name]
     runs = [_run_once(workload) for _ in range(repeat)]
@@ -310,7 +299,7 @@ def measure(name, repeat):
     program, machine = run["program"], _machine(workload.family, run["program"])
     posting = dict(machine=machine) if workload.posting is None else workload.posting(program, machine)
     machine = posting["machine"]
-    # A mill-turn program has a post of its own (camlib.millturn): what writes it.
+    # What writes the program, where that is not `post_program`: a machine with rotary axes, a mill-turn lathe.
     write = posting.pop("write", None)
 
     from dataclasses import replace
@@ -319,12 +308,14 @@ def measure(name, repeat):
     from camlib.post import LoweringOptions, post_program
 
     timing = {}
-    if workload.family == "multiaxis":
-        # The benchmark machine has no rotary joints to schedule a turning tool for: the tip's path at its feeds.
-        timing = dict.fromkeys(("exact_stop", "tangent"), _tip_seconds(program))
+    if (seconds := posting.pop("seconds", None)) is not None:
+        # A mill-turn program is timed by its own plan: the schedule has no lathe with a C axis.
+        timing = dict.fromkeys(("exact_stop", "tangent"), seconds)
     for junction in () if timing else ("exact_stop", "tangent"):
         m = replace(machine, motion_policy=replace(machine.motion_policy, junction_mode=junction))
-        report = schedule(program, m, adjust_feeds=False).report
+        # A rotary joint that cannot follow the feed slows the move, as the post writes it.
+        rotary = machine.kinematics is not None
+        report = schedule(program, m, adjust_feeds=rotary).report
         per_op = defaultdict(float)
         for s in report["segments"]:
             per_op[run["op_of"].get(s["motion_id"], "?")] += s["seconds"]

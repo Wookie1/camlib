@@ -14,6 +14,7 @@ fn spec(min: Vec3, max: Vec3, cell: f64) -> DexelStockSpec {
         cell_size_mm: cell,
         max_rays: 10_000_000,
         max_intervals: 100_000_000,
+            blank: None,
     }
 }
 fn height_spec(s: &DexelStockSpec) -> StockSpec {
@@ -692,4 +693,138 @@ fn solid_material_check_decides_undercuts() {
             .compare_solid(&part[1..], 0., 0.15, &|| false)
             .is_err()
     );
+}
+
+/// Points of each ray's cross-section, corners and middle included, where a
+/// solid given as "is this point inside" is asked against the ray's bounds:
+/// all of it is possible material, and none that is certain is outside.
+fn holds(stock: &DexelStock, inside: &dyn Fn(Vec3) -> bool) {
+    let spec = stock.spec();
+    for a in 0..3 {
+        let [u, v] = DexelGrid::cross(a);
+        let grid = stock.grid();
+        let (mut certain, mut possible) = (0, 0);
+        for (index, ray) in stock.rays(a).iter().enumerate() {
+            let cell = [(u, index % grid.cells[u]), (v, index / grid.cells[u])]
+                .map(|(k, i)| [stock.cell_bound(k, i), stock.cell_bound(k, i + 1)]);
+            for (s, t) in [(0.001, 0.001), (0.999, 0.001), (0.001, 0.999), (0.999, 0.999), (0.5, 0.5)] {
+                for k in 0..200 {
+                    let mut p = [0.; 3];
+                    p[a] = spec.min_mm[a]
+                        + (spec.max_mm[a] - spec.min_mm[a]) * (f64::from(k) + 0.37) / 200.;
+                    p[u] = cell[0][0] + s * (cell[0][1] - cell[0][0]);
+                    p[v] = cell[1][0] + t * (cell[1][1] - cell[1][0]);
+                    let within = |s: &Spans| s.as_slice().iter().any(|i| i[0] <= p[a] && p[a] <= i[1]);
+                    if inside(p) {
+                        assert!(within(&ray.possible), "{a} {p:?}");
+                        possible += 1;
+                    }
+                    if within(&ray.certain) {
+                        assert!(inside(p), "{a} {p:?}");
+                        certain += 1;
+                    }
+                }
+            }
+        }
+        // Nor is it merely careful: most of the solid is certain.
+        assert!(certain * 10 > possible * 7, "{a}: {certain} of {possible}");
+    }
+}
+
+#[test]
+fn a_round_bar_is_the_bar_whatever_way_it_lies() {
+    for (axis, k) in [(BarAxis::X, 0), (BarAxis::Y, 1), (BarAxis::Z, 2)] {
+        // 10 mm radius off the box's middle, 24 long, one side sawn off at 6.
+        let point = [1.3, -2.1, 0.7];
+        let (mut min, mut max) = (point.map(|v| v - 10.), point.map(|v| v + 10.));
+        (min[k], max[k]) = (-4., 20.);
+        max[(k + 1) % 3] = point[(k + 1) % 3] + 6.;
+        let mut s = spec(min, max, 0.5);
+        s.blank = Some(DexelBlank::RoundBar { axis, point_mm: point, radius_mm: 10. });
+        let stock = DexelStock::new(s.clone()).unwrap();
+        let [u, v] = DexelGrid::cross(k);
+        holds(&stock, &|p| (p[u] - point[u]).hypot(p[v] - point[v]) <= 10.);
+        // The circle less its segment beyond 6: 100 (pi - acos 0.6) + 6 x 8.
+        let true_mm3 = 24. * (100. * (PI - 0.6f64.acos()) + 48.);
+        let volume = stock.volume();
+        assert!(volume.remaining_lower_mm3 < true_mm3 && true_mm3 < volume.remaining_upper_mm3);
+        assert!(volume.remaining_lower_mm3 > 0.93 * true_mm3, "{volume:?}");
+        // Nothing has been cut: what the box holds besides is not removed.
+        assert_eq!(volume.removed_lower_mm3, 0.);
+        // A checkpoint with material where the bar never was is not one of it.
+        let full = DexelStock::new(DexelStockSpec { blank: None, ..s.clone() }).unwrap();
+        let rays = std::array::from_fn(|a| full.rays(a).to_vec());
+        let refused = DexelStock::from_parts(s.clone(), 1, rays).unwrap_err();
+        assert!(refused.contains("outside the blank"), "{refused}");
+        let rays = std::array::from_fn(|a| stock.rays(a).to_vec());
+        assert_eq!(DexelStock::from_parts(s, 1, rays).unwrap().volume().removed_lower_mm3, 0.);
+    }
+    let mut far = spec([20., 0., 0.], [30., 10., 10.], 1.);
+    let bar = |radius_mm| DexelBlank::RoundBar { axis: BarAxis::Z, point_mm: [0.; 3], radius_mm };
+    far.blank = Some(bar(5.));
+    assert!(DexelStock::new(far.clone()).unwrap_err().contains("outside the stock box"));
+    far.blank = Some(bar(0.));
+    assert!(DexelStock::new(far).unwrap_err().contains("positive radius"));
+}
+
+/// A closed box, facets outward (or inward, for a void).
+fn shell(lo: Vec3, hi: Vec3, outward: bool) -> Vec<[Vec3; 3]> {
+    let mut out = vec![];
+    for a in 0..3 {
+        let [u, v] = DexelGrid::cross(a);
+        for (w, up) in [(lo[a], false), (hi[a], true)] {
+            let p = |i: bool, j: bool| {
+                let mut p = [0.; 3];
+                (p[a], p[u], p[v]) = (w, if i { hi[u] } else { lo[u] }, if j { hi[v] } else { lo[v] });
+                p
+            };
+            let q = [p(false, false), p(true, false), p(true, true), p(false, true)];
+            for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                out.push(if up == outward { t } else { [t[0], t[2], t[1]] });
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_blank_given_as_a_mesh_is_that_solid_with_its_undercuts() {
+    let mesh = |t: &[[Vec3; 3]]| DexelBlank::Mesh {
+        mesh: camlib::stock_mesh::StockMesh::from_triangles(t).unwrap(),
+    };
+    let plain = spec([0., 0., 0.], [12., 9., 7.], 0.5);
+    // The box itself as a mesh is the box, to the last digit.
+    let block = shell(plain.min_mm, plain.max_mm, true);
+    let same = DexelStock::new(DexelStockSpec { blank: Some(mesh(&block)), ..plain.clone() }).unwrap();
+    let full = DexelStock::new(plain.clone()).unwrap();
+    for a in 0..3 {
+        assert_eq!(same.rays(a), full.rays(a));
+    }
+    assert_eq!(same.view().cells(), full.view().cells());
+    // With a closed void in it, off the cells' own planes, and shorter than its box.
+    let (lo, hi) = ([3.3, 2.2, 1.6], [8.1, 6.7, 5.4]);
+    let mut hollow = shell([0., 0., 0.], [11.2, 9., 7.], true);
+    hollow.extend(shell(lo, hi, false));
+    let stock = DexelStock::new(DexelStockSpec { blank: Some(mesh(&hollow)), ..plain.clone() }).unwrap();
+    holds(&stock, &|p| {
+        p[0] <= 11.2 && !(0..3).all(|k| lo[k] < p[k] && p[k] < hi[k])
+    });
+    let true_mm3 = 11.2 * 9. * 7. - 4.8 * 4.5 * 3.8;
+    let volume = stock.volume();
+    assert!(volume.remaining_lower_mm3 < true_mm3 && true_mm3 < volume.remaining_upper_mm3);
+    // A mesh past its box is refused, not cut off.
+    let small = DexelStockSpec { max_mm: [11., 9., 7.], blank: Some(mesh(&hollow)), ..plain };
+    assert!(DexelStock::new(small).unwrap_err().contains("extends outside the stock box"));
+}
+
+#[test]
+fn a_blank_goes_with_the_run_and_a_box_is_written_as_before() {
+    use camlib::stream::RunStockSpec;
+    let mut s = spec([0., -5., -5.], [20., 5., 5.], 0.5);
+    let text = serde_json::to_string(&RunStockSpec::Dexel(s.clone())).unwrap();
+    assert!(!text.contains("blank"), "{text}");
+    s.blank = Some(DexelBlank::RoundBar { axis: BarAxis::X, point_mm: [0.; 3], radius_mm: 5. });
+    let text = serde_json::to_string(&RunStockSpec::Dexel(s.clone())).unwrap();
+    let read: RunStockSpec = serde_json::from_str(&text).unwrap();
+    assert_eq!(read, RunStockSpec::Dexel(s));
 }
