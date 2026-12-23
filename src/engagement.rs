@@ -112,6 +112,12 @@ impl ClearedSweep {
             Shape::Arc { a, b, .. } => p == a || p == b,
         }
     }
+    /// The two ends of this sweep's path.
+    fn ends(&self) -> [Point; 2] {
+        match self.shape {
+            Shape::Line { a, b, .. } | Shape::Arc { a, b, .. } => [a, b],
+        }
+    }
     /// For a line sweep exactly collinear with the segment `a`-`b` (which
     /// is not a point): the sweep's extent in coordinate `k`, along which
     /// that segment is not constant. A point of the common line is on the

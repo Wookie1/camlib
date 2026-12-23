@@ -534,11 +534,14 @@ fn no_reach_visits(n: &u64) -> bool {
 /// neck can then rub that material: a cell beyond the neck keeps its top
 /// height (material stays above the cut); a cell within it is refused, as is
 /// any material above the shoulder, as for every covered cell without a neck.
+/// A cell is as wide as it is: where the committed passes prove the neck's own
+/// way clear (`neck_clear`), no cell beside it says otherwise.
 struct Undercut {
     cutting: f64,
     shoulder: f64,
     neck: f64,
     guard: f64,
+    neck_clear: bool,
 }
 impl Undercut {
     fn new(tool: &crate::tool::Cutter, guard: f64) -> Option<Self> {
@@ -547,6 +550,7 @@ impl Undercut {
             shoulder: tool.cutting_length_mm + n.length_mm,
             neck: n.diameter_mm / 2.,
             guard,
+            neck_clear: false,
         })
     }
     /// False: the cutting part spans the material top here (ordinary
@@ -566,7 +570,7 @@ impl Undercut {
             return Err(REACH.into());
         }
         let near = (distance - cell_radius - path_error).max(0.);
-        if near <= self.neck {
+        if near <= self.neck && !self.neck_clear {
             let center_clearance = distance - path_error - self.neck;
             let margin = center_clearance - cell_radius;
             let remedy = if center_clearance > 0. {
@@ -2165,7 +2169,7 @@ impl Stock {
             );
         }
         let mut reach_cell_visits = 0u64;
-        let undercut = Undercut::new(tool.cutter().definition(), guard);
+        let mut undercut = Undercut::new(tool.cutter().definition(), guard);
         // Reach is judged where the cutter can touch: cells provably beyond
         // its cross-section (and its neck) over the whole move are left to
         // the assembly checks (issue #129), not to its bounding rectangle.
@@ -2251,9 +2255,32 @@ impl Stock {
                     if met {
                         // A neck may pass beside material between the cutting
                         // length and the shoulder; decided per cell below.
-                        match &undercut {
+                        match &mut undercut {
                             Some(u) if upper <= bounds.min[2] + u.shoulder - guard => {
-                                buried |= !from_above
+                                if from_above || buried {
+                                    continue;
+                                }
+                                // A layer under others: the passes over this
+                                // one may have cleared all there is above the
+                                // flutes, or at least the neck's way. That is
+                                // asked of the passes themselves, as for a
+                                // shank, and once: of the whole move.
+                                let mut work =
+                                    options.max_cell_visits.saturating_sub(reach_cell_visits);
+                                let before = work;
+                                let all = self.history_clearance(
+                                    motion, radius, cutting, &mut work, cancel,
+                                )?;
+                                if !all {
+                                    u.neck_clear = self.history_clearance(
+                                        motion, u.neck, cutting, &mut work, cancel,
+                                    )?;
+                                }
+                                reach_cell_visits += before - work;
+                                if all {
+                                    break 'reach;
+                                }
+                                buried = true;
                             }
                             _ => {
                                 let mut work =
@@ -3169,6 +3196,7 @@ mod undercut_diagnostic_tests {
             shoulder: 10.,
             neck: 1.,
             guard: 1e-5,
+            neck_clear: false,
         };
         let material = HeightBounds {
             lower_mm: 5.,

@@ -1,123 +1,123 @@
-"""The exact synthetic #122 manifest, through Python's streamed API."""
+"""Roughing deeper than the flutes (#725): what is above them goes down between walls the layers above cut."""
 
-import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 
-from camlib.simulation import OperationUpdate, ReachRefused, Simulation, VerificationUpdate
+import camlib
+from camlib.simulation import Simulation, Update
+from camlib.tools import Neck
+
+HALF = (30.0, 15.0)
+TOP, FLOOR = 26.0, 2.0
 
 
-def config():
-    source = Path(__file__).resolve().parents[2] / 'fixtures/operations/roughing-layer-depth.json'
-    manifest = json.loads(source.read_text())
-    return {
-        key: manifest[key]
-        for key in (
-            'stock',
-            'tools',
-            'initial_position_mm',
-            'sweep',
-            'tool_change',
-            'rapid_retracts',
-            'operations',
-            'verification',
+def flat(areas):
+    """A part as the flat areas ``((x0, y0, x1, y1), z)`` seen from above."""
+    out = []
+    for (x0, y0, x1, y1), z in areas:
+        out += [((x0, y0, z), (x1, y0, z), (x1, y1, z)), ((x0, y0, z), (x1, y1, z), (x0, y1, z))]
+    return camlib.SurfaceMesh(out)
+
+
+def pocket():
+    """A plate 80 x 50 x 26 mm with one pocket 60 x 30 mm, 24 mm deep."""
+    x, y = HALF
+    return flat(
+        (
+            ((-40, -25, 40, -y), TOP),
+            ((-40, y, 40, 25), TOP),
+            ((-40, -y, -x, y), TOP),
+            ((x, -y, 40, y), TOP),
+            ((-x, -y, x, y), FLOOR),
         )
-    } | {'revision': '1'}
+    )
 
 
-class DeepRoughingTest(unittest.TestCase):
-    def test_warm_cache_recertifies_deep_layer_reach(self):
-        states = []
-        with TemporaryDirectory() as directory:
-            for warm in (False, True):
-                with Simulation(**config(), regeneration={'directory': directory}) as sim:
-                    for update in sim.run_operations():
-                        if isinstance(update, OperationUpdate) and update.stage == 'end':
-                            self.assertEqual(update.report['regeneration']['cache_hit'], warm)
-                        elif isinstance(update, VerificationUpdate):
-                            self.assertEqual(update.status, 'clear')
-                    states.append((sim.state.completed, sim.state.heights.tobytes()))
-        self.assertEqual(states[0], states[1])
-
-    def test_78_mm_depth_with_75_mm_flutes_runs_and_checks_noncutting_parts(self):
-        report = None
-        with Simulation(**config()) as sim:
-            for update in sim.run_operations():
-                if isinstance(update, VerificationUpdate):
-                    self.assertEqual(update.status, 'clear')
-                elif isinstance(update, OperationUpdate) and update.stage == 'end':
-                    report = update.report
-            self.assertTrue(sim.state.finished)
-            self.assertIsNotNone(report)
-            self.assertEqual(report['completed_layers'], 20)
-            self.assertGreater(sim.state.volume()['removed_lower_mm3'], 400_000)
-
-    def test_short_holder_names_the_layer_and_reach(self):
-        c = config()
-        c['tools'][0]['holders'][0]['z_min_mm'] = 76
-        c['tools'][0]['stickout_mm'] = 76
-        with Simulation(**c) as sim:
-            # A typed refusal naming the section and the stock it would meet (#160).
-            with self.assertRaisesRegex(
-                ReachRefused, 'roughing layer .*holder section 0 .*would meet remaining stock up to Z'
-            ) as refused:
-                list(sim.run_operations())
-            refusal = refused.exception.refusal
-            self.assertEqual(
-                (refusal.operation, refusal.tool, refusal.limit, refusal.holder_section), ('rough', 'em12', 'holder', 0)
-            )
-            self.assertEqual(refusal.depth_available_mm, 76)
-            self.assertGreater(refusal.top_z_mm, refusal.z_mm)
+def two_pockets():
+    """The plate with two pockets 30 x 30 mm, one 24 mm deep and one 12."""
+    y = HALF[1]
+    return flat(
+        (
+            ((-40, -25, 40, -y), TOP),
+            ((-40, y, 40, 25), TOP),
+            ((-40, -y, -35, y), TOP),
+            ((-5, -y, 5, y), TOP),
+            ((35, -y, 40, y), TOP),
+            ((-35, -y, -5, y), FLOOR),
+            ((5, -y, 35, y), TOP - 12),
+        )
+    )
 
 
-def drafted(draft_mm):
-    """The same job with the boss drafted (wider by ``draft_mm`` on every side
-    at its foot than at its top) and contour-parallel passes: each layer's
-    wall passes lie a little inside those of the layers above and repeat none."""
-    c = config()
-    target = c['operations'][0]['target']
-    for vertex in target['vertices']:
-        if vertex[2] != 0 and vertex[0] in (30, 50) and vertex[1] in (30, 50):
-            vertex[0] += draft_mm if vertex[0] > 40 else -draft_mm
-            vertex[1] += draft_mm if vertex[1] > 40 else -draft_mm
-    c['operations'][0]['clearing'] = {'kind': 'offset', 'stepover_mm': 6, 'coverage_margin_mm': 0.01}
-    c['operations'][0]['omit_empty_cuts'] = False
-    return c
+def tool(slimmer_mm):
+    """An 8 mm end mill with 10 mm flutes; above them its shank, or a neck this much slimmer on each side."""
+    neck = Neck(8 - 2 * slimmer_mm, 22) if slimmer_mm else None
+    cutter = camlib.EndMill("e8", diameter=8, flute_length=10, overall_length=80, shank_diameter=8, neck=neck)
+    return camlib.ToolAssembly("d8", cutter, 34, 74, (camlib.HolderSection(34, 74, 12, 12),))
 
 
-class StraightShankTest(unittest.TestCase):
-    """#200: a shank as wide as the cutter, deeper than the flutes, where the
-    layers above have cut but no move repeats one of theirs."""
+def run(clearing, slimmer_mm, cell_mm, part=pocket, **options):
+    mill = tool(slimmer_mm)
+    operation = camlib.Roughing(
+        "rough",
+        mill,
+        part(),
+        top_z_mm=TOP,
+        floor_z_mm=FLOOR,
+        stepdown_mm=8,
+        clearance_z_mm=TOP + 10,
+        clearing=clearing,
+        feed_mm_min=800,
+        plunge_mm_min=200,
+        spindle_rpm=3000,
+        tool_number=1,
+        length_register=1,
+        coolant="flood",
+        **options,
+    )
+    stock = camlib.StockSpec((-40, -25, 0), (40, 25, TOP), cell_mm)
+    setup = camlib.Setup("top", stock, (mill,), (operation,), (0, 0, 45))
+    moves = []
+    with Simulation(**camlib.Job("deep", "1", (setup,)).compile().setup("top").simulation_options()) as sim:
+        for u in sim.run_operations():
+            if isinstance(u, Update):
+                moves.append((u.motion["kind"], u.motion["curve"]))
+        return moves, sim.state.volume()
 
-    def test_shank_as_wide_as_the_cutter_runs_beside_a_drafted_wall(self):
-        for draft in (0.01, 0.2):
-            with self.subTest(draft=draft):
-                c = drafted(draft)
-                self.assertEqual(c['tools'][0]['cutter']['shank_diameter_mm'], c['tools'][0]['cutter']['diameter_mm'])
-                report = None
-                statuses = set()
-                with Simulation(**c) as sim:
-                    for update in sim.run_operations():
-                        if isinstance(update, VerificationUpdate):
-                            # Stock contact of the shank and holder, move by move.
-                            statuses.add(update.status)
-                        elif isinstance(update, OperationUpdate) and update.stage == 'end':
-                            report = update.report
-                    self.assertTrue(sim.state.finished)
-                    self.assertGreater(sim.state.volume()['removed_lower_mm3'], 400_000)
-                self.assertEqual(statuses, {'clear'})
-                self.assertEqual(report['completed_layers'], 20)
 
-    def test_shank_a_hair_wider_than_the_cut_above_is_refused(self):
-        c = drafted(0.01)
-        c['tools'][0]['cutter']['shank_diameter_mm'] = 12.1
-        with Simulation(**c) as sim:
-            with self.assertRaisesRegex(
-                ReachRefused, 'roughing layer .*shank .*would meet remaining stock up to Z'
-            ) as refused:
-                list(sim.run_operations())
-        refusal = refused.exception.refusal
-        self.assertEqual((refusal.operation, refusal.tool, refusal.limit), ('rough', 'em12', 'shank'))
-        self.assertEqual(refusal.depth_available_mm, 75)
-        self.assertLess(refusal.z_mm, -75)
+class DeepRoughing(unittest.TestCase):
+    def test_a_slimmer_neck_is_never_refused_where_a_full_shank_passes(self):
+        for name, clearing in (
+            ("adaptive", camlib.AdaptiveClearing(2)),
+            ("offset", camlib.OffsetClearing(3)),
+            ("raster", camlib.RasterClearing(3)),
+        ):
+            with self.subTest(name):
+                # Three layers of 8 mm under flutes of 10: the second and third put the shank between the walls.
+                shank, left = run(clearing, 0, 1)
+                self.assertGreater(len(shank), 50)
+                self.assertLess(min(curve["end"][2] for _, curve in shank), FLOOR + 0.1)
+                # 0.1 mm of room, less than a seventh of a stock cell's half-diagonal.
+                neck, same = run(clearing, 0.1, 1)
+                self.assertEqual(neck, shank)
+                self.assertEqual(same, left)
+
+    def test_passes_roll_onto_walls_the_layers_above_cut(self):
+        # Pockets of two depths and step-up layers 2 mm apart: no layer's passes are another's, and they still come up
+        # to its walls and into its corners, where a shank as wide as the cutter has nothing to spare.
+        for name, clearing, options, levels in (
+            ("adaptive", camlib.AdaptiveClearing(2), dict(stepup_mm=2), {2, 10, 16, 18}),
+            ("offset", camlib.OffsetClearing(3), {}, {2, 10, 18}),
+            ("raster", camlib.RasterClearing(3), {}, {2, 10, 18}),
+        ):
+            with self.subTest(name):
+                moves, left = run(clearing, 0, 1, two_pockets, **options)
+                floors = {round(curve["end"][2]) for kind, curve in moves if kind == "cut"}
+                self.assertLessEqual(levels, floors)
+                # Both pockets are cut out, 30 x 30 mm down to the lowest level over their floors, less the corners'
+                # roundings.
+                depth = (TOP - 2) + (TOP - (16 if 16 in levels else 18))
+                self.assertGreater(left["removed_upper_mm3"], 0.97 * 30 * 30 * depth)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1859,9 +1859,14 @@ impl RoughingPlan {
                     // outermost pass instead of tangent to it (#562), more
                     // than the two paths' errors (each at most a tolerance
                     // and a rounding guard, `verification::path_error`), so
-                    // that proof has a margin to show. Shallower layers keep
-                    // today's fit.
-                    let deep_entry_margin = if material_spec.max_mm[2] - z + 16. * op.tolerance_mm
+                    // that proof has a margin to show. The layers above it
+                    // are entered at the same place: then a deep layer's way
+                    // from the helix to its first row is theirs again, which
+                    // a shank as wide as the cutter needs beside a wall
+                    // (#725). A job without such a layer keeps the tangent
+                    // fit.
+                    let deep_entry_margin = if material_spec.max_mm[2] - floor
+                        + 16. * op.tolerance_mm
                         >= tool.cutter.cutting_length_mm
                     {
                         64. * op.tolerance_mm

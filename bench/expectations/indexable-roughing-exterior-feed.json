@@ -3,13 +3,13 @@
   "operations": {
     "rough": {
       "air_cut_mm": 2371.048,
-      "cut_mm": 4448.582,
+      "cut_mm": 4448.581,
       "cycle_seconds_exact_stop": 1581.754,
       "cycle_seconds_tangent": 1580.404,
-      "link_mm": 2605.963,
+      "link_mm": 2605.962,
       "moves": 540,
       "plunges": 6,
-      "rapid_mm": 101.601,
+      "rapid_mm": 101.598,
       "removed_mm3": 828.858,
       "retracts": 6
     }

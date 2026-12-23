@@ -1171,6 +1171,54 @@ fn short_cutter_reach_uses_affected_whole_cell_uppers_and_counts_atomic_work() {
     assert_eq!(stock.snapshot(), before);
 }
 
+/// #725: a neck between walls the passes above cut is proven clear by those
+/// passes, as a shank is, and not by the cells beside it, which hold the wall
+/// they are cut by. Where the passes do not prove it the cells decide as before.
+#[test]
+fn a_neck_is_clear_where_the_passes_above_cleared_its_way() {
+    // 40 x 20 x 10 mm in cells of 1 mm, half a diagonal of which is wider than
+    // the neck has room.
+    let mut spec = spec(1.);
+    spec.min_mm = [0., 0., 0.];
+    spec.max_mm = [40., 20., 10.];
+    let mill = |neck: Option<f64>| {
+        let mut tool: ToolAssembly = tool(CutterShape::Flat).definition().clone();
+        tool.cutter.cutting_length_mm = 4.;
+        tool.cutter.neck = neck.map(|diameter_mm| camlib::tool::Neck {
+            diameter_mm,
+            length_mm: 20.,
+        });
+        tool.prepare().unwrap()
+    };
+    let pass = |y: f64, z: f64| line([-5., y, z], [45., y, z]);
+    // Two slots, 4 mm wide: one down to Z6.5, and one 0.3 mm beside it.
+    let cut = |tool: &PreparedAssembly, passes: &[(f64, f64)]| -> Result<Stock, String> {
+        let mut stock = Stock::new(spec.clone())?;
+        for (i, &(y, z)) in passes.iter().enumerate() {
+            let mut motion = pass(y, z);
+            motion.id = i as u64 + 1;
+            let delta = stock.preview_sweep(tool, &motion, 1., SweepOptions::default(), &NEVER)?;
+            stock.apply_delta(&delta)?;
+        }
+        Ok(stock)
+    };
+    let shank = cut(&mill(None), &[(10., 6.5), (10., 3.)]).unwrap();
+    for neck in [3.9, 3.5, 2.] {
+        // Under the first pass: the same stock, whatever the neck.
+        let necked = cut(&mill(Some(neck)), &[(10., 6.5), (10., 3.)]).unwrap();
+        assert!(necked.cells() == shank.cells(), "neck {neck}");
+    }
+    // 0.3 mm beside it the shank meets the wall, and so does a neck with less
+    // room than that; a slimmer one goes by.
+    let beside = [(10., 6.5), (10.3, 3.)];
+    assert!(cut(&mill(None), &beside).is_err());
+    let error = cut(&mill(Some(3.6)), &beside).err().unwrap();
+    assert!(error.contains("neck may touch"), "{error}");
+    let passed = cut(&mill(Some(3.2)), &beside).unwrap();
+    // What it undercuts stays standing: 0.3 mm of the wall over the pass.
+    assert!(height_at(&passed, [20., 12.2]).upper_mm >= 10. - 1e-9);
+}
+
 #[test]
 fn full_sweep_envelope_cannot_infer_air_from_arc_or_helix_endpoints() {
     let stock = Stock::new(spec(0.5)).unwrap();
