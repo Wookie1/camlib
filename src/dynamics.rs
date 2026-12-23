@@ -382,6 +382,28 @@ fn tangent(curve: &Curve, end: bool, length: f64) -> Vec3 {
     }
 }
 
+/// The radius of an arc or a helix; a line has none that is short.
+fn turn_radius(curve: &Curve) -> f64 {
+    match curve {
+        Curve::Line { .. } => f64::INFINITY,
+        Curve::Arc {
+            start,
+            center,
+            plane,
+            ..
+        }
+        | Curve::Helix {
+            start,
+            center,
+            plane,
+            ..
+        } => {
+            let [u, v, _] = plane.axes();
+            (start[u] - center[u]).hypot(start[v] - center[v])
+        }
+    }
+}
+
 /// Shared per-motion cap: callers validate settings once and keep state atomic.
 pub(crate) fn capped_segment(
     motion: &Motion,
@@ -808,20 +830,19 @@ pub fn schedule(
             };
             // Numerical equality only, not a user machining/blend tolerance.
             // Non-tangent corners always stop; no unmodeled corner rounding.
-            // The blocks of a turning axis are cut from one line at places
-            // rounded to the coordinates' last digit, which over a short
-            // block is that much more of a direction.
-            let same = if prior.axis.is_fixed() && motion.axis.is_fixed() {
-                64. * f64::EPSILON
-            } else {
-                let scale = motion
-                    .curve
-                    .start()
-                    .iter()
-                    .fold(1f64, |v, x| v.max(x.abs()));
-                let short = length.min(segments.last().unwrap().length_mm);
-                64. * f64::EPSILON * (1. + scale / short)
-            };
+            // A direction is worked out from coordinates rounded to their last
+            // digit, over the length of a block or the radius of an arc: the
+            // shorter that is, the more of a direction the rounding makes.
+            let scale = [&prior.curve, &motion.curve]
+                .into_iter()
+                .flat_map(|curve| [curve.start(), curve.end()])
+                .flatten()
+                .fold(1f64, |v, x| v.max(x.abs()));
+            let short = length
+                .min(segments.last().unwrap().length_mm)
+                .min(turn_radius(&prior.curve))
+                .min(turn_radius(&motion.curve));
+            let same = 64. * f64::EPSILON * (1. + scale / short);
             if prior.feed_mm_min.is_some()
                 && prior.tool == motion.tool
                 && prior.curve.end() == motion.curve.start()

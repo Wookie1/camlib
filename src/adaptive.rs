@@ -46,6 +46,9 @@ pub struct AdaptivePocketOperation {
     pub link_feed_mm_min: Option<f64>,
     /// With `link_feed_mm_min`: see `RoughingOperation::link_chip_thinning`.
     pub link_chip_thinning: bool,
+    /// See `RoughingOperation::path_acceleration_mm_s2`.
+    /// None: no turn is limited.
+    pub path_acceleration_mm_s2: Option<f64>,
 }
 // Keep the public operation wire flat, like Pocket. Explicitly consume strategy
 // fields before Pocket's strict unknown-field validator; serde flatten combined
@@ -60,6 +63,7 @@ impl AdaptivePocketOperation {
             ramp_clearance_mm: self.ramp_clearance_mm,
             link_feed_mm_min: self.link_feed_mm_min,
             link_chip_thinning: self.link_chip_thinning,
+            path_acceleration_mm_s2: self.path_acceleration_mm_s2,
         }
     }
 }
@@ -149,6 +153,7 @@ impl TryFrom<serde_json::Value> for AdaptivePocketOperation {
         let ramp_clearance_mm = optional("ramp_clearance_mm")?;
         let max_corner_engagement_deg = optional("max_corner_engagement_deg")?;
         let link_feed_mm_min = optional("link_feed_mm_min")?;
+        let path_acceleration_mm_s2 = optional("path_acceleration_mm_s2")?;
         let link_chip_thinning = serde_json::from_value(
             fields
                 .remove("link_chip_thinning")
@@ -167,6 +172,7 @@ impl TryFrom<serde_json::Value> for AdaptivePocketOperation {
             ramp_clearance_mm,
             link_feed_mm_min,
             link_chip_thinning,
+            path_acceleration_mm_s2,
         })
     }
 }
@@ -188,6 +194,7 @@ impl From<AdaptivePocketOperation> for serde_json::Value {
             ("rapid_descent_clearance_mm", op.rapid_descent_clearance_mm),
             ("ramp_clearance_mm", op.ramp_clearance_mm),
             ("link_feed_mm_min", op.link_feed_mm_min),
+            ("path_acceleration_mm_s2", op.path_acceleration_mm_s2),
             ("max_corner_engagement_deg", op.max_corner_engagement_deg),
         ] {
             if let Some(v) = value {

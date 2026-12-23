@@ -143,6 +143,66 @@ class ContactAngleTest(unittest.TestCase):
         self.assertEqual(engagement.summary(motions, R, STOCK, HEIGHTS)["mean_deg"], record["mean_deg"])
 
 
+class CornerTest(unittest.TestCase):
+    """The turns between feed moves, against shapes with known ones."""
+
+    def turns(self, motions):
+        return [(i, kind, round(turn, 9)) for i, kind, turn in engagement.corners(motions)]
+
+    def test_lines_and_arcs_read_the_angle_they_turn_by(self):
+        r3 = math.sqrt(3)
+        motions = [
+            line((0, 0, 5), (10, 0, 5)),
+            # A quarter circle that sets off along the line: tangent.
+            arc((10, 0, 5), (10, 4), math.pi / 2, "link"),
+            # From +Y to +X: a right angle; then by 60 degrees to the left, and straight back.
+            line((14, 4, 5), (20, 4, 5), "link"),
+            line((20, 4, 5), (21, 4 + r3, 5)),
+            line((21, 4 + r3, 5), (20, 4, 5)),
+        ]
+        motions[1]["curve"]["end"] = [14, 4, 5]
+        self.assertEqual(
+            self.turns(motions), [(1, "cut>link", 0), (2, "link>link", 90), (3, "link>cut", 60), (4, "cut>cut", 180)]
+        )
+        # A clockwise arc arrives the other way round.
+        turned = [arc((0, 0, 5), (0, -4), -math.pi / 2), line((4, -4, 5), (4, -9, 5))]
+        turned[0]["curve"]["end"] = [4, -4, 5]
+        self.assertEqual(self.turns(turned), [(1, "cut>cut", 0)])
+
+    def test_only_feed_moves_that_meet_at_one_height_count(self):
+        motions = [
+            line((0, 0, 9), (0, 0, 5), "plunge"),
+            line((0, 0, 5), (5, 0, 5)),
+            line((5, 0, 5), (5, 0, 9), "retract"),
+            line((5, 0, 9), (0, 5, 9), "rapid"),
+            line((0, 5, 5), (5, 5, 5)),
+            line((6, 5, 5), (6, 9, 5)),
+        ]
+        self.assertEqual(self.turns(motions), [])
+
+    def test_the_record_counts_them_by_kind_and_by_how_far_they_turn(self):
+        def toward(at, degrees, kind="cut"):
+            a = math.radians(degrees)
+            return line((*at, 5), (at[0] + 9 * math.cos(a), at[1] + 9 * math.sin(a), 5), kind)
+
+        # Turns of 3, 12, 50, 80 and 170 degrees, the last two onto and off a link.
+        motions, heading = [toward((20, 20), 0)], 0
+        for turn, kind in ((3, "cut"), (12, "cut"), (50, "cut"), (80, "link"), (170, "cut")):
+            heading += turn
+            motions.append(toward(motions[-1]["curve"]["end"][:2], heading, kind))
+        record = engagement.summary(motions, R, STOCK, HEIGHTS)
+        self.assertEqual(record["corners_over_5"], 4)
+        none = {"5-20": 0, "20-60": 0, "60-100": 0, "over 100": 0}
+        self.assertEqual(
+            record["corners_by_kind"],
+            {
+                "cut>cut": {**none, "5-20": 1, "20-60": 1},
+                "cut>link": {**none, "60-100": 1},
+                "link>cut": {**none, "over 100": 1},
+            },
+        )
+
+
 class PublishedRecordTest(unittest.TestCase):
     """The record in results, the report and the comparison."""
 
@@ -189,6 +249,15 @@ class PublishedRecordTest(unittest.TestCase):
             "| 75.5 | 540 | 49.2 | 75.0 | 0.0% | 30.0% | 30.0% | 37.0% | 3.0% | 464 (95.0%) | 16 (103.9) |", text
         )
         self.assertIn("sampled every 0.5°", text)
+        # A record from before corners were counted shows none; one with them, their number and the sharp ones.
+        self.assertIn(" – | – |\n", text)
+        operation = next(w for w in new["workloads"] if w["name"] == "adaptive-pocket")["operations"]["adaptive"]
+        kinds = {
+            "cut>link": {"5-20": 1, "20-60": 0, "60-100": 4, "over 100": 2},
+            "cut>cut": {"5-20": 3, "20-60": 0, "60-100": 0, "over 100": 0},
+        }
+        operation["engagement"].update(corners_over_5=10, corners_by_kind=kinds)
+        self.assertIn("| 10 (6) |", report.render(new))
 
     def test_the_comparison_skips_fields_a_result_lacks_and_lists_engagement_without_failing(self):
         import copy

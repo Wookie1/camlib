@@ -1049,6 +1049,16 @@ pub struct RoughingOperation<G = SurfaceMesh> {
     /// radial engagement, capped at `link_feed_mm_min`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link_chip_thinning: bool,
+    /// engagement_front only. The machine's own acceleration along the path
+    /// (mm/s^2; GRBL `$120` to `$122`, LinuxCNC `MAX_ACCELERATION`; no
+    /// default). A path of radius r is held at the feed v only while v^2 / r
+    /// is within it. So a pass turns towards the material no tighter than
+    /// v^2 / a at `feed_mm_min` (which only takes load off the cutter), a link
+    /// is curved no tighter than that at its own feed where such a curve is
+    /// proven, and a move on any tighter arc runs at sqrt(a r), which is what
+    /// the machine would slow to by itself. None: no turn is limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_acceleration_mm_s2: Option<f64>,
     pub id: String,
     pub tool: String,
     pub target: G,
@@ -1104,6 +1114,7 @@ impl<G> RoughingOperation<G> {
             ramp_clearance_mm: self.ramp_clearance_mm,
             link_feed_mm_min: self.link_feed_mm_min,
             link_chip_thinning: self.link_chip_thinning,
+            path_acceleration_mm_s2: self.path_acceleration_mm_s2,
             id: self.id,
             tool: self.tool,
             target: f(self.target)?,
@@ -1750,6 +1761,7 @@ impl RoughingPlan {
             ramp_clearance_mm: op.ramp_clearance_mm,
             link_feed_mm_min: op.link_feed_mm_min.filter(|_| !raster),
             link_chip_thinning: op.link_chip_thinning,
+            path_acceleration_mm_s2: op.path_acceleration_mm_s2,
         };
         front.validate(
             "roughing",

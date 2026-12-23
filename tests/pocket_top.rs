@@ -70,6 +70,7 @@ fn operation(top: f64, adaptive: bool) -> Operation {
             ramp_clearance_mm: None,
             link_feed_mm_min: None,
             link_chip_thinning: false,
+            path_acceleration_mm_s2: None,
         })
     } else {
         Operation::Pocket(pocket)

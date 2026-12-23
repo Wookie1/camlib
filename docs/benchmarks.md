@@ -33,6 +33,20 @@ region (they keep the cutter's radius and the allowance from its boundary). The 
 (`adaptive-pocket`) and the rectangle of #211 (`adaptive-pocket-rect-3p0`) must hold 90%
 and no empty cut: `bench/test_engagement.py`.
 
+The record of an adaptive workload also counts the **corners** of its path: the places where
+two consecutive feed moves meet at one height and the path turns by more than 5 degrees. A
+machine slows for a corner, to a stop at a sharp one, so on a fast machine they cost more time
+than the length of the path does. `corners_over_5` is their number, and `corners_by_kind`
+splits it by the two moves (`cut>link`, a pass's end onto the link that leaves it; `link>cut`;
+`cut>cut`, inside a pass or along a wall) and by the angle (5 to 20, 20 to 60, 60 to 100, over
+100 degrees). `bench/engagement.py` takes the angle from the two moves' own directions where
+they meet, lines and arcs alike, and reads no planner report (the planner's own count is
+`smooth_links` and `sharp_links`). What remains is the corners of the part, which a wall pass
+turns with a cutter that fits them, and the links no curve was proven for. The modeled tangent
+cycle time shows it at the workload's own feed, which is low: a stop costs v/a. It carries
+speed only through joints that are tangent to the coordinates' last digit, and stops at every
+other however slight.
+
 The stepped and tapered blanks use frozen stock meshes because CAD kernels can
 triangulate an identical planar face differently. The 48-sided boss uses stored
 vertices so platform trigonometry cannot change its input mesh.

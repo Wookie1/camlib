@@ -2,30 +2,63 @@
   "name": "adaptive-pocket",
   "operations": {
     "adaptive": {
-      "air_cut_mm": 270.195,
-      "cut_mm": 763.181,
-      "cycle_seconds_exact_stop": 101.913,
-      "cycle_seconds_tangent": 101.144,
+      "air_cut_mm": 275.971,
+      "cut_mm": 782.052,
+      "cycle_seconds_exact_stop": 106.283,
+      "cycle_seconds_tangent": 101.486,
       "engagement": {
-        "clearing_held_share": 0.9379,
-        "clearing_mm": 300.577,
-        "cut_mm": 423.177,
+        "clearing_held_share": 0.9451,
+        "clearing_mm": 297.17,
+        "corners_by_kind": {
+          "cut>link": {
+            "20-60": 2,
+            "5-20": 0,
+            "60-100": 8,
+            "over 100": 20
+          },
+          "lead>cut": {
+            "20-60": 2,
+            "5-20": 0,
+            "60-100": 10,
+            "over 100": 0
+          },
+          "lead>link": {
+            "20-60": 0,
+            "5-20": 0,
+            "60-100": 0,
+            "over 100": 2
+          },
+          "link>cut": {
+            "20-60": 4,
+            "5-20": 0,
+            "60-100": 16,
+            "over 100": 10
+          },
+          "link>lead": {
+            "20-60": 0,
+            "5-20": 0,
+            "60-100": 2,
+            "over 100": 0
+          }
+        },
+        "corners_over_5": 76,
+        "cut_mm": 419.769,
         "empty_cuts": 0,
-        "entry_feed_mean_deg": 103.05,
-        "entry_feed_mm": 17.504,
+        "entry_feed_mean_deg": 102.0,
+        "entry_feed_mm": 17.804,
         "limit_deg": 75.52,
-        "link_mm": 264.195,
-        "link_none_share": 0.9782,
+        "link_mm": 286.173,
+        "link_none_share": 0.9128,
         "max_deg": 75.5,
-        "mean_deg": 57.71,
-        "none_share": 0.0051,
+        "mean_deg": 57.06,
+        "none_share": 0.0015,
         "over_share": 0.0,
-        "under_10_20_share": 0.0452,
-        "under_20_share": 0.3203,
-        "within_10_share": 0.6295
+        "under_10_20_share": 0.0557,
+        "under_20_share": 0.3166,
+        "within_10_share": 0.6262
       },
-      "link_mm": 264.195,
-      "moves": 342,
+      "link_mm": 286.173,
+      "moves": 584,
       "plunges": 2,
       "rapid_mm": 20.641,
       "removed_mm3": 472.318,
@@ -33,8 +66,8 @@
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 101.913,
-    "cycle_seconds_tangent": 101.144,
+    "cycle_seconds_exact_stop": 106.283,
+    "cycle_seconds_tangent": 101.486,
     "material": {
       "leftover_mm3": [
         0.0,
@@ -45,8 +78,8 @@
         56.037
       ]
     },
-    "moves": 342,
+    "moves": 584,
     "post_error": null,
-    "posted_blocks": 365
+    "posted_blocks": 607
   }
 }

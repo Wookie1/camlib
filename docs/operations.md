@@ -688,6 +688,12 @@ no full-width slotting, for hard materials and high-speed toolpaths.
 - **A pass starts where it meets material**: the stay-down link before it
   goes straight on to the first contact, or as far towards it as that way is
   proven to meet nothing. No cutting move runs through air from end to end.
+  It ends where its contact ends, not at the whole step the steering ran on to.
+- **Passes are joined smoothly (#26).** The cutter rolls out of a pass along
+  its tangent, travels at depth on lines and arcs that meet along theirs, and
+  rolls into the next pass along that one's; corners inside a pass are rounded
+  within half the tolerance the path is fitted with. See *Smooth joins* under
+  [3D roughing](#3d-roughing-roughing-restroughing), which is the same planner.
 - **Corner engagement (#25):** for a pocket where a hard angle is required,
   use `AdaptivePocket(..., max_corner_engagement_deg=150)`. The limit
   (1–170 degrees) applies to horizontal cutting and stay-down links, including
@@ -762,10 +768,10 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   spindle.
 - **Links and entries** take the options `Roughing`'s adaptive clearing has
   (described with their proofs under
-  [3D roughing](#3d-roughing-roughing-restroughing)). All four are unset by
+  [3D roughing](#3d-roughing-roughing-restroughing)). All five are unset by
   default. The link options change feeds only: the path is the same, move
   for move. The entry options change how the cutter comes down, never a
-  cutting pass.
+  cutting pass. The path acceleration changes passes and links.
   - `link_feed_mm_min`: between passes the cutter returns at depth across
     stock it has already cut (a stay-down link). Without this option those
     links run at `feed_mm_min`. With it, each stretch of a link (at most
@@ -790,6 +796,9 @@ no full-width slotting, for hard materials and high-speed toolpaths.
     from it and feeds across at depth, which adds a short link.
   - `ramp_clearance_mm`: each helix starts this far above the material it
     meets, never above `feed_z_mm`.
+  - `path_acceleration_mm_s2`: the machine's own acceleration along the path
+    (GRBL `$120`-`$122`, LinuxCNC `MAX_ACCELERATION`). There is no default:
+    unset, no turn is limited. See *Smooth joins*, as above.
   The wall pass is reached like any other pass (a stay-down link, or a
   descent with these options) and enters on its lead-in arc at `feed_mm_min`.
 - `max_stay_down_mm` and `rest_tolerance_mm` do not apply and are refused.
@@ -955,6 +964,58 @@ refused with its location: export the mesh with shared edge vertices
     deep) it is entry motion as above, or with `StockEdgeEntry(helix=None)`
     the run is left out. Reported per layer as `wall_passes` and
     `wall_passes_skipped`.
+  - **Smooth joins (#26).** A machine slows for a corner in its path, to a stop
+    at a sharp one, and holds its feed v round an arc of radius r while
+    v²/r is within its acceleration. So:
+    - *A link at depth* leaves the pass before along its tangent and meets the
+      next pass (or its lead-in) along its own, on a shortest curve of bounded
+      curvature: arc-line-arc or three arcs, one of the six words of Dubins, "On
+      curves of minimal length with a constraint on average curvature", Amer.
+      J. Math. 79, 1957. A link routed round uncut stock or a wall does the
+      same from place to place along its route, leaving out the places it can.
+      After a descent, where the cutter stands still, it may set out in any
+      direction. Radii are tried from the cutter's own down to a tenth of it,
+      and of the curves proven the one that takes least time is taken: a
+      longer way costs its length, an arc tighter than the machine holds its
+      feed round costs what it slows to. A curve that takes longer than the
+      straight link with the stops at its corners is not taken, nor one longer
+      than a link may be before the cutter lifts instead. Without
+      `path_acceleration_mm_s2` the machine is taken to hold its feed round an
+      eighth of the cutter's radius for this choice.
+    - *What is proven is what a straight link proves, along the curve*: the
+      whole of it keeps the cutter inside the region, its contact stays within
+      the engagement limit after the cuts committed, what runs at
+      `link_feed_mm_min` is empty stretch by stretch, and the pass after it is
+      proven again without the straight way it was planned with.
+    - *Where no such curve is proven the straight link stands*, with its
+      corners. The report counts both, per layer: `smooth_links` (tangent from
+      pass to pass within a degree) and `sharp_links`.
+    - *A corner between two cuts of a pass* of more than 2 degrees is rounded by
+      two arcs tangent to both (a biarc), as large as keeps the path within an
+      eighth of a steering cell of its steps, half of what it is fitted to them
+      with, and proven
+      like any stroke (`rounded_corners`). One that is not proven stays. The
+      corners of the part's own walls are not touched: a wall pass turns an
+      inside corner where its cutter does.
+    - *`path_acceleration_mm_s2`* (opt-in, on `Roughing` with
+      `AdaptiveClearing` and on `AdaptivePocket`; the machine's own along the
+      path, GRBL `$120`-`$122`, LinuxCNC `MAX_ACCELERATION`; no default) bounds
+      how tightly the path turns. Once a pass has cut, it turns towards the
+      material no tighter than v²/a at `feed_mm_min`: that only takes load off
+      the cutter, and what it leaves is another pass's. Links are tried from
+      v²/a at their own feed where that is more than the cutter's radius, and
+      chosen by the time they take at that acceleration: a stop at a corner
+      costs as long as v²/a of travel. Where the path must turn tighter (the
+      engagement limit or a wall turns the front away from the material, a
+      link has no room, a corner is rounded within the fit) it is kept and the
+      move runs at √(a·r), in whole mm/min rounded down, which is what the
+      machine would slow to by itself: so v²/r of every arc and helix is within
+      the acceleration given. The report has their number and length per layer
+      (`turn_limited_moves`, `turn_limited_mm`). Raster and offset clearing
+      refuse the option by name.
+    A path of lines and arcs is tangent-continuous (G1); its curvature steps
+    where an arc begins, so it is not curvature-continuous (G2). A controller
+    that blends moves smooths that within its own tolerance.
   - Every cutting and link move is also checked exactly against the layer
     region before it is emitted, and the run fails rather than emit one that
     does not fit. `omit_empty_cuts` does not apply, the entry

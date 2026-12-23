@@ -315,6 +315,49 @@ fn tangent_arc_connection_and_profile_energy_are_continuous() {
         assert!(s.seconds >= s.length_mm / s.speed_cap_mm_s - 1e-12);
     }
 }
+/// A line, an arc of 0.5 mm and a line that meet along their tangents, far from
+/// the origin: rounding the coordinates to their last digit turns the arc's
+/// direction by more than it does over a long move, and that is no corner. A
+/// turn of a billionth of a radian is.
+#[test]
+fn small_arcs_far_from_the_origin_join_without_a_stop() {
+    let (radius, sweep) = (0.5_f64, 1.9_f64);
+    for turn in 0..60 {
+        for (kink, stops) in [(0., false), (1e-9, true)] {
+            let heading = 0.1047 * f64::from(turn);
+            let (x, y) = (87.3 + 0.137 * f64::from(turn), 141.9);
+            let unit = |a: f64| [a.cos(), a.sin()];
+            let (u, v) = (unit(heading), unit(heading + sweep + kink));
+            let center = [x - radius * u[1], y + radius * u[0], 0.];
+            let end = heading + sweep;
+            let corner = [center[0] + radius * end.sin(), center[1] - radius * end.cos(), 0.];
+            let p = program(
+                vec![
+                    Curve::Line {
+                        start: [x - 5. * u[0], y - 5. * u[1], 0.],
+                        end: [x, y, 0.],
+                    },
+                    Curve::Arc {
+                        start: [x, y, 0.],
+                        end: corner,
+                        center,
+                        plane: Plane::Xy,
+                        sweep_rad: sweep,
+                    },
+                    Curve::Line {
+                        start: corner,
+                        end: [corner[0] + 5. * v[0], corner[1] + 5. * v[1], 0.],
+                    },
+                ],
+                vec![600.; 3],
+            );
+            let r = schedule(&p, settings(JunctionMode::Tangent), &NEVER).unwrap();
+            assert!(r.segments[0].exit_mm_s > 0., "{turn}: into the arc");
+            assert_eq!(r.segments[1].exit_mm_s == 0., stops, "{turn}: turned {kink}");
+        }
+    }
+}
+
 #[test]
 fn cancellation_invalid_source_identity_and_check_only_have_no_partial_result() {
     let p = program(

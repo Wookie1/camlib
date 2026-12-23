@@ -443,6 +443,7 @@ class FrontStreamTest(unittest.TestCase):
         import math
         from dataclasses import replace
 
+        from support.paths import path_distance
         from camlib.simulation import Simulation, Update, VerificationUpdate, curve_length
         from camlib.verification import StockContactOptions, StreamChecks
 
@@ -475,23 +476,27 @@ class FrontStreamTest(unittest.TestCase):
                     # (its centre more than the cell's half diagonal inside the rim) is already down at the
                     # link's depth.
                     self.assertEqual(u.changed_count, 0, m)
+                    # (A line or an arc, #26: its box holds the whole circle.)
                     (x0, y0, z), (x1, y1, _) = m["curve"]["start"], m["curve"]["end"]
-                    length2 = (x1 - x0) ** 2 + (y1 - y0) ** 2
+                    xs, ys = (x0, x1), (y0, y1)
+                    if m["curve"]["kind"] == "arc":
+                        cx, cy = m["curve"]["center"][:2]
+                        bow = math.hypot(x0 - cx, y0 - cy)
+                        xs, ys = (*xs, cx - bow, cx + bow), (*ys, cy - bow, cy + bow)
                     heights, inside = state.heights, radius - math.hypot(state.dx, state.dy) / 2
                     columns = range(
-                        max(0, int((min(x0, x1) - radius - state.min_mm[0]) / state.dx)),
-                        min(state.nx, int((max(x0, x1) + radius - state.min_mm[0]) / state.dx) + 1),
+                        max(0, int((min(xs) - radius - state.min_mm[0]) / state.dx)),
+                        min(state.nx, int((max(xs) + radius - state.min_mm[0]) / state.dx) + 1),
                     )
                     rows = range(
-                        max(0, int((min(y0, y1) - radius - state.min_mm[1]) / state.dy)),
-                        min(state.ny, int((max(y0, y1) + radius - state.min_mm[1]) / state.dy) + 1),
+                        max(0, int((min(ys) - radius - state.min_mm[1]) / state.dy)),
+                        min(state.ny, int((max(ys) + radius - state.min_mm[1]) / state.dy) + 1),
                     )
                     for iy in rows:
                         cy = state.min_mm[1] + (iy + 0.5) * state.dy
                         for ix in columns:
                             cx = state.min_mm[0] + (ix + 0.5) * state.dx
-                            t = max(0.0, min(1.0, ((cx - x0) * (x1 - x0) + (cy - y0) * (y1 - y0)) / length2))
-                            if math.hypot(cx - x0 - t * (x1 - x0), cy - y0 - t * (y1 - y0)) <= inside:
+                            if path_distance(m["curve"], (cx, cy)) <= inside:
                                 self.assertLessEqual(heights[2 * (iy * state.nx + ix) + 1], z + 1e-3, m)
                                 under += 1
                     checked.append(m["id"])
@@ -503,12 +508,25 @@ class FrontStreamTest(unittest.TestCase):
             return moves, seconds, removed, len(checked)
 
         def joined(moves):
-            """The path with a link's collinear stretches as one move (a link is emitted one stretch per feed)."""
+            """The path with a link's collinear stretches, and those on one circle, as one move (a link is emitted
+            one stretch per feed)."""
             out = []
             for m in moves:
                 c = m["curve"]
                 if out and m["kind"] == "link" and out[-1][0] == "link" and out[-1][1]["end"] == c["start"]:
-                    a, b, e = out[-1][1]["start"], c["start"], c["end"]
+                    last = out[-1][1]
+                    if last["kind"] != c["kind"]:
+                        out.append((m["kind"], c))
+                        continue
+                    if c["kind"] == "arc":
+                        # (The two sweeps add up to the whole one's but for the last digits.)
+                        if math.dist(last["center"], c["center"]) < 1e-9 and last["sweep_rad"] * c["sweep_rad"] > 0:
+                            whole = last["sweep_rad"] + c["sweep_rad"]
+                            out[-1] = ("link", dict(last, end=c["end"], sweep_rad=whole))
+                        else:
+                            out.append((m["kind"], c))
+                        continue
+                    a, b, e = last["start"], c["start"], c["end"]
                     cross = (b[0] - a[0]) * (e[1] - a[1]) - (b[1] - a[1]) * (e[0] - a[0])
                     if abs(cross) < 1e-9 and (b[0] - a[0]) * (e[0] - b[0]) + (b[1] - a[1]) * (e[1] - b[1]) > 0:
                         out[-1] = ("link", dict(out[-1][1], end=e))
@@ -524,7 +542,11 @@ class FrontStreamTest(unittest.TestCase):
         self.assertEqual(link_feeds, {cutting, 3000})
         self.assertTrue(all(m["feed_mm_min"] != 3000 for m in fast if m["kind"] != "link"))
         self.assertTrue(all(m["feed_mm_min"] != 3000 for m in plain))
-        self.assertEqual(joined(plain), joined(fast))
+        sweeps = lambda path: [c.get("sweep_rad", 0) for _, c in path]  # noqa: E731
+        rest = lambda path: [(k, {n: v for n, v in c.items() if n != "sweep_rad"}) for k, c in path]  # noqa: E731
+        self.assertEqual(rest(joined(plain)), rest(joined(fast)))
+        for whole, parts in zip(sweeps(joined(plain)), sweeps(joined(fast)), strict=True):
+            self.assertAlmostEqual(whole, parts, delta=1e-11)
         self.assertEqual(plain_removed, fast_removed)
         self.assertLess(fast_seconds, plain_seconds - 1)
         # Rapid descent: the second level is entered by a rapid into the first (the stock-contact check above
@@ -551,6 +573,106 @@ class FrontStreamTest(unittest.TestCase):
             run(link_chip_thinning=True)
         with self.assertRaisesRegex(Exception, "link_feed_mm_min 0 must be positive"):
             run(link_feed_mm_min=0)
+
+    def test_links_are_smooth_and_turns_stay_within_a_path_acceleration(self):
+        """#26, from the emitted moves: every way at depth between two passes is tangent all along, or counted as
+        sharp; and with the machine's acceleration given, no arc asks for more than it (v^2 / r), for the length the
+        report states."""
+        import math
+        from dataclasses import replace
+
+        from support.paths import corner_deg
+        from camlib.simulation import OperationUpdate, Simulation, Update, curve_length
+
+        base = example().adaptive_job()
+        op = replace(base["operations"][0], feed_mm_min=3000)
+        self.assertNotIn("path_acceleration_mm_s2", op.to_dict())
+
+        def run(**options):
+            moves, report = [], None
+            with Simulation(**dict(base, operations=(replace(op, **options),))) as sim:
+                for u in sim.run_operations():
+                    if isinstance(u, Update):
+                        moves.append(u.motion)
+                    elif isinstance(u, OperationUpdate) and u.stage == "end":
+                        report = u.report
+                self.assertTrue(sim.state.finished)
+            return moves, [layer["clearing"] for layer in report["layers"]]
+
+        def sideways(m):
+            c = m["curve"]
+            if c["kind"] == "line":
+                return 0.0
+            return (m["feed_mm_min"] / 60) ** 2 / math.dist(c["start"][:2], c["center"][:2])
+
+        moves, levels = run()
+        self.assertGreater(max(sideways(m) for m in moves), 500)
+        smooth = sharp = 0
+        i = 0
+        while i < len(moves):
+            if moves[i]["kind"] != "link":
+                i += 1
+                continue
+            first = i
+            while moves[i]["kind"] == "link":
+                i += 1
+            before = moves[first - 1]
+            level = before["curve"]["start"][2] == before["curve"]["end"][2]
+            way = moves[first - (level and before["kind"] in ("cut", "lead")) : i + 1]
+            corners = [corner_deg(a["curve"], b["curve"]) for a, b in zip(way, way[1:], strict=False)]
+            smooth, sharp = (smooth + 1, sharp) if max(corners) <= 1 else (smooth, sharp + 1)
+        self.assertEqual(sum(c["smooth_links"] for c in levels), smooth)
+        self.assertEqual(sum(c["sharp_links"] for c in levels), sharp)
+        self.assertGreater(smooth, 0)
+
+        moves, levels = run(path_acceleration_mm_s2=500)
+        self.assertLessEqual(max(sideways(m) for m in moves), 500 * (1 + 1e-6))
+        slow = [m for m in moves if m["kind"] in ("cut", "link") and m["feed_mm_min"] != 3000]
+        reported = sum(c.get("turn_limited_mm", 0) for c in levels)
+        self.assertGreater(reported, 0)
+        self.assertAlmostEqual(sum(curve_length(m["curve"]) for m in slow), reported, places=6)
+
+        for bad in (0, -1):
+            with self.assertRaisesRegex(Exception, "path_acceleration_mm_s2 .* must be positive"):
+                run(path_acceleration_mm_s2=bad)
+
+    def test_a_path_acceleration_is_refused_where_nothing_reads_it(self):
+        """It bounds adaptive clearing's own paths: raster and offset clearing refuse it by name."""
+        from camlib.operations import AdaptiveClearing, RasterClearing, Roughing
+        from camlib.simulation import Simulation, StockSpec
+        from camlib.surface import SurfaceMesh
+        from test_engagement_front_rapid_descent import CUT, TOOL, box
+
+        def job(clearing):
+            rough = Roughing(
+                "rough",
+                TOOL,
+                SurfaceMesh(box(12, 28, 12, 28, 0, 9), 0.0),
+                top_z_mm=10,
+                floor_z_mm=6,
+                stepdown_mm=4,
+                clearance_z_mm=20,
+                clearing=clearing,
+                radial_allowance_mm=0.2,
+                bottom_allowance_mm=0.2,
+                path_acceleration_mm_s2=500,
+                **CUT,
+            )
+            self.assertEqual(rough.to_dict()["path_acceleration_mm_s2"], 500)
+            return Simulation(
+                stock=StockSpec((0, 0, 0), (40, 40, 10), 0.5),
+                tools=(TOOL,),
+                operations=(rough,),
+                revision="1",
+                initial_position_mm=(0, 0, 20),
+            )
+
+        with job(AdaptiveClearing(1.0)) as sim:
+            list(sim.run_operations())
+            self.assertTrue(sim.state.finished)
+        with self.assertRaisesRegex(Exception, "path_acceleration_mm_s2 applies to engagement_front clearing only"):
+            with job(RasterClearing(1.0)) as sim:
+                list(sim.run_operations())
 
     def test_roughing_exposes_same_strategy_and_unknown_strategy_is_rejected(self):
         from camlib.operations import AdaptiveClearing

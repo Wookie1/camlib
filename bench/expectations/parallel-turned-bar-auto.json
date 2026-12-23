@@ -5,7 +5,7 @@
       "air_cut_mm": 898.562,
       "cut_mm": 10720.122,
       "cycle_seconds_exact_stop": 832.43,
-      "cycle_seconds_tangent": 824.992,
+      "cycle_seconds_tangent": 820.406,
       "link_mm": 0.0,
       "moves": 15555,
       "plunges": 2,
@@ -16,7 +16,7 @@
   },
   "toolpath": {
     "cycle_seconds_exact_stop": 832.43,
-    "cycle_seconds_tangent": 824.992,
+    "cycle_seconds_tangent": 820.406,
     "material": null,
     "moves": 15555,
     "post_error": null,

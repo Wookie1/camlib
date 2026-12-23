@@ -2325,6 +2325,14 @@ class Roughing:
     # the one at feed_mm_min and the clearing's radial engagement; capped at
     # link_feed_mm_min.
     link_chip_thinning: bool = False
+    # AdaptiveClearing only: the machine's own acceleration along the path
+    # (mm/s^2; GRBL $120-$122, LinuxCNC MAX_ACCELERATION; no default). It holds
+    # the feed v round a radius r only while v^2 / r is within it. Passes turn
+    # towards the material no tighter than v^2 / a, links turn no tighter than
+    # that at their own feed where such a curve is proven, and a move on a
+    # tighter arc runs at sqrt(a r), which the machine would slow to by itself
+    # (reported: turn_limited_moves, turn_limited_mm). None: no turn is limited.
+    path_acceleration_mm_s2: float | None = field(default=None, kw_only=True)
     # 'climb' (the default) or 'conventional' milling with a clockwise
     # spindle, along the part's walls, as Pocket and Contour. With
     # AdaptiveClearing it is the clearing's cutting_sense (state it once).
@@ -2382,6 +2390,7 @@ class Roughing:
             'travel_clearance_mm',
             'ramp_clearance_mm',
             'link_feed_mm_min',
+            'path_acceleration_mm_s2',
         ):
             if result[key] is None:
                 result.pop(key)
@@ -2538,9 +2547,10 @@ class AdaptivePocket(Pocket):
     max_stay_down_mm and rest_tolerance_mm do not apply; the
     direction is cutting_sense ('climb' by default, or 'conventional').
 
-    The entry and link options are the ones Roughing's
+    The entry, link and path options are the ones Roughing's
     adaptive clearing has. All are unset by default. The link options change
-    feeds only; the entry options change descents, never a cutting pass:
+    feeds only; the entry options change descents, never a cutting pass; the
+    path acceleration changes passes and links:
 
     - link_feed_mm_min: stay-down links at depth (the returns between passes)
       feed at this rate wherever the committed stock bounds prove the whole
@@ -2557,6 +2567,18 @@ class AdaptivePocket(Pocket):
       depth. None: rapid descent stops at feed_z_mm.
     - ramp_clearance_mm: each helical entry starts this far above the
       material its bore meets (never above feed_z_mm). None: at that material.
+    - path_acceleration_mm_s2: the machine's own acceleration along the path
+      (GRBL ``$120``-``$122``, LinuxCNC ``MAX_ACCELERATION``; no default). It
+      holds the feed v round a radius r only while v^2 / r is within it.
+      Passes turn towards the material no tighter than v^2 / a, links turn no
+      tighter than that at their own feed where such a curve is proven, and a
+      move on a tighter arc runs at sqrt(a r), which the machine would slow to
+      by itself; each level's report has their length (turn_limited_mm).
+      None: no turn is limited.
+
+    Links at depth leave a pass along its tangent and meet the next one along
+    its own, where such a curve is proven as a straight link is; each level's
+    report counts those that are (smooth_links) and are not (sharp_links).
     """
 
     max_engagement_deg: float = 90
@@ -2570,6 +2592,7 @@ class AdaptivePocket(Pocket):
     # links link_chip_thinning thins.
     link_chip_thinning: bool = False
     max_corner_engagement_deg: float | None = field(default=None, kw_only=True)
+    path_acceleration_mm_s2: float | None = field(default=None, kw_only=True)
 
     def to_dict(self):
         pocket = {
@@ -2604,7 +2627,13 @@ class AdaptivePocket(Pocket):
         if self.cutting_sense is not None:
             result["cutting_sense"] = self.cutting_sense
         # Written only when set: a job without them is the job it was.
-        for key in ("rapid_descent_clearance_mm", "ramp_clearance_mm", "link_feed_mm_min", "max_corner_engagement_deg"):
+        for key in (
+            "rapid_descent_clearance_mm",
+            "ramp_clearance_mm",
+            "link_feed_mm_min",
+            "max_corner_engagement_deg",
+            "path_acceleration_mm_s2",
+        ):
             if getattr(self, key) is not None:
                 result[key] = getattr(self, key)
         if type(self.link_chip_thinning) is not bool:

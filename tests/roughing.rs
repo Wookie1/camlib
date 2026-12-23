@@ -3592,10 +3592,10 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
         stock.apply_delta(&delta).unwrap();
     }
     // Golden count, with continued entry-helix turns counted as one motion.
-    // Measured with the engagement front (#190, #26). Steered at the whole
-    // width a pass is planned in more, shorter strokes than the 4162 it took
-    // under it, and takes 13% less time.
-    assert_eq!(count - continued_entry_turns(&curves) as u64, 5034);
+    // Measured with the engagement front (#190, #26): 5034 moves with
+    // straight links; the arcs that round the corners between cuts and curve
+    // the links are the rest.
+    assert_eq!(count - continued_entry_turns(&curves) as u64, 6164);
     assert_eq!(observed_layers.len(), 4);
     let drained = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(drained["motions"], count);
@@ -4128,10 +4128,9 @@ fn engagement_front_links_feed_fast_only_through_cleared_air() {
         if motion.kind != MoveKind::Link {
             continue;
         }
-        let Curve::Line { start, end } = motion.curve else {
-            continue;
-        };
-        let length = (end[0] - start[0]).hypot(end[1] - start[1]);
+        // A line or an arc (#26).
+        let start = motion.curve.start();
+        let length = motion.curve.prepare(1e-5).unwrap().length_mm();
         if motion.feed_mm_min != Some(5000.) {
             assert_eq!(motion.feed_mm_min, Some(cutting));
             slow += length;
@@ -4140,11 +4139,8 @@ fn engagement_front_links_feed_fast_only_through_cleared_air() {
         fast += length;
         let n = (length / 0.1).ceil() as usize;
         for k in 0..=n {
-            let t = k as f64 / n.max(1) as f64;
-            let p = [
-                start[0] + (end[0] - start[0]) * t,
-                start[1] + (end[1] - start[1]) * t,
-            ];
+            let p = position(&motion.curve, k as f64 / n.max(1) as f64);
+            let p = [p[0], p[1]];
             let top = material_top(&history, i, p, 0.);
             assert!(
                 top <= start[2] + 1e-6,
@@ -4222,8 +4218,52 @@ fn engagement_front_thins_link_feed_only_as_far_as_the_chip_allows() {
         if motion.kind != MoveKind::Link || feed <= cutting {
             continue;
         }
+        if let Curve::Arc { start, sweep_rad, .. } = motion.curve {
+            // A smooth link's arc (#26): at poses 0.05 mm apart, the points of
+            // the rim's leading half, 0.008 mm apart, that lie in material. A tooth at the angle t from the heading there has the
+            // lateral offset r sin(t). (Nothing is taken off for what the
+            // move itself has cut by then.)
+            let length = motion.curve.prepare(1e-5).unwrap().length_mm();
+            let poses = (length / 0.05).ceil() as usize;
+            let mut lateral = r;
+            for k in 0..=poses {
+                let p = position(&motion.curve, k as f64 / poses as f64);
+                let (o, _) = circle(&motion.curve).unwrap();
+                let heading =
+                    (p[1] - o[1]).atan2(p[0] - o[0]) + sweep_rad.signum() * PI / 2.;
+                for j in 0..=400 {
+                    let t = PI * (j as f64 / 400. - 0.5);
+                    if (r * t.sin()).abs() >= lateral {
+                        continue;
+                    }
+                    let q = [p[0] + r * (heading + t).cos(), p[1] + r * (heading + t).sin()];
+                    if q[0] < 0. || q[0] > 32. || q[1] < 0. || q[1] > 28. {
+                        continue;
+                    }
+                    if history[..i]
+                        .iter()
+                        .filter(|old| old.kind != MoveKind::Rapid)
+                        .all(|old| exact_height(&old.curve, q) > start[2] + 1e-6)
+                    {
+                        lateral = (r * t.sin()).abs();
+                    }
+                }
+            }
+            if lateral < r {
+                let chip = feed * factor(r - (lateral - 0.01).max(0.));
+                worst = worst.max(chip / limit);
+                assert!(
+                    chip <= limit * (1. + 1e-9),
+                    "arc link {i} at {feed} mm/min meets material {lateral:.3} mm off its heading"
+                );
+            }
+            if feed < 5000. {
+                thinned += length;
+            }
+            continue;
+        }
         let Curve::Line { start, end } = motion.curve else {
-            panic!("link {i} is not a line");
+            panic!("link {i} is neither a line nor an arc");
         };
         let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
         let length = dx.hypot(dy);

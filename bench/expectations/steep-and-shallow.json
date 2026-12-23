@@ -5,7 +5,7 @@
       "air_cut_mm": 59.32,
       "cut_mm": 677.663,
       "cycle_seconds_exact_stop": 78.643,
-      "cycle_seconds_tangent": 74.313,
+      "cycle_seconds_tangent": 74.293,
       "link_mm": 0.0,
       "moves": 805,
       "plunges": 1,
@@ -17,7 +17,7 @@
       "air_cut_mm": 576.146,
       "cut_mm": 1252.973,
       "cycle_seconds_exact_stop": 286.355,
-      "cycle_seconds_tangent": 279.25,
+      "cycle_seconds_tangent": 279.24,
       "link_mm": 0.0,
       "moves": 2216,
       "plunges": 952,
@@ -28,7 +28,7 @@
   },
   "toolpath": {
     "cycle_seconds_exact_stop": 364.998,
-    "cycle_seconds_tangent": 353.563,
+    "cycle_seconds_tangent": 353.533,
     "material": {
       "leftover_mm3": [
         0.0,

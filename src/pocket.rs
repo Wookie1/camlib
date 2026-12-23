@@ -1281,7 +1281,7 @@ fn simplify_boundary(b: &mut Boundary) {
 pub(crate) fn norm(a: Point, b: Point) -> f64 {
     metallic::hypot(a[0] - b[0], a[1] - b[1])
 }
-fn point_segment(p: Point, a: Point, b: Point) -> f64 {
+pub(crate) fn point_segment(p: Point, a: Point, b: Point) -> f64 {
     let d = [b[0] - a[0], b[1] - a[1]];
     let t = if a == b {
         0.
@@ -1302,7 +1302,7 @@ fn on_arc(p: Point, s: Stroke) -> bool {
     };
     travel <= sweep.abs() + 1e-12 || TAU - travel <= 1e-12
 }
-fn point_arc(p: Point, s: Stroke) -> f64 {
+pub(crate) fn point_arc(p: Point, s: Stroke) -> f64 {
     let (c, _) = s.arc.unwrap();
     let d = norm(p, c);
     let r = norm(s.a, c);

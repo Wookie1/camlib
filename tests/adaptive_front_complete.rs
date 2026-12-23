@@ -214,9 +214,10 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
     let mut count = 0;
     let mut history = Vec::new();
     let mut reentry_descents = 0;
-    // Places looked at on the passes, and those of them with material past
-    // straight ahead on the side a pass leaves cleared.
-    let (mut places, mut past_front) = (0, 0);
+    // The length of the passes, and of it where there is material past
+    // straight ahead on the side a pass leaves cleared: five places on every
+    // move, each for a fifth of it.
+    let (mut length, mut past_front) = (0., 0.);
     let started = std::time::Instant::now();
     loop {
         let next = plan.next_motion_with_stock(&stock, &NEVER);
@@ -266,7 +267,6 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
         // a full-width bore or slot, and stay-down links may graze stock on
         // either side; neither has a material side.
         if count > 4
-            && count % 17 == 0
             && motion.curve.start()[2] == 9.
             && motion.curve.end()[2] == 9.
             && motion.kind == MoveKind::Cut
@@ -332,8 +332,8 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
                         crosses |= sided && past > 1f64.to_radians().sin();
                     }
                 }
-                places += 1;
-                past_front += usize::from(crosses);
+                length += path.length_mm() / 5.;
+                past_front += if crosses { path.length_mm() / 5. } else { 0. };
                 assert!(
                     contact as f64 / 2. <= 92.,
                     "sampled engagement exceeds bound with angular-bin reserve"
@@ -349,10 +349,11 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
     // Material lies to the pass's own side, but for where it turns into the
     // front: by the benchmark's pockets on under 1% of the way (the proof
     // bounds how much of the rim is in contact, not where on it).
-    assert!(places >= 20, "{places} places looked at");
+    eprintln!("material past straight ahead on {past_front:.2} of {length:.0} mm");
+    assert!(length > 100., "{length} mm looked at");
     assert!(
-        past_front * 20 <= places,
-        "material past straight ahead at {past_front} of {places} places"
+        past_front <= 0.01 * length,
+        "material past straight ahead on {past_front} of {length} mm"
     );
     plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();

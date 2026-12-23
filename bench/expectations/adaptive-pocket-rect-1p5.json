@@ -14,30 +14,51 @@
       "retracts": 1
     },
     "pocket": {
-      "air_cut_mm": 541.633,
-      "cut_mm": 1711.072,
-      "cycle_seconds_exact_stop": 138.143,
-      "cycle_seconds_tangent": 136.852,
+      "air_cut_mm": 533.17,
+      "cut_mm": 1716.012,
+      "cycle_seconds_exact_stop": 140.204,
+      "cycle_seconds_tangent": 135.074,
       "engagement": {
-        "clearing_held_share": 0.9172,
-        "clearing_mm": 856.637,
-        "cut_mm": 957.667,
+        "clearing_held_share": 0.9197,
+        "clearing_mm": 856.752,
+        "corners_by_kind": {
+          "cut>link": {
+            "20-60": 2,
+            "5-20": 0,
+            "60-100": 4,
+            "over 100": 31
+          },
+          "lead>cut": {
+            "20-60": 0,
+            "5-20": 0,
+            "60-100": 4,
+            "over 100": 0
+          },
+          "link>cut": {
+            "20-60": 4,
+            "5-20": 2,
+            "60-100": 1,
+            "over 100": 30
+          }
+        },
+        "corners_over_5": 78,
+        "cut_mm": 958.907,
         "empty_cuts": 0,
-        "entry_feed_mean_deg": 87.21,
-        "entry_feed_mm": 33.463,
+        "entry_feed_mean_deg": 93.16,
+        "entry_feed_mm": 30.264,
         "limit_deg": 41.41,
-        "link_mm": 531.107,
-        "link_none_share": 0.9891,
+        "link_mm": 538.006,
+        "link_none_share": 0.9721,
         "max_deg": 41.5,
-        "mean_deg": 36.45,
-        "none_share": 0.0067,
+        "mean_deg": 36.4,
+        "none_share": 0.0065,
         "over_share": 0.0,
-        "under_10_20_share": 0.1302,
-        "under_20_share": 0.0279,
-        "within_10_share": 0.8352
+        "under_10_20_share": 0.1209,
+        "under_20_share": 0.0352,
+        "within_10_share": 0.8375
       },
-      "link_mm": 531.107,
-      "moves": 283,
+      "link_mm": 538.006,
+      "moves": 415,
       "plunges": 1,
       "rapid_mm": 82.549,
       "removed_mm3": 11184.0,
@@ -45,11 +66,11 @@
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 222.236,
-    "cycle_seconds_tangent": 220.946,
+    "cycle_seconds_exact_stop": 224.297,
+    "cycle_seconds_tangent": 219.167,
     "material": null,
-    "moves": 307,
+    "moves": 439,
     "post_error": null,
-    "posted_blocks": 380
+    "posted_blocks": 470
   }
 }

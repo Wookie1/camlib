@@ -43,6 +43,13 @@ measured on their own (#211). A move belongs to the wall pass when its centre
 line keeps the cutter's radius and the radial allowance from the region's
 boundary, or leads in to one that does (`wall_moves`): from the region and
 the moves, not from a plan.
+
+**Corners.** Where two feed moves meet at one height the path may turn: a
+machine slows for it, to a stop at a sharp one. `corners` measures the turn at
+every such place from the two moves' own directions there, and the record counts
+those over `CORNER_DEG` degrees, by the kinds of the two moves and by how far
+they turn (`corners_over_5`, `corners_by_kind`). A place where the moves are
+tangent reads nothing, whether they are lines or arcs.
 """
 
 from __future__ import annotations
@@ -60,6 +67,10 @@ EPS_Z = 1e-6
 # A wall pass keeps to the walls' offset within this (mm); a clearing pass
 # stays about two steering cells further off (0.1 mm and more).
 EPS_WALL = 1e-3
+# A turn between two feed moves over this is a corner; the counts are in bands
+# that begin at these angles.
+CORNER_DEG = 5
+CORNER_BANDS = (CORNER_DEG, 20, 60, 100)
 # Clearing holds the declared engagement where its contact angle is at least
 # this share of the limit.
 HELD = 0.8
@@ -383,6 +394,50 @@ def wall_moves(motions, region, offset):
     return walls | lead_in
 
 
+def _direction(curve, at_end):
+    """The unit direction a line or an XY arc is travelled in at its start or its end."""
+    (x0, y0), (x1, y1) = curve["start"][:2], curve["end"][:2]
+    if curve["kind"] == "line":
+        length = math.hypot(x1 - x0, y1 - y0)
+        return (x1 - x0) / length, (y1 - y0) / length
+    cx, cy = curve["center"][:2]
+    vx, vy = (x1 - cx, y1 - cy) if at_end else (x0 - cx, y0 - cy)
+    side = math.copysign(1 / math.hypot(vx, vy), curve["sweep_rad"])
+    return -side * vy, side * vx
+
+
+def corners(motions):
+    """Every place two consecutive feed moves meet at one height: (index of the
+    second, "kind>kind", the angle the path turns by there in degrees)."""
+    out = []
+    flat = [m["kind"] in ("cut", "link", "lead") and m["curve"]["start"][2] == m["curve"]["end"][2] for m in motions]
+    for i in range(1, len(motions)):
+        a, b = motions[i - 1], motions[i]
+        if not (flat[i - 1] and flat[i]) or list(a["curve"]["end"]) != list(b["curve"]["start"]):
+            continue
+        (ux, uy), (vx, vy) = _direction(a["curve"], True), _direction(b["curve"], False)
+        turn = math.degrees(math.atan2(abs(ux * vy - uy * vx), ux * vx + uy * vy))
+        out.append((i, f"{a['kind']}>{b['kind']}", turn))
+    return out
+
+
+def _corner_counts(motions):
+    """The record's corners: how many turn by more than `CORNER_DEG`, and by the
+    kinds of the two moves how many of those lie in each band."""
+    names = [f"{low}-{high}" for low, high in zip(CORNER_BANDS, CORNER_BANDS[1:], strict=False)]
+    names.append(f"over {CORNER_BANDS[-1]}")
+    kinds = {}
+    for _, kind, turn in corners(motions):
+        if turn > CORNER_DEG:
+            band = sum(turn > low for low in CORNER_BANDS) - 1
+            counts = kinds.setdefault(kind, dict.fromkeys(names, 0))
+            counts[names[band]] += 1
+    return dict(
+        corners_over_5=sum(sum(counts.values()) for counts in kinds.values()),
+        corners_by_kind={kind: kinds[kind] for kind in sorted(kinds)},
+    )
+
+
 def summary(motions, radius, stock, heights, limit_deg=None, walls=None):
     """The engagement record of one operation (see the module docstring).
 
@@ -446,4 +501,5 @@ def summary(motions, radius, stock, heights, limit_deg=None, walls=None):
         entry_feed_mm=round(flat, 3),
         entry_feed_mean_deg=round(float((entry_lengths * entry_angles).sum() / flat), 2) if flat else None,
     )
+    record.update(_corner_counts(motions))
     return record

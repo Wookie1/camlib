@@ -484,6 +484,7 @@ struct FrontRun {
     before: Vec<Vec<HeightBounds>>,
     feed_seconds: f64,
     centres: Vec<[f64; 2]>,
+    report: serde_json::Value,
 }
 fn front_run(edit: impl FnOnce(&mut AdaptivePocketOperation)) -> Result<FrontRun, String> {
     use camlib::operation::OperationPlan;
@@ -514,6 +515,7 @@ fn front_run(edit: impl FnOnce(&mut AdaptivePocketOperation)) -> Result<FrontRun
         before: vec![],
         feed_seconds: 0.,
         centres,
+        report: serde_json::Value::Null,
     };
     let mut at = m.initial_position_mm;
     while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel)? {
@@ -540,6 +542,8 @@ fn front_run(edit: impl FnOnce(&mut AdaptivePocketOperation)) -> Result<FrontRun
     }
     // `before[i + 1]` is the stock after motion i.
     run.before.push(stock.cells().to_vec());
+    plan.finish_report(&cancel)?;
+    run.report = serde_json::to_value(plan.report()).unwrap();
     Ok(run)
 }
 #[test]
@@ -623,8 +627,8 @@ fn corner_cap_refusal_never_completes_on_retry() {
     }
 }
 
-/// Straight links end to end on one line are one move: a link with a link
-/// feed is emitted in stretches, one per feed.
+/// Links end to end on one line, or on one circle in one sense, are one move: a
+/// link with a link feed is emitted in stretches, one per feed.
 fn joined(motions: &[Motion]) -> Vec<(MoveKind, Curve)> {
     let mut out: Vec<(MoveKind, Curve)> = vec![];
     for m in motions {
@@ -640,9 +644,179 @@ fn joined(motions: &[Motion]) -> Vec<(MoveKind, Curve)> {
                 continue;
             }
         }
+        if m.kind == MoveKind::Link
+            && let Curve::Arc { start, end: to, center, sweep_rad, .. } = m.curve
+            && let Some((MoveKind::Link, Curve::Arc { end, center: c, sweep_rad: sweep, .. })) =
+                out.last_mut()
+            && *end == start
+            && dist([c[0], c[1]], [center[0], center[1]]) <= 1e-9
+            && *sweep * sweep_rad > 0.
+        {
+            *end = to;
+            *sweep += sweep_rad;
+            continue;
+        }
         out.push((m.kind, m.curve.clone()));
     }
     out
+}
+
+/// Two paths are the same, move for move: their lines to the bit, and their
+/// arcs too but for a sweep added up from stretches (1e-12 of a turn).
+fn assert_same_path(a: &[(MoveKind, Curve)], b: &[(MoveKind, Curve)]) {
+    assert_eq!(a.len(), b.len());
+    for (a, b) in a.iter().zip(b) {
+        let whole = |curve: &Curve, sweep: f64| {
+            let mut curve = curve.clone();
+            if let Curve::Arc { sweep_rad, .. } = &mut curve {
+                assert!((*sweep_rad - sweep).abs() <= 1e-11, "{a:?} {b:?}");
+                *sweep_rad = 0.;
+            }
+            curve
+        };
+        let sweep = match b.1 {
+            Curve::Arc { sweep_rad, .. } => sweep_rad,
+            _ => 0.,
+        };
+        assert_eq!((a.0, whole(&a.1, sweep)), (b.0, whole(&b.1, sweep)));
+    }
+}
+
+/// The direction a flat move goes in at its start or its end.
+fn direction(c: &Curve, at_end: bool) -> [f64; 2] {
+    let (a, b) = (c.start(), c.end());
+    match *c {
+        Curve::Arc { center, sweep_rad, .. } => {
+            let p = if at_end { b } else { a };
+            let radius = dist([p[0], p[1]], [center[0], center[1]]);
+            let side = sweep_rad.signum() / radius;
+            [-side * (p[1] - center[1]), side * (p[0] - center[0])]
+        }
+        _ => {
+            let length = dist([a[0], a[1]], [b[0], b[1]]);
+            [(b[0] - a[0]) / length, (b[1] - a[1]) / length]
+        }
+    }
+}
+/// The angle between two moves where they meet, in degrees.
+fn corner_deg(a: &Curve, b: &Curve) -> f64 {
+    let (u, v) = (direction(a, true), direction(b, false));
+    (u[0] * v[1] - u[1] * v[0])
+        .abs()
+        .atan2(u[0] * v[0] + u[1] * v[1])
+        .to_degrees()
+}
+
+/// #26: the ways between passes, from the emitted moves: every one counted as
+/// smooth is tangent (within a degree) to the pass before, to the pass after
+/// and from move to move; every other is counted as sharp; and the whole of
+/// each stays in the L, closed form. What the links remove, and at which feed,
+/// is `engagement_front_pocket_links_feed_fast_only_clear_of_stock`'s to check.
+#[test]
+fn engagement_front_pocket_links_are_smooth_or_counted_sharp() {
+    for link_feed in [None, Some(3000.)] {
+        let run = front_run(|op| op.link_feed_mm_min = link_feed).unwrap();
+        let (mut smooth, mut sharp) = (0, 0);
+        let motions = &run.motions;
+        let mut i = 0;
+        while i < motions.len() {
+            if motions[i].kind != MoveKind::Link {
+                i += 1;
+                continue;
+            }
+            let first = i;
+            while motions[i].kind == MoveKind::Link {
+                assert_entire_l_sweep(&motions[i].curve, 2.);
+                i += 1;
+            }
+            // A way ends on a cut, or on the entry motion a confined place is
+            // cut with. After a descent it may set out anywhere.
+            assert!(
+                matches!(motions[i].kind, MoveKind::Cut | MoveKind::Lead),
+                "{:?}",
+                motions[i]
+            );
+            let before = &motions[first - 1];
+            let flat = before.curve.start()[2] == before.curve.end()[2] && before.kind.cuts();
+            let from = if flat { first - 1 } else { first };
+            let worst = motions[from..=i]
+                .windows(2)
+                .map(|w| corner_deg(&w[0].curve, &w[1].curve))
+                .fold(0., f64::max);
+            if worst <= 1. {
+                smooth += 1;
+            } else {
+                sharp += 1;
+            }
+        }
+        let counted = |name: &str| -> u64 {
+            let layers = run.report["layers"].as_array().unwrap();
+            let count = |l: &serde_json::Value| l["clearing"][name].as_u64().unwrap();
+            layers.iter().map(count).sum()
+        };
+        assert_eq!((counted("smooth_links"), counted("sharp_links")), (smooth, sharp));
+        assert!(smooth > 0, "{sharp} ways, none smooth");
+        eprintln!("links at {link_feed:?}: {smooth} smooth, {sharp} sharp");
+    }
+}
+
+/// #26: with a path acceleration no move asks more of the machine than it: v^2 /
+/// r of every arc and helix, from the moves themselves. The pocket is cleared
+/// as without it, the contact stays within the limit, the length that runs
+/// slower for it is reported, and the same plan comes out twice.
+#[test]
+fn engagement_front_pocket_turns_within_a_path_acceleration() {
+    let (feed, acceleration) = (3000., 500.);
+    let run = |limited: bool| {
+        front_run(|op| {
+            op.pocket.feed_mm_min = feed;
+            op.link_feed_mm_min = Some(feed);
+            op.path_acceleration_mm_s2 = limited.then_some(acceleration);
+        })
+        .unwrap()
+    };
+    let limited = run(true);
+    let sideways = |m: &Motion| -> f64 {
+        let (Curve::Arc { start, center, .. } | Curve::Helix { start, center, .. }) = m.curve
+        else {
+            return 0.;
+        };
+        let speed = m.feed_mm_min.unwrap() / 60.;
+        speed * speed / dist([start[0], start[1]], [center[0], center[1]])
+    };
+    let mut slowed = 0.;
+    for m in &limited.motions {
+        assert!(sideways(m) <= acceleration * (1. + 1e-6), "{} mm/s2: {m:?}", sideways(m));
+        if matches!(m.kind, MoveKind::Cut | MoveKind::Link) && m.feed_mm_min != Some(feed) {
+            slowed += m.curve.prepare(1e-5).unwrap().length_mm();
+        }
+    }
+    let layers = limited.report["layers"].as_array().unwrap();
+    let reported: f64 = layers
+        .iter()
+        .map(|l| l["clearing"]["turn_limited_mm"].as_f64().unwrap_or(0.))
+        .sum();
+    assert!(slowed > 0. && (reported - slowed).abs() < 1e-6, "{reported} of {slowed} mm");
+    // Without it the same pocket does ask for more, and says nothing.
+    let free = run(false);
+    assert!(free.motions.iter().any(|m| sideways(m) > acceleration));
+    assert!(free.report["layers"][0]["clearing"].get("turn_limited_mm").is_none());
+    // Everything the cutter reaches is at the floor either way (the corners
+    // it leaves, and cells a wall runs through, apart).
+    let corners = [[3., 3.], [23., 3.], [23., 11.], [11., 11.], [11., 23.], [3., 23.]];
+    for (cell, p) in limited.before.last().unwrap().iter().zip(&limited.centres) {
+        if l_clearance(*p) > 0.3 && corners.iter().all(|c| dist(*c, *p) >= 2.5) {
+            assert!(cell.upper_mm <= 8. + 1e-4, "uncut at {p:?}: {cell:?}");
+        }
+    }
+    let worst = leading_contact_deg(&limited.motions, 2., [[0., 0.], [26., 26.]]);
+    let limit = (1f64 - 1.5 / 2.).acos().to_degrees();
+    assert!(worst <= limit + LEADING_SLACK_DEG, "{worst} > {limit}");
+    let again = run(true);
+    assert_eq!(limited.motions.len(), again.motions.len());
+    for (a, b) in limited.motions.iter().zip(&again.motions) {
+        assert_eq!((a.kind, a.feed_mm_min, &a.curve), (b.kind, b.feed_mm_min, &b.curve));
+    }
 }
 
 /// #211: AdaptivePocket takes the link feed Roughing's adaptive clearing
@@ -668,10 +842,15 @@ fn engagement_front_pocket_links_feed_fast_only_clear_of_stock() {
             assert_ne!(motion.feed_mm_min, Some(3000.), "{motion:?}");
             continue;
         }
-        let Curve::Line { start, end } = motion.curve else {
-            panic!("a link is a straight move: {motion:?}")
-        };
-        let length = dist([start[0], start[1]], [end[0], end[1]]);
+        // A line or an arc at one height (#26).
+        let start = motion.curve.start();
+        assert!(
+            matches!(motion.curve, Curve::Line { .. } | Curve::Arc { plane: Plane::Xy, .. })
+                && start[2] == motion.curve.end()[2],
+            "{motion:?}"
+        );
+        let path = motion.curve.prepare(1e-5).unwrap();
+        let length = path.length_mm();
         if motion.feed_mm_min != Some(3000.) {
             // Not proven clear: the cutting feed.
             assert_eq!(motion.feed_mm_min, Some(cutting), "{motion:?}");
@@ -703,11 +882,7 @@ fn engagement_front_pocket_links_feed_fast_only_clear_of_stock() {
         };
         let n = (length / 0.1).ceil() as usize;
         for k in 0..=n {
-            let t = k as f64 / n as f64;
-            let c = [
-                start[0] + (end[0] - start[0]) * t,
-                start[1] + (end[1] - start[1]) * t,
-            ];
+            let c = path.position(k as f64 / n as f64).unwrap();
             for radial in [0., 0.25, 0.5, 0.75, 0.98] {
                 for a in 0..24 {
                     let a = TAU * a as f64 / 24.;
@@ -732,11 +907,7 @@ fn engagement_front_pocket_links_feed_fast_only_clear_of_stock() {
     // Some link stretches do run beside stock; they stay at the cutting feed.
     assert!(slow_mm > 0., "no link stretch kept the cutting feed");
     // The same path: only link feeds (and where a link is split) differ.
-    let (a, b) = (joined(&plain.motions), joined(&fast.motions));
-    assert_eq!(a.len(), b.len());
-    for (a, b) in a.iter().zip(&b) {
-        assert_eq!(a, b);
-    }
+    assert_same_path(&joined(&plain.motions), &joined(&fast.motions));
     let others = |run: &FrontRun| -> Vec<(MoveKind, Curve, Option<f64>)> {
         run.motions
             .iter()
@@ -765,7 +936,7 @@ fn engagement_front_pocket_links_feed_fast_only_clear_of_stock() {
         op.link_chip_thinning = true;
     })
     .unwrap();
-    assert_eq!(joined(&thinned.motions), joined(&fast.motions));
+    assert_same_path(&joined(&thinned.motions), &joined(&fast.motions));
     for (i, motion) in thinned.motions.iter().enumerate() {
         let feed = motion.feed_mm_min;
         if motion.kind == MoveKind::Link {
@@ -877,7 +1048,13 @@ fn engagement_front_pocket_rapid_descent_stays_clear_of_stock() {
 #[test]
 fn adaptive_pocket_front_options_are_validated() {
     type Edit = fn(&mut AdaptivePocketOperation);
-    let invalid: [(&str, Edit); 5] = [
+    let invalid: [(&str, Edit); 7] = [
+        ("path_acceleration_mm_s2", |op| {
+            op.path_acceleration_mm_s2 = Some(0.)
+        }),
+        ("path_acceleration_mm_s2", |op| {
+            op.path_acceleration_mm_s2 = Some(-500.)
+        }),
         ("link_feed_mm_min", |op| op.link_feed_mm_min = Some(0.)),
         ("link_feed_mm_min", |op| {
             op.link_feed_mm_min = Some(2e6)
@@ -899,6 +1076,7 @@ fn adaptive_pocket_front_options_are_validated() {
     for name in [
         "link_feed_mm_min",
         "link_chip_thinning",
+        "path_acceleration_mm_s2",
         "rapid_descent_clearance_mm",
         "ramp_clearance_mm",
     ] {

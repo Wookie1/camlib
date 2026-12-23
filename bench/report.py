@@ -12,6 +12,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 ISSUES = "https://github.com/stevecad/camlib/issues"
+# The bands of bench/engagement.py's corners that begin at 60 degrees or more.
+SHARP = ("60-100", "over 100")
 
 
 def _bounds(pair, digits=1):
@@ -218,14 +220,17 @@ def _engagement(data):
         "  entry feed because their contact is not proven within the limit, with their",
         "  mean contact angle. Helical entries are not measured (a helix cuts a full",
         "  slot).",
+        "- *Corners*: places at depth where the path turns by more than 5° from one feed",
+        "  move to the next, and in brackets how many of them by more than 60°. A machine",
+        "  slows for a corner, to a stop at a sharp one.",
         "- The measure goes through the platform's sin/cos/atan2, so the last digit can",
         "  differ between platforms. `bench/compare.py` lists differences without",
         "  failing on them.",
         "",
         "| Toolpath | Issue | Workload | Limit ° | Cutting mm | Mean ° | Max ° | Over | Within 10° | 10–20° under |"
         " >20° under | Nothing | Link mm (touching nothing) | Entry feed mm (mean °) | Clearing held (mm) |"
-        " Empty cuts |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        " Empty cuts | Corners (over 60°) |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for issue, toolpath, name, op_id, e in sorted(rows, key=lambda r: (r[0], r[2], r[3])):
         mean = "–" if e["mean_deg"] is None else f"{e['mean_deg']:.1f}"
@@ -241,9 +246,17 @@ def _engagement(data):
             f" {e['cut_mm']:.0f} | {mean} | {peak} | {_share(e['over_share'])} | {_share(e['within_10_share'])} |"
             f" {_share(e['under_10_20_share'])} | {_share(e['under_20_share'])} | {_share(e['none_share'])} |"
             f" {e['link_mm']:.0f} ({_share(e['link_none_share'])}) | {entry} |"
-            f" {held} | {e.get('empty_cuts', '–')} |"
+            f" {held} | {e.get('empty_cuts', '–')} | {_corners(e)} |"
         )
     return lines
+
+
+def _corners(record):
+    """The corners of an engagement record, and those over 60 degrees."""
+    if record.get("corners_over_5") is None:
+        return "–"
+    sharp = sum(n for counts in record["corners_by_kind"].values() for band, n in counts.items() if band in SHARP)
+    return f"{record['corners_over_5']} ({sharp})"
 
 
 def _repeats(data):

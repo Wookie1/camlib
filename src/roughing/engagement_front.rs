@@ -36,6 +36,7 @@ use crate::{
 mod entry_tiles;
 mod front_tiles;
 mod heights;
+mod smooth;
 use heights::HeightsGrid;
 use serde::Serialize;
 use std::{
@@ -796,6 +797,25 @@ pub struct EngagementFrontReport {
     pub thinned_links: usize,
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub thinned_link_mm: f64,
+    /// Ways at depth to a pass (stay-down links, and the short ones after a
+    /// descent) that leave the pass before and meet the next one along
+    /// their tangents, on lines and arcs that meet along theirs (within a
+    /// degree): `smooth_links`. Those for which no such curve was proven, so
+    /// that the straight moves stand with their corners: `sharp_links`
+    /// (`smooth::smooth_way`).
+    pub smooth_links: usize,
+    pub sharp_links: usize,
+    /// Corners between two cuts of a pass rounded within the path's fit
+    /// tolerance (`smooth::smooth_corners`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rounded_corners: usize,
+    /// With `path_acceleration_mm_s2`: moves on arcs tighter than v^2/a at
+    /// the feed they would have, which run at sqrt(a r) instead, and their
+    /// length.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub turn_limited_moves: usize,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub turn_limited_mm: f64,
     pub unproven_air_starts: usize,
     /// Entry clearance proofs that ran out of work before deciding
     /// (`PocketReport::entry_proofs_unresolved`).
@@ -894,6 +914,11 @@ impl Default for EngagementFrontReport {
             fast_link_mm: 0.,
             thinned_links: 0,
             thinned_link_mm: 0.,
+            smooth_links: 0,
+            sharp_links: 0,
+            rounded_corners: 0,
+            turn_limited_moves: 0,
+            turn_limited_mm: 0.,
             unproven_air_starts: 0,
             entry_proofs_unresolved: 0,
             wall_passes: 0,
@@ -2592,6 +2617,7 @@ struct PassMark {
     journal: usize,
     report: EngagementFrontReport,
     position: [f64; 3],
+    heading: Option<Point>,
 }
 
 type Pending = (Curve, MoveKind, Option<f64>);
@@ -2760,6 +2786,8 @@ pub(crate) struct EngagementFrontPlan {
     link_feed: Option<f64>,
     /// See `RoughingOperation::link_chip_thinning`.
     chip_thinning: bool,
+    /// See `RoughingOperation::path_acceleration_mm_s2`.
+    path_acceleration: Option<f64>,
     r: f64,
     width: f64,
     climb: bool,
@@ -2775,10 +2803,15 @@ pub(crate) struct EngagementFrontPlan {
     /// How the run splits a straight-up retract out of the cut (#441).
     lift_split: Option<crate::lift::Lifts>,
     position: Vec3,
+    /// The direction the cutter arrived at `position` in, on a flat feed move
+    /// (`None`: it came down there, or has not moved yet).
+    heading: Option<Point>,
     next_id: u64,
     generation: Option<u64>,
     finished: bool,
     report: EngagementFrontReport,
+    /// Whether what `follow` plans goes on a pass that has cleared material.
+    goes_on: bool,
     scratch: Vec<Point>,
     scratch_load: Vec<LoadCell>,
     /// Committed cleared sweeps, for the exact engagement proof of each pass.
@@ -2826,7 +2859,8 @@ pub(crate) struct EngagementFrontPlan {
 /// and `AdaptivePocket` both declare them (see the fields of
 /// `RoughingOperation`). None of them changes a cutting pass: they set
 /// where a descent may be rapid (and so where it comes down), where a helix
-/// starts, and the feed of stay-down links.
+/// starts, and the feed of stay-down links. The exception is the path
+/// acceleration, which bounds how tightly passes and links turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FrontMotionOptions {
     pub rapid_descent_clearance_mm: Option<f64>,
@@ -2834,6 +2868,7 @@ pub(crate) struct FrontMotionOptions {
     pub ramp_clearance_mm: Option<f64>,
     pub link_feed_mm_min: Option<f64>,
     pub link_chip_thinning: bool,
+    pub path_acceleration_mm_s2: Option<f64>,
 }
 impl FrontMotionOptions {
     /// `what` names the operation in messages ("roughing"). `other` is set
@@ -2848,6 +2883,7 @@ impl FrontMotionOptions {
             ("travel_clearance_mm", self.travel_clearance_mm),
             ("ramp_clearance_mm", self.ramp_clearance_mm),
             ("link_feed_mm_min", self.link_feed_mm_min),
+            ("path_acceleration_mm_s2", self.path_acceleration_mm_s2),
         ] {
             let Some(d) = value else { continue };
             if let Some(other) = other {
@@ -2855,8 +2891,17 @@ impl FrontMotionOptions {
                     "{name} applies to engagement_front clearing only{other}"
                 ));
             }
-            let max = if name == "link_feed_mm_min" { 1e6 } else { 1e3 };
+            let max = match name {
+                "link_feed_mm_min" => 1e6,
+                "path_acceleration_mm_s2" => 1e9,
+                _ => 1e3,
+            };
             if !d.is_finite() || d <= 0. || d > max {
+                if name == "path_acceleration_mm_s2" {
+                    return Err(format!(
+                        "{what} {name} {d} must be positive and finite (the machine's own along the path: GRBL $120 to $122, LinuxCNC MAX_ACCELERATION; the tightest turn a feed can hold is worked out from it)"
+                    ));
+                }
                 return Err(format!("{what} {name} {d} must be positive and finite"));
             }
         }
@@ -2879,6 +2924,7 @@ impl EngagementFrontPlan {
             .with_travel_clearance(options.travel_clearance_mm)
             .with_ramp_clearance(options.ramp_clearance_mm)
             .with_link_feed(options.link_feed_mm_min, options.link_chip_thinning)
+            .with_path_acceleration(options.path_acceleration_mm_s2)
     }
     pub(crate) fn prepare(
         op: PocketOperation,
@@ -2957,6 +3003,7 @@ impl EngagementFrontPlan {
             ramp_clearance: None,
             link_feed: None,
             chip_thinning: false,
+            path_acceleration: None,
             r,
             width,
             climb,
@@ -2968,10 +3015,12 @@ impl EngagementFrontPlan {
             pending: VecDeque::new(),
             lift_split: None,
             position: initial,
+            heading: None,
             next_id: 1,
             generation: None,
             finished: false,
             report,
+            goes_on: false,
             scratch: vec![],
             scratch_load: vec![],
             proof: None,
@@ -3000,6 +3049,11 @@ impl EngagementFrontPlan {
     pub(crate) fn with_link_feed(mut self, feed: Option<f64>, chip_thinning: bool) -> Self {
         self.link_feed = feed;
         self.chip_thinning = chip_thinning;
+        self
+    }
+    /// See `RoughingOperation::path_acceleration_mm_s2` (validated there).
+    pub(crate) fn with_path_acceleration(mut self, acceleration: Option<f64>) -> Self {
+        self.path_acceleration = acceleration;
         self
     }
     /// After the level is cleared, cut once along every wall of the region:
@@ -3065,6 +3119,7 @@ impl EngagementFrontPlan {
         }
         self.guides.activate_layer(initial, first_id, stock)?;
         self.position = initial;
+        self.heading = None;
         self.next_id = first_id;
         self.spec = stock.clone();
         Ok(())
@@ -3818,11 +3873,22 @@ impl EngagementFrontPlan {
         let limit = metallic::acos(1. - w / r);
         let side = if self.climb { 1. } else { -1. };
         let remnant = self.remnant;
+        let goes_on = self.goes_on;
+        let tightest = self.turning_radius(self.op.feed_mm_min);
         let layer = self.layer.as_mut().unwrap();
         let c = layer.g.c;
         let ds = (0.15 * r).min(0.6 * w).max(2. * c);
         let target = w * ds;
         let fmax = 0.6 * PI;
+        // The most a step turns towards the material: with a path acceleration
+        // what an arc of the tightest radius the cutting feed holds turns in
+        // it. A front that turns away tighter is left there, which only takes
+        // load off the cutter, and what stands beyond is another pass's. Not
+        // before the pass has cleared something: a start then takes the same
+        // first cut as without the limit, so nothing is left for it.
+        let turn_in = tightest.map_or(fmax, |least| {
+            (2. * metallic::asin((ds / (2. * least)).min(1.))).min(fmax)
+        });
         let mut cells = std::mem::take(&mut self.scratch);
         let mut near = std::mem::take(&mut self.scratch_load);
         let mut pts = vec![start];
@@ -3985,6 +4051,8 @@ impl EngagementFrontPlan {
                 };
                 let phi_cap = metallic::asin((max_inward / ds).clamp(0.2, 1.)).min(fmax);
                 scan_phi(phi_cap, layer)
+            } else if cut_any || goes_on {
+                scan_phi(turn_in, layer)
             } else {
                 scan_phi(fmax, layer)
             };
@@ -4392,8 +4460,8 @@ impl EngagementFrontPlan {
     fn line(&mut self, a: Vec3, b: Vec3, kind: MoveKind) {
         self.queue(Curve::Line { start: a, end: b }, kind, None);
     }
-    /// A stay-down link at depth. With a link feed, the stretches proven clear
-    /// of stock run at it, and every other keeps the cutting feed. A stretch
+    /// A stay-down link at depth: a line or an XY arc. With a link feed, the
+    /// stretches proven clear of stock run at it, and every other keeps the cutting feed. A stretch
     /// is clear where the committed stock's whole-cell upper bounds hold
     /// nothing under the cutter (`Stock::may_remove_material`, the bounds the
     /// stream's stock checks read), or where the committed sweeps prove the
@@ -4402,52 +4470,41 @@ impl EngagementFrontPlan {
     /// earlier cuts cleared between them can keep its bound until a third
     /// move crosses it, which would then count as the one that cut it).
     ///
-    /// Where the link leads `onto` a cut, its last bit, a step of the front
-    /// long, keeps the cutting feed whatever is proven: the cutter comes to
-    /// the material at the feed it cuts it with. The rest is judged in
+    /// The last `onto` mm keep the cutting feed whatever is proven (a step of
+    /// the front where the link leads onto a cut, `onto_mm`): the cutter comes
+    /// to the material at the feed it cuts it with. The rest is judged in
     /// stretches of at most `LINK_PIECE`, so a link that only grazes stock
     /// near one end is fast elsewhere.
     fn link(
         &mut self,
         stock: &Stock,
-        a: Vec3,
-        b: Vec3,
-        onto: bool,
+        s: Stroke,
+        onto: f64,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
+        let z = self.z;
         let Some(fast) = self.link_feed else {
-            self.line(a, b, MoveKind::Link);
+            self.queue(s.curve(z), MoveKind::Link, None);
             return Ok(());
         };
-        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let length = stroke_length(s);
         if length == 0. {
             return Ok(());
         }
-        let last = if onto {
-            self.step_mm(self.layer.as_ref().unwrap().g.c)
-        } else {
-            0.
-        };
         // (Not a stretch of nothing before it.)
-        let judged = if length - last > 1e-3 {
-            length - last
+        let judged = if length - onto > 1e-3 {
+            length - onto
         } else {
             0.
         };
         let last = length - judged;
-        let at = |d: f64| -> Vec3 {
-            if d >= length {
-                return b;
-            }
-            let t = d / length;
-            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2]]
-        };
         let n = (judged / LINK_PIECE).ceil() as usize;
+        // Where stretch `i` begins, as a share of the length.
         let end = |i: usize| {
             if i == n {
-                judged
+                judged / length
             } else {
-                judged * i as f64 / n as f64
+                judged * i as f64 / n as f64 / length
             }
         };
         // Cells this layer cut keep an upper bound a path error above its
@@ -4459,10 +4516,10 @@ impl EngagementFrontPlan {
         // The cells the whole link may settle, asked for when a stretch needs
         // it: with what is queued before it, which is committed by then.
         let mut settled: Option<Vec<Point>> = None;
-        let mut runs: Vec<(Vec3, Vec3, Option<f64>)> = vec![];
+        let mut runs: Vec<(f64, f64, Option<f64>)> = vec![];
         for i in 0..n {
-            let (p, q) = (at(end(i)), at(end(i + 1)));
-            let stretch = Stroke::line([p[0], p[1]], [q[0], q[1]]);
+            let (from, to) = (end(i), end(i + 1));
+            let stretch = stroke_part(s, from, to);
             let probe = self.link_motion(stretch);
             let mut work = 1usize << 20;
             let empty = !stock.may_remove_material(
@@ -4480,14 +4537,14 @@ impl EngagementFrontPlan {
                         .iter()
                         .filter(|(curve, kind, _)| {
                             matches!(kind, MoveKind::Cut | MoveKind::Lead | MoveKind::Link)
-                                && curve.start()[2] == a[2]
-                                && curve.end()[2] == a[2]
+                                && curve.start()[2] == z
+                                && curve.end()[2] == z
                         })
                         .filter_map(|(curve, _, _)| flat_stroke(curve))
                         .map(|s| self.link_motion(s))
                         .collect();
                     settled = Some(stock.cells_a_sweep_may_settle(
-                        &self.link_motion(Stroke::line([a[0], a[1]], [b[0], b[1]])),
+                        &self.link_motion(s),
                         self.r,
                         skin,
                         self.op.tolerance_mm,
@@ -4497,52 +4554,68 @@ impl EngagementFrontPlan {
                 }
                 let path = probe.curve.prepare(self.op.tolerance_mm)?;
                 let axis = crate::verification::AxisSpan::new(&probe, &path, [0., 1.])
-                    .ok_or("engagement_front: a link stretch is not a straight move")?;
+                    .ok_or("engagement_front: a link stretch is no line or arc at one height")?;
                 let cells = settled.as_deref().unwrap_or_default();
                 !cells.iter().any(|c| axis.distance(*c) <= touch)
             };
-            let clear = empty
-                || (quiet
-                    && self
-                        .guides
-                        .cleared_link(stretch.a, stretch.b, p[2], stock, cancel)?);
+            let clear = empty || (quiet && self.guides.cleared_link(stretch, z, stock, cancel)?);
             let feed = if clear {
                 Some(fast)
             } else if self.chip_thinning {
                 // Light contact may bring the thinned feed up to the link
                 // feed; not where the stretch may be found to have cut.
-                self.thinned_feed(stock, p, q, skin, fast)
+                self.thinned_feed(stock, stretch, skin, fast)
                     .filter(|feed| *feed < fast || quiet)
             } else {
                 None
             };
             match runs.last_mut() {
-                Some(run) if run.2 == feed => run.1 = q,
-                _ => runs.push((p, q, feed)),
+                Some(run) if run.2 == feed => run.1 = to,
+                _ => runs.push((from, to, feed)),
             }
         }
         if last > 0. {
             match runs.last_mut() {
-                Some(run) if run.2.is_none() => run.1 = b,
-                _ => runs.push((at(judged), b, None)),
+                Some(run) if run.2.is_none() => run.1 = 1.,
+                _ => runs.push((judged / length, 1., None)),
             }
         }
-        for (p, q, feed) in runs {
-            let length = (q[0] - p[0]).hypot(q[1] - p[1]);
-            if feed == Some(fast) {
-                self.report.fast_links += 1;
-                self.report.fast_link_mm += length;
-            } else if feed.is_some() {
-                self.report.thinned_links += 1;
-                self.report.thinned_link_mm += length;
-            }
-            self.queue(Curve::Line { start: p, end: q }, MoveKind::Link, feed);
+        for (from, to, feed) in runs {
+            let part = stroke_part(s, from, to);
+            self.count_link_feed(feed, stroke_length(part), 1.);
+            self.queue(part.curve(z), MoveKind::Link, feed);
         }
         Ok(())
     }
 
-    /// Radial chip thinning on a link stretch `p`-`q` that may touch stock:
-    /// the feed at which no chip is thicker than at the cutting feed and the
+    /// Count a link stretch of `length` mm with the feed `link` gave it
+    /// (`sign` 1), or no longer (`sign` -1).
+    fn count_link_feed(&mut self, feed: Option<f64>, length: f64, sign: f64) {
+        let (count, total) = match feed {
+            None => return,
+            Some(_) if feed == self.link_feed => {
+                (&mut self.report.fast_links, &mut self.report.fast_link_mm)
+            }
+            Some(_) => (
+                &mut self.report.thinned_links,
+                &mut self.report.thinned_link_mm,
+            ),
+        };
+        if sign > 0. {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+        // (Nothing left is nothing, whatever the sums rounded to.)
+        *total = if *count == 0 {
+            0.
+        } else {
+            *total + sign * length
+        };
+    }
+
+    /// Radial chip thinning on a link stretch `s` that may touch stock: the
+    /// feed at which no chip is thicker than at the cutting feed and the
     /// clearing's radial engagement, capped at `cap`. None (the cutting feed)
     /// when that feed is not above the cutting feed.
     ///
@@ -4558,7 +4631,15 @@ impl EngagementFrontPlan {
     /// tooth angle for the same offset only more oblique. Material is bounded
     /// by the stock's whole-cell upper bounds: a cell whose bound is above
     /// the link depth plus `skin` may hold material anywhere in its extent.
-    fn thinned_feed(&self, stock: &Stock, p: Vec3, q: Vec3, skin: f64, cap: f64) -> Option<f64> {
+    ///
+    /// On an arc the cutter's axis does not turn, so the same holds at every
+    /// pose with the lateral offset taken from the tangent there. Material at
+    /// the distance d from the centre of an arc of radius R is, from a pose
+    /// that reaches it, at the offset d cos(w) - R, w being the angle between
+    /// the two seen from the centre, and it is reached only where
+    /// d^2 + R^2 - 2 d R cos(w) <= r^2. Inside the arc (d < R) that offset is
+    /// never under R - d; outside it, never under (d^2 - R^2 - r^2) / 2R.
+    fn thinned_feed(&self, stock: &Stock, s: Stroke, skin: f64, cap: f64) -> Option<f64> {
         let (r, w) = (self.r, self.width);
         let d_tool = 2. * r;
         if w >= r {
@@ -4569,6 +4650,7 @@ impl EngagementFrontPlan {
         let min = stock.spec().min_mm;
         let cells = stock.cells();
         let half = wx.hypot(wy) / 2.;
+        let (p, q) = (s.a, s.b);
         let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
         let length2 = dx * dx + dy * dy;
         if length2 == 0. {
@@ -4577,26 +4659,49 @@ impl EngagementFrontPlan {
         let length = length2.sqrt();
         let (nxv, nyv) = (-dy / length, dx / length);
         let reach = r + half;
+        // The box the cutter's centre stays in.
+        let (mut low, mut high) = (
+            [p[0].min(q[0]), p[1].min(q[1])],
+            [p[0].max(q[0]), p[1].max(q[1])],
+        );
+        if s.arc.is_some() {
+            let bounds = s.curve(self.z).prepare(self.op.tolerance_mm).ok()?.bounds();
+            low = [bounds.min[0], bounds.min[1]];
+            high = [bounds.max[0], bounds.max[1]];
+        }
         let lo = |v: f64, o: f64, c: f64| ((v - reach - o) / c).floor().max(0.) as usize;
         let hi = |v: f64, o: f64, c: f64, n: usize| {
             (((v + reach - o) / c).floor() as i64).min(n as i64 - 1)
         };
-        let (i1, j1) = (
-            hi(p[0].max(q[0]), min[0], wx, nx),
-            hi(p[1].max(q[1]), min[1], wy, ny),
-        );
+        let (i1, j1) = (hi(high[0], min[0], wx, nx), hi(high[1], min[1], wy, ny));
         // Smallest lateral offset of possible material the cutter can reach.
         let mut offset = r;
         if i1 >= 0 && j1 >= 0 {
-            for j in lo(p[1].min(q[1]), min[1], wy)..=j1 as usize {
-                for i in lo(p[0].min(q[0]), min[0], wx)..=i1 as usize {
-                    if cells[j * nx + i].upper_mm <= p[2] + skin {
+            for j in lo(low[1], min[1], wy)..=j1 as usize {
+                for i in lo(low[0], min[0], wx)..=i1 as usize {
+                    if cells[j * nx + i].upper_mm <= self.z + skin {
                         continue;
                     }
                     let c = [
                         min[0] + (i as f64 + 0.5) * wx,
                         min[1] + (j as f64 + 0.5) * wy,
                     ];
+                    if let Some((centre, _)) = s.arc {
+                        if smooth::distance(c, s) >= reach {
+                            continue;
+                        }
+                        let turn = metallic::hypot(p[0] - centre[0], p[1] - centre[1]);
+                        let d = metallic::hypot(c[0] - centre[0], c[1] - centre[1]);
+                        let lateral = if d + half < turn {
+                            turn - d - half
+                        } else if d - half > turn {
+                            ((d - half) * (d - half) - turn * turn - r * r) / (2. * turn)
+                        } else {
+                            0.
+                        };
+                        offset = offset.min(lateral.max(0.));
+                        continue;
+                    }
                     let t = (((c[0] - p[0]) * dx + (c[1] - p[1]) * dy) / length2).clamp(0., 1.);
                     if (c[0] - p[0] - t * dx).hypot(c[1] - p[1] - t * dy) >= reach {
                         continue;
@@ -5219,11 +5324,13 @@ impl EngagementFrontPlan {
                 refreshed = false;
                 continue;
             }
+            self.smooth_pass(stock, base.pending, &pts, cancel)
+                .and_then(|()| self.smooth_way(stock, &base, &pts, cancel))
+                .inspect_err(|_| self.rollback(&base))?;
             if std::mem::take(&mut self.remnant) {
                 self.report.remnant_passes += 1;
             }
-            let end = *pts.last().unwrap();
-            self.position = [end[0], end[1], z];
+            self.stand();
             self.report.passes += 1;
             return Ok(true);
         }
@@ -5422,6 +5529,7 @@ impl EngagementFrontPlan {
             self.report = base.report.clone();
             self.report.engagement_replans = replans;
             self.position = base.position;
+            self.heading = base.heading;
             return Ok(false);
         }
         // The stroke the cut starts on, how much of it is left out, the link
@@ -5471,26 +5579,14 @@ impl EngagementFrontPlan {
             }
             self.report.engagement_proved_strokes -= 1;
             // `link` counts the leg that replaces this one.
-            if feed.is_some() && feed == self.link_feed {
-                self.report.fast_links -= 1;
-                self.report.fast_link_mm -= length;
-            } else if feed.is_some() {
-                self.report.thinned_links -= 1;
-                self.report.thinned_link_mm -= length;
-            }
+            self.count_link_feed(feed, length, -1.);
         }
         rest[0].0 = stroke_part(s, free, 1.).curve(z);
         // One link for the strokes left out and, where it replaces it, the
         // last leg, whatever number of moves that was queued as.
         self.report.certified_strokes += 1;
         self.report.certified_strokes -= (at - first) + usize::from(from < first);
-        self.link(
-            stock,
-            [link.a[0], link.a[1], z],
-            [link.b[0], link.b[1], z],
-            true,
-            cancel,
-        )?;
+        self.link(stock, link, self.onto_mm(), cancel)?;
         self.report.engagement_proved_strokes += self.pending.len() - from;
         self.pending.extend(rest);
         if !self.proven_without(stock, base.pending, from, &gone, cancel)? {
@@ -5634,16 +5730,17 @@ impl EngagementFrontPlan {
                 if legs > 1 {
                     self.report.routed_links += 1;
                 }
-                let mut at = here;
+                let mut at = [here[0], here[1]];
                 for (i, w) in waypoints.into_iter().enumerate() {
                     self.report.certified_strokes += 1;
-                    let next = [w[0], w[1], z];
-                    if at != next {
+                    let leg = Stroke::line(at, w);
+                    if at != w {
                         arrival.last_leg = self.pending.len();
-                        arrival.legs.push(Stroke::line([at[0], at[1]], w));
+                        arrival.legs.push(leg);
                     }
-                    self.link(stock, at, next, i + 1 == legs, cancel)?;
-                    at = next;
+                    let onto = if i + 1 == legs { self.onto_mm() } else { 0. };
+                    self.link(stock, leg, onto, cancel)?;
+                    at = w;
                 }
             }
             ApproachChoice::Vertical {
@@ -5662,7 +5759,7 @@ impl EngagementFrontPlan {
                 self.report.certified_strokes += 1;
                 arrival.last_leg = self.pending.len();
                 arrival.legs.push(Stroke::line(p, q));
-                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], true, cancel)?;
+                self.link(stock, Stroke::line(p, q), self.onto_mm(), cancel)?;
                 self.report.lifts += 1;
                 self.report.stock_edge_entries += 1;
                 self.report.offset_descents += 1;
@@ -5693,6 +5790,7 @@ impl EngagementFrontPlan {
             journal: self.layer.as_ref().unwrap().journal.len(),
             report: self.report.clone(),
             position: self.position,
+            heading: self.heading,
         }
     }
     fn rollback(&mut self, mark: &PassMark) {
@@ -5702,6 +5800,7 @@ impl EngagementFrontPlan {
         self.report = mark.report.clone();
         self.report.engagement_replans = replans;
         self.position = mark.position;
+        self.heading = mark.heading;
     }
 
     /// Follow the front from `start`, emit its cuts and prove each of them
@@ -5744,6 +5843,7 @@ impl EngagementFrontPlan {
         let mut proven = self.pending.len();
         loop {
             let mark = self.checkpoint();
+            self.goes_on = cleared;
             // Every error below leaves the attempt: what follow, emit_cuts
             // and prove queued since the mark is undone first, so neither a
             // refusal nor a propagated proof or cancellation error can leave
@@ -6312,7 +6412,6 @@ impl EngagementFrontPlan {
     /// estimate for the report — cells whose centre the cutter's sweep
     /// certainly covers — and the exact engagement proof is untouched.
     fn mark_pending_cuts(&mut self, from: usize, cancel: &impl CancelSignal) -> Result<(), String> {
-        let (tolerance, r) = (self.op.tolerance_mm, self.r);
         let curves: Vec<Curve> = self
             .pending
             .iter()
@@ -6320,6 +6419,13 @@ impl EngagementFrontPlan {
             .filter(|(_, kind, _)| matches!(kind, MoveKind::Cut | MoveKind::Lead))
             .map(|(curve, _, _)| curve.clone())
             .collect();
+        self.mark_along(&curves, cancel)
+    }
+
+    /// Mark the steering grid cleared along `curves`, half a cell at a time:
+    /// cells whose centre the cutter's sweep covers.
+    fn mark_along(&mut self, curves: &[Curve], cancel: &impl CancelSignal) -> Result<(), String> {
+        let (tolerance, r) = (self.op.tolerance_mm, self.r);
         let layer = self.layer.as_mut().unwrap();
         let c = layer.g.c;
         let mut steps_done = 0usize;
@@ -6479,7 +6585,6 @@ impl EngagementFrontPlan {
                 self.report.wall_passes_skipped += 1;
                 return Ok(());
             };
-            let start = second.a;
             let round = std::iter::once(second)
                 .chain((1..wall.len()).map(|i| wall[(k + i) % wall.len()]))
                 .chain(std::iter::once(first));
@@ -6519,9 +6624,10 @@ impl EngagementFrontPlan {
                     return Err(format!("engagement_front: {detail}"));
                 }
             }
-            self.mark_pending_cuts(from, cancel)
+            self.smooth_way(stock, &mark, &[], cancel)
+                .and_then(|()| self.mark_pending_cuts(from, cancel))
                 .inspect_err(|_| self.rollback(&mark))?;
-            self.position = [start[0], start[1], z];
+            self.stand();
             self.report.wall_passes += 1;
         }
         Ok(())
@@ -6601,13 +6707,13 @@ impl EngagementFrontPlan {
                 if link.waypoints.len() > 1 {
                     self.report.routed_links += 1;
                 }
-                let mut at = here;
+                let mut at = [here[0], here[1]];
                 let legs = link.waypoints.len();
                 for (i, w) in link.waypoints.into_iter().enumerate() {
                     self.report.certified_strokes += 1;
-                    let next = [w[0], w[1], z];
-                    self.link(stock, at, next, i + 1 == legs, cancel)?;
-                    at = next;
+                    let onto = if i + 1 == legs { self.onto_mm() } else { 0. };
+                    self.link(stock, Stroke::line(at, w), onto, cancel)?;
+                    at = w;
                 }
                 Ok(true)
             }
@@ -6622,7 +6728,7 @@ impl EngagementFrontPlan {
                     layer.cut(s, r);
                 }
                 self.report.certified_strokes += 1;
-                self.link(stock, [p[0], p[1], z], [q[0], q[1], z], true, cancel)?;
+                self.link(stock, Stroke::line(p, q), self.onto_mm(), cancel)?;
                 self.report.offset_descents += 1;
                 self.report.lifts += 1;
                 Ok(true)
@@ -6866,10 +6972,10 @@ impl EngagementFrontPlan {
                     return Err(format!("engagement_front: {detail}"));
                 }
             }
-            self.mark_pending_cuts(from, cancel)
+            self.smooth_way(stock, &mark, &[], cancel)
+                .and_then(|()| self.mark_pending_cuts(from, cancel))
                 .inspect_err(|_| self.rollback(&mark))?;
-            let end = strokes.last().unwrap().b;
-            self.position = [end[0], end[1], z];
+            self.stand();
             self.report.wall_passes += 1;
         }
         Ok(())
@@ -7178,13 +7284,14 @@ impl EngagementFrontPlan {
         // itself; 0.6 pi is `follow`'s widest turn).
         let side = if self.climb { 1. } else { -1. };
         let heading = metallic::atan2(b[1] - a[1], b[0] - a[0]) - side * 0.6 * PI;
-        if let PassOutcome::Cut(pts) =
-            self.proven_pass(stock, a, heading, PassEntry::Engaged, from, cancel)?
-        {
-            let end = *pts.last().unwrap();
-            self.position = [end[0], end[1], z];
-        }
+        let outcome = self.proven_pass(stock, a, heading, PassEntry::Engaged, from, cancel)?;
         self.report.passes += 1;
+        self.stand();
+        if let PassOutcome::Cut(pts) = outcome {
+            // (An error leaves the pass queued as it was proven.)
+            self.smooth_pass(stock, from, &pts, cancel)?;
+            self.stand();
+        }
         Ok(true)
     }
 
@@ -7294,8 +7401,9 @@ impl EngagementFrontPlan {
                 .proven_pass(stock, q, heading, PassEntry::Engaged, from, cancel)
                 .inspect_err(|_| self.rollback(&mark))?
             {
-                let end = *pts.last().unwrap();
-                self.position = [end[0], end[1], z];
+                self.smooth_pass(stock, from, &pts, cancel)
+                    .inspect_err(|_| self.rollback(&mark))?;
+                self.stand();
             }
             self.report.passes += 1;
             return Ok(true);
@@ -7698,13 +7806,14 @@ impl EngagementFrontPlan {
             let p = [start[0], start[1]];
             let radial = [(p[0] - q[0]) / rh, (p[1] - q[1]) / rh];
             let heading = metallic::atan2(side * radial[0], -side * radial[1]);
-            if let PassOutcome::Cut(pts) =
-                self.proven_pass(stock, p, heading, PassEntry::Engaged, from, cancel)?
-            {
-                let end = *pts.last().unwrap();
-                self.position = [end[0], end[1], z];
-            }
+            let outcome = self.proven_pass(stock, p, heading, PassEntry::Engaged, from, cancel)?;
             self.report.passes += 1;
+            self.stand();
+            if let PassOutcome::Cut(pts) = outcome {
+                // (An error leaves the pass queued as it was proven.)
+                self.smooth_pass(stock, from, &pts, cancel)?;
+                self.stand();
+            }
             return Ok(true);
         }
     }
@@ -7752,21 +7861,32 @@ impl EngagementFrontPlan {
             self.pending.push_front((rest, kind, entry_feed));
             curve = fed;
         }
-        curve.prepare(self.op.tolerance_mm)?;
+        let length = curve.prepare(self.op.tolerance_mm)?.length_mm();
+        let feed = match kind {
+            MoveKind::Rapid => None,
+            MoveKind::Plunge => Some(self.op.plunge_mm_min),
+            _ => Some(entry_feed.unwrap_or(self.op.feed_mm_min)),
+        };
+        let held = feed.map(|feed| self.held_feed(&curve, feed));
+        if held != feed {
+            self.report.turn_limited_moves += 1;
+            self.report.turn_limited_mm += length;
+            if kind == MoveKind::Link {
+                // It does not run at the feed it was counted with.
+                self.count_link_feed(entry_feed, length, -1.);
+            }
+        }
         let motion = Motion {
             id: self.next_id,
             operation: self.op.id.clone(),
             tool: self.op.tool.clone(),
-            feed_mm_min: match kind {
-                MoveKind::Rapid => None,
-                MoveKind::Plunge => Some(self.op.plunge_mm_min),
-                _ => Some(entry_feed.unwrap_or(self.op.feed_mm_min)),
-            },
+            feed_mm_min: held,
             kind,
             curve,
             axis: Default::default(),
         };
         self.position = motion.curve.end();
+        self.heading = smooth::flat_heading(&motion.curve, kind);
         self.next_id += 1;
         self.report.motions += 1;
         self.generation = Some(stock.generation() + 1);
@@ -11161,24 +11281,43 @@ mod tests {
         let m: crate::stream::StreamManifest = serde_json::from_value(value).unwrap();
         let tool = m.tools[0].prepare().unwrap();
         // Run the first pass (helix + opening spiral) through the public API,
-        // then verify subsequent stay-down links remain single straight lines
-        // and advance closer to material when merging `q_front`.
+        // then verify subsequent direct stay-down links are lines and arcs that
+        // meet along their tangents where they are smooth (#26), and advance
+        // closer to material when merging `q_front`.
         let mut links_checked = 0usize;
         let mut merged_starts = 0usize;
         plan.build_layer(&stock, &NeverCancelled).unwrap();
         let c = plan.layer.as_ref().unwrap().g.c;
         for _ in 0..8 {
+            let before = (plan.report.routed_links, plan.report.smooth_links);
             if !plan.plan_pass(&stock, &NeverCancelled).unwrap() {
                 break;
             }
+            let direct = plan.report.routed_links == before.0;
+            let smooth = plan.report.smooth_links > before.1;
             let mut pass_links = 0usize;
             let mut first_cut_start: Option<Point> = None;
+            if smooth {
+                // (What comes before the first flat move is no stroke.)
+                let strokes = queued_strokes(&plan);
+                let last = plan.pending.iter().rposition(|p| p.1 == MoveKind::Link);
+                let last = last.unwrap() - (plan.pending.len() - strokes.len());
+                let angles = junction_angles(&strokes[..=last + 1]);
+                assert!(
+                    angles.iter().all(|a| *a <= 1f64.to_radians()),
+                    "a smooth link turns by {angles:?}"
+                );
+            }
             while let Some((curve, kind, feed)) = plan.pending.pop_front() {
                 if kind == MoveKind::Link {
-                    assert!(
-                        matches!(curve, Curve::Line { .. }),
-                        "engagement_front Link must remain straight Curve::Line: {curve:?}"
-                    );
+                    let radius = match curve {
+                        Curve::Line { .. } => f64::INFINITY,
+                        Curve::Arc { start, center, .. } if smooth => {
+                            (start[0] - center[0]).hypot(start[1] - center[1])
+                        }
+                        _ => panic!("no line, nor an arc of a smooth link: {curve:?}"),
+                    };
+                    assert!(radius >= 0.1 * plan.r - 1e-9, "{radius}: {curve:?}");
                     pass_links += 1;
                 } else if kind == MoveKind::Cut && first_cut_start.is_none() {
                     let s = curve.start();
@@ -11201,9 +11340,7 @@ mod tests {
             }
             if pass_links > 0 {
                 links_checked += 1;
-                if pass_links == 1
-                    && let Some(cs) = first_cut_start
-                {
+                if direct && let Some(cs) = first_cut_start {
                     let g = plan.layer.as_ref().unwrap().g;
                     if let Some((ci, cj)) = g.cell(cs) {
                         let center = g.center(g.idx(ci, cj));
@@ -11481,6 +11618,7 @@ mod tests {
             })
             .collect();
 
+        let at = [plan.position[0], plan.position[1]];
         assert!(plan.plan_pass(&stock, &NeverCancelled).unwrap());
         assert_eq!(
             plan.report.routed_links, 1,
@@ -11498,15 +11636,11 @@ mod tests {
             .collect();
         assert!(!moved.is_empty(), "the start did not move to the front");
 
-        // How far outside what the queued moves pass over a cell lies, with
-        // the leg to the front they were planned with (nothing is on it).
-        let mut moves: Vec<Curve> = plan.pending.iter().map(|p| p.0.clone()).collect();
-        let last = plan.pending.iter().rfind(|p| p.1 == MoveKind::Link);
-        let start = last.unwrap().0.start();
-        moves.extend(moved.iter().map(|(_, front)| Curve::Line {
-            start,
-            end: [front[0], front[1], z],
-        }));
+        // How far outside what the queued moves pass over a cell lies. (The
+        // legs the pass was planned with gave way to a smooth link, and their
+        // marks with them.)
+        assert_eq!((plan.report.smooth_links, plan.report.sharp_links), (1, 0));
+        let moves: Vec<Curve> = plan.pending.iter().map(|p| p.0.clone()).collect();
         let outside = |k: usize| {
             let p = g.center(k);
             let near = moves.iter().map(|curve| distance_to_path(curve, p));
@@ -11525,17 +11659,28 @@ mod tests {
                 outside(k)
             );
         }
-        // Marking the leg to the discarded start would have shown: the cutter
-        // there covers cells further out than that.
-        for (q, _) in moved {
-            let shown = (0..cells)
+        // Marking the straight way that gave way would have shown: the cutter
+        // on it covers cells further out than that, and none is marked.
+        let mut shown = 0;
+        for (q, front) in moved {
+            let way = plan
+                .routed_link(at, q, 18. * r, &NeverCancelled)
+                .unwrap()
+                .unwrap();
+            let mut legs = vec![at];
+            legs.extend(way.waypoints);
+            legs.push(front);
+            shown += (0..cells)
                 .filter(|&k| {
                     let p = g.center(k);
-                    (p[0] - q[0]).hypot(p[1] - q[1]) <= r && outside(k) > fit
+                    outside(k) > fit
+                        && legs
+                            .windows(2)
+                            .any(|w| crate::pocket::point_segment(p, w[0], w[1]) <= r)
                 })
                 .count();
-            assert!(shown > 0, "nothing sets the leg to {q:?} apart");
         }
+        assert!(shown > 0, "nothing sets the straight way apart");
     }
 
     #[test]
@@ -11718,8 +11863,12 @@ mod tests {
         assert!(plan.plan_pass(&stock, &NeverCancelled).unwrap());
         for (curve, kind, _) in &plan.pending {
             if *kind == MoveKind::Link {
-                assert!(matches!(curve, Curve::Line { .. }), "{curve:?}");
-                assert!(curve.end()[0] > 6. - 1e-4, "{curve:?} meets the strip");
+                // Anywhere along it, on a line or an arc (#26).
+                let path = curve.prepare(1e-6).unwrap();
+                for i in 0..=256 {
+                    let x = path.position(i as f64 / 256.).unwrap()[0];
+                    assert!(x > 6. - 1e-4, "{curve:?} meets the strip");
+                }
             }
         }
         let cut = plan.pending.iter().find(|p| p.1 == MoveKind::Cut).unwrap();
@@ -12010,5 +12159,340 @@ mod tests {
             plan.report.diagnostics
         );
         assert_eq!(plan.refresh(&NeverCancelled).unwrap(), left);
+    }
+
+    /// The queued moves at depth as strokes, in order.
+    fn queued_strokes(plan: &EngagementFrontPlan) -> Vec<Stroke> {
+        let flat = plan.pending.iter();
+        flat.filter(|(curve, kind, _)| {
+            matches!(kind, MoveKind::Cut | MoveKind::Link | MoveKind::Lead)
+                && curve.start()[2] == curve.end()[2]
+        })
+        .filter_map(|(curve, _, _)| flat_stroke(curve))
+        .collect()
+    }
+
+    #[test]
+    fn a_link_to_a_pass_is_smooth_and_keeps_its_straight_way_where_none_is_proven() {
+        // The way to the strip leads round the pocket's inner corner. Coming
+        // from a pass that ended along +Y at (18.5, 7), it leaves along +Y,
+        // turns in the 8 mm arm and meets the strip along the first cut.
+        fn curved(motion: &Motion) -> bool {
+            motion.kind == MoveKind::Link && matches!(motion.curve, Curve::Arc { .. })
+        }
+        let (mut plan, stock) = strip_along_the_wall();
+        plan.heading = Some([0., 1.]);
+        assert!(plan.plan_pass(&stock, &crate::stock::NEVER).unwrap());
+        assert_eq!((plan.report.smooth_links, plan.report.sharp_links), (1, 0));
+        let strokes = queued_strokes(&plan);
+        assert!(smooth::turn([0., 1.], strokes[0].tangent(false)) <= 1f64.to_radians());
+        let links = plan.pending.iter().take_while(|p| p.1 == MoveKind::Link);
+        let links = links.count();
+        for (i, w) in strokes.windows(2).take(links).enumerate() {
+            assert_eq!(w[0].b, w[1].a);
+            let turn = smooth::turn(w[0].tangent(true), w[1].tangent(false)).to_degrees();
+            assert!(turn <= 1., "{turn} degrees after link {i}: {strokes:?}");
+        }
+        for s in &strokes[..links] {
+            assert!(plan.guides.stroke_geometry_fits_radius(*s, plan.r));
+            if let Some((c, _)) = s.arc {
+                let radius = (s.a[0] - c[0]).hypot(s.a[1] - c[1]);
+                assert!(radius >= 0.1 * plan.r - 1e-9, "{radius}");
+            }
+        }
+        // Where no curved link is proven the straight one stands, corners and
+        // all, and is counted.
+        let (mut plan, stock) = strip_along_the_wall();
+        plan.heading = Some([0., 1.]);
+        force_where(curved, UnresolvedReason::Resolution);
+        let planned = plan.plan_pass(&stock, &crate::stock::NEVER);
+        force(None);
+        assert_eq!(planned, Ok(true));
+        assert_eq!((plan.report.smooth_links, plan.report.sharp_links), (0, 1));
+        let links = plan.pending.iter().filter(|p| p.1 == MoveKind::Link);
+        assert!(links.clone().count() > 1);
+        assert!(links.clone().all(|p| matches!(p.0, Curve::Line { .. })));
+        assert!(plan.pending.iter().any(|p| p.1 == MoveKind::Cut));
+    }
+
+    #[test]
+    fn a_pass_cancelled_anywhere_leaves_the_plan_as_it_was() {
+        // Stopped at every doubling number of polls, in the search for the
+        // smooth link among the rest: nothing is queued or marked, and the
+        // cutter stands where it stood.
+        let mut polls = 0;
+        loop {
+            let (mut plan, stock) = strip_along_the_wall();
+            plan.heading = Some([0., 1.]);
+            let (here, before) = (plan.position, material_cells(&plan));
+            let heights: Vec<u64> = {
+                let layer = plan.layer.as_ref().unwrap();
+                let cells = layer.g.nx * layer.g.ny;
+                (0..cells).map(|k| layer.cleared.at(k).to_bits()).collect()
+            };
+            match plan.plan_pass(&stock, &CancelAfter(AtomicUsize::new(polls))) {
+                Ok(planned) => {
+                    assert!(planned);
+                    break;
+                }
+                Err(e) => {
+                    assert!(e.contains("cancel"), "{e}");
+                    assert!(plan.pending.is_empty(), "{polls}: {:?}", plan.pending);
+                    assert_eq!((plan.position, plan.heading), (here, Some([0., 1.])));
+                    assert_eq!(material_cells(&plan), before, "{polls}");
+                    let layer = plan.layer.as_ref().unwrap();
+                    for (k, height) in heights.iter().enumerate() {
+                        assert_eq!(layer.cleared.at(k).to_bits(), *height, "{polls}");
+                    }
+                    assert_eq!((plan.report.smooth_links, plan.report.sharp_links), (0, 0));
+                    polls = 2 * polls + 1;
+                }
+            }
+        }
+        assert!(polls > 60, "cancelled at {polls} polls at most");
+    }
+
+    /// Two rows of 2 mm through the cleared arm of `strip_along_the_wall`, half
+    /// a millimetre a step, that meet at `degrees`, queued and proven.
+    fn cornered_pass(degrees: f64) -> (EngagementFrontPlan, Stock, Vec<Point>) {
+        let (mut plan, stock) = strip_along_the_wall();
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let mut pts: Vec<Point> = (0..=4).map(|i| [12. + 0.5 * i as f64, 6.5]).collect();
+        pts.extend((1..=4).map(|i| [14. + 0.5 * i as f64 * cos, 6.5 + 0.5 * i as f64 * sin]));
+        plan.emit_cuts(&pts).unwrap();
+        let proven = plan.prove(&stock, 0, 0, false, &crate::stock::NEVER);
+        assert_eq!(proven, Ok(None));
+        (plan, stock, pts)
+    }
+
+    #[test]
+    fn a_corner_between_two_cuts_is_rounded_within_the_fit() {
+        for degrees in [8., 15., 45., -30.] {
+            let (mut plan, stock, pts) = cornered_pass(degrees);
+            let tolerance = smooth::CORNER_SHARE * FIT_FRACTION * plan.layer.as_ref().unwrap().g.c;
+            assert_eq!(plan.pending.len(), 2);
+            let corner = junction_angles(&queued_strokes(&plan))[0].to_degrees();
+            assert!((corner - f64::abs(degrees)).abs() < 1e-6, "{corner}");
+            plan.smooth_corners(&stock, 0, &pts, &crate::stock::NEVER)
+                .unwrap();
+            let strokes = queued_strokes(&plan);
+            assert_eq!(plan.report.rounded_corners, 1);
+            // A line, an arc and a line; the ends are the pass's own.
+            assert_eq!(strokes.len(), 3, "{strokes:?}");
+            assert!(junction_angles(&strokes).iter().all(|a| *a < 1e-9));
+            assert_eq!((strokes[0].a, strokes[2].b), (pts[0], pts[8]));
+            for p in &pts {
+                let off = strokes.iter().map(|s| smooth::distance(*p, *s));
+                let off = off.fold(f64::INFINITY, f64::min);
+                assert!(off <= tolerance * (1. + 1e-6), "{off} at {p:?}");
+            }
+            // As large as that allows: the corner itself is off by it.
+            let off = smooth::distance(pts[4], strokes[1]);
+            assert!(off > 0.99 * tolerance, "{off} of {tolerance}");
+            let r = &plan.report;
+            assert_eq!(
+                (r.arcs, r.certified_strokes, r.engagement_proved_strokes),
+                (1, 3, 3)
+            );
+        }
+    }
+
+    #[test]
+    fn a_corner_no_arc_is_proven_round_stays_as_it_was() {
+        fn arc(motion: &Motion) -> bool {
+            matches!(motion.curve, Curve::Arc { .. })
+        }
+        let (mut plan, stock, pts) = cornered_pass(15.);
+        let (queue, report) = (
+            plan.pending.clone(),
+            serde_json::to_value(&plan.report).unwrap(),
+        );
+        force_where(arc, UnresolvedReason::Resolution);
+        let done = plan.smooth_corners(&stock, 0, &pts, &crate::stock::NEVER);
+        force(None);
+        done.unwrap();
+        assert_eq!(plan.pending, queue);
+        assert_eq!(serde_json::to_value(&plan.report).unwrap(), report);
+        // Nor is anything changed by a search that is stopped.
+        let stopped = plan.smooth_corners(&stock, 0, &pts, &|| true);
+        assert!(stopped.is_err());
+        assert_eq!(plan.pending, queue);
+    }
+
+    #[test]
+    fn a_pass_ends_where_its_contact_does() {
+        // Down along x = 5.5 the cutter (radius 2) takes the strip up to
+        // x = 3.5 to 4. What the row at y = 9 left there ends at
+        // y = 9 + sqrt(4 - 1.5^2) = 10.323 at x = 3.5, and the leading half of
+        // the rim is past it when the centre is: the last 2 mm of a cut to
+        // y = 8 run through air. It is found to a sixty-fourth of the stroke.
+        let (mut plan, stock) = strip_along_the_wall();
+        let cut = Stroke::line([5.5, 15.], [5.5, 8.]);
+        plan.certify(cut).unwrap();
+        plan.queue(cut.curve(plan.z), MoveKind::Cut, None);
+        let more = Stroke::line([5.5, 8.], [5.5, 7.]);
+        plan.certify(more).unwrap();
+        plan.queue(more.curve(plan.z), MoveKind::Cut, None);
+        plan.report.engagement_proved_strokes = 2;
+        let pts = [cut.a, cut.b, more.b];
+        plan.smooth_pass(&stock, 0, &pts, &crate::stock::NEVER)
+            .unwrap();
+        // The stroke that meets nothing is gone, and the end of the other.
+        let strokes = queued_strokes(&plan);
+        assert_eq!(strokes.len(), 1, "{strokes:?}");
+        assert_eq!(strokes[0].a, cut.a);
+        let end = strokes[0].b[1];
+        let last = 9. + (4f64 - 2.25).sqrt();
+        assert!((last - 0.2..=last + 0.01).contains(&end), "{end}");
+        let r = &plan.report;
+        assert_eq!((r.certified_strokes, r.engagement_proved_strokes), (1, 1));
+    }
+
+    #[test]
+    fn a_path_acceleration_bounds_the_turn_towards_the_material() {
+        // A 4 mm square island in a cleared floor: the front turns towards the
+        // material at every corner of it. At 600 mm/min (10 mm/s) and 25 mm/s2
+        // the tightest turn is 4 mm, so no 0.3 mm step after the first cuts
+        // may turn in by more than 2 asin(0.3 / 8); without the limit one does.
+        let island = |acceleration: Option<f64>| -> Vec<f64> {
+            let (plan, stock) = bounded_grid_plan(
+                30.,
+                Some(serde_json::json!([
+                    [2., 2., 0.],
+                    [28., 2., 0.],
+                    [28., 28., 0.],
+                    [2., 28., 0.]
+                ])),
+            );
+            let mut plan = plan.with_path_acceleration(acceleration);
+            assert_eq!(plan.op.feed_mm_min, 600.);
+            plan.build_layer(&stock, &crate::stock::NEVER).unwrap();
+            let z = plan.z;
+            let layer = plan.layer.as_mut().unwrap();
+            let g = layer.g;
+            for k in 0..g.nx * g.ny {
+                let p = g.center(k);
+                if (p[0] - 15.).abs().max((p[1] - 15.).abs()) > 2. {
+                    layer.cleared.set(k, z);
+                }
+            }
+            layer.sync_bits();
+            // Under the island, travelling -X with it on the right (climb).
+            let start = [16., 13. - plan.r - 0.85 * g.c];
+            let (pts, cut, _) = plan
+                .follow(
+                    start,
+                    PI,
+                    PassEntry::Front,
+                    (1., PROOF_CHUNK),
+                    &crate::stock::NEVER,
+                )
+                .unwrap();
+            assert!(cut && pts.len() > 8, "{pts:?}");
+            let steps: Vec<Point> = pts
+                .windows(2)
+                .map(|w| [w[1][0] - w[0][0], w[1][1] - w[0][1]])
+                .collect();
+            // Turns to the right, after the first three steps.
+            steps[2..]
+                .windows(2)
+                .map(|w| {
+                    (w[0][1] * w[1][0] - w[0][0] * w[1][1])
+                        .atan2(w[0][0] * w[1][0] + w[0][1] * w[1][1])
+                })
+                .collect()
+        };
+        let most = |turns: &[f64]| turns.iter().copied().fold(f64::MIN, f64::max);
+        let limit = 2. * (0.3f64 / 8.).asin();
+        assert!(most(&island(Some(25.))) <= limit + 1e-9);
+        assert!(most(&island(None)) > limit);
+    }
+
+    #[test]
+    fn a_feed_is_held_only_round_a_turn_the_machine_can_take() {
+        let (plan, _) = bounded_grid_plan(26., None);
+        let arc = |radius: f64| Curve::Arc {
+            start: [10. + radius, 10., 8.],
+            end: [10., 10. + radius, 8.],
+            center: [10., 10., 8.],
+            plane: crate::motion::Plane::Xy,
+            sweep_rad: PI / 2.,
+        };
+        assert_eq!(plan.held_feed(&arc(0.1), 3000.), 3000.);
+        // 50 mm/s at 500 mm/s2: 5 mm. At 0.2 mm, sqrt(500 * 0.2) = 10 mm/s.
+        let plan = plan.with_path_acceleration(Some(500.));
+        assert_eq!(plan.turning_radius(3000.), Some(5.));
+        assert_eq!(plan.held_feed(&arc(5.), 3000.), 3000.);
+        assert_eq!(plan.held_feed(&arc(6.), 3000.), 3000.);
+        let slow = plan.held_feed(&arc(0.2), 3000.);
+        assert!((599. ..=600.).contains(&slow), "{slow}");
+        assert_eq!(plan.held_feed(&arc(0.2), 150.), 150.);
+        let line = Curve::Line {
+            start: [0.; 3],
+            end: [1., 0., 0.],
+        };
+        assert_eq!(plan.held_feed(&line, 3000.), 3000.);
+    }
+
+    #[test]
+    fn a_link_on_an_arc_is_thinned_no_more_than_its_nearest_material_allows() {
+        // The bound on an arc against poses sampled along it: at every pose
+        // that reaches a stock cell that may hold material, the cell's nearest
+        // point to the tangent there. The feed must keep the chip of a side
+        // cut that deep within the cutting feed's at the clearing's width.
+        let (plan, stock) = strip_in_cells(0.4);
+        let plan = plan.with_link_feed(Some(3000.), true);
+        let (r, z) = (plan.r, plan.z);
+        let chip = |ae: f64| {
+            let x = (ae / (2. * r)).clamp(0., 0.5);
+            2. * (x - x * x).sqrt()
+        };
+        let mut thinned = 0;
+        for i in 0..60 {
+            // Arcs of 3 mm beside the strip, bulging towards it and away.
+            let side = if i % 2 == 0 { 1. } else { -1. };
+            let radius = [1., 2.5, 6.][i % 3];
+            let x = 6.2 + 0.025 * i as f64;
+            let (centre, sweep) = ([x + side * radius, 15.], 3. / radius);
+            let at = |a: f64| -> Point {
+                [
+                    centre[0] - side * radius * a.cos(),
+                    centre[1] + radius * a.sin(),
+                ]
+            };
+            let s = Stroke {
+                a: at(-sweep / 2.),
+                b: at(sweep / 2.),
+                arc: Some((centre, -side * sweep)),
+            };
+            s.curve(z).prepare(1e-6).unwrap();
+            let Some(feed) = plan.thinned_feed(&stock, s, 1e-3, 3000.) else {
+                continue;
+            };
+            thinned += usize::from(feed < 3000.);
+            let mut lateral = r;
+            for k in 0..=400 {
+                let p = stroke_part(s, 0., k as f64 / 400.);
+                let t = if k == 0 {
+                    s.tangent(false)
+                } else {
+                    p.tangent(true)
+                };
+                for (cell, q) in stock.cells().iter().enumerate() {
+                    if q.upper_mm <= z + 1e-3 {
+                        continue;
+                    }
+                    let c = stock.cell_center(cell).unwrap();
+                    let d = [c[0] - p.b[0], c[1] - p.b[1]];
+                    if d[0].hypot(d[1]) < r - 0.29 {
+                        lateral = lateral.min((t[0] * d[1] - t[1] * d[0]).abs());
+                    }
+                }
+            }
+            let taken = feed * chip(r - lateral);
+            let most = plan.op.feed_mm_min * chip(plan.width);
+            assert!(taken <= most + 1e-6, "{taken} over {most}: {s:?}");
+        }
+        assert!(thinned > 0, "no arc was thinned");
     }
 }

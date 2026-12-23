@@ -16,6 +16,30 @@ pub(super) fn none(n: &usize) -> bool {
 /// counted (`PocketReport::entry_proofs_unresolved`).
 pub(crate) const ENTRY_PROOF_WORK: u64 = 1_000_000;
 
+/// The ends of the chords that follow a stroke within `sagitta` mm, and how far
+/// from them it can lie: a line is its own chord.
+fn chords_of(s: Stroke, sagitta: f64) -> (Vec<Point>, f64) {
+    let Some((c, sweep)) = s.arc else {
+        return (vec![s.a, s.b], 0.);
+    };
+    let radius = norm(s.a, c);
+    let widest = 2. * metallic::acos((1. - sagitta / radius).clamp(-1., 1.));
+    let n = ((sweep.abs() / widest).ceil() as usize).clamp(1, 1 << 16);
+    let from = metallic::atan2(s.a[1] - c[1], s.a[0] - c[0]);
+    let mut ends = vec![s.a];
+    ends.extend((1..n).map(|i| {
+        let angle = from + sweep * i as f64 / n as f64;
+        [
+            c[0] + radius * metallic::cos(angle),
+            c[1] + radius * metallic::sin(angle),
+        ]
+    }));
+    ends.push(s.b);
+    // Half a turn or more in one chord is as far off as the circle reaches.
+    let half = (sweep.abs() / n as f64 / 2.).min(PI);
+    (ends, radius * (1. - metallic::cos(half)))
+}
+
 impl PocketPlan {
     fn unresolved_entry_proof(&self) {
         self.entry_proofs_unresolved
@@ -295,15 +319,19 @@ impl PocketPlan {
     pub(crate) fn share_entry_scene(&mut self, cache: &EntrySceneCache) {
         self.entry_scene = cache.clone();
     }
-    /// Whether the committed sweeps prove a horizontal stroke `a`-`b` with
-    /// the tool tip at `z` clear of stock for every tool section (each
-    /// section's radius plus a guard), up to a skin of 0.01 mm (or 64
-    /// tolerances) above `z`, the slack a vertical entry is allowed too.
-    /// Work exhaustion or any uncertainty proves nothing.
+    /// Whether the committed sweeps prove a horizontal stroke `s` (a line or
+    /// an XY arc) with the tool tip at `z` clear of stock for every tool
+    /// section (each section's radius plus a guard), up to a skin of 0.01 mm
+    /// (or 64 tolerances) above `z`, the slack a vertical entry is allowed
+    /// too. Work exhaustion or any uncertainty proves nothing.
+    ///
+    /// An arc is covered by its chords: every point of it lies within the
+    /// sagitta of one, so what a section sweeps along it lies in what the
+    /// section grown by the sagitta sweeps along the chords. There are as many
+    /// as keep the sagitta within half the skin.
     pub(crate) fn cleared_link(
         &self,
-        a: Point,
-        b: Point,
+        s: Stroke,
         z: f64,
         stock: &Stock,
         cancel: &impl CancelSignal,
@@ -331,34 +359,39 @@ impl PocketPlan {
         }
         let scene = &cache.insert((scene, cursor)).0;
         let skin = crate::entry::skin(self.operation.tolerance_mm);
+        let (a, b) = (s.a, s.b);
+        let reach = s.arc.map_or(0., |(c, _)| norm(a, c));
         let guard = 32. * self.operation.tolerance_mm
             + 4096.
                 * f64::EPSILON
-                * (1. + a[0].abs() + a[1].abs() + b[0].abs() + b[1].abs() + z.abs());
+                * (1. + a[0].abs() + a[1].abs() + b[0].abs() + b[1].abs() + 4. * reach + z.abs());
+        let (chords, sagitta) = chords_of(s, skin / 2.);
         let mut work = self.entry_proof_work;
         for &(radius, bottom) in &self.air_entry_parts {
             let height = z + skin + bottom - guard;
             if height > stock.spec().max_mm[2] {
                 continue;
             }
-            match scene.clear_line(
-                a,
-                b,
-                radius + guard,
-                height,
-                self.operation.tolerance_mm,
-                &mut work,
-                cancel,
-            ) {
-                Ok(true) => (),
-                Ok(false) => return Ok(false),
-                Err(_) if !cancel.is_cancelled() => {
-                    if work == 0 {
-                        self.unresolved_entry_proof();
+            for chord in chords.windows(2) {
+                match scene.clear_line(
+                    chord[0],
+                    chord[1],
+                    radius + guard + sagitta,
+                    height,
+                    self.operation.tolerance_mm,
+                    &mut work,
+                    cancel,
+                ) {
+                    Ok(true) => (),
+                    Ok(false) => return Ok(false),
+                    Err(_) if !cancel.is_cancelled() => {
+                        if work == 0 {
+                            self.unresolved_entry_proof();
+                        }
+                        return Ok(false);
                     }
-                    return Ok(false);
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
         }
         Ok(true)
@@ -511,6 +544,49 @@ impl PocketPlan {
 mod tests {
     use super::*;
     use crate::stock::SweepOptions;
+
+    /// #26: what a cutter sweeps along an arc lies in what one wider by the
+    /// sagitta sweeps along its chords: every point of the arc is within that
+    /// of a chord, and the sagitta within what was asked for.
+    #[test]
+    fn an_arc_lies_within_the_sagitta_of_its_chords() {
+        for (radius, sweep) in [
+            (0.004, 6.),
+            (0.2, 5.5),
+            (0.4, -PI / 2.),
+            (2., 3.),
+            (5., -0.4),
+            (900., 0.01),
+        ] {
+            let at = |a: f64| {
+                [
+                    3. + radius * metallic::cos(a),
+                    4. + radius * metallic::sin(a),
+                ]
+            };
+            let arc = Stroke {
+                a: at(0.7),
+                b: at(0.7 + sweep),
+                arc: Some(([3., 4.], sweep)),
+            };
+            let (chords, sagitta) = chords_of(arc, 0.005);
+            assert!(sagitta <= 0.005 + 1e-12, "{radius} {sweep}: {sagitta}");
+            assert_eq!((chords[0], chords[chords.len() - 1]), (arc.a, arc.b));
+            for i in 0..=2000 {
+                let p = at(0.7 + sweep * i as f64 / 2000.);
+                let off = chords
+                    .windows(2)
+                    .map(|c| point_segment(p, c[0], c[1]))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    off <= sagitta + 1e-9,
+                    "{radius} {sweep}: {off} over {sagitta}"
+                );
+            }
+        }
+        let line = Stroke::line([0., 0.], [5., 1.]);
+        assert_eq!(chords_of(line, 0.005), (vec![line.a, line.b], 0.));
+    }
 
     fn deep_cleared_path() -> (PocketPlan, Stock, Stock, Stroke) {
         let manifest: crate::stream::StreamManifest = serde_json::from_str(include_str!(

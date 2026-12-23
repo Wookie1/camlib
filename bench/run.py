@@ -12,8 +12,9 @@ Toolpath data (deterministic for the same inputs):
   benchmark machine's acceleration); posted G-code blocks; material removed;
   leftover material and over-cut against the workload's target.
   For stock-following adaptive clearing, the cutter's contact angle along the
-  path and the link length at depth (bench/engagement.py: measured from the
-  streamed moves, independently of the planner).
+  path, the link length at depth and the corners between feed moves
+  (bench/engagement.py: measured from the streamed moves, independently of the
+  planner).
 Engine performance (wall clock, median of --repeat runs):
   total run time (planning plus streamed simulation), time to the first move,
   each operation's time from its begin to its end in the stream, posting time,
