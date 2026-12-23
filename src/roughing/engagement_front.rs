@@ -2731,11 +2731,14 @@ fn reason_text(reason: Option<UnresolvedReason>) -> &'static str {
 /// committed sweeps are the same and the queue from `from` repeats what is
 /// recorded here stroke for stroke, to the bit, a stroke's proof is the
 /// recorded one and is not computed again (#192). The record ends at the
-/// first stroke that differs.
+/// first stroke that differs. `sweeps` holds what each stroke clears, for the
+/// strokes after it: a long pass is proven a stretch at a time, each time with
+/// all of the pass before it.
 #[derive(Default)]
 struct ProofMemo {
     from: usize,
     strokes: Vec<(Curve, MoveKind, Option<Proved>)>,
+    sweeps: Vec<Option<ClearedSweep>>,
 }
 
 pub(crate) struct EngagementFrontPlan {
@@ -5926,6 +5929,7 @@ impl EngagementFrontPlan {
         self.report = report;
         // The strokes tried are not queued, so nor are their proofs kept.
         self.proof_memo.strokes.truncate(last - from);
+        self.proof_memo.sweeps.truncate(last - from);
         across.map(|_| None)
     }
 
@@ -5991,7 +5995,7 @@ impl EngagementFrontPlan {
         if rebuild || !sweeps.is_empty() || self.proof_memo.from != from {
             self.proof_memo = ProofMemo {
                 from,
-                strokes: vec![],
+                ..Default::default()
             };
         }
         // Whether the queue has repeated the record so far.
@@ -6029,6 +6033,8 @@ impl EngagementFrontPlan {
                     if !confined {
                         self.proof_memo.strokes.truncate(slot);
                         self.proof_memo.strokes.push((curve.clone(), kind, None));
+                        self.proof_memo.sweeps.truncate(slot);
+                        self.proof_memo.sweeps.resize(slot + 1, None);
                     }
                     None
                 }
@@ -6043,6 +6049,14 @@ impl EngagementFrontPlan {
                         }
                 );
             if !flat || kind.is_rapid() {
+                continue;
+            }
+            // A premise only, and what it clears is known.
+            if recorded
+                && index < unproven_from
+                && let Some(Some(sweep)) = self.proof_memo.sweeps.get(slot)
+            {
+                scene.append(sweep.clone())?;
                 continue;
             }
             let motion = Motion {
@@ -6221,7 +6235,11 @@ impl EngagementFrontPlan {
                     upper = upper.max(proof.upper_angle_deg);
                 }
             }
-            scene.append(ClearedSweep::from_motion(&motion, self.r, tolerance)?)?;
+            let sweep = ClearedSweep::from_motion(&motion, self.r, tolerance)?;
+            if !confined && let Some(held) = self.proof_memo.sweeps.get_mut(slot) {
+                *held = Some(sweep.clone());
+            }
+            scene.append(sweep)?;
         }
         // Halves that ended up the same kind of move are one block again.
         for index in (from + 1..self.pending.len()).rev() {
@@ -6241,6 +6259,7 @@ impl EngagementFrontPlan {
             // Confined strokes were changed in the queue; nothing recorded
             // for this pass is used again.
             self.proof_memo.strokes.clear();
+            self.proof_memo.sweeps.clear();
         }
         // Planned strokes are premises only until the stock commits them.
         scene.restore(mark);
