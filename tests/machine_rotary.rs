@@ -14,6 +14,10 @@ use camlib::{
 use serde_json::json;
 use std::f64::consts::{FRAC_PI_2, PI};
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn cube(lo: Vec3, hi: Vec3) -> Solid {
     Solid::Box {
         min_mm: lo,
@@ -145,7 +149,7 @@ fn at(linear_mm: Vec3, rotary_rad: [f64; 2]) -> Joints {
     }
 }
 fn turn(m: &Model, from: Joints, to: Joints, stock: Option<&DexelStock>) -> JointMoveReport {
-    m.check_joint_move(&from, &to, 25., &tool(), stock, false, &|| false)
+    m.check_joint_move(&from, &to, 25., &tool(), stock, false, &NEVER)
         .unwrap()
 }
 fn clear(r: &JointMoveReport) -> bool {
@@ -367,7 +371,7 @@ fn axes_that_do_not_arrive_together_meet_what_a_coordinated_turn_passes() {
     );
     let (from, to) = (at([0.; 3], [0.; 2]), at([0.; 3], [FRAC_PI_2; 2]));
     let run = |independent| {
-        m.check_joint_move(&from, &to, 25., &tool(), None, independent, &|| false)
+        m.check_joint_move(&from, &to, 25., &tool(), None, independent, &NEVER)
             .unwrap()
     };
     let together = run(false);
@@ -383,7 +387,7 @@ fn axes_that_do_not_arrive_together_meet_what_a_coordinated_turn_passes() {
     // One joint alone passes every angle whatever the control does.
     let only = |independent| {
         let to = at([0.; 3], [FRAC_PI_2, 0.]);
-        m.check_joint_move(&from, &to, 25., &tool(), None, independent, &|| false)
+        m.check_joint_move(&from, &to, 25., &tool(), None, independent, &NEVER)
             .unwrap()
     };
     assert_eq!(only(true), only(false));
@@ -619,7 +623,7 @@ impl Trial {
     }
     fn run(&self, from: &Joints, to: &Joints, independent: bool) -> JointMoveReport {
         self.model
-            .check_joint_move(from, to, 25., &tool(), None, independent, &|| false)
+            .check_joint_move(from, to, 25., &tool(), None, independent, &NEVER)
             .unwrap()
     }
     /// A reported contact is one, at the pose reported.
@@ -806,9 +810,9 @@ fn a_model_without_rotary_joints_is_written_as_it_was() {
     );
     let read: Model = serde_json::from_value(written.clone()).unwrap();
     assert_eq!(serde_json::to_value(&read).unwrap(), written);
-    rotary.prepare(&|| false).map(|_| ()).unwrap();
+    rotary.prepare(&NEVER).map(|_| ()).unwrap();
 
-    let refusal = |m: &Model| m.prepare(&|| false).map(|_| ()).unwrap_err();
+    let refusal = |m: &Model| m.prepare(&NEVER).map(|_| ()).unwrap_err();
     // A joint that is not there, a start outside its travel, a tilted work
     // frame with nothing declared to tilt it.
     let mut wrong = rotary.clone();
@@ -858,7 +862,7 @@ fn session(m: &Model, frame: &WorkFrame, start: Vec3) -> Result<Session, String>
         "frame": frame, "work_to_machine": m.work_to_machine, "work_offset": 1,
         "kinematics": m.kinematics, "feed_tolerance_mm_min": 0.1,
         "tools": [{"tool": "t1", "length_register": 1}]}});
-    Session::new(m.clone(), manifest, &definition, &|| false)
+    Session::new(m.clone(), manifest, &definition, &NEVER)
 }
 fn line(start: Vec3, end: Vec3, kind: MoveKind, feed: Option<f64>, axis: AxisLaw) -> Event {
     Event::Motion {
@@ -882,7 +886,7 @@ fn found(m: &Model, frame: &WorkFrame, move_: Event) -> Vec<Finding> {
         _ => unreachable!(),
     };
     let mut s = session(m, frame, start).unwrap();
-    let _ = s.event(move_, 1, &|| false);
+    let _ = s.event(move_, 1, &NEVER);
     let mut r = s.incomplete("read before the end".into());
     r.findings.retain(|f| f.kind != "machine_check_incomplete");
     r.findings
@@ -905,8 +909,8 @@ fn a_program_in_a_tilted_setup_is_checked_where_the_machine_holds_it() {
             let mut s = session(m, &frame, [0., 0., 35.]).unwrap();
             let end = [x, 0., 35.];
             let rapid = line([0., 0., 35.], end, MoveKind::Rapid, None, AxisLaw::Fixed);
-            s.event(rapid, 1, &|| false).unwrap();
-            s.finish(1, &|| false).unwrap().clone()
+            s.event(rapid, 1, &NEVER).unwrap();
+            s.finish(1, &NEVER).unwrap().clone()
         };
         let hit = run(&m, 10.);
         assert_eq!(hit.status, Status::Violation, "{hit:?}");
@@ -932,7 +936,7 @@ fn a_program_in_a_tilted_setup_is_checked_where_the_machine_holds_it() {
     let start = [0., 35., 0.];
     let mut s = session(&flat, &frame, start).unwrap();
     let cut = line(start, [5., 35., 0.], MoveKind::Cut, Some(100.), AxisLaw::Fixed);
-    let refused = s.event(cut, 1, &|| false).unwrap_err();
+    let refused = s.event(cut, 1, &NEVER).unwrap_err();
     assert!(refused.contains("90.0000° away"), "{refused}");
     // The post and the model have to mean the same machine.
     let mut other = flat.clone();
@@ -947,7 +951,7 @@ fn a_program_in_a_tilted_setup_is_checked_where_the_machine_holds_it() {
         "tools": [assembly()], "initial_position_mm": start,
         "sweep": camlib::stock::SweepOptions::default()}))
     .unwrap();
-    let error = Session::new(flat, manifest, &definition, &|| false)
+    let error = Session::new(flat, manifest, &definition, &NEVER)
         .map(|_| ())
         .unwrap_err();
     assert!(error.contains("rotary joint A"), "{error}");
@@ -1000,7 +1004,7 @@ fn a_posted_index_move_is_checked_over_its_whole_turn() {
         to_rad: [FRAC_PI_2, 0.],
     };
     let jump = line(start, end, MoveKind::Rapid, None, law);
-    let error = s.event(jump, 1, &|| false).unwrap_err();
+    let error = s.event(jump, 1, &NEVER).unwrap_err();
     assert!(error.contains("stands at A 0.000°"), "{error}");
 }
 
@@ -1093,8 +1097,8 @@ fn at_rotary_zero_a_rotary_machine_answers_as_the_plain_one() {
                 feed_mm_min: (kind == cut).then_some(100.),
                 axis: AxisLaw::Fixed,
             };
-            s.event(Event::Motion { motion }, 1, &|| false).unwrap();
-            let r = s.finish(1, &|| false).unwrap().clone();
+            s.event(Event::Motion { motion }, 1, &NEVER).unwrap();
+            let r = s.finish(1, &NEVER).unwrap().clone();
             assert_eq!(r.status, expected, "{curve:?} {mode:?} {r:?}");
             let mut met: Vec<_> = r.findings.iter().map(|f| f.bodies.clone()).collect();
             met.sort();
@@ -1128,7 +1132,7 @@ fn a_program_states_its_own_frame() {
         let definition = json!({"program_frame": own, "machine": {
             "frame": WorkFrame::identity(), "work_to_machine": m.work_to_machine, "work_offset": 1,
             "kinematics": m.kinematics, "tools": [{"tool": "t1", "length_register": 1}]}});
-        Session::new(m.clone(), manifest, &definition, &|| false)
+        Session::new(m.clone(), manifest, &definition, &NEVER)
     };
     let mut s = begin(json!(frame)).unwrap();
     let rapid = line(
@@ -1138,8 +1142,8 @@ fn a_program_states_its_own_frame() {
         None,
         AxisLaw::Fixed,
     );
-    s.event(rapid, 1, &|| false).unwrap();
-    let r = s.finish(1, &|| false).unwrap();
+    s.event(rapid, 1, &NEVER).unwrap();
+    let r = s.finish(1, &NEVER).unwrap();
     assert_eq!(r.status, Status::Violation, "{r:?}");
     assert_eq!(r.findings[0].bodies, ["clamp", "head"]);
     // Without it the start would be somewhere else on the machine.
@@ -1196,7 +1200,7 @@ fn a_fed_turn_with_the_tip_still_is_held_to_its_time() {
         let (block, check) = posted(1, "G1 A90 F40", Some(motion), vec![], seconds, None);
         let mut s = session(&m, &WorkFrame::identity(), [0.; 3]).unwrap();
         // The height-field stock of this run need not take the move.
-        let _ = s.chunk(&[block], &[check], &|| false);
+        let _ = s.chunk(&[block], &[check], &NEVER);
         let mut r = s.incomplete("read before the end".into());
         r.findings.retain(|f| f.kind != "machine_check_incomplete");
         r.findings
@@ -1214,7 +1218,7 @@ fn a_fed_turn_with_the_tip_still_is_held_to_its_time() {
     // A time that is none.
     let (block, check) = posted(1, "G1 A90", None, vec![], Some(0.), None);
     let mut s = session(&m, &WorkFrame::identity(), [0.; 3]).unwrap();
-    assert!(s.chunk(&[block], &[check], &|| false).unwrap_err().contains("positive"));
+    assert!(s.chunk(&[block], &[check], &NEVER).unwrap_err().contains("positive"));
 }
 
 #[test]
@@ -1246,8 +1250,8 @@ fn the_first_turn_is_checked_before_there_is_a_tool() {
     // Turned where it stands, the clamp meets the head.
     let mut s = session(&m, &frame, start).unwrap();
     let (block, check) = turn(1);
-    s.chunk(&[block], &[check], &|| false).unwrap();
-    let r = s.finish(0, &|| false).unwrap();
+    s.chunk(&[block], &[check], &NEVER).unwrap();
+    let r = s.finish(0, &NEVER).unwrap();
     assert_eq!(r.status, Status::Violation, "{r:?}");
     assert_eq!(r.findings[0].bodies, ["clamp", "head"]);
 
@@ -1277,8 +1281,8 @@ fn the_first_turn_is_checked_before_there_is_a_tool() {
     .into_iter()
     .unzip();
     let mut s = session(&m, &frame, start).unwrap();
-    s.chunk(&lines, &checked, &|| false).unwrap();
-    let r = s.finish(1, &|| false).unwrap();
+    s.chunk(&lines, &checked, &NEVER).unwrap();
+    let r = s.finish(1, &NEVER).unwrap();
     assert_eq!(r.status, Status::Clear, "{r:?}");
     assert_eq!((r.complete, r.tool_changes), (true, 1));
 
@@ -1292,8 +1296,8 @@ fn the_first_turn_is_checked_before_there_is_a_tool() {
     ]
     .into_iter()
     .unzip();
-    s.chunk(&lines, &checked, &|| false).unwrap();
-    let r = s.finish(0, &|| false).unwrap();
+    s.chunk(&lines, &checked, &NEVER).unwrap();
+    let r = s.finish(0, &NEVER).unwrap();
     let beyond: Vec<_> = r.findings.iter().map(|f| f.bodies[0].as_str()).collect();
     assert_eq!(beyond, ["axis_a", "axis_z"], "{r:?}");
     assert!(r.findings.iter().all(|f| f.kind == "machine_travel"));

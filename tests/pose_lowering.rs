@@ -18,6 +18,10 @@ use camlib::pose_lowering::{
 use camlib::post_intent::{IntentChecker, Settings as Intent};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 const TOOL: f64 = 87.5;
 
 type M4 = [[f64; 4]; 4];
@@ -246,7 +250,7 @@ fn run(
         start,
         &free(),
         options,
-        &|| false,
+        &NEVER,
     )
 }
 /// A great-circle move of 0.35 rad either side of its nearest place to the
@@ -448,7 +452,7 @@ fn a_path_of_several_moves_in_a_tilted_setup() {
                 start,
                 &free(),
                 &o,
-                &|| false,
+                &NEVER,
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             compare(&k, &frame, &plan, &blocks, start, &o);
@@ -775,7 +779,7 @@ fn a_table_turning_a_quarter_under_the_tip() {
             [0.; 2],
             limits,
             &options(law_of),
-            &|| false,
+            &NEVER,
         )
         .unwrap()
     };
@@ -822,7 +826,7 @@ fn the_linear_joints_acceleration_holds_a_turning_block() {
             [0.; 2],
             &limits,
             &options(law_of),
-            &|| false,
+            &NEVER,
         )
         .unwrap();
         blocks.iter().map(|b| b.seconds).sum::<f64>()
@@ -896,11 +900,11 @@ fn feeds_are_lowered_only_past_a_limit_and_to_it() {
     };
     let line = [motion(1, [0.; 3], [10., 0., 0.], AxisLaw::Fixed)];
     let k = trunnion().prepare().unwrap();
-    let blocks = lower(&line, &turned, &k, TOOL, [0.; 2], &limits, &o, &|| false).unwrap();
+    let blocks = lower(&line, &turned, &k, TOOL, [0.; 2], &limits, &o, &NEVER).unwrap();
     assert!((blocks[0].motion.feed_mm_min.unwrap() - 150.).abs() < 1e-9);
     // The table turned back a quarter, the same line is along machine X. A positive C turns the table about -Z.
     let blocks =
-        lower(&line, &turned, &k, TOOL, [0., FRAC_PI_2], &limits, &o, &|| false).unwrap();
+        lower(&line, &turned, &k, TOOL, [0., FRAC_PI_2], &limits, &o, &NEVER).unwrap();
     assert_eq!(blocks[0].motion, line[0]);
     assert!((blocks[0].joints[1].linear_mm[0] - 10.).abs() < 1e-9, "{blocks:?}");
 }
@@ -1039,7 +1043,7 @@ fn arcs_stay_arcs_only_where_the_words_have_a_plane_for_them() {
         };
         let o = options(law);
         let blocks =
-            lower(&plan, &frame, &prepared, TOOL, rotary, &free(), &o, &|| false).unwrap();
+            lower(&plan, &frame, &prepared, TOOL, rotary, &free(), &o, &NEVER).unwrap();
         if kept {
             assert_eq!(
                 blocks.iter().map(|b| b.motion.clone()).collect::<Vec<_>>(),
@@ -1184,7 +1188,7 @@ fn lowering_through_json_gives_the_same_blocks() {
         "motions": plan, "frame": WorkFrame::identity(), "machine": k, "gauge_length_mm": TOOL,
         "start": [0., 0.], "limits": {"max_feed_mm_min": 10000.}, "options": o,
     });
-    let text = lower_json(&request.to_string(), &|| false).unwrap();
+    let text = lower_json(&request.to_string(), &NEVER).unwrap();
     let direct = run(&k, &plan, [0.; 2], &o).unwrap();
     assert_eq!(text, serde_json::to_string(&direct).unwrap());
     assert!(text.contains("\"law\":\"tip_line\"") && text.contains("\"reposition\":false"));
@@ -1255,7 +1259,7 @@ fn cycle_times_count_the_rotary_joints() {
     };
     let time = |k: &Kinematics, mode, motions: &[Motion]| {
         let p = program(WorkFrame::identity(), motions[0].curve.start(), motions);
-        schedule(&p, settings(k, mode), &|| false).unwrap()
+        schedule(&p, settings(k, mode), &NEVER).unwrap()
     };
     let mut k = trunnion();
     k.joints[0].max_rate_rad_s = 0.5;
@@ -1288,10 +1292,10 @@ fn cycle_times_count_the_rotary_joints() {
     };
     let out = [0., 0., 100.];
     let p = program(WorkFrame::identity(), out, &[tilt(1, out, [10., 0., 100.], 0., 0.1)]);
-    let r = schedule(&p, bent.clone(), &|| false).unwrap();
+    let r = schedule(&p, bent.clone(), &NEVER).unwrap();
     assert!((r.segments[0].scheduled_feed_mm_min.unwrap() - 300.).abs() < 0.1, "{r:?}");
     let p = program(WorkFrame::identity(), out, &[tilt(1, out, out, 0., 0.1)]);
-    let r = schedule(&p, bent, &|| false).unwrap();
+    let r = schedule(&p, bent, &NEVER).unwrap();
     assert!((r.motion_seconds - 2.).abs() < 0.001, "{r:?}");
     // One line in two blocks. Turning alike they run as one; when only the second turns, the joint must reach its
     // rate between their middles: at v its rate is v x 0.1/10, over (10 + 10)/2 / v seconds at 0.0025 rad/s^2, so
@@ -1330,7 +1334,7 @@ fn posted(mut c: IntentChecker, p: &Program, read: &Program) -> Result<(), Strin
         &p.events,
         &read.events.iter().map(|e| vec![e.clone()]).collect::<Vec<_>>(),
         &vec![vec!["BLOCK".into()]; p.events.len()],
-        &|| false,
+        &NEVER,
     )
     .map(|_| ())
 }

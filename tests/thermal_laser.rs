@@ -15,6 +15,10 @@ use camlib::{
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 const KERF: f64 = 1.;
 /// The kerf path's distance from a drawn edge: half the kerf, and half of
 /// `boundary_tolerance_mm` (0.01).
@@ -632,7 +636,7 @@ fn a_sweep_never_slows_down_between_its_first_and_last_edge() {
         adjust_feeds: true,
         rotary: None,
     };
-    let report = schedule(&program(events[..=off].to_vec()), settings, &|| false).unwrap();
+    let report = schedule(&program(events[..=off].to_vec()), settings, &NEVER).unwrap();
     let sweep: Vec<_> = report.segments.iter().filter(|s| s.event_index > armed).collect();
     // Run-up, 4 edges and 3 webs, run-out.
     assert_eq!(sweep.len(), 9);

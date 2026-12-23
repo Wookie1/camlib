@@ -19,6 +19,10 @@ use camlib::{
     tool::{Cutter, CutterShape, HolderSection, ToolAssembly},
 };
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn dot(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -180,13 +184,13 @@ struct Run {
 const START: Vec3 = [0., 0., 70.];
 fn drain(mut plan: MultiaxisPlan, stock: &Stock) -> Run {
     let mut motions: Vec<Motion> = vec![];
-    while let Some(m) = plan.next_motion_with_stock(stock, &|| false).unwrap() {
+    while let Some(m) = plan.next_motion_with_stock(stock, &NEVER).unwrap() {
         m.validate_pose_feed(None).unwrap();
         assert_eq!(m.id, motions.len() as u64 + 1);
         assert_eq!(m.curve.start(), motions.last().map_or(START, |p| p.curve.end()));
         motions.push(m);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     Run {
         motions,
         contacts: plan.contacts().to_vec(),
@@ -195,12 +199,12 @@ fn drain(mut plan: MultiaxisPlan, stock: &Stock) -> Run {
 }
 fn run(op: MultiaxisFinishOperation, tool: &ToolAssembly, stock: &Stock) -> Run {
     drain(
-        MultiaxisPlan::prepare_with_stock(op, tool, stock, START, 1, &|| false).unwrap(),
+        MultiaxisPlan::prepare_with_stock(op, tool, stock, START, 1, &NEVER).unwrap(),
         stock,
     )
 }
 fn refusal(op: MultiaxisFinishOperation, tool: &ToolAssembly, stock: &Stock) -> String {
-    MultiaxisPlan::prepare_with_stock(op, tool, stock, START, 1, &|| false)
+    MultiaxisPlan::prepare_with_stock(op, tool, stock, START, 1, &NEVER)
         .err()
         .expect("the plan should be refused")
 }
@@ -927,7 +931,7 @@ fn rest_finishing_cuts_only_where_the_stock_still_stands() {
     }
     assert!(run.report["finished_already_mm"].as_f64().unwrap() > 20.);
     // Without stock there is nothing to read.
-    let e = MultiaxisPlan::prepare(op, &ball(), whole.spec(), START, 1, &|| false)
+    let e = MultiaxisPlan::prepare(op, &ball(), whole.spec(), START, 1, &NEVER)
         .err()
         .unwrap();
     assert!(e.contains("rest finishing reads the stock"), "{e}");
@@ -977,7 +981,7 @@ fn an_edge_is_followed_with_the_ball_leaning_over_it() {
     let stock = block([0., -5., -5.], [20., 1., 1.]);
     let plan = op
         .clone()
-        .plan(&ball(), stock.spec(), Some(&stock), START, 1, &|| false)
+        .plan(&ball(), stock.spec(), Some(&stock), START, 1, &NEVER)
         .unwrap();
     let run = drain(plan, &stock);
     assert_eq!(run.report["strategy"], "multiaxis_contour");
@@ -993,7 +997,7 @@ fn an_edge_is_followed_with_the_ball_leaning_over_it() {
     let mut off = op;
     off.curves[0].points_mm[1] = [20., 0., 0.4];
     let e = off
-        .plan(&ball(), stock.spec(), Some(&stock), START, 1, &|| false)
+        .plan(&ball(), stock.spec(), Some(&stock), START, 1, &NEVER)
         .err()
         .unwrap();
     assert!(e.contains("0.4000 mm off the surface"), "{e}");

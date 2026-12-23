@@ -22,6 +22,10 @@ use std::{
     f64::consts::{PI, TAU},
 };
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 /// The wrap radius, and the axis along setup +X through the origin with
 /// angles from +Z.
 const R: f64 = 20.;
@@ -502,7 +506,7 @@ fn lowered(moves: &[Motion], tip_tolerance_mm: f64) -> Vec<LoweredBlock> {
             pole_limit_rad: 0.,
             reposition_rate_share: 1.,
         },
-        &|| false,
+        &NEVER,
     )
     .unwrap()
 }
@@ -859,7 +863,7 @@ fn a_keyway_target_is_the_solid_worked_by_hand() {
         { "kind": "line", "end_mm": [18., 0.] },
     ]}]);
     let op = wrap(trace(paths, -3.), parallel());
-    let mesh = target(&op, &tool(CutterShape::Flat, 6.), [0., 10.], 0.02, &|| false).unwrap();
+    let mesh = target(&op, &tool(CutterShape::Flat, 6.), [0., 10.], 0.02, &NEVER).unwrap();
     let e = mesh.surface_error_mm;
     assert!(e < 0.05, "{e}");
     let volume = closed_volume(&mesh);
@@ -899,7 +903,7 @@ fn a_groove_round_the_bar_and_a_pocket_have_their_targets() {
         { "kind": "line", "end_mm": [5., 1. + TAU * R + 6.] },
     ]}]);
     let op = wrap(trace(paths, -3.), parallel());
-    let mesh = target(&op, &cutter, [0., 10.], 0.02, &|| false).unwrap();
+    let mesh = target(&op, &cutter, [0., 10.], 0.02, &NEVER).unwrap();
     let volume = closed_volume(&mesh);
     let bar = PI * 400. * 10.;
     assert!((bar - 2092.3 - volume).abs() < 30., "{volume}");
@@ -923,7 +927,7 @@ fn a_groove_round_the_bar_and_a_pocket_have_their_targets() {
     // 0.0241 rad, 0.416 mm round).
     let region = polygon(&[&[[2., -5.], [16., -5.], [16., 5.], [2., 5.]]]);
     let op = wrap(pocket(region, -3.), parallel());
-    let mesh = target(&op, &cutter, [0., 18.], 0.02, &|| false).unwrap();
+    let mesh = target(&op, &cutter, [0., 18.], 0.02, &NEVER).unwrap();
     closed_volume(&mesh);
     let widest = mesh
         .triangles
@@ -998,7 +1002,7 @@ fn the_stock_a_wrapped_pocket_leaves_is_its_target() {
     let prepared = cutter.prepare().unwrap();
     let region = polygon(&[&[[3., -5.], [15., -5.], [15., 5.], [3., 5.]]]);
     let op = wrap(pocket(region, -3.), parallel());
-    let mesh = target(&op, &cutter, [0., 18.], 0.02, &|| false).unwrap();
+    let mesh = target(&op, &cutter, [0., 18.], 0.02, &NEVER).unwrap();
     let whole = {
         // The bar uncut, for a comparison that must fail.
         let paths = json!([{ "start_mm": [-30., 0.], "segments": [
@@ -1009,7 +1013,7 @@ fn the_stock_a_wrapped_pocket_leaves_is_its_target() {
             &cutter,
             [0., 18.],
             0.02,
-            &|| false,
+            &NEVER,
         )
         .unwrap_err();
         assert!(e.contains("off the bar"), "{e}");
@@ -1026,13 +1030,13 @@ fn the_stock_a_wrapped_pocket_leaves_is_its_target() {
                 &pose,
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &NEVER,
             )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
     }
     let compare = |s: &DexelStock| {
-        s.compare_solid(&mesh.triangles, mesh.surface_error_mm, 1., &|| false)
+        s.compare_solid(&mesh.triangles, mesh.surface_error_mm, 1., &NEVER)
             .unwrap()
     };
     let after = compare(&stock);
@@ -1141,12 +1145,12 @@ fn is_the_stocks_target(mesh: &SurfaceMesh, tool: &ToolAssembly, moves: &[Motion
     for m in moves.iter().filter(|m| m.kind.cuts()) {
         let pose = PoseMove::of(m, &WorkFrame::identity(), 1e-3, None).unwrap();
         let delta = stock
-            .preview_sweep_pose(&prepared, m, &pose, 1., SweepOptions::default(), &|| false)
+            .preview_sweep_pose(&prepared, m, &pose, 1., SweepOptions::default(), &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
     }
     let compare = |s: &DexelStock| {
-        s.compare_solid(&mesh.triangles, mesh.surface_error_mm, 1., &|| false)
+        s.compare_solid(&mesh.triangles, mesh.surface_error_mm, 1., &NEVER)
             .unwrap()
     };
     let after = compare(&stock);
@@ -1171,7 +1175,7 @@ fn a_wrapped_contour_leaves_its_kerf_its_leads_and_its_tabs() {
     let mill = tool(CutterShape::Flat, 3.);
     let ends = [0., 17.];
     let op = wrap(contour(region.clone(), -2.5), parallel());
-    let mesh = target(&op, &mill, ends, 0.04, &|| false).unwrap();
+    let mesh = target(&op, &mill, ends, 0.04, &NEVER).unwrap();
     assert_eq!(mesh.surface_error_mm, 0.04);
     let (moves, _) = plan(op, &mill).unwrap();
     holds_what_is_left(&mesh, &moves, ends, 1.5, |p, q| depth_in(p, q, 1.5));
@@ -1189,7 +1193,7 @@ fn a_wrapped_contour_leaves_its_kerf_its_leads_and_its_tabs() {
         "count": 2, "spacing_mm": null, "width_mm": 2., "height_mm": 1.2, "shape": "triangle",
     });
     let op = wrap(tabbed, parallel());
-    let held = target(&op, &mill, ends, 0.04, &|| false).unwrap();
+    let held = target(&op, &mill, ends, 0.04, &NEVER).unwrap();
     let (moves, _) = plan(op, &mill).unwrap();
     holds_what_is_left(&held, &moves, ends, 1.5, |p, q| depth_in(p, q, 1.5));
     let more = closed_volume(&held) - closed_volume(&mesh);
@@ -1218,7 +1222,7 @@ fn a_wrapped_chamfer_leaves_its_bevel_and_after_a_pocket_the_pockets_edge() {
     };
     let ends = [0., 19.];
     let op = wrap(chamfer(region, "outer"), parallel());
-    let mesh = target(&op, &mill, ends, 0.04, &|| false).unwrap();
+    let mesh = target(&op, &mill, ends, 0.04, &NEVER).unwrap();
     let (moves, _) = plan(op, &mill).unwrap();
     holds_what_is_left(&mesh, &moves, ends, 3., |p, q| {
         depth_in_point(p, q, 1., 0.5, 4.)
@@ -1238,14 +1242,14 @@ fn a_wrapped_chamfer_leaves_its_bevel_and_after_a_pocket_the_pockets_edge() {
     let flat = tool(CutterShape::Flat, 4.);
     let first = wrap(pocket(pocketed, -3.), parallel());
     let edge = wrap(chamfer(hole, "holes"), parallel());
-    let pocket_only = target(&first, &flat, ends, 0.04, &|| false).unwrap();
+    let pocket_only = target(&first, &flat, ends, 0.04, &NEVER).unwrap();
     let both = target_after(
         &edge,
         &mill,
         &[(first, flat)],
         ends,
         0.04,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     closed_volume(&both);
@@ -1276,7 +1280,7 @@ fn a_wrapped_v_carve_leaves_the_valley_worked_by_hand() {
     });
     let op = wrap(carve, parallel());
     let ends = [0., 16.];
-    let mesh = target(&op, &mill, ends, 0.03, &|| false).unwrap();
+    let mesh = target(&op, &mill, ends, 0.03, &NEVER).unwrap();
     let (moves, report) = plan(op, &mill).unwrap();
     // What the report says a cone keeps back at its full width: 3 mm of
     // radius reach a with 20 (sin a + 1 - cos a) = 3, a = 0.140595, so
@@ -1315,7 +1319,7 @@ fn radial_walls_have_the_drawing_swept_along_radii_as_their_target() {
     let mill = tool(CutterShape::Flat, 6.);
     let ends = [0., 16.];
     let op = wrap(pocket(region.clone(), -3.), walls);
-    let mesh = target(&op, &mill, ends, 0.04, &|| false).unwrap();
+    let mesh = target(&op, &mill, ends, 0.04, &NEVER).unwrap();
     let (moves, _) = plan(op, &mill).unwrap();
     holds_what_is_left(&mesh, &moves, ends, 3., |p, q| depth_in(p, q, 3.));
     is_the_stocks_target(&mesh, &mill, &moves, ends[1]);
@@ -1341,7 +1345,7 @@ fn radial_walls_have_the_drawing_swept_along_radii_as_their_target() {
         pocket(region, -3.),
         json!({ "kind": "radial", "tolerance_mm": 0.01, "lead_mm": 30. }),
     );
-    let e = target(&refused, &mill, ends, 0.04, &|| false).unwrap_err();
+    let e = target(&refused, &mill, ends, 0.04, &NEVER).unwrap_err();
     assert!(e.contains("lead_mm"), "{e}");
 }
 
@@ -1364,7 +1368,7 @@ fn a_floor_between_its_facets_middles_is_within_the_stated_error_too() {
     );
     let op = wrap(trace(json!([line(-0.2), line(0.2)]), -1.), parallel());
     let error = 0.02;
-    let mesh = target(&op, &point, [0., 12.], error, &|| false).unwrap();
+    let mesh = target(&op, &point, [0., 12.], error, &NEVER).unwrap();
     assert_eq!(mesh.surface_error_mm, error);
     closed_volume(&mesh);
     for k in 0..=60 {
@@ -1396,7 +1400,7 @@ fn a_pocket_and_traces_leave_no_more_and_no_less_than_their_targets() {
     let mill = tool(CutterShape::Flat, 4.);
     let ends = [0., 20.];
     let op = wrap(pocket(round, -2.), parallel());
-    let mesh = target(&op, &mill, ends, 0.03, &|| false).unwrap();
+    let mesh = target(&op, &mill, ends, 0.03, &NEVER).unwrap();
     let (moves, _) = plan(op, &mill).unwrap();
     holds_what_is_left(&mesh, &moves, ends, 2., |p, q| depth_in(p, q, 2.));
     let there = |x: f64, turn: f64, r: f64| inside(&mesh, on_bar(x, turn, r));
@@ -1413,7 +1417,7 @@ fn a_pocket_and_traces_leave_no_more_and_no_less_than_their_targets() {
     );
     beside["side_offset"] = json!({ "side": "right", "radial_allowance_mm": 0.5 });
     let op = wrap(beside, parallel());
-    let mesh = target(&op, &mill, ends, 0.03, &|| false).unwrap();
+    let mesh = target(&op, &mill, ends, 0.03, &NEVER).unwrap();
     let (moves, _) = plan(op, &mill).unwrap();
     holds_what_is_left(&mesh, &moves, ends, 2., |p, q| depth_in(p, q, 2.));
     // Right of a line toward +x is the side of the lesser angle: the wall is
@@ -1433,7 +1437,7 @@ fn a_trace_that_meets_itself_round_the_bar_still_has_a_target() {
     let mill = tool(CutterShape::Flat, 6.);
     let ends = [0., 19.];
     let op = wrap(trace(paths, -2.), parallel());
-    let mesh = target(&op, &mill, ends, 0.05, &|| false).unwrap();
+    let mesh = target(&op, &mill, ends, 0.05, &NEVER).unwrap();
     let (moves, _) = plan(op, &mill).unwrap();
     holds_what_is_left(&mesh, &moves, ends, 3., |p, q| depth_in(p, q, 3.));
 }

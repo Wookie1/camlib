@@ -3,7 +3,10 @@
 //! The engine is generic over its cancel signal, so each crate that calls it
 //! compiles the engine again for its own signal types. As 55 separate test
 //! binaries that was about 10,000 CPU-seconds of building (37 of the Windows
-//! CI job's 48 minutes); as one binary it happens once.
+//! CI job's 48 minutes); as one binary it happens once, if they all pass the
+//! same type: every closure is one of its own, so tests pass `&NEVER`, a
+//! function pointer, for a run nobody stops. With a closure at each of 454
+//! calls the Windows job compiled for 83 minutes.
 //!
 //! Each file in this directory is a module here. Add a new file to the list
 //! below: `every_test_file_is_a_module` fails if one is missing, so a test

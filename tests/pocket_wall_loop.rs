@@ -17,6 +17,10 @@ use camlib::{
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 /// The issue's block, 104 x 64 x 21 mm with Z0 on top, at 0.5 mm cells. It
 /// is faced to Z-1, then `second` runs, with one flat end mill of
 /// `diameter` for both.
@@ -250,11 +254,11 @@ fn machine_findings(m: &StreamManifest, moves: &[Motion], rapid_mode: RapidMode)
     let mut session = Session::new(model, m.clone(), &definition, &AtomicBool::new(false)).unwrap();
     for (i, motion) in moves.iter().enumerate() {
         session
-            .event(Event::Motion { motion: motion.clone() }, i, &|| false)
+            .event(Event::Motion { motion: motion.clone() }, i, &NEVER)
             .unwrap();
     }
     session
-        .finish(moves.len() as u64, &|| false)
+        .finish(moves.len() as u64, &NEVER)
         .unwrap()
         .findings
         .clone()

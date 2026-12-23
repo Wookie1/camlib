@@ -8,6 +8,10 @@ use camlib::{
     surface::{SurfaceMesh, SurfaceWork, segment_triangle_sq},
 };
 use std::{cell::Cell, sync::atomic::AtomicBool};
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn fixture() -> StreamManifest {
     let m: StreamManifest =
         serde_json::from_str(include_str!("../fixtures/operations/parallel.json")).unwrap();
@@ -438,7 +442,7 @@ fn continuous_segment_clearance_rejects_wholly_interior_and_stationary_queries()
 fn continuous_segment_clearance_validates_queries_and_final_work_budget() {
     use std::cell::Cell;
     let surface = mesh(vec![[[0., 0., 8.], [20., 0., 8.], [0., 20., 8.]]])
-        .prepare(0., 1e-5, &|| false)
+        .prepare(0., 1e-5, &NEVER)
         .unwrap();
     // Every expanded AABB axis overlaps, but Euclidean box separation can
     // exclude the complete line. Test the budget and cancellation contract
@@ -447,7 +451,7 @@ fn continuous_segment_clearance_validates_queries_and_final_work_budget() {
     let mut measured_work = SurfaceWork::default();
     assert!(
         surface
-            .segment_clear(a, b, 2., &mut measured_work, &|| false)
+            .segment_clear(a, b, 2., &mut measured_work, &NEVER)
             .unwrap()
     );
     let required_work =
@@ -459,7 +463,7 @@ fn continuous_segment_clearance_validates_queries_and_final_work_budget() {
     // Work is counted, never capped: the same query still completes.
     assert!(
         surface
-            .segment_clear(a, b, 2., &mut almost_exhausted, &|| false)
+            .segment_clear(a, b, 2., &mut almost_exhausted, &NEVER)
             .unwrap()
     );
     assert!(
@@ -493,7 +497,7 @@ fn continuous_segment_clearance_validates_queries_and_final_work_budget() {
     for radius in [0., -1., f64::INFINITY, f64::NAN] {
         assert!(
             surface
-                .segment_clear(a, b, radius, &mut SurfaceWork::default(), &|| false)
+                .segment_clear(a, b, radius, &mut SurfaceWork::default(), &NEVER)
                 .is_err()
         );
     }
@@ -505,12 +509,12 @@ fn continuous_segment_clearance_validates_queries_and_final_work_budget() {
     ] {
         assert!(
             surface
-                .segment_clear(a, invalid, 2., &mut SurfaceWork::default(), &|| false)
+                .segment_clear(a, invalid, 2., &mut SurfaceWork::default(), &NEVER)
                 .is_err()
         );
         assert!(
             surface
-                .segment_clear(invalid, b, 2., &mut SurfaceWork::default(), &|| false)
+                .segment_clear(invalid, b, 2., &mut SurfaceWork::default(), &NEVER)
                 .is_err()
         );
     }

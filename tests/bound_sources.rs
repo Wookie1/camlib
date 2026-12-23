@@ -16,6 +16,10 @@ use camlib::{
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::atomic::AtomicBool};
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 const STANDALONE: &str = include_str!("../fixtures/posts/rust/standalone-rest.json");
 const CARVERA_DRILL: &str = include_str!("../fixtures/posts/rust/carvera-drill.json");
 const CARVERA_DRILL_NC: &str = include_str!("../fixtures/posts/rust/carvera-drill.nc");
@@ -607,7 +611,7 @@ fn timing_settings_beyond_old_caps_accepted_and_invalid_values_name_field() {
         adjust_feeds: true,
         rotary: None,
     };
-    let report = schedule(&p, high.clone(), &|| false).unwrap();
+    let report = schedule(&p, high.clone(), &NEVER).unwrap();
     assert!(report.motion_seconds > 25.);
 
     // Zero, negative, NaN, and infinite values are refused naming field and value.

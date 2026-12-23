@@ -1,5 +1,9 @@
 use camlib::{dexel::*, facing::FacingPlan, motion::*, pocket::Operation, stock::*, stream::StreamManifest, tool::{*, rotational::*}};
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn frustum(z: [f64; 2], inner: [f64; 2], outer: [f64; 2]) -> ProfileRegion {
     ProfileRegion::AnnularFrustum { z_mm: z, inner_radius_mm: inner, outer_radius_mm: outer }
 }
@@ -34,7 +38,7 @@ fn motion(a: Vec3, b: Vec3) -> Motion {
     Motion { id: 1, operation: "cut".into(), tool: "mill".into(), kind: MoveKind::Cut, curve: Curve::Line { start: a, end: b }, feed_mm_min: Some(500.), axis: Default::default() }
 }
 fn sweep(stock: &mut Stock, tool: &ToolAssembly, motion: &Motion) {
-    let delta = stock.preview_sweep(&tool.prepare().unwrap(), motion, 1., SweepOptions::default(), &|| false).unwrap();
+    let delta = stock.preview_sweep(&tool.prepare().unwrap(), motion, 1., SweepOptions::default(), &NEVER).unwrap();
     stock.apply_delta(&delta).unwrap();
 }
 fn at(stock: &Stock, x: f64, y: f64) -> HeightBounds {
@@ -57,7 +61,7 @@ fn short_insert_ring_cut_preserves_the_center_in_both_stock_models() {
         let mut d = DexelStock::new(DexelStockSpec { version: 1, units: "mm".into(), model: DexelModel::TriDexel,
             min_mm: s.min_mm, max_mm: s.max_mm, cell_size_mm: s.cell_size_mm, max_rays: 100_000, max_intervals: 1_000_000,
             blank: None, }).unwrap();
-        let delta = d.preview_sweep(&t.prepare().unwrap(), &m, 1., SweepOptions::default(), &|| false).unwrap();
+        let delta = d.preview_sweep(&t.prepare().unwrap(), &m, 1., SweepOptions::default(), &NEVER).unwrap();
         d.apply_delta(&delta).unwrap();
         assert_eq!(at(d.view(), 0., 0.).lower_mm, 6.);
         assert_eq!(at(d.view(), 0., 0.).upper_mm, 6.);
@@ -92,7 +96,7 @@ fn long_rows_enclose_the_analytic_shoulder_and_curved_floor() {
             version: 1, units: "mm".into(), id: "floor".into(), revision: "1".into(),
             machining_region: rectangle([-8., -5., 8., 5.]), floor_z_mm: 5.25, floor_error_mm: 0.,
         }.prepare(camlib::material::Options { scope_to_region: true, ..Default::default() }).unwrap();
-        let report = target.check_stock(&stock, &|| false).unwrap();
+        let report = target.check_stock(&stock, &NEVER).unwrap();
         assert!(report.complete);
         assert!(report.residual.definite_cells > 0, "actual shoulder/curved-floor residual must be reported");
         assert_eq!(report.gouge.definite_cells, 0);
@@ -114,7 +118,7 @@ fn fixture_checks_include_the_body_but_do_not_fill_the_insert_center() {
             bodies: vec![Prism { id: "fixture".into(), role: BodyRole::Fixture, representation: Representation::SolidPrism,
                 footprint: rectangle([-0.5,-0.5,0.5,0.5]), z_min_mm:z[0], z_max_mm:z[1], z_error_mm:0. }] }
             .prepare(Options::default()).unwrap();
-        let report = scene.verify_motion(&t, &motion([0.,0.,0.],[0.1,0.,0.]), &|| false).unwrap();
+        let report = scene.verify_motion(&t, &motion([0.,0.,0.],[0.1,0.,0.]), &NEVER).unwrap();
         assert_eq!(report.status, expected, "{report:?}");
     }
 }
@@ -127,7 +131,7 @@ fn all_three_dexel_grids_enclose_the_analytic_swept_ring() {
         min_mm: s.min_mm, max_mm: s.max_mm, cell_size_mm: 0.5, max_rays: 100_000, max_intervals: 1_000_000,
             blank: None, }).unwrap();
     let m = motion([-2., 0., 5.25], [2., 0., 5.25]);
-    let delta = d.preview_sweep(&t.prepare().unwrap(), &m, 1., SweepOptions::default(), &|| false).unwrap();
+    let delta = d.preview_sweep(&t.prepare().unwrap(), &m, 1., SweepOptions::default(), &NEVER).unwrap();
     d.apply_delta(&delta).unwrap();
     let grid = d.grid();
     let mut cleared = [0;3];
@@ -165,13 +169,13 @@ fn facing_multiple_insert_depth_layers_removes_the_whole_top() {
     op.edge_overlap_mm = Some(1.);
     let t = tool(false);
     let mut stock = Stock::new(spec()).unwrap();
-    let mut plan = FacingPlan::prepare(op.clone(), &t, stock.spec(), [0., 0., 12.], 1, &|| false).unwrap();
-    while let Some(m) = plan.next_motion_with_stock(&stock, &|| false).unwrap() { sweep(&mut stock, &t, &m); }
+    let mut plan = FacingPlan::prepare(op.clone(), &t, stock.spec(), [0., 0., 12.], 1, &NEVER).unwrap();
+    while let Some(m) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() { sweep(&mut stock, &t, &m); }
     for cell in stock.cells() {
         assert!(cell.lower_mm <= 3. && cell.upper_mm <= 3.001, "{cell:?}");
     }
     op.stepdown_mm = 1.5;
-    let error = FacingPlan::prepare(op, &t, stock.spec(), [0., 0., 12.], 1, &|| false).err().unwrap();
+    let error = FacingPlan::prepare(op, &t, stock.spec(), [0., 0., 12.], 1, &NEVER).err().unwrap();
     assert!(error.contains("max_depth_of_cut_mm"), "{error}");
 }
 
@@ -184,14 +188,14 @@ fn supplied_moves_cannot_bypass_depth_plunge_or_body_limits() {
         (motion([0., 0., 6.1], [0., 0., 5.5]), "cannot plunge"),
         (motion([-8., 0., 6.1], [8., 0., 5.]), "max_ramp_angle_deg"),
     ] {
-        let error = stock.preview_sweep(&t.prepare().unwrap(), &m, 1., SweepOptions::default(), &|| false).err().unwrap();
+        let error = stock.preview_sweep(&t.prepare().unwrap(), &m, 1., SweepOptions::default(), &NEVER).err().unwrap();
         assert!(error.contains(reason), "{reason}: {error}");
     }
     let mut low_body = t;
     if let CutterShape::Indexable { milling } = &mut low_body.cutter.shape {
         milling.geometry.noncutting.regions = vec![frustum([0.25, 10.], [0.; 2], [5.; 2])];
     }
-    let error = stock.preview_sweep(&low_body.prepare().unwrap(), &motion([-20., 0., 5.5], [20., 0., 5.5]), 1., SweepOptions::default(), &|| false).err().unwrap();
+    let error = stock.preview_sweep(&low_body.prepare().unwrap(), &motion([-20., 0., 5.5], [20., 0., 5.5]), 1., SweepOptions::default(), &NEVER).err().unwrap();
     assert!(error.contains("noncutting body"), "{error}");
     assert_eq!(stock.generation(), 0);
 }
@@ -210,7 +214,7 @@ fn helical_entry_checks_machined_hole_diameter_and_actual_stock() {
             },
             ..motion([0.;3],[0.;3])
         };
-        let result = stock.preview_sweep(&t,&m,1.,SweepOptions::default(),&|| false);
+        let result = stock.preview_sweep(&t,&m,1.,SweepOptions::default(),&NEVER);
         if allowed {
             assert!(result.is_ok(), "{}", result.err().unwrap_or_default());
         } else {
@@ -252,7 +256,7 @@ fn annular_quarter_arc_at_a_previously_cut_cell_boundary() {
             plane: Plane::Xy, sweep_rad: -1.5707963267948968 },
         ..motion(start, end)
     };
-    let delta = stock.preview_sweep(&tool(true).prepare().unwrap(), &m, 1., SweepOptions::default(), &|| false).unwrap();
+    let delta = stock.preview_sweep(&tool(true).prepare().unwrap(), &m, 1., SweepOptions::default(), &NEVER).unwrap();
     assert!(delta.changes().is_empty(), "{:?}", delta.changes());
 }
 

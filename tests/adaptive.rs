@@ -6,6 +6,10 @@ use std::{
     f64::consts::{PI, TAU},
     sync::atomic::AtomicBool,
 };
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn fixture() -> StreamManifest {
     serde_json::from_str(include_str!("../fixtures/operations/adaptive-pocket.json")).unwrap()
 }
@@ -567,7 +571,7 @@ fn corner_cap_steering_width_is_reproducible() {
     op.pocket.stepdown_mm = 2.;
     op.max_corner_engagement_deg = Some(45.14);
     let plan = camlib::pocket_front::PocketFrontPlan::prepare(
-        op, &m.tools[0], m.stock.height().unwrap(), m.initial_position_mm, 1, &|| false,
+        op, &m.tools[0], m.stock.height().unwrap(), m.initial_position_mm, 1, &NEVER,
     ).unwrap();
     // Radius 2 mm times (1 - cos(45.14 degrees)), with binary64 intermediates.
     assert_eq!(plan.report().max_radial_engagement_mm, 0.5892462315868332);
@@ -938,11 +942,11 @@ fn engagement_front_reports_the_material_its_wall_pass_left() {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let (mut flat, mut motions) = (vec![], vec![]);
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         if matches!(motion.kind, MoveKind::Cut | MoveKind::Lead | MoveKind::Link)
             && motion.curve.start()[2] == motion.curve.end()[2]
             && motion.curve.start()[2] == level
@@ -950,12 +954,12 @@ fn engagement_front_reports_the_material_its_wall_pass_left() {
             flat.push(motion.curve.clone());
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         motions.push(motion);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     // #190: the sampled leading contact of every cutting and link stroke,
     // wall pass included, within acos(1 - stepover / r).
     let limit = (1f64 - op_stepover / r).acos().to_degrees();
@@ -1053,11 +1057,11 @@ fn engagement_front_reports_the_material_a_curved_wall_pass_left() {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let (mut flat, mut motions) = (vec![], vec![]);
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         if matches!(motion.kind, MoveKind::Cut | MoveKind::Lead | MoveKind::Link)
             && motion.curve.start()[2] == motion.curve.end()[2]
             && motion.curve.start()[2] == level
@@ -1065,12 +1069,12 @@ fn engagement_front_reports_the_material_a_curved_wall_pass_left() {
             flat.push(motion.curve.clone());
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         motions.push(motion);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     // #190: the sampled leading contact, as for the square pocket.
     let limit = (1f64 - op_stepover / r).acos().to_degrees();
     let worst = leading_contact_deg(&motions, r, [[0., 0.], [26., 26.]]);

@@ -11,6 +11,10 @@ use camlib::{
 };
 use std::f64::consts::PI;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn dot(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -130,7 +134,7 @@ fn sweep(
     options: SweepOptions,
 ) -> DexelDelta {
     let d = stock
-        .preview_sweep_pose(tool, m, p, 1., options, &|| false)
+        .preview_sweep_pose(tool, m, p, 1., options, &NEVER)
         .unwrap();
     stock.apply_delta(&d).unwrap();
     d
@@ -655,7 +659,7 @@ fn signed_axes_keep_their_kernel() {
         AxisLaw::Fixed,
     );
     let got = stock
-        .preview_sweep_pose(&t, &m, &pose(&m, &f), 1., options, &|| false)
+        .preview_sweep_pose(&t, &m, &pose(&m, &f), 1., options, &NEVER)
         .unwrap();
     // Setup (x, y, z) is stock (8 + z, 3 - y, 3 + x): the arc's circle is in
     // the YZ plane, and from +Z over -Y it turns by +pi about +X.
@@ -670,7 +674,7 @@ fn signed_axes_keep_their_kernel() {
         AxisLaw::Fixed,
     );
     let exact = stock
-        .preview_sweep_axis(&t, &placed, 1., Axis::PosX, options, &|| false)
+        .preview_sweep_axis(&t, &placed, 1., Axis::PosX, options, &NEVER)
         .unwrap();
     assert!(exact.changes().len() > 100);
     assert_eq!(got.changes(), exact.changes());
@@ -703,7 +707,7 @@ fn the_assembly_must_clear_the_stock_at_any_axis() {
     // 6 mm down with a 3 mm cutting length: the shank follows it in.
     let deep = cut(line([0., 0., 0.], [0., 0., -6.]), AxisLaw::Fixed);
     let error = stock
-        .preview_sweep_pose(&t, &deep, &pose(&deep, &f), 1., options, &|| false)
+        .preview_sweep_pose(&t, &deep, &pose(&deep, &f), 1., options, &NEVER)
         .unwrap_err();
     assert!(error.contains("neck, shank or holder"), "{error}");
     // A cutter that leans over a corner until its shank lies on the block.
@@ -718,14 +722,14 @@ fn the_assembly_must_clear_the_stock_at_any_axis() {
             &pose(&turn, &WorkFrame::identity()),
             1.,
             options,
-            &|| false,
+            &NEVER,
         )
         .unwrap_err();
     assert!(error.contains("neck, shank or holder"), "{error}");
     // Shallow enough, the same tool cuts.
     let shallow = cut(line([0., -4., -1.], [0., 4., -1.]), AxisLaw::Fixed);
     let d = stock
-        .preview_sweep_pose(&t, &shallow, &pose(&shallow, &f), 1., options, &|| false)
+        .preview_sweep_pose(&t, &shallow, &pose(&shallow, &f), 1., options, &NEVER)
         .unwrap();
     assert!(!d.changes().is_empty());
 }
@@ -747,7 +751,7 @@ fn a_neck_follows_its_cutter_down_the_bore_it_cuts() {
         let mut stock = block([0.; 3], [20., 20., 10.], 0.5);
         let mut m = cut(line(from, to), AxisLaw::Fixed);
         m.kind = MoveKind::Plunge;
-        let d = stock.preview_sweep_pose(&t, &m, &pose(&m, f), 1., options, &|| false)?;
+        let d = stock.preview_sweep_pose(&t, &m, &pose(&m, f), 1., options, &NEVER)?;
         stock.apply_delta(&d)?;
         Ok::<_, String>(stock.volume())
     };
@@ -822,14 +826,14 @@ fn a_setups_own_passes_hold_its_shank_and_its_air_moves() {
         // Not without the slot.
         assert!(
             stock
-                .preview_sweep_pose(&short, &deeper, &pose(&deeper, &f), 1., options, &|| false)
+                .preview_sweep_pose(&short, &deeper, &pose(&deeper, &f), 1., options, &NEVER)
                 .unwrap_err()
                 .contains("neck, shank or holder")
         );
         let air = pass(0., -3., MoveKind::Air);
         assert!(
             stock
-                .preview_sweep_pose(&long, &air, &pose(&air, &f), 1., options, &|| false)
+                .preview_sweep_pose(&long, &air, &pose(&air, &f), 1., options, &NEVER)
                 .unwrap_err()
                 .contains("is not proven inside committed cutter clearance")
         );
@@ -840,7 +844,7 @@ fn a_setups_own_passes_hold_its_shank_and_its_air_moves() {
         for wrong in [pass(0.5, -3., MoveKind::Air), pass(0., -3.1, MoveKind::Air)] {
             assert!(
                 stock
-                    .preview_sweep_pose(&long, &wrong, &pose(&wrong, &f), 1., options, &|| false)
+                    .preview_sweep_pose(&long, &wrong, &pose(&wrong, &f), 1., options, &NEVER)
                     .unwrap_err()
                     .contains("is not proven inside committed cutter clearance")
             );
@@ -848,7 +852,7 @@ fn a_setups_own_passes_hold_its_shank_and_its_air_moves() {
         // Above the stock air needs no pass.
         let above = pass(0., 15., MoveKind::Air);
         stock
-            .preview_sweep_pose(&long, &above, &pose(&above, &f), 1., options, &|| false)
+            .preview_sweep_pose(&long, &above, &pose(&above, &f), 1., options, &NEVER)
             .unwrap();
         // The short cutter's shank fills the slot: only the pass proves it.
         let d = sweep(&mut stock, &short, &deeper, &pose(&deeper, &f), options);
@@ -859,7 +863,7 @@ fn a_setups_own_passes_hold_its_shank_and_its_air_moves() {
         let beside = pass(0.5, -5.5, MoveKind::Cut);
         assert!(
             stock
-                .preview_sweep_pose(&short, &beside, &pose(&beside, &f), 1., options, &|| false)
+                .preview_sweep_pose(&short, &beside, &pose(&beside, &f), 1., options, &NEVER)
                 .unwrap_err()
                 .contains("neck, shank or holder")
         );
@@ -1000,7 +1004,7 @@ fn an_indexable_cutter_keeps_its_ring_and_its_limits_at_any_axis() {
 
     // Deeper than an insert reaches, from the corner of the block down.
     let refuse = |m: &Motion, place: &WorkFrame| {
-        base.preview_sweep_pose(&t, m, &pose(m, place), 1., options, &|| false)
+        base.preview_sweep_pose(&t, m, &pose(m, place), 1., options, &NEVER)
             .unwrap_err()
     };
     let error = refuse(&pass(-1.3, 3.), &f);
@@ -1115,7 +1119,7 @@ fn a_clear_move_is_proven_at_any_axis() {
     let options = SweepOptions::default();
     let clear = |m: &Motion, f: &WorkFrame| {
         stock
-            .proves_clear_pose(&t, &pose(m, f), options, &|| false)
+            .proves_clear_pose(&t, &pose(m, f), options, &NEVER)
             .unwrap()
     };
     let rapid = |curve: Curve, axis: AxisLaw| Motion {
@@ -1145,7 +1149,7 @@ fn a_clear_move_is_proven_at_any_axis() {
     assert!(clear(&level, &here));
     assert!(
         stock
-            .proves_clear(&t, &level, options, &|| false)
+            .proves_clear(&t, &level, options, &NEVER)
             .unwrap()
     );
     let low = rapid(line([-9., 5., 9.5], [30., 5., 9.5]), AxisLaw::Fixed);
@@ -1168,7 +1172,7 @@ fn a_pose_sweep_keeps_the_stocks_contracts() {
     );
     let p = pose(&m, &WorkFrame::identity());
     let preview = |fraction: f64, options: SweepOptions| {
-        stock.preview_sweep_pose(&t, &m, &p, fraction, options, &|| false)
+        stock.preview_sweep_pose(&t, &m, &p, fraction, options, &NEVER)
     };
     assert!(preview(0., options).unwrap().changes().is_empty());
     let half = preview(0.5, options).unwrap();
@@ -1265,7 +1269,7 @@ fn the_axis_error_is_left_out_at_its_default() {
         };
         assert!(
             stock
-                .preview_sweep(&t, &m, 1., options, &|| false)
+                .preview_sweep(&t, &m, 1., options, &NEVER)
                 .is_err()
         );
     }
@@ -1348,7 +1352,7 @@ fn a_setups_view_never_dips_below_a_sphere_of_stock() {
             cell_size_mm: cell,
             max_cells: 10_000,
         };
-        let view = stock.setup_view(&setup, &f, &|| false).unwrap();
+        let view = stock.setup_view(&setup, &f, &NEVER).unwrap();
         let [nx, _] = view.dimensions();
         let step = view.cell_widths_mm();
         let mut seen = 0;
@@ -1401,7 +1405,7 @@ fn a_setups_view_never_dips_below_a_sphere_of_stock() {
             max_mm: [setup.max_mm[0], setup.max_mm[1], c[2] + radius - 0.5],
             ..setup
         };
-        let error = stock.setup_view(&low, &f, &|| false).unwrap_err();
+        let error = stock.setup_view(&low, &f, &NEVER).unwrap_err();
         assert!(error.contains("raise the top of the box"), "{error}");
     }
 }
@@ -1438,7 +1442,7 @@ fn a_second_setup_sees_what_the_first_cut() {
         cell_size_mm: 0.5,
         max_cells: 10_000,
     };
-    let view = stock.setup_view(&spec, &f, &|| false).unwrap();
+    let view = stock.setup_view(&spec, &f, &NEVER).unwrap();
     for (i, h) in view.cells().iter().enumerate() {
         let z = (i / 40) as f64 * 0.5 + 0.25;
         if (z - 6.).abs() < 0.5 {

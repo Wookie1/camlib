@@ -4,6 +4,10 @@
 use camlib::{dexel::*, motion::*, stock::*, stream::*, tool::*};
 use std::f64::consts::PI;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn assembly(cutter: Cutter) -> Result<PreparedAssembly, String> {
     ToolAssembly {
         id: "t".into(),
@@ -154,7 +158,7 @@ fn undercut_cutters_remove_within_their_bounds() {
         ];
         for m in &moves {
             let d = stock
-                .preview_sweep(&tool, m, 1., SweepOptions::default(), &|| false)
+                .preview_sweep(&tool, m, 1., SweepOptions::default(), &NEVER)
                 .unwrap();
             stock.apply_delta(&d).unwrap();
         }
@@ -221,7 +225,7 @@ fn height_field_refuses_narrowing_cutters() {
                 &line(1, [-5., 3., 1.5], [15., 3., 1.5]),
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &NEVER,
             )
             .unwrap_err();
         assert!(e.contains("tri-dexel"), "{e}");

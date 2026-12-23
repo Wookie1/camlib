@@ -9,6 +9,10 @@ use camlib::{
 };
 use std::sync::atomic::AtomicBool;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn fixture() -> StreamManifest {
     serde_json::from_str(include_str!("../fixtures/operations/facing.json")).unwrap()
 }
@@ -78,7 +82,7 @@ fn commit(stock: &mut Stock, motion: &Motion, m: &StreamManifest) {
             motion,
             1.,
             SweepOptions::default(),
-            &|| false,
+            &NEVER,
         )
         .unwrap();
     stock.apply_delta(&delta).unwrap();
@@ -91,12 +95,12 @@ fn faced(m: &StreamManifest) -> (Stock, [f64; 3], u64) {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut position = m.initial_position_mm;
     let mut next = 1;
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         position = motion.curve.end();
         next = motion.id + 1;
         commit(&mut stock, &motion, m);
@@ -119,7 +123,7 @@ fn pocket_and_adaptive_use_faced_stock_top_without_resetting_stock_or_extra_dept
                 &current,
                 position,
                 next,
-                &|| false,
+                &NEVER,
             )
             .unwrap();
             let report = serde_json::to_value(plan.report()).unwrap();
@@ -143,7 +147,7 @@ fn pocket_and_adaptive_use_faced_stock_top_without_resetting_stock_or_extra_dept
                 }
             }
             let mut count = 0;
-            while let Some(motion) = plan.next_motion_with_stock(&current, &|| false).unwrap() {
+            while let Some(motion) = plan.next_motion_with_stock(&current, &NEVER).unwrap() {
                 if motion.kind == MoveKind::Cut {
                     assert!(motion.curve.start()[2] <= 8. && motion.curve.end()[2] >= 5.);
                 }
@@ -187,7 +191,7 @@ fn lower_top_rejects_uncut_and_same_generation_foreign_stock_but_accepts_restore
             &original,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .err()
         .unwrap();
@@ -200,7 +204,7 @@ fn lower_top_rejects_uncut_and_same_generation_foreign_stock_but_accepts_restore
                 m.stock.height().unwrap(),
                 m.initial_position_mm,
                 1,
-                &|| false
+                &NEVER
             )
             .is_err()
         );
@@ -211,7 +215,7 @@ fn lower_top_rejects_uncut_and_same_generation_foreign_stock_but_accepts_restore
             &stock,
             position,
             next,
-            &|| false,
+            &NEVER,
         )
         .unwrap();
         // Stock above the top where the cutter can reach it (cell (80, 48)
@@ -221,7 +225,7 @@ fn lower_top_rejects_uncut_and_same_generation_foreign_stock_but_accepts_restore
         changed.cells[inside].upper_mm = 9.;
         let foreign = Stock::from_snapshot(changed).unwrap();
         let error = plan
-            .next_motion_with_stock(&foreign, &|| false)
+            .next_motion_with_stock(&foreign, &NEVER)
             .unwrap_err();
         assert!(
             error.contains(&format!("cell {inside}")) && error.contains("raise the operation top"),
@@ -238,23 +242,23 @@ fn lower_top_rejects_uncut_and_same_generation_foreign_stock_but_accepts_restore
             &outside,
             position,
             next,
-            &|| false,
+            &NEVER,
         )
         .unwrap();
         assert!(
             probe
-                .next_motion_with_stock(&outside, &|| false)
+                .next_motion_with_stock(&outside, &NEVER)
                 .unwrap()
                 .is_some()
         );
         let restored = Stock::from_snapshot(stock.snapshot()).unwrap();
         assert!(
-            plan.next_motion_with_stock(&restored, &|| false)
+            plan.next_motion_with_stock(&restored, &NEVER)
                 .unwrap()
                 .is_some()
         );
         assert!(
-            plan.next_motion_with_stock(&restored, &|| false).is_err(),
+            plan.next_motion_with_stock(&restored, &NEVER).is_err(),
             "commit is required before advancing"
         );
     }
@@ -305,11 +309,11 @@ fn top_inside_the_tolerance_band_never_cuts_deeper_than_a_stepdown() {
             &stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .unwrap();
         let mut deepest: f64 = 0.;
-        while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+        while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
             let before: Vec<f64> = stock.cells().iter().map(|c| c.upper_mm).collect();
             commit(&mut stock, &motion, &m);
             for (b, a) in before.iter().zip(stock.cells()) {
@@ -335,7 +339,7 @@ fn adaptive_last_level_reaches_the_floor_for_a_fractional_final_step() {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
@@ -383,11 +387,11 @@ fn a_rescan_refuses_stock_above_the_top_the_depths_were_planned_from() {
             &lower,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .unwrap();
         let error = plan
-            .next_motion_with_stock(&blank, &|| false)
+            .next_motion_with_stock(&blank, &NEVER)
             .unwrap_err();
         assert!(
             error.contains("stock changed after planning") && error.contains("Z10"),
@@ -409,7 +413,7 @@ fn a_floor_above_the_authored_top_is_refused_on_stock_in_the_band() {
             &blank,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .err()
         .unwrap();
@@ -432,30 +436,30 @@ fn lower_top_requires_the_planned_sweep_before_advancing_to_the_next_layer() {
             &stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .unwrap();
         // Stop during the entry into the second level, with moves still queued.
         for _ in 0..1000 {
-            let motion = plan.next_motion_with_stock(&stock, &|| false).unwrap().unwrap();
+            let motion = plan.next_motion_with_stock(&stock, &NEVER).unwrap().unwrap();
             let z = motion.curve.end()[2];
             if z < 8.9 && motion.kind.cuts() {
                 let mut restored = blank.clone();
                 restored.generation = stock.generation() + 1;
                 let foreign = Stock::from_snapshot(restored).unwrap();
-                let err = plan.next_motion_with_stock(&foreign, &|| false).unwrap_err();
+                let err = plan.next_motion_with_stock(&foreign, &NEVER).unwrap_err();
                 assert!(err.contains("commit the complete preceding motion"), "{err}");
 
                 let mut partial = stock.clone();
                 let delta = partial.preview_sweep(
-                    &m.tools[0].prepare().unwrap(), &motion, 0.5, SweepOptions::default(), &|| false,
+                    &m.tools[0].prepare().unwrap(), &motion, 0.5, SweepOptions::default(), &NEVER,
                 ).unwrap();
                 partial.apply_delta(&delta).unwrap();
-                let err = plan.next_motion_with_stock(&partial, &|| false).unwrap_err();
+                let err = plan.next_motion_with_stock(&partial, &NEVER).unwrap_err();
                 assert!(err.contains("commit the complete preceding motion"), "{err}");
 
                 commit(&mut stock, &motion, &m);
-                assert!(plan.next_motion_with_stock(&stock, &|| false).unwrap().is_some());
+                assert!(plan.next_motion_with_stock(&stock, &NEVER).unwrap().is_some());
                 break;
             }
             commit(&mut stock, &motion, &m);
@@ -487,14 +491,14 @@ fn stock_in_the_gap_between_pockets_does_not_raise_the_planning_top() {
     });
     let prepare = |stock| {
         OperationPlan::prepare_with_stock(
-            op.clone(), &m.tools[0], stock, m.initial_position_mm, 1, &|| false,
+            op.clone(), &m.tools[0], stock, m.initial_position_mm, 1, &NEVER,
         )
         .unwrap()
     };
     let report = serde_json::to_value(prepare(&raised).report()).unwrap();
     assert_eq!(report["stock_top"]["maximum_upper_z_mm"], 10.);
     assert!(report["stock_top"].get("reachable_upper_z_mm").is_none());
-    assert!(prepare(&low).next_motion_with_stock(&raised, &|| false).unwrap().is_some());
+    assert!(prepare(&low).next_motion_with_stock(&raised, &NEVER).unwrap().is_some());
 }
 
 /// #381: a 100 x 60 plate in stock 1 mm taller, faced to exactly Z20 with a
@@ -519,12 +523,12 @@ fn faced_plate(cell: f64) -> (StreamManifest, Stock, [f64; 3], u64) {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut position = m.initial_position_mm;
     let mut next = 1;
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         position = motion.curve.end();
         next = motion.id + 1;
         commit(&mut stock, &motion, &m);
@@ -612,7 +616,7 @@ fn adaptive_pocket_from_a_faced_floor_cuts_whole_stepdowns_to_the_floor() {
                 &stock,
                 position,
                 next,
-                &|| false,
+                &NEVER,
             )
             .unwrap();
             let report = serde_json::to_value(plan.report()).unwrap();
@@ -627,11 +631,11 @@ fn adaptive_pocket_from_a_faced_floor_cuts_whole_stepdowns_to_the_floor() {
             // Stock cells each level's cutting motions changed.
             let mut changed = vec![0usize; tips.len()];
             while let Some(motion) = plan
-                .next_motion_with_stock(&stock, &|| false)
+                .next_motion_with_stock(&stock, &NEVER)
                 .unwrap_or_else(|e| panic!("{what}: {e}"))
             {
                 let delta = stock
-                    .preview_sweep(&tool, &motion, 1., SweepOptions::default(), &|| false)
+                    .preview_sweep(&tool, &motion, 1., SweepOptions::default(), &NEVER)
                     .unwrap();
                 let before: Vec<f64> = stock.cells().iter().map(|c| c.upper_mm).collect();
                 stock.apply_delta(&delta).unwrap();
@@ -668,7 +672,7 @@ fn adaptive_pocket_from_a_faced_floor_cuts_whole_stepdowns_to_the_floor() {
         op = Operation::Pocket(a.pocket);
     }
     let plan =
-        OperationPlan::prepare_with_stock(op, &m.tools[0], &faced, position, next, &|| false)
+        OperationPlan::prepare_with_stock(op, &m.tools[0], &faced, position, next, &NEVER)
             .unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(report["depth_passes"], 4);
@@ -699,7 +703,7 @@ fn stock_just_beyond_the_tolerance_above_the_top_still_raises_the_planning_top()
                 &stock,
                 m.initial_position_mm,
                 1,
-                &|| false,
+                &NEVER,
             )
             .unwrap();
             let report = serde_json::to_value(plan.report()).unwrap();

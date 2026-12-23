@@ -5,6 +5,10 @@
 use camlib::{dexel::*, motion::*, stock::*, tool::*};
 use std::f64::consts::{PI, TAU};
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn cutter(shape: CutterShape, diameter: f64, cutting: f64) -> Cutter {
     Cutter {
         id: "cutter".into(),
@@ -621,7 +625,7 @@ fn plunges_remove_the_cutters_own_volume() {
         };
         let truth = plunge_volume(pieces, depth);
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., SweepOptions::default(), &|| false)
+            .preview_sweep(&tool, &motion, 1., SweepOptions::default(), &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         let v = stock.volume();
@@ -633,7 +637,7 @@ fn plunges_remove_the_cutters_own_volume() {
         // The height field takes the tapered ball as any widening cutter,
         // and refuses the barrel that narrows again.
         let height = Stock::new(spec.view_spec().unwrap()).unwrap();
-        let swept = height.preview_sweep(&tool, &motion, 1., SweepOptions::default(), &|| false);
+        let swept = height.preview_sweep(&tool, &motion, 1., SweepOptions::default(), &NEVER);
         if name == "barrel" {
             assert!(swept.err().unwrap().contains("barrel"));
         } else {

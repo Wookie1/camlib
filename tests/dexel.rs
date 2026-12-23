@@ -4,6 +4,10 @@
 use camlib::{dexel::*, motion::*, stock::*, tool::*};
 use std::f64::consts::PI;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn spec(min: Vec3, max: Vec3, cell: f64) -> DexelStockSpec {
     DexelStockSpec {
         version: 1,
@@ -68,7 +72,7 @@ fn line(id: u64, a: Vec3, b: Vec3) -> Motion {
 }
 fn sweep(stock: &mut DexelStock, tool: &PreparedAssembly, m: &Motion) -> DexelDelta {
     let d = stock
-        .preview_sweep(tool, m, 1., SweepOptions::default(), &|| false)
+        .preview_sweep(tool, m, 1., SweepOptions::default(), &NEVER)
         .unwrap();
     stock.apply_delta(&d).unwrap();
     d
@@ -307,7 +311,7 @@ fn height_view_matches_the_height_field() {
             for m in moves {
                 sweep(&mut dexel, &tool, m);
                 let d = height
-                    .preview_sweep(&tool, m, 1., SweepOptions::default(), &|| false)
+                    .preview_sweep(&tool, m, 1., SweepOptions::default(), &NEVER)
                     .unwrap();
                 height.apply_delta(&d).unwrap();
             }
@@ -474,7 +478,7 @@ fn t_slot_neck_touching_the_slot_is_refused() {
     );
     t.operation = "tslot".into();
     let error = stock
-        .preview_sweep(&tool, &t, 1., SweepOptions::default(), &|| false)
+        .preview_sweep(&tool, &t, 1., SweepOptions::default(), &NEVER)
         .unwrap_err();
     assert!(error.contains("neck, shank or holder"), "{error}");
     // A neck 0.05 mm narrower than the slot on each side: the rays across
@@ -482,7 +486,7 @@ fn t_slot_neck_touching_the_slot_is_refused() {
     // walls straddles them.
     let tool = t_slot_cutter(3.9);
     stock
-        .preview_sweep(&tool, &t, 1., SweepOptions::default(), &|| false)
+        .preview_sweep(&tool, &t, 1., SweepOptions::default(), &NEVER)
         .unwrap();
 }
 
@@ -528,22 +532,22 @@ fn rapids_prefixes_and_refusals() {
     m.kind = MoveKind::Rapid;
     m.feed_mm_min = None;
     let d = stock
-        .preview_sweep(&tool, &m, 1., SweepOptions::default(), &|| false)
+        .preview_sweep(&tool, &m, 1., SweepOptions::default(), &NEVER)
         .unwrap();
     assert!(d.changes().is_empty());
     let m = line(1, [-2., 2., 3.], [10., 2., 3.]);
     let half = stock
-        .preview_sweep(&tool, &m, 0.5, SweepOptions::default(), &|| false)
+        .preview_sweep(&tool, &m, 0.5, SweepOptions::default(), &NEVER)
         .unwrap();
     let full = stock
-        .preview_sweep(&tool, &m, 1., SweepOptions::default(), &|| false)
+        .preview_sweep(&tool, &m, 1., SweepOptions::default(), &NEVER)
         .unwrap();
     assert!(!half.changes().is_empty() && half.changes().len() < full.changes().len());
     let mut wrong = m.clone();
     wrong.tool = "other".into();
     assert!(
         stock
-            .preview_sweep(&tool, &wrong, 1., SweepOptions::default(), &|| false)
+            .preview_sweep(&tool, &wrong, 1., SweepOptions::default(), &NEVER)
             .is_err()
     );
     let options = SweepOptions {
@@ -552,7 +556,7 @@ fn rapids_prefixes_and_refusals() {
     };
     assert!(
         stock
-            .preview_sweep(&tool, &m, 1., options, &|| false)
+            .preview_sweep(&tool, &m, 1., options, &NEVER)
             .unwrap_err()
             .contains("budget")
     );
@@ -646,7 +650,7 @@ fn solid_material_check_decides_undercuts() {
     );
     t.operation = "tslot".into();
     // Before the T-slot: the wings are left, certainly.
-    let r = stock.compare_solid(&part, 0., 0.15, &|| false).unwrap();
+    let r = stock.compare_solid(&part, 0., 0.15, &NEVER).unwrap();
     assert_eq!(
         r.gouge.assessment,
         SolidAssessment::WithinTolerance,
@@ -662,7 +666,7 @@ fn solid_material_check_decides_undercuts() {
         "{r:?}"
     );
     sweep(&mut stock, &t_slot_cutter(3.), &t);
-    let r = stock.compare_solid(&part, 0., 0.15, &|| false).unwrap();
+    let r = stock.compare_solid(&part, 0., 0.15, &NEVER).unwrap();
     assert_eq!(
         r.gouge.assessment,
         SolidAssessment::WithinTolerance,
@@ -684,13 +688,13 @@ fn solid_material_check_decides_undercuts() {
     let mill = assembly("t", cutter(CutterShape::Flat, 4., 15.));
     sweep(&mut low, &mill, &line(1, [-5., 10., 2.5], [35., 10., 2.5]));
     sweep(&mut low, &t_slot_cutter(3.), &t);
-    let r = low.compare_solid(&part, 0., 0.15, &|| false).unwrap();
+    let r = low.compare_solid(&part, 0., 0.15, &NEVER).unwrap();
     assert_eq!(r.gouge.assessment, SolidAssessment::DefiniteExcess, "{r:?}");
     assert!(r.gouge.witness_depth_mm.unwrap() > 0.15);
     // An open mesh is refused.
     assert!(
         stock
-            .compare_solid(&part[1..], 0., 0.15, &|| false)
+            .compare_solid(&part[1..], 0., 0.15, &NEVER)
             .is_err()
     );
 }
