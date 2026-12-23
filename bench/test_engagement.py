@@ -217,6 +217,41 @@ class PublishedRecordTest(unittest.TestCase):
         self.assertEqual(compare.toolpath_changes(new, new), [])
 
 
+class ClearingHeldTest(unittest.TestCase):
+    """#26, #211: a pocket's clearing holds the engagement it declares, and
+    every cutting move cuts: from the streamed moves alone."""
+
+    def test_wall_moves_are_told_from_the_region(self):
+        # A 20 x 10 pocket with a rounded end (a half circle about (20, 5)),
+        # cutter radius 2: the wall pass runs 2 mm inside it.
+        region = dict(
+            components=[dict(outer=dict(vertices=[(0, 0, 0), (20, 0, 1), (20, 10, 0), (0, 10, 0)]), holes=[])]
+        )
+        motions = [
+            line((2, 5, 5), (10, 5, 5)),
+            line((10, 5, 5), (10.5, 2.5, 5), "link"),
+            arc((10.5, 2.5, 5), (11, 2.5, 5), math.pi / 2),
+            line((11, 2, 5), (20, 2, 5)),
+            arc((20, 2, 5), (20, 5, 5), math.pi, "lead"),
+            line((20, 8, 5), (2, 8, 5)),
+            line((2, 7.8, 5), (2.2, 2.2, 5)),
+        ]
+        self.assertEqual(engagement.wall_moves(motions, region, 2.0), {2, 3, 4, 5})
+
+    def test_pockets_run_at_their_declared_engagement(self):
+        from run import _engagement, _run_once
+        from workloads import BY_NAME
+
+        for name, operation in (("adaptive-pocket", "adaptive"), ("adaptive-pocket-rect-3p0", "pocket")):
+            with self.subTest(workload=name):
+                records, _ = _engagement(_run_once(BY_NAME[name]))
+                record = records[operation]
+                self.assertEqual(record["over_share"], 0)
+                self.assertGreaterEqual(record["clearing_held_share"], 0.9, record)
+                self.assertEqual(record["empty_cuts"], 0, record)
+                self.assertGreater(record["clearing_mm"], 0.6 * record["cut_mm"], record)
+
+
 class TrochoidalSlotOverRoughTest(unittest.TestCase):
     """#34: over stock a rough already cut, the slot measures longer advances
     against the stock; this measure, independent of the planner and of the

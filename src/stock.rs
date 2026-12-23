@@ -1663,6 +1663,93 @@ impl Stock {
         }
         Ok(false)
     }
+    /// The centres of the cells within reach of a flat move at one height
+    /// whose upper bound stands more than `rest` above its tip and may come
+    /// down to it when the move is committed.
+    ///
+    /// A move proven clear of material still settles a cell it covers whole,
+    /// or one that it and earlier moves of its operation clear between them
+    /// (`union_covered`): the bound was only known no better before. That is
+    /// ruled out, whatever is committed first of `queued`, only for a cell of
+    /// which a corner or the centre lies outside this move, every queued one
+    /// and every committed column: neither rule can hold for it. Any other
+    /// cell, and any the index runs out of work on, is returned.
+    pub(crate) fn cells_a_sweep_may_settle(
+        &self,
+        motion: &Motion,
+        radius: f64,
+        rest: f64,
+        tolerance_mm: f64,
+        queued: &[Motion],
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<Point>, String> {
+        let unsupported = "a sweep's cells need a flat horizontal line or XY arc";
+        let path = motion.curve.prepare(tolerance_mm)?;
+        let axis =
+            crate::verification::AxisSpan::new(motion, &path, [0., 1.]).ok_or(unsupported)?;
+        let mut others = Vec::with_capacity(queued.len());
+        for m in queued {
+            let path = m.curve.prepare(tolerance_mm)?;
+            others.push(crate::verification::AxisSpan::new(m, &path, [0., 1.]).ok_or(unsupported)?);
+        }
+        // Everything is taken as swept out to a little beyond the radius: a
+        // cell is left out only when that is no doubt.
+        let reach = radius + 64. * tolerance_mm;
+        let half = [self.step[0] / 2., self.step[1] / 2.];
+        let near = reach + half[0].hypot(half[1]);
+        let bounds = path.bounds();
+        let z = bounds.min[2];
+        let mut cells = vec![];
+        let Some(rect) = self.rect(
+            [bounds.min[0] - near, bounds.min[1] - near],
+            [bounds.max[0] + near, bounds.max[1] + near],
+        ) else {
+            return Ok(cells);
+        };
+        let first = self.committed_columns.own_from(&motion.operation);
+        for y in rect.y0..=rect.y1 {
+            cancelled(cancel)?;
+            for x in rect.x0..=rect.x1 {
+                let index = y * self.nx + x;
+                if self.cells[index].upper_mm <= z + rest {
+                    continue;
+                }
+                let Some(c) = self.cell_center(index) else {
+                    continue;
+                };
+                if axis.distance(c) > near {
+                    continue;
+                }
+                let (lo, hi) = (
+                    [c[0] - half[0], c[1] - half[1]],
+                    [c[0] + half[0], c[1] + half[1]],
+                );
+                let mut work = UNION_WORK;
+                let mut columns = vec![];
+                let known = self.committed_columns.overlapping(
+                    first,
+                    [lo, hi],
+                    z,
+                    f64::INFINITY,
+                    &mut work,
+                    &mut columns,
+                );
+                let swept = |p: Point| {
+                    axis.distance(p) <= reach
+                        || others.iter().any(|o| o.distance(p) <= reach)
+                        || columns.iter().any(|w| w.sweep.contains_ball(p, 0., z))
+                };
+                if !known
+                    || [lo, hi, [lo[0], hi[1]], [hi[0], lo[1]], c]
+                        .into_iter()
+                        .all(swept)
+                {
+                    cells.push(c);
+                }
+            }
+        }
+        Ok(cells)
+    }
     pub fn enable_contact_queries(
         &mut self,
         cancel: &impl CancelSignal,
@@ -3233,6 +3320,75 @@ pub(crate) mod front_coverage_tests {
         }
         (stock, union)
     }
+    #[test]
+    fn a_sweep_settles_only_cells_it_was_said_to() {
+        // Two passes 3.999 mm apart with a 4 mm cutter: nothing stands
+        // between them, but they overlap by a micrometre, finer than the
+        // union rule splits a cell, so the 0.4 mm cells across the seam (at
+        // y = 15) keep the stock top. The next move across the seam brings
+        // them down, though it finds nothing to cut.
+        let seam = [(4., 22., 13., 5.), (4., 22., 16.999, 5.)];
+        let (stock, _) = passes(&seam);
+        assert_eq!(upper_at(&stock, [12., 14.99]), 10.);
+        let (_, tool, motion) = native_fixture();
+        let tool = tool.prepare().unwrap();
+        let along = |id: u64, y: f64, x: [f64; 2]| {
+            let mut m = motion.clone();
+            m.id = id;
+            m.curve = Curve::Line {
+                start: [x[0], y, 5.],
+                end: [x[1], y, 5.],
+            };
+            m
+        };
+        let lowered = |stock: &Stock, m: &Motion| -> Vec<Point> {
+            let delta = stock
+                .preview_sweep(&tool, m, 1., SweepOptions::default(), &crate::stock::NEVER)
+                .unwrap();
+            let down = delta
+                .changes
+                .iter()
+                .filter(|c| c.after.upper_mm < c.before.upper_mm);
+            down.map(|c| stock.cell_center(c.index as usize).unwrap())
+                .collect()
+        };
+        let said = |stock: &Stock, m: &Motion, queued: &[Motion]| {
+            stock
+                .cells_a_sweep_may_settle(m, 2., 1.6e-4, 1e-5, queued, &crate::stock::NEVER)
+                .unwrap()
+        };
+        // Along the seam, beside it, and off it where real stock stands.
+        for y in [15., 14.2, 13.3, 16.1, 18., 11.] {
+            let m = along(9, y, [6., 20.]);
+            let (down, said) = (lowered(&stock, &m), said(&stock, &m, &[]));
+            assert!(down.iter().all(|c| said.contains(c)), "y = {y}");
+        }
+        let m = along(9, 15., [6., 20.]);
+        assert!(lowered(&stock, &m).len() > 20);
+        // A move along the first pass can settle nothing but the seam's row.
+        let row = said(&stock, &along(9, 13., [8., 18.]), &[]);
+        assert!(!row.is_empty());
+        assert!(row.iter().all(|c| (c[1] - 15.).abs() < 1e-9), "{row:?}");
+        // Two moves that settle cells between them: the second is told of
+        // the first, which is queued before it and committed by then.
+        let (one, two) = (along(10, 18.2, [6., 20.]), along(11, 19.4, [6., 20.]));
+        let told = said(&stock, &two, std::slice::from_ref(&one));
+        let mut after = stock.clone();
+        let delta = after
+            .preview_sweep(
+                &tool,
+                &one,
+                1.,
+                SweepOptions::default(),
+                &crate::stock::NEVER,
+            )
+            .unwrap();
+        after.apply_delta(&delta).unwrap();
+        let down = lowered(&after, &two);
+        assert!(!down.is_empty());
+        assert!(down.iter().all(|c| told.contains(c)));
+    }
+
     #[test]
     fn restored_columns_lower_the_same_cells_as_an_uninterrupted_run() {
         // Two passes, the state kept and put back onto a stock rebuilt from

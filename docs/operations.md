@@ -673,6 +673,21 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   [3D roughing](#3d-roughing-roughing-restroughing) for the proof and the
   report fields, which each level carries). A `max_engagement_deg` below that
   angle narrows the width further.
+- **The passes hold the engagement; the wall pass takes the cusps.** Each
+  level ends with one pass round every wall, on the walls' exact offset. The
+  passes before it end where they come to a wall instead of running on along
+  it with a sliver of engagement, and none is started for the cusp between a
+  pass's arc and the wall. So the wall pass meets, beside the skin the
+  passes always leave (about 1.9 cells of the steering grid), cusps up to
+  0.3 of the stepover deeper, and nowhere more than 0.75 of the stepover:
+  on a straight wall it stays within the engagement limit like any pass.
+  Where a wall cannot be cut that way (no way onto it, or a
+  `max_corner_engagement_deg` it would exceed) the passes clear the cusps
+  first. A pocket whose walls need an even skin for the last cut gets it from
+  a finishing `Contour`, as after any roughing.
+- **A pass starts where it meets material**: the stay-down link before it
+  goes straight on to the first contact, or as far towards it as that way is
+  proven to meet nothing. No cutting move runs through air from end to end.
 - **Corner engagement (#25):** for a pocket where a hard angle is required,
   use `AdaptivePocket(..., max_corner_engagement_deg=150)`. The limit
   (1–170 degrees) applies to horizontal cutting and stay-down links, including
@@ -754,9 +769,12 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   - `link_feed_mm_min`: between passes the cutter returns at depth across
     stock it has already cut (a stay-down link). Without this option those
     links run at `feed_mm_min`. With it, each stretch of a link (at most
-    2 mm) whose whole cutter footprint the committed stock's cell bounds
-    prove clear of stock runs at this feed; a stretch that may touch stock
-    (beside a wall's skin, or entering the next pass) keeps `feed_mm_min`.
+    2 mm) proven clear of stock runs at this feed: by the committed stock's
+    cell bounds under the whole cutter, or by the committed cuts themselves
+    where no stock cell can change either. A stretch that may touch stock
+    keeps `feed_mm_min`, and so does the last bit of a link that leads onto
+    a cut, whatever is proven: the cutter comes to the material at the feed
+    it cuts it with.
     There is no default: declare the feed your machine should reposition at.
     On a 50 x 30 x 8 mm pocket (10 mm cutter, 3 mm stepover, 600 mm/min) the
     links are 705 mm against 1,333 mm of cutting; see
@@ -898,8 +916,15 @@ refused with its location: export the mesh with shared edge vertices
     radii); this is an analytic line certificate, not an angular tolerance
     or an endpoint check. Curved strokes still need the ordinary whole-stroke
     query to settle.
-    This needs an entry that allows a helix or a ramp; with
-    `StockEdgeEntry(helix=None)` the operation stops and names the place. Its
+    This needs an entry that allows a helix or a ramp. With
+    `StockEdgeEntry(helix=None)` a pass that has cut something ends before
+    the stroke (`pass_ends_unproven`), and what is left is cut from another
+    start: a pass that runs into the mouth between two walls that close in
+    has often no proven way on where one that starts beside the remainder
+    has. When no stroke is proven from a start either, the operation stops
+    and names the place, unless less is left there than one step of a pass
+    at half the declared width takes: that is left, and `diagnostics` says
+    where and how much. Its
     message says the material *may be* confined, because what it names is a
     stroke the proof could not settle: a proven bound is what shows
     confinement. A stroke whose bound the wider query leaves unresolved is
@@ -1020,9 +1045,11 @@ refused with its location: export the mesh with shared edge vertices
   `feed_mm_min`. Reported per layer as `cleared_links` and
   `cleared_link_mm` (#643). For engagement-front clearing,
   `link_feed_mm_min` (opt-in, on `Roughing`) feeds the stay-down links at
-  that rate wherever the committed stock's whole-cell upper bounds prove the
-  cutter's footprint clear of stock (checked in stretches of at most 2 mm);
-  any stretch that may touch stock keeps `feed_mm_min`. Reported per layer as
+  that rate wherever the committed stock's whole-cell upper bounds, or the
+  committed cuts where no cell can change either, prove the cutter's
+  footprint clear of stock (checked in stretches of at most 2 mm); any
+  stretch that may touch stock keeps `feed_mm_min`, and so does the last bit
+  of a link before the cut it leads onto. Reported per layer as
   `fast_links` and `fast_link_mm`. `link_chip_thinning` (opt-in, needs
   `link_feed_mm_min`) also speeds up stretches that may touch stock lightly:
   a tooth at angle t from the feed direction cuts a chip fz·cos(t) and meets

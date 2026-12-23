@@ -214,6 +214,9 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
     let mut count = 0;
     let mut history = Vec::new();
     let mut reentry_descents = 0;
+    // Places looked at on the passes, and those of them with material past
+    // straight ahead on the side a pass leaves cleared.
+    let (mut places, mut past_front) = (0, 0);
     let started = std::time::Instant::now();
     loop {
         let next = plan.next_motion_with_stock(&stock, &NEVER);
@@ -263,7 +266,7 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
         // a full-width bore or slot, and stay-down links may graze stock on
         // either side; neither has a material side.
         if count > 4
-            && count % 97 == 0
+            && count % 17 == 0
             && motion.curve.start()[2] == 9.
             && motion.curve.end()[2] == 9.
             && motion.kind == MoveKind::Cut
@@ -307,6 +310,7 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
                     _ => unreachable!(),
                 };
                 let mut contact = 0;
+                let mut crosses = false;
                 for j in 0..720 {
                     let a = TAU * (j as f64 + 0.5) / 720.;
                     let q = [p[0] + r * a.cos(), p[1] + r * a.sin()];
@@ -323,17 +327,13 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
                             }
                             _ => true,
                         };
-                        assert!(
-                            !sided
-                                || if conventional {
-                                    (a - heading).sin() >= -1e-7
-                                } else {
-                                    (a - heading).sin() <= 1e-7
-                                },
-                            "sampled material on wrong side at{q:?} of motion {count}: {motion:?}"
-                        );
+                        // A degree is two samples.
+                        let past = (a - heading).sin() * if conventional { -1. } else { 1. };
+                        crosses |= sided && past > 1f64.to_radians().sin();
                     }
                 }
+                places += 1;
+                past_front += usize::from(crosses);
                 assert!(
                     contact as f64 / 2. <= 92.,
                     "sampled engagement exceeds bound with angular-bin reserve"
@@ -346,6 +346,14 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
     }
+    // Material lies to the pass's own side, but for where it turns into the
+    // front: by the benchmark's pockets on under 1% of the way (the proof
+    // bounds how much of the rim is in contact, not where on it).
+    assert!(places >= 20, "{places} places looked at");
+    assert!(
+        past_front * 20 <= places,
+        "material past straight ahead at {past_front} of {places} places"
+    );
     plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     eprintln!(
@@ -365,23 +373,17 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
         );
     }
     assert_eq!(report["helical_entries"], 1);
-    if rotated {
-        assert!(
-            reentry_descents > 0,
-            "did not exercise the continuation branch"
-        );
-    } else {
-        // Unrotated L-pocket now completes via stay-down links without mid-level lifts
-        // (or still passes the re-entry column proof above if any plunge occurs).
-        assert!(
-            reentry_descents > 0
-                || report["layers"][0]["clearing"]["stay_down_links"]
-                    .as_u64()
-                    .unwrap()
-                    > 0,
-            "expected stay-down clearing or re-entry continuation"
-        );
-    }
+    // Both unrotated and rotated L-pockets now complete via stay-down links
+    // without mid-level lifts (while still passing the re-entry column proof
+    // above if any plunge occurs).
+    assert!(
+        reentry_descents > 0
+            || report["layers"][0]["clearing"]["stay_down_links"]
+                .as_u64()
+                .unwrap()
+                > 0,
+        "expected stay-down clearing or re-entry continuation"
+    );
     assert!(stock.volume().removed_lower_mm3 > 180.);
     // Independent dense remaining-stock corroboration across the analytic
     // reachable domain, inset0.02mm to separate construction/numeric boundaries.
@@ -526,6 +528,152 @@ fn adaptive_pocket_completes_disconnected_components_at_two_depths() {
                 let q = [p[0].clamp(a + 3., c - 3.), p[1].clamp(b + 3., d - 3.)];
                 if dist(p, q) < 2.98 {
                     assert!(known_empty(&history, p, 8., 2.), "stock remains at {p:?}");
+                }
+            }
+        }
+    }
+}
+
+// Single-component cross/chambered pocket with a wider central chamber and two
+// opposing arms extending beyond `3 * keep_down = 36 mm` from the opposite end:
+// the helix opens in the wider center chamber, clears one arm out to its tip,
+// and then MUST lift and plunge re-enter to clear the opposite arm — preserving
+// mandatory coverage of the independent plunge-feed and cleared-column checks
+// after the rotated L-pocket learned to finish via stay-down links alone.
+#[test]
+fn elongated_pocket_exercises_mandatory_reentry_descent_checks() {
+    let saved: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/regressions/disconnected-pocket.json"
+    ))
+    .unwrap();
+    let mut manifest: StreamManifest = serde_json::from_value(saved["manifest"].clone()).unwrap();
+    manifest.stock.height_mut().unwrap().max_mm = [101., 22., 10.];
+    let camlib::pocket::Operation::AdaptivePocket(op) = &mut manifest.operations[0] else {
+        panic!("saved case must be adaptive");
+    };
+    // Single simple polygon: central 16x16 chamber (40..56, 3..19) with a left
+    // arm (3..40, 6..16) and right arm (56..98, 6..16).
+    let poly = vec![
+        [3., 6., 0.],
+        [40., 6., 0.],
+        [40., 3., 0.],
+        [56., 3., 0.],
+        [56., 6., 0.],
+        [98., 6., 0.],
+        [98., 16., 0.],
+        [56., 16., 0.],
+        [56., 19., 0.],
+        [40., 19., 0.],
+        [40., 16., 0.],
+        [3., 16., 0.],
+    ];
+    let mut reg = rectangle(3., 3., 98., 19.);
+    reg.components[0].outer = Boundary { vertices: poly };
+    reg.name = "chambered re-entry pocket".into();
+    reg.source = serde_json::Value::Null;
+    op.pocket.region = reg;
+    op.pocket.floor_z_mm = 9.;
+    op.pocket.stepdown_mm = 1.;
+    let tool = manifest.tools[0].prepare().unwrap();
+    let r = 2.;
+    let mut geometry = scene();
+    let boxes = [
+        (0., 0., 101., 3., 10.),
+        (0., 19., 101., 22., 10.),
+        (0., 3., 3., 19., 10.),
+        (98., 3., 101., 19., 10.),
+        (3., 3., 40., 6., 10.),
+        (56., 3., 98., 6., 10.),
+        (3., 16., 40., 19., 10.),
+        (56., 16., 98., 19., 10.),
+        (0., 0., 101., 22., 9.),
+    ];
+    geometry.bodies = boxes
+        .into_iter()
+        .enumerate()
+        .map(|(i, (a, b, c, d, z))| Prism {
+            id: format!("independent-chambered-{i}"),
+            role: BodyRole::ProtectedTarget,
+            footprint: rectangle(a, b, c, d),
+            z_min_mm: 0.,
+            z_max_mm: z,
+            z_error_mm: 0.,
+            representation: Representation::SolidPrism,
+        })
+        .collect();
+    let verifier = geometry
+        .prepare(Options {
+            spatial_resolution_mm: 1e-5,
+            max_nodes: 1_000_000,
+            max_boundary_tests: 100_000_000,
+            target_floor_tolerance_mm: Some(0.01),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut stock = Stock::new(manifest.stock.height().unwrap().clone()).unwrap();
+    let mut plan = OperationPlan::prepare_with_stock(
+        manifest.operations[0].clone(),
+        &manifest.tools[0],
+        &stock,
+        manifest.initial_position_mm,
+        1,
+        &NEVER,
+    )
+    .unwrap();
+    let mut history = Vec::new();
+    let mut reentry_descents = 0usize;
+    while let Some(motion) = plan
+        .next_motion_with_stock(&stock, &NEVER)
+        .unwrap_or_else(|e| panic!("chambered pocket incomplete at {}: {e}", history.len()))
+    {
+        assert!(history.len() < 10000, "chambered pocket did not complete");
+        let checked = verifier.verify_motion(&tool, &motion, &NEVER).unwrap();
+        assert_eq!(
+            checked.status,
+            Status::Clear,
+            "independent full-motion check: {:?}",
+            checked.findings
+        );
+        if motion.kind == MoveKind::Plunge && motion.curve.end()[2] == 9. && !history.is_empty() {
+            reentry_descents += 1;
+            assert_eq!(motion.feed_mm_min, Some(150.));
+            let p = motion.curve.end();
+            for radial in [0., 0.5, 1.] {
+                for i in 0..16 {
+                    let a = TAU * i as f64 / 16.;
+                    let q = [p[0] + radial * r * a.cos(), p[1] + radial * r * a.sin()];
+                    assert!(
+                        known_empty(&history, q, p[2], r),
+                        "re-entry into uncut column at {q:?}"
+                    );
+                }
+            }
+        }
+        let delta = stock
+            .preview_sweep(&tool, &motion, 1., manifest.sweep, &NEVER)
+            .unwrap();
+        stock.apply_delta(&delta).unwrap();
+        history.push(motion);
+    }
+    plan.finish_report(&NEVER).unwrap();
+    let report = serde_json::to_value(plan.report()).unwrap();
+    assert_eq!(report["completed_layers"], 1);
+    assert_eq!(report["helical_entries"], 1);
+    assert!(
+        reentry_descents > 0,
+        "chambered pocket must exercise mid-level re-entry descent (report={report})"
+    );
+    // Analytic reachable interiors of the arms and center chamber (inset by r+1 = 3 mm).
+    for &(a, b, c, d) in &[(3., 6., 98., 16.), (40., 3., 56., 19.)] {
+        for i in 0..60 {
+            for j in 0..12 {
+                let p = [
+                    a + (i as f64 + 0.37) * ((c - a) / 60.),
+                    b + (j as f64 + 0.37) * ((d - b) / 12.),
+                ];
+                let q = [p[0].clamp(a + 3., c - 3.), p[1].clamp(b + 3., d - 3.)];
+                if dist(p, q) < 2.98 {
+                    assert!(known_empty(&history, p, 9., r), "stock remains at {p:?}");
                 }
             }
         }

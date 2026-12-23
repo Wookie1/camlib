@@ -8,7 +8,10 @@ use crate::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::f64::consts::{PI, TAU};
+use std::{
+    f64::consts::{PI, TAU},
+    rc::Rc,
+};
 
 mod angular;
 pub(crate) mod cover;
@@ -496,7 +499,21 @@ impl IndexStack {
     }
 }
 
-#[derive(Clone, Copy)]
+/// What a query over a stretch of a motion leaves for one over a part of it.
+///
+/// An angle of the cutter's rim is clear over a stretch when it is clear at
+/// every place of it, so it is clear over any part. A part therefore starts
+/// from `clear`, and needs only the supports that can reach what that leaves
+/// open, `supports`: every other one could clear nothing that is not clear.
+/// `contact_upper` bounds the contact at every place of the stretch, and so
+/// of the part.
+struct Held {
+    clear: Vec<[f64; 2]>,
+    supports: Vec<usize>,
+    contact_upper: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Metric {
     Total,
     /// Contact on the leading side only: the trailing side is the cutter's
@@ -1080,9 +1097,9 @@ impl EngagementScene {
         metric: Metric,
         cancel: &impl CancelSignal,
     ) -> Result<EngagementReport, String> {
-        self.check_metric_mode::<true>(motion, radius, max_angle_deg, options, metric, cancel)
+        self.check_metric_mode::<true, true>(motion, radius, max_angle_deg, options, metric, cancel)
     }
-    fn check_metric_mode<const REFUTE: bool>(
+    fn check_metric_mode<const REFUTE: bool, const HOLD: bool>(
         &self,
         motion: &Motion,
         radius: f64,
@@ -1092,7 +1109,7 @@ impl EngagementScene {
         cancel: &impl CancelSignal,
     ) -> Result<EngagementReport, String> {
         let mut report = EMPTY_REPORT;
-        self.check_metric_into::<REFUTE>(
+        self.check_metric_into::<REFUTE, HOLD>(
             motion,
             radius,
             max_angle_deg,
@@ -1115,7 +1132,7 @@ impl EngagementScene {
         cancel: &impl CancelSignal,
     ) -> Result<EngagementReport, String> {
         let mut report = EMPTY_REPORT;
-        let result = self.check_metric_into::<true>(
+        let result = self.check_metric_into::<true, true>(
             motion,
             radius,
             max_angle_deg,
@@ -1128,7 +1145,7 @@ impl EngagementScene {
         result
     }
     #[allow(clippy::too_many_arguments)]
-    fn check_metric_into<const REFUTE: bool>(
+    fn check_metric_into<const REFUTE: bool, const HOLD: bool>(
         &self,
         motion: &Motion,
         radius: f64,
@@ -1180,8 +1197,10 @@ impl EngagementScene {
         // Only a root certificate may be reused. It covers every position of
         // this one motion; pose rejection and subdivisions cannot populate it.
         let mut whole_side_proved = false;
-        let mut stack = vec![(0., 1., 0u8)];
-        while let Some((a, b, depth)) = stack.pop() {
+        // (The side metric reads the history in its own order, `refute_side`.)
+        let hold = HOLD && !matches!(metric, Metric::WrongSide { .. });
+        let mut stack: Vec<(f64, f64, u8, Option<Rc<Held>>)> = vec![(0., 1., 0, None)];
+        while let Some((a, b, depth, parent)) = stack.pop() {
             if cancel.is_cancelled() {
                 return Err("engagement query cancelled".into());
             }
@@ -1211,6 +1230,7 @@ impl EngagementScene {
                 report.upper_angle_deg = report.upper_angle_deg.max(upper.to_degrees());
                 continue;
             }
+            let mut held = None;
             let Some(upper) = self.angular_bound::<REFUTE>(
                 &span,
                 radius,
@@ -1219,6 +1239,8 @@ impl EngagementScene {
                 metric,
                 max_angle_deg,
                 &mut whole_side_proved,
+                parent.as_deref(),
+                hold.then_some(&mut held),
                 cancel,
             )?
             else {
@@ -1229,6 +1251,7 @@ impl EngagementScene {
                 report.upper_angle_deg = report.upper_angle_deg.max(deg);
                 continue;
             }
+            let held = held.map(Rc::new);
             if depth == 0 {
                 // Rejection only. If the root cannot be admitted, avoid
                 // subdividing a long prefix before discovering an unproved
@@ -1258,6 +1281,8 @@ impl EngagementScene {
                         metric,
                         max_angle_deg,
                         &mut whole_side_proved,
+                        held.as_deref(),
+                        None,
                         cancel,
                     )?
                     else {
@@ -1275,8 +1300,8 @@ impl EngagementScene {
                 return Ok(unresolved(report.clone(), UnresolvedReason::Resolution));
             }
             let mid = (a + b) / 2.;
-            stack.push((mid, b, depth + 1));
-            stack.push((a, mid, depth + 1));
+            stack.push((mid, b, depth + 1, held.clone()));
+            stack.push((a, mid, depth + 1, held));
         }
         Ok(report.clone())
     }
@@ -1290,6 +1315,8 @@ impl EngagementScene {
         metric: Metric,
         max_angle_deg: f64,
         whole_side_proved: &mut bool,
+        parent: Option<&Held>,
+        held: Option<&mut Option<Held>>,
         cancel: &impl CancelSignal,
     ) -> Result<Option<f64>, String> {
         #[cfg(feature = "profile-planning")]
@@ -1307,7 +1334,7 @@ impl EngagementScene {
         let numeric = 2048. * f64::EPSILON * (1. + scale + r);
         let pad = (8. * (numeric / r).sqrt()).min(PI);
         let forbidden = forbidden_sector(span, pad, metric);
-        let mut intervals = vec![];
+        let mut intervals = parent.map_or(vec![], |held| held.clear.clone());
         if matches!(metric, Metric::Leading)
             && let Some([lo, hi]) = trail_sector(span, r, pad)
         {
@@ -1345,7 +1372,8 @@ impl EngagementScene {
             );
         }
         let delta = span.path.length_mm() * (span.b - span.a) / 2. + span.error;
-        let mut contact_upper = TAU;
+        let mut contact_upper = parent.map_or(TAU, |held| held.contact_upper);
+        let mut tested = held.is_some().then(Vec::new);
         let mut side_proved = *whole_side_proved;
         let x_bounds = span.projection([1., 0.]);
         let y_bounds = span.projection([0., 1.]);
@@ -1375,8 +1403,15 @@ impl EngagementScene {
                 Refutation::Covered => (report.support_tests, report.index_visits) = saved,
             }
         }
-        let mut stack = IndexStack::new(&self.roots);
-        while let Some(node) = stack.pop() {
+        let mut stack = IndexStack::new(if parent.is_some() { &[] } else { &self.roots });
+        let mut listed = parent.map_or(&[][..], |held| &held.supports).iter();
+        loop {
+            // The whole history from the index, or what a longer stretch left.
+            let (node, listed) = match (stack.pop(), listed.next()) {
+                (Some(node), _) => (node, None),
+                (None, Some(id)) => (0, Some(*id)),
+                (None, None) => break,
+            };
             if cancel.is_cancelled() {
                 return Err("engagement query cancelled".into());
             }
@@ -1384,21 +1419,30 @@ impl EngagementScene {
                 return Ok(None);
             }
             report.index_visits += 1;
-            let node = &self.index[node];
-            if node.min_floor > p3[2] {
-                continue;
-            }
-            if (0..2).any(|k| bounds[1][k] < node.bounds[0][k] || bounds[0][k] > node.bounds[1][k])
-            {
-                continue;
-            }
-            if let Some(children) = node.children {
-                stack.extend(children);
-                continue;
-            }
-            let support = &self.supports[node.support.unwrap()];
+            let apart =
+                |b: &[Point; 2]| (0..2).any(|k| bounds[1][k] < b[0][k] || bounds[0][k] > b[1][k]);
+            let id = if let Some(id) = listed {
+                if apart(&self.supports[id].bounds) {
+                    continue;
+                }
+                id
+            } else {
+                let node = &self.index[node];
+                if node.min_floor > p3[2] || apart(&node.bounds) {
+                    continue;
+                }
+                if let Some(children) = node.children {
+                    stack.extend(children);
+                    continue;
+                }
+                node.support.unwrap()
+            };
+            let support = &self.supports[id];
             if support.floor > p3[2] {
                 continue;
+            }
+            if let Some(tested) = &mut tested {
+                tested.push(id);
             }
             if report.support_tests + report.index_visits >= limit {
                 return Ok(None);
@@ -1612,17 +1656,101 @@ impl EngagementScene {
         }
         intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
         let interval_terms = intervals.len();
-        Ok(Some(
-            interval_metric_bound(
-                &intervals,
-                forbidden,
-                side_proved,
-                metric,
+        let upper = interval_metric_bound(
+            &intervals,
+            forbidden,
+            side_proved,
+            metric,
+            contact_upper,
+            interval_terms,
+        )
+        .1;
+        if let (Some(held), Some(tested)) = (held, tested)
+            && upper.to_degrees().min(360.) > max_angle_deg
+        {
+            let (clear, open) = merged(&intervals);
+            *held = Some(Held {
+                supports: self.reaching(&open, tested, p, r, delta + numeric),
+                clear,
                 contact_upper,
-                interval_terms,
-            )
-            .1,
-        ))
+            });
+        }
+        Ok(Some(upper))
+    }
+}
+
+/// Sorted intervals joined where they meet, and what they leave open of the
+/// whole circle.
+fn merged(intervals: &[[f64; 2]]) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    let (mut clear, mut open): (Vec<[f64; 2]>, _) = (vec![], vec![]);
+    let mut end = 0.;
+    for i in intervals {
+        if i[1] <= end {
+            continue;
+        }
+        match clear.last_mut() {
+            Some(last) if i[0] <= end => last[1] = i[1],
+            _ => {
+                if i[0] > end {
+                    open.push([end, i[0]]);
+                }
+                clear.push(*i);
+            }
+        }
+        end = i[1];
+    }
+    if end < TAU {
+        open.push([end, TAU]);
+    }
+    (clear, open)
+}
+
+/// The longest stretch of open rim enclosed by one disk (rad): the disks
+/// round shorter ones are smaller, and let fewer supports through.
+const OPEN_PIECE_RAD: f64 = 0.25;
+
+impl EngagementScene {
+    /// Those of `supports` that may clear an angle of `open` at some place of
+    /// a stretch whose cutter centres all lie within `off` of `p`.
+    ///
+    /// The rim points at the angles from `t - w` to `t + w` lie within
+    /// `2 r sin(w / 2)` of the one at `t`, and at any place of the stretch
+    /// within `off` more. A support clears a rim point only nearer to its
+    /// path than its radius, so one farther than the sum from that point
+    /// clears none of them, there or anywhere in the stretch.
+    fn reaching(
+        &self,
+        open: &[[f64; 2]],
+        supports: Vec<usize>,
+        p: Point,
+        r: f64,
+        off: f64,
+    ) -> Vec<usize> {
+        let mut disks: Vec<(Point, f64)> = vec![];
+        for [lo, hi] in open {
+            let pieces = ((hi - lo) / OPEN_PIECE_RAD).ceil().max(1.);
+            let half = (hi - lo) / pieces / 2.;
+            for i in 0..pieces as usize {
+                let (sin, cos) = metallic::sincos(lo + (2 * i + 1) as f64 * half);
+                disks.push((
+                    [p[0] + r * cos, p[1] + r * sin],
+                    2. * r * metallic::sin(half / 2.) + off,
+                ));
+            }
+        }
+        let mut kept = supports;
+        kept.retain(|id| {
+            let support = &self.supports[*id];
+            // A filled disk bounds the contact as a whole, whatever is open.
+            matches!(support.shape, Shape::Arc { sweep, .. } if sweep.abs() >= TAU)
+                || disks.iter().any(|(q, wide)| {
+                    let reach = support.radius + support.error + wide;
+                    let reach = reach + 1e-9 * (1. + reach);
+                    !certainly_farther(&support.shape, *q, reach)
+                        && shape_distance(&support.shape, *q) <= reach
+                })
+        });
+        kept
     }
 }
 
@@ -2991,7 +3119,8 @@ mod full_column_tests {
         };
         let mut refuted = 0;
         let mut compared = 0;
-        for _ in 0..60 {
+        let (mut halved, mut work) = (0, [0u64; 2]);
+        for _ in 0..100 {
             let mut history = vec![];
             let mut at = [next() * 8. - 4., next() * 8. - 4.];
             for i in 0..(5 + (next() * 40.) as usize) {
@@ -3093,7 +3222,7 @@ mod full_column_tests {
                     };
                     let (fast, full) = (
                         scene
-                            .check_metric_mode::<true>(
+                            .check_metric_mode::<true, true>(
                                 &query,
                                 radius,
                                 angle,
@@ -3103,7 +3232,7 @@ mod full_column_tests {
                             )
                             .map_err(|e| e.to_string()),
                         scene
-                            .check_metric_mode::<false>(
+                            .check_metric_mode::<false, true>(
                                 &query,
                                 radius,
                                 angle,
@@ -3128,10 +3257,95 @@ mod full_column_tests {
                         _ => assert_eq!(format!("{fast:?}"), format!("{full:?}")),
                     }
                 }
+                // Parts of a stretch that take over what is known of the whole
+                // come to what the whole history gives, and to no less than
+                // the contact there is.
+                if options.max_work < EngagementOptions::default().max_work {
+                    continue;
+                }
+                // Somewhat under what the whole stretch is bounded by, so that
+                // it takes halving.
+                let part = 0.85 + 0.15 * next();
+                for metric in [Metric::Total, Metric::Leading] {
+                    let options = EngagementOptions {
+                        resolution_mm: 0.02,
+                        ..options
+                    };
+                    let run = |hold: bool, angle: f64| {
+                        let query = &query;
+                        if hold {
+                            scene.check_metric_mode::<true, true>(
+                                query,
+                                radius,
+                                angle,
+                                options,
+                                metric,
+                                &crate::stock::NEVER,
+                            )
+                        } else {
+                            scene.check_metric_mode::<true, false>(
+                                query,
+                                radius,
+                                angle,
+                                options,
+                                metric,
+                                &crate::stock::NEVER,
+                            )
+                        }
+                    };
+                    let whole = run(false, 360.).unwrap().upper_angle_deg;
+                    if whole < 1e-3 {
+                        // No contact: what is left is the bound's own reserve
+                        // for rounding, which grows with the intervals read.
+                        continue;
+                    }
+                    let angle = part * whole;
+                    let (held, plain) = (run(true, angle).unwrap(), run(false, angle).unwrap());
+                    let told = format!("{query:?}: {held:?} against {plain:?}");
+                    let bounded = |r: &EngagementReport| r.status == EngagementStatus::Bounded;
+                    assert_eq!(bounded(&held), bounded(&plain), "{told}");
+                    if !bounded(&held) {
+                        assert_eq!(held.reason, plain.reason, "{told}");
+                        continue;
+                    }
+                    assert!(
+                        (held.upper_angle_deg - plain.upper_angle_deg).abs() < 1e-6,
+                        "{told}"
+                    );
+                    if plain.maximum_depth > 1 {
+                        halved += 1;
+                        work[0] += held.support_tests + held.index_visits;
+                        work[1] += plain.support_tests + plain.index_visits;
+                    }
+                    if matches!(metric, Metric::Total) {
+                        let path = query.curve.prepare(1e-6).unwrap();
+                        for k in 0..=24 {
+                            let at = path.position(k as f64 / 24.).unwrap();
+                            let touched = (0..720)
+                                .filter(|i| {
+                                    let t = (*i as f64 + 0.5) / 720. * TAU;
+                                    let q = [at[0] + radius * t.cos(), at[1] + radius * t.sin()];
+                                    let inside = (0..2)
+                                        .all(|k| q[k] > spec.min_mm[k] && q[k] < spec.max_mm[k]);
+                                    inside
+                                        && !scene.supports.iter().any(|s| {
+                                            s.floor <= 5.
+                                                && shape_distance(&s.shape, q) < s.radius + s.error
+                                        })
+                                })
+                                .count();
+                            // (A sample every half degree: an arc of contact
+                            // reads up to one sample long for each arc.)
+                            assert!(touched as f64 / 2. <= held.upper_angle_deg + 4., "{told}");
+                        }
+                    }
+                }
             }
         }
         assert!(compared > 1000, "{compared}");
         assert!(refuted > 100, "few rejections exercised: {refuted}");
+        assert!(halved > 100, "few halved stretches: {halved}");
+        assert!(3 * work[0] < 2 * work[1], "work {work:?}");
     }
 
     #[test]

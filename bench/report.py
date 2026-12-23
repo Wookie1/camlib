@@ -210,6 +210,9 @@ def _engagement(data):
         f"  shares are of this length: *over* is more than {over:g}° above the limit, *within",
         f"  10°* is from 10° under the limit to {over:g}° over it, then 10–20° under, more than",
         "  20° under, and *nothing*: cutting moves whose rim touches no material.",
+        "- *Clearing held*: of a pocket's cutting without its wall passes, the share at",
+        "  80% of the limit or more, and in brackets its length. *Empty cuts*: cutting",
+        "  moves that touch nothing from end to end.",
         "- *Links*: stay-down moves at depth between passes, and the share of their",
         "  length that touches nothing. *Entry feed*: horizontal moves made at the",
         "  entry feed because their contact is not proven within the limit, with their",
@@ -220,8 +223,9 @@ def _engagement(data):
         "  failing on them.",
         "",
         "| Toolpath | Issue | Workload | Limit ° | Cutting mm | Mean ° | Max ° | Over | Within 10° | 10–20° under |"
-        " >20° under | Nothing | Link mm (touching nothing) | Entry feed mm (mean °) |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        " >20° under | Nothing | Link mm (touching nothing) | Entry feed mm (mean °) | Clearing held (mm) |"
+        " Empty cuts |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for issue, toolpath, name, op_id, e in sorted(rows, key=lambda r: (r[0], r[2], r[3])):
         mean = "–" if e["mean_deg"] is None else f"{e['mean_deg']:.1f}"
@@ -229,11 +233,15 @@ def _engagement(data):
         entry = f"{e['entry_feed_mm']:.0f}"
         if e["entry_feed_mean_deg"] is not None:
             entry += f" ({e['entry_feed_mean_deg']:.1f})"
+        held = "–"
+        if e.get("clearing_mm") is not None:
+            held = f"{_share(e['clearing_held_share'])} ({e['clearing_mm']:.0f})"
         lines.append(
             f"| {toolpath} | [#{issue}]({ISSUES}/{issue}) | `{name}` ({op_id}) | {e['limit_deg']:.1f} |"
             f" {e['cut_mm']:.0f} | {mean} | {peak} | {_share(e['over_share'])} | {_share(e['within_10_share'])} |"
             f" {_share(e['under_10_20_share'])} | {_share(e['under_20_share'])} | {_share(e['none_share'])} |"
             f" {e['link_mm']:.0f} ({_share(e['link_none_share'])}) | {entry} |"
+            f" {held} | {e.get('empty_cuts', '–')} |"
         )
     return lines
 

@@ -1,0 +1,43 @@
+{
+  "name": "adaptive-pocket-rect-3p0",
+  "operations": {
+    "pocket": {
+      "air_cut_mm": 466.74,
+      "cut_mm": 1849.15,
+      "cycle_seconds_exact_stop": 147.557,
+      "cycle_seconds_tangent": 146.363,
+      "engagement": {
+        "clearing_held_share": 0.9563,
+        "clearing_mm": 868.324,
+        "cut_mm": 1100.213,
+        "empty_cuts": 0,
+        "entry_feed_mean_deg": 103.33,
+        "entry_feed_mm": 42.666,
+        "limit_deg": 66.42,
+        "link_mm": 512.987,
+        "link_none_share": 0.9622,
+        "max_deg": 66.5,
+        "mean_deg": 55.54,
+        "none_share": 0.0044,
+        "over_share": 0.0,
+        "under_10_20_share": 0.0209,
+        "under_20_share": 0.2266,
+        "within_10_share": 0.7481
+      },
+      "link_mm": 512.987,
+      "moves": 274,
+      "plunges": 2,
+      "rapid_mm": 62.602,
+      "removed_mm3": 11255.986,
+      "retracts": 4
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 147.557,
+    "cycle_seconds_tangent": 146.363,
+    "material": null,
+    "moves": 274,
+    "post_error": null,
+    "posted_blocks": 297
+  }
+}
