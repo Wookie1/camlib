@@ -4423,7 +4423,11 @@ impl EngagementFrontPlan {
             0.
         };
         // (Not a stretch of nothing before it.)
-        let judged = if length - last > 1e-3 { length - last } else { 0. };
+        let judged = if length - last > 1e-3 {
+            length - last
+        } else {
+            0.
+        };
         let last = length - judged;
         let at = |d: f64| -> Vec3 {
             if d >= length {
@@ -4493,13 +4497,9 @@ impl EngagementFrontPlan {
             };
             let clear = empty
                 || (quiet
-                    && self.guides.cleared_link(
-                        stretch.a,
-                        stretch.b,
-                        p[2],
-                        stock,
-                        cancel,
-                    )?);
+                    && self
+                        .guides
+                        .cleared_link(stretch.a, stretch.b, p[2], stock, cancel)?);
             let feed = if clear {
                 Some(fast)
             } else if self.chip_thinning {
@@ -5530,9 +5530,9 @@ impl EngagementFrontPlan {
             };
             if i >= changed && kind != MoveKind::Lead {
                 let [low, high] = extent(s)?;
-                let reaches = gone.iter().any(|[a, b]| {
-                    (0..2).all(|k| low[k] <= b[k] + near && a[k] <= high[k] + near)
-                });
+                let reaches = gone
+                    .iter()
+                    .any(|[a, b]| (0..2).all(|k| low[k] <= b[k] + near && a[k] <= high[k] + near));
                 let options = EngagementOptions::default();
                 let motion = self.link_motion(s);
                 if reaches

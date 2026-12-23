@@ -1650,13 +1650,12 @@ impl Stock {
     ) -> Result<Vec<Point>, String> {
         let unsupported = "a sweep's cells need a flat horizontal line or XY arc";
         let path = motion.curve.prepare(tolerance_mm)?;
-        let axis = crate::verification::AxisSpan::new(motion, &path, [0., 1.]).ok_or(unsupported)?;
+        let axis =
+            crate::verification::AxisSpan::new(motion, &path, [0., 1.]).ok_or(unsupported)?;
         let mut others = Vec::with_capacity(queued.len());
         for m in queued {
             let path = m.curve.prepare(tolerance_mm)?;
-            others.push(
-                crate::verification::AxisSpan::new(m, &path, [0., 1.]).ok_or(unsupported)?,
-            );
+            others.push(crate::verification::AxisSpan::new(m, &path, [0., 1.]).ok_or(unsupported)?);
         }
         // Everything is taken as swept out to a little beyond the radius: a
         // cell is left out only when that is no doubt.
@@ -1705,7 +1704,11 @@ impl Stock {
                         || others.iter().any(|o| o.distance(p) <= reach)
                         || columns.iter().any(|w| w.sweep.contains_ball(p, 0., z))
                 };
-                if !known || [lo, hi, [lo[0], hi[1]], [hi[0], lo[1]], c].into_iter().all(swept) {
+                if !known
+                    || [lo, hi, [lo[0], hi[1]], [hi[0], lo[1]], c]
+                        .into_iter()
+                        .all(swept)
+                {
                     cells.push(c);
                 }
             }
