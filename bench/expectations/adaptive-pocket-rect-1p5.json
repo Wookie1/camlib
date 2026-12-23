@@ -14,12 +14,30 @@
       "retracts": 1
     },
     "pocket": {
-      "air_cut_mm": 736.529,
-      "cut_mm": 2387.367,
-      "cycle_seconds_exact_stop": 178.992,
-      "cycle_seconds_tangent": 178.242,
-      "link_mm": 717.132,
-      "moves": 355,
+      "air_cut_mm": 541.633,
+      "cut_mm": 1711.072,
+      "cycle_seconds_exact_stop": 138.143,
+      "cycle_seconds_tangent": 136.852,
+      "engagement": {
+        "clearing_held_share": 0.9172,
+        "clearing_mm": 856.637,
+        "cut_mm": 957.667,
+        "empty_cuts": 0,
+        "entry_feed_mean_deg": 87.21,
+        "entry_feed_mm": 33.463,
+        "limit_deg": 41.41,
+        "link_mm": 531.107,
+        "link_none_share": 0.9891,
+        "max_deg": 41.5,
+        "mean_deg": 36.45,
+        "none_share": 0.0067,
+        "over_share": 0.0,
+        "under_10_20_share": 0.1302,
+        "under_20_share": 0.0279,
+        "within_10_share": 0.8352
+      },
+      "link_mm": 531.107,
+      "moves": 283,
       "plunges": 1,
       "rapid_mm": 82.549,
       "removed_mm3": 11184.0,
@@ -27,11 +45,11 @@
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 263.086,
-    "cycle_seconds_tangent": 262.336,
+    "cycle_seconds_exact_stop": 222.236,
+    "cycle_seconds_tangent": 220.946,
     "material": null,
-    "moves": 379,
+    "moves": 307,
     "post_error": null,
-    "posted_blocks": 544
+    "posted_blocks": 380
   }
 }
