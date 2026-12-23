@@ -1082,7 +1082,7 @@ mod compact_tests {
         }));
         let mut tours = vec![doubled.clone()];
         let mut work = 0;
-        compact_entry_tours(&mut tours, &mut work, &|| false).unwrap();
+        compact_entry_tours(&mut tours, &mut work, &crate::stock::NEVER).unwrap();
         assert_eq!(tours[0].len(), 5002);
         assert_eq!(work, doubled.len() + forward.len());
         let original: std::collections::HashSet<_> =
@@ -1113,7 +1113,7 @@ mod compact_tests {
         };
         let entries = PocketEntries::new(tours, fit, 1e-5).unwrap();
         let route = entries
-            .route([2., 0.], [-1., PI.sin()], 3., &|| false)
+            .route([2., 0.], [-1., PI.sin()], 3., &crate::stock::NEVER)
             .unwrap();
         assert_eq!(route.first().unwrap().start(), [2., 0., 3.]);
         assert_eq!(route.last().unwrap().end(), [-1., PI.sin(), 3.]);

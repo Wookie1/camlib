@@ -105,6 +105,11 @@ def engine_ratios(base, new):
             if p and p["engine_seconds"] > 0:
                 rows.append((w["name"], op_id, p["engine_seconds"], o["engine_seconds"]))
         rows.append((w["name"], "(run)", b["engine"]["run_seconds"], w["engine"]["run_seconds"]))
+        # A lathe run's planning and its rub checks (#252), where both results hold them.
+        for label, field in (("(planning)", "planning_seconds"), ("(rub checks)", "rub_check_seconds")):
+            times = b["engine"].get(field), w["engine"].get(field)
+            if all(times):
+                rows.append((w["name"], label, *times))
     return rows
 
 

@@ -4,17 +4,26 @@ Geometry, stock sweeps, cached delta validation and frame generation stay native
 See docs/python.md for dependency/identity boundaries and current limits.
 """
 
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, field as _field, is_dataclass, replace
 import hashlib
 import json
 import math
 import re
 import threading
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-from .motion import Program, WorkFrame
+from ._buffers import native
+from .motion import Motion, Program, RotaryClamp, ToolChange, WorkFrame
 from .playback import RecordedRun
-from .simulation import Simulation, OperationUpdate, SweepOptions
+from .simulation import (
+    MaterialStage,
+    OperationUpdate,
+    Simulation,
+    SweepOptions,
+    ToolChangeInPlace,
+    VerificationUpdate,
+)
 
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 
@@ -140,8 +149,63 @@ class OperationNode:
 
 
 @dataclass(frozen=True)
+class RotaryMachine:
+    """The machine a setup runs on, when it has rotary joints: its ``camlib.Kinematics`` (the part placed on it by
+    ``part_to_machine``) and the travel of its linear joints, machine X, Y, Z. The setup's tool axis is its
+    ``Setup.frame.z``; the job solves the joint values that give it (``CompiledSetup.rotary``).
+
+    ``rotary_deg`` states them instead, in the kinematics' order. ``crash_model`` (``camlib.machine.MachineModel``
+    with the same kinematics) has the machine's bodies: the move that turns the machine to the setup is then proven
+    clear of them and the fixtures, not of the stock alone."""
+
+    kinematics: object
+    min_mm: tuple
+    max_mm: tuple
+    rotary_deg: tuple | None = None
+    crash_model: object | None = None
+
+    def __post_init__(self):
+        from .kinematics import Kinematics
+
+        if not isinstance(self.kinematics, Kinematics):
+            raise TypeError("a rotary machine needs its camlib.Kinematics")
+        for name in ("min_mm", "max_mm"):
+            value = tuple(float(v) for v in getattr(self, name))
+            if len(value) != 3 or not all(map(math.isfinite, value)):
+                raise ValueError(f"{name} is the finite travel of machine X, Y and Z")
+            object.__setattr__(self, name, value)
+        if self.rotary_deg is not None:
+            value = tuple(float(v) for v in self.rotary_deg)
+            if len(value) != len(self.kinematics.joints):
+                raise ValueError("rotary_deg needs one value for each rotary joint, in the kinematics' order")
+            object.__setattr__(self, "rotary_deg", value)
+
+    def _request(self):
+        out = dict(kinematics=self.kinematics.to_dict(), min_mm=self.min_mm, max_mm=self.max_mm)
+        if self.rotary_deg is not None:
+            out["rotary_rad"] = [math.radians(v) for v in self.rotary_deg] + [0.0] * (2 - len(self.rotary_deg))
+        return out
+
+    def _manifest(self, rotary_rad):
+        out = dict(
+            kinematics=self.kinematics.to_dict(),
+            min_mm=self.min_mm,
+            max_mm=self.max_mm,
+            rotary_rad=rotary_rad,
+        )
+        clamps = [j.word for j in self.kinematics.joints if j.clamp_codes is not None]
+        if clamps:
+            out["clamps"] = clamps
+        if self.crash_model is not None:
+            out["model"] = _plain(self.crash_model)
+        return out
+
+
+@dataclass(frozen=True)
 class Setup:
     id: str
+    # None in a job whose setups share one stock (Job(stock=...)), or there a
+    # StockSpec whose grid, in the setup's coordinates, the setup plans on.
     stock: object
     tools: tuple
     operations: tuple
@@ -165,8 +229,10 @@ class Setup:
     # space above it in a height field, and no whole-cell stock bound within
     # reach of the tool stands above it there (#430). A lift beside a wall the
     # cutter just cut feeds through that stock to the highest bound within
-    # reach, and rapids the rest of the way (#441). False keeps every retract
-    # at feed.
+    # reach, and rapids the rest of the way (#441). A tool that leans or goes
+    # round the part leaves along its own axis, at rapid from where the rays of
+    # its DexelStockSpec stock show the way clear. False keeps every retract at
+    # feed.
     rapid_retracts: bool = True
     # A lathe setup: its turning definition (camlib.turning.TurningSetup:
     # the part's profile and bore, the chuck, clearance and tolerance). Its
@@ -183,6 +249,14 @@ class Setup:
     # stopped (no end move is assumed). A lathe setup ends at its turret
     # index position (initial_position_mm) and takes none.
     end_position: object | None = None
+    # The machine turned so that the tool stands along this setup's +Z
+    # (frame.z): a RotaryMachine. With a shared stock only. None: the part is
+    # set up by hand.
+    rotary: RotaryMachine | None = None
+    # Machine X, Y, Z of the linear joints while the rotary joints turn to
+    # this setup: clear of the part, its fixture and the turning table or
+    # head. Required when the machine turns to it from the setup before.
+    index_position_mm: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -201,12 +275,252 @@ class RegenerationCache:
 
 
 @dataclass(frozen=True)
+class SetupResult:
+    """What one setup of a job left: ``state``, the stock (``camlib.DexelStockState`` where the job's setups share one);
+    ``part``, its check against the finished part (the ``"solid"`` record's report) or None; ``findings``, every check
+    result that is not clear (``completed``, ``status``, ``findings``), as the export gate reads them; ``rotary``, the
+    joint values it ran at (``CompiledSetup.rotary``)."""
+
+    setup: str
+    state: object
+    part: dict | None = None
+    findings: tuple = ()
+    rotary: dict | None = None
+
+    @property
+    def status(self):
+        """``"violation"``, ``"uncertain"`` or ``"clear"``: the worst of the findings."""
+        statuses = {f["status"] for f in self.findings}
+        return next((s for s in ("violation", "uncertain") if s in statuses), "clear")
+
+    @property
+    def proven(self):
+        """Every move so far is proven not to cut the finished part."""
+        moves = None if self.part is None else self.part["moves"]
+        return moves is not None and not (moves["unproven"] or moves["gouges"] or moves["from_completed"])
+
+
+def _checked(setup, updates, state, rotary):
+    """Consume a run's updates into its ``SetupResult``, yielding each."""
+    from .export import material_status
+
+    part, findings = None, []
+    for update in updates:
+        if isinstance(update, VerificationUpdate):
+            status, detail = update.status, None
+            if update.kind == "material":
+                report, proof = update.check["report"], update.check.get("sweep_proof")
+                status = material_status(report, proof)
+                detail = [report if proof is None else dict(report, sweep_proof=proof)]
+            elif update.kind == "solid":
+                part = update.check["report"]
+            if status not in (None, "clear"):
+                found = detail or list(update.findings())
+                findings.append(dict(completed=update.completed, status=status, findings=found))
+        yield update
+    return SetupResult(setup, state().clone(), part, tuple(findings), rotary)
+
+
+def _swarf_walls(definitions, tools, frame):
+    """The swarf operations among ``definitions`` as a run's checks name them, to allow each one's certified deviation
+    on its own walls."""
+    return [
+        dict(
+            operation={k: v for k, v in definition.items() if k not in ('kind', 'part')},
+            tool=tools[definition['tool']],
+            frame=frame,
+        )
+        for definition in definitions
+        if definition.get('kind') == 'swarf'
+    ]
+
+
+class _Drain:
+    """Iterate a generator and keep what it returns (``result``)."""
+
+    def __init__(self, generator):
+        self._generator = generator
+        self.result = None
+
+    def __iter__(self):
+        self.result = yield from self._generator
+
+
+def _drained(generator):
+    drain = _Drain(generator)
+    for _ in drain:
+        pass
+    return drain.result
+
+
+def _given_change(config):
+    """The setup's tool-change pose for a run that is given its moves: a stated retract is among them."""
+    change = config.get('tool_change')
+    return None if change is None else {k: v for k, v in change.items() if k != 'retract_gauge_z_mm'}
+
+
+def _write_released(path, text):
+    """Replace ``path`` with ``text`` whole, or leave it as it was."""
+    target, temporary = Path(path), None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="ascii", dir=target.parent, prefix=target.name + ".", suffix=".writing", delete=False
+        ) as output:
+            temporary = Path(output.name)
+            output.write(text)
+        temporary.replace(target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _contact_options():
+    from .verification import StockContactOptions
+
+    return StockContactOptions()
+
+
+@dataclass
+class _Stretch:
+    """Part of a setup of a program read back that one replay takes: its moves from ``start`` (setup coordinates), the
+    tool ``mounted`` there, where each tool change in it puts the tip, and which of the setup's tool changes it begins
+    with (None: none)."""
+
+    start: tuple
+    mounted: str | None
+    first_change: int | None = None
+    moves: list = _field(default_factory=list)
+    poses: dict = _field(default_factory=dict)
+
+    @property
+    def tool_change(self):
+        return dict(tips_mm=self.poses) if self.poses else None
+
+
+def _stretches(written):
+    """A setup of a program read back (``RotaryProgram.setups``), cut where a tool comes back to another place than
+    its change left it before: a run declares one place for each tool."""
+    here = _Stretch(tuple(written['start_mm']), written['start_tool'])
+    out, tip, tool, changes = [here], here.start, here.mounted, 0
+    for event in written['events']:
+        if isinstance(event, Motion):
+            here.moves.append(event)
+            tip = tuple(event.curve.end)
+        elif isinstance(event, ToolChange):
+            pose = tuple(event.position_after_mm)
+            again = event.tool == tool and pose != tip
+            if again or here.poses.get(event.tool, pose) != pose:
+                here = _Stretch(tip, None if again else tool, changes)
+                out.append(here)
+            here.poses[event.tool] = pose
+            tip, tool, changes = pose, event.tool, changes + 1
+    return out
+
+
+def _records(chunks):
+    """The posted lines and checked records of a setup's chunks, in order."""
+    lines, checked = [], []
+    for chunk in chunks:
+        data = chunk.data
+        lines += data['lines']
+        checked += data['checked']
+    return lines, checked
+
+
+def _changes_tool(check):
+    return any(e['kind'] == 'tool_change' for e in check['control_effects'] or ())
+
+
+def _cut_records(lines, checked, changes):
+    """The records of a setup for each of its stretches: a new one at each of its tool changes numbered in
+    ``changes``."""
+    starts, seen = [0], 0
+    for i, check in enumerate(checked):
+        if _changes_tool(check):
+            if seen in changes:
+                starts.append(i)
+            seen += 1
+    out = []
+    for a, b in zip(starts, [*starts[1:], len(checked)]):
+        first = 0 if a == 0 else checked[a]['line_interval'][0]
+        last = math.inf if b == len(checked) else checked[b]['line_interval'][0]
+        out.append(([n for n in lines if first <= n['number'] < last], checked[a:b]))
+    return out
+
+
+class _MachineReplay:
+    """The program as read back against the machine's bodies (``Machine.crash_model``), setup after setup."""
+
+    def __init__(self, definition):
+        self._definition = definition
+        self._model = definition['machine'].get('crash_model')
+        self._session = None
+        self._motions = 0
+        self._stopped = None
+
+    def setup(self, manifest, lines, checked):
+        """The next stretch: the ``manifest`` of its stock run and its records."""
+        if self._model is None or self._stopped is not None:
+            return
+        if self._session is None:
+            # Configuration errors are actionable errors, never clear results.
+            self._session = native.MachineCrashSession(
+                json.dumps(self._model, allow_nan=False), manifest, json.dumps(self._definition, allow_nan=False)
+            )
+        else:
+            self._run(lambda: self._session.next_setup(manifest))
+        for k in range(0, max(len(checked), 1), 64):
+            part = checked[k : k + 64]
+            end = max((c['line_interval'][1] for c in part), default=0) if k + 64 < len(checked) else math.inf
+            now, lines = [n for n in lines if n['number'] <= end], [n for n in lines if n['number'] > end]
+            data = json.dumps(dict(lines=now, checked=part), allow_nan=False, separators=(',', ':'))
+            self._run(lambda data=data: self._session.push(data))
+            self._motions += sum(c['motion'] is not None for c in part)
+
+    def _run(self, step):
+        if self._stopped is None:
+            try:
+                step()
+            except ValueError as error:
+                self._stopped = str(error)
+
+    def finish(self):
+        if self._model is None:
+            from .export import unchecked_machine
+
+            return unchecked_machine()
+        if self._stopped is None:
+            try:
+                return json.loads(self._session.finish(self._motions))
+            except ValueError as error:
+                self._stopped = str(error)
+        return json.loads(self._session.incomplete(self._stopped))
+
+
+def _start_axis(setup, motion):
+    """Which way the tool points as a posted setup's first move starts, in the setup's coordinates; None along +Z."""
+    axis = motion.axis
+    if axis is None:
+        return None
+    if hasattr(axis, 'start'):
+        return tuple(axis.start)
+    kinematics = setup.config['indexed']['machine']['kinematics']
+    part = native.kinematics_axis(json.dumps(kinematics), list(axis.from_rad))
+    f = setup.frame
+    return tuple(sum(a * b for a, b in zip(row, part)) for row in (f.x, f.y, f.z))
+
+
+@dataclass(frozen=True)
 class CompiledSetup:
     id: str
     _config_json: str
     frame: WorkFrame
     _dependencies: tuple
     _provenance_json: str
+    # In a job with a shared stock: the setup whose stock this one starts
+    # from (None: the whole box), and the rotary joints it runs at.
+    starts_after: str | None = None
+    _rotary_json: str = "null"
 
     @property
     def config(self):
@@ -220,11 +534,36 @@ class CompiledSetup:
     def provenance(self):
         return tuple(json.loads(self._provenance_json))
 
-    def simulation_options(self, cache=None):
+    @property
+    def rotary(self):
+        """The rotary joints this setup runs at, and why (docs/operations.md, *Several setups on one stock*):
+        ``rotary_deg``, ``index_time_s`` from the setup before, the machine X, Y, Z range over its stock
+        (``linear_mm``) and whether that whole range is inside the travel (``whole_stock_in_travel``), the turn of its
+        X from machine X (``x_turn_deg``), and in ``others`` the solutions not taken, each with its ``reason``. None
+        without a rotary machine."""
+        return json.loads(self._rotary_json)
+
+    def simulation_options(self, cache=None, *, stock_before=None):
+        """The ``Simulation`` arguments of this setup. ``stock_before``: what the setup it starts after left
+        (``JobRun.results``, or a finished ``DexelStockState`` of it)."""
         # A fresh plain-JSON object: one parse of the compiled configuration.
         result = json.loads(self._config_json)
         if cache is not None:
             result['regeneration'] = cache.options(self.dependencies)
+        if self.starts_after is None:
+            if stock_before is not None:
+                raise ValueError(f'setup {self.id!r} starts from its own stock')
+            return result
+        if stock_before is None:
+            raise ValueError(
+                f'setup {self.id!r} starts from the stock setup {self.starts_after!r} leaves: give it '
+                '(stock_before=JobRun.results[...]), or run the job (Job.regenerate, Job.record, Job.post)'
+            )
+        before = stock_before if isinstance(stock_before, SetupResult) else SetupResult(None, stock_before)
+        result['indexed']['stock_before'] = before.state.carried()
+        solid = (result.get('verification') or {}).get('solid')
+        if solid is not None:
+            solid['history_proven'] = before.proven and before.part['history_proven']
         return result
 
     def program_header(self):
@@ -280,15 +619,73 @@ class CompiledSetup:
         )
         return dict(motion_id=motion.id, z_mm=z_mm, radius_mm=tuple(radius), radial_error_mm=tuple(error))
 
-    def post(self, *, machine, cache=None, **options):
+    def insert_range_bounds(self, chunks, ranges):
+        """What this setup's posted program does with every insert of a range.
+
+        ``chunks``: the whole program, as decoded from the checked post, in
+        order. ``ranges``: ``camlib.TurnInsertRange`` by tool id. Returns a dict:
+
+        - ``moves``: for each decoded move, ``stock`` (its cells' new bounds,
+          which hold for every insert of the range) and, for a tool with a
+          range, ``gouge_mm`` and ``part_clearance_mm`` as [least, most] over the
+          range, the least ``holder_clearance_mm`` and ``chuck_clearance_mm``,
+          and the most ``rub_mm``, ``holder_rub_mm``, ``beyond_edges_mm`` and
+          ``rapid_contact_mm``; ``surfaces``, the deviation from the drawing a
+          cut along one of its lines or arcs leaves ([least, most], positive:
+          metal left); ``findings``, what an insert of the range can do that
+          the setup does not allow, in words. None: nothing to measure.
+        - ``stock``: the stock left, as a run's ``stock()``; ``material``: it
+          against the part.
+        - ``ranges``: what was declared; ``admitted``: no move has findings.
+
+        Nothing is planned, posted or allowed by this. A tool without a range,
+        or with one of no width, gives the ordinary replay's stock changes and
+        refusals. See docs/insert-ranges.md.
+        """
+        from ._buffers import native
+
+        config = self.config
+        if "turning" not in config:
+            raise ValueError("insert ranges are a turning setup's")
+        if not ranges:
+            raise ValueError("give at least one tool's camlib.TurnInsertRange, by tool id")
+        motions = []
+        for chunk in chunks:
+            identity = chunk.data["identity"]
+            if identity["program_id"] != self.id or identity["revision"] != config["revision"]:
+                raise ValueError("decoded chunk belongs to a different setup or revision")
+            motions.extend(motion.to_dict()["motion"] for motion in chunk.motions)
+        radius, _, z = config["initial_position_mm"]
+        return json.loads(
+            native.turning_insert_range(
+                self.id,
+                json.dumps(config["turning"]),
+                json.dumps(config["stock"]),
+                [radius, z],
+                json.dumps(motions),
+                json.dumps({tool: limits.to_dict() for tool, limits in ranges.items()}),
+            )
+        )
+
+    def post(self, *, machine, cache=None, stock_before=None, **options):
         """Post this immutable snapshot through the ordinary checked run."""
         from .posted import PostedRun, OperationEvents, check_tool_change_pose
 
-        config = self.config
+        config = self.simulation_options(cache, stock_before=stock_before)
+        header = self.program_header()
+        if 'indexed' in config:
+            # The program is this setup's alone: turning the machine to the
+            # next one is that one's, written by the post.
+            config['indexed'].pop('next', None)
+            machine = self._machine(machine)
+            if self.rotary is None:
+                header, machine = self._set_up_by_hand(header, machine)
+            options['indexed'] = config['indexed']
+            options['planned_tool_change'] = _given_change(config)
         check_tool_change_pose(machine, config)
         if 'initial_stock' in options and _plain(options['initial_stock']) != config.get('initial_stock'):
             raise ValueError('posted initial stock differs from the compiled setup')
-        simulation = Simulation(**self.simulation_options(cache), executable=options.get('executable'))
+        simulation = Simulation(**config, executable=options.get('executable'))
         source = OperationEvents(
             simulation,
             reuse_active_tool=True,
@@ -303,10 +700,52 @@ class CompiledSetup:
                 options['initial_stock'] = config['initial_stock']
             if 'turning' in config:
                 options['turning'] = config['turning']
-            return PostedRun(self.program_header(), source, machine=machine, stock=config['stock'], **options)
+            return PostedRun(header, source, machine=machine, stock=config['stock'], **options)
         except BaseException:
             source.close()
             raise
+
+    def _machine(self, machine):
+        """The post's machine turned to this setup, at the joint values the job solved."""
+        rotary, declared = self.rotary, getattr(machine, 'kinematics', None)
+        if (rotary is None) != (declared is None):
+            raise ValueError(
+                f'setup {self.id!r} is planned '
+                + ('without' if rotary is None else 'with')
+                + ' rotary joints and the machine posted for is declared '
+                + ('without' if declared is None else 'with')
+                + ' them: state the same kinematics in Setup.rotary and Machine.kinematics'
+            )
+        if rotary is None:
+            return machine
+        if _plain(declared) != self.config['indexed']['machine']['kinematics']:
+            raise ValueError(
+                f'setup {self.id!r}: Machine.kinematics differs from the kinematics the setup was planned for '
+                '(Setup.rotary)'
+            )
+        return replace(machine, rotary_setup=self._rotary_setup(machine.rotary_setup))
+
+    def _set_up_by_hand(self, header, machine):
+        """The program and its machine where the operator has turned the part: this setup's Z is up, so the program is an
+        ordinary one in the setup's own coordinates. Where they lie in the part is the shared stock's to know (the
+        ``indexed`` frame of its replay and of the machine check)."""
+        own = WorkFrame()
+        if machine.frame not in (own, self.frame):
+            raise ValueError(
+                f'setup {self.id!r} and Machine.frame differ: the part is turned by hand to this setup, so leave '
+                'Machine.frame out, or give it the setup\'s own frame'
+            )
+        return replace(header, frame=own), replace(machine, frame=own)
+
+    def _rotary_setup(self, stated=None):
+        from .postprocessor import RotarySetup
+
+        stated, rotary = stated or RotarySetup(), self.rotary
+        return replace(
+            stated,
+            rotary_deg=tuple(rotary['rotary_deg']),
+            index_position_mm=stated.index_position_mm or rotary['index_position_mm'],
+        )
 
 
 @dataclass(frozen=True)
@@ -318,6 +757,11 @@ class CompiledJob:
     def setup(self, id):
         return next(s for s in self.setups if s.id == id)
 
+    def before(self, id):
+        """The job as far as the setup before ``id``."""
+        at = [s.id for s in self.setups].index(id)
+        return CompiledJob(self.id, self.revision, self.setups[:at])
+
 
 def _finite(values, what):
     """Any number of items, but a finite collection: an endless iterator is
@@ -327,11 +771,129 @@ def _finite(values, what):
     return tuple(values)
 
 
+def _joined(tools):
+    """Tools of several setups by id; one id is one assembly."""
+    out = {}
+    for tool in tools:
+        data = _plain(tool)
+        if out.setdefault(data['id'], data) != data:
+            raise ValueError(f"the setups declare tool {data['id']!r} differently: one id is one assembly")
+    return list(out.values())
+
+
 @dataclass(frozen=True)
 class Job:
+    """``setups`` in the order they are run. With ``stock`` (a ``camlib.DexelStockSpec`` in the part's coordinates)
+    they share one stock: each ``Setup.frame`` places its setup in the part, its z the tool axis, and each starts from
+    exactly what the ones before it left. ``part`` (``camlib.SolidCheck``, the finished part in the same coordinates)
+    then has every move proven against it and the finished stock compared with it, once, at the end."""
+
     id: str
     revision: str
     setups: tuple
+    stock: object | None = None
+    part: object | None = None
+
+    def _shared(self, setups):
+        """Each setup's place on the shared stock: its planning grid and rotary joints, chosen in order."""
+        from .simulation import DexelStockSpec, StockSpec
+
+        if self.stock is None:
+            for setup in setups:
+                if setup.rotary is not None or setup.index_position_mm is not None or setup.stock is None:
+                    raise ValueError(
+                        f"setup {setup.id!r}: a setup on a rotary machine, or without its own stock, cuts the stock "
+                        "its job's setups share: give Job(stock=DexelStockSpec(...)) in the part's coordinates"
+                    )
+            if self.part is not None:
+                raise ValueError(
+                    "Job(part=...) is compared with the stock the setups share: give Job(stock=DexelStockSpec(...))"
+                )
+            return None
+        if not isinstance(self.stock, DexelStockSpec):
+            raise TypeError("a job's shared stock is a DexelStockSpec, in the part's coordinates")
+        requests = []
+        for setup in setups:
+            if setup.turning is not None or setup.initial_stock is not None:
+                raise ValueError(
+                    f"setup {setup.id!r}: a lathe setup, or one with its own blank, shares no stock (give the blank to Job(stock=...))"
+                )
+            if setup.stock is not None and (not isinstance(setup.stock, StockSpec) or setup.stock.mesh is not None):
+                raise ValueError(
+                    f"setup {setup.id!r}: the job's stock is shared; leave the setup's stock None, or give the grid it "
+                    "plans on (a StockSpec box in the setup's coordinates, over the whole stock)"
+                )
+            if self.part is not None and getattr(setup.verification, "solid", None) is not None:
+                raise ValueError(f"setup {setup.id!r}: the finished part is the job's (Job(part=...)), not the setup's")
+            if setup.rotary is not None and not isinstance(setup.rotary, RotaryMachine):
+                raise TypeError("Setup.rotary is a camlib.RotaryMachine")
+            request = dict(
+                id=setup.id,
+                frame=_plain(setup.frame),
+                start_mm=tuple(setup.initial_position_mm),
+                gauges_mm=sorted({_plain(t)['gauge_length_mm'] for t in setup.tools}),
+            )
+            if setup.stock is not None:
+                request['view'] = _plain(setup.stock)
+            if setup.rotary is not None:
+                request['rotary'] = setup.rotary._request()
+            if setup.index_position_mm is not None:
+                request['index_position_mm'] = tuple(setup.index_position_mm)
+            requests.append(request)
+        return json.loads(
+            native.plan_indexed_setups(json.dumps(dict(stock=self.stock.to_dict(), setups=requests), allow_nan=False))
+        )
+
+    def _indexed(self, setups, choices, k):
+        """Setup ``k``'s place in its run's manifest (``stock_before`` is known when it runs)."""
+        setup, choice = setups[k], choices[k]
+        out = dict(frame=_plain(setup.frame), view=choice['view'])
+        if choice['rotary'] is not None:
+            out['machine'] = setup.rotary._manifest(choice['rotary']['rotary_rad'])
+        if k + 1 < len(setups) and choices[k + 1]['indexed']:
+            after = setups[k + 1]
+            out['next'] = dict(
+                setup=after.id,
+                frame=_plain(after.frame),
+                rotary_rad=choices[k + 1]['rotary']['rotary_rad'],
+                index_position_mm=tuple(after.index_position_mm),
+                start_mm=tuple(after.initial_position_mm),
+            )
+            if isinstance(after.tool_change, ToolChangeInPlace) and after.operations:
+                entry = after.operations[0]
+                first = _plain(entry.operation if isinstance(entry, OperationNode) else entry)['tool']
+                gauges = {t['id']: t['gauge_length_mm'] for t in map(_plain, after.tools)}
+                if first in gauges:
+                    out['next']['first_gauge_mm'] = gauges[first]
+        return out
+
+    @staticmethod
+    def _rotary_choice(setup, choice):
+        rotary = choice['rotary']
+        if rotary is None:
+            return None
+        n = len(setup.rotary.kinematics.joints)
+
+        def degrees(values):
+            return [math.degrees(v) for v in values[:n]]
+
+        return dict(
+            rotary_deg=degrees(rotary['rotary_rad']),
+            index_time_s=rotary['index_time_s'],
+            linear_mm=rotary['linear_mm'],
+            whole_stock_in_travel=rotary['whole_stock_in_travel'],
+            x_turn_deg=math.degrees(rotary['x_turn_rad']),
+            index_position_mm=None if setup.index_position_mm is None else list(setup.index_position_mm),
+            others=[
+                dict(
+                    rotary_deg=degrees(o['rotary_rad']),
+                    index_time_s=o['index_time_s'],
+                    linear_mm=o['linear_mm'],
+                    reason=o['reason'],
+                )
+                for o in rotary['others']
+            ],
+        )
 
     def compile(self):
         _identifier(self.id)
@@ -340,9 +902,14 @@ class Job:
         setups = _finite(self.setups, "job setups")
         if not setups:
             raise ValueError("job requires at least one setup")
+        # Refused here, before anything runs: a tool axis the machine cannot
+        # reach, a setup outside its travel.
+        shared = self._shared(setups)
         seen = set()
         compiled = []
         snapshot = []
+        # The swarf operations of the setups before, on a shared stock.
+        swarfed = []
         for setup in setups:
             _identifier(setup.id)
             if setup.id in seen:
@@ -384,7 +951,7 @@ class Job:
             toolmap = {(t['tool']['id'] if lathe else t['id']): t for t in tools}
             if len(toolmap) != len(tools):
                 raise ValueError("duplicate tool id")
-            stock = _plain(setup.stock)
+            stock = _plain(setup.stock if shared is None else self.stock)
             frame = _plain(setup.frame)
             nodes = _finite(setup.operations, "setup operations")
             if not nodes:
@@ -395,6 +962,11 @@ class Job:
             for entry in nodes:
                 node = entry if isinstance(entry, OperationNode) else OperationNode(entry)
                 definition = _plain(node.operation)
+                rotary = getattr(setup, 'rotary', None)
+                if rotary is not None:
+                    from .multiaxis import on_machine
+
+                    definition = on_machine(definition, rotary.kinematics, frame)
                 id = _identifier(definition['id'])
                 from .limits import merged
 
@@ -407,6 +979,13 @@ class Job:
                         "runs only its Turn* operations, whose moves the turning planner checks as it makes them"
                     )
                 if limits is not None:
+                    if definition.get('kind') in ('swarf', 'multiaxis_finish', 'multiaxis_contour'):
+                        raise ValueError(
+                            f"{id}: an avoid area or a containment is a region of the setup's XY plane, which says "
+                            "nothing of a tool that leans: give what to keep off as the operation's part=, or as "
+                            "bodies of the machine (camlib.machine.MachineModel), and put this operation in a setup "
+                            "without them"
+                        )
                     if 'limits' in definition:
                         raise ValueError(
                             "give limits with OperationNode(limits=...) or the setup, not in the operation"
@@ -443,6 +1022,8 @@ class Job:
                 )
                 if setup.initial_stock is not None:
                     key_inputs['initial_stock'] = _plain(setup.initial_stock)
+                if shared is not None:
+                    key_inputs['view'] = shared[len(compiled)]['view']
                 external = None
                 if node.inputs is not None:
                     external = _plain(node.inputs)
@@ -483,6 +1064,20 @@ class Job:
                     config['end_position'] = setup.end_position.to_dict()
                 # Always explicit: the engine default is on.
                 config['rapid_retracts'] = setup.rapid_retracts
+                if shared is not None:
+                    config['indexed'] = self._indexed(setups, shared, len(compiled))
+                if self.part is not None:
+                    checks = config['verification'] or dict(scene=None, material=[])
+                    last = len(compiled) + 1 == len(setups)
+                    config['verification'] = dict(checks, solid=_plain(self.part.to_dict(compare=last)))
+                own = _swarf_walls(definitions, toolmap, frame if shared is not None else _plain(WorkFrame()))
+                if config['verification'] is not None and (swarfed or own):
+                    # The checks work each certificate out again from the
+                    # operation: the program read back has none, and the last
+                    # setup compares what all of them left.
+                    config['verification'] = dict(config['verification'], swarf=[*swarfed, *own])
+                if shared is not None:
+                    swarfed += [dict(walls, earlier=True) for walls in own]
             # Snapshot all authored values before spawning a native process. Native
             # run identity binds CAD revisions even when semantic cache keys agree.
             semantic_config = dict(config, operations=[_geometry_inputs(op, keep_source=False) for op in definitions])
@@ -495,7 +1090,7 @@ class Job:
             compiled.append((setup, config, dependencies, tuple(provenance)))
         revision = self.revision + '@' + _digest(dict(id=self.id, setups=snapshot))
         result = []
-        for setup, config, dependencies, provenance in compiled:
+        for k, (setup, config, dependencies, provenance) in enumerate(compiled):
             config['revision'] = revision
             frame = WorkFrame(**{k: tuple(v) for k, v in _plain(setup.frame).items()})
             result.append(
@@ -505,6 +1100,8 @@ class Job:
                     frame,
                     tuple(dependencies.items()),
                     json.dumps(provenance, allow_nan=False),
+                    setups[k - 1].id if shared is not None and k else None,
+                    "null" if shared is None else json.dumps(self._rotary_choice(setup, shared[k]), allow_nan=False),
                 )
             )
         return CompiledJob(self.id, revision, tuple(result))
@@ -515,9 +1112,24 @@ class Job:
         (``simulation.ProgressUpdate``; see ``Simulation.run_operations``)."""
         return JobRun(self.compile(), cache, executable=executable, progress_interval_s=progress_interval_s)
 
-    def record(self, setup_id, cache=None, **options):
-        setup = self.compile().setup(setup_id)
-        return RecordedRun(**setup.simulation_options(cache), **options)
+    @staticmethod
+    def _stock_before(compiled, setup_id, given, executable=None):
+        """What the setup starts from: as given, or left by the setups before it, run now."""
+        if given is not None or compiled.setup(setup_id).starts_after is None:
+            return given
+        before = compiled.before(setup_id)
+        with JobRun(before, None, executable=executable) as run:
+            for _ in run:
+                pass
+        return run.results[before.setups[-1].id]
+
+    def record(self, setup_id, cache=None, *, stock_before=None, **options):
+        """Run one setup and keep it for playback. In a job with a shared stock it starts from what the setups before
+        it leave: ``stock_before`` (``JobRun.results``), or they are run first."""
+        compiled = self.compile()
+        before = self._stock_before(compiled, setup_id, stock_before, options.get('executable'))
+        setup = compiled.setup(setup_id)
+        return RecordedRun(**setup.simulation_options(cache, stock_before=before), **options)
 
     def post_nc(
         self,
@@ -564,15 +1176,207 @@ class Job:
             adjustments=adjustments,
         )
 
-    def post(self, setup_id, *, machine, cache=None, **options):
-        """Post one setup. Canned pecking cycles (G83/G73) are planned with the
+    def post(self, setup_id, *, machine, cache=None, stock_before=None, **options):
+        """Post one setup (in a job with a shared stock, from what the setups
+        before it leave, as ``record``).
+
+        Canned pecking cycles (G83/G73) are planned with the
         peck the machine's Q word holds (``canned_pecks_at_output``) so the
         control's pecks are the planned ones; each such change is reported in
         the run's ``adjustments`` (and ``PostedProgram.adjustments``)."""
         job, adjustments = canned_pecks_at_output(self, setup_id, machine)
-        run = job.compile().setup(setup_id).post(machine=machine, cache=cache, **options)
+        compiled = job.compile()
+        before = job._stock_before(compiled, setup_id, stock_before, options.get('executable'))
+        run = compiled.setup(setup_id).post(machine=machine, cache=cache, stock_before=before, **options)
         run.adjustments = adjustments
         return run
+
+    def programs(self, *, executable=None):
+        """Every setup of a job with a shared stock as ``(program, RotarySetup)``, in order: what
+        ``camlib.multiaxis_post.post_setups`` writes one program from. Each setup is planned on the stock the ones
+        before it leave. The way the machine turns to a setup, planned and proven clear with the setup before it (the
+        retract, the brakes' ``camlib.motion.RotaryClamp`` events, the turn and the approach), is that setup's
+        ``RotarySetup.index_moves``. ``post_program`` writes and checks the program."""
+        return [(program, setup) for program, setup, _ in self._programs(self.compile(), executable)]
+
+    @staticmethod
+    def _programs(compiled, executable, stated=None):
+        """``stated``: the machine's own ``RotarySetup`` (its mode, and where the joints stand at the start)."""
+        from .post import _event_data
+        from .posted import OperationEvents
+        from .postprocessor import _typed
+
+        before, way, tool, follows = None, (), None, True
+        for setup in compiled.setups:
+            config = setup.simulation_options(stock_before=before)
+            if 'indexed' not in config:
+                raise ValueError("one program for several setups needs the stock they share: give Job(stock=...)")
+            if not follows:
+                raise ValueError(
+                    f"setup {setup.id!r}: the machine does not turn to it from the setup before (another machine, "
+                    "another holding, or the part moved by hand): post it as a program of its own (Job.post_nc)"
+                )
+            first, follows = before is None, 'next' in config['indexed']
+            events, turned = [], []
+
+            def at(update, events=events, turned=turned):
+                # What follows in the operation is the way to the next setup.
+                if update.stage == 'index':
+                    turned.append(len(events))
+
+            source = OperationEvents(
+                Simulation(**config, executable=executable),
+                reuse_active_tool=True,
+                active_tool=tool,
+                on_operation=at,
+            )
+            try:
+                for event in source:
+                    events.append(_typed(_event_data(event)))
+                state = source.simulation.state.clone()
+                part = source.simulation.verification_update
+                tool = source.active_tool
+            finally:
+                source.close()
+            report = part.check["report"] if part is not None and part.kind == "solid" else None
+            before = SetupResult(setup.id, state, report)
+            # The last operation's spindle and coolant stops come after its
+            # last move: before the machine turns.
+            split = turned[0] if turned else len(events)
+            after = [isinstance(e, (Motion, RotaryClamp)) for e in events[split:]]
+            own = (*events[:split], *(e for e, moves in zip(events[split:], after) if not moves))
+            header = setup.program_header()
+            rotary = None
+            if setup.rotary is not None:
+                rotary = setup._rotary_setup(stated)
+                if not first:
+                    rotary = replace(
+                        rotary,
+                        start_rotary_deg=None,
+                        index_position_mm=setup.rotary['index_position_mm'],
+                        index_moves=way,
+                    )
+            way = tuple(e for e, moves in zip(events[split:], after) if moves)
+            config['indexed'].pop('next', None)
+            yield replace(header, events=own), rotary, config
+
+    def post_program(self, *, machine, path=None, accept=(), executable=None, post=None, decoder=None, lowering=None):
+        """One released program for every setup of a job on a rotary machine: planned, written
+        (``camlib.multiaxis_post.post_setups``), read back, and the program as read back run on the shared stock, its
+        index moves included, with every setup's checks and the job's ``part``, and against the machine's bodies
+        (``Machine.crash_model``) in one check from its first block to its last. Refused like ``post_nc``; ``path`` is
+        replaced only once every finding is clear or accepted.
+
+        The first setup needs to know where the rotary joints stand as the program starts:
+        ``Machine.rotary_setup.start_rotary_deg``, the crash model's ``initial_rotary_deg``, or the setup's own
+        ``index_position_mm``, where they are then turned to it."""
+        from .export import accepted, gate, machine_results, unchecked
+        from .multiaxis_post import post_setups
+
+        kinds = accepted(accept)
+        job, adjustments = self, ()
+        for setup in self.setups:
+            job, changed = canned_pecks_at_output(job, setup.id, machine)
+            adjustments += changed
+        compiled = job.compile()
+        for setup in compiled.setups:
+            setup._machine(machine)
+        rows = [
+            (setup, *row)
+            for setup, row in zip(
+                compiled.setups, self._programs(compiled, executable, getattr(machine, 'rotary_setup', None))
+            )
+        ]
+        written = post_setups(
+            [(program, rotary) for _, program, rotary, _ in rows],
+            machine,
+            lowering=lowering,
+            **({} if post is None else dict(post=post)),
+            **({} if decoder is None else dict(decoder=decoder)),
+        )
+        results, checked = self._replay([(setup, config) for setup, _, _, config in rows], written, executable)
+        findings = [dict(f, setup=r.setup) for r in results for f in r.findings] + machine_results(checked)
+        gate(findings, kinds)
+        text = written.text
+        if path is not None:
+            _write_released(path, text)
+        missing = set().union(*(set(unchecked(setup.config.get('verification'))) for setup, *_ in rows))
+        missing.discard("stock_contact")
+        if checked["status"] == "unchecked_machine":
+            missing.add("machine")
+        return PostedProgram(
+            "" if path is not None else text,
+            text.count("\n"),
+            sum(isinstance(e, Motion) for s in written.setups for e in s['events']),
+            tuple(f for f in findings if f["status"] != "unchecked_machine"),
+            None if path is None else str(path),
+            accepted=tuple(sorted(kinds & {f["status"] for f in findings})),
+            unchecked=tuple(sorted(missing)),
+            material=results[-1].part,
+            machine=checked,
+            adjustments=adjustments,
+        )
+
+    @staticmethod
+    def _replay(rows, written, executable):
+        """The program as read back, setup by setup, on the stock it shares and against the machine's bodies: each
+        stretch's ``SetupResult`` and the machine check's report."""
+        tools = _joined(t for _, config in rows for t in config['tools'])
+        bodies = _MachineReplay(written.chunks[0][0].data['definition'])
+        results = []
+        for (setup, config), posted, chunks in zip(rows, written.setups, written.chunks):
+            stretches = _stretches(posted)
+            records = _cut_records(*_records(chunks), {s.first_change for s in stretches[1:]})
+            # Each operation's last move, by the stretch it is in.
+            ends = {move.operation: (n, k) for n, s in enumerate(stretches) for k, move in enumerate(s.moves)}
+            for n, (stretch, (lines, checked)) in enumerate(zip(stretches, records)):
+                options = {k: config[k] for k in ('stock', 'revision', 'sweep', 'indexed')}
+                indexed = options['indexed'] = dict(config['indexed'])
+                if results:
+                    indexed['stock_before'] = results[-1].state.carried()
+                if stretch.moves:
+                    axis = _start_axis(setup, stretch.moves[0])
+                    if axis is not None:
+                        indexed['start_axis'] = axis
+                checks = dict(config.get('verification') or dict(scene=None, material=[]))
+                # What the post wrote to turn the machine is always held to
+                # the stock, whatever the setup's own checks are.
+                checks['stock_contact'] = checks.get('stock_contact') or _plain(_contact_options())
+                if checks.get('solid') is not None:
+                    solid = dict(checks['solid'])
+                    if results:
+                        solid['history_proven'] = results[-1].proven and results[-1].part['history_proven']
+                    solid['compare'] = solid['compare'] and n + 1 == len(stretches)
+                    checks['solid'] = solid
+                # A stage is checked in the stretch its operation ends in; one
+                # that makes no move, at the setup's end.
+                stages = {}
+                for c in checks['material']:
+                    if c['after_operation'] is not None:
+                        at = ends.get(c['after_operation'], (len(stretches) - 1, None))
+                        if at[0] == n:
+                            stages.setdefault(at[1], set()).add(c['after_operation'])
+                here = set().union(*stages.values()) if stages else set()
+                checks['material'] = [
+                    c for c in checks['material'] if c['after_operation'] is None or c['after_operation'] in here
+                ]
+                source = []
+                for k, move in enumerate(stretch.moves):
+                    source.append(move)
+                    source.extend(MaterialStage(name) for name in sorted(stages.get(k, ())))
+                source.extend(MaterialStage(name) for name in sorted(stages.get(None, ())))
+                with Simulation(
+                    tools=tools,
+                    initial_position_mm=stretch.start,
+                    verification=checks,
+                    tool_change=stretch.tool_change,
+                    executable=executable,
+                    **options,
+                ) as sim:
+                    bodies.setup(sim.manifest_frame.payload.tobytes().decode(), lines, checked)
+                    updates = _checked(setup.id, sim.run(source), lambda sim=sim: sim.state, setup.rotary)
+                    results.append(_drained(updates))
+        return results, bodies.finish()
 
 
 def canned_pecks_at_output(job, setup_id, machine):
@@ -589,8 +1393,6 @@ def canned_pecks_at_output(job, setup_id, machine):
     peck the Q word holds that is not deeper than asked (#581), and the
     change is reported. Only holes the machine writes as a G83/G73 block are
     changed: explicit pecks are ordinary moves."""
-    from dataclasses import replace
-
     from .operations import Drilling
     from .postprocessor import peck_on_output
 
@@ -678,11 +1480,17 @@ class JobUpdate:
 class JobRun:
     """Owned sequential setup generation; cancellation closes the live worker.
 
-    Per-operation statistics are retained, not all motion frames. Final states
-    are bounded by16 authored setups; use RecordedRun for retained history.
+    Per-operation statistics are retained, not all motion frames. ``results``
+    has each finished setup's ``SetupResult``: the stock it left, what its
+    checks found, its rotary joints. ``part`` is the finished stock against
+    the job's part (``Job(part=...)``) and ``status`` the worst finding of any
+    setup. Setups that share a stock run in order, each on what the last left.
+    Use RecordedRun for retained history.
     """
 
     def __init__(self, job, cache, *, executable=None, progress_interval_s=None):
+        # Per setup, in order as each finishes: its SetupResult.
+        self.results = {}
         self.job = job
         self.cache = cache
         self.executable = executable
@@ -702,15 +1510,20 @@ class JobRun:
             for setup in self.job.setups:
                 if self._cancel.is_set():
                     raise RuntimeError("job cancelled; retained prefix is partial")
-                with Simulation(**setup.simulation_options(self.cache), executable=self.executable) as sim:
+                before = None if setup.starts_after is None else self.results[setup.starts_after]
+                options = setup.simulation_options(self.cache, stock_before=before)
+                with Simulation(**options, executable=self.executable) as sim:
                     self._simulation = sim
                     if self._cancel.is_set():
                         sim.cancel()
-                    for update in sim.run_operations(progress_interval_s=self.progress_interval_s):
+                    updates = sim.run_operations(progress_interval_s=self.progress_interval_s)
+                    checked = _Drain(_checked(setup.id, updates, lambda sim=sim: sim.state, setup.rotary))
+                    for update in checked:
                         if isinstance(update, OperationUpdate) and update.stage == 'end':
                             self.statistics[(setup.id, update.operation)] = dict(update.report.get('regeneration', {}))
                         yield JobUpdate(setup.id, update)
-                    self.states[setup.id] = sim.state.clone()
+                    self.results[setup.id] = checked.result
+                    self.states[setup.id] = checked.result.state
                 self._simulation = None
             self.finished = True
         finally:
@@ -720,6 +1533,17 @@ class JobRun:
 
     def __iter__(self):
         return self.run()
+
+    @property
+    def part(self):
+        """The finished stock against the job's part, once the last setup has run (None before, or without one)."""
+        return self.results[self.job.setups[-1].id].part if self.finished else None
+
+    @property
+    def status(self):
+        """``"violation"``, ``"uncertain"`` or ``"clear"``: the worst finding of the setups run so far."""
+        statuses = {r.status for r in self.results.values()}
+        return next((s for s in ("violation", "uncertain") if s in statuses), "clear")
 
     def cancel(self):
         self._cancel.set()

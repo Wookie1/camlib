@@ -1,0 +1,25 @@
+{
+  "name": "swarf-upright",
+  "operations": {
+    "boss": {
+      "air_cut_mm": 6.683,
+      "cut_mm": 109.544,
+      "cycle_seconds_exact_stop": 16.71,
+      "cycle_seconds_tangent": 16.71,
+      "link_mm": 0.0,
+      "moves": 365,
+      "plunges": 1,
+      "rapid_mm": 54.999,
+      "removed_mm3": 3507.496,
+      "retracts": 2
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 16.71,
+    "cycle_seconds_tangent": 16.71,
+    "material": null,
+    "moves": 365,
+    "post_error": null,
+    "posted_blocks": 388
+  }
+}

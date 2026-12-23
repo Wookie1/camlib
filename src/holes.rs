@@ -469,6 +469,7 @@ impl Core {
             curve,
             kind,
             feed_mm_min: if kind.is_rapid() { None } else { Some(feed) },
+            axis: Default::default(),
         };
         check(&m)?;
         self.position = m.curve.end();

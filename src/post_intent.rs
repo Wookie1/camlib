@@ -3,7 +3,9 @@
 //! proves nominal geometric agreement under that model, not hardware execution.
 pub use crate::post_scheduling::{FeedAttribution, SchedulingOutput, StreamTiming};
 use crate::{
-    motion::{Capabilities, Curve, Event, Program, ProgramValidator, Vec3, WorkFrame},
+    dynamics::RotaryProgram,
+    motion::{Capabilities, Curve, Event, Motion, Program, ProgramValidator, Vec3, WorkFrame},
+    pose_lowering::{RotaryTrack, pose_deviation},
     post::{Checked, Chunk, Identity, Line, check_chunk_size, curve_difference},
     stock::CancelSignal,
     tool::valid_id,
@@ -49,6 +51,24 @@ pub struct Settings {
     /// regroup region (`turning::ops::regroup_region`) against travel (#432).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_change_tip_within_mm: Option<[f64; 2]>,
+    /// The longest time between the start of a move and the output of the
+    /// beam power that belongs to it (`GCodeDialect.beam_power_delay_s`:
+    /// LinuxCNC sets an M67 output in the servo cycle its move starts in).
+    /// A beam switched on or off on the move is then that time times the
+    /// feed away from its point, held to `tolerance_mm` as any posted
+    /// point is. None: the controller documents no delay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_power_delay_s: Option<f64>,
+    /// The machine's rotary joints (#2). The program's frame may then be at
+    /// any angle in the part, its moves may turn the tool axis, and travel and
+    /// axis speeds are checked on the machine's own joints:
+    /// - `work_to_machine` is not used; the kinematics place the part;
+    /// - `gauge_travel_mm` is the travel of the spindle's gauge point with
+    ///   the rotary joints of the head at zero, which is the travel of the
+    ///   linear joints (their positions plus `Kinematics.gauge_mm`);
+    /// - `tip_travel_mm` is the tip's, where only the table turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary: Option<RotaryProgram>,
 }
 
 #[derive(Serialize)]
@@ -125,8 +145,18 @@ pub struct IntentChecker {
     /// A cutter-compensation change written in the block of the move that
     /// follows it (FANUC/Haas start-up and cancel), not yet seen there.
     deferred_compensation: Option<Event>,
+    /// A beam power change written in the block of the move that follows it
+    /// (GRBL's S word), not yet seen there.
+    deferred_power: Option<Event>,
+    /// The planned beam power, and whether the last change switched the beam
+    /// on or off for the move to come.
+    beam_power: f64,
+    beam_switched: bool,
     /// Gauge length per program tool, for gauge-line travel.
     gauge_lengths: std::collections::HashMap<String, f64>,
+    /// The rotary joints at the next source and the next decoded event.
+    source_track: Option<RotaryTrack>,
+    decoded_track: Option<RotaryTrack>,
 }
 
 /// The program may certify a wider range than the installed register needs.
@@ -149,6 +179,14 @@ fn agrees_with_wear(expected: &Event, actual: &Event) -> bool {
         ) => a == b && p == q && x.is_none_or(|limit| y.is_some_and(|v| v >= 0. && v <= limit)),
         _ => expected == actual,
     }
+}
+
+/// Whether a decoded beam power is the planned one. A power word has the
+/// controller's resolution (GRBL: S of $30): within half a percent of full
+/// power as `Event::Beam`'s, and within a twentieth of a small one, so a low
+/// step of a ramp is not read as another. Dark is dark.
+fn same_power(planned: f64, read: f64) -> bool {
+    (planned - read).abs() <= 0.5_f64.min(0.05 * planned) && (planned == 0.) == (read == 0.)
 }
 
 /// Transport bound on the blocks one source event writes: 8, or for a
@@ -473,6 +511,13 @@ impl IntentChecker {
                 "max_axis_feed_mm_min must be three positive finite limits, not {limits:?}"
             ));
         }
+        if let Some(delay) = settings.beam_power_delay_s
+            && !(delay.is_finite() && delay >= 0.)
+        {
+            return Err(format!(
+                "beam_power_delay_s must be finite and not negative, not {delay}"
+            ));
+        }
         settings.work_to_machine.validate()?;
         if settings.tip_travel_mm.is_some() && settings.gauge_travel_mm.is_some() {
             return Err("machine travel is declared once: tip_travel_mm (the tip box of one tool length) or gauge_travel_mm (the spindle gauge line's box, checked per tool)".into());
@@ -484,7 +529,22 @@ impl IntentChecker {
                 }
             }
         }
-        if settings.gauge_travel_mm.is_some() {
+        if let Some(rotary) = &settings.rotary {
+            // The travel rules below are for an upright spindle over a table
+            // that does not turn; with rotary joints travel is the joints'.
+            if settings.tip_travel_mm.is_some()
+                && let Some(joint) = rotary
+                    .kinematics
+                    .joints
+                    .iter()
+                    .find(|j| j.side == crate::kinematics::Side::Head)
+            {
+                return Err(format!(
+                    "tip_travel_mm bounds the tip of an upright spindle, and rotary joint {} tilts it: declare gauge_travel_mm (the gauge point's travel with the head at zero)",
+                    joint.word
+                ));
+            }
+        } else if settings.gauge_travel_mm.is_some() {
             if settings.work_to_machine.z != [0., 0., 1.] {
                 return Err("gauge_travel_mm needs the work Z axis along machine Z (work_to_machine.z = [0, 0, 1]): the tip is the gauge line lowered by the gauge length along the spindle axis".into());
             }
@@ -515,6 +575,7 @@ impl IntentChecker {
                 || policy.max_normal_accel_mm_s2 != settings.max_normal_accel_mm_s2
                 || policy.max_axis_feed_mm_min != settings.max_axis_feed_mm_min
                 || policy.work_to_machine != settings.work_to_machine
+                || policy.rotary != settings.rotary
             {
                 return Err("scheduling must use the declared machine/frame limits".into());
             }
@@ -543,7 +604,8 @@ impl IntentChecker {
             // sweep `Curve::prepare` accepts (its numeric bound, 1000 turns).
             source_caps.max_sweep_rad = 1000. * std::f64::consts::TAU;
         }
-        let source = ProgramValidator::new(header, Some(&source_caps))?;
+        let rotary = settings.rotary.as_ref();
+        let source = ProgramValidator::for_machine(header, Some(&source_caps), rotary)?;
         let mut decoded_header = header.clone();
         decoded_header.initial_position_mm = settings.decoded_initial_position_mm;
         decoded_header.tolerance_mm = settings.tolerance_mm;
@@ -557,7 +619,11 @@ impl IntentChecker {
         {
             return Err("decoded initial position exceeds output tolerance".into());
         }
-        let decoded = ProgramValidator::new(&decoded_header, Some(&settings.capabilities))?;
+        let decoded =
+            ProgramValidator::for_machine(&decoded_header, Some(&settings.capabilities), rotary)?;
+        let track = rotary
+            .map(|rotary| RotaryTrack::new(header, rotary))
+            .transpose()?;
         let setup_bytes = match setup_tolerance_mm {
             Some(t) => serde_json::to_vec(&(header, &settings, t)),
             None => serde_json::to_vec(&(header, &settings)),
@@ -604,11 +670,16 @@ impl IntentChecker {
             pending_scheduled: None,
             cycle: None,
             deferred_compensation: None,
+            deferred_power: None,
+            beam_power: 0.,
+            beam_switched: false,
             gauge_lengths: header
                 .tools
                 .iter()
                 .map(|t| (t.id.clone(), t.gauge_length_mm))
                 .collect(),
+            source_track: track.clone(),
+            decoded_track: track,
         };
         state.check_point(header.initial_position_mm, None)?;
         state.check_point(state.settings.decoded_initial_position_mm, None)?;
@@ -637,6 +708,48 @@ impl IntentChecker {
             .ok_or_else(|| format!("gauge-line travel: tool {tool} is not a program tool"))?;
         // The gauge line is the tip raised by the gauge length (G43).
         Ok(Some(crate::travel::Travel::gauge_line(min, max, length)))
+    }
+    /// The linear joints' own travel with `tool` in the spindle, on a machine
+    /// with rotary joints: from the gauge point's, or the tip's its length
+    /// below.
+    fn joint_travel(&self, track: &RotaryTrack, tool: &str) -> Result<Option<[Vec3; 2]>, String> {
+        let below = if self.settings.tip_travel_mm.is_some() {
+            track.gauge_length(tool)?
+        } else {
+            0.
+        };
+        Ok(self
+            .settings
+            .tip_travel_mm
+            .or(self.settings.gauge_travel_mm)
+            .map(|travel| track.joint_travel(travel, below)))
+    }
+    /// The refusal of a decoded position whose linear joints are not inside
+    /// their travel.
+    fn joint_refusal(
+        &self,
+        found: &crate::travel::Outside,
+        track: &RotaryTrack,
+        tool: &str,
+    ) -> String {
+        let (axis, k) = (["X", "Y", "Z"][found.axis], found.axis);
+        let state = if found.certain {
+            format!("{:.3e} mm beyond", found.beyond_mm)
+        } else {
+            "not shown inside".into()
+        };
+        let turned = track
+            .machine()
+            .words()
+            .map(|(k, word)| format!("{word} {:.4}°", track.rotary[k].to_degrees()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "decoded tool {tool} exceeds configured machine travel on machine {axis}: with the rotary joints from {turned} the axis reaches {:.6} mm, {state} its {} limit {:.6} mm. Place the part elsewhere on the machine, use a shorter or longer tool, or take the other rotary angles that give this tool axis",
+            found.machine_mm[k],
+            if found.low { "lower" } else { "upper" },
+            found.limit_mm
+        )
     }
     /// The refusal for a decoded position outside the travel. The decoded
     /// words are what the controller executes, so this is never tolerated,
@@ -685,6 +798,17 @@ impl IntentChecker {
     /// machine's travel, with `tool` in the spindle: the one travel rule
     /// (`crate::travel`), as the plan check (`verification::check_travel`).
     fn check_point(&self, point: Vec3, tool: Option<&str>) -> Result<(), String> {
+        if let Some(track) = &self.decoded_track {
+            // The start pose has no tool, so no length to place the joints by:
+            // it is checked as the start of the first move.
+            if let Some(tool) = tool
+                && let Some(travel) = self.joint_travel(track, tool)?
+                && let Some(found) = track.point_outside(travel, point, tool)?
+            {
+                return Err(self.joint_refusal(&found, track, tool));
+            }
+            return Ok(());
+        }
         let Some(travel) = self.tip_travel(tool)? else {
             return Ok(());
         };
@@ -707,8 +831,13 @@ impl IntentChecker {
         let Some(travel) = self.settings.tip_travel_mm else {
             return Ok(());
         };
+        let turned = self
+            .decoded_track
+            .as_ref()
+            .map(|track| track.tip_frame())
+            .transpose()?;
         check_regroup_travel(
-            &self.settings.work_to_machine,
+            turned.as_ref().unwrap_or(&self.settings.work_to_machine),
             travel,
             previous,
             tool,
@@ -719,8 +848,23 @@ impl IntentChecker {
     }
     /// A decoded move against the machine's travel, in closed form: its
     /// declared ends and, for an arc or helix, where each machine coordinate
-    /// is stationary, in any work frame.
-    fn check_curve(&self, curve: &Curve, tool: &str, wear: Option<f64>) -> Result<(), String> {
+    /// is stationary, in any work frame. On a machine with rotary joints the
+    /// linear joints are checked, over the whole move.
+    fn check_move(&self, motion: &Motion, wear: Option<f64>) -> Result<(), String> {
+        let (curve, tool) = (&motion.curve, motion.tool.as_str());
+        if let Some(track) = &self.decoded_track {
+            if let Some(travel) = self.joint_travel(track, tool)?
+                && let Some(found) = track.outside(
+                    travel,
+                    motion,
+                    self.settings.tolerance_mm,
+                    crate::motion::wear_corner_reach(wear.unwrap_or(0.)),
+                )?
+            {
+                return Err(self.joint_refusal(&found, track, tool));
+            }
+            return Ok(());
+        }
         let Some(travel) = self.tip_travel(Some(tool))? else {
             return Ok(());
         };
@@ -773,6 +917,16 @@ impl IntentChecker {
         } else {
             self.settings.tolerance_mm
         };
+        if !motion.axis.is_fixed() {
+            // A straight tip line: what the linear joints need to follow it
+            // while the rotary ones turn is held in `check_joint_rates`.
+            if source {
+                checks.source_feed_curves_checked += 1;
+            } else {
+                checks.decoded_feed_curves_checked += 1;
+            }
+            return Ok(Some(checks));
+        }
         let (acceleration, state) = motion
             .curve
             .prepare(tolerance)?
@@ -822,12 +976,18 @@ impl IntentChecker {
         } else {
             self.settings.tolerance_mm
         };
-        let peaks = motion.curve.prepare(tolerance)?.nominal_axis_feed_limit(
-            feed,
-            &self.settings.work_to_machine,
-            checks.limits_mm_min,
-        )?;
-        for (axis, (peak, state)) in peaks.into_iter().enumerate() {
+        // On a machine with rotary joints `check_joint_rates` holds each
+        // linear joint to its limit.
+        let peaks = if self.settings.rotary.is_some() {
+            None
+        } else {
+            Some(motion.curve.prepare(tolerance)?.nominal_axis_feed_limit(
+                feed,
+                &self.settings.work_to_machine,
+                checks.limits_mm_min,
+            )?)
+        };
+        for (axis, (peak, state)) in peaks.into_iter().flatten().enumerate() {
             if state != crate::motion::AxisFeedState::Within {
                 return Err(axis_feed_refusal(
                     motion,
@@ -846,6 +1006,296 @@ impl IntentChecker {
             checks.decoded_feed_curves_checked += 1;
         }
         Ok(Some(checks))
+    }
+    /// The feed a written move is to run at on a machine without rotary
+    /// joints: its plan's, `feed`. Where the plan keeps an axis's highest
+    /// speed or the highest normal acceleration and the rounded words, a
+    /// line's direction or an arc's end and centre, would not at that feed,
+    /// the most that does. An axis's speed is in proportion to the feed, the
+    /// normal acceleration to its square.
+    fn kept_feed(&self, plan: &Motion, feed: f64, written: &Motion) -> Result<f64, String> {
+        use crate::motion::{AxisFeedState, NormalAccelerationState};
+        // The spindle sets the feed of a tapped or threaded move.
+        if self.settings.rotary.is_some()
+            || matches!(
+                plan.kind,
+                crate::motion::MoveKind::Tap | crate::motion::MoveKind::Thread
+            )
+        {
+            return Ok(feed);
+        }
+        let planned = plan.curve.prepare(self.source_tolerance)?;
+        let path = written.curve.prepare(self.settings.tolerance_mm)?;
+        let mut kept = feed;
+        if let Some(limits) = self.settings.max_axis_feed_mm_min {
+            let frame = &self.settings.work_to_machine;
+            let within = planned
+                .nominal_axis_feed_limit(feed, frame, limits)?
+                .iter()
+                .all(|(_, state)| *state == AxisFeedState::Within);
+            let peaks = path.nominal_axis_feed(feed, frame)?;
+            for (peak, limit) in peaks.into_iter().zip(limits) {
+                if within && peak > limit {
+                    kept = kept.min(feed * limit / peak);
+                }
+            }
+        }
+        if let Some(limit) = self.settings.max_normal_accel_mm_s2 {
+            let (_, state) = planned.nominal_normal_acceleration_limit(feed, limit)?;
+            let acceleration = path.nominal_normal_acceleration(feed)?;
+            if state == NormalAccelerationState::Within && acceleration > limit {
+                kept = kept.min(feed * (limit / acceleration).sqrt());
+            }
+        }
+        Ok(kept)
+    }
+    /// For a refused batch, the feed to write each move at whose rounded
+    /// words, and they alone, broke the machine's highest feed, an axis's or
+    /// the highest normal acceleration: the most its written curve allows, on
+    /// a step of the F word (`step_mm_min`) under the limit. None for every
+    /// other event. The caller writes the batch again, and it is checked as
+    /// any other.
+    pub fn slower_feeds(
+        &self,
+        source: &[Event],
+        decoded: &[Vec<Event>],
+        step_mm_min: f64,
+    ) -> Result<Vec<Option<f64>>, String> {
+        use crate::motion::{AxisFeedState, MoveKind, NormalAccelerationState};
+        if source.len() > 64
+            || source.len() != decoded.len()
+            || !(step_mm_min.is_finite() && step_mm_min > 0.)
+        {
+            return Err("slower feeds need one decoded batch and the step of the F word".into());
+        }
+        let max = self.settings.capabilities.max_feed_mm_min;
+        let mut per_rev = self.decoded.feed_per_rev().is_some();
+        let mut out = Vec::with_capacity(source.len());
+        for (expected, actual) in source.iter().zip(decoded) {
+            if let Event::FeedPerRev { mm_rev } = expected {
+                per_rev = *mm_rev > 0.;
+            }
+            let written = actual.iter().find_map(|event| match event {
+                Event::Motion { motion } => Some(motion),
+                _ => None,
+            });
+            let (Event::Motion { motion: plan }, Some(written)) = (expected, written) else {
+                out.push(None);
+                continue;
+            };
+            let rapid = plan.kind.is_rapid();
+            let feed = plan.feed_mm_min.or_else(|| {
+                rapid
+                    .then_some(self.settings.traverse_feed_mm_min)
+                    .flatten()
+            });
+            let (Some(feed), Some(read)) = (feed, written.feed_mm_min) else {
+                out.push(None);
+                continue;
+            };
+            // The spindle sets the feed of these, not an F per minute.
+            if per_rev && !rapid
+                || matches!(plan.kind, MoveKind::Tap | MoveKind::Thread)
+                || feed > max
+            {
+                out.push(None);
+                continue;
+            }
+            let path = written.curve.prepare(self.settings.tolerance_mm)?;
+            let fixed = self.settings.rotary.is_none();
+            let axis_over = match self.settings.max_axis_feed_mm_min {
+                Some(limits) if fixed => path
+                    .nominal_axis_feed_limit(read, &self.settings.work_to_machine, limits)?
+                    .iter()
+                    .any(|(_, state)| *state != AxisFeedState::Within),
+                _ => false,
+            };
+            let bend_over = match self.settings.max_normal_accel_mm_s2 {
+                Some(limit) if fixed => {
+                    let (_, state) = path.nominal_normal_acceleration_limit(read, limit)?;
+                    state != NormalAccelerationState::Within
+                }
+                _ => false,
+            };
+            if read <= max && !axis_over && !bend_over {
+                out.push(None);
+                continue;
+            }
+            // A move exactly on one of these limits is refused as well
+            // (#518): a limit that is itself a step of F is one step too
+            // many.
+            let kept = self.kept_feed(plan, feed, written)?;
+            let steps = (kept * (1. - 1e-10) / step_mm_min).floor();
+            out.push((steps >= 1.).then_some(steps * step_mm_min));
+        }
+        Ok(out)
+    }
+    /// Follow the planned beam: what power it is at, and whether a change on
+    /// the move switches it on or off.
+    fn beam_change(&mut self, expected: &Event) -> Result<(), String> {
+        match expected {
+            Event::Beam { power_percent }
+            | Event::BeamStart { power_percent }
+            | Event::BeamMark { power_percent, .. } => {
+                self.beam_power = *power_percent;
+                self.beam_switched = false;
+            }
+            Event::BeamPower { power_percent } => {
+                if self.scheduling.is_some() {
+                    return Err(
+                        "a beam power changed on the move belongs to the feed it was planned with, and schedule_post_feeds would change that feed: post without schedule_post_feeds (Machine.schedule_post_feeds)"
+                            .into(),
+                    );
+                }
+                // Armed dark from the beam off (0 to 0) switches nothing.
+                self.beam_switched = (self.beam_power == 0.) != (*power_percent == 0.);
+                self.beam_power = *power_percent;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    /// A beam switched on or off at the start of this decoded move is within
+    /// the output tolerance of its point, at the move's own feed and the
+    /// controller's declared delay.
+    fn check_switch(&mut self, motion: &crate::motion::Motion) -> Result<(), String> {
+        let switched = std::mem::take(&mut self.beam_switched);
+        let (Some(delay), Some(feed)) = (self.settings.beam_power_delay_s, motion.feed_mm_min)
+        else {
+            return Ok(());
+        };
+        let late = feed / 60. * delay;
+        if !switched || late <= self.settings.tolerance_mm {
+            return Ok(());
+        }
+        let highest = (self.settings.tolerance_mm / delay * 60.).floor();
+        Err(format!(
+            "{}: at {} mm/min the beam switches up to {late:.4} mm away from the planned point (this control outputs a power change up to {delay} s from the start of its move: GCodeDialect.beam_power_delay_s), beyond the output tolerance {} mm: lower the feed of what is cut on the move to {highest} mm/min, or declare the accuracy the cut needs (Machine.tolerance_mm)",
+            motion.operation,
+            feed_words(feed),
+            self.settings.tolerance_mm
+        ))
+    }
+    /// The rotary counterpart of `checked_axis_feed` (4.3): at its feed the
+    /// move leaves every linear and rotary joint at most its declared rate.
+    /// A decoded move's words are rounded and its feed is the plan's to
+    /// `feed_tolerance_mm_min`: what those may add to a joint's travel and
+    /// speed is allowed it.
+    fn check_joint_rates(&self, event: &Event, source: bool) -> Result<(), String> {
+        let track = if source {
+            &self.source_track
+        } else {
+            &self.decoded_track
+        };
+        let (Some(track), Event::Motion { motion }) = (track, event) else {
+            return Ok(());
+        };
+        let feed = motion.feed_mm_min.or_else(|| {
+            (source && motion.kind.is_rapid())
+                .then_some(self.settings.traverse_feed_mm_min)
+                .flatten()
+        });
+        let Some(feed) = feed else {
+            return Ok(());
+        };
+        let (tolerance, feed, slack_mm, slack_rad) = if source {
+            (self.source_tolerance, feed, 0., 0.)
+        } else {
+            (
+                self.settings.tolerance_mm,
+                feed - self.settings.feed_tolerance_mm_min,
+                2. * self.settings.tolerance_mm,
+                2. * track.axis_tolerance_rad,
+            )
+        };
+        let demand = track.demand(motion, tolerance)?;
+        // With the tip still the feed is not the block's time.
+        if demand.tip_mm <= slack_mm || feed <= 0. {
+            return Ok(());
+        }
+        let seconds = 60. * demand.tip_mm / feed;
+        // On the limit is within it: a feed set by it is on it.
+        let over = |moved: f64, limit: f64| moved > limit * (1. + 1e-9);
+        for (joint, turned) in track
+            .machine()
+            .declared()
+            .joints
+            .iter()
+            .zip(demand.rotary_rad)
+        {
+            if over((turned - slack_rad) / seconds, joint.max_rate_rad_s) {
+                return Err(format!(
+                    "{}, move {}: at {feed} mm/min rotary joint {} turns at {:.3}°/min, faster than it can ({:.3}°/min, max_rate_deg_min): lower the feed, or lower the move for this machine (pose_lowering), which does it block by block",
+                    motion.operation,
+                    motion.id,
+                    joint.word,
+                    (60. * turned / seconds).to_degrees(),
+                    (60. * joint.max_rate_rad_s).to_degrees()
+                ));
+            }
+        }
+        for (axis, (moved, limit)) in demand
+            .linear_mm
+            .iter()
+            .zip(self.settings.max_axis_feed_mm_min.iter().flatten())
+            .enumerate()
+        {
+            if over(60. * (moved - slack_mm) / seconds, *limit) {
+                return Err(format!(
+                    "{}, move {}: at {feed} mm/min the machine's {} axis may have to move at {:.3} mm/min, faster than it can ({limit} mm/min, Machine.max_axis_feed_mm_min): lower the feed",
+                    motion.operation,
+                    motion.id,
+                    ["X", "Y", "Z"][axis],
+                    60. * moved / seconds
+                ));
+            }
+        }
+        // A fixed axis is held by `checked_normal_acceleration`; a decoded
+        // move is held to this one's feed and path.
+        if let (true, false, Some(limit)) = (
+            source,
+            motion.axis.is_fixed(),
+            self.settings.max_normal_accel_mm_s2,
+        ) {
+            let asked = track.bend(motion, tolerance)? / (seconds * seconds);
+            if over(asked, limit) {
+                return Err(format!(
+                    "{}, move {}: at {feed} mm/min the linear axes need {asked:.3} mm/s² to follow its path while the tool turns, more than the machine allows ({limit} mm/s², Machine.max_normal_accel_mm_s2): lower the feed below {} mm/min",
+                    motion.operation,
+                    motion.id,
+                    feed_words(feed * (limit / asked).sqrt())
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// How far a decoded move is from its source where the tool axis turns in
+    /// either: the tip's bound, with the axis held to its own tolerance.
+    fn turning_deviation(
+        &self,
+        source: &Motion,
+        decoded: &Motion,
+        index: usize,
+    ) -> Result<f64, String> {
+        let (Some(plan), Some(run)) = (&self.source_track, &self.decoded_track) else {
+            return Err(format!(
+                "event {index}: the tool axis turns, and the machine declares no rotary joints"
+            ));
+        };
+        let (tip, axis) = pose_deviation(
+            &plan.pose(source, self.source_tolerance)?,
+            &run.pose(decoded, self.settings.tolerance_mm)?,
+            self.settings.tolerance_mm,
+            run.axis_tolerance_rad,
+        )?;
+        if axis > run.axis_tolerance_rad {
+            return Err(format!(
+                "event {index}: decoded tool axis deviation {:.6}° exceeds the axis tolerance {:.6}°",
+                axis.to_degrees(),
+                run.axis_tolerance_rad.to_degrees()
+            ));
+        }
+        Ok(tip)
     }
     /// `held`: the decoder's reading of each block (`Line::holds_axes`),
     /// empty when it held none.
@@ -925,6 +1375,27 @@ impl IntentChecker {
             }
             carried = true;
         }
+        if let Some(change) = self.deferred_power.take() {
+            // The move may round to no motion of its own; its power word
+            // still stands for the moves after it.
+            let written = matches!(expected, Event::Motion { .. })
+                && matches!(
+                    (&change, actual.first()),
+                    (Event::BeamPower { power_percent: a }, Some(Event::BeamPower { power_percent: b }))
+                        if same_power(*a, *b)
+                )
+                && actual.len() <= 2
+                && actual[1..]
+                    .iter()
+                    .all(|e| matches!(e, Event::Motion { .. }));
+            if !written {
+                return Err(format!(
+                    "event {index}: the beam power change must be written in this move's block, at the planned power"
+                ));
+            }
+            carried = true;
+        }
+        self.beam_change(expected)?;
         if matches!(expected, Event::CutterCompensation { .. })
             && lines.is_empty()
             && actual.is_empty()
@@ -933,6 +1404,11 @@ impl IntentChecker {
                 .is_none_or(|(c, last)| index <= c || index > last)
         {
             self.deferred_compensation = Some(expected.clone());
+        } else if matches!(expected, Event::BeamPower { .. })
+            && lines.is_empty()
+            && actual.is_empty()
+        {
+            self.deferred_power = Some(expected.clone());
         } else if let Event::Cycle { covers, .. } = expected {
             if !actual.is_empty() {
                 return Err(format!(
@@ -977,6 +1453,7 @@ impl IntentChecker {
         for event in actual {
             self.normal_acceleration = self.checked_normal_acceleration(event, false)?;
             self.axis_feed = self.checked_axis_feed(event, false)?;
+            self.check_joint_rates(event, false)?;
         }
         let mut chunk = self.chunk(Some((expected, index)), lines, held)?;
         // Preserve exactly the decoded control effects, including explicit
@@ -1009,6 +1486,20 @@ impl IntentChecker {
                     ));
                 }
                 self.check_point(point, Some(&a.tool))?;
+                if let (false, Some(plan), Some(run)) =
+                    (a.axis.is_fixed(), &self.source_track, &self.decoded_track)
+                {
+                    // Nothing moved, so nothing may have been meant to turn.
+                    let turns = plan.pose(a, self.source_tolerance)?.piece(0., 1.)?;
+                    let off = crate::kinematics::angle_between(turns.axis, run.axis())
+                        + turns.axis_error_rad;
+                    if off > run.axis_tolerance_rad {
+                        return Err(format!(
+                            "event {index}: the tool axis turns {:.6}° in this move and the post wrote no motion",
+                            off.to_degrees()
+                        ));
+                    }
+                }
                 (None, Some(bound))
             }
             (Event::Motion { motion: a }, [Event::Motion { motion: b }]) => {
@@ -1018,6 +1509,14 @@ impl IntentChecker {
                         .then_some(self.settings.traverse_feed_mm_min)
                         .flatten()
                 });
+                let turning = !a.axis.is_fixed() || !b.axis.is_fixed();
+                // With the tip still there is no feed along it to compare:
+                // the block's time is, which its decoder holds to the plan's.
+                let tip_still = turning && {
+                    let (p, q) = (a.curve.start(), a.curve.end());
+                    (p[0] - q[0]).hypot(p[1] - q[1]).hypot(p[2] - q[2])
+                        <= self.settings.tolerance_mm
+                };
                 if a.id != b.id
                     || a.operation != b.operation
                     || a.tool != b.tool
@@ -1035,7 +1534,14 @@ impl IntentChecker {
                         {
                             false
                         }
-                        (Some(x), Some(y)) => (x - y).abs() > self.settings.feed_tolerance_mm_min,
+                        (Some(_), Some(_)) if tip_still => false,
+                        // Or slower: at what the written curve allows,
+                        // where that is less than the plan's feed.
+                        (Some(x), Some(y)) => {
+                            let tolerance = self.settings.feed_tolerance_mm_min;
+                            (x - y).abs() > tolerance
+                                && (self.kept_feed(a, x, b)? - y).abs() > tolerance
+                        }
                         (None, None) => false,
                         // A straight controller rapid (inside a canned
                         // cycle) where the post writes rapids as a feed.
@@ -1052,14 +1558,19 @@ impl IntentChecker {
                         index
                     ));
                 }
-                let bound = curve_difference(&a.curve, &b.curve, self.source_tolerance)?;
+                let bound = if turning {
+                    self.turning_deviation(a, b, index)?
+                } else {
+                    curve_difference(&a.curve, &b.curve, self.source_tolerance)?
+                };
                 if bound > self.curve_tolerance(&a.curve) {
                     return Err(format!(
                         "event {}: decoded continuous deviation {bound}mm exceeds output tolerance",
                         index
                     ));
                 }
-                self.check_curve(&b.curve, &b.tool, self.decoded.wear_bound.or(previous_wear))?;
+                self.check_move(b, self.decoded.wear_bound.or(previous_wear))?;
+                self.check_switch(b)?;
                 (Some(b.clone()), Some(bound))
             }
             (
@@ -1147,6 +1658,14 @@ impl IntentChecker {
             // $30): within half a percent.
             (Event::Beam { power_percent: a }, [Event::Beam { power_percent: b }])
                 if (a - b).abs() <= 0.5 && (*a == 0.) == (*b == 0.) =>
+            {
+                (None, None)
+            }
+            // A power change on the move: each step of a ramp, and each
+            // switch of a sweep, at its own move.
+            (Event::BeamPower { .. }, []) if self.deferred_power.is_some() => (None, None),
+            (Event::BeamPower { power_percent: a }, [Event::BeamPower { power_percent: b }])
+                if same_power(*a, *b) =>
             {
                 (None, None)
             }
@@ -1258,6 +1777,13 @@ impl IntentChecker {
                 ));
             }
         };
+        if let Some(track) = &mut self.decoded_track {
+            for event in full {
+                if let Event::Motion { motion } = event {
+                    track.advance(motion)?;
+                }
+            }
+        }
         chunk.checked.push(Checked {
             event_index: index,
             line_interval: [start_line, self.line],
@@ -1266,6 +1792,8 @@ impl IntentChecker {
             control_effects: Some(control_effects),
             cycle_event_index,
             opens_cycle: matches!(expected, Event::Cycle { .. }) && !lines.is_empty(),
+            seconds: None,
+            axis_move: None,
         });
         Ok(chunk)
     }
@@ -1307,17 +1835,18 @@ impl IntentChecker {
         let mut validator = self.source.clone();
         validator.consume(source)?;
         let mut events = Vec::with_capacity(source.len());
+        let mut scheduling = self.scheduling.clone();
         for (i, event) in source.iter().enumerate() {
             cancelled(cancel)?;
-            events.push(if let Some(policy) = &self.scheduling {
-                policy
-                    .prepare(
-                        event,
-                        self.source.summary.events + i,
-                        self.source_tolerance,
-                        self.settings.traverse_feed_mm_min,
-                    )?
-                    .event
+            events.push(if let Some(policy) = &mut scheduling {
+                let scheduled = policy.prepare(
+                    event,
+                    self.source.summary.events + i,
+                    self.source_tolerance,
+                    self.settings.traverse_feed_mm_min,
+                )?;
+                policy.follow(event)?;
+                scheduled.event
             } else {
                 event.clone()
             });
@@ -1387,8 +1916,10 @@ impl IntentChecker {
             let expected = scheduled.as_ref().map_or(authored, |s| &s.event);
             next.normal_acceleration = next.checked_normal_acceleration(expected, true)?;
             next.axis_feed = next.checked_axis_feed(expected, true)?;
+            next.check_joint_rates(expected, true)?;
             let held = held.get(i).map_or(&[][..], |h| &h[..]);
             let chunk = next.decoded_event(expected, actual, lines, held, first + i)?;
+            next.advance_source(expected)?;
             let hash = format!(
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(authored).map_err(|e| e.to_string())?)
@@ -1414,6 +1945,12 @@ impl IntentChecker {
         cancelled(cancel)?;
         *self = next;
         Ok(output)
+    }
+    fn advance_source(&mut self, event: &Event) -> Result<(), String> {
+        if let (Some(track), Event::Motion { motion }) = (&mut self.source_track, event) {
+            track.advance(motion)?;
+        }
+        Ok(())
     }
     fn output(
         &self,
@@ -1515,6 +2052,11 @@ impl IntentChecker {
         // evade a configured source-curve limit. Do not commit counters yet.
         let normal_acceleration = self.checked_normal_acceleration(&event, true)?;
         let axis_feed = self.checked_axis_feed(&event, true)?;
+        self.check_joint_rates(&event, true)?;
+        let mut source_track = self.source_track.clone();
+        if let (Some(track), Event::Motion { motion }) = (&mut source_track, &event) {
+            track.advance(motion)?;
+        }
         if whole {
             let caps = &self.settings.capabilities;
             let allowed = options.native_arcs
@@ -1593,6 +2135,7 @@ impl IntentChecker {
         cancelled(cancel)?;
         self.pending_scheduled = scheduled;
         self.source = source;
+        self.source_track = source_track;
         self.pending.push_back(pending);
         self.normal_acceleration = normal_acceleration;
         self.axis_feed = axis_feed;
@@ -1720,6 +2263,12 @@ impl IntentChecker {
                             &decoded.curve,
                             next.source_tolerance,
                         )?
+                    } else if !motion.axis.is_fixed() || !decoded.axis.is_fixed() {
+                        // One block of a turning axis, compared pose by pose
+                        // when it was decoded.
+                        chunk.checked[0]
+                            .deviation_bound_mm
+                            .ok_or("a turning move was not compared with its source")?
                     } else {
                         crate::post_lowering::certify_with_limit(
                             motion,
@@ -1806,6 +2355,7 @@ impl IntentChecker {
         if self.finished
             || !self.pending.is_empty()
             || self.deferred_compensation.is_some()
+            || self.deferred_power.is_some()
             || lines.is_empty()
             || lines.len() > 8
         {
@@ -1870,13 +2420,13 @@ mod normal_limit_tests {
     pub(super) fn initialize(checker: &mut IntentChecker, init: &[Event], lower: bool) {
         if lower {
             for event in init {
-                checker.start(event.clone(), &|| false).unwrap();
+                checker.start(event.clone(), &crate::stock::NEVER).unwrap();
                 checker
                     .check_lowered(
                         &[[0., 1.]],
                         &[vec![event.clone()]],
                         &[vec!["CONTROL".into()]],
-                        &|| false,
+                        &crate::stock::NEVER,
                     )
                     .unwrap();
             }
@@ -1886,7 +2436,7 @@ mod normal_limit_tests {
                     init,
                     &init.iter().cloned().map(|e| vec![e]).collect::<Vec<_>>(),
                     &vec![vec!["CONTROL".into()]; init.len()],
-                    &|| false,
+                    &crate::stock::NEVER,
                 )
                 .unwrap();
         }
@@ -1906,6 +2456,7 @@ mod normal_limit_tests {
                     plane: Plane::Xy,
                     sweep_rad: PI,
                 },
+                axis: Default::default(),
             },
         }
     }
@@ -1925,6 +2476,7 @@ mod normal_limit_tests {
                     start: [2., 0., 5.],
                     end: [2.0001, 0., 5.],
                 },
+                axis: Default::default(),
             },
         };
         let out = checker
@@ -1932,7 +2484,7 @@ mod normal_limit_tests {
                 &[tiny],
                 &[vec![]],
                 &[vec!["G1 X2 Y0 Z5 F600".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         assert!(out.chunk.checked[0].motion.is_none());
@@ -1950,6 +2502,7 @@ mod normal_limit_tests {
                     start: [2.0001, 0., 5.],
                     end: [3., 0., 5.],
                 },
+                axis: Default::default(),
             },
         };
         assert!(
@@ -1958,7 +2511,7 @@ mod normal_limit_tests {
                     std::slice::from_ref(&far),
                     &[vec![]],
                     &[vec!["G1 X2 Y0 Z5 F600".into()]],
-                    &|| false
+                    &crate::stock::NEVER
                 )
                 .is_err()
         );
@@ -1974,7 +2527,7 @@ mod normal_limit_tests {
                 &[far],
                 &[vec![actual]],
                 &[vec!["G1 X3 Y0 Z5 F600".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         let (mut checker, init, _) = fixture(None, false);
@@ -1993,11 +2546,17 @@ mod normal_limit_tests {
                     plane: Plane::Xy,
                     sweep_rad: std::f64::consts::TAU,
                 },
+                axis: Default::default(),
             },
         };
         assert!(
             checker
-                .consume(&[turn], &[vec![]], &[vec!["NO MOTION".into()]], &|| false)
+                .consume(
+                    &[turn],
+                    &[vec![]],
+                    &[vec!["NO MOTION".into()]],
+                    &crate::stock::NEVER
+                )
                 .err()
                 .unwrap()
                 .contains("circular")
@@ -2138,7 +2697,7 @@ mod normal_limit_tests {
                 std::slice::from_ref(&good),
                 &[vec![good.clone()]],
                 &[vec!["GOOD".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         let checks = result.nominal_normal_acceleration.unwrap();
@@ -2161,7 +2720,7 @@ mod normal_limit_tests {
                     std::slice::from_ref(&source),
                     &[vec![decoded]],
                     &[vec!["ROUNDED".into()]],
-                    &|| false
+                    &crate::stock::NEVER
                 )
                 .err()
                 .unwrap()
@@ -2180,7 +2739,7 @@ mod normal_limit_tests {
                 std::slice::from_ref(&source),
                 &[vec![source.clone()]],
                 &[vec!["EXACT".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
 
@@ -2193,7 +2752,7 @@ mod normal_limit_tests {
                     std::slice::from_ref(&at_limit),
                     &[vec![at_limit.clone()]],
                     &[vec!["LIMIT".into()]],
-                    &|| false
+                    &crate::stock::NEVER
                 )
                 .err()
                 .unwrap()
@@ -2201,12 +2760,40 @@ mod normal_limit_tests {
         );
     }
     #[test]
+    fn an_arc_whose_words_make_it_tighter_runs_at_what_they_allow_and_no_slower() {
+        // Radius 2.0004 at 600 mm/min is 49.990 mm/s2; the written radius 2
+        // is 50, over 49.995, and keeps it at 600 sqrt(0.9999) = 599.96999925.
+        let (mut checker, init, _) = fixture(Some(49.995), false);
+        initialize(&mut checker, &init, false);
+        let source = arc(-0.0004, -2.0008, 600.);
+        let feeds = checker
+            .slower_feeds(
+                std::slice::from_ref(&source),
+                &[vec![arc(0., -2., 600.)]],
+                0.001,
+            )
+            .unwrap();
+        let slow = feeds[0].unwrap();
+        assert!((slow - 599.969).abs() < 1e-9, "{slow}");
+        let mut post = |decoded: Event| {
+            checker.consume(
+                std::slice::from_ref(&source),
+                &[vec![decoded]],
+                &[vec!["ARC".into()]],
+                &crate::stock::NEVER,
+            )
+        };
+        let e = post(arc(0., -2., 599.)).err().unwrap();
+        assert!(e.contains("tool/feed differs"), "{e}");
+        post(arc(0., -2., slow)).unwrap();
+    }
+    #[test]
     fn lowering_checks_original_before_chords_and_disabled_limits_preserve_old_wire() {
         let (mut checker, init, _) = fixture(Some(40.), true);
         initialize(&mut checker, &init, true);
         assert!(
             checker
-                .start(arc(0., -2., 600.), &|| false)
+                .start(arc(0., -2., 600.), &crate::stock::NEVER)
                 .err()
                 .unwrap()
                 .contains("source motion")
@@ -2220,7 +2807,9 @@ mod normal_limit_tests {
                 .source_feed_curves_checked,
             0
         );
-        checker.start(arc(0., -2., 480.), &|| false).unwrap();
+        checker
+            .start(arc(0., -2., 480.), &crate::stock::NEVER)
+            .unwrap();
         assert!(checker.has_pending());
         assert_eq!(
             checker
@@ -2238,7 +2827,7 @@ mod normal_limit_tests {
                 std::slice::from_ref(&fast),
                 &[vec![fast.clone()]],
                 &[vec!["FAST".into()]],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         assert!(out.nominal_normal_acceleration.is_none());
@@ -2303,6 +2892,7 @@ mod gauge_travel_tests {
                             end: [2., 0., top - short_length],
                         },
                         feed_mm_min: Some(600.),
+                        axis: Default::default(),
                     },
                 },
                 Event::Motion {
@@ -2316,6 +2906,7 @@ mod gauge_travel_tests {
                             end: start,
                         },
                         feed_mm_min: Some(600.),
+                        axis: Default::default(),
                     },
                 },
                 Event::Spindle {
@@ -2329,7 +2920,7 @@ mod gauge_travel_tests {
                 &events,
                 &events.iter().cloned().map(|e| vec![e]).collect::<Vec<_>>(),
                 &vec![vec!["BLOCK".into()]; events.len()],
-                &|| false,
+                &crate::stock::NEVER,
             )
             .map(|_| ())
     }

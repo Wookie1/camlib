@@ -8,6 +8,7 @@ fn manifest() -> StreamManifest {
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
         version: 1,
         run: RunIdentity {
             id: "run-1".into(),
@@ -86,6 +87,7 @@ fn motions() -> Vec<Motion> {
         kind: MoveKind::Cut,
         curve,
         feed_mm_min: Some(1000.),
+        axis: Default::default(),
     })
     .collect()
 }
@@ -426,6 +428,7 @@ fn version2_checkpoint_replays_initial_and_later_transfers_and_partial_sweeps() 
             end: [17., 15., 8.],
         },
         feed_mm_min: Some(1000.),
+        axis: Default::default(),
     };
     let mut query = StreamProducer::query_from_checkpoint_reader(
         m.clone(),
@@ -712,6 +715,8 @@ fn checked_manifest() -> StreamManifest {
     let mut m = manifest();
     m.verification = Some(Config {
         stock_contact: None,
+        solid: None,
+        swarf: vec![],
         scene: Some(SceneCheck {
             scene: verification::Scene {
                 version: 1,
@@ -2012,6 +2017,7 @@ fn retained_sweep_proofs_bind_source_budget_replay_history_and_checked_move_tota
             kind: MoveKind::Cut,
             curve: Curve::Line { start, end },
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         };
         producer
             .push_checked_motion(
@@ -2225,6 +2231,7 @@ fn checkpoint_restores_never_promote_bounded_cells_into_raw_stock_proof_history(
                     end: [1.5, 0.5, 2.5],
                 },
                 feed_mm_min: Some(100.),
+                axis: Default::default(),
             },
             DEFAULT_FRAME_LIMIT,
             &cancel,
@@ -2273,6 +2280,7 @@ fn rapid(id: u64, tool: &str, start: Vec3, end: Vec3) -> Motion {
         kind: MoveKind::Rapid,
         curve: Curve::Line { start, end },
         feed_mm_min: None,
+        axis: Default::default(),
     }
 }
 

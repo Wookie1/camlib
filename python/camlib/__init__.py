@@ -1,4 +1,4 @@
-"""camlib: a three-axis CAM engine with a Rust core and a Python API.
+"""camlib: a CAM engine for milling, turning and sheet cutting with a Rust core and a Python API.
 
 The common names are available from the top level::
 
@@ -35,7 +35,9 @@ _EXPORTS = {
         ),
         'planning',
     ),
-    **dict.fromkeys(("Job", "Setup", "OperationNode", "RegenerationCache", "CadSource", "PostedProgram"), "jobs"),
+    **dict.fromkeys(
+        ("Job", "Setup", "RotaryMachine", "OperationNode", "RegenerationCache", "CadSource", "PostedProgram"), "jobs"
+    ),
     **dict.fromkeys(
         (
             "Facing",
@@ -91,7 +93,11 @@ _EXPORTS = {
             "AvoidCutParts",
             "CropCut",
             "CornerLoops",
+            "CornerRamp",
             "CornerSlowdown",
+            "CutFeature",
+            "FlyCut",
+            "MarkPass",
             "ChainCutting",
             "Bridges",
             "SkeletonCutUp",
@@ -125,6 +131,8 @@ _EXPORTS = {
             "EndMill",
             "BallEndMill",
             "BullEndMill",
+            "BarrelMill",
+            "TaperedBallEndMill",
             "FaceMill",
             "HighFeedMill",
             "AnnularFrustum",
@@ -144,6 +152,7 @@ _EXPORTS = {
             "LaserHead",
             "Tap",
             "ProbeTool",
+            "BeamLimits",
             "ToolAssembly",
             "HolderSection",
         ),
@@ -156,6 +165,7 @@ _EXPORTS = {
             "InitialStock",
             "StockMesh",
             "DexelStockSpec",
+            "RoundBar",
             "SweepOptions",
             "SimulationError",
             "ReachRefusal",
@@ -168,6 +178,7 @@ _EXPORTS = {
         ),
         "simulation",
     ),
+    **dict.fromkeys(("BevelCut", "Bevel", "BevelOn"), "bevel"),
     **dict.fromkeys(("Player", "Cursor", "RecordedRun"), "playback"),
     "DexelStockState": "dexel_state",
     **dict.fromkeys(("Limits", "AvoidArea"), "limits"),
@@ -175,8 +186,10 @@ _EXPORTS = {
         ("Machine", "ToolSetting", "LoweringOptions", "GCodeDialect", "GCodePost", "NativeGCodeDecoder", "post_events"),
         "post",
     ),
+    **dict.fromkeys(("RotaryWords", "RotarySetup", "post_setups"), "post"),
     **dict.fromkeys(
-        ("StreamChecks", "StockContactOptions", "Scene", "Prism", "MaterialCheck", "MachineLimits"), "verification"
+        ("StreamChecks", "StockContactOptions", "Scene", "Prism", "MaterialCheck", "MachineLimits", "SolidCheck"),
+        "verification",
     ),
     "SurfaceMesh": "surface",
     **dict.fromkeys(
@@ -185,6 +198,7 @@ _EXPORTS = {
             "TurnStockSpec",
             "TurningTool",
             "TurningInsert",
+            "TurnInsertRange",
             "InsertOutline",
             "TurningHolder",
             "TurningBar",
@@ -226,7 +240,61 @@ _EXPORTS = {
     **dict.fromkeys(
         ("perfect_mondrian_rectangles", "perfect_mondrian_paths", "mondrian_trace", "mondrian_mark"), "mondrian"
     ),
+    **dict.fromkeys(("Swarf", "GuideWall", "FaceWall", "FootEnd", "FloorEnd"), "swarf"),
+    **dict.fromkeys(
+        (
+            "MultiaxisFinish",
+            "MultiaxisContour",
+            "SurfaceAxis",
+            "FixedAxis",
+            "PointAxis",
+            "CurveAxis",
+            "InterpolatedAxis",
+            "ParallelPasses",
+            "GeodesicPasses",
+            "MorphPasses",
+            "FlowPasses",
+            "ContactCurve",
+            "flow_curves",
+        ),
+        "multiaxis",
+    ),
     "WorkFrame": "motion",
+    "AxisTurn": "motion",
+    "AxisJoints": "motion",
+    "Kinematics": "kinematics",
+    "RotaryJoint": "kinematics",
+    "RotarySolution": "kinematics",
+    **dict.fromkeys(
+        (
+            "Wrap",
+            "ParallelWalls",
+            "RadialWalls",
+            "RotaryAxis",
+            "RotaryRoughing",
+            "RotaryFinishing",
+            "PassDistance",
+            "PassScallop",
+        ),
+        "rotary",
+    ),
+    **dict.fromkeys(
+        (
+            "MillTurnJob",
+            "MillTurnMachine",
+            "CrashModel",
+            "Turret",
+            "LatheAxes",
+            "CAxis",
+            "RevolvedBody",
+            "LiveTool",
+            "Mill",
+            "CentrelinePasses",
+            "SpindleAxis",
+            "bolt_circle",
+        ),
+        "millturn",
+    ),
     **dict.fromkeys(("cutting_data", "CuttingData"), "cutting"),
     **dict.fromkeys(
         (

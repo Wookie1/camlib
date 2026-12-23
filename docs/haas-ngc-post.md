@@ -150,6 +150,19 @@ the owner must choose an available nonreserved program slot. Machine-specific
 feed/RPM/travel limits remain configurable. Supported exact circles are a bounded
 reference option; general normal jobs use the default bounded line policy.
 
+## Setups at an angle
+
+A Haas with rotary tables is posted by `haas_rotary_post.py`: see
+[Haas mills with rotary axes](haas-rotary-post.md). The Rust Haas post writes
+the same explicit rotary positions for setups held at an angle by the table
+(mode `joints`): the machine JSON then has `kinematics`,
+`dialect.rotary_words`, `rotary_setup` and, where the program works the brakes,
+`rotary_clamp_codes`, and `work_to_machine` stays the identity. After the
+initialization it writes `G53 G0 Z`, `G53 G0 X`, `G53 G0 Y`, the brake release,
+`G0 A... C...` and the brake; every word after that is the setup turned into the
+stored work offset's coordinates. `G53` "will also ignore tool offsets"
+(96-8210 Rev N, p. 344), so the clear position is the spindle's own.
+
 ## References and local checks
 
 The primary reference is [Haas 96-8210 Rev N, December 2020](https://haascnc.com/content/dam/haascnc/en/service/manual/operator/english---mill-ngc---operator%27s-manual---2020.pdf).

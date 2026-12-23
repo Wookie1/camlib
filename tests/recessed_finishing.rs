@@ -8,6 +8,10 @@ use camlib::{
 };
 use std::sync::atomic::AtomicBool;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 // Independent exact segment/AABB distance: between coordinate-bound crossings
 // distance squared is quadratic; check its endpoints and stationary point.
 fn box_distance(a: [f64; 3], b: [f64; 3], low: [f64; 3], high: [f64; 3]) -> f64 {
@@ -235,7 +239,7 @@ fn vertical_offset_transitions_preserve_clearance_stock_and_cancelled_prefixes()
         manifest.stock.height().unwrap(),
         manifest.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut reference = OperationPlan::prepare(
@@ -244,7 +248,7 @@ fn vertical_offset_transitions_preserve_clearance_stock_and_cancelled_prefixes()
         manifest.stock.height().unwrap(),
         manifest.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut cancelled = 0;
@@ -265,11 +269,11 @@ fn vertical_offset_transitions_preserve_clearance_stock_and_cancelled_prefixes()
             Err(e) => {
                 assert!(e.contains("cancel"), "{e}");
                 cancelled += 1;
-                plan.next_motion_with_stock(&stock, &|| false).unwrap()
+                plan.next_motion_with_stock(&stock, &NEVER).unwrap()
             }
         };
         let expected = reference
-            .next_motion_with_stock(&reference_stock, &|| false)
+            .next_motion_with_stock(&reference_stock, &NEVER)
             .unwrap();
         assert_eq!(
             serde_json::to_value(&motion).unwrap(),
@@ -289,15 +293,15 @@ fn vertical_offset_transitions_preserve_clearance_stock_and_cancelled_prefixes()
             motion
         );
         let delta = stock
-            .preview_sweep(&prepared, &motion, 1., manifest.sweep, &|| false)
+            .preview_sweep(&prepared, &motion, 1., manifest.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         let delta = reference_stock
-            .preview_sweep(&prepared, &motion, 1., manifest.sweep, &|| false)
+            .preview_sweep(&prepared, &motion, 1., manifest.sweep, &NEVER)
             .unwrap();
         reference_stock.apply_delta(&delta).unwrap();
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     assert!(report["vertical_transitions"].as_u64().unwrap() > 0);
     assert_eq!(

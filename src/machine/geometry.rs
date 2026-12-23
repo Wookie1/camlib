@@ -19,7 +19,7 @@ pub(crate) fn mul(a: Vec3, s: f64) -> Vec3 {
 pub(crate) fn dot(a: Vec3, b: Vec3) -> f64 {
     (0..3).map(|k| a[k] * b[k]).sum()
 }
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
+pub(crate) fn cross(a: Vec3, b: Vec3) -> Vec3 {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -68,8 +68,8 @@ impl<C: CancelSignal> Budget<'_, C> {
 #[derive(Clone)]
 pub(crate) struct Shape {
     pub vertices: Vec<Vec3>,
-    normals: Vec<Vec3>,
-    edges: Vec<Vec3>,
+    pub normals: Vec<Vec3>,
+    pub edges: Vec<Vec3>,
 }
 fn unique_axis(axes: &mut Vec<Vec3>, seen: &mut BTreeSet<[u64; 3]>, mut n: Vec3) {
     let length = norm(n);
@@ -280,7 +280,7 @@ impl Shape {
             edges: self.edges.iter().copied().map(direction).collect(),
         }
     }
-    fn project(&self, n: Vec3) -> [f64; 2] {
+    pub(crate) fn project(&self, n: Vec3) -> [f64; 2] {
         self.vertices
             .iter()
             .fold([f64::INFINITY, f64::NEG_INFINITY], |b, p| {
@@ -353,7 +353,7 @@ impl Pair {
                 * f64::EPSILON
                 * (1. + self.scale + shift.into_iter().map(f64::abs).fold(1., f64::max))
     }
-    fn uncertainty(n: Vec3, error: [Vec3; 2]) -> [f64; 2] {
+    pub(crate) fn uncertainty(n: Vec3, error: [Vec3; 2]) -> [f64; 2] {
         std::array::from_fn(|s| {
             (0..3)
                 .map(|k| n[k] * error[if n[k] >= 0. { s } else { 1 - s }][k])
@@ -495,7 +495,7 @@ mod tests {
     fn translated_boxes_check_entire_paths_and_offset_ranges() {
         let mut work = Budget {
             remaining: 100000,
-            cancel: &|| false,
+            cancel: &crate::stock::NEVER,
         };
         let a = Solid::Box {
             min_mm: [-1.; 3],

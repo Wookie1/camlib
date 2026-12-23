@@ -8,6 +8,10 @@ use camlib::{
 };
 use std::sync::atomic::AtomicBool;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn fixture() -> StreamManifest {
     serde_json::from_str(include_str!("../fixtures/operations/holes.json")).unwrap()
 }
@@ -290,6 +294,7 @@ fn pocket_and_drilled_stock(
                 },
                 kind: MoveKind::Cut,
                 feed_mm_min: Some(600.),
+                axis: Default::default(),
             };
             motion_id += 1;
             let delta = stock
@@ -529,11 +534,11 @@ fn retry_after_cancelling_a_tap_reach_check_keeps_the_downstroke() {
     let tool = tap_tool();
     let mut stock = drilled(2.);
     let mut plan = TappingPlan::prepare_with_stock(
-        operation(), &tool, &stock, [0., 0., 12.], 1, &|| false,
+        operation(), &tool, &stock, [0., 0., 12.], 1, &NEVER,
     ).unwrap();
     let mut id = 0;
     loop {
-        let m = plan.next_motion_with_stock(&stock, &|| false).unwrap().unwrap();
+        let m = plan.next_motion_with_stock(&stock, &NEVER).unwrap().unwrap();
         id += 1;
         assert_eq!(m.id, id);
         commit(&mut stock, &tool, &m);
@@ -545,7 +550,7 @@ fn retry_after_cancelling_a_tap_reach_check_keeps_the_downstroke() {
         calls.get() > 1
     }).unwrap_err();
     assert!(error.contains("reach check cancelled"), "{error}");
-    let m = plan.next_motion_with_stock(&stock, &|| false).unwrap().unwrap();
+    let m = plan.next_motion_with_stock(&stock, &NEVER).unwrap().unwrap();
     assert_eq!(m.id, id + 1);
     assert_eq!(m.kind, MoveKind::Tap);
     assert_eq!(m.curve.start(), [10., 12., 10.5]);
@@ -561,7 +566,7 @@ fn cleared_stock_cannot_reverse_or_collapse_the_tapping_stroke() {
         op.feed_z_mm = Some(feed);
         op.retract_z_mm = None;
         op.clearance_z_mm = 42.;
-        let err = TappingPlan::prepare_with_stock(op, &tap_tool(), &stock, [0., 0., 42.], 1, &|| false).err().unwrap();
+        let err = TappingPlan::prepare_with_stock(op, &tap_tool(), &stock, [0., 0., 42.], 1, &NEVER).err().unwrap();
         assert!(err.contains("feed_z_mm") && err.contains("depth_z_mm"), "{err}");
     }
 }
@@ -573,14 +578,14 @@ fn an_unrelated_stock_at_the_same_generation_must_prove_tapping_clearance() {
     op.clearance_z_mm = 42.;
     op.feed_z_mm = Some(13.);
     op.retract_z_mm = Some(14.);
-    let mut plan = TappingPlan::prepare_with_stock(op, &tap_tool(), &clear, [0., 0., 42.], 1, &|| false).unwrap();
+    let mut plan = TappingPlan::prepare_with_stock(op, &tap_tool(), &clear, [0., 0., 42.], 1, &NEVER).unwrap();
     let mut changed = clear.snapshot();
     changed.cells.fill(camlib::stock::HeightBounds { lower_mm: 40., upper_mm: 40. });
     let blocked = Stock::from_snapshot(changed).unwrap();
-    let err = plan.next_motion_with_stock(&blocked, &|| false).unwrap_err();
+    let err = plan.next_motion_with_stock(&blocked, &NEVER).unwrap_err();
     assert!(err.contains("thread length"), "{err}");
     let equivalent = Stock::from_snapshot(clear.snapshot()).unwrap();
-    let first = plan.next_motion_with_stock(&equivalent, &|| false).unwrap().unwrap();
+    let first = plan.next_motion_with_stock(&equivalent, &NEVER).unwrap().unwrap();
     assert_eq!(first.id, 1);
 }
 

@@ -377,6 +377,7 @@ impl TappingPlan {
                         },
                         kind: MoveKind::Tap,
                         feed_mm_min: Some(feed),
+                        axis: Default::default(),
                     };
                     move_depth.check(&down, stock, cancel)?;
                 }

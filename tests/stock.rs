@@ -5,6 +5,10 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn spec(cell: f64) -> StockSpec {
     StockSpec {
         version: 1,
@@ -135,7 +139,7 @@ fn engagement_policy_owns_its_prefix_and_never_raises_authored_feeds() {
             None,
             SweepOptions::default(),
             policy,
-            &|| false,
+            &NEVER,
         )
     };
     let report = run(&policy).unwrap();
@@ -273,7 +277,7 @@ fn a_move_that_runs_from_a_light_cut_into_a_heavy_one_is_fed_in_pieces() {
             None,
             SweepOptions::default(),
             policy,
-            &|| false,
+            &NEVER,
         )
     };
     let whole = run(&policy).unwrap();
@@ -430,7 +434,7 @@ fn split_move_refines_off_grid_fast_to_slow_and_slow_to_fast_transitions() {
         None,
         SweepOptions::default(),
         &policy,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let pieces = &report.observations[3].pieces;
@@ -506,7 +510,7 @@ fn split_move_refines_off_grid_fast_to_slow_and_slow_to_fast_transitions() {
         None,
         SweepOptions::default(),
         &policy,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let pieces = &report.observations[4].pieces;
@@ -591,6 +595,7 @@ fn motion(curve: Curve) -> Motion {
         kind: MoveKind::Cut,
         curve,
         feed_mm_min: Some(1000.),
+        axis: Default::default(),
     }
 }
 fn preview(stock: &Stock, tool: &PreparedAssembly, motion: &Motion, f: f64) -> StockDelta {
@@ -656,6 +661,9 @@ fn profile_height(shape: &CutterShape, d: f64) -> f64 {
         }
         CutterShape::Lollipop | CutterShape::Dovetail { .. } => {
             unreachable!("the height field refuses narrowing cutters")
+        }
+        CutterShape::Barrel { .. } | CutterShape::TaperedBall { .. } => {
+            unreachable!("their profiles have their own oracles in tests/cutter_profiles.rs")
         }
     }
 }
@@ -1531,7 +1539,7 @@ fn direct_analytic_deltas_keep_prefix_order_limits_and_transactional_undo() {
                 ..Default::default()
             };
             let exact = stock
-                .preview_sweep(&tool, &m, fraction, options, &|| false)
+                .preview_sweep(&tool, &m, fraction, options, &NEVER)
                 .unwrap();
             assert_eq!(d.changes(), exact.changes());
             let options = SweepOptions {
@@ -1540,7 +1548,7 @@ fn direct_analytic_deltas_keep_prefix_order_limits_and_transactional_undo() {
             };
             assert!(
                 stock
-                    .preview_sweep(&tool, &m, fraction, options, &|| false)
+                    .preview_sweep(&tool, &m, fraction, options, &NEVER)
                     .is_err()
             );
             assert_eq!(stock.snapshot(), before);

@@ -70,6 +70,7 @@ fn ordering(max_work: usize) -> camlib::ordering::HoleOrdering {
             work_to_machine: WorkFrame::identity(),
             feed_quantum_mm_min: 0.001,
             adjust_feeds: false,
+            rotary: None,
         },
         max_work,
     }
@@ -717,6 +718,7 @@ fn rapids_above_a_committed_plunge_are_certified_clear_of_stock() {
         },
         kind,
         feed_mm_min: (kind != MoveKind::Rapid).then_some(100.),
+        axis: Default::default(),
     };
     let plunge = motion(1, MoveKind::Plunge, top + 1., top - 3., c);
     let d = stock
@@ -1122,6 +1124,7 @@ fn fine_boring_needs_a_bar_diameter_and_an_oriented_stop() {
             kind: MoveKind::Shift,
             curve: Curve::Line { start: a, end: b },
             feed_mm_min: None,
+            axis: Default::default(),
         },
     };
     let orient = Event::SpindleOrient { edge_angle_deg: 0. };
@@ -1174,6 +1177,7 @@ fn oriented_shift_is_certified_only_inside_its_own_bore() {
         curve: Curve::Line { start: a, end: b },
         kind,
         feed_mm_min: (kind == MoveKind::Plunge).then_some(100.),
+        axis: Default::default(),
     };
     let status = |stock: &Stock, m: &Motion| {
         stock_contact::check(stock, &tool, m, Default::default(), &cancel)

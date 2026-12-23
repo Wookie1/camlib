@@ -6,7 +6,7 @@ rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/stevecad/camlib"
 readme = "README.md"
-description = "Native CAM engine with a Python API: three-axis milling, turning and plasma/laser cutting"
+description = "Native CAM engine with a Python API: 3 to 5-axis milling, turning and plasma/laser cutting"
 publish = false
 # The integration tests are one binary, tests/main.rs (#194): see its header.
 autotests = false
@@ -68,3 +68,7 @@ incremental = true
 [[example]]
 name = "model-body-cost"
 path = "bench/model_body_cost.rs"
+
+[[example]]
+name = "pose-sweep"
+path = "bench/pose_sweep.rs"

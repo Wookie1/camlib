@@ -6,6 +6,10 @@ use camlib::{
 };
 use std::cell::Cell;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn case(waterline: bool) -> StreamManifest {
     let source = if waterline {
         include_str!("../fixtures/operations/waterline.json")
@@ -63,17 +67,17 @@ fn short_ball_finishing_uses_remaining_stock_and_preserves_complete_paths() {
                 stock,
                 m.initial_position_mm,
                 1,
-                &|| false,
+                &NEVER,
             ) {
                 Err(_) => true,
                 Ok(mut plan) => {
                     let mut stock = stock.clone();
                     loop {
-                        match plan.next_motion_with_stock(&stock, &|| false) {
+                        match plan.next_motion_with_stock(&stock, &NEVER) {
                             Err(e) => break e.contains("cuts deeper than the cutting length"),
                             Ok(Some(motion)) => {
                                 let delta = stock
-                                    .preview_sweep(&prepared, &motion, 1., m.sweep, &|| false)
+                                    .preview_sweep(&prepared, &motion, 1., m.sweep, &NEVER)
                                     .unwrap();
                                 stock.apply_delta(&delta).unwrap();
                             }
@@ -86,7 +90,7 @@ fn short_ball_finishing_uses_remaining_stock_and_preserves_complete_paths() {
         let mut seven = m.tools[0].clone();
         seven.cutter.cutting_length_mm = 7.;
         if waterline {
-            assert!(prepare(&original, &|| false).is_ok());
+            assert!(prepare(&original, &NEVER).is_ok());
             assert!(refused(&m.tools[0], &original));
         } else {
             assert!(!refused(&m.tools[0], &original));
@@ -100,7 +104,7 @@ fn short_ball_finishing_uses_remaining_stock_and_preserves_complete_paths() {
             })
             .is_err()
         );
-        let mut plan = prepare(&actual, &|| false).unwrap();
+        let mut plan = prepare(&actual, &NEVER).unwrap();
         let report = serde_json::to_value(plan.report()).unwrap();
         assert_eq!(report["stock_top"]["maximum_upper_z_mm"], 9.);
         assert_eq!(report["stock_top"]["original_top_z_mm"], 12.);
@@ -115,7 +119,7 @@ fn short_ball_finishing_uses_remaining_stock_and_preserves_complete_paths() {
         } else {
             assert!(refused(&seven, &unknown));
         }
-        assert!(plan.next_motion_with_stock(&unknown, &|| false).is_err());
+        assert!(plan.next_motion_with_stock(&unknown, &NEVER).is_err());
         assert!(plan.next_motion_with_stock(&actual, &|| true).is_err());
 
         let mut long_tool = m.tools[0].clone();
@@ -127,25 +131,25 @@ fn short_ball_finishing_uses_remaining_stock_and_preserves_complete_paths() {
             &reference_stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .unwrap();
         let short = m.tools[0].prepare().unwrap();
         let long = long_tool.prepare().unwrap();
         let mut motions = 0;
-        while let Some(motion) = plan.next_motion_with_stock(&actual, &|| false).unwrap() {
+        while let Some(motion) = plan.next_motion_with_stock(&actual, &NEVER).unwrap() {
             assert_eq!(
                 Some(motion.clone()),
                 reference
-                    .next_motion_with_stock(&reference_stock, &|| false)
+                    .next_motion_with_stock(&reference_stock, &NEVER)
                     .unwrap()
             );
             let delta = actual
-                .preview_sweep(&short, &motion, 1., m.sweep, &|| false)
+                .preview_sweep(&short, &motion, 1., m.sweep, &NEVER)
                 .unwrap();
             actual.apply_delta(&delta).unwrap();
             let delta = reference_stock
-                .preview_sweep(&long, &motion, 1., m.sweep, &|| false)
+                .preview_sweep(&long, &motion, 1., m.sweep, &NEVER)
                 .unwrap();
             reference_stock.apply_delta(&delta).unwrap();
             motions += 1;
@@ -153,11 +157,11 @@ fn short_ball_finishing_uses_remaining_stock_and_preserves_complete_paths() {
         assert!(motions > 20);
         assert!(
             reference
-                .next_motion_with_stock(&reference_stock, &|| false)
+                .next_motion_with_stock(&reference_stock, &NEVER)
                 .unwrap()
                 .is_none()
         );
-        plan.finish_report(&|| false).unwrap();
+        plan.finish_report(&NEVER).unwrap();
         assert_eq!(actual.cells(), reference_stock.cells());
         assert!(actual.volume().removed_lower_mm3 > original.volume().removed_lower_mm3);
     }
@@ -174,7 +178,7 @@ fn cad_stock_face_roundoff_does_not_change_target_or_admit_real_overhang() {
             m.stock.height().unwrap(),
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
     };
     assert!(prepare(&base).is_ok());

@@ -1,5 +1,9 @@
 use camlib::surface::SurfaceMesh;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn mesh(error: f64) -> SurfaceMesh {
     SurfaceMesh {
         version: 1,
@@ -14,8 +18,8 @@ fn mesh(error: f64) -> SurfaceMesh {
 fn surface_error_limits_are_inclusive_and_shared_with_floor_clipping() {
     for error in [0., 0.1, 0.1_f64.next_down()] {
         let mesh = mesh(error);
-        assert!(mesh.prepare(0., 1e-5, &|| false).is_ok());
-        assert!(mesh.above_floor(0., 1e-5, &|| false).is_ok());
+        assert!(mesh.prepare(0., 1e-5, &NEVER).is_ok());
+        assert!(mesh.above_floor(0., 1e-5, &NEVER).is_ok());
     }
     for error in [
         -f64::EPSILON,
@@ -26,12 +30,12 @@ fn surface_error_limits_are_inclusive_and_shared_with_floor_clipping() {
         f64::NEG_INFINITY,
     ] {
         let mesh = mesh(error);
-        let message = mesh.prepare(0., 1e-5, &|| false).err().unwrap();
+        let message = mesh.prepare(0., 1e-5, &NEVER).err().unwrap();
         assert!(message.contains("surface_error_mm"), "{message}");
         assert!(message.contains(&error.to_string()), "{message}");
         assert!(message.contains("0..=0.1 mm"), "{message}");
         assert_eq!(
-            mesh.above_floor(0., 1e-5, &|| false).err().unwrap(),
+            mesh.above_floor(0., 1e-5, &NEVER).err().unwrap(),
             message
         );
     }
@@ -56,13 +60,13 @@ fn surface_preparation_names_each_invalid_input() {
             "tolerance" => tolerance = 0.,
             _ => unreachable!(),
         }
-        let message = mesh.prepare(floor, tolerance, &|| false).err().unwrap();
+        let message = mesh.prepare(floor, tolerance, &NEVER).err().unwrap();
         assert!(
             message.contains(field) && message.contains(value),
             "{message}"
         );
         assert_eq!(
-            mesh.above_floor(floor, tolerance, &|| false).err().unwrap(),
+            mesh.above_floor(floor, tolerance, &NEVER).err().unwrap(),
             message
         );
     }

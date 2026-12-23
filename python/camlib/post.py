@@ -10,7 +10,7 @@ from functools import cached_property
 import json
 
 from ._buffers import native
-from .motion import Arc, Helix, Line, Motion, Program
+from .motion import Arc, Helix, Line, Motion, Program, axis_law
 
 Cancellation = native.PostCancellation
 
@@ -111,14 +111,22 @@ class Chunk:
         for check in self._parsed['checked']:
             controls = check['control_effects']
             motion = check['motion']
-            if not isinstance(controls, list) or len(controls) > 8 or bool(controls) == (motion is not None):
+            first, last = check['line_interval']
+            # A change written in the block of the move after it (a laser's
+            # power word, FANUC's G41): its own event wrote no block and has
+            # no effect yet; the move's block has it, then the move.
+            written_later = motion is None and last < first
+            if (
+                not isinstance(controls, list)
+                or len(controls) > 8
+                or not (controls or motion is not None or written_later)
+            ):
                 raise ValueError('invalid checked motion/control effect layout')
+            if any(e['kind'] == 'motion' for e in controls):
+                raise ValueError('motion cannot appear inside control effects')
+            result.extend(_typed(e) for e in controls)
             if motion is not None:
                 result.append(_typed(dict(kind='motion', motion=motion)))
-            else:
-                if any(e['kind'] == 'motion' for e in controls):
-                    raise ValueError('motion cannot appear inside control effects')
-                result.extend(_typed(e) for e in controls)
         return tuple(result)
 
     @cached_property
@@ -133,6 +141,8 @@ class Chunk:
                 for field in ('start', 'end', 'center'):
                     if field in curve:
                         curve[field] = tuple(curve[field])
+                if 'axis' in data:
+                    data['axis'] = axis_law(data['axis'])
                 result.append(Motion(curve=cls(**curve), **data))
         return tuple(result)
 
@@ -152,10 +162,13 @@ def post_job_input(job, setup_id, *, machine, lowering=None, accept=(), run_id=N
         raise TypeError('post_job_input needs a camlib.post.Machine')
     setup = job.compile().setup(setup_id)
     options = setup.simulation_options()
+    header = setup.program_header()
+    if 'indexed' in options and setup.rotary is None and machine.kinematics is None:
+        header, machine = setup._set_up_by_hand(header, machine)
     data = dict(
         manifest=simulation_manifest(**options),
         program_id=setup.id,
-        frame=asdict(setup.frame),
+        frame=asdict(header.frame),
         machine=machine.to_dict(),
         accept=sorted(accepted(accept)),
     )
@@ -240,6 +253,16 @@ def post_program(
     )
 
 
+def post_setups(setups, machine, **options):
+    """One checked program from several setups of a part on a machine with
+    rotary axes: ``(program, RotarySetup)`` pairs, each program with its own
+    ``frame`` in the part. See ``camlib.multiaxis_post.post_setups`` and
+    docs/posts.md, "Machines with rotary axes"."""
+    from .multiaxis_post import post_setups as post
+
+    return post(setups, machine, **options)
+
+
 @dataclass(frozen=True)
 class LoweringOptions:
     """Checked conversion of curves to line segments within chord_tolerance_mm.
@@ -267,5 +290,7 @@ from .postprocessor import (  # noqa: E402 (postprocessor imports this module's 
     GCodeDecoder as GCodeDecoder,
     NativeGCodeDecoder as NativeGCodeDecoder,
     PostEngine as PostEngine,
+    RotarySetup as RotarySetup,
+    RotaryWords as RotaryWords,
     stream_program as stream_program,
 )

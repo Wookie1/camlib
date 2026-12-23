@@ -147,6 +147,7 @@ fn cut(a: [f64; 3], b: [f64; 3]) -> Motion {
         kind: MoveKind::Cut,
         curve: Curve::Line { start: a, end: b },
         feed_mm_min: Some(600.),
+        axis: Default::default(),
     }
 }
 

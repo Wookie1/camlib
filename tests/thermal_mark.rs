@@ -508,6 +508,7 @@ fn the_stock_refuses_a_mark_over_cut_sheet_or_off_the_sheet() {
             end: [b[0], b[1], 8.],
         },
         feed_mm_min: Some(1000.),
+        axis: Default::default(),
     };
     // A through cut along y = 50.
     let d = stock
@@ -561,6 +562,7 @@ fn the_typed_program_keeps_marking_and_cutting_apart() {
             kind,
             curve: Curve::Line { start: a, end: b },
             feed_mm_min: (kind != MoveKind::Rapid).then_some(1000.),
+            axis: Default::default(),
         },
     };
     let prefix = || {

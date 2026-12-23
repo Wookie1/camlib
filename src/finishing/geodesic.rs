@@ -2211,6 +2211,26 @@ fn plan<'a>(
     })
 }
 
+/// The planned contact paths alone, seed outward, each with its level and
+/// the unit normal of the face it runs on at each point: for a tool whose
+/// axis turns, which sets its own cutter on them (`multiaxis::passes`).
+#[allow(clippy::type_complexity)]
+pub(crate) fn contact_paths(
+    mesh: &SurfaceMesh,
+    stepover: f64,
+    path_error: f64,
+    seed: &GeodesicSeed,
+    cancel: &impl CancelSignal,
+) -> Result<Vec<(usize, Vec<(Vec3, Vec3)>)>, String> {
+    let drive = Drive::build_sized(mesh, Some(FLAT_SIZE_STEPOVERS * stepover), cancel)?;
+    let planned = plan(&drive, seed, stepover, path_error, cancel)?;
+    Ok(planned
+        .passes
+        .into_iter()
+        .map(|(level, _, _, path)| (level, path))
+        .collect())
+}
+
 /// Geodesic passes (XY polylines of the ball centre), from the seed
 /// outward, and the verification report.
 #[allow(clippy::too_many_arguments)]

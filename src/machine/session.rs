@@ -1,3 +1,5 @@
+mod carried;
+
 use super::geometry::{Contact, Pair, mul};
 use super::*;
 use crate::{
@@ -5,6 +7,8 @@ use crate::{
     stream::{RunStock, StreamManifest, StreamProducer},
     tool::PreparedAssembly,
 };
+
+use carried::Carried;
 
 const LIMIT: usize = 64 * 1024 * 1024;
 
@@ -65,6 +69,9 @@ struct Attribution {
 /// Any error poisons the session, so an incomplete prefix cannot be released.
 pub struct Session {
     prepared: Prepared,
+    /// On a machine with rotary joints: how the setup, the stock and the
+    /// tool ride on them.
+    carried: Option<Carried>,
     replay: StreamProducer,
     tools: BTreeMap<String, PreparedAssembly>,
     tool_shapes: BTreeMap<String, Vec<Shape>>,
@@ -94,6 +101,9 @@ pub struct Session {
     failed: bool,
     finished: bool,
     last_event: Option<usize>,
+    /// The bound post definition, which every setup of the program is
+    /// checked against (`next_setup`).
+    definition: serde_json::Value,
 }
 impl Session {
     pub fn new(
@@ -103,7 +113,12 @@ impl Session {
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         let prepared = model.prepare(cancel)?;
-        if (model.process == Process::Turning) != manifest.turning.is_some() {
+        // A lathe with declared rotary joints also mills: its live tools run
+        // milling setups with the spindle held.
+        let turning = manifest.turning.is_some();
+        if turning && model.process != Process::Turning
+            || !turning && model.process == Process::Turning && model.kinematics.is_none()
+        {
             return Err("machine process differs from posted stock/setup".into());
         }
         if let Some(turning) = &manifest.turning {
@@ -112,9 +127,11 @@ impl Session {
         let machine = definition
             .get("machine")
             .ok_or("machine check needs bound posting definition")?;
+        // A machine with rotary axes posts programs in any frame of the part:
+        // the program itself says which.
+        let own = definition.get("program_frame").filter(|v| !v.is_null());
         let frame: WorkFrame = serde_json::from_value(
-            machine
-                .get("frame")
+            own.or_else(|| machine.get("frame"))
                 .cloned()
                 .ok_or("posting frame missing")?,
         )
@@ -138,6 +155,18 @@ impl Session {
             );
         }
 
+        // A setup of a job with shared stock states its own place in the part.
+        let shared = manifest.indexed.is_some();
+        let frame = match &manifest.indexed {
+            Some(setup) if own.is_some() && setup.frame != frame => {
+                return Err(
+                    "the posted program's frame differs from its setup's place in the part".into(),
+                );
+            }
+            Some(setup) => setup.frame.clone(),
+            None => frame,
+        };
+        let carried = Carried::new(&prepared, &frame, shared, turning, machine)?;
         let table = machine
             .get("tools")
             .and_then(|v| v.as_array())
@@ -188,47 +217,7 @@ impl Session {
                     .iter()
                     .find(|s| s.tool.id == t.id)
                     .ok_or("turning tool missing")?;
-                let geometry =
-                    crate::turning::ops::tool_geometry(&setting.tool, turning.controlled_point)?;
-                let special = setting
-                    .tool
-                    .body
-                    .as_ref()
-                    .and_then(|b| b.insert.as_ref())
-                    .filter(|b| b.curved_for_diameter_mm.is_some());
-                for (i, pieces) in [geometry.insert_body, geometry.holder_body]
-                    .into_iter()
-                    .enumerate()
-                {
-                    for piece in pieces {
-                        let mut lo = [f64::INFINITY; 3];
-                        let mut hi = [f64::NEG_INFINITY; 3];
-                        for v in piece {
-                            let v = [v[1] - geometry.tip[1], v[2], v[0] - geometry.tip[0]];
-                            for k in 0..3 {
-                                lo[k] = lo[k].min(v[k]);
-                                hi[k] = hi[k].max(v[k]);
-                            }
-                        }
-                        if i == 0 {
-                            if let crate::turning::tool::Insert::Drill { diameter_mm, .. } =
-                                setting.tool.insert
-                            {
-                                lo[0] = -diameter_mm / 2.;
-                                hi[0] = diameter_mm / 2.;
-                                lo[1] = -diameter_mm / 2.;
-                                hi[1] = diameter_mm / 2.;
-                            }
-                            if special.is_some() {
-                                return Err(format!(
-                                    "curved face-grooving tool {} needs complete ToolCalibration.body_solids: its axisymmetric stock envelope cannot locate the physical body in 3D",
-                                    t.id
-                                ));
-                            }
-                        }
-                        shapes.push(Shape::aabb(lo, hi));
-                    }
-                }
+                shapes = super::lathe::turning_shapes(&setting.tool, turning.controlled_point)?;
             } else {
                 if c.gauge_offset_min_mm[0] != 0.
                     || c.gauge_offset_max_mm[0] != 0.
@@ -242,15 +231,7 @@ impl Session {
                         t.id
                     ));
                 }
-                for part in crate::verification::parts(&p)? {
-                    let r = part.radius.at(part.min).max(part.radius.at(part.max));
-                    shapes.push(Shape::cylinder(
-                        r,
-                        [part.min, part.max],
-                        model.options.spatial_resolution_mm,
-                        &mut work,
-                    )?);
-                }
+                shapes = assembly_shapes(&p, model.options.spatial_resolution_mm, &mut work)?;
             }
             tool_low_z.insert(
                 t.id.clone(),
@@ -262,7 +243,14 @@ impl Session {
             let g = gauge(c);
             let shapes = shapes
                 .into_iter()
-                .map(|s| s.transformed(|v| sub(v, g), |v| v))
+                .map(|s| match &carried {
+                    None => s.transformed(|v| sub(v, g), |v| v),
+                    Some(c) => {
+                        let tool = c.tool();
+                        let tip = prepared.rig.tip_zero(tool, g);
+                        s.transformed(|v| add(tip, tool.direction(v)), |v| tool.direction(v))
+                    }
+                })
                 .collect();
             tools.insert(t.id.clone(), p);
             tool_shapes.insert(t.id.clone(), shapes);
@@ -270,19 +258,29 @@ impl Session {
         manifest.verification = None;
         // Declared stock contacts against the stock the setup starts from
         // (#547): a fixture that meets no stock holds nothing.
-        let ungripped = crate::fixture_grip::check(&model, &manifest, cancel)?;
+        // A height-field stock is in the setup's coordinates, and so are the
+        // fixtures of a machine without rotary joints.
+        let ungripped = if carried.is_some() && manifest.stock.dexel().is_none() {
+            crate::fixture_grip::check(&carried::in_setup(&model, &frame)?, &manifest, cancel)?
+        } else {
+            crate::fixture_grip::check(&model, &manifest, cancel)?
+        };
         let floor_guard_mm = manifest.sweep.tolerance_mm;
         // This replay consumes checked events, not the manifest's planner operations.
         let mut replay = StreamProducer::new(manifest)?;
-        if model.process == Process::Milling {
+        if !turning {
             replay.enable_contact_queries(cancel)?;
         }
-        let report=Report{algorithm:"declared-machine-continuous-v1",model_sha256:prepared.digest.clone(),status:Status::Clear,complete:false,decoded_motions:0,tool_changes:0,findings:vec![],allowed_contacts:model.allowed_contacts.clone(),scope:vec![
+        let mut report=Report{algorithm:"declared-machine-continuous-v1",model_sha256:prepared.digest.clone(),status:Status::Clear,complete:false,decoded_motions:0,tool_changes:0,findings:vec![],allowed_contacts:model.allowed_contacts.clone(),scope:vec![
             "Declared upright three-axis mill or XZ lathe, nominal exact-stop decoded paths; common work calibration and correctly matched tool/register gauge ranges".into(),
             "Convex body unions translate continuously. Tool solids and lathe stock use conservative outer enclosures; unresolved enclosure contact refuses export".into(),
             "Indexing is covered only by caller-certified complete swept envelopes; rotary kinematics (#2), overhang stock (#1), actual setup mistakes and servo/blending deviations are not inferred".into(),
             "G28/G30/G53 and controller homing blocks are rejected by the independent decoder; controller-internal tool-change/end motion must be fully declared in the bound routes".into(),
         ]};
+        if carried.is_some() {
+            report.algorithm = "declared-machine-rotary-v1";
+            report.scope = carried::scope();
+        }
         let dialect = machine.get("dialect");
         let axis_letters = dialect
             .and_then(|d| d.get("axes"))
@@ -309,6 +307,7 @@ impl Session {
             cycle_axes: None,
             active: model.initial_tool.clone(),
             prepared,
+            carried,
             replay,
             tools,
             tool_shapes,
@@ -318,12 +317,11 @@ impl Session {
             failed: true,
             finished: false,
             last_event: None,
+            definition: definition.clone(),
         };
         if let Some(t) = &s.active {
-            let expected = add(
-                transform(&model.work_to_machine, s.replay.position()),
-                gauge(s.calibration(t)?),
-            );
+            let (frame, offset) = s.placement(t)?;
+            let expected = add(transform(&frame, s.replay.position()), offset);
             if (0..3).any(|k| (s.axes[k] - expected[k]).abs() > model.options.tolerance_mm) {
                 return Err(
                     "initial machine axes do not match decoded initial tip and calibrated tool"
@@ -344,18 +342,69 @@ impl Session {
                 },
             )?;
         }
-        let path = Path::absolute(s.axes, s.axes, false);
-        s.check_path(
-            &path,
+        s.check_route(
+            s.axes,
+            false,
             Attribution {
                 route: Some("initial_pose".into()),
                 ..Default::default()
             },
-            false,
             cancel,
         )?;
         s.failed = false;
         Ok(s)
+    }
+    /// The program goes on in another setup of the part, on the stock
+    /// `manifest` starts with. The machine stands where the last setup left
+    /// it, with its tool, and what was found so far stays found.
+    pub fn next_setup(
+        &mut self,
+        manifest: StreamManifest,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        if self.failed || self.finished {
+            return Err("machine session is failed or finished".into());
+        }
+        self.failed = true;
+        let Some(standing) = self.carried.as_ref().map(Carried::rotary) else {
+            return Err("one program for several setups needs the machine's rotary joints (MachineModel.kinematics)".into());
+        };
+        if manifest.indexed.is_none() {
+            return Err("the next setup of a program states its place in the part, on the stock the setups share".into());
+        }
+        let pending = self.cycle_axes.take();
+        self.flush_cycle(pending, cancel)?;
+        let mut model = self.prepared.model.clone();
+        // A position on a limit may come out a rounding beyond it.
+        model.initial_axes_mm = std::array::from_fn(|k| {
+            let (at, axis) = (self.axes[k], &model.axes[k]);
+            let inside = at.clamp(axis.min_mm, axis.max_mm);
+            if (at - inside).abs() <= super::rotary::STILL_MM {
+                inside
+            } else {
+                at
+            }
+        });
+        model.initial_rotary_rad = Some(standing);
+        model.initial_tool = self.active.clone();
+        // The program's own start and frame were its first setup's.
+        let mut definition = self.definition.clone();
+        if let Some(d) = definition.as_object_mut() {
+            d.remove("program_frame");
+            if let Some(m) = d.get_mut("machine").and_then(|m| m.as_object_mut()) {
+                m.remove("rotary_setup");
+            }
+        }
+        let mut next = Self::new(model, manifest, &definition, cancel)?;
+        let found = std::mem::replace(&mut next.report, self.report.clone());
+        if found.status == Status::Violation || next.report.status == Status::Clear {
+            next.report.status = found.status;
+        }
+        next.report.findings.extend(found.findings);
+        next.exact = self.exact;
+        next.last_event = self.last_event;
+        *self = next;
+        Ok(())
     }
     fn calibration(&self, id: &str) -> Result<&ToolCalibration, String> {
         self.prepared
@@ -365,52 +414,51 @@ impl Session {
             .find(|t| t.tool == id)
             .ok_or_else(|| format!("undeclared machine tool {id}"))
     }
-    fn bodies(&self) -> Result<Vec<Placed>, String> {
-        let state = self.active.as_deref().unwrap_or("");
-        let mut bodies = vec![];
-        for (id, variants) in &self.prepared.bodies {
-            let variant = if variants.len() == 1
-                && self
-                    .prepared
-                    .model
-                    .bodies
-                    .iter()
-                    .find(|b| &b.id == id)
-                    .unwrap()
-                    .indexed_solids
-                    .is_empty()
-            {
-                &variants[0]
-            } else {
-                variants
-                    .iter()
-                    .find(|b| b.id == state)
-                    .ok_or("indexed body state missing")?
-            };
-            let mut b = variant.clone();
-            b.id = id.clone();
-            bodies.push(b);
+    /// The machine position of a program position, as the rotary joints
+    /// stand: a rigid placement, and what the tool's gauge offset adds.
+    fn placement(&self, tool: &str) -> Result<(WorkFrame, Vec3), String> {
+        let g = gauge(self.calibration(tool)?);
+        Ok(match &self.carried {
+            None => (self.prepared.model.work_to_machine.clone(), g),
+            Some(c) => c.placement(&self.prepared, g),
+        })
+    }
+    /// The declared axis travel, `slack` wider each way (the rounding of a
+    /// position rebuilt through the rotary joints; zero without them).
+    fn axis_travel(&self, slack: f64) -> crate::travel::Travel {
+        let axes = &self.prepared.model.axes;
+        crate::travel::Travel::tip(
+            std::array::from_fn(|k| axes[k].min_mm - slack),
+            std::array::from_fn(|k| axes[k].max_mm + slack),
+        )
+    }
+    /// A straight route of the linear axes between declared machine
+    /// positions.
+    fn check_route(
+        &mut self,
+        to: Vec3,
+        dogleg: bool,
+        at: Attribution,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        if self.carried.is_some() {
+            return self.carried_route(to, dogleg, None, &at, cancel);
         }
+        self.check_path(&Path::absolute(self.axes, to, dogleg), at, false, cancel)
+    }
+    fn bodies(&self) -> Result<Vec<Placed>, String> {
+        let mut bodies = self.prepared.state(self.active.as_deref().unwrap_or(""))?;
         if let Some(id) = &self.active {
-            bodies.push(Placed {
-                id: "@tool".into(),
-                shapes: self
-                    .tool_shapes
-                    .get(id)
-                    .ok_or("machine tool shapes missing")?
-                    .clone(),
-                coefficients: self.prepared.model.coefficients(Mount::Head),
-                workpiece: false,
-                tip: true,
-                enclosure_only: true,
-            });
+            let shapes = self
+                .tool_shapes
+                .get(id)
+                .ok_or("machine tool shapes missing")?;
+            bodies.push(self.prepared.tool_body(shapes.clone()));
         }
         Ok(bodies)
     }
     fn allowed(&self, a: &str, b: &str) -> bool {
-        let mut p = [a.to_string(), b.to_string()];
-        p.sort();
-        self.prepared.allowed.contains(&p)
+        self.prepared.allows(a, b)
     }
     fn finding(
         &mut self,
@@ -531,12 +579,9 @@ impl Session {
         at: &Attribution,
         work: &mut Budget<'_, impl CancelSignal>,
     ) -> Result<(), String> {
-        use crate::travel::{ArcGap, Calibration, Travel};
+        use crate::travel::{ArcGap, Calibration};
         let m = &self.prepared.model;
-        let travel = Travel::tip(
-            std::array::from_fn(|k| m.axes[k].min_mm),
-            std::array::from_fn(|k| m.axes[k].max_mm),
-        );
+        let travel = self.axis_travel(0.);
         work.tick()?;
         let found = if let Some(curve) = &path.work {
             let mut e = [m.work_error_min_mm, m.work_error_max_mm];
@@ -582,25 +627,29 @@ impl Session {
         at: &Attribution,
         work: &mut Budget<'_, impl CancelSignal>,
     ) -> Result<(), String> {
-        use crate::travel::{Calibration, Travel};
+        use crate::travel::Calibration;
         let Some(t) = self.active.clone() else {
             return Ok(());
         };
         let m = &self.prepared.model;
-        let travel = Travel::tip(
-            std::array::from_fn(|k| m.axes[k].min_mm),
-            std::array::from_fn(|k| m.axes[k].max_mm),
-        );
         work.tick()?;
-        let c = self.calibration(&t)?;
-        let e = interval_add([m.work_error_min_mm, m.work_error_max_mm], gauge_error(c));
+        let g = gauge_error(self.calibration(&t)?);
+        let (e, slack) = match &self.carried {
+            None => (
+                interval_add([m.work_error_min_mm, m.work_error_max_mm], g),
+                0.,
+            ),
+            Some(c) => (c.position_error(&self.prepared, g), super::rotary::STILL_MM),
+        };
+        let travel = self.axis_travel(slack);
+        let (frame, offset_mm) = self.placement(&t)?;
         let calibration = Calibration {
-            offset_mm: gauge(c),
+            offset_mm,
             low_mm: e[0],
             high_mm: e[1],
         };
         let found = crate::travel::point_calibrated_exact(
-            &m.work_to_machine,
+            &frame,
             &travel,
             &calibration,
             self.replay.position(),
@@ -613,10 +662,24 @@ impl Session {
         found: Option<crate::travel::Outside>,
         at: &Attribution,
     ) -> Result<(), String> {
-        let m = &self.prepared.model;
         let Some(found) = found else {
             return Ok(());
         };
+        let (status, detail) = self.travel_text(&found);
+        self.finding(
+            status,
+            "machine_travel",
+            [
+                format!("axis_{}", ["x", "y", "z"][found.axis]),
+                "travel_limit".into(),
+            ],
+            found.fraction,
+            detail,
+            at,
+        )
+    }
+    fn travel_text(&self, found: &crate::travel::Outside) -> (Status, String) {
+        let m = &self.prepared.model;
         let k = found.axis;
         let name = ["X", "Y", "Z"][k];
         let (min, max) = (m.axes[k].min_mm, m.axes[k].max_mm);
@@ -627,7 +690,7 @@ impl Session {
                 "; a point of a decoded arc's nominal circle, which the executed path may differ from by its endpoint gap {gap:.3e} mm"
             )
         });
-        let (status, detail) = if found.certain {
+        if found.certain {
             (
                 Status::Violation,
                 format!(
@@ -651,18 +714,7 @@ impl Session {
                     )
                 },
             )
-        };
-        self.finding(
-            status,
-            "machine_travel",
-            [
-                format!("axis_{}", ["x", "y", "z"][k]),
-                "travel_limit".into(),
-            ],
-            found.fraction,
-            detail,
-            at,
-        )
+        }
     }
     fn check_path(
         &mut self,
@@ -806,6 +858,8 @@ impl Session {
                 |p| transform(&m.work_to_machine, p),
                 |p| vector(&m.work_to_machine, p),
             )],
+            carrier: self.prepared.rig.mount(Mount::Workpiece),
+            measures: vec![],
             coefficients: m.coefficients(Mount::Workpiece),
             workpiece: true,
             tip: false,
@@ -816,7 +870,9 @@ impl Session {
             // A tri-dexel run's height view is a valid height-field bound of
             // its material: its cells enclose the stock as a height field's do.
             RunStock::Height(_) | RunStock::Dexel(_) => {
-                let stock = self.replay.run_stock().height()?;
+                // In the program's coordinates (a setup's view of shared
+                // stock), which `work_to_machine` places.
+                let stock = self.replay.stock()?;
                 crate::resources::check_memory(
                     stock.cells().len() as u128 * 96,
                     "machine stock enclosures",
@@ -1096,6 +1152,13 @@ impl Session {
             for event in check.control_effects.clone().unwrap_or_default() {
                 self.dispatch(event, check.event_index, all, cancel)?;
             }
+            if let Some(to) = &check.axis_move {
+                self.axis_move(to, &at, cancel)?;
+                continue;
+            }
+            if let Some(c) = &mut self.carried {
+                c.state_time(check.seconds)?;
+            }
             match &check.motion {
                 Some(motion) => {
                     self.commanded(before, false, &at, cancel)?;
@@ -1191,6 +1254,7 @@ impl Session {
             Event::Beam { .. }
             | Event::BeamStart { .. }
             | Event::BeamMark { .. }
+            | Event::BeamPower { .. }
             | Event::HeightControl { .. } => {
                 return Err(
                     "machine crash model covers milling and turning, not thermal machinery".into(),
@@ -1208,6 +1272,9 @@ impl Session {
         commanded: [bool; 3],
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
+        if self.carried.is_some() {
+            return self.carried_motion(motion, at, commanded, cancel);
+        }
         // The work axes this move commands: those its blocks name, those it
         // changes, and an arc's or helix's plane axes (its extremes are on
         // commanded coordinates even where an end coincides).
@@ -1339,12 +1406,8 @@ impl Session {
     ) -> Result<(), String> {
         for p in points {
             let to = std::array::from_fn(|k| p[k].unwrap_or(self.axes[k]));
-            let path = Path::absolute(
-                self.axes,
-                to,
-                self.prepared.model.rapid_mode == RapidMode::AxisIndependent,
-            );
-            self.check_path(&path, at.clone(), false, cancel)?;
+            let dogleg = self.prepared.model.rapid_mode == RapidMode::AxisIndependent;
+            self.check_route(to, dogleg, at.clone(), cancel)?;
             self.axes = to;
             // A declared waypoint puts an axis at that machine position; an
             // axis it retains stays as it was.
@@ -1379,13 +1442,19 @@ impl Session {
         };
         let mut bodies = self.bodies()?;
         bodies.retain(|b| !r.replaces.contains(&b.id));
+        let shapes = r
+            .index_envelopes
+            .iter()
+            .map(|s| s.prepare(self.prepared.model.options.tolerance_mm, &mut work))
+            .collect::<Result<Vec<_>, _>>()?;
+        // With rotary joints the envelope is declared, as the bodies are,
+        // with every joint at zero, and turns with what carries the tool.
+        let carrier = self.prepared.rig.spindle();
         let envelope = Placed {
             id: "@index".into(),
-            shapes: r
-                .index_envelopes
-                .iter()
-                .map(|s| s.prepare(self.prepared.model.options.tolerance_mm, &mut work))
-                .collect::<Result<Vec<_>, _>>()?,
+            measures: measures(&self.prepared.rig, &shapes, carrier),
+            shapes,
+            carrier,
             coefficients: self.prepared.model.coefficients(Mount::Head),
             workpiece: false,
             tip: false,
@@ -1407,11 +1476,21 @@ impl Session {
                     let e = gauge_error(
                         self.calibration(state.as_deref().ok_or("index endpoint tool missing")?)?,
                     );
-                    [mul(e[1], -1.), mul(e[0], -1.)]
+                    let e = [mul(e[1], -1.), mul(e[0], -1.)];
+                    match &self.carried {
+                        None => e,
+                        Some(c) => carried::tool_error(c.tool(), e),
+                    }
                 } else {
                     [[0.; 3]; 2]
                 };
                 for shape in &b.shapes {
+                    let turned = self
+                        .carried
+                        .as_ref()
+                        .filter(|_| b.carrier != carrier)
+                        .map(|c| c.beside_tool(&self.prepared, b.carrier, shape));
+                    let shape = turned.as_ref().unwrap_or(shape);
                     if !envelope.shapes.iter().any(|s| {
                         s.contains(
                             shape,
@@ -1436,15 +1515,17 @@ impl Session {
             }
         }
         retained.push(envelope);
-        let path = Path::absolute(self.axes, self.axes, false);
-        self.check_bodies(&retained, &path, &at, false, &mut work)?;
+        if self.carried.is_some() {
+            self.carried_route(self.axes, false, Some(retained), &at, cancel)?;
+        } else {
+            let path = Path::absolute(self.axes, self.axes, false);
+            self.check_bodies(&retained, &path, &at, false, &mut work)?;
+        }
         self.active = Some(tool.into());
         at.route = Some(format!("tool_change:{tool}:after_index"));
         self.waypoints(&r.after_index_mm, &at, cancel)?;
-        let expected = add(
-            transform(&self.prepared.model.work_to_machine, tip),
-            gauge(self.calibration(tool)?),
-        );
+        let (frame, offset) = self.placement(tool)?;
+        let expected = add(transform(&frame, tip), offset);
         if (0..3)
             .any(|k| (self.axes[k] - expected[k]).abs() > self.prepared.model.options.tolerance_mm)
         {
@@ -1458,8 +1539,7 @@ impl Session {
         }) {
             return Err("decoded change differs from bound stock-replay tool-change pose".into());
         }
-        let path = Path::absolute(self.axes, self.axes, false);
-        self.check_path(&path, at, false, cancel)?;
+        self.check_route(self.axes, false, at, cancel)?;
         self.report.tool_changes += 1;
         Ok(())
     }

@@ -30,7 +30,9 @@
 //!   corner rc - a lifted by a (the corner's tube and the flat both shrink
 //!   by a about the same centres), and every point of the real end is
 //!   within a of it (k = 1: the end's boundary is a union of a-balls). Its
-//!   contact is `Index::bull_chord_bound_clear`. A corner smaller than a is
+//!   contact is `Index::bull_chord_bound_clear`. A tapered ball is its ball
+//!   and a section for its flank; a barrel is proven as the bull-nose end of
+//!   its diameter and corner radius, which contains it. A corner smaller than a is
 //!   replaced by the enclosing flat end (a superset: sound, only
 //!   conservative).
 //! - Prove (E ⊕ B_e) disjoint from M, where E is the eroded tool: sections
@@ -53,8 +55,9 @@
 //! proven (the stream started there, or resumed from a producer checkpoint
 //! that kept this proof's state, #108), and never from a definite gouge.
 use super::*;
-use crate::flat::{Index, Section, enclosing_sections};
+use crate::flat::{Index, Section, enclosing_end, enclosing_sections};
 use crate::motion::{Curve, Motion, Plane, Vec3};
+use crate::multiaxis::swarf::{CertifiedWalls, WallDeviation};
 use crate::tool::PreparedAssembly;
 use std::collections::HashMap;
 
@@ -100,6 +103,18 @@ pub struct SweepProofReport {
     /// None when the proof decides every such cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undecided: Option<UndecidedCell>,
+    /// The certified deviations that swarf operations were allowed on their
+    /// own walls: their moves are proven with them, and a cell over such a
+    /// wall whose stock lies no deeper than they reach counts among the
+    /// report's possible-only gouge cells, for the proof to decide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certified: Vec<WallDeviation>,
+    /// Those cells.
+    #[serde(default, skip_serializing_if = "is_none_of_them")]
+    pub certified_cells: usize,
+}
+fn is_none_of_them(cells: &usize) -> bool {
+    *cells == 0
 }
 
 /// The most unproven moves a report lists; `unproven_moves` counts them all.
@@ -302,6 +317,9 @@ pub(crate) struct SweepProof {
     footprints_complete: bool,
     seen: Vec<u32>,
     stamp: u32,
+    /// The walls of swarf operations with what is certified of them, in the
+    /// stock's coordinates (`certify`).
+    certified: Vec<(CertifiedWalls, WallDeviation)>,
 }
 
 /// Why there is no proof, and the two numbers that give one (#668): the
@@ -494,6 +512,7 @@ impl SweepProof {
             footprints_complete: history_complete,
             seen,
             stamp: 0,
+            certified: Vec::new(),
         })
     }
 
@@ -523,6 +542,32 @@ impl SweepProof {
         }
     }
 
+    /// The walls whose certified deviation the check that follows allows.
+    pub(crate) fn certify(&mut self, walls: Vec<(CertifiedWalls, WallDeviation)>) {
+        self.certified = walls;
+    }
+    /// Whether a place in the part is no deeper than the tolerance beyond
+    /// what a swarf operation is certified to cut from its own wall.
+    pub(crate) fn is_certified(&self, x: Vec3) -> bool {
+        self.certified
+            .iter()
+            .any(|(walls, _)| walls.beyond(x)[1] <= self.tolerance)
+    }
+
+    /// Whether one motion is proven, without counting it.
+    pub(crate) fn proves(
+        &mut self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        tolerance_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        self.tool(tool)?;
+        Ok(self
+            .prove(&tool.definition().id, motion, tolerance_mm, cancel)?
+            .is_none())
+    }
+
     fn tool(&mut self, tool: &PreparedAssembly) -> Result<(), String> {
         let id = &tool.definition().id;
         if self.tools.contains_key(id) {
@@ -550,17 +595,10 @@ impl SweepProof {
                 // retaining its larger holder would not prove cutter clearance.
                 let min_radius = sections.iter().map(|s| s.r1).fold(f64::INFINITY, f64::min);
                 let a = (self.budget / k).min(min_radius / 2.);
-                let c = tool.cutter().definition();
-                let radius = c.diameter_mm / 2.;
-                let corner = match c.shape {
-                    crate::tool::CutterShape::Ball => Some(radius),
-                    crate::tool::CutterShape::Bull { corner_radius_mm } => Some(corner_radius_mm),
-                    _ => None,
-                };
                 // `enclosing_sections` puts the cutter's end first.
-                let end = corner
-                    .filter(|rc| *rc >= a && radius > a)
-                    .map(|rc| [radius - a, rc - a]);
+                let end = enclosing_end(tool.cutter().definition())
+                    .filter(|[radius, rc]| *rc >= a && *radius > a)
+                    .map(|[radius, rc]| [radius - a, rc - a]);
                 let rest = if end.is_some() {
                     &sections[1..]
                 } else {
@@ -702,6 +740,91 @@ impl SweepProof {
             }
         }
         Ok(())
+    }
+
+    /// Count a motion proven against the target's facets elsewhere
+    /// (`surface::oblique`, the same claim), as one whose tool axis turns is,
+    /// or one of a swarf operation on its own wall: `unproven_at` is
+    /// the tip where that proof stopped. The tilted assembly may be anywhere
+    /// within its own length of the tip, so an unproven motion touches every
+    /// cell that near.
+    pub(crate) fn turning(
+        &mut self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        unproven_at: Option<Vec3>,
+    ) {
+        let Some(tip) = unproven_at else {
+            self.proven += 1;
+            return;
+        };
+        self.unproven += 1;
+        if self.witnesses.len() < UNPROVEN_WITNESSES {
+            self.witnesses.push(UnprovenMove {
+                cursor: self.current,
+                motion: motion.id,
+                operation: motion.operation.clone(),
+                tool: motion.tool.clone(),
+                reason: if self.geometry.is_none() {
+                    UnprovenReason::NoProof
+                } else {
+                    UnprovenReason::Contact
+                },
+                from_mm: tip,
+                to_mm: tip,
+            });
+        }
+        let t = tool.definition();
+        let radius = t
+            .holders
+            .iter()
+            .map(|h| h.radius_max_mm.max(h.radius_min_mm))
+            .chain([t.cutter.shank_diameter_mm / 2.])
+            .fold(t.cutter.diameter_mm / 2., f64::max);
+        let top = t
+            .holders
+            .iter()
+            .map(|h| h.z_max_mm)
+            .fold(t.stickout_mm, f64::max);
+        let reach = top.hypot(radius);
+        let (a, b) = (motion.curve.start(), motion.curve.end());
+        let lo: [f64; 2] = std::array::from_fn(|k| a[k].min(b[k]));
+        let hi: [f64; 2] = std::array::from_fn(|k| a[k].max(b[k]));
+        if (0..2)
+            .any(|k| hi[k] + reach < self.spec.min_mm[k] || lo[k] - reach > self.spec.max_mm[k])
+        {
+            return;
+        }
+        // Which part of the tool is how low is not said by its tip: count it
+        // as able to reach any depth.
+        self.tiers.push(vec![(reach, 0.)]);
+        self.footprints.push((
+            self.current,
+            [lo[0], hi[0], lo[1], hi[1]],
+            a[2].min(b[2]) - reach,
+            self.tiers.len() - 1,
+        ));
+        let cell = |v: f64, k: usize, n: usize| {
+            (((v - self.spec.min_mm[k]) / self.step[k]).floor().max(0.) as usize).min(n - 1)
+        };
+        let (x0, x1) = (
+            cell(lo[0] - reach, 0, self.nx),
+            cell(hi[0] + reach, 0, self.nx),
+        );
+        let (y0, y1) = (
+            cell(lo[1] - reach, 1, self.ny),
+            cell(hi[1] + reach, 1, self.ny),
+        );
+        for y in y0..=y1 {
+            for i in y * self.nx + x0..=y * self.nx + x1 {
+                if !self.touched[i] {
+                    if let Some((_, _, touched, _, _)) = &mut self.pending {
+                        touched.push(i);
+                    }
+                    self.touched[i] = true;
+                }
+            }
+        }
     }
 
     fn prove(
@@ -1132,6 +1255,8 @@ impl SweepProof {
             unproven: (self.history_complete && self.footprints_complete)
                 .then(|| self.witnesses.clone()),
             undecided: None,
+            certified: self.certified.iter().map(|(_, d)| d.clone()).collect(),
+            certified_cells: 0,
         }
     }
 
@@ -1147,6 +1272,7 @@ impl SweepProof {
         let reaching = |g: &super::GougeCell| {
             self.moves_reaching(g.cell_index as usize, g.actual_height_mm[1])
         };
+        report.certified_cells = decided.certified;
         report.gouge_moves = deepest_gouge.and_then(reaching);
         report.undecided = decided.deepest_undecided.map(|cell| UndecidedCell {
             moves: reaching(&cell),
@@ -1249,6 +1375,7 @@ mod tests {
             kind: MoveKind::Cut,
             curve,
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         }
     }
 
@@ -1327,6 +1454,52 @@ mod tests {
             assert_eq!(proven, expect, "offset {offset} tolerance {tolerance}");
             if proven {
                 assert!(deepest(&flat, &curve) <= tolerance - error);
+            }
+        }
+    }
+
+    #[test]
+    fn barrel_and_tapered_ball_passes_are_proven_with_their_own_shape() {
+        // A taper of 0.15 rad per side off a ball of radius 1: the wall's top
+        // edge, 6 mm above the tip, meets the flank where its radius is
+        // cos t + (6 - (1 - sin t)) tan t = 1.7668, far inside the 3 mm of the
+        // cylinder around the cutter.
+        let (sin, cos) = 0.15f64.sin_cos();
+        let beside = cos + (6. - (1. - sin)) * sin / cos;
+        assert!((beside - 1.7668).abs() < 1e-3);
+        let taper = tool(CutterShape::TaperedBall {
+            ball_radius_mm: 1.,
+            taper_angle_rad: 0.15,
+        })
+        .prepare()
+        .unwrap();
+        // Widest (radius 3) 8 mm up, its flank an arc of radius 60.
+        let barrel = tool(CutterShape::Barrel {
+            flank_radius_mm: 60.,
+            corner_radius_mm: 1.,
+            widest_height_mm: 8.,
+        })
+        .prepare()
+        .unwrap();
+        // Level at Z 4 the wall runs from the tip to 6 mm above it, where the
+        // barrel's radius is 3 - (60 - sqrt(60^2 - 2^2)) = 2.96666.
+        for (cutter, reach, into) in [(&taper, beside, 0.03), (&barrel, 3., 0.05)] {
+            for (offset, expect) in [(0., true), (into, false)] {
+                let mut p = proof(0.005, 0.0005, true);
+                let x = -reach + offset;
+                let curve = line([x, -5., 4.], [x, 25., 4.]);
+                assert_eq!(proves(&mut p, cutter, curve.clone()), expect, "{offset}");
+                if expect {
+                    assert!(deepest(cutter, &curve) <= 0.0045);
+                }
+            }
+        }
+        // Across the top face on the tip, and 0.02 mm into it.
+        for cutter in [&taper, &barrel] {
+            for (z, expect) in [(10., true), (9.98, false)] {
+                let mut p = proof(0.005, 0.0005, true);
+                let curve = line([-5., 10., z], [25., 10., z]);
+                assert_eq!(proves(&mut p, cutter, curve), expect, "{z}");
             }
         }
     }

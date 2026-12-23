@@ -168,6 +168,10 @@ pub struct ToolShape {
     /// tolerance, what every insert of the tolerance sweeps it with: the
     /// two edges at the nose, as far as the least insert's reach.
     pub edges: Vec<[[f64; 2]; 2]>,
+    /// Each of `edges` as the insert is drawn (the same line and the same
+    /// end at the nose, to its full length), then the outline's other
+    /// straight sides: the same with a size tolerance and without.
+    pub drawn: Vec<[[f64; 2]; 2]>,
     /// With a size tolerance: the straight sides of the largest insert,
     /// which may sweep material the least insert's do not.
     pub possible: Vec<[[f64; 2]; 2]>,
@@ -1070,6 +1074,7 @@ struct InsertShape {
     nominal: Option<Vec<[f64; 2]>>,
     possible: Vec<[[f64; 2]; 2]>,
     edges: Vec<[[f64; 2]; 2]>,
+    drawn: Vec<[[f64; 2]; 2]>,
     back: Option<Vec<BackSide>>,
     programming_point: Option<[f64; 2]>,
     /// Where the insert's own frame has its nose center (outline inserts).
@@ -1079,6 +1084,45 @@ struct InsertShape {
 fn outward(a: [f64; 2], b: [f64; 2], ccw: bool) -> [f64; 2] {
     let d = [b[0] - a[0], b[1] - a[1]];
     if ccw { [d[1], -d[0]] } else { [-d[1], d[0]] }
+}
+
+/// The straight sides of an insert as `drawn`, each as far as `certain` has
+/// it (the edges at the nose every insert of a size tolerance has, #113): on
+/// the drawn side itself, from its end at the nose, so that everything on it
+/// is worked out from the same points whatever the tolerance. And the drawn
+/// sides, those first.
+#[allow(clippy::type_complexity)]
+fn shortened(
+    drawn: &[[[f64; 2]; 2]],
+    certain: &[[[f64; 2]; 2]],
+) -> (Vec<[[f64; 2]; 2]>, Vec<[[f64; 2]; 2]>) {
+    let apart = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+    let mut rest = drawn.to_vec();
+    let (mut edges, mut lines) = (vec![], vec![]);
+    for &[near, far] in certain {
+        // The drawn side it is of: the one it is least off.
+        let off = |[a, b]: [[f64; 2]; 2]| {
+            (apart(near, a) + apart(near, b) - apart(a, b))
+                + (apart(far, a) + apart(far, b) - apart(a, b))
+        };
+        let Some(k) = (0..rest.len()).min_by(|&i, &j| off(rest[i]).total_cmp(&off(rest[j]))) else {
+            continue;
+        };
+        let [a, b] = rest.remove(k);
+        let [a, b] = if apart(near, a) <= apart(near, b) {
+            [a, b]
+        } else {
+            [b, a]
+        };
+        let share = (apart(near, far) / apart(a, b)).min(1.);
+        edges.push([
+            a,
+            [a[0] + share * (b[0] - a[0]), a[1] + share * (b[1] - a[1])],
+        ]);
+        lines.push([a, b]);
+    }
+    lines.extend(rest);
+    (edges, lines)
 }
 
 /// `tolerance`: the insert's size tolerance (#113), for an outline insert
@@ -1136,24 +1180,28 @@ fn insert_shape(
             // What certainly sweeps material is then what every insert of
             // the tolerance has: the edges at the nose as far as the least
             // insert's reach; the largest insert's sides may sweep it.
-            let (insert, nominal, back, edges, possible) = match tolerance.filter(|t| !t.exact()) {
-                Some(t) => {
-                    let envelope = super::size::envelope(&local, *corner, cutting, t)?;
-                    (
-                        envelope.largest,
-                        Some(polygon.points),
-                        envelope.back,
-                        envelope.certain,
-                        envelope.sides,
-                    )
-                }
-                None => (polygon.points, None, back, edges, vec![]),
-            };
+            let (insert, nominal, back, edges, drawn, possible) =
+                match tolerance.filter(|t| !t.exact()) {
+                    Some(t) => {
+                        let envelope = super::size::envelope(&local, *corner, cutting, t)?;
+                        let (edges, drawn) = shortened(&edges, &envelope.certain);
+                        (
+                            envelope.largest,
+                            Some(polygon.points),
+                            envelope.back,
+                            edges,
+                            drawn,
+                            envelope.sides,
+                        )
+                    }
+                    None => (polygon.points, None, back, edges.clone(), edges, vec![]),
+                };
             InsertShape {
                 insert,
                 nominal,
                 possible,
                 edges,
+                drawn,
                 back: Some(back),
                 programming_point: Some([
                     programming_point_mm[0] - nose[0],
@@ -1183,8 +1231,10 @@ fn insert_shape(
             // clear of the stock; a face grooving blade is checked against
             // its declared groove instead.
             let top = vec![insert[0], insert[1]];
+            let drawn = edges.clone();
             InsertShape {
                 edges,
+                drawn,
                 back: matches!(insert_kind, Insert::Groove { .. })
                     .then(|| vec![(top, vec![[1., 0.]])]),
                 insert,
@@ -1210,6 +1260,7 @@ fn insert_shape(
                 nominal: None,
                 possible: vec![],
                 edges: vec![],
+                drawn: vec![],
                 back: None,
                 programming_point: None,
                 nose: [0., 0.],
@@ -1235,6 +1286,7 @@ fn insert_shape(
                 nominal: None,
                 possible: vec![],
                 edges: vec![],
+                drawn: vec![],
                 back: None,
                 programming_point: None,
                 nose: [0., 0.],
@@ -1520,6 +1572,7 @@ impl TurningTool {
             holder,
             bar,
             edges: s.edges,
+            drawn: s.drawn,
             back: s.back,
             programming_point: s.programming_point,
         })

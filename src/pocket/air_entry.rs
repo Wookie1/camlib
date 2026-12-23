@@ -204,6 +204,7 @@ impl PocketPlan {
             kind: MoveKind::Cut,
             curve: Stroke::line(a, b).curve(z),
             feed_mm_min: Some(self.operation.feed_mm_min),
+            axis: Default::default(),
         };
         let mut work = 1_000_000;
         for &(radius, bottom) in &self.air_entry_parts {
@@ -250,6 +251,7 @@ impl PocketPlan {
                     kind: MoveKind::Cut,
                     curve: stroke.curve(tip),
                     feed_mm_min: Some(self.operation.feed_mm_min),
+                    axis: Default::default(),
                 };
                 for &(radius, bottom) in &self.air_entry_parts {
                     if tip + bottom > stock.spec().max_mm[2] {
@@ -524,7 +526,7 @@ mod tests {
             manifest.stock.height().unwrap(),
             manifest.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         let path = *plan.strokes.iter().find(|s| s.arc.is_none()).unwrap();
@@ -555,9 +557,16 @@ mod tests {
             kind: MoveKind::Cut,
             curve: path.curve(2.7),
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         };
         let delta = cleared
-            .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)
+            .preview_sweep(
+                &prepared,
+                &motion,
+                1.,
+                SweepOptions::default(),
+                &crate::stock::NEVER,
+            )
             .unwrap();
         cleared.apply_delta(&delta).unwrap();
         assert_eq!(
@@ -572,12 +581,12 @@ mod tests {
         let (plan, uncut, cleared, path) = deep_cleared_path();
         let skin = crate::entry::skin(plan.operation.tolerance_mm);
         let from = plan
-            .cleared_path_start(&[path], 0., &cleared, &|| false)
+            .cleared_path_start(&[path], 0., &cleared, &crate::stock::NEVER)
             .unwrap();
         assert!(from >= 2.7, "unproved entry below the material: {from}");
         assert!(from <= 2.7 + 2. * skin, "entry unnecessarily high: {from}");
         assert_eq!(
-            plan.cleared_path_start(&[path], 0., &uncut, &|| false)
+            plan.cleared_path_start(&[path], 0., &uncut, &crate::stock::NEVER)
                 .unwrap(),
             plan.operation.top_z_mm
         );
@@ -614,7 +623,7 @@ mod tests {
             manifest.stock.height().unwrap(),
             manifest.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         let tool = manifest.tools[0].prepare().unwrap();
@@ -628,9 +637,16 @@ mod tests {
                 kind: MoveKind::Cut,
                 curve,
                 feed_mm_min: Some(100.),
+                axis: Default::default(),
             };
             let delta = stock
-                .preview_sweep(&tool, &motion, 1., SweepOptions::default(), &|| false)
+                .preview_sweep(
+                    &tool,
+                    &motion,
+                    1.,
+                    SweepOptions::default(),
+                    &crate::stock::NEVER,
+                )
                 .unwrap();
             stock.apply_delta(&delta).unwrap();
         };
@@ -662,7 +678,7 @@ mod tests {
         // over 320: 80 is enough for the first only.
         plan.entry_proof_work = 80;
         let (short, _) = plan
-            .cleared_entry_start(centre, 0., 2., Some(&stock), &|| false)
+            .cleared_entry_start(centre, 0., 2., Some(&stock), &crate::stock::NEVER)
             .unwrap();
         assert!(
             (6. ..=6. + 2. * skin).contains(&short),
@@ -673,7 +689,7 @@ mod tests {
         plan.entry_proof_work = ENTRY_PROOF_WORK;
         let before = plan.entry_proofs_unresolved();
         let (full, _) = plan
-            .cleared_entry_start(centre, 0., 2., Some(&stock), &|| false)
+            .cleared_entry_start(centre, 0., 2., Some(&stock), &crate::stock::NEVER)
             .unwrap();
         assert!(
             (2. ..=2. + skin).contains(&full),
@@ -694,7 +710,7 @@ mod tests {
         plan.operation.clearance_z_mm = 100_002.;
         plan.position[2] = 100_002.;
         let (moves, _) = plan
-            .rest_ramp_moves(path, 0., Some(&cleared), &|| false)
+            .rest_ramp_moves(path, 0., Some(&cleared), &crate::stock::NEVER)
             .unwrap();
         let mut highest = f64::NEG_INFINITY;
         for (curve, _, _) in moves {
@@ -732,7 +748,7 @@ mod route_height_tests {
             manifest.stock.height().unwrap(),
             manifest.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         let mut spec = manifest.stock.height().unwrap().clone();

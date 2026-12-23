@@ -13,6 +13,7 @@ mod geodesic;
 mod patterns;
 mod pencil;
 mod scallop;
+pub(crate) use geodesic::contact_paths;
 pub use patterns::{FinishPattern, GeodesicSeed};
 /// One XY polyline of a scan pattern.
 type Pass = Vec<[f64; 2]>;
@@ -1750,7 +1751,10 @@ impl ParallelPlan {
                         cutter.shape,
                         CutterShape::Ball | CutterShape::Flat | CutterShape::Bull { .. }
                     ) && cutter.center_cutting,
-                    "this operation needs a center-cutting ball, flat or bull-nose end mill".into(),
+                    format!(
+                        "this operation needs a center-cutting ball, flat or bull-nose end mill{}",
+                        cutter.shape.why_not_upright()
+                    ),
                 ),
                 (
                     !matches!(cutter.shape, CutterShape::Flat | CutterShape::Bull { .. })
@@ -4730,6 +4734,7 @@ impl ParallelPlan {
                     self.op.feed_mm_min
                 })
             },
+            axis: Default::default(),
         };
         self.position = end;
         self.next_id += 1;
@@ -5415,7 +5420,7 @@ mod chord_tests {
             m.stock.height().unwrap(),
             m.initial_position_mm,
             1,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap()
     }
@@ -5427,7 +5432,7 @@ mod chord_tests {
     }
 
     fn lifted(plan: &ParallelPlan, pass: &[[f64; 2]], work: &mut SurfaceWork) -> Vec<Vec3> {
-        plan.lift_pass(pass, work, &|| false).unwrap()
+        plan.lift_pass(pass, work, &crate::stock::NEVER).unwrap()
     }
 
     /// The pass's own chords are the circle's at 0.005 mm: each turns
@@ -5576,7 +5581,10 @@ mod chord_tests {
             let mut plan = circle(rising);
             let own = plan.passes[0].clone();
             assert_eq!(least_moves(&own, 1e-5), 63);
-            let planned = plan.plan_unfitted(&own, &|| false).unwrap().unwrap();
+            let planned = plan
+                .plan_unfitted(&own, &crate::stock::NEVER)
+                .unwrap()
+                .unwrap();
             assert!(planned.cuts.len() >= 63, "{}", planned.cuts.len());
         }
     }
@@ -5601,7 +5609,7 @@ mod chord_tests {
             .map(|p| (p.len(), p[0], p[p.len() - 1]))
             .collect();
         let (joined, links) =
-            link_passes(passes, 1., false, 0.25, |_| Ok(true), &|| false).unwrap();
+            link_passes(passes, 1., false, 0.25, |_| Ok(true), &crate::stock::NEVER).unwrap();
         assert_eq!((joined.len(), joined[0].len(), links), (2, 4, 1));
         let whole = join_finer(&joined, &pieces, finer.clone());
         // (2, 0) of the second piece is the first's end again.

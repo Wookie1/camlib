@@ -58,6 +58,20 @@ stock within reach stands at or above `feed_z_mm`, the whole lift stays at
 feed. The stock-contact check, when configured, verifies each rapid again.
 `Setup(rapid_retracts=False)` keeps every retract at feed, in one move.
 
+A tool that leans or goes round the part leaves along its own axis: `Wrap`,
+`RotaryRoughing`, `RotaryFinishing`, `Swarf`, `MultiaxisFinish` and
+`MultiaxisContour`. What stands above it that way, the rays of the
+`DexelStockSpec` stock decide. The tool feeds until they show the rest of the
+way clear for the whole assembly and one stock cell further, and goes on at
+rapid; where they show all of it clear, all of it is a rapid. Under stock that
+stands over it (a wide cutter under a ledge) it stays at feed. So does a lift
+that ends within two cells of where it comes clear, and one that is not known to
+run in a straight line: in a head that swivels, the way out moves two or three
+axes, and unless the `crash_model` says `rapid_mode="linear"` each may run at
+its own rate. On rotary tables the tool leaves by one axis. The way down to the
+work is a rapid only to the feed height, as above; `RotaryRoughing` and the
+five-axis passes come nearer where the stock lets them.
+
 ## Machining limits: avoid areas and containment
 
 Any operation can be limited to where it may cut:
@@ -2100,8 +2114,9 @@ op = Undercut("t-slot", tool, (TracePath((-8, 10), (TraceLine((38, 10)),)),),
               coolant="flood", tool_number=2, length_register=2)
 ```
 
-Undercut operations, and lollipop and dovetail cutters in any operation,
-need tri-dexel stock (`DexelStockSpec`); a height-field setup refuses them.
+Undercut operations, and lollipop, dovetail and narrowing barrel cutters in
+any operation, need tri-dexel stock (`DexelStockSpec`); a height-field setup
+refuses them.
 The plan proves, on the run's height view, that the columns where the tool
 goes down and up are open for the whole assembly, and refuses otherwise. The
 tri-dexel sweep refuses a move whose neck, shank or holder may touch
@@ -2109,6 +2124,120 @@ material (a neck wider than the slot above). Compare the result with the
 part with `DexelStockState.compare_solid` (a closed mesh of the part); the
 stream's material stages compare the height view, which cannot hold an
 undercut.
+
+## Swarf milling: `Swarf`
+
+Required: `walls`, `direction`, `wall_tolerance_mm`, `lead_radius_mm`,
+`clearance_z_mm`, `gouge_tolerance_mm`, `holder_clearance_mm`, `approach_mm`,
+and for guide walls `side`. A ruled wall is cut in one pass with the side of
+the cutter, the tool's axis following the wall's rulings. The mathematics is
+in [multi-axis.md](multi-axis.md), 8.6.
+
+```python
+from camlib import DexelStockSpec, FloorEnd, GuideWall, Swarf
+from camlib.motion import Line
+
+wall = GuideWall(foot=(Line((0, 0, 0), (40, 0, 0)),),
+                 head=(Line((0, -1.2, 16), (40, 1.2, 16)),))
+op = Swarf("wall", tool, (wall,), side="right", direction="climb",
+           wall_tolerance_mm=0.02, lead_radius_mm=3, clearance_z_mm=30,
+           end=FloorEnd((0, 0, 0), clearance_mm=0.05), part=part_mesh,
+           gouge_tolerance_mm=0.01, holder_clearance_mm=0.5, approach_mm=2,
+           feed_mm_min=600, plunge_mm_min=300, spindle_rpm=8000,
+           coolant="flood", tool_number=1, length_register=1)
+```
+
+**Walls.** `GuideWall(foot, head, pairing, error_mm)` runs between two guide
+curves, the head toward the spindle. A guide is a sequence of
+`camlib.motion` lines, arcs and helices, or of points whose chords are within
+`error_mm` of the curve that is meant. `pairing="segments"` joins equal
+shares of equal segments, `"length"` equal shares of the whole length.
+`FaceWall(surface, ruled_tolerance_mm, up)` is a face of the part as a mesh
+with its triangles facing out of the material: the rulings are found on it,
+and a face further than `ruled_tolerance_mm` from the ruled surface that fits
+it best is refused with that distance. It needs four corners, or two edges
+when it closes on itself; `up` (default +Z) is about the way the tool stands.
+
+Several walls are one pass when each begins at the ruling where the one
+before it ends. Round an outside corner the cutter rolls about the corner's
+ruling. At an inside corner it stops where it touches both walls; the corner
+keeps the cutter's own radius, and the report lists it (`inside_corners`,
+with the most that stands before the ruling). Walls that end where they
+begin are cut all round, starting in the middle of a wall.
+
+`side` is where the tool is, `"left"` or `"right"`, seen from the head and
+looking along the guides. `direction` is `"climb"` (the material on the
+tool's right) or `"conventional"`, for a clockwise spindle.
+
+**Cutters.** Flat, bull-nose, ball, tapered (`ChamferMill` with a small
+angle) and tapered-ball end mills cut with their straight flank. Drills,
+barrel cutters and undercut cutters are refused.
+
+**Placement.** Where the rulings of a wall twist, a straight flank cannot lie
+on all of the wall. `fit="middle"` sets the cutter square to the middle of
+the wall: nothing is left and the foot and head are cut into. `"balanced"`
+moves it out by half of that. `"best"` (the default) also turns the axis on
+every ruling so that the largest deviation is least. No placement is worse
+than the one before it.
+
+The report's `deviation_mm` holds the least and the greatest distance of the
+cut from the wall, negative into the part. It is a bound proven between the
+samples, for the moves as planned, with the error of the guides or of the
+face included (`wall_error_mm`, `ruled_error_mm`). Above `wall_tolerance_mm`
+the operation is refused with the number. The deviation falls with the
+cutter's diameter and with the square of the height cut in one pass; several
+depths only help with flutes no longer than one of them, because longer ones
+cut into the wall above. The certificate is for the planned moves: a post
+that runs them through rotary joints adds its own axis tolerance.
+
+**The cutter's end.** `end=FootEnd(below_mm=0)` holds the tip that far below
+the wall's foot, measured up the tool's axis (negative: above it).
+`end=FloorEnd(point_mm, normal, clearance_mm)` holds the cutter's lowest point
+over a plane: the far edge of a tilted flat end is lower than its contact with
+the wall. What the flank does not reach over the foot (a corner radius, a
+ball, a raised end) is reported as `uncut_foot_mm`.
+
+**Depths.** A wall higher than the flutes reach, or than `depth_mm`, is cut in
+depths of one height, the topmost first. `allowance_mm` leaves stock on the
+wall; deviations are then from the wall with it.
+
+**Leads and links.** The cutter comes onto the wall and leaves it on an arc of
+`lead_radius_mm` through `lead_angle_deg` (at most 90), tangent to the cut, so
+it neither stops nor turns on the wall. On a closed wall the arc also follows
+the wall, and over a floor it stays level with the floor. A lead that cuts deeper than the tolerance is refused. Down to the
+lead and back up the tool moves along its own axis: down at feed inside the
+stock's box, and up at feed until the stock is shown clear of it
+([Common parameters](#common-parameters)). It travels over the stock at
+`approach_mm` or more from the box, turning its axis there, and starts and ends
+upright at or above `clearance_z_mm`.
+`feed_mm_min` is the speed of the faster end of the flutes: where the axis
+turns the tip's feed is lower.
+
+**Proof.** Every move is proven against `part` (a `SurfaceMesh`; without it,
+against the walls alone). The cutting part may come `gouge_tolerance_mm` into
+it; on the wall itself, and nowhere else, the certified deviation is added.
+The neck, shank and holder keep `holder_clearance_mm`. A move that comes
+deeper refuses the operation, naming the place. A move whose proof runs out
+of work is counted (`unproven_moves`, `first_unproven`) and left to the run's
+own checks.
+
+**In the run's checks.** The checks of the finished part (`Job(part=...)`,
+`SolidCheck`, a surface `MaterialCheck`) allow the same: the moves and the stock
+may go into the wall's own faces by the certified deviation beyond the check's
+`gouge_tolerance_mm`, never by more than `wall_tolerance_mm`; a cut as deep
+anywhere else is a gouge. It holds for the moves as planned, for the posted
+program read back, and for the setups after it on a shared stock. The part's
+report lists it in `deviations`: `operation`, `certified_mm`,
+`wall_tolerance_mm`, how many `moves` needed it, and `earlier` for an operation
+of a setup before. `allowance_mm` is taken off first: a wall left with more stock
+than it is cut into is allowed nothing. Export does not ask for these moves to be
+accepted, and `PostedProgram.material["deviations"]` names them.
+
+A wall whose tool stands upright runs like any three-axis operation. Any
+other needs tri-dexel stock (`DexelStockSpec`) and a machine with the rotary
+joints. Avoid areas and containment do not apply to a tilted tool and are
+refused, whether they are the operation's or the setup's: put what to keep off
+into `part`.
 
 ## Chamfer: `Chamfer`
 
@@ -3557,6 +3686,324 @@ about an eighth of the time, with about a third of the contour points.
 On a 51,200-triangle dome, contours agreed with OpenCamLib's waterline and kept
 0.003 to 0.010 mm normal clearance to the true surface.
 
+## Five-axis finishing: `MultiaxisFinish`, `MultiaxisContour`
+
+A cutter led over a surface, or along an edge, while the tool's axis turns.
+You say where the cutter touches the part (`passes=`), which way the tool
+points there (`axis=`) and how far apart the passes are. camlib sets the
+cutter on every contact, keeps the cutter, neck, shank and holder off the
+part, smooths the axis for the machine and proves every move. The
+mathematics, with every derivation, is [multi-axis.md](multi-axis.md),
+section 8.
+
+```python
+from camlib import (DexelStockSpec, GeodesicPasses, MultiaxisFinish,
+                    SurfaceAxis, SurfaceMesh)
+
+finish = MultiaxisFinish(
+    "dome", tool, SurfaceMesh(facets, surface_error_mm=0.002),
+    GeodesicPasses(),                  # inward from the surface's edge
+    SurfaceAxis(lead_deg=15),
+    clearance_z_mm=60,
+    scallop_height_mm=0.005,
+    part=rest_of_the_part,             # and any clamp to keep off
+    clearance_mm=1, retract_mm=2,
+    avoid_tilt_deg=30, max_deviation_deg=3,
+    feed_mm_min=1500, plunge_mm_min=400, spindle_rpm=12000,
+    tool_number=3, length_register=3, coolant="flood",
+)
+```
+
+It needs tri-dexel stock (`DexelStockSpec`) and a post that drives rotary
+axes. In a `Setup` with `rotary=` the operation is smoothed for that
+machine. Machining limits (avoid areas, containment) are two-dimensional and
+do not apply to a tool that leans: put clamps into `part`.
+
+### The surface
+
+`surface` holds the faces to finish, their facets counterclockwise seen from
+outside the material. Facets that disagree about the outside are refused.
+A mesh's own normals jump from facet to facet, and a tool axis taken from
+them would jump too, so the normal used is that of the smooth surface the
+mesh stands for: averaged round each corner without crossing a crease and
+interpolated between. `surface_error_mm` decides what a crease is, an edge
+that bends more than a smooth surface within that error could. **Declare the
+error your tessellation has.** A mesh declared exact is finished as the
+polyhedron it is, with the tool swinging at every edge.
+
+`part` is everything else the tool must not touch.
+
+### Choosing the axis
+
+| `axis=` | The tool | Use it for |
+| --- | --- | --- |
+| `SurfaceAxis(lead_deg, tilt_deg)` | leans from the surface's normal: `lead_deg` toward the feed, `tilt_deg` to its left | open surfaces: domes, blades, moulds without deep walls |
+| `FixedAxis(axis)` | one direction | areas one tilted setup reaches; the smoothest motion there is |
+| `PointAxis(point, lean="toward")` | runs through a point above | cavities and ports reached through an opening: the point in the opening |
+| `PointAxis(point, lean="away")` | points at a point inside | bosses and domes |
+| `CurveAxis(points, lean=...)` | runs through the nearest point of a curve | long slots (the curve over the middle), blades (the camber line) |
+| `InterpolatedAxis(guides)` | takes given directions at given points and blends between | what the others do not fit: one guide wherever the tool has to pass something |
+
+**Lead.** With the tool along the normal a ball touches at its tip, where it
+does not turn: the cutting speed there is zero. Leaning by an angle `a` moves
+the contact out to the radius `R sin a`, so the speed is
+`2 pi n R sin a`: a quarter of the cutter's nominal speed at 15 degrees,
+a third at 20. Lead also decides which side cuts. A positive lead leans the
+spindle forward and drags the tip; a negative one pushes it. With a flat or
+bull-nose cutter lead is what makes it fit the surface: across the feed the
+cutter's curvature is `sin a / R` (flat) or `sin a / (R - r + r sin a)` (bull
+nose, corner `r`), so the smaller the lead, the flatter the cutter and the
+wider the passes, until its heel digs into a hollow part. Take the least lead
+that keeps `sin a / R` above the curvature of the hollowest place across and
+along the feed, and some to spare.
+
+**Tilt.** Tilt does the same across the feed. Use it to keep the tool clear
+of a wall beside the pass, and to lay a barrel cutter on its flank: a barrel
+touches with its flank arc only between the angles its profile covers
+(for a flank radius `F`, widest at height `h` above the tip, contact at height
+`z` needs a tilt whose cosine is `(h - z) / F`). At a smaller tilt it cuts
+with its corner, which leaves the scallops of a small ball.
+
+**Staying clear.** `avoid_tilt_deg` allows the tool to be turned from the
+field's axis where the assembly would touch the part. It is turned by the
+least angle that clears, to within 0.1 degree: rings 2 degrees apart are tried
+in directions no more than 2 degrees apart, and in the first ring that clears,
+and the one after it, each way out is followed down between the directions. That
+holds wherever the way out is at least 2 degrees wide 2 degrees farther on; a
+narrower slot between obstacles may be passed over for a larger turn. The
+turn is spread over the contacts beside
+it. Allow what the job needs: a collision that needs more is reported with
+its place, not cut. A field that already leans the right way needs no turning
+and gives a steadier motion.
+
+**Smoothing.** `max_deviation_deg` lets smoothing move the axis by that much
+from where the field (and turning away) put it. On a known machine it is done
+in the rotary joints, until their declared rates and accelerations hold at
+the programmed feed; elsewhere until the axis turns no faster than
+`max_turn_deg_mm` along the path. What a limit still exceeds within the
+allowance is met by the feed when the program is lowered for the machine
+(`steps_left_to_the_feed` in the report counts it). Near the direction where
+the tool stands along the outer rotary axis that joint has to swing far for
+a small change of the tool: a few degrees of allowance there save most of
+the slowing down, and a field a few degrees off that direction avoids it.
+
+### Choosing the passes
+
+| `passes=` | Contact path |
+| --- | --- |
+| `ParallelPasses(angle_deg)` | rows, the surface's cuts by parallel planes; `across=` for planes of any direction. A face square to that direction is refused: no row runs over it |
+| `GeodesicPasses(...)` | constant distance along the surface: inward from its edge, or outward from a seed point or curve |
+| `MorphPasses(from_mm, to_mm)` | evenly from one guide curve on the surface to another |
+| `FlowPasses(curves)` | the curves you give; `flow_curves(face, stepover_mm=...)` makes a CadQuery face's own parameter lines |
+
+`stepover_mm` is measured along the surface. `scallop_height_mm` sets it from
+the curvature of the gap the cutter leaves, the cutter's and the part's
+together, so a barrel or a leading bull nose gets the wide passes it earns;
+rows vary with the surface, the evenly spaced patterns take the least anywhere.
+It is a planning rule, second order in the pass distance. What the surface
+keeps is measured by comparing the stock with the part.
+
+Round a corner of a pass the tool turns about the contact, which stays where it
+is; where a pass turns straight back (the tip of a spur that constant-stepover
+passes run into a corner) a leading tool turns half round it.
+
+### What is proven, and what is left
+
+- Every cutting, plunge and retract move is proven against the part for the
+  whole assembly while the axis turns (8.4): the cutter stays within
+  `path_error_mm` of the mesh, the neck, shank and holder `clearance_mm` off
+  it. A move that is not proven is cut finer until it is.
+- A pass is cut only if the tool can come to its ends and leave them
+  straight along its axis.
+- Between passes the tool backs off by `retract_mm` and goes straight over
+  where that is proven clear of the part and of all stock that may remain.
+  Otherwise it leaves the box holding both and turns outside it.
+- `feed_mm_min` is the most the tip moves at, and the most the contact moves
+  over the part at: where the axis swings about a tip that hardly moves, the
+  feed is lowered in proportion.
+- A place no allowed axis can cut refuses the operation, with the place and
+  the reason. `unreachable="leave"` finishes the rest and reports how many
+  places, how many millimetres of pass and the first one. An inside corner
+  tighter than the cutter is such a place: the cutter goes from the last
+  contact on one side to the first on the other.
+- `rest_threshold_mm` cuts only where the stock may still stand more than
+  that above the finished surface. The stock is known to its cells, and rest
+  thinner than a cell's rise on a slope is not seen.
+
+A drill, a chamfer mill, a dovetail and an indexable cutter have no round or
+rim to set on a surface and are refused. A cutter that does not cut at its
+centre is refused where its centre would come down in stock.
+
+### Along an edge: `MultiaxisContour`
+
+`MultiaxisContour(..., curves=...)` leads the cutter along curves on
+`surface`, the face being cut, with the same axes, proofs and refusals. The
+normal is that face's. On a sharp edge to be broken there is none between the
+two faces, so give it: `ContactCurve(points, normals)` with the direction
+halfway between them. With `rest_threshold_mm` it cleans the inside corners a
+larger cutter left.
+## Round a rotary axis: `Wrap`, `RotaryRoughing`, `RotaryFinishing`
+
+The part turns about a line of it while the tool, along the line's radius,
+cuts (#4). The mathematics, with every proof, is
+[section 7 of the multi-axis plan](multi-axis.md#7-continuous-4-axis-4).
+
+```python
+# The axis along the part's X at z = 0; angles from +Z. Given in the setup's coordinates: RotaryAxis(...).in_setup(frame)
+# takes one given in the part's, `frame` being the setup's.
+axis = camlib.RotaryAxis(point_mm=(0, 0, 0), direction=(1, 0, 0), zero=(0, 0, 1))
+```
+
+The axis must be square to the setup's tool axis (one rotary joint keeps the
+tool square to it). Seen from outside with `direction` to the right, angles
+grow upward: a drawing with x along the axis and y round it reads on the part
+as drawn, and a cutter climbs where it climbs on a flat. Every operation
+starts with the tool along the setup's +Z, at or above its clearance, and ends
+so, over the axis. Rapids run at the clearance and approach along the radius;
+a retract is straight out along the tool.
+
+A straight move of the drawing is a straight move of the machine's linear axes
+and its rotary joint. It is planned as a chain of moves with a straight tip
+line and a turning tool axis, cut so finely that the tip is within a quarter of
+`tolerance_mm` of it, at equal steps of the joints. A post for a machine with
+one rotary joint writes it as **one block**, however far round it goes: the
+lowering finds the chain again (`rotary::straight_runs` in Rust), and writes
+the block only where it holds the whole chain within the post's own tolerance,
+piece by piece. Its feed is along the path over the part, not from end to end:
+a whole turn ends where it began and still takes its time. In tool centre
+point mode, and with two rotary joints, the pieces stay.
+
+In a job whose setups share one stock, a setup turned round the part reads that
+stock where the part has it, whichever way the setup lies.
+
+Avoid areas and containments of the setup are regions of its XY plane and say
+nothing of a tool that turns: they are refused on these operations. Limits
+drawn in a wrapped operation's own plane belong to that operation.
+
+### Wrapped work: `Wrap`
+
+```python
+slot = camlib.Pocket("slot", tool, region, top_z_mm=0, floor_z_mm=-3, stepdown_mm=1.5, stepover_mm=2,
+                     clearance_z_mm=5, **cutting)
+op = camlib.Wrap(slot, axis, radius_mm=20)
+```
+
+`work` is a `Pocket`, `AdaptivePocket`, `Contour`, `Trace`, `Chamfer` or
+`VCarve` drawn in the unwrapped plane: x along the axis from its point, y round
+it as arc length at `radius_mm`, z outward from that radius (0.2 mm deep is
+z -0.2). It is planned by its own planner. y may cross any angle and run past a
+whole turn; there is no seam.
+
+- `stock_radius_mm`: the stock's greatest distance from the axis (default
+  `radius_mm`). On `DexelStockSpec` stock the plan starts from what the run
+  has left, its depths measured from the highest of it over the work;
+  otherwise from a full bar of it. Where that may stand above a pocket's top
+  (the flat of a square bar, a cell's own size), the depths start from there,
+  and the report gives it as `work_top_mm`. `stock_x_mm`: the stock's ends
+  along the axis, where the work meets them (needed by a stock-edge entry).
+- **Outlines are never overcut.** A cutter over the axis reaches further round
+  than its radius (3 mm of radius reach 3.0114 mm on a 40 mm bar), so y is
+  planned at the smaller radius the report gives as `planning_radius_mm`. Walls
+  along and round the part are exact; slanted ones keep at most
+  `oblique_wall_stock_mm`. A pointed cutter's cone needs no such correction and
+  the drawing is used as it is: it reaches less far round than along, so a
+  groove along the part is narrower than drawn, by `oblique_wall_stock_mm` at
+  the cutter's full width (0.188 mm for 3 mm of radius at 90 degrees on a 40 mm
+  bar) and by next to nothing at an engraving's.
+- **Walls.** A cutter over the axis leaves walls parallel to itself, not along
+  radii. `ParallelWalls(held_at="surface")` (the default) holds the outline at
+  `radius_mm`, `held_at="floor"` at the floor; the report's
+  `wall_deviation_mm` is how far the other end of the wall is off the radial
+  plane, positive into the material: a 6 mm cutter 3 mm deep on a 40 mm bar
+  gives 0.4561 mm. With `tolerance_mm` a larger one is refused.
+  `RadialWalls(lead_mm, tolerance_mm)` cuts the floor held clear of the walls
+  and then finishes them in one pass at full depth with the cutter beside the
+  axis, its side on each wall's own radius (a flat end mill; `Pocket`,
+  `AdaptivePocket` and `Contour`). Walls along and round the part are then
+  exact. A slanted wall twists, and the pass is off it by up to
+  `wall_deviation_mm`, half too much and half too little; so is one along an
+  inside arc hardly wider than the cutter, which stands a little off it. Beyond
+  the tolerance either is refused with the number. In an inside corner the pass
+  comes to touch both walls and leaves the cutter's own radius
+  (`wall_corner_stock_mm`, from the corner to the cutter). A short wall between
+  two corners, which the cutter has no room to run beside upright, is cut while
+  it turns from the one corner to the other, and once more a little higher where
+  that does not reach it all the way. Material that still stays on a wall between
+  its corners, or where a curve drawn as lines bends, more than
+  `wall_deviation_mm` and `path_error_mm`, is told as that: `wall_stock` is the
+  most there is and where (`stock_mm`, `x_mm`, `turn_rad`, `radius_mm`), never
+  less than what stands. Above the walls' tolerance `diagnostics` says it in
+  words too. A smaller cutter takes it.
+- **Floors.** Every place the cutter's centre passes over is at the drawn
+  depth. A flat end leaves a flat beside walls that run along the axis.
+- **`Wrap.target(x_mm, error_mm=0.02, after=())`** is the solid the work leaves
+  of a round bar between two ends, as a closed mesh with its stated error:
+  check the stock against it with `DexelStockState.compare_solid`. It is in the
+  setup's coordinates, the stock in the part's. `after=(slot, ...)` names the
+  wrapped works done before, for one target of them all: the pocket whose edge
+  is chamfered, say.
+  - **The stated error is proven, not measured**: every point farther than
+    `error_mm` from the mesh is on its right side, whatever the work, walls and
+    floors alike. The mesh is shown, facet by facet and over the whole of each,
+    to stay out of the cutter at every place it goes and to miss nothing it
+    leaves; a facet that is not shown is made finer. Why that is a bound is
+    [section 7.7 of the multi-axis plan](multi-axis.md#77-the-target-and-its-error).
+  - Where the cutter goes comes from the drawing for a pocket and for a trace
+    on its lines. A contour (its kerf, leads and tabs), a chamfer, a V-carve, a
+    trace beside its paths and radial walls go to places the drawing does not
+    give. Those come from the plan, which is first held to the drawing: one
+    that cuts into what the drawing keeps, or stays off an edge the cutter fits
+    against, by more than its tolerances is refused with the place and the
+    amount.
+  - Refused: a fin or a notch so sharp that no mesh within the error can be
+    proven to have it, once the budget of cells is spent; the message names the
+    place where it can. A piece the work cuts loose all round falls off, and is
+    not part of the target.
+  - A smaller `error_mm` takes more facets, about in inverse proportion.
+- What the plan would run at rapid, or as proven air, through its own cuts is
+  fed: a flat end leaves the floor of a level in facets.
+
+Refused: a cutter as wide as the part where the outline is held; a floor at or
+past the axis; cutter compensation (G41/G42 offsets in a plane square to the
+tool, which turns); corners too tight for a radial pass; an entry from the
+stock's edge without `stock_x_mm`.
+
+### Rotary roughing: `RotaryRoughing`
+
+Levels of distance from the axis, `stepdown_mm` apart, from `stock_radius_mm`
+to `floor_radius_mm`. At each level the cutter runs `rows` of `"rings"` round
+the part or `"along"` the axis; it rides at the level, or over the part and
+`allowance_mm` where it does not fit so deep, so the last level leaves the
+allowance everywhere a centred cutter reaches. It cuts only where stock may
+still stand: with `DexelStockSpec` stock, what the operations before it left
+(the report's `stock_read`). Approaches are rapid to as far above the stock
+under the cutter as `feed_radius_mm` is above all of it. Stock is entered by a
+plunge, or with `ramp_angle_deg` down a ramp to and fro along the row; the few
+places where the part climbs steeper than the ramp are plunged and counted
+(`plunged_entries`).
+
+### Rotary finishing: `RotaryFinishing`
+
+The tip rides at the least distance from the axis at which the cutter clears
+the mesh, its stated error and `allowance_mm`: in `"rings"`, in one `"helix"`
+with a whole ring at each end, or in passes `"along"` the axis, in one
+stay-down run. The path never takes the cutter into the part and leaves it at
+most `tolerance_mm` off. Where a wall comes to the cutter's side the distance
+jumps: the cutter goes up, across and down. Every move is proven clear of the
+mesh; one that is not is halved and planned again, and what still is not is
+counted (`unproven_moves`) and named by the run's own check.
+
+`stepover` is `PassDistance(mm)` along the surface, or `PassScallop(mm)`: the
+ridge the cutter's own profile leaves between two passes. Between rings that is
+the profile seen along the pass, on the slope the part has there; between
+passes along the axis it is where two neighbouring cutters meet, for a flat end
+`r (1 / cos(step / 2) - 1)`. Rings are never more than the cutter's radius
+apart.
+
+Both take any closed mesh and any centre-cutting cutter that does not narrow
+toward the spindle. What no radius sees stays as stock, and the material check
+shows it.
+
 ## Supplied toolpath: `SuppliedToolpath`
 
 A toolpath planned somewhere else (another CAM system, a fork of camlib, your
@@ -3661,6 +4108,138 @@ run manifest, which holds them and is at most 4 GiB (about 150 bytes a line
 move). They are streamed one at a time. The moves are part of the job's
 identity: the operation's input digest and regeneration cache key cover every
 coordinate, computed in one pass.
+
+## Several setups on one stock
+
+A job whose setups cut the same piece from different directions keeps **one** tri-dexel stock, in the part's own
+coordinates. Each setup starts from exactly what the ones before it left, undercuts included, so a later setup's rest
+cuts, entries and rapids see the earlier cuts.
+
+```python
+job = camlib.Job(
+    "bracket", "1", setups,
+    stock=camlib.DexelStockSpec((0, -20, -20), (40, 20, 20), cell_size_mm=0.25),
+    part=camlib.SolidCheck("bracket", "1", finished_part_mesh, tolerance_mm=0.4, gouge_tolerance_mm=0.02),
+)
+```
+
+- The stock is the box, or what stands in it: `DexelStockSpec.round_bar(radius_mm, from_mm, to_mm, cell_size_mm, axis=,
+  point_mm=)` for a round bar, `DexelStockSpec.from_mesh(StockMesh(...), cell_size_mm)` for any closed solid (a casting,
+  a forging, a pre-machined blank) with its undercuts and holes. Rapids, entries and rest cuts see it as it is.
+- `Setup.frame` places a setup in the part: its origin and directions in the part's coordinates, its z the way the tool
+  points (tip to spindle). Every operation is written in the setup's own coordinates, as in any setup, with +Z up.
+- Leave `Setup.stock` `None`. Planners work from a height view of the shared stock along the setup's Z, on a grid over
+  the whole stock at its cell size; give a `StockSpec` box there (it must cover the whole stock) for another cell size.
+- `part` is optional: the finished part, a closed mesh in the part's coordinates. Every move of every setup is proven
+  not to cut into it, and the finished stock is compared with it once, after the last setup. Where two cut walls meet
+  the rays decide to about 1.5 cells, so `tolerance_mm` should be no less; `gouge_tolerance_mm` is the moves' own.
+
+`job.regenerate()` runs the setups in order. `run.results[setup_id]` has the stock it left (`state`), every check
+result that is not clear (`findings`, `status`) and its joint values (`rotary`); `run.part` is the finished stock against
+the part and `run.status` the worst of all. `job.record(setup_id)`, `job.post(setup_id)` and `job.post_nc(setup_id)` run
+the setups before it first; `stock_before=run.results[...]` gives them what those left instead.
+
+### By hand, or on a rotary table (3+1)
+
+Without `Setup.rotary` the operator turns the part between the setups, and each setup is a program of its own, in the
+setup's own coordinates: leave `Machine.frame` out, or give it the setup's frame. With it
+the machine turns the part. Declare its joints as [the machine's kinematics](python.md), with the part placed on it by
+`part_to_machine`:
+
+```python
+a = camlib.RotaryJoint("A", "work", (-1, 0, 0), (0, 0, 120), 3600, travel_deg=(-10, 370), clamp_codes=("M10", "M11"))
+table = camlib.RotaryMachine(
+    camlib.Kinematics((a,), gauge_mm=(0, 0, 600), part_to_machine=camlib.WorkFrame((0, 0, 120))),
+    min_mm=(-300, -200, -500), max_mm=(300, 200, 0),
+    crash_model=machine_model,
+)
+
+# The four sides of a bar along X: the table turns about -X, so at A 90 the part's -Y is up.
+sides = [(0, 0, 1), (0, -1, 0), (0, 0, -1), (0, 1, 0)]
+setups = tuple(
+    camlib.Setup(
+        f"side{k}",
+        stock=None,
+        tools=(mill,),
+        operations=(camlib.OperationNode(pocket),),
+        initial_position_mm=(0, 0, 50),
+        frame=camlib.WorkFrame((0, 0, 0), (1, 0, 0), (0, z[2], -z[1]), z),
+        verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+        rotary=table,
+        index_position_mm=(0, 0, -100) if k else None,
+    )
+    for k, z in enumerate(sides)
+)
+```
+
+`frame.z` is all that says which way up: the job solves the joint values. `index_position_mm` is where machine X, Y and
+Z stand while the machine turns **to** a setup: with the tool clear of the part, what holds it and the turning table.
+There is no default, and a setup the machine turns to is refused without one.
+
+### On two rotary axes (3+2)
+
+The same, with both joints declared and each setup's plane tilted. This one looks at a face 30 degrees from the top,
+its X along the face:
+
+```python
+c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
+tilted = camlib.WorkFrame(origin_mm=(60, 20, 40), x=(c, 0, -s), y=(0, 1, 0), z=(s, 0, c))
+trunnion = camlib.RotaryMachine(
+    camlib.Kinematics(
+        (
+            camlib.RotaryJoint("A", "work", (-1, 0, 0), a_point, 3600, travel_deg=(-120, 30)),
+            camlib.RotaryJoint("C", "work", (0, 0, -1), c_point, 7200, wraps=True),
+        ),
+        part_to_machine=part_on_table,
+        prefer=("A", "-"),
+    ),
+    min_mm=low, max_mm=high,
+)
+camlib.Setup("chamfered_face", stock=None, frame=tilted, rotary=trunnion, index_position_mm=(0, 0, -50), ...)
+```
+
+Two joints usually reach a direction in two ways. The job takes, in this order: one that keeps the setup's start and its
+whole stock inside the linear travel; the sign `prefer` asks for; the least turning time from the setup before.
+`job.compile().setup(id).rotary` says what was taken (`rotary_deg`, `index_time_s`, the range of machine X, Y and Z over
+the stock, `linear_mm`, whether that whole range is in the travel, `whole_stock_in_travel`, and how the setup's X lies on
+the machine, `x_turn_deg`) and lists every other solution with its `reason`. `RotaryMachine(rotary_deg=...)` states the
+values instead.
+
+`index_position_mm` may be given to the first setup too: a program that is not told where the rotary joints stand at its
+start turns them to that setup there.
+
+### What is refused, and when
+
+Before anything moves, naming the setup: a direction the joints cannot give, or only outside their travel (with the angle
+it would take); a setup whose start is outside the linear travel in every solution; a stated `rotary_deg` that does not
+point the tool along the setup's Z.
+
+While a setup is planned: a move that leaves the linear travel; and the move to the next setup when it is not proven
+clear. That move is part of the setup it leaves: up to the index position, across, brakes off, the turn, brakes on,
+across and down to the next setup's start. The tool, its holder included, is checked against the stock all the way round,
+and with `crash_model` (the machine's bodies, with the same kinematics) every body against every other, the two that may
+touch named. One joint turns at a time where that is needed to pass, and where the machine's rapids are not declared to
+run on a line. The brakes are typed events (`camlib.motion.RotaryClamp`).
+
+The checks of a setup are those of any setup, in its own coordinates: a scene's fixtures are where they stand in that
+setup. The machine's own bodies are proven for the index move here, and for every move of the posted program, index moves
+included, by its check against `Machine.crash_model`.
+
+### Programs
+
+`job.post_nc(setup_id, machine=...)` writes one setup's program. Where the machine turns, `Machine.kinematics` must be the
+ones the setups were planned for. `job.post_program(machine=..., path=..., accept=...)` writes one program for the whole
+job, with the index moves and the brakes between; it is read back, and what was read is run on the one stock with every
+setup's checks and the comparison with the finished part, and against the machine's bodies (`Machine.crash_model`) from
+the first block to the last, before the file is released. Without a crash model it needs `accept={"unchecked_machine"}`,
+as `post_nc` does. A tool that stays in the spindle from one setup to the next is not changed again. The program has to
+know where the rotary joints stand as it starts: `Machine.rotary_setup=RotarySetup(start_rotary_deg=...)`, the crash
+model's `initial_rotary_deg`, or an `index_position_mm` for the first setup too, where it then turns them.
+`job.programs()` gives the planned programs to a post of your own, each with a `RotarySetup`: its joint values, its index
+position and the planned way to it (`index_moves`).
+
+Not supported: lathe setups, per-cell blank bounds (`InitialStock`: give the blank's solid to the job's stock) and the
+regeneration cache on a shared stock.
 
 ## Plasma and laser cutting: `ThermalCut`
 
@@ -3973,7 +4552,9 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   holes=False)` leave uncut bridges on outlines; the beam turns off over each
   and fires again after it (no pierce clearance there). Not with wear or
   control compensation.
-- `power_percent` is the laser power (posted as S).
+- `power_percent` is the laser power (posted as S). Power and feed per loop,
+  ramps at corners and fly cutting:
+  [Laser](#laser-power-per-feature-corner-ramps-and-fly-cutting).
 - **Lead placement**: `lead_placement=camlib.LeadPlacement(keep_off, keep_off_distance_mm=...,
   prefer=...)` says where loops may start, and so where their leads go (a
   lead leaves a small mark where it meets the cut). `keep_off` holds the
@@ -4032,8 +4613,8 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
   `height_control_off=False` where the controller holds it itself (a
   velocity anti-dive). Not planned together with `common_line`. The report
   counts the slowed stretches (`corner_slowdowns`), and `feed_seconds`
-  includes them at their feed. A laser's power ramp at corners is not
-  offered: no post here has a controller that documents one.
+  includes them at their feed. A laser's ramp of feed and power is
+  [`corner_ramp`](#laser-power-per-feature-corner-ramps-and-fly-cutting).
 - **Chain cutting**: `chain=camlib.ChainCutting(max_link_mm)` joins the
   outlines of parts cut one after the other by a straight cut through the
   scrap, from the end of one outline's lead-out to the start of the next
@@ -4131,7 +4712,8 @@ cut = camlib.ThermalCut("plasma", torch, parts, feed_mm_min=2500, cut_height_mm=
 Every lead and kerf path is proven not to touch any part, and every pierce
 crater to stay clear of them, before any motion is produced. The simulated
 sheet is cut through wherever the kerf passes. Not modeled: tipped-up parts
-after they are cut free (plan travel heights accordingly) and bevel cutting.
+after they are cut free (plan travel heights accordingly). Bevelled edges are
+[`BevelCut`](#plasma-and-laser-bevel-cutting-bevelcut)'s.
 
 ### Common-line cutting
 
@@ -4203,6 +4785,127 @@ gap = cut.common_line_spacing_mm()   # place the parts this far apart
   `start_mm`, `end_mm`, `shared_length_mm`); `pierces` counts them, `loops` and
   `order` the closed loops (a group's outline is listed under its first part).
 
+### Laser: power per feature, corner ramps and fly cutting
+
+Three options of `ThermalCut` for lasers. All of them hold their values to
+what the head is run at, which its owner declares; camlib knows no value for
+any head:
+
+```python
+head = camlib.LaserHead("laser", kerf_width=0.2,
+                        power_range_percent=(5, 100),    # the least power the source stays lit at, the most
+                        feed_range_mm_min=(200, 12000))  # what the table follows
+cut = camlib.ThermalCut("laser", head, parts, 6000, 1, pierce_delay_s=0, power_percent=80,
+                        lead_in=camlib.Lead(1, 1), lead_out=camlib.Lead(0.5, 1),
+                        features=(camlib.CutFeature(((0, 3),), power_percent=45, feed_mm_min=1200),),
+                        corner_ramp=camlib.CornerRamp(6, feed_percent=40, power="speed", steps=4, min_angle_deg=60),
+                        fly_cut=camlib.FlyCut(acceleration_mm_s2=2000, holes=((0, 0), (0, 1), (0, 2))),
+                        tool_number=1, length_register=1)
+```
+
+With declared limits every power and feed of the operation is held to them
+(the cut's own, `small_holes`, `corner_slowdown`, every pass of a
+`ThermalMark`), and one outside is refused by name with the limits. A head that
+declares none works as before, without these three options.
+
+**Power and feed per feature.** `features=(CutFeature(loops, power_percent=...,
+feed_mm_min=...), ...)` cuts the named loops, `(part, hole)` or `(part, None)`
+for a part's outline, at exactly the power and feed given for them, leads
+included. Both are declared, never derived: `small_holes` does not slow a named
+loop. Every other loop runs at the cut's own. A loop named twice, one the
+parts do not have, and the outlines of one bridged group at different settings
+are refused. A chain link joins only outlines cut at one setting. The order of
+cutting does not change. The report counts the named loops
+(`feature_loops`). Not with `common_line`. The beam is fired at each loop's own
+power, so every post that writes a power writes these (generic G-code, GRBL,
+LinuxCNC); the plasma posts, whose controllers take no power from the program,
+refuse anything but 100 % by name. Engraving at reduced power, in one pass or
+several, is [`ThermalMark`](#plasma-and-laser-marking-thermalmark) with
+`more_passes`.
+
+**Ramps at corners.** A machine slows down to turn a sharp corner; a beam left
+at full power there burns it. `corner_ramp=CornerRamp(distance_mm,
+feed_percent=..., power=..., steps=..., min_angle_deg=...)` brings feed and
+power down together over `distance_mm` before each corner and up again after
+it, in `steps` equal steps on each side. Step `k` of `n` from the corner runs
+at the corner's share plus `k / n` of what is missing to the whole; the corner
+itself (and the tight arc the kerf offset puts round a drawn outside corner)
+at the declared share. `power="speed"` keeps the power in proportion to the
+feed, so each millimetre gets the same energy; a number is the percentage of
+the loop's power at the corner, a profile of its own. What a corner is is as
+for `corner_slowdown`. Between two corners nearer than twice the distance each
+point belongs to the nearer one. Nothing has a default.
+
+The profile is a staircase because that is what the controllers document: a
+power word holds from the start of its move to the start of the next. What
+the beam does inside a move is the controller's:
+
+| Controller | Between moves | Inside a move |
+| --- | --- | --- |
+| GRBL 1.1, laser mode, `M4` | A new `S` with a move is taken "instantaneously through each motion without stopping" (Grbl v1.1 Laser Mode, *Laser Mode Operation*); each planner block starts with its own (stepper.c `st_prep_buffer`) | The power follows the real speed over the programmed one, "Dynamic Laser Power Mode"; so while the machine brakes into the slower step the energy per millimetre stays the step's |
+| GRBL 1.1, laser mode, `M3` | The same | Constant |
+| LinuxCNC 2.9, `M67` | "The actual change of the specified outputs will happen at the beginning of the next motion command" (M-code reference, *M67 Analog Output, Synchronized*) | The output holds its value, also while the machine brakes; scaling it by the speed is the machine's own HAL |
+
+The decoder reads every step back, power and feed, and compares it with the
+plan. Not planned with `corner_slowdown`, `common_line`, `height_control`
+(a plasma torch's corners are `corner_slowdown`'s) or wear and control
+compensation. Small holes keep their reduced feed, and a hole cut in sweeps has
+no ramp: it is cut at one speed. The report counts the corners
+(`corner_ramps`).
+
+**Fly cutting.** In thin sheet the beam cuts through at once, so a grid of
+holes needs no pierce, no leads and no stop at each corner:
+`fly_cut=FlyCut(acceleration_mm_s2, holes=None, max_gap_mm=None)` runs the head
+straight along every line that carries hole edges, at the cut's feed, with the
+beam on over the edges and off over the webs. All edges on one line, cut at one
+power and feed, are one sweep; a web longer than `max_gap_mm` ends it, and
+the head goes on at the rapid. Lines of one direction follow each other across
+the sheet, each from its nearer end.
+
+- *What can be cut so*: holes with straight edges only, at any angle, whose
+  corners point out of the hole: squares, rectangles, triangles, hexagons.
+  Each edge is one straight stretch of the kerf path and is cut from corner to
+  corner, so two sweeps cross at every corner and the slug comes free.
+- *What cannot*, and is refused by name: a round hole, a slot with round ends,
+  or a hole with a corner that sticks into it (the kerf path goes round that
+  corner on an arc). A straight sweep only touches a circle; following it on
+  the move needs a curved path from hole to hole, which is not planned. Also a
+  hole with another part in it (that part comes first, the sweeps come before
+  every part), an edge too short to switch the beam over, and a corner on an
+  edge `lead_placement` keeps free of starts. `holes` names the ones to cut;
+  the others are pierced as usual. Without it every hole must qualify.
+- *Run-up and run-out*: each sweep starts `v² / 2a` before its first edge and
+  ends as far past its last, beam off, `v` the feed and `a` the declared
+  acceleration, the machine's own along the sweep (GRBL `$120`-`$122`, mm/s²;
+  LinuxCNC `MAX_ACCELERATION`). 6000 mm/min at 2000 mm/s² is 2.5 mm. The head
+  passes over neighbouring holes, webs and the sheet's edge there; the
+  machine's travel is checked when the program is posted.
+- *On and off points* are the edges' own ends. The beam comes on at a corner
+  of the hole at full speed: there is no pierce and no pierce delay, so the
+  power and feed must cut this sheet at once, and that is the caller's to
+  know. Neither controller documents a switching delay a program could take
+  back, so none is compensated. LinuxCNC sets the output in the servo cycle
+  its move starts in: the machine declares that time (`beam_power_delay_s`),
+  and a feed at which it is more than the output tolerance is refused with the
+  highest feed that is not.
+- *Order*: the swept holes are cut before everything else, so no part is free
+  yet. The sweeps do run over slugs of this same cut that are already free,
+  which is why `avoid_cut_parts` is refused with it. Also refused with
+  `common_line`, `height_control`, `micro_joints` on holes, and wear or control
+  compensation.
+- *Checked*: the finished moves are read back on their own (where the beam is
+  on, at what power and feed, the distance before and after) and compared with
+  the holes' edges; every stretch is proven clear of the parts as a kerf
+  path; the stock is cut by exactly the moves the beam is on over. After
+  posting, the decoded program is compared with the plan point by point and
+  cuts the stock again.
+
+The report's `fly_cut` gives `holes`, `sweeps`, `switched_on`, `cut_length_mm`
+and `dark_length_mm`; the holes are in `loops` and `order`, not in `pierces`.
+A ramp and a sweep need a post whose controller documents a power change
+without a stop ([Posts](posts.md#beam-power-on-the-move)); every other post
+refuses them by name.
+
 ### Edge starts (experimental; controller support pending)
 
 `ThermalCut(edge_starts=camlib.EdgeStarts(run_on_mm, max_lead_mm=...,
@@ -4234,6 +4937,144 @@ Other supplied posts refuse an edge start unless they implement and check
 a documented controller sequence. Issue #306 also tracks the separate
 scribe work.
 
+## Plasma and laser bevel cutting: `BevelCut`
+
+Weld preparations cut by tilting the torch: V, A, Y, X and K bevels on chosen
+edges of sheet parts, on a machine whose head turns and tilts
+(`Kinematics`: a rotator, then a tilt). The setup's stock is
+`DexelStockSpec`, because a tilted kerf leans under the sheet's top.
+
+```python
+from camlib import Bevel, BevelCut, BevelOn
+
+cut = BevelCut("bevel", torch, parts,
+               bevels=(BevelOn.outlines(Bevel.y_top(30, land_mm=3, drawn="land", feed_mm_min=1400)),
+                       BevelOn.edges([(60, 25)], None)),      # this edge stays straight
+               pass_order=("top", "land"),
+               feed_mm_min=1900, cut_height_mm=6, pierce_height_mm=9, travel_height_mm=40,
+               plunge_mm_min=1000, torch_clearance_mm=1, pierce_delay_s=0.4, power_percent=100,
+               lead_in=camlib.Lead(6, 4), lead_out=camlib.Lead(4, 4),
+               tool_number=1, length_register=1)
+```
+
+- **Shapes** (the usual names: Hypertherm, EDGE Connect Installation and
+  Setup Manual 809340 r1, "Types of bevel cuts", pp. 247-248, and "Plasma
+  Bevel Cutting FAQs"). Angles are from the vertical, depths and lands
+  straight down through the sheet. `Bevel.v`: the top edge cut back through
+  the whole sheet, so the part is widest at the bottom. `Bevel.a`: the bottom
+  edge cut back. `Bevel.y_top`, `Bevel.y_bottom`: the same down to, or up to,
+  a vertical land. `Bevel.x`: both, to a knife edge `top_depth_mm` below the
+  top. `Bevel.k`: both, to a land.
+- **The drawn size** is on the face `drawn` names: the sheet's `"top"` or
+  `"bottom"`, or the `"land"` (the knife edge of a bevel without one). The
+  other face stands `depth * tan(angle)` from it.
+- **Which edges**: `BevelOn.all`, `outlines`, `holes`, `loop(bevel, part,
+  hole)` or `edges(points, bevel)`, each point on one edge. Later entries take
+  edges from earlier ones, and `None` is a straight cut. Lines in line with
+  each other, and arcs of one circle, are one edge.
+- **Passes.** Each face is one pass, in `pass_order`, which an edge with more
+  than one face needs. There is no default, since the order shows on the part
+  (809340 r1, p. 250: a land cut first can leave the edge above it rounded).
+  A part is cut free by its outline's first pass and cut on where it lies.
+- **Cutting data.** A beam tilted by `a` goes through `thickness / cos(a)` of
+  plate; `Bevel.beam_through_mm(thickness)` and the report's
+  `beam_through_mm` give it. Take the kerf, heights and the bevel's own
+  `feed_mm_min` for that thickness. The feed is along the sheet's top: on an
+  arc the nozzle, on another radius, is given the feed that makes it so.
+- **The kerf in three dimensions.** The tool's `kerf_width` is square to the
+  beam. Across the edge it is `kerf / cos(a)` at both faces of the sheet, and
+  the beam's axis runs `(kerf / 2 + allowance) / cos(a)` off the finished
+  face, on arcs (where it sweeps a cone) as on lines. The allowance is the
+  parts' `boundary_error_mm` and half `boundary_tolerance_mm`, square to the
+  face. The report's `faces` give the offsets at the top and the bottom.
+- **Outside corners.** The head turns and tilts on a loop in the scrap ("a
+  corner loop is used by the CAM software to reposition the bevel head",
+  809340 r5.2, p. 270). It leaves the one edge on past the corner, square out
+  of the kerf or between the two, comes to the next edge likewise, each by a
+  size of its own, and the head turns on the stretch across: about the
+  vertical at one tilt, or by the beam's shortest turn. They are all tried
+  from the shortest on, and the first whose whole beam, through the whole
+  sheet, is proven clear of every part and avoid area, with its kerf on the
+  sheet, is cut: so a loop goes past a clamp or a neighbour, or round it. A
+  pass's own start needs none when it begins at a corner
+  (`Lead.line(length, 0)`). Corners of up to 10 degrees between edges of one
+  bevel, a curve drawn as short lines, are rolled round where that is clear.
+- **Inside corners** have no scrap beyond them. The beam leans, within the
+  face it is cutting, until it stands along the line the two faces meet in,
+  and leans back along the next face, so both are cut to the corner at every
+  depth but for the kerf's own rounding. For two 30 degree bevels at a square
+  corner that line leans 39.2 degrees; the head must reach it, and the report
+  gives every corner's `angle_deg`.
+- **No room for a loop**: the cut is refused naming the corner.
+  `repierce_corners=True` stops past the corner instead, turns the head above
+  the sheet and pierces again beside the next edge. With `corner_loops=False`
+  it does so at every outside corner: for a rotator whose cables do not allow
+  a loop at each.
+- **A head that follows the path**: `head="follows"`, for a control whose
+  rotator keeps square to the path by itself (Hypertherm EDGE Connect). The
+  head then turns only as the path does, at one tilt round every curve: leads
+  need a radius or run in line with the edge, a corner loop is an arc that
+  goes the long way round and crosses its own kerf once (the manual's "arc
+  corner loop"), and the tilt changes on a straight stretch before or after
+  it, at least as long as `thickness` times the change of the angle's tangent, in
+  steps that keep the nozzle `cut_height_mm` up the beam within half of
+  `boundary_tolerance_mm`. A
+  lead's radius on a wide V has to clear the foot of the leaning beam,
+  `thickness * tan(angle)` further out than the cut at the top. A sharp inside
+  corner between bevels is refused: round it in the drawing. Leave it `"free"`
+  on a control that moves both joints as it is told.
+- **Leads and pierces** tilt with the cut they belong to. The pierce keeps
+  half the kerf and `pierce_clearance_mm` from every part along its whole
+  tilted length, stands on the sheet, and stands on plate that no earlier
+  kerf has opened at any depth. A later pass of the same edge is therefore
+  pierced beyond the kerf of the pass before it, with its lead-in made longer
+  where it has to be: in fixed order over the lead's shape and the places round
+  the loop, the shortest that is proven clear of every part. It is refused only
+  where none of them ends on whole plate.
+  In a hole the leads are shortened, or the pierce moved to about the middle,
+  where they do not fit; the report's `diagnostics` say so.
+- **Crossing an open kerf.** A later pass runs over the earlier kerf with the
+  beam on, and there the arc has no plate under it for a moment, where a plasma
+  arc can stretch or go out: once on its way in, once on its way out, and at
+  every sharp corner at least twice, as it runs on past the part and comes back.
+  Pierced past a corner, it crosses on the cut itself and not on its lead. The
+  report's `kerf_crossings` counts them all, for each firing at the face of the
+  sheet where there are more; without a lead-out (`lead_out=Lead(0, 0)`) there
+  is one less on an edge, and `pass_order` says which pass goes first.
+- **Holes in several passes.** The first pass cuts the slug free. `slug` says
+  what your table does with it: `"stays"` (the later passes pierce it) or
+  `"falls"` (they fire in the open hole with `BeamStart`, which only some
+  posts have a word for). There is no default.
+- **The torch above the sheet.** `cut_height_mm` and `pierce_height_mm` are
+  along the beam. Tilted, the nozzle's low side comes down: a nozzle 20 mm
+  across at 30 degrees reaches 5 mm lower than its centre. The gap from every
+  part of the declared nozzle and body to the sheet is at least
+  `torch_clearance_mm`, while cutting, piercing and turning at
+  `travel_height_mm`, or the cut is refused with the height that clears it.
+  What an earlier pass has cut away is taken to be still there.
+- **Height control** is `"off"` unless set: `"straight"` turns it on over the
+  cuts whose beam is vertical, `"all"` over tilted ones too. A control that
+  follows the arc voltage moves the torch along Z, which shifts a tilted cut
+  sideways: use `"all"` only where the controller's manual documents height
+  control for bevels (EDGE Connect does: 809340 r1, p. 134).
+
+Every fed move is proven clear of the finished side faces of every part, by
+the beam's cylinder through the whole sheet, before any motion is produced.
+The sheet is then cut by that cylinder (`docs/multi-axis.md` 5.7, 9.2), so the
+simulated edge has its bevel.
+
+**Posting.** The moves are planned with the beam's direction on each
+(`motion["axis"]`). `examples/bevel_head_post.py` lowers them to the head's
+joints and writes them for LinuxCNC with `5axiskins` and for Hypertherm EDGE
+Connect, reads the program back from its words, and compares every block's
+nozzle and tilt with the plan ([Posts](posts.md#bevel-heads)). `Job.post_program`
+of a job with a shared stock (`Job(stock=DexelStockSpec(...))`, the head in
+`Setup.rotary`) then cuts the sheet with the program as it was read back.
+
+Not included: leads kept off chosen edges, nesting room for bevels, common
+lines, bridges, micro-joints and chains; a straight sheet's `ThermalCut` has
+them and may cut other parts of the same sheet in the same run.
+
 ## Plasma and laser marking: `ThermalMark`
 
 Lines traced on the sheet surface with the beam in the machine's marking
@@ -4257,6 +5098,7 @@ setup = camlib.Setup("sheet", stock=sheet, tools=(torch,), operations=(mark, cut
 | `feed_mm_min`, `mark_height_mm` | Marking feed, and the nozzle (or focus) height above the sheet top |
 | `power_percent` | A laser's marking power (posted as S). A plasma torch fires at the current its controller's marking process sets: give 100 |
 | `mark_width_mm` | The width of the marked line on this material: that width must stay inside the part |
+| `more_passes` | More passes over the same paths, each `MarkPass(power_percent=, feed_mm_min=)` at its own power and feed: a path is marked once per pass before the next path. Needs the limits the `LaserHead` declares, and holds every pass to them |
 | `edge_clearance_mm` | Extra distance kept between a mark's edge and its part's edges (default 0) |
 | `allow_off_part` | Marks may lie on the scrap or cross parts (remnant labels, layout lines); default False |
 | `height_mode`, `travel_height_mm` | `"fixed"` (default): one Z, the marking height (the controller owns Z). `"program"`: travel between paths at `travel_height_mm` |
@@ -4559,7 +5401,11 @@ P-clamp holder is `TurningSeat(-6, -6)`. Negative rake tilts the face up away
 from the edge and negative inclination makes the nose the lowest point of the
 major edge; together they back both flanks of a negative insert off the work.
 The other sign of either puts a flank into the stock, and the cut is refused
-as a rub.
+as a rub. So is an ordinary cut along the work with a negative insert (ISO
+clearance letter N) declared on a flat seat, `TurningSeat(0, 0)`: with no
+clearance of its own its straight sides rub by the feed alone, 0.011 mm at
+0.25 mm a turn, 5 mm below the edge at radius 18. Declare the seat its holder
+has.
 
 A lathe setup's `tolerance_mm` is what every move may be into the part, the
 posted program's moves included: `Job.post` reads the program back and checks
@@ -4808,7 +5654,16 @@ roughing setup its allowance.
   reference the inner corner) across an annular groove in the front face.
   The groove is declared on the setup, `TurningSetup(face_grooves=(FaceGroove(r_in,
   r_out, bottom_z),))`, within the flat front face; below the face the blade
-  is checked to stay inside it. The stock records the ring as removed
+  is checked to stay inside it and clear of the ring standing beside each
+  plunge (#252). The plunges go from the inner wall outward where that is
+  clear; where the blade's outer side would rub in the ring outside its
+  first plunge, from the outer wall inward, the usual practice ("Always
+  start at the largest diameter and work inward": Sandvik Coromant, [Face
+  grooving](https://www.sandvik.coromant.com/en-us/knowledge/parting-and-grooving/face-grooving));
+  and with a curved blade that fits neither end, from the largest plunge it
+  fits, inward and then outward. A groove with no plunge the blade's curve
+  can enter first is refused, with the least and greatest diameters it can.
+  The stock records the ring as removed
   (`state.stock()["rings"]`; its radius bounds still count it as possible
   material, which keeps other tools' checks conservative). Each plunge
   feeds from one `clearance_mm` in front of the face in hand under the
@@ -5089,8 +5944,11 @@ roughing setup its allowance.
       ISO, grooving, threading and face grooving inserts; declared for a
       drawn `InsertOutline`.
     - `curved_for_diameter_mm`: a face grooving blade curved to follow the
-      groove, its maker's (min, max) diameter range; every groove it cuts
-      must lie in it. Without it the blade is checked as straight.
+      groove, its maker's (min, max) diameter range for the first cut: the
+      least diameter of its inner wall and the greatest of its outer one.
+      Its first plunge must lie in the range; later plunges may lie outside
+      it, where the side that does not fit is in the groove already cut.
+      Without it the blade is checked as straight.
     - A drill on the axis is a solid of revolution: its outline is its exact
       section, so it takes no seat or insert body (its holder's `y_mm`
       still).
@@ -5109,13 +5967,54 @@ roughing setup its allowance.
     swept by then (#220). Material the same move cuts later is still there
     when another part of the tool arrives first. So a part may be where
     the move found stock only while it is in the space the face has
-    cleared: where the face is or has been on this move, and from there
-    toward the open side (outward outside; toward the axis in a bore),
-    because turning stock is a radius over z. Everything else must be out
-    of the stock the move found, within `tolerance_mm`. A straight move is
-    decided exactly, in closed form, with nothing sampled along it. On an
-    arc piece and on a threading pass only the space under the face where
-    it is at that instant counts as cleared. Refused, for example:
+    cleared: where the face is or has been on this move. Everything else
+    must be out of the stock the move found, within `tolerance_mm`. (The
+    space on the face's open side, outward of it outside and toward the
+    axis in a bore, was counted as cleared too until #252: a holder's head
+    over the nose, in front of a 95 degree edge that leans back from it,
+    stood in the uncut bar and was planned.)
+    The feed counts too: the work beside a point of the body met the
+    cutting face the part of a turn before that it has turned since, with
+    the tool that much of the feed back, and what is above the face (a
+    clamp) up to a whole turn before. So a side needs a little clearance
+    against the feed (0.0075 mm, 3 mm below the edge at radius 16 and
+    0.25 mm a turn), and a holder over the insert must stand a whole feed
+    behind the edge. A move toward the axis needs neither below the face:
+    the work's own radius clears it, to within 0.001 mm down to about a
+    millimetre from the axis.
+    A straight move is decided exactly, in closed form, with nothing
+    sampled along it. An arc is checked in pieces, each against everything
+    the face has swept since that piece began (#252): along the piece's
+    chord, with the arc's sagitta (at most a quarter of `tolerance_mm`)
+    taken against the tool both ways, so a part is admitted only where it
+    is proven clear and nothing is allowed for.
+
+    A face grooving blade is held, below the front face, to the ring that
+    stands outside and inside each plunge: all but the groove its earlier
+    plunges have cut (`stock["rings"]`). A straight blade's outer side
+    reaches out below its edge (√(r² + y²)) and needs its clearance there,
+    not only at the groove's wall.
+
+    On a threading pass the crests stay, so what counts as cleared is the
+    groove as it climbs with the lead (#252). The work turns down past the
+    insert, so the material beside a point below its face met the face a
+    part of a turn earlier, when the tool was that part of the lead back (a
+    point 5 mm below the centre plane at radius 15 met it 0.05 of a turn
+    earlier: on a 12 mm lead, 0.6 mm back). Each point of the insert's body,
+    its seat and its holder is held to the groove where it is on that
+    helix, one, two, ... whole turns back as well, at the depth of each
+    pass, for both hands (the pass's direction), any number of starts (the
+    lead is the pitch times the starts), outside and in a bore, with the
+    insert seated as declared. So on a lead that is steep for its diameter
+    an insert with little flank clearance is refused ("the insert's body
+    below its cutting face would rub the stock"), with the angle the thread
+    climbs at: 12 mm a turn at radius 13.4 is 8.1 degrees. Give the insert
+    more clearance on its flanks, or a seat that tilts it by that angle, as
+    threading holders take shims for (`TurningSeat.inclination_deg`). A
+    part of the holder that reaches into the groove a lead behind is
+    admitted; one that stands over a crest, or is ahead of the tooth, is
+    refused ("the holder would hit the stock"). Refused on other moves, for
+    example:
     - a heel ahead of or beside its cutting edge (a seat whose rake or
       inclination swings the body past the insert's clearance): "the
       insert's body below its cutting face would rub the stock";
@@ -5125,20 +6024,38 @@ roughing setup its allowance.
     - a solid boring bar's head away from its cutting edge, where the hole
       is not yet open.
 
+    A refusal that only the feed makes says so, with the feed a turn (250 mm a
+    turn, a feed a minute given as one a turn, puts the holder in bar no turn
+    has cut yet).
+
     Each refusal names the part and the move (`moving to r, z`: the nose
     center's end) and gives the depth in the stock as the move found it.
     A bar or shank that follows its insert through what the pass has
     already cut is admitted. The stock a move finds keeps, per z bin
     (`cell_mm`), the most material the bin can still hold, lowered over
-    the part of the bin an earlier straight move's nose certainly cleared.
-    The recorded removal must fit between both sides of the swept nose.
-    Material above that cut still counts for holder and rapid clearance
-    until an earlier cut accounts for it. For example, when inch rounding
-    leaves a groove wall 0.001 mm inside a bin, the shoulder keeps its
-    full height at that wall (#509).
-    Where an arc or an insert's straight side ended inside a bin, a part
-    of the tool beside the face there is still checked against that bin's
-    material; a smaller `cell_mm` narrows it.
+    the part of the bin an earlier cutting move certainly cleared, whatever
+    cut it: the nose, a straight side or a blade's flat, on a line or an
+    arc, outside or in a bore, or a drill's point (#509, #252). So where a
+    pass stopped inside a bin, a part of the tool beside the face is held
+    to what that pass left there: the wall where the insert's front was,
+    and the bin's old surface beyond it. Where a pass's edge leans back
+    from its nose (a side angle past 90 degrees), the bar still hangs over
+    the nose where the pass stopped, by the lean times the height above the
+    nose: 0.09 mm per mm at 95 degrees. A bin that overhang is in keeps the
+    old surface as its bound (until #252 it was taken as cut to the nose),
+    and what the pass opened beside it is recorded. The recorded removal
+    lies wholly inside the space the face swept (in steps under its curved
+    end, on the refusing side) and is credited only where it reaches the
+    surface: the overhang, and the space under it, count as stock for the
+    body, the holder and rapids until a later cut takes it; the bin is then
+    as low as the cuts together left it. (A rapid that
+    leaves the wall straight after a cut may pass through what that cut
+    swept.) For example, when inch rounding leaves a groove wall 0.001 mm
+    inside a bin, the shoulder keeps its full height at that wall (#509).
+    The records are part of the stock: they come with each move,
+    checkpoints keep them, and a move shown partway or replayed is checked
+    against them. Whether a finish's exit stands beside stock still takes
+    each bin at its bounds; a smaller `cell_mm` narrows those.
   - <a id="turning-insert-premises"></a>**Cutting radius and side directions.**
     The catalogue code supplies the nominal outline. The planner uses its
     nose radius to offset the path around tapers and fillets. To plan with
@@ -5154,9 +6071,34 @@ roughing setup its allowance.
     a side about a corner changes clearance at the far end. The model only
     bounds parallel side displacements. On a round insert, varying the diameter
     changes the cutting radius by half that amount. camlib supports a declared
-    round outline and refuses a nonzero size tolerance on it. Verification
-    across a range of nose radii or corner angles remains open in
-    [#336](https://github.com/stevecad/camlib/issues/336).
+    round outline and refuses a nonzero size tolerance on it.
+  - **An insert known only within a range.** `CompiledSetup.insert_range_bounds`
+    takes the posted program and, per tool, the nose radii and side directions
+    the insert may have (`TurnInsertRange`: your measured limits, how the
+    offsets were established and how the values were measured). For every
+    move and every insert of the range it bounds the stock certainly removed
+    and possibly left, the clearance and the gouge, rubbing below the cutting
+    face, and the deviation left on the drawing's tapers and fillets. The run
+    and the program are unchanged by it.
+
+    ```python
+    ranges = {
+        "cnmg": camlib.TurnInsertRange(
+            nose_radius_mm=(0.75, 0.85),
+            major_side_deg=(-0.25, 0.25), minor_side_deg=(-0.25, 0.25),
+            datum="touch_off",
+            measured_by="ten inserts of the box on an optical comparator",
+        ),
+    }
+    chunks = list(post_program(program, machine=machine))
+    report = setup.insert_range_bounds(chunks, ranges)
+    for move in report["moves"]:
+        for surface in move["surfaces"]:
+            print(move["operation"], surface["deviation_mm"])
+    ```
+
+    What each bound covers, how it is derived and which way it errs:
+    [insert-ranges.md](insert-ranges.md).
   - **Straight taper with a round insert.** For a straight XZ finishing move
     with tool compensation calculated by camlib, `CompiledSetup.taper_section` bounds the
     cutting edge's radial reach at a drawing station. Supply the measured
@@ -5816,6 +6758,14 @@ Premises and limits, stated rather than assumed:
   cycle (G70)"). The bounds are of the nose centre; the nose itself reaches
   one nose radius past them, outside the part.
 
+## Mill-turn: live tools on a lathe
+
+`camlib.millturn.MillTurnJob` runs turning and milling in one chucking on one
+stock: the milling operations of this page at a place on the part, on the face
+(`Face`), on the diameter with C held (`Radial`) or round it with C turning
+(`Round`), and `CentrelinePasses` for keyways and narrow flats without a Y
+axis. See [Mill-turn](mill-turn.md).
+
 ## Probing and tool setting
 
 camlib plans, simulates and posts probing cycles; it never reads their
@@ -5906,6 +6856,9 @@ work planes waits for #2 and #5.
 ## Tools
 
 `camlib.tools`: `EndMill`, `BallEndMill`, `BullEndMill(corner_radius=...)`,
+`BarrelMill(diameter=, flank_radius=, corner_radius=, widest_height=None)` and
+`TaperedBallEndMill(ball_diameter=, taper_angle=, diameter=None)`
+([below](#barrel-and-tapered-ball-cutters)),
 `Drill(point_angle=118)`, `ChamferMill(angle=90, tip_diameter=0)`,
 `ThreadMill(diameter=, tooth_height=, neck_diameter=, neck_length=)`,
 `Tap(drill_diameter=, thread_length=, shank_diameter=)`,
@@ -5916,7 +6869,8 @@ work planes waits for #2 and #5.
 (widest at the tip, the flank `angle` degrees from the tip face),
 `BoringBar(diameter=, bar_diameter=, reach=, insert_length=1)`,
 `Torch(kerf_width=, nozzle_diameter=6, body_diameter=30)` and
-`LaserHead(kerf_width=, nozzle_diameter=3, body_diameter=25)` and
+`LaserHead(kerf_width=, nozzle_diameter=3, body_diameter=25,
+power_range_percent=, feed_range_mm_min=)` and
 `ProbeTool(ball_diameter=, stem_diameter=, stylus_length=, body_diameter=,
 body_length=)` (complete assemblies). The cutter helpers take
 `diameter`, `flute_length`, `overall_length` and optional `shank_diameter`,
@@ -5926,6 +6880,33 @@ models a reduced neck above the flutes. A
 the tool sticks out of the holder, the gauge length (spindle gauge line to tip,
 the length offset) and `HolderSection(z_min_mm, z_max_mm, radius_min_mm,
 radius_max_mm)` cone sections above the tip, which the collision checks use.
+
+### Barrel and tapered ball cutters
+
+A **barrel** (circle-segment) cutter finishes a wall or a gentle surface with
+the arc of its flank, whose radius is many times the tool's, so its passes can
+stand far apart for the same scallop. `flank_radius` is that arc's radius,
+`diameter` the cutter where it is widest, `widest_height` how far that is above
+the tip and `corner_radius` the round at the tip, tangent to the flank. Two of
+the forms in makers' catalogues are these numbers:
+
+- the *general* barrel, with a flat tip inside its corner round, whose
+  `flute_length` goes on past `widest_height` and narrows again;
+- the *tangential* barrel, whose tip is a ball: leave `widest_height` out and
+  `corner_radius` is the ball's.
+
+A lens cutter (its large arc under the tip) and a conical barrel (its large
+arc along a taper) are other profiles and are not described by them.
+
+A **tapered ball** cutter is a ball tip tangent to a flank that widens by
+`taper_angle` degrees per side. `diameter` is its widest cut; left out, it is
+where the taper is at `flute_length`, at most the shank's.
+
+Both take part in the stock, the clearance checks and the per-move gouge proof
+with their own profile. They are cutters for a tilted or rotary tool axis:
+the three-axis surface finishing operations refuse them by name, since they
+plan with a ball, flat or bull-nose end. A barrel that narrows above its
+widest height cuts under material and needs tri-dexel stock.
 
 ## Speeds and feeds
 
@@ -5948,10 +6929,12 @@ gives the `effective_diameter_mm` it used. camlib does not pick cutting data.
 
 ## Not supported
 
-4/5-axis motion. Supplied toolpaths for turning and for plasma/laser cutting
-(`SuppliedToolpath` is three-axis milling). Surface finishing needs surfaces reachable from above (a
-part seen as a height map). Undercuts are cut with `Undercut` on tri-dexel
-stock only; lollipop finishing along an undercut edge (a surface strategy)
-is not supported yet.
+More than two rotary joints. Supplied toolpaths for turning, for plasma/laser
+cutting, or with a tool that turns (`SuppliedToolpath` is three-axis milling, the
+tool along its setup's Z). The finishing operations that keep the tool along the
+setup's Z (`Parallel`, `Waterline`, `Scallop` and the rest) need surfaces
+reachable from there (a part seen as a height map): a face that is not is
+finished from a tilted setup or with `MultiaxisFinish`. Undercuts are cut on
+tri-dexel stock only, with `Undercut` or a finishing pass whose tool leans.
 
 For opt-in drilling tool/rate proposals from explicit manufacturer or shop records, see [Declared drilling recommendations](drilling-cutting-data.md). Existing operations retain the ordinary validation and export path.

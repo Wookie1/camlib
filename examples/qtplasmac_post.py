@@ -173,6 +173,11 @@ class QtPlasmaCPost(GCodePost):
             self.emit('M5 $1')
             self._spindle_on = False
             return
+        if event.power_percent not in (0, 100):
+            raise ValueError(
+                f'the cut asks for {event.power_percent:g} % power, and QtPlasmaC takes no power from the program: '
+                'the torch cuts at its material\'s current; plan with power_percent=100'
+            )
         if event.power_percent != 0 and self.machine.cut_material is not None:
             self._select_material(self.machine.cut_material)
         self.emit('M5 $0' if event.power_percent == 0 else 'M3 $0 S1')

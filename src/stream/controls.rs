@@ -152,6 +152,7 @@ impl ControlState {
             Event::Beam { .. }
             | Event::BeamStart { .. }
             | Event::BeamMark { .. }
+            | Event::BeamPower { .. }
             | Event::HeightControl { .. } => {}
             Event::Coolant { mode } => next.coolant = *mode,
             Event::WorkOffset { number } => {
@@ -164,6 +165,7 @@ impl ControlState {
             | Event::Dwell { .. }
             | Event::Cycle { .. }
             | Event::Probe { .. }
+            | Event::RotaryClamp { .. }
             | Event::CutterCompensation { .. } => {}
         }
         next.cursor.count = self

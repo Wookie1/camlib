@@ -2991,6 +2991,115 @@ class CornerSlowdown:
 
 
 @dataclass(frozen=True)
+class CutFeature:
+    """Loops of a ``ThermalCut`` cut at their own power and feed (a slot
+    etched at less power, a hole cut slower), in place of the cut's.
+    ``loops``: ``(part, hole)`` pairs of indices, ``(part, None)`` for a
+    part's outline. Both values are declared for them, never derived: a
+    named loop runs at exactly ``feed_mm_min``, also where ``small_holes``
+    would slow it. A value outside the head's declared limits
+    (``LaserHead(power_range_percent=, feed_range_mm_min=)``) is refused by
+    name, as is a head that declares none. The loops keep their place in the
+    cutting order."""
+
+    loops: tuple
+    power_percent: float = field(kw_only=True)
+    feed_mm_min: float = field(kw_only=True)
+
+    def to_dict(self):
+        return dict(
+            loops=[dict(part=part, **({} if hole is None else dict(hole=hole))) for part, hole in self.loops],
+            power_percent=self.power_percent,
+            feed_mm_min=self.feed_mm_min,
+        )
+
+
+@dataclass(frozen=True)
+class CornerRamp:
+    """Feed and power falling towards corners in a ``ThermalCut``, for a
+    laser: a machine slows down to turn a corner, and a beam left at full
+    power there burns it. From ``distance_mm`` before a corner to
+    ``distance_mm`` after it the feed falls to ``feed_percent`` of the loop's
+    at the corner and rises again, in ``steps`` equal steps on each side.
+    ``power``: ``"speed"`` (the power falls in proportion to the feed: the
+    same energy per millimetre) or the percentage of the loop's power at the
+    corner, reached in the same steps. A corner is a change of direction of
+    at least ``min_angle_deg``, as for ``CornerSlowdown``. There are no
+    defaults, and the values at the corner must lie inside the head's
+    declared limits.
+
+    The steps are what a controller can be told: a power word holds from the
+    start of its move to the next one's (GRBL 1.1 laser mode, LinuxCNC M67).
+    Posted only by a post whose controller documents a power change without a
+    stop, refused by the others. Not planned with ``corner_slowdown``,
+    ``common_line``, ``height_control`` or controller compensation; small
+    holes keep their own feed. The report counts the corners
+    (``corner_ramps``)."""
+
+    distance_mm: float
+    feed_percent: float = field(kw_only=True)
+    power: object = field(kw_only=True)
+    steps: int = field(kw_only=True)
+    min_angle_deg: float = field(kw_only=True)
+
+    def to_dict(self):
+        if self.power == "speed":
+            power = dict(kind="speed")
+        elif isinstance(self.power, (int, float)) and not isinstance(self.power, bool):
+            power = dict(kind="corner", percent=self.power)
+        else:
+            raise ValueError('CornerRamp power is "speed" or the percentage of the power at the corner')
+        return dict(
+            distance_mm=self.distance_mm,
+            feed_percent=self.feed_percent,
+            power=power,
+            steps=self.steps,
+            min_angle_deg=self.min_angle_deg,
+        )
+
+
+@dataclass(frozen=True)
+class FlyCut:
+    """Fly cutting in a ``ThermalCut``, for a laser on thin sheet: straight-
+    edged holes in grids and rows are cut in straight sweeps at the cut's
+    feed, the beam switched on over each edge and off over each web without
+    stopping. Every line that carries edges is one sweep (split where a web
+    is longer than ``max_gap_mm``, if given); it starts ``v^2 / 2a`` before
+    its first edge and ends as far past its last, ``a`` being
+    ``acceleration_mm_s2``, the machine's own along the sweep (GRBL
+    ``$120``-``$122``, LinuxCNC ``MAX_ACCELERATION``; no default).
+
+    ``holes``: the ``(part, hole)`` pairs to cut so; without it, every hole.
+    A hole must have straight edges only and corners that point out of it
+    (squares, rectangles, triangles, hexagons); a round hole, a rounded slot
+    or a hole with another part in it is refused by name. No hole cut so has
+    a pierce, a pierce delay or leads: the beam comes on at a corner of the
+    hole, at speed, so it must cut the sheet at once. The holes come before
+    everything else in the operation, at their own ``CutFeature`` power and
+    feed where they have one.
+
+    The finished sweeps are read back and compared with the holes' edges
+    before the program is given out. Posted only by a post whose controller
+    documents switching the beam on the move (GRBL 1.1 laser mode, LinuxCNC
+    M67). The report gives ``fly_cut`` (``holes``, ``sweeps``,
+    ``switched_on``, ``cut_length_mm``, ``dark_length_mm``). Not planned with
+    ``common_line``, ``avoid_cut_parts`` (sweeps run over slugs already
+    free), ``height_control`` or controller compensation."""
+
+    acceleration_mm_s2: float
+    holes: tuple | None = field(default=None, kw_only=True)
+    max_gap_mm: float | None = field(default=None, kw_only=True)
+
+    def to_dict(self):
+        result = dict(acceleration_mm_s2=self.acceleration_mm_s2)
+        if self.holes is not None:
+            result["holes"] = [[part, hole] for part, hole in self.holes]
+        if self.max_gap_mm is not None:
+            result["max_gap_mm"] = self.max_gap_mm
+        return result
+
+
+@dataclass(frozen=True)
 class CropCut:
     """The last cut of a ``ThermalCut``: it frees the usable offcut from the
     skeleton. ``points_mm``: two (x, y) points for a straight cut or three for
@@ -3069,7 +3178,13 @@ class ThermalCut:
     neighbouring parts joined to each other by an uncut strip.
 
     ``skeleton=SkeletonCutUp(max_piece_mm, ...)`` cuts the lace into pieces
-    after the parts."""
+    after the parts.
+
+    For lasers: ``features=(CutFeature(loops, ...), ...)`` cuts chosen loops
+    at a power and feed of their own, ``corner_ramp=CornerRamp(...)`` ramps
+    feed and power at corners, and ``fly_cut=FlyCut(...)`` cuts grids of
+    straight-edged holes in sweeps. All three hold their values to the
+    limits the ``LaserHead`` declares."""
 
     id: str
     tool: object
@@ -3107,6 +3222,9 @@ class ThermalCut:
     bridges: Bridges | None = field(default=None, kw_only=True)
     skeleton: SkeletonCutUp | None = field(default=None, kw_only=True)
     edge_starts: EdgeStarts | None = field(default=None, kw_only=True)
+    features: tuple = field(default=(), kw_only=True)
+    corner_ramp: CornerRamp | None = field(default=None, kw_only=True)
+    fly_cut: FlyCut | None = field(default=None, kw_only=True)
 
     def common_line_spacing_mm(self):
         """The gap between two parts whose facing edges are a common line:
@@ -3144,7 +3262,20 @@ class ThermalCut:
             result.pop("lead_placement")
         else:
             result["lead_placement"] = self.lead_placement.to_dict()
-        for name in ("corner_loops", "corner_slowdown", "chain", "bridges", "skeleton", "edge_starts"):
+        features = result.pop("features")
+        if features:
+            result["features"] = [feature.to_dict() for feature in features]
+        _head_limits(self.tool, result)
+        for name in (
+            "corner_loops",
+            "corner_slowdown",
+            "chain",
+            "bridges",
+            "skeleton",
+            "edge_starts",
+            "corner_ramp",
+            "fly_cut",
+        ):
             option = result.pop(name)
             if option is not None:
                 result[name] = option.to_dict()
@@ -3177,6 +3308,25 @@ class ThermalCut:
         return result
 
 
+def _head_limits(tool, result):
+    """The limits a laser head declares, carried by the operation."""
+    limits = getattr(tool, "beam_limits", None)
+    if limits is not None:
+        result["head_limits"] = limits.to_dict()
+
+
+@dataclass(frozen=True)
+class MarkPass:
+    """One more pass over the paths of a ``ThermalMark``, at its own power
+    and feed (an engraving deepened or cleaned at less power)."""
+
+    power_percent: float = field(kw_only=True)
+    feed_mm_min: float = field(kw_only=True)
+
+    def to_dict(self):
+        return dict(power_percent=self.power_percent, feed_mm_min=self.feed_mm_min)
+
+
 @dataclass(frozen=True)
 class ThermalMark:
     """Plasma or laser marking: lines traced on the sheet surface with the
@@ -3201,6 +3351,11 @@ class ThermalMark:
     not have been cut; and a marking move removes no stock and is refused
     over sheet that is cut through.
 
+    ``more_passes=(MarkPass(power_percent=, feed_mm_min=), ...)`` marks each
+    path again, once per pass in the order given, before the next path. A
+    laser head's declared limits hold for every pass, and must be declared
+    for these.
+
     ``height_mode="fixed"`` (default) keeps one Z (the controller owns the
     height); ``"program"`` travels between paths at ``travel_height_mm``."""
 
@@ -3222,9 +3377,11 @@ class ThermalMark:
     length_register: int = field(kw_only=True)
 
     scribe_offset_mm: tuple[float, float] | None = field(default=None, kw_only=True)
+    more_passes: tuple = field(default=(), kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "paths", tuple(self.paths))
+        object.__setattr__(self, "more_passes", tuple(self.more_passes))
         if self.scribe_offset_mm is not None:
             object.__setattr__(self, "scribe_offset_mm", tuple(self.scribe_offset_mm))
 
@@ -3240,6 +3397,10 @@ class ThermalMark:
             result.pop("travel_height_mm")
         if self.scribe_offset_mm is None:
             result.pop("scribe_offset_mm", None)
+        result.pop("more_passes")
+        if self.more_passes:
+            result["more_passes"] = [one.to_dict() for one in self.more_passes]
+        _head_limits(self.tool, result)
         return result
 
 

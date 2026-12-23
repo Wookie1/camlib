@@ -16,6 +16,10 @@ use camlib::{
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::atomic::AtomicBool};
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 const STANDALONE: &str = include_str!("../fixtures/posts/rust/standalone-rest.json");
 const CARVERA_DRILL: &str = include_str!("../fixtures/posts/rust/carvera-drill.json");
 const CARVERA_DRILL_NC: &str = include_str!("../fixtures/posts/rust/carvera-drill.nc");
@@ -127,6 +131,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
         events.push(Event::Motion {
@@ -140,6 +145,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
         events.push(Event::Motion {
@@ -153,6 +159,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: Some(150.),
                 kind: MoveKind::Plunge,
+                axis: Default::default(),
             },
         });
         events.push(Event::Dwell { seconds });
@@ -167,6 +174,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
     } else {
@@ -181,6 +189,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
         events.push(Event::Motion {
@@ -194,6 +203,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: Some(150.),
                 kind: MoveKind::Plunge,
+                axis: Default::default(),
             },
         });
         events.push(Event::Dwell { seconds });
@@ -208,6 +218,7 @@ fn simple_dwell_program(op_name: &str, seconds: f64, canned: bool) -> (Program, 
                 },
                 feed_mm_min: None,
                 kind: MoveKind::Rapid,
+                axis: Default::default(),
             },
         });
     }
@@ -578,6 +589,7 @@ fn timing_settings_beyond_old_caps_accepted_and_invalid_values_name_field() {
                     },
                     feed_mm_min: Some(1200.),
                     kind: MoveKind::Cut,
+                    axis: Default::default(),
                 },
             },
         ],
@@ -597,8 +609,9 @@ fn timing_settings_beyond_old_caps_accepted_and_invalid_values_name_field() {
         work_to_machine: WorkFrame::identity(),
         feed_quantum_mm_min: 2e3,
         adjust_feeds: true,
+        rotary: None,
     };
-    let report = schedule(&p, high.clone(), &|| false).unwrap();
+    let report = schedule(&p, high.clone(), &NEVER).unwrap();
     assert!(report.motion_seconds > 25.);
 
     // Zero, negative, NaN, and infinite values are refused naming field and value.

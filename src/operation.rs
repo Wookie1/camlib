@@ -14,7 +14,7 @@ use crate::{
     pocket::{Operation, PocketPlan, PocketReport},
     roughing::{RoughingPlan, RoughingReport},
     slot::{SlotPlan, SlotReport},
-    stock::{CancelSignal, Stock, StockSpec},
+    stock::{CancelSignal, Signal, Stock, StockSpec},
     tool::ToolAssembly,
     trace::{TracePlan, TraceReport},
     undercut::{UndercutPlan, UndercutReport},
@@ -39,6 +39,7 @@ pub enum OperationReport<'a> {
     Waterline(&'a WaterlineReport),
     Trace(&'a TraceReport),
     Undercut(&'a UndercutReport),
+    Multiaxis(&'a crate::multiaxis::finish::MultiaxisReport),
     ThreadMill(&'a ThreadMillReport),
     Tapping(&'a TappingReport),
     Reaming(&'a ReamingReport),
@@ -46,8 +47,13 @@ pub enum OperationReport<'a> {
     VCarve(&'a crate::vcarve::VCarveReport),
     ThermalCut(&'a crate::thermal::ThermalCutReport),
     ThermalMark(&'a crate::thermal_mark::ThermalMarkReport),
+    BevelCut(&'a crate::thermal::bevel::BevelCutReport),
     Probe(&'a crate::probe::ProbeReport),
     SuppliedToolpath(&'a crate::supplied::SuppliedToolpathReport),
+    Swarf(&'a crate::multiaxis::swarf::SwarfReport),
+    Wrap(&'a crate::wrap::WrapReport),
+    RotaryRough(&'a crate::rotary::RotaryRoughReport),
+    RotaryFinish(&'a crate::rotary::RotaryFinishReport),
 }
 pub enum OperationPlan {
     Roughing(Box<RoughingPlan>),
@@ -65,6 +71,8 @@ pub enum OperationPlan {
     Waterline(Box<WaterlinePlan>),
     Trace(Box<TracePlan>),
     Undercut(Box<UndercutPlan>),
+    /// Finishing and contouring with the tool's axis turning (#6).
+    Multiaxis(Box<crate::multiaxis::finish::MultiaxisPlan>),
     ThreadMill(Box<ThreadMillPlan>),
     Tapping(Box<TappingPlan>),
     Reaming(Box<ReamingPlan>),
@@ -72,9 +80,15 @@ pub enum OperationPlan {
     VCarve(Box<crate::vcarve::VCarvePlan>),
     ThermalCut(Box<crate::thermal::ThermalCutPlan>),
     ThermalMark(Box<crate::thermal_mark::ThermalMarkPlan>),
+    BevelCut(Box<crate::thermal::bevel::BevelCutPlan>),
     Probe(Box<crate::probe::ProbePlan>),
     /// The caller's own moves, run unchanged (#157).
     SuppliedToolpath(Box<crate::supplied::SuppliedToolpathPlan>),
+    Swarf(Box<crate::multiaxis::swarf::SwarfPlan>),
+    /// Work round a rotary axis (#4).
+    Wrap(Box<crate::wrap::WrapPlan>),
+    RotaryRough(Box<crate::rotary::RotaryRoughPlan>),
+    RotaryFinish(Box<crate::rotary::RotaryFinishPlan>),
 }
 /// Holes take no part of their footprint into an avoid area or out of the
 /// containment: such a hole is refused, never skipped.
@@ -214,6 +228,7 @@ impl OperationPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        let cancel = &Signal(cancel);
         let op = hole_limits(op, tool)?;
         probe_only_probes(&op, tool)?;
         match op {
@@ -255,6 +270,20 @@ impl OperationPlan {
             // shank meets, move by move (#496).
             Operation::Chamfer(p) => Ok(Self::Chamfer(Box::new(ChamferPlan::prepare_with_stock(
                 p, tool, stock, initial, first_id, cancel,
+            )?))),
+            // Rest finishing reads the stock left by the operations before.
+            Operation::MultiaxisFinish(p) => Ok(Self::Multiaxis(Box::new(
+                crate::multiaxis::finish::MultiaxisPlan::prepare_with_stock(
+                    p, tool, stock, initial, first_id, cancel,
+                )?,
+            ))),
+            Operation::MultiaxisContour(p) => Ok(Self::Multiaxis(Box::new(p.plan(
+                tool,
+                stock.spec(),
+                Some(stock),
+                initial,
+                first_id,
+                cancel,
             )?))),
             other => Self::prepare(other, tool, stock.spec(), initial, first_id, cancel),
         }
@@ -307,6 +336,8 @@ impl OperationPlan {
     /// makes a rapid. Operations that declare their retract feed (hole
     /// cycles, supplied moves) and plans that never lift out of a cut in a
     /// height field (thermal, probing, lathe, undercut) keep their retracts.
+    /// A tool that leans or turns leaves along itself, which the stock's rays
+    /// decide as the run makes the move (`StreamProducer::leave_along_tool`).
     pub(crate) fn split_lifts(&mut self, lifts: crate::lift::Lifts) {
         match self {
             Self::Roughing(p) => p.split_lifts(lifts),
@@ -330,8 +361,29 @@ impl OperationPlan {
             | Self::Undercut(_)
             | Self::ThermalCut(_)
             | Self::ThermalMark(_)
+            | Self::BevelCut(_)
             | Self::Probe(_)
-            | Self::SuppliedToolpath(_) => {}
+            | Self::SuppliedToolpath(_)
+            // Their retracts run along a turned tool, which is no straight-up
+            // lift out of the setup's height field.
+            | Self::Multiaxis(_)
+            | Self::Swarf(_)
+            | Self::Wrap(_)
+            | Self::RotaryRough(_)
+            | Self::RotaryFinish(_) => {}
+        }
+    }
+    /// The run made two moves of the retract it was handed last
+    /// (`StreamProducer::leave_along_tool`): the moves to come have ids one
+    /// higher, and the report counts one more.
+    pub(crate) fn retract_split(&mut self) -> Result<(), String> {
+        match self {
+            Self::Multiaxis(p) => p.retract_split(),
+            Self::Swarf(p) => p.retract_split(),
+            Self::Wrap(p) => p.retract_split(),
+            Self::RotaryRough(p) => p.retract_split(),
+            Self::RotaryFinish(p) => p.retract_split(),
+            _ => Err("this operation splits its own retracts".into()),
         }
     }
     pub fn prepare(
@@ -342,6 +394,7 @@ impl OperationPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        let cancel = &Signal(cancel);
         let op = hole_limits(op, tool)?;
         probe_only_probes(&op, tool)?;
         match op {
@@ -352,6 +405,20 @@ impl OperationPlan {
                 crate::supplied::SuppliedToolpathPlan::prepare(
                     p, tool, stock, initial, first_id, cancel,
                 )?,
+            ))),
+            Operation::Swarf(p) => Ok(Self::Swarf(Box::new(
+                crate::multiaxis::swarf::SwarfPlan::prepare(
+                    p, tool, stock, initial, first_id, cancel,
+                )?,
+            ))),
+            Operation::Wrap(p) => Ok(Self::Wrap(Box::new(crate::wrap::WrapPlan::prepare(
+                p, tool, initial, first_id,
+            )?))),
+            Operation::RotaryRough(p) => Ok(Self::RotaryRough(Box::new(
+                crate::rotary::RotaryRoughPlan::prepare(p, tool, initial, first_id, cancel)?,
+            ))),
+            Operation::RotaryFinish(p) => Ok(Self::RotaryFinish(Box::new(
+                crate::rotary::RotaryFinishPlan::prepare(p, tool, initial, first_id, cancel)?,
             ))),
             Operation::Roughing(p) => Ok(Self::Roughing(Box::new(RoughingPlan::prepare(
                 p, tool, stock, initial, first_id, cancel,
@@ -382,6 +449,14 @@ impl OperationPlan {
             Operation::Undercut(p) => Ok(Self::Undercut(Box::new(UndercutPlan::prepare(
                 p, tool, stock, initial, first_id, cancel,
             )?))),
+            Operation::MultiaxisFinish(p) => Ok(Self::Multiaxis(Box::new(
+                crate::multiaxis::finish::MultiaxisPlan::prepare(
+                    p, tool, stock, initial, first_id, cancel,
+                )?,
+            ))),
+            Operation::MultiaxisContour(p) => Ok(Self::Multiaxis(Box::new(
+                p.plan(tool, stock, None, initial, first_id, cancel)?,
+            ))),
             Operation::Trace(p) => Ok(Self::Trace(Box::new(TracePlan::prepare(
                 p, tool, stock, initial, first_id, cancel,
             )?))),
@@ -399,6 +474,11 @@ impl OperationPlan {
             )?))),
             Operation::ThermalCut(p) => Ok(Self::ThermalCut(Box::new(
                 crate::thermal::ThermalCutPlan::prepare(p, tool, stock, initial, first_id, cancel)?,
+            ))),
+            Operation::BevelCut(p) => Ok(Self::BevelCut(Box::new(
+                crate::thermal::bevel::BevelCutPlan::prepare(
+                    *p, tool, stock, initial, first_id, cancel,
+                )?,
             ))),
             Operation::ThermalMark(p) => Err(format!(
                 "thermal mark {}: marking is planned against the stock (its parts must not be cut yet); use OperationPlan::prepare_with_stock",
@@ -439,6 +519,7 @@ impl OperationPlan {
             Self::Waterline(p) => OperationReport::Waterline(p.report()),
             Self::Trace(p) => OperationReport::Trace(p.report()),
             Self::Undercut(p) => OperationReport::Undercut(p.report()),
+            Self::Multiaxis(p) => OperationReport::Multiaxis(p.report()),
             Self::ThreadMill(p) => OperationReport::ThreadMill(p.report()),
             Self::Tapping(p) => OperationReport::Tapping(p.report()),
             Self::Reaming(p) => OperationReport::Reaming(p.report()),
@@ -446,8 +527,13 @@ impl OperationPlan {
             Self::VCarve(p) => OperationReport::VCarve(p.report()),
             Self::ThermalCut(p) => OperationReport::ThermalCut(p.report()),
             Self::ThermalMark(p) => OperationReport::ThermalMark(p.report()),
+            Self::BevelCut(p) => OperationReport::BevelCut(p.report()),
             Self::Probe(p) => OperationReport::Probe(p.report()),
             Self::SuppliedToolpath(p) => OperationReport::SuppliedToolpath(p.report()),
+            Self::Swarf(p) => OperationReport::Swarf(p.report()),
+            Self::Wrap(p) => OperationReport::Wrap(p.report()),
+            Self::RotaryRough(p) => OperationReport::RotaryRough(p.report()),
+            Self::RotaryFinish(p) => OperationReport::RotaryFinish(p.report()),
         }
     }
     /// Planning progress (#198): where the planner stands in its own
@@ -462,6 +548,9 @@ impl OperationPlan {
             Self::Chamfer(p) => Some(p.progress()),
             Self::Parallel(p) => Some(p.progress()),
             Self::Waterline(p) => Some(p.progress()),
+            Self::Wrap(p) => p.progress(),
+            Self::RotaryRough(p) => Some(p.progress()),
+            Self::RotaryFinish(p) => Some(p.progress()),
             _ => None,
         }
     }
@@ -481,6 +570,7 @@ impl OperationPlan {
             Self::Waterline(p) => p.prefix_events(),
             Self::Trace(p) => p.prefix_events(),
             Self::Undercut(p) => p.prefix_events(),
+            Self::Multiaxis(p) => p.prefix_events(),
             Self::ThreadMill(p) => p.prefix_events(),
             Self::Tapping(p) => p.prefix_events(),
             Self::Reaming(p) => p.prefix_events(),
@@ -488,8 +578,13 @@ impl OperationPlan {
             Self::VCarve(p) => p.prefix_events(),
             Self::ThermalCut(p) => p.prefix_events(),
             Self::ThermalMark(p) => p.prefix_events(),
+            Self::BevelCut(p) => p.prefix_events(),
             Self::Probe(p) => p.prefix_events(),
             Self::SuppliedToolpath(p) => p.prefix_events(),
+            Self::Swarf(p) => p.prefix_events(),
+            Self::Wrap(p) => p.prefix_events(),
+            Self::RotaryRough(p) => p.prefix_events(),
+            Self::RotaryFinish(p) => p.prefix_events(),
         }
     }
     pub fn suffix_events(&self) -> Vec<Event> {
@@ -508,6 +603,7 @@ impl OperationPlan {
             Self::Waterline(p) => p.suffix_events(),
             Self::Trace(p) => p.suffix_events(),
             Self::Undercut(p) => p.suffix_events(),
+            Self::Multiaxis(p) => p.suffix_events(),
             Self::ThreadMill(p) => p.suffix_events(),
             Self::Tapping(p) => p.suffix_events(),
             Self::Reaming(p) => p.suffix_events(),
@@ -515,8 +611,13 @@ impl OperationPlan {
             Self::VCarve(p) => p.suffix_events(),
             Self::ThermalCut(p) => p.suffix_events(),
             Self::ThermalMark(p) => p.suffix_events(),
+            Self::BevelCut(p) => p.suffix_events(),
             Self::Probe(p) => p.suffix_events(),
             Self::SuppliedToolpath(p) => p.suffix_events(),
+            Self::Swarf(p) => p.suffix_events(),
+            Self::Wrap(p) => p.suffix_events(),
+            Self::RotaryRough(p) => p.suffix_events(),
+            Self::RotaryFinish(p) => p.suffix_events(),
         }
     }
     pub fn next_motion_with_stock(
@@ -524,6 +625,7 @@ impl OperationPlan {
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
+        let cancel = &Signal(cancel);
         match self {
             Self::Roughing(p) => p.next_motion_with_stock(stock, cancel),
             Self::AdaptiveFront(p) => p.next_motion_with_stock(stock, cancel),
@@ -539,6 +641,7 @@ impl OperationPlan {
             Self::Waterline(p) => p.next_motion_with_stock(stock, cancel),
             Self::Trace(p) => p.next_motion_with_stock(stock, cancel),
             Self::Undercut(p) => p.next_motion_with_stock(stock, cancel),
+            Self::Multiaxis(p) => p.next_motion_with_stock(stock, cancel),
             Self::ThreadMill(p) => p.next_motion_with_stock(stock, cancel),
             Self::Tapping(p) => p.next_motion_with_stock(stock, cancel),
             Self::Reaming(p) => p.next_motion_with_stock(stock, cancel),
@@ -546,8 +649,32 @@ impl OperationPlan {
             Self::VCarve(p) => p.next_motion_with_stock(stock, cancel),
             Self::ThermalCut(p) => p.next_motion_with_stock(stock, cancel),
             Self::ThermalMark(p) => p.next_motion_with_stock(stock, cancel),
+            Self::BevelCut(p) => p.next_motion_with_stock(stock, cancel),
             Self::Probe(p) => p.next_motion_with_stock(stock, cancel),
             Self::SuppliedToolpath(p) => p.next_motion_with_stock(stock, cancel),
+            Self::Swarf(p) => p.next_motion_with_stock(stock, cancel),
+            Self::Wrap(p) => p.next_motion_with_stock(stock, cancel),
+            Self::RotaryRough(p) => p.next_motion_with_stock(stock, cancel),
+            Self::RotaryFinish(p) => p.next_motion_with_stock(stock, cancel),
+        }
+    }
+    /// Work round a rotary axis meets stock no height field shows. A run with
+    /// tri-dexel stock hands it over before the first motion; `frame` places
+    /// the operation's coordinates in the stock's. Without it such work is
+    /// planned for a full bar of the radius it states. Every other operation
+    /// reads the height field it is given and ignores this.
+    pub fn read_solid(
+        &mut self,
+        stock: &crate::dexel::DexelStock,
+        frame: &crate::motion::WorkFrame,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        let cancel = &Signal(cancel);
+        match self {
+            Self::Wrap(p) => p.read_solid(stock, frame, cancel),
+            Self::RotaryRough(p) => p.read_solid(stock, frame, cancel),
+            Self::RotaryFinish(p) => p.read_solid(stock, frame, cancel),
+            _ => Ok(()),
         }
     }
     /// Events due after the motion just handed out (e.g. a dwell at the
@@ -559,11 +686,13 @@ impl OperationPlan {
             Self::Contour(p) => p.take_events(),
             Self::ThermalCut(p) => p.take_events(),
             Self::ThermalMark(p) => p.take_events(),
+            Self::BevelCut(p) => p.take_events(),
             Self::Probe(p) => p.take_events(),
             _ => vec![],
         }
     }
     pub fn finish_report(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
+        let cancel = &Signal(cancel);
         match self {
             Self::Roughing(p) => p.finish_report(cancel),
             Self::AdaptiveFront(p) => p.finish_report(cancel),
@@ -582,6 +711,7 @@ impl OperationPlan {
             Self::Waterline(p) => p.finish_report(cancel),
             Self::Trace(p) => p.finish_report(cancel),
             Self::Undercut(p) => p.finish_report(cancel),
+            Self::Multiaxis(p) => p.finish_report(cancel),
             Self::ThreadMill(p) => p.finish_report(cancel),
             Self::Tapping(p) => p.finish_report(cancel),
             Self::Reaming(p) => p.finish_report(cancel),
@@ -589,8 +719,13 @@ impl OperationPlan {
             Self::VCarve(p) => p.finish_report(cancel),
             Self::ThermalCut(p) => p.finish_report(cancel),
             Self::ThermalMark(p) => p.finish_report(cancel),
+            Self::BevelCut(p) => p.finish_report(cancel),
             Self::Probe(p) => p.finish_report(cancel),
             Self::SuppliedToolpath(p) => p.finish_report(cancel),
+            Self::Swarf(p) => p.finish_report(cancel),
+            Self::Wrap(p) => p.finish_report(cancel),
+            Self::RotaryRough(p) => p.finish_report(cancel),
+            Self::RotaryFinish(p) => p.finish_report(cancel),
         }
     }
 }

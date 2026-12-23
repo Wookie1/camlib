@@ -402,7 +402,7 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::Value::Null,
         }
-        .prepare(0., 1e-6, &|| false)
+        .prepare(0., 1e-6, &crate::stock::NEVER)
         .unwrap()
     }
 
@@ -412,14 +412,26 @@ mod tests {
         let mut work = 0;
         assert!(
             surface
-                .material_bounds([-0.1, -0.1, 0.1, 0.1], 1e-6, &mut work, 500, &|| false)
+                .material_bounds(
+                    [-0.1, -0.1, 0.1, 0.1],
+                    1e-6,
+                    &mut work,
+                    500,
+                    &crate::stock::NEVER
+                )
                 .unwrap()
                 .is_none()
         );
         assert!(work <= 500);
         assert_eq!(
             surface
-                .material_bounds([-0.1, -0.1, 0.1, 0.1], 1e-6, &mut 0, 100000, &|| false)
+                .material_bounds(
+                    [-0.1, -0.1, 0.1, 0.1],
+                    1e-6,
+                    &mut 0,
+                    100000,
+                    &crate::stock::NEVER
+                )
                 .unwrap(),
             Some([1., 1.])
         );
@@ -463,7 +475,13 @@ mod tests {
                 - 1,
         ] {
             let error = crate::resources::with_memory_budget(budget as u64, || {
-                surface.material_bounds([-0.1, -2.1, 0.1, -1.9], 1e-6, &mut 0, 100000, &|| false)
+                surface.material_bounds(
+                    [-0.1, -2.1, 0.1, -1.9],
+                    1e-6,
+                    &mut 0,
+                    100000,
+                    &crate::stock::NEVER,
+                )
             })
             .unwrap_err();
             assert!(error.contains("surface material query needs"), "{error}");
@@ -476,7 +494,7 @@ mod tests {
                     &mut 0,
                     100000,
                     4096,
-                    &|| false,
+                    &crate::stock::NEVER,
                 )
             })
             .unwrap_err();
@@ -488,7 +506,13 @@ mod tests {
         let mut work = 0;
         assert_eq!(
             surface
-                .material_bounds([-0.1, -0.1, 0.1, 0.1], 1e-6, &mut work, 16, &|| false)
+                .material_bounds(
+                    [-0.1, -0.1, 0.1, 0.1],
+                    1e-6,
+                    &mut work,
+                    16,
+                    &crate::stock::NEVER
+                )
                 .unwrap(),
             Some([1., 1.])
         );
@@ -504,13 +528,19 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::Value::Null,
         }
-        .prepare(0., 1e-6, &|| false)
+        .prepare(0., 1e-6, &crate::stock::NEVER)
         .unwrap();
         let mut work = 0;
         // The query is within every facet AABB but strictly beyond x+y=0.
         assert_eq!(
             surface
-                .material_bounds([0.5, 0.5, 0.6, 0.6], 1e-6, &mut work, 200, &|| false)
+                .material_bounds(
+                    [0.5, 0.5, 0.6, 0.6],
+                    1e-6,
+                    &mut work,
+                    200,
+                    &crate::stock::NEVER
+                )
                 .unwrap(),
             Some([0., 0.])
         );
@@ -523,7 +553,13 @@ mod tests {
         // Outside the facet except for its closed top edge at y=-2.
         assert_eq!(
             surface
-                .material_bounds([-0.1, -2.1, 0.1, -2.], 0., &mut 0, 1000, &|| false)
+                .material_bounds(
+                    [-0.1, -2.1, 0.1, -2.],
+                    0.,
+                    &mut 0,
+                    1000,
+                    &crate::stock::NEVER
+                )
                 .unwrap(),
             Some([0., 1.])
         );

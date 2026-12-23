@@ -172,7 +172,7 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::Value::Null,
         }
-        .prepare(shift[2] - 20., 1e-5, &|| false)
+        .prepare(shift[2] - 20., 1e-5, &crate::stock::NEVER)
         .unwrap()
     }
     #[test]
@@ -194,12 +194,24 @@ mod tests {
                     let radius = 0.5 + (j % 5) as f64 * 0.35;
                     let xy = [x + shift[0], y + shift[1]];
                     let interval = cache
-                        .bounds(xy, radius, 0.005, &mut work, 2_000_000, &|| false)
+                        .bounds(
+                            xy,
+                            radius,
+                            0.005,
+                            &mut work,
+                            2_000_000,
+                            &crate::stock::NEVER,
+                        )
                         .unwrap()
                         .unwrap();
                     let [lower, upper] = interval;
                     let exact = surface
-                        .contact(xy, radius, &mut SurfaceWork::default(), &|| false)
+                        .contact(
+                            xy,
+                            radius,
+                            &mut SurfaceWork::default(),
+                            &crate::stock::NEVER,
+                        )
                         .unwrap()
                         .center_z;
                     assert!(lower <= exact + 1e-8);
@@ -227,7 +239,7 @@ mod tests {
             let mut work = 0;
             assert!(
                 cache
-                    .bounds([0., 0.], 1., 0.005, &mut work, limit, &|| false)
+                    .bounds([0., 0.], 1., 0.005, &mut work, limit, &crate::stock::NEVER)
                     .unwrap()
                     .is_none()
             );
@@ -245,11 +257,11 @@ mod tests {
         );
         assert_eq!(polls.get(), 7);
         let result = cache
-            .bounds([0., 0.], 1., 0.005, &mut 0, 10000, &|| false)
+            .bounds([0., 0.], 1., 0.005, &mut 0, 10000, &crate::stock::NEVER)
             .unwrap()
             .unwrap();
         let fresh = ContactEnclosure::new(&surface, surface.floor)
-            .bounds([0., 0.], 1., 0.005, &mut 0, 10000, &|| false)
+            .bounds([0., 0.], 1., 0.005, &mut 0, 10000, &crate::stock::NEVER)
             .unwrap()
             .unwrap();
         assert_eq!(result, fresh);
@@ -266,18 +278,32 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::Value::Null,
         }
-        .prepare(-20., 1e-5, &|| false)
+        .prepare(-20., 1e-5, &crate::stock::NEVER)
         .unwrap();
         let mut query = ContactEnclosure::new(&surface, surface.floor);
         for radius in [0.5, 1., 2.] {
             query
-                .bounds([-5., 0.], radius, 0.005, &mut 0, 10000, &|| false)
+                .bounds(
+                    [-5., 0.],
+                    radius,
+                    0.005,
+                    &mut 0,
+                    10000,
+                    &crate::stock::NEVER,
+                )
                 .unwrap()
                 .unwrap();
             for fraction in [0., 0.5, 0.999999, 1.000001, -0.5] {
                 let dx = radius * fraction;
                 let [lo, hi] = query
-                    .bounds([3. + dx, 0.], radius, 0.005, &mut 0, 10000, &|| false)
+                    .bounds(
+                        [3. + dx, 0.],
+                        radius,
+                        0.005,
+                        &mut 0,
+                        10000,
+                        &crate::stock::NEVER,
+                    )
                     .unwrap()
                     .unwrap();
                 let analytic = if dx.abs() <= radius {
@@ -297,7 +323,7 @@ mod tests {
         let mut query = ContactEnclosure::new(&surface, 30.);
         let mut work = 0;
         let [lo, hi] = query
-            .bounds([3., 0.], 2., 0.005, &mut work, 1, &|| false)
+            .bounds([3., 0.], 2., 0.005, &mut work, 1, &crate::stock::NEVER)
             .unwrap()
             .unwrap();
         assert!(lo <= 30. && hi >= 30. && hi - lo < 1e-6);
@@ -310,7 +336,7 @@ mod tests {
             let before = surface.triangles.len();
             for minimum in [shift[2] + 6., shift[2] + 30.] {
                 let window = surface
-                    .contact_window(minimum, 2., &|| false)
+                    .contact_window(minimum, 2., &crate::stock::NEVER)
                     .unwrap()
                     .unwrap();
                 assert!(window.triangles.len() < before);
@@ -321,12 +347,22 @@ mod tests {
                             shift[1] + (i % 7) as f64 * 0.4,
                         ];
                         let original = surface
-                            .contact(xy, radius, &mut SurfaceWork::default(), &|| false)
+                            .contact(
+                                xy,
+                                radius,
+                                &mut SurfaceWork::default(),
+                                &crate::stock::NEVER,
+                            )
                             .unwrap()
                             .center_z
                             .max(minimum);
                         let filtered = window
-                            .contact(xy, radius, &mut SurfaceWork::default(), &|| false)
+                            .contact(
+                                xy,
+                                radius,
+                                &mut SurfaceWork::default(),
+                                &crate::stock::NEVER,
+                            )
                             .unwrap()
                             .center_z
                             .max(minimum);
@@ -337,7 +373,7 @@ mod tests {
             assert_eq!(surface.triangles.len(), before);
             assert!(
                 surface
-                    .contact_window(shift[2] - 20., 2., &|| false)
+                    .contact_window(shift[2] - 20., 2., &crate::stock::NEVER)
                     .unwrap()
                     .is_none()
             );

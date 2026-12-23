@@ -1,6 +1,7 @@
 //! Owned operation artifacts: typed motion/deltas, freshly bound output frames.
 //! See docs/python.md; no verification findings or old frames cached.
 use crate::{
+    indexed::IndexStep,
     motion::{Event, Motion, Vec3},
     operation::OperationPlan,
     pocket::Operation,
@@ -709,10 +710,16 @@ pub fn run_with_progress(
     mut send: impl FnMut(&[u8]) -> Result<(), String> + Send,
 ) -> Result<(), String> {
     let lathe = producer.manifest().turning.as_ref();
-    let operations = lathe.map_or(producer.manifest().operations.len(), |t| t.operations.len());
-    let lathe = lathe.is_some();
+    let mill_turned = producer.manifest().mill_turn();
+    let operations = match (lathe, mill_turned) {
+        (Some(t), _) => t.operations.len(),
+        (None, Some(job)) => job.operations.len(),
+        (None, None) => producer.manifest().operations.len(),
+    };
+    let (lathe, mill_turned) = (lathe.is_some(), mill_turned.is_some());
     let meter = Meter::new(producer.manifest(), operations, progress, &mut send)?;
     meter.run(|| match cache {
+        _ if mill_turned => mill_turn(producer, cancel, &meter),
         _ if lathe => turning(producer, cancel, &meter),
         Some(cache) => cached(producer, cache, cancel, &meter),
         None => uncached(producer, cancel, &meter),
@@ -746,6 +753,7 @@ fn uncached<C: CancelSignal>(
             producer.change_tool(operation.tool())?;
             active = Some(operation.tool());
         }
+        producer.refresh_setup_view(cancel)?;
         let tool = manifest
             .tools
             .iter()
@@ -769,6 +777,14 @@ fn uncached<C: CancelSignal>(
                 e
             }
         })?;
+        if let Some(solid) = producer.solid_stock() {
+            // The stock is the part's: a setup of a job that shares it is
+            // placed there (`crate::indexed`), any other run's coordinates
+            // are the stock's own.
+            let own = crate::motion::WorkFrame::identity();
+            let frame = manifest.indexed.as_ref().map_or(&own, |setup| &setup.frame);
+            plan.read_solid(solid, frame, cancel)?;
+        }
         meter.report(plan.progress())?;
         send(&encode_operation_control(
             &manifest,
@@ -804,14 +820,20 @@ fn uncached<C: CancelSignal>(
                 producer.stock().unwrap(),
                 operation.declares_retract_feed(),
             );
-            if let Some(g) = &guard {
-                g.check(&motion)?;
+            let moves = producer.leave_along_tool(operation, motion, cancel)?;
+            if moves.len() > 1 {
+                plan.retract_split()?;
             }
-            let (chunk, check) =
-                producer.push_checked_motion(motion, DEFAULT_FRAME_LIMIT, cancel)?;
-            send(&chunk)?;
-            if let Some(check) = check {
-                send(&check)?;
+            for motion in moves {
+                if let Some(g) = &guard {
+                    g.check(&motion)?;
+                }
+                let (chunk, check) =
+                    producer.push_checked_motion(motion, DEFAULT_FRAME_LIMIT, cancel)?;
+                send(&chunk)?;
+                if let Some(check) = check {
+                    send(&check)?;
+                }
             }
             let events = plan.take_events();
             if !events.is_empty() {
@@ -853,12 +875,17 @@ fn uncached<C: CancelSignal>(
         send(&start)?;
         send(&producer.finish_material_verification(cancel)?)?;
     }
+    if let Some(part) = producer.finish_solid_verification(cancel)? {
+        send(&part)?;
+    }
     send(&producer.finish(DEFAULT_FRAME_LIMIT)?)?;
     Ok(())
 }
 /// The run's own moves after operation `index`'s last, before its end: the
-/// stated retract before a tool change in place (#374) and, after the last
-/// operation, the moves to the stated end position (#378). Each is an ordinary
+/// turn that stands the tool up again after an operation that left it tilted,
+/// the stated retract before a tool change in place (#374) and, after the last
+/// operation, the moves to the stated end position (#378) or those that turn
+/// the machine to the job's next setup (#3). Each is an ordinary
 /// motion of that operation and takes the path of every planned move: the
 /// operation's avoid areas, the configured checks, the stock sweep and its
 /// frames. They are never part of the operation's cache entry, since they
@@ -869,11 +896,18 @@ fn after_operation<C: CancelSignal>(
     cancel: &C,
     send: &mut impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let manifest = producer.manifest();
-    let op = manifest
+    let op = producer
+        .manifest()
         .operations
         .get(index)
         .ok_or("operation index missing")?;
+    if let Some(motion) = producer.stand_up(op.id(), op.tool())? {
+        let what = "standing the tool up along the setup's +Z";
+        push_between(producer, index, what, motion, true, cancel, send)?;
+    }
+    let manifest = producer.manifest();
+    let op = &manifest.operations[index];
+    let last = index + 1 == manifest.operations.len();
     let mut moves = vec![];
     if let Some(next) = manifest.operations.get(index + 1)
         && let Some(motion) = producer.tool_change_retract(op.id(), op.tool(), next.tool())?
@@ -887,40 +921,97 @@ fn after_operation<C: CancelSignal>(
             motion,
         ));
     }
-    if index + 1 == manifest.operations.len() {
+    if last {
         for motion in producer.end_position_moves(op.id(), op.tool())? {
             let (start, end) = (motion.curve.start(), motion.curve.end());
             let axis = if start[2] == end[2] { "XY" } else { "Z" };
             moves.push((format!("the end position's {axis} move"), motion));
         }
     }
-    if moves.is_empty() {
+    for (what, motion) in moves {
+        push_between(producer, index, &what, motion, false, cancel, send)?;
+    }
+    if !last {
         return Ok(());
     }
-    let tool = manifest
-        .tools
-        .iter()
-        .find(|t| t.id == op.tool())
-        .ok_or("operation tool missing")?;
-    let guard = crate::limits::LinkGuard::new(op.limits(), tool, manifest.sweep.tolerance_mm)?;
-    for (what, motion) in moves {
-        let named = |e: String| {
-            format!(
-                "{what} (a rapid from {:?} to {:?}): {e}",
-                motion.curve.start(),
-                motion.curve.end()
-            )
-        };
-        if let Some(g) = &guard {
+    let op = &producer.manifest().operations[index];
+    // Planned and proven whole before the first of them is made. What
+    // follows the "index" stage belongs to the way to the next setup.
+    let steps = producer.index_steps(op.id(), op.tool(), cancel)?;
+    if let Some(next) = producer
+        .manifest()
+        .indexed
+        .as_ref()
+        .and_then(|s| s.next.as_ref())
+        && !steps.is_empty()
+    {
+        send(&encode_operation_control(
+            producer.manifest(),
+            &OperationControl::<Value> {
+                operation: op.id(),
+                completed: producer.completed(),
+                stage: "index",
+                events: vec![],
+                report: Some(json!({ "setup": next.setup })),
+            },
+            DEFAULT_FRAME_LIMIT,
+        )?)?;
+    }
+    for step in steps {
+        match step {
+            IndexStep::Move { what, motion } => {
+                push_between(producer, index, &what, *motion, false, cancel, send)?;
+            }
+            IndexStep::Events(events) => {
+                let op = &producer.manifest().operations[index];
+                send_events(producer, op, events, send)?;
+            }
+        }
+    }
+    Ok(())
+}
+/// Check, commit and send one of the run's own moves after operation `index`.
+/// `prove`: refuse it when it is not shown clear of the stock, whatever checks
+/// are configured (a move no person stated).
+fn push_between<C: CancelSignal>(
+    producer: &mut StreamProducer,
+    index: usize,
+    what: &str,
+    motion: Motion,
+    prove: bool,
+    cancel: &C,
+    send: &mut impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let (start, end) = (motion.curve.start(), motion.curve.end());
+    let named = |e: String| format!("{what} (a rapid from {start:?} to {end:?}): {e}");
+    let manifest = producer.manifest();
+    let op = &manifest.operations[index];
+    // An avoid area says where an upright tool may not go; a turning tool is
+    // held to the fixtures' own bodies.
+    if motion.axis.is_fixed() {
+        let tool = manifest
+            .tools
+            .iter()
+            .find(|t| t.id == op.tool())
+            .ok_or("operation tool missing")?;
+        if let Some(g) =
+            crate::limits::LinkGuard::new(op.limits(), tool, manifest.sweep.tolerance_mm)?
+        {
             g.check(&motion).map_err(named)?;
         }
-        let (chunk, check) = producer
-            .push_checked_motion(motion.clone(), DEFAULT_FRAME_LIMIT, cancel)
-            .map_err(named)?;
-        send(&chunk)?;
-        if let Some(check) = check {
-            send(&check)?;
-        }
+    }
+    if prove && !producer.proves_clear(&motion, cancel).map_err(named)? {
+        return Err(named(format!(
+            "it is not shown clear of the stock: end operation {} higher above it",
+            op.id()
+        )));
+    }
+    let (chunk, check) = producer
+        .push_checked_motion(motion, DEFAULT_FRAME_LIMIT, cancel)
+        .map_err(named)?;
+    send(&chunk)?;
+    if let Some(check) = check {
+        send(&check)?;
     }
     Ok(())
 }
@@ -1332,6 +1423,91 @@ fn turning<C: CancelSignal>(
     send(&producer.finish(DEFAULT_FRAME_LIMIT)?)?;
     Ok(())
 }
+
+/// A mill-turn run (`crate::turning::mill`): planned, checked and cut from
+/// one stock move by move, each streamed as it is made.
+pub fn run_mill_turn(
+    producer: &mut StreamProducer,
+    cancel: &impl CancelSignal,
+    mut send: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    mill_turn(producer, cancel, &Meter::plain(&mut send))
+}
+fn mill_turn<C: CancelSignal>(
+    producer: &mut StreamProducer,
+    cancel: &C,
+    meter: &Meter<'_>,
+) -> Result<(), String> {
+    producer.writable()?;
+    if producer.completed() != 0 {
+        return Err("a mill-turn run starts unstarted".into());
+    }
+    let manifest = producer.manifest().clone();
+    let job = manifest
+        .mill_turn()
+        .ok_or("a mill-turn run needs its job")?;
+    let mut frames = MillTurnFrames {
+        producer: &mut *producer,
+        cancel,
+        meter,
+        operation: String::new(),
+        motions: 0,
+    };
+    crate::turning::mill::follow(job, cancel, &mut frames)?;
+    meter.send(&producer.finish(DEFAULT_FRAME_LIMIT)?)
+}
+/// The frames of a mill-turn run as its planner makes the moves.
+struct MillTurnFrames<'a, 'm, C: CancelSignal> {
+    producer: &'a mut StreamProducer,
+    cancel: &'a C,
+    meter: &'a Meter<'m>,
+    operation: String,
+    motions: u64,
+}
+impl<C: CancelSignal> MillTurnFrames<'_, '_, C> {
+    fn control(&self, stage: &str, events: Vec<Event>, report: Value) -> Result<(), String> {
+        let stats = json!({"cache_hit": false, "planned_motions": self.motions, "saved": false});
+        control_turn(
+            self.producer,
+            &self.operation,
+            stage,
+            events,
+            report,
+            &stats,
+            &mut |bytes: &[u8]| self.meter.send(bytes),
+        )
+    }
+}
+impl<C: CancelSignal> crate::turning::mill::Follower for MillTurnFrames<'_, '_, C> {
+    fn begin(&mut self, operation: &str, index: usize) -> Result<(), String> {
+        self.meter.begin(operation, index)?;
+        self.operation = operation.into();
+        self.motions = 0;
+        self.control("begin", vec![], json!({}))
+    }
+    fn event(&mut self, event: Event) -> Result<(), String> {
+        self.control("events", vec![event], Value::Null)
+    }
+    fn motion(
+        &mut self,
+        motion: Motion,
+        changes: Vec<crate::dexel::RayChange>,
+    ) -> Result<(), String> {
+        self.motions += 1;
+        let frame =
+            self.producer
+                .push_ray_changes(motion, changes, DEFAULT_FRAME_LIMIT, self.cancel)?;
+        self.meter.send(&frame)
+    }
+    fn end(&mut self, mut report: Value) -> Result<(), String> {
+        // An operation that estimates what it leaves says so itself.
+        if report.get("geometric_residual_status").is_none() {
+            report["geometric_residual_status"] = json!("unknown");
+        }
+        self.meter.end()?;
+        self.control("end", vec![], report)
+    }
+}
 fn control_turn(
     producer: &StreamProducer,
     operation: &str,
@@ -1384,9 +1560,16 @@ mod clearance_key_tests {
                     start: [8., 13. + shift, 5.],
                     end: [18., 13. + shift, 5.],
                 },
+                axis: Default::default(),
             };
             let delta = stock
-                .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)
+                .preview_sweep(
+                    &prepared,
+                    &motion,
+                    1.,
+                    SweepOptions::default(),
+                    &crate::stock::NEVER,
+                )
                 .unwrap();
             stock.apply_delta(&delta).unwrap();
             stock

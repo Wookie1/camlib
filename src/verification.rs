@@ -2,6 +2,7 @@
 //! calls. Clear intervals require separation bounds, never just sampled endpoints.
 use crate::tool::ToolAssembly;
 use crate::{
+    kinematics::PoseMove,
     motion::{Motion, PreparedCurve, Vec3, WorkFrame},
     planar::{
         Boundary, ConstructionOptions, PlanarRegion, PreparedRegion,
@@ -12,7 +13,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -479,7 +480,7 @@ pub struct PreparedScene {
 /// layout (domain-separated). Cheaper than the canonical JSON identity and
 /// computed the same way wherever a motion is bound to a check record.
 pub(crate) fn motion_identity(m: &crate::motion::Motion) -> String {
-    use crate::motion::{Curve, MoveKind, Plane};
+    use crate::motion::{AxisLaw, Curve, MoveKind, Plane};
     let mut h = Sha256::new();
     h.update(b"camlib-motion-identity-v1\0");
     h.update(m.id.to_le_bytes());
@@ -550,6 +551,30 @@ pub(crate) fn motion_identity(m: &crate::motion::Motion) -> String {
                 Plane::Yz => 2,
             }]);
             h.update(sweep_rad.to_le_bytes());
+        }
+    }
+    // A fixed axis adds nothing: a three-axis move keeps its identity.
+    match m.axis {
+        AxisLaw::Fixed => {}
+        AxisLaw::Turn {
+            start,
+            about,
+            angle_rad,
+        } => {
+            h.update(b"turn");
+            point(&mut h, start);
+            point(&mut h, about);
+            h.update(angle_rad.to_le_bytes());
+        }
+        AxisLaw::TipLine { from_rad, to_rad } | AxisLaw::Joints { from_rad, to_rad } => {
+            h.update(if matches!(m.axis, AxisLaw::Joints { .. }) {
+                b"join"
+            } else {
+                b"tipl"
+            });
+            for v in from_rad.into_iter().chain(to_rad) {
+                h.update(v.to_le_bytes());
+            }
         }
     }
     format!("{:x}", h.finalize())
@@ -893,6 +918,21 @@ pub(crate) enum Radius {
     },
     /// A whole sphere of this radius from the tip (a lollipop cutter).
     Sphere(f64),
+    /// A barrel cutter: a corner round about `corner`, below the height
+    /// `join`, then its flank arc about `flank`, each `(r, h)` with a radius.
+    Barrel {
+        corner: ([f64; 2], f64),
+        flank: ([f64; 2], f64),
+        join: f64,
+    },
+    /// A tapered ball cutter: a ball tip up to the height and radius `join`,
+    /// a cone widening by `slope`, then its full radius.
+    TaperedBall {
+        ball: f64,
+        join: [f64; 2],
+        slope: f64,
+        radius: f64,
+    },
 }
 impl Radius {
     /// The largest radius over heights [lo, hi]: at an end, or at a
@@ -900,6 +940,10 @@ impl Radius {
     pub(crate) fn max_over(self, lo: f64, hi: f64) -> f64 {
         match self {
             Self::Sphere(r) if lo <= r && r <= hi => r,
+            Self::Barrel {
+                flank: ([r, widest], round),
+                ..
+            } if lo <= widest && widest <= hi => r + round,
             _ => self.at(lo).max(self.at(hi)),
         }
     }
@@ -924,6 +968,27 @@ impl Radius {
                 radius,
                 slope,
             } => radius + (z - a) * slope,
+            Self::Barrel {
+                corner,
+                flank,
+                join,
+            } => {
+                let ([r, h], round) = if z < join { corner } else { flank };
+                let v = z - h;
+                r + ((round - v) * (round + v)).max(0.).sqrt()
+            }
+            Self::TaperedBall {
+                ball,
+                join: [height, r],
+                slope,
+                radius,
+            } => {
+                if z < height {
+                    (z * (2. * ball - z)).max(0.).sqrt()
+                } else {
+                    (r + (z - height) * slope).min(radius)
+                }
+            }
         }
     }
 }
@@ -1001,6 +1066,31 @@ pub(crate) fn parts(tool: &PreparedAssembly) -> Result<Vec<Part>, String> {
             tip: tip_diameter_mm / 2.,
             slope: (included_angle_rad / 2.).tan(),
         },
+        CutterShape::Barrel {
+            flank_radius_mm: flank,
+            corner_radius_mm: corner,
+            widest_height_mm: widest,
+        } => {
+            let (center, normal) = crate::tool::profile::barrel_corner(r, flank, corner, widest)
+                .ok_or("barrel cutter profile")?;
+            Radius::Barrel {
+                corner: ([center, corner], corner),
+                flank: ([r - flank, widest], flank),
+                join: corner * (1. + normal[1]),
+            }
+        }
+        CutterShape::TaperedBall {
+            ball_radius_mm: ball,
+            taper_angle_rad: taper,
+        } => {
+            let (sin, cos) = metallic::sincos(taper);
+            Radius::TaperedBall {
+                ball,
+                join: [ball * (1. - sin), ball * cos],
+                slope: metallic::tan(taper),
+                radius: r,
+            }
+        }
     };
     let mut result = vec![Part {
         kind: ToolPart::Cutter,
@@ -1363,6 +1453,255 @@ fn check_body<C: CancelSignal>(
     }))
 }
 
+/// The stretches kept waiting by `check_body_pose`, some 200 kB of them.
+const MAX_OPEN_STRETCHES: usize = 4096;
+
+/// One tool part against one prism while the tool's axis turns
+/// (`docs/multi-axis.md` 5.2): `pose` in the scene's coordinates.
+///
+/// The part over a stretch of the move and of its own length is held by its
+/// middle axis point and how far any of the part can be from there. The tip
+/// stays within `tip_error_mm` of its chord and the axis within
+/// `axis_error_rad` of the middle one, so an axis point moves at most `shift`;
+/// round it the part is a disc square to the axis, which reaches `r` sideways
+/// and `r sin t` up and down, `t` the tilt. A stretch is clear when the prism
+/// is farther than that in height, across, or straight; else it is halved.
+///
+/// The widest stretches are looked at first: a real overlap lasts a while and
+/// shows its witness there, long before the instant of first contact, which no
+/// halving decides, is closed in on. The order changes nothing of what a clear
+/// move takes.
+fn check_body_pose<C: CancelSignal>(
+    body: &Body,
+    part: &Part,
+    motion: &Motion,
+    pose: &PoseMove,
+    error: f64,
+    work: &mut Work<'_, C>,
+) -> Result<Option<Finding>, String> {
+    let b = &body.definition;
+    let guard = body.guard + error;
+    let cutting = part.kind == ToolPart::Cutter && motion.kind != crate::motion::MoveKind::Rapid;
+    let top = if b.role == BodyRole::ProtectedTarget && cutting {
+        b.z_max_mm - work.options.target_floor_tolerance_mm.unwrap_or(0.)
+    } else {
+        b.z_max_mm
+    };
+    let finding = |status, span: [f64; 2], witness, detail: &str| Finding {
+        status,
+        kind: if b.role == BodyRole::Fixture {
+            FindingKind::FixtureContact
+        } else {
+            FindingKind::Gouge
+        },
+        object_id: b.id.clone(),
+        part: Some(part.kind),
+        holder_section: part.holder,
+        fraction_interval: span,
+        witness,
+        detail: detail.into(),
+    };
+    let mut open = VecDeque::from([([0., 1.], [part.min, part.max])]);
+    let mut uncertain: Option<([f64; 2], &str)> = None;
+    // Past this many the last ones are finished first, which bounds the memory.
+    let mut widest_first = true;
+    while let Some((span, heights)) = if widest_first {
+        open.pop_front()
+    } else {
+        open.pop_back()
+    } {
+        work.stats.max_stack_nodes = work.stats.max_stack_nodes.max(open.len() + 1);
+        widest_first &= open.len() < MAX_OPEN_STRETCHES;
+        if !work.charge(body.segments)? {
+            uncertain.get_or_insert((span, "Work budget exhausted; interval remains unchecked"));
+            break;
+        }
+        let piece = pose.piece(span[0], span[1])?;
+        let s = (span[0] + span[1]) / 2.;
+        let middle = pose.pose(s)?;
+        let (h0, h1) = (heights[0], heights[1]);
+        let (h, half) = ((h0 + h1) / 2., (h1 - h0) / 2.);
+        let chord = (0..3)
+            .map(|k| (piece.end.tip[k] - piece.start.tip[k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let shift =
+            chord / 2. + 2. * piece.tip_error_mm + h0.abs().max(h1.abs()) * piece.axis_error_rad;
+        let slack = shift + half + guard;
+        let at: Vec3 = std::array::from_fn(|k| middle.tip[k] + h * middle.axis[k]);
+        let radius = part.radius.max_over(h0, h1);
+        let tilt = middle.axis[0].hypot(middle.axis[1]).min(1.) + piece.axis_error_rad;
+        let inside = body
+            .region
+            .query([at[0], at[1]])?
+            .signed_clearance_mm
+            .ok_or("empty verification body")?;
+        let across = (-inside).max(0.);
+        let above = (at[2] - top).max(b.z_min_mm - at[2]).max(0.);
+        if above > radius * tilt.min(1.) + slack
+            || across > radius + slack
+            || across.hypot(above) > radius + slack
+        {
+            work.stats.pruned_intervals += 1;
+            continue;
+        }
+        // A point certainly in the part and certainly in the prism.
+        if let Some([hole, outer]) = part.certain_band(h, h)
+            && work.charge_tests(33 * body.segments)
+        {
+            let [u, v] = square_to(middle.axis);
+            let mut best = f64::NEG_INFINITY;
+            let centre = (hole == 0.).then_some((0., 0.));
+            let points = (0..32).map(|k| {
+                let ring = if k < 16 { (hole + outer) / 2. } else { outer };
+                let a = f64::from(k) * std::f64::consts::TAU / 16.;
+                (ring * a.cos(), ring * a.sin())
+            });
+            for (x, y) in centre.into_iter().chain(points) {
+                let p: Vec3 = std::array::from_fn(|k| at[k] + x * u[k] + y * v[k]);
+                let deep = body
+                    .region
+                    .query([p[0], p[1]])?
+                    .signed_clearance_mm
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .min(p[2] - b.z_min_mm)
+                    .min(top - p[2]);
+                best = best.max(deep);
+            }
+            let margin = best - guard;
+            if margin > 0. {
+                if b.representation == Representation::OuterEnvelope {
+                    return Ok(Some(finding(
+                        Status::Uncertain,
+                        span,
+                        None,
+                        "Tool overlaps a CAD outer envelope; source-solid contact is not established",
+                    )));
+                }
+                return Ok(Some(finding(
+                    Status::Violation,
+                    span,
+                    Some(Witness {
+                        fraction: s,
+                        tip_mm: middle.tip,
+                        section_height_mm: Some(h),
+                        margin_lower_mm: margin,
+                    }),
+                    "Strict interior prism/profile overlap at localized witness",
+                )));
+            }
+        }
+        if shift + half <= work.options.spatial_resolution_mm {
+            uncertain.get_or_insert((
+                span,
+                "Contact/uncertainty remains within resolution; cannot establish separation",
+            ));
+            if widest_first {
+                // Every wider stretch has been looked at and none overlaps
+                // for certain.
+                break;
+            }
+        } else if shift >= half {
+            open.push_back(([span[0], s], heights));
+            open.push_back(([s, span[1]], heights));
+        } else {
+            open.push_back((span, [h0, h]));
+            open.push_back((span, [h, h1]));
+        }
+    }
+    Ok(uncertain.map(|(span, why)| finding(Status::Uncertain, span, None, why)))
+}
+/// Two unit directions square to a unit vector and to each other.
+fn square_to(axis: Vec3) -> [Vec3; 2] {
+    let least = (0..3)
+        .min_by(|&i, &j| axis[i].abs().total_cmp(&axis[j].abs()))
+        .unwrap_or(0);
+    let cross = |a: Vec3, b: Vec3| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let mut e = [0.; 3];
+    e[least] = 1.;
+    let u = cross(axis, e);
+    let n = u.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let u = u.map(|v| v / n);
+    [u, cross(axis, u)]
+}
+/// Tip travel of a move whose tool axis turns, against a declared tip box: a
+/// stretch is inside when its chord is, by more than the tip may stray from
+/// it. The first pose outside is the witness.
+fn check_pose_travel(
+    scene: &Scene,
+    limits: &TipTravel<'_>,
+    pose: &PoseMove,
+    work: &mut Work<'_, impl CancelSignal>,
+) -> Result<Option<Finding>, String> {
+    let outside = |s: f64| -> Result<Option<crate::travel::Outside>, String> {
+        Ok(crate::travel::point_outside(
+            &scene.work_to_machine,
+            &limits.travel,
+            pose.pose(s)?.tip,
+        ))
+    };
+    let finding = |status, span: [f64; 2], witness, detail| Finding {
+        status,
+        kind: FindingKind::MachineTravel,
+        object_id: "machine".into(),
+        part: None,
+        holder_section: None,
+        fraction_interval: span,
+        witness,
+        detail,
+    };
+    let mut stack = vec![[0., 1.]];
+    while let Some([a, b]) = stack.pop() {
+        for s in [a, b] {
+            if let Some(found) = outside(s)? {
+                return Ok(Some(finding(
+                    Status::Violation,
+                    [s, s],
+                    Some(Witness {
+                        fraction: s,
+                        tip_mm: pose.pose(s)?.tip,
+                        section_height_mm: None,
+                        margin_lower_mm: found.beyond_mm - found.guard_mm,
+                    }),
+                    limits.violation(&found),
+                )));
+            }
+        }
+        // Both ends are inside a box, so the chord is.
+        let stray = pose.piece(a, b)?.tip_error_mm;
+        let near = |p: Vec3| {
+            let q = scene.work_to_machine.to_design(p);
+            (0..3).all(|k| {
+                q[k] - stray >= limits.travel.min[k] && q[k] + stray <= limits.travel.max[k]
+            })
+        };
+        if near(pose.pose(a)?.tip) && near(pose.pose(b)?.tip) {
+            continue;
+        }
+        // On the limit, up to the arithmetic of the pose itself.
+        if stray <= 1e-7 {
+            continue;
+        }
+        if !work.charge(0)? {
+            return Ok(Some(finding(
+                Status::Uncertain,
+                [a, b],
+                None,
+                "Work budget exhausted; the tip's travel remains unchecked".into(),
+            )));
+        }
+        let s = (a + b) / 2.;
+        stack.extend([[s, b], [a, s]]);
+    }
+    Ok(None)
+}
+
 /// Machine travel of one move, decided in closed form (#166, #212) by the
 /// one travel rule (`crate::travel`, #246), which the posted-output check
 /// applies to the decoded moves too: the travel box is closed, a declared end
@@ -1448,6 +1787,143 @@ impl PreparedScene {
             lateral_mm,
             cancel,
         )
+    }
+    /// `verify_motion_digested` for a move whose tool axis turns; `pose` is
+    /// its motion in the scene's coordinates. What the scene states for an
+    /// upright machine's own axes (the gauge line's travel, axis feeds) is not
+    /// decided from the tip and is reported so: the machine's joints are
+    /// checked where they are known (`crate::indexed`, the posted program).
+    pub(crate) fn verify_pose_digested(
+        &self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        pose: &PoseMove,
+        tool_sha256: &str,
+        motion_sha256: &str,
+        cancel: &impl CancelSignal,
+    ) -> Result<Report, String> {
+        if motion.tool != tool.definition().id || !valid_id(&motion.operation) {
+            return Err("verification motion needs matching tool and operation".into());
+        }
+        motion.validate_pose_feed(None)?;
+        if cancel.is_cancelled() {
+            return Err("verification cancelled; no clear result published".into());
+        }
+        let machine = self.definition.machine.as_ref();
+        let fed = motion.feed_mm_min.is_some();
+        let mut work = Work {
+            stats: Stats::default(),
+            options: self.options,
+            cancel,
+        };
+        let mut findings: Vec<Finding> = Vec::new();
+        let machine_finding = |status, kind, detail: &str| Finding {
+            status,
+            kind,
+            object_id: "machine".into(),
+            part: None,
+            holder_section: None,
+            fraction_interval: [0., 1.],
+            witness: None,
+            detail: detail.into(),
+        };
+        if let (Some(limits), Some(feed)) = (machine, motion.feed_mm_min)
+            && feed > limits.max_feed_mm_min
+        {
+            findings.push(machine_finding(
+                Status::Violation,
+                FindingKind::FeedLimit,
+                "Declared fed-motion rate exceeds configured limit (no controller timing model)",
+            ));
+        }
+        // The tip runs a straight line: it has no normal acceleration.
+        let normal = machine.is_some_and(|m| m.max_normal_accel_mm_s2.is_some()) && fed;
+        let axis = machine.is_some_and(|m| m.max_axis_feed_mm_min.is_some()) && fed;
+        if axis {
+            findings.push(machine_finding(
+                Status::Uncertain,
+                FindingKind::AxisFeedLimit,
+                "The tool axis turns: the linear axes' feeds follow from the machine's joints, not from the tip; declare the joint limits with the machine's kinematics",
+            ));
+        }
+        let error = path_error(motion, self.options.tolerance_mm);
+        let parts = parts(tool)?;
+        'bodies: for body in &self.bodies {
+            for part in &parts {
+                let found = check_body_pose(body, part, motion, pose, error, &mut work)?;
+                work.stats.pairs_checked += 1;
+                findings.extend(found);
+                if work.stats.budget_exhausted {
+                    break 'bodies;
+                }
+            }
+        }
+        let travel = machine
+            .filter(|m| m.min_tip_mm.is_some())
+            .map(|m| m.tip_travel(tool.definition()))
+            .transpose()?;
+        let mut travel_examined = false;
+        if let Some(travel) = &travel
+            && !work.stats.budget_exhausted
+        {
+            travel_examined = true;
+            findings.extend(check_pose_travel(
+                &self.definition,
+                travel,
+                pose,
+                &mut work,
+            )?);
+            work.stats.pairs_checked += 1;
+        }
+        // The certain ones first, should there be more than are kept.
+        findings.sort_by_key(|f| f.status != Status::Violation);
+        if findings.len() > self.options.max_findings {
+            findings.truncate(self.options.max_findings);
+            work.stats.findings_truncated = true;
+        }
+        let total = self.bodies.len() * parts.len() + usize::from(machine.is_some());
+        work.stats.unexamined_pairs = total - work.stats.pairs_checked;
+        let status = if findings.iter().any(|f| f.status == Status::Violation) {
+            Status::Violation
+        } else if work.stats.unexamined_pairs > 0
+            || work.stats.budget_exhausted
+            || work.stats.findings_truncated
+            || !findings.is_empty()
+        {
+            Status::Uncertain
+        } else {
+            Status::Clear
+        };
+        Ok(Report {
+            scene_id: self.definition.id.clone(),
+            revision: self.definition.revision.clone(),
+            scene_sha256: self.digest.clone(),
+            tool_sha256: tool_sha256.to_owned(),
+            motion_sha256: motion_sha256.to_owned(),
+            motion_id: motion.id,
+            operation: motion.operation.clone(),
+            tool: motion.tool.clone(),
+            status,
+            coverage: Coverage {
+                configured_prism_bodies: self.bodies.len(),
+                enclosure_only_bodies: self
+                    .bodies
+                    .iter()
+                    .filter(|b| b.definition.representation == Representation::OuterEnvelope)
+                    .count(),
+                machine_tip_travel_examined: travel_examined,
+                declared_fed_rate_checked: machine.is_some() && fed,
+                nominal_normal_accel_checked: normal,
+                nominal_axis_feed_checked: axis,
+                evolving_stock_contact: false,
+                remaining_material: false,
+                controller_execution: false,
+            },
+            findings,
+            stats: work.stats,
+            numerical_policy: "Binary64 enclosures of a turning tool over bisected stretches of the move and of the assembly, with explicit geometry/path guards; engineering bounds, not certified interval arithmetic or global machine safety".into(),
+            target_floor_tolerance_mm: self.options.target_floor_tolerance_mm,
+        })
     }
     /// `verify_motion` with the tool and motion identities already computed
     /// (a stream computes each once instead of once per check).

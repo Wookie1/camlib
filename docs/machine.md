@@ -30,14 +30,15 @@ a mill and a lathe, not dimensions suitable for a real machine.
 | `id`, `revision`, `controller_reference` | Stable model identity and the manual/settings that establish its controller behavior |
 | `process` | `milling` or `turning`; thermal equipment is refused |
 | `axes` | Three `Axis(drive, min_mm, max_mm)`, XYZ machine-axis travel, limits included ([the travel rule](python.md#the-travel-rule)). Drive is `head`, `table` or `fixed`; a fixed axis has equal limits |
-| `work_offset`, `work_to_machine` | Selected G54..G59.3 and the physical work-to-machine frame, matching the bound post definition. Work X/Y may rotate about upright Z; turning uses upright XZ. `Machine.frame` identifies the CAD/setup frame, not a second physical transform |
+| `work_offset`, `work_to_machine` | Selected G54..G59.3 and the physical work-to-machine frame, matching the bound post definition. Work X/Y may rotate about upright Z; turning uses upright XZ. `Machine.frame` identifies the CAD/setup frame, not a second physical transform. With `kinematics` the part is placed by `Kinematics.part_to_machine` instead and any setup frame is accepted ([rotary joints](#rotary-joints)) |
+| `kinematics`, `initial_rotary_deg` | Optional: the machine's rotary joints (`camlib.Kinematics`) and where they stand at the start (None: every one at its zero). Without them the model is written and checked as a three-axis one ([rotary joints](#rotary-joints)) |
 | `work_error_min_mm`, `work_error_max_mm` | A common calibration interval around the declared work frame, enclosing zero. Stock, fixtures and commanded work coordinates share this error; it cancels in relative checks where appropriate |
 | `initial_axes_mm`, `initial_tool` | Actual expected initial machine-axis coordinates and preloaded tool ID, or explicit `None` for an empty spindle/turret station |
 | `tools` | One `ToolCalibration` per program assembly: ID, H/edge register, `body_solids`, and ordered gauge-to-controlled-point XYZ bounds. Milling offsets are axial and contain the assembly gauge length. Lathe offsets are physical turret calibration, never the milling proxy's fake gauge geometry |
 | `bodies` | `MachineBody(id, component, mount, solids, indexed_solids)` rigid convex unions. `Box` or closed outward-wound `ConvexMesh`; concave meshes must be decomposed by the caller. Open, degenerate, inconsistent or nonconvex meshes are refused |
 | `absent_components` | Explicit reason for each machine component not fitted. It cannot also have a body |
 | `allowed_contacts` | Pairs of IDs with a reason, for mechanical joints or clamping. No implicit exclusions, including for co-moving bodies. Contact between `@tool` and `@stock` cannot be excluded; declared clamping contacts such as chuck/stock may be allowed. A `workpiece` body allowed to touch `@stock` (a vise jaw, a clamp) must meet the stock the setup starts from: one with no stock within `options.tolerance_mm` of its bounding box is a `fixture_grip` violation naming it, the stock beside it and what to change (#547). How much of its face must grip is the shop's number: declare it as `min_contact_mm2` on the contact (#561). Then the largest area of any face of the body over which the starting stock may have material within the tolerance (an upper bound on the grip, from the box, whole-cell upper bounds or a mesh stock's columns less their certainly empty stretches) must reach it. A body that certainly grips less is a `fixture_grip` violation naming both areas. Without it, any contact will do |
-| `rapid_mode` | `linear`, or `axis_independent` for monotone independent-axis G0. The latter checks the entire endpoint XYZ box. Any possible collision is uncertain and refuses export. G1 feed traverses remain linear even if their source role is rapid |
+| `rapid_mode` | `linear`, or `axis_independent` for monotone independent-axis G0. The latter checks the entire endpoint XYZ box, and with rotary joints every combination of their angles too. Any possible collision is uncertain and refuses export. G1 feed traverses remain linear even if their source role is rapid |
 | `tool_change_routes` | A `ToolChangeRoute` for every tool, including the first assignment: reference, absolute machine-axis waypoints before/after indexing, complete `index_envelopes`, and all body IDs those envelopes replace (including `@tool`) |
 | `program_end_route_mm` | Absolute machine-axis waypoints for any controller-internal end/retract motion; an empty tuple explicitly declares none |
 | `options` | Required numerical tolerance, spatial resolution, per-stage axis-test budget, finding cap and native `StockContactOptions`. Exhaustion or cancellation means incomplete and uncertain, never clear |
@@ -50,6 +51,52 @@ checked unless expressly allowed. Bodies can include fixtures, vise jaws,
 clamps, protected targets and auxiliary equipment as well as machine castings.
 Do not omit the target part or a fixture because it was not configured in the
 older optional prism checker.
+
+### Rotary joints
+
+`MachineModel(..., kinematics=Kinematics(...))` declares the rotary joints: for
+each the direction and a point of its axis, its side (work or head), travel and
+rate ([the mathematics](multi-axis.md#2-kinematics)). What turns with a joint is
+said by its mount:
+
+| Mount | Turns with |
+| --- | --- |
+| `fixed`, `head`, `table` | Nothing: the frame, and the slides of either side |
+| `RotaryMount("A")` | Joint A and every joint that carries it: a cradle, a platter or chuck, a swivelling head |
+| `workpiece` | The last work side joint, with the stock: vise jaws, clamps, protected targets |
+| the tool assembly | The last head side joint |
+
+Bodies are given in machine coordinates with every joint, linear and rotary, at
+zero; `workpiece` bodies in the **part's** coordinates, which
+`Kinematics.part_to_machine` places on the machine at rotary zero, so one
+declaration serves every setup. The gauge point at zero is
+`Kinematics.gauge_mm`, and `ToolChangeRoute.index_envelopes` are declared
+around it as the bodies are; they turn with what carries the tool. A machine
+with a swivelling head usually mounts its `spindle_head` body with
+`RotaryMount`.
+
+```python
+crash = MachineModel(
+    ...,
+    bodies=(
+        MachineBody("ram", "spindle_head", "head", ram, {}),
+        MachineBody("cradle", "auxiliary", RotaryMount("A"), cradle, {}),
+        MachineBody("platter", "table", RotaryMount("C"), platter, {}),
+        MachineBody("vise", "fixture", "workpiece", jaws, {}),
+    ),
+    kinematics=trunnion,  # the Kinematics the posting Machine has
+    initial_rotary_deg=(0, 0),
+)
+```
+
+The posting machine and the crash model must declare the same joints: a post
+that turned the axes by another declaration would be checked against a machine
+that does not exist. A route (`before_index_mm`, `program_end_route_mm`) moves
+the linear axes only; the rotary joints stay where the program left them. A
+lathe model (`process="turning"`) with a C joint also checks milling setups with
+its live tools, and with its turret a whole mill-turn program
+([the declared machine](mill-turn.md#the-declared-machine)). In its turning setups the work side joint is the spindle, and
+bodies mounted on it are checked at every angle, since it turns.
 
 Mills must declare a spindle/head, column, table and enclosure, or explicitly
 explain each absence; spindle/head geometry is mandatory. Lathes must declare
@@ -178,6 +225,67 @@ contact is decided by the exact stock kernel.
 
 Stock simulation reuses the existing native stock and turning kernels.
 
+### On a machine with rotary joints
+
+A decoded position is taken to the joints the machine has there: the program's
+frame, the part's place, and the rotary joints as they stand (equation 2.4 of
+[the mathematics](multi-axis.md)). Setups may therefore be in any frame of the
+part. Moves checked are those that hold the rotary joints (lines, arcs,
+helices), those that keep the tip on a line while the joints turn, and those in
+which every joint, linear and rotary, moves linearly: index moves and rapids.
+
+Turning bodies are proven apart by Lemma 3 of
+[section 5.8](multi-axis.md#58-holder-head-table-and-fixtures). For a piece of a
+move, two convex solids are separated in the pose at its middle by some gap; no
+point of either moves farther from there than the slides travel plus, for each
+joint that turns one and not the other, half the piece's angle times its
+distance from that joint's axis. A gap larger than that is clear for the whole
+piece, otherwise the piece is halved. Two joints that a control does not bring
+in together (`rapid_mode="axis_independent"`) are halved each on its own, over
+the whole rectangle of angles. Balls round the bodies are tested first, the
+distances from the joints' axes are computed once, and each piece starts from
+the direction that separated its neighbour.
+
+A pose in which two bodies overlap is reported as their first contact along the
+move, with the axes' positions and the rotary angles. It is a `violation` when
+the machine certainly passes that pose and both bodies are declared solids;
+with the tool's or an index envelope's enclosing solids, with stock that is only
+possibly there, or between axes that move on their own, it is `uncertain`. A
+pair that passes closer than `options.spatial_resolution_mm` without
+overlapping is `uncertain`, and so is a check that runs out of
+`options.max_axis_tests`.
+
+The tool against the stock is decided by the stock kernel that knows its
+profile, along whatever direction the tool has, and by the cut that emptied its
+way; the rest of the machine against the stock by its boxes: shared tri-dexel
+stock by the possible material of its rays, holes left open.
+
+Linear travel holds for the whole move, also where the axes swing past both
+ends of it because a joint turns. Rotary travel is closed like the linear one:
+an angle on a limit is inside. A fed move that would turn a joint faster than
+its declared rate is a `machine_rate` violation: in the time its posted blocks
+state (inverse time, or degrees a minute), or, for a record that states none, at
+its feed along the tip's path. A turn with the tip still and no stated time is
+`uncertain`. The calibration interval of
+the work frame and of the gauge offset turn with what carries them. The axes
+themselves (their directions, points and squareness) are taken as declared.
+
+The program states where its setup is in the part (`Program.frame`, the
+`program_frame` of its definition), so a tilted setup posted alone is checked
+where the machine holds it. Blocks before the program has a tool, the retract
+and the first turn, are checked as machine positions, from `initial_axes_mm`
+and `initial_rotary_deg`: declare where the spindle and the joints stand as the
+program starts, and `initial_tool=None` when the first block that changes the
+tool is not the first that moves.
+
+`Job.post_program` runs a whole job's program through one check, from its first
+block to its last: the machine stands in each setup where the one before left
+it, index moves included, on the stock the setups share.
+
+`Model::check_joint_move` (Rust) answers the same question for one move of the
+joints before there is a program: index moves are refused by it, naming the two
+bodies and the angles.
+
 ## Limits and external premises
 
 - The actual machine, work offset, H/D tables, tool lengths, fixture positions,
@@ -186,11 +294,15 @@ Stock simulation reuses the existing native stock and turning kernels.
 - This is the nominal, exact-stop geometric path. Servo following error,
   controller blending, flex, breakage, unmodelled attachments and non-monotone
   overshoot are not inferred; real-machine post qualification remains #20.
-- Explicit G28/G30/G53/homing blocks are unsupported and refused by the
-  independent decoder; they cannot bypass the check. Internal M6/end motion
+- Explicit G28/G30/homing blocks are unsupported and refused by the
+  independent decoder; they cannot bypass the check, and nor can G53, which
+  only the decoders for rotary machines read, as the machine position it names.
+  Internal M6/end motion
   must be fully represented by the declared absolute routes and envelopes.
-- Rotary/tilting machine kinematics are #2/#5. Indexing is covered only by the
-  complete declared swept envelope above.
+- A tool changer or turret is not part of the rotary chain: its indexing is
+  covered only by the complete declared swept envelope above.
+- The calibration of the rotary axes (where a centre of rotation really is) has
+  no declared interval; measure it, and leave fixtures the room it needs.
 - Height-field stock cannot represent material under an overhang (#1). Model
   such material as protected convex solids or use a different stock engine;
   a height-field result is no proof beneath an omitted overhang.

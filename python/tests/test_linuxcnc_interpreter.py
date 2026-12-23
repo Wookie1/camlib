@@ -519,5 +519,149 @@ class LinuxCNCInterpreterTest(unittest.TestCase):
                 )
 
 
+class RotaryProgramsTest(unittest.TestCase):
+    """Programs with rotary words (#2, #3, #5): where the interpreter puts every axis, given the tool's length in its
+    table and the part's place in G54, against what camlib's decoder read."""
+
+    def setUp(self):
+        linuxcnc.require()
+
+    def test_a_square_bar_on_four_faces(self):
+        from dataclasses import replace
+
+        from camlib.post import post_setups
+        import test_rotary_program as rotary
+
+        pairs = rotary.FourFaces().job().programs()
+        pairs[0] = (pairs[0][0], replace(pairs[0][1], start_rotary_deg=(0,)))
+        done = post_setups(pairs, rotary.on_linuxcnc())
+        moves = linuxcnc.interpret_rotary(done.text, tool_length_mm=70, offset_mm=(0, 0, 0), start=(-5, 0, 100))
+        linuxcnc.compare_rotary(self, done, moves, "A")
+        # Three moves a face, and five from each to the next: the brake is
+        # off for the turns alone.
+        self.assertEqual(len(moves), 27)
+        angles = [0.0, *(m["end"][3] for m in moves)]
+        turns = [k for k, (a, b) in enumerate(zip(angles, angles[1:])) if a != b]
+        self.assertEqual([angles[k + 1] for k in turns], [90, 180, 270])
+        for k, move in enumerate(moves):
+            self.assertEqual(move["outputs"], frozenset() if k in turns else frozenset({0}))
+
+    def test_a_trunnion_at_compound_angles_with_and_without_a_wrapped_axis(self):
+        from dataclasses import replace
+
+        from camlib.motion import WorkFrame
+        from camlib.post import RotarySetup, post_setups
+        import test_rotary_posts as posts
+
+        # A on output 0 and C on output 1.
+        codes = (("M64 P0", "M65 P0"), ("M64 P1", "M65 P1"))
+        kin = posts.trunnion()
+        joints = tuple(replace(j, clamp_codes=c) for j, c in zip(kin.joints, codes))
+        kin = replace(kin, joints=joints)
+        # A setup that C -90 brings up: its Z is the tool's axis there.
+        s, c = posts.sin(30), posts.cos(30)
+        behind = WorkFrame((0, 0, 0), (0, 1, 0), (-c, 0, -s), posts.trunnion_axis(30, -90))
+        index = RotarySetup(index_position_mm=(0, 0, 200))
+        cut = posts.cutting()
+        setups = [
+            (posts.program("front", posts.FRONT, cut), replace(index, start_rotary_deg=(0, 0))),
+            (posts.program("tilted", posts.COMPOUND, cut, change=False), index),
+            (posts.program("behind", behind, cut, change=False), replace(index, rotary_deg=(30, -90))),
+        ]
+        for wrapped, word in ((False, "C-90"), (True, "C-270")):
+            with self.subTest(wrapped=wrapped):
+                machine = posts.lathe_or_mill(kin, posts.words(wrapped=(False, wrapped)))
+                done = post_setups(setups, machine)
+                # From C 45, "-270" is the place of 90 in the turn below,
+                # which is -90: the sign is the way.
+                self.assertIn(f"G0 {word}", done.lines)
+                moves = linuxcnc.interpret_rotary(
+                    done.text,
+                    tool_length_mm=posts.LENGTH,
+                    offset_mm=posts.PART,
+                    start=(1, 2, 90),
+                    wrapped="C" if wrapped else "",
+                )
+                linuxcnc.compare_rotary(self, done, moves, "AC")
+                self.assertEqual(moves[-1]["end"][3:], (30, 0, -90))
+                for move in moves:
+                    if move["kind"] == "feed":
+                        self.assertEqual(move["outputs"], {0, 1})
+
+    def test_inverse_time_with_the_axes_still_and_with_them_moving(self):
+        import math
+
+        from camlib.motion import AxisJoints, Line, Motion, WorkFrame
+        from camlib.multiaxis_post import PoseBlock
+        from camlib.post import RotarySetup, post_setups
+        import test_rotary_posts as posts
+
+        # The tip rides the surface at 100 from the axis: a quarter turn in 30
+        # s with X Y Z still, then another in 20 s with 10 along X.
+        places = (((0.0, 0.0, 100.0), 0.0), ((0.0, -100.0, 0.0), 90.0), ((10.0, 0.0, -100.0), 180.0))
+        blocks = []
+        for k, ((a, turned), (b, to), seconds) in enumerate(zip(places, places[1:], (30.0, 20.0)), 2):
+            law = AxisJoints((math.radians(turned), 0.0), (math.radians(to), 0.0), False)
+            motion = Motion(k, "ring", "t1", Line(a, b), 60 * math.dist(a, b) / seconds, "cut", law)
+            joints = (((a[0], 0.0, 160.0), (turned,)), ((b[0], 0.0, 160.0), (to,)))
+            blocks.append(PoseBlock(motion, joints, seconds))
+        down = posts.move(1, (0, 0, 120), (0, 0, 100), op="ring")
+        ring = posts.program("ring", WorkFrame(), (down, *blocks), start=(0, 0, 120))
+        machine = posts.lathe_or_mill(posts.one_axis(), posts.words(wrapped=(False,)))
+        done = post_setups([(ring, RotarySetup(start_rotary_deg=(0,)))], machine)
+        self.assertEqual(
+            posts.after(done.lines, "G93")[:4], ["G93", "G1 X0 Y0 Z100 A90 F2", "G1 X10 Y0 Z100 A180 F3", "G94"]
+        )
+        moves = linuxcnc.interpret_rotary(
+            done.text, tool_length_mm=posts.LENGTH, offset_mm=(0, 0, 0), start=(5, 5, 215)
+        )
+        linuxcnc.compare_rotary(self, done, moves, "A")
+        self.assertAlmostEqual(moves[-2]["seconds"], 30, delta=0.01)
+        self.assertAlmostEqual(moves[-1]["seconds"], 20, delta=0.01)
+
+    def test_a_tool_centre_point_pass(self):
+        from camlib.motion import Motion, WorkFrame
+        from camlib.post import post_setups
+        import test_rotary_posts as posts
+
+        # The words that switch the kinematics are the configuration's own
+        # remaps: the interpreter alone does not know them, and it does not
+        # run a kinematics module. What it can show is that between them the
+        # words are taken as the tip's place on the part with the angles
+        # beside it, and how long each block takes.
+        kin = posts.trunnion()
+        words = posts.words(tool_centre_words=("M428", "M429"), tool_length_wired=True)
+        first = posts.move(1, (10, 5, 30), (10, 5, 0), op="swarf")
+        swarf = posts.program("swarf", WorkFrame(), (first, *posts.tilted_blocks(kin)), start=(10, 5, 30))
+        done = post_setups([(swarf, posts.CLEAR)], posts.lathe_or_mill(kin, words))
+        given = dict(tool_length_mm=posts.LENGTH, offset_mm=posts.PART, start=(1, 2, 90))
+        with self.assertRaisesRegex(AssertionError, r"M-code greater than 199: M428"):
+            linuxcnc.interpret_rotary(done.text, **given)
+        text = "".join(line + "\n" for line in done.lines if line not in ("M428", "M429"))
+        fed = [m for m in linuxcnc.interpret_rotary(text, **given) if m["kind"] == "feed"]
+        cuts = [e for e in done.setups[0]["events"] if isinstance(e, Motion) and e.kind == "cut"]
+        self.assertEqual(len(cuts), 2)
+        for cut, angles, seconds in zip(cuts, ((10, 0, 20), (12, 0, 40)), (2, 3)):
+            want = (*cut.curve.end, *angles)
+            found = [m for m in fed if all(abs(a - b) <= 2e-4 for a, b in zip(m["words"], want))]
+            self.assertEqual(len(found), 1, want)
+            self.assertAlmostEqual(found[0]["seconds"], seconds, delta=0.01)
+
+    def test_a_wrong_rotary_word_is_found(self):
+        import test_rotary_posts as posts
+        from camlib.post import RotarySetup, post_setups
+
+        setup = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=(0, 0, 200))
+        machine = posts.lathe_or_mill(posts.trunnion(), posts.words())
+        done = post_setups([(posts.program("front", posts.FRONT, posts.cutting()), setup)], machine)
+        given = dict(tool_length_mm=posts.LENGTH, offset_mm=posts.PART, start=(1, 2, 90))
+        linuxcnc.compare_rotary(self, done, linuxcnc.interpret_rotary(done.text, **given), "AC")
+        for old, new in (("G0 A90\n", "G0 A89.99\n"), ("G53 G0 Z200\n", "G0 Z200\n"), (" F600\n", " F590\n")):
+            with self.subTest(new=new), self.assertRaises(AssertionError):
+                self.assertIn(old, done.text)
+                moves = linuxcnc.interpret_rotary(done.text.replace(old, new, 1), **given)
+                linuxcnc.compare_rotary(self, done, moves, "AC")
+
+
 if __name__ == "__main__":
     unittest.main()

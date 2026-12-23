@@ -1,0 +1,25 @@
+{
+  "name": "plasma-bevel",
+  "operations": {
+    "bevel": {
+      "air_cut_mm": 0.0,
+      "cut_mm": 199.45,
+      "cycle_seconds_exact_stop": 15.544,
+      "cycle_seconds_tangent": 15.544,
+      "link_mm": 0.0,
+      "moves": 38,
+      "plunges": 1,
+      "rapid_mm": 98.455,
+      "removed_mm3": 1138.511,
+      "retracts": 1
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 15.544,
+    "cycle_seconds_tangent": 15.544,
+    "material": null,
+    "moves": 38,
+    "post_error": null,
+    "posted_blocks": 329
+  }
+}

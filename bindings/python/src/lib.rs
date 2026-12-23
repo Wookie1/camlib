@@ -550,6 +550,24 @@ fn turn_stock_carried(stock: &str, reversed: bool, z_shift_mm: f64) -> PyResult<
     serde_json::to_string(&spec).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+/// Plan a lathe run's operations (its manifest, as JSON) here, and say how
+/// long that took and how much of it the rub checks were
+/// (`camlib::turning::ops::plan_timed`), in seconds: (plan, rub checks). For
+/// the benchmark (`bench/run.py`); nothing else of the plan is returned.
+#[pyfunction]
+fn turn_plan_seconds(manifest: &str) -> PyResult<(f64, f64)> {
+    let m = turn_manifest(manifest)?;
+    let (Some(turning), Some(spec)) = (m.turning.as_ref(), m.stock.turn()) else {
+        return Err(PyValueError::new_err("not a lathe run"));
+    };
+    let p = m.initial_position_mm;
+    let job = turning.job(&m.run.id, spec, [p[0], p[2]]);
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let (_, rub) = camlib::turning::ops::plan_timed(&job, &never).map_err(PyValueError::new_err)?;
+    Ok((started.elapsed().as_secs_f64(), rub.as_secs_f64()))
+}
+
 /// An ISO-style turning insert outline (`Insert::iso_turning`), as JSON.
 #[pyfunction]
 fn turning_iso_insert(
@@ -594,6 +612,39 @@ fn turning_taper_section(
         .map_err(|e| PyValueError::new_err(format!("invalid cutting motion: {e}")))?;
     camlib::turning::taper::section(&setup, &motion, profile_segment, radii, z_mm)
         .map_err(PyValueError::new_err)
+}
+
+/// A program's moves bounded for every insert of the declared ranges
+/// (`turning::range::bounds`), as JSON with the stock left.
+#[pyfunction]
+fn turning_insert_range(
+    py: Python<'_>,
+    id: &str,
+    setup: &str,
+    stock: &str,
+    initial: [f64; 2],
+    motions: &str,
+    ranges: &str,
+) -> PyResult<String> {
+    use camlib::turning::range;
+    let invalid =
+        |what: &str, e: serde_json::Error| PyValueError::new_err(format!("invalid {what}: {e}"));
+    let setup: camlib::turning::ops::TurnSetup =
+        serde_json::from_str(setup).map_err(|e| invalid("turning setup", e))?;
+    let stock: camlib::turning::stock::TurnStockSpec =
+        serde_json::from_str(stock).map_err(|e| invalid("turning stock", e))?;
+    let motions: Vec<camlib::motion::Motion> =
+        serde_json::from_str(motions).map_err(|e| invalid("motions", e))?;
+    let ranges: std::collections::BTreeMap<String, range::InsertRange> =
+        serde_json::from_str(ranges).map_err(|e| invalid("insert range", e))?;
+    let job = setup.job(id, &stock, initial);
+    let (report, left) = py
+        .detach(|| range::bounds(&job, &motions, &ranges))
+        .map_err(PyValueError::new_err)?;
+    let json = |e: serde_json::Error| PyValueError::new_err(e.to_string());
+    let mut result = serde_json::to_value(&report).map_err(json)?;
+    result["stock"] = serde_json::from_str(&turn_stock_json(&left)?).map_err(json)?;
+    serde_json::to_string(&result).map_err(json)
 }
 
 /// An ISO 1832 insert's worst-case thickness and clearance (#103).
@@ -1095,8 +1146,14 @@ fn record_parts<'py>(
         Check::Motion { .. } => "motion",
         Check::MaterialStarted { .. } => "material_started",
         Check::Material { .. } => "material",
+        Check::Solid { .. } => "solid",
     };
     let status = match &record.check {
+        Check::Solid { report } => Some(match report.status {
+            camlib::verification::Status::Violation => "violation",
+            camlib::verification::Status::Uncertain => "uncertain",
+            camlib::verification::Status::Clear => "clear",
+        }),
         camlib::stream_verification::Check::Motion {
             report,
             stock_contact,
@@ -1730,6 +1787,19 @@ impl DexelReceiver {
     fn last_tool(&self) -> Option<String> {
         self.inner.last_tool().map(str::to_string)
     }
+    /// The tool axis at the current position, in the program's coordinates.
+    #[getter]
+    fn tool_axis(&self) -> (f64, f64, f64) {
+        let a = self.inner.tool_axis();
+        (a[0], a[1], a[2])
+    }
+    /// The stock as the next setup of the job starts with it, as JSON
+    /// (`camlib::indexed::CarriedStock`).
+    fn carried_json(&self) -> PyResult<String> {
+        let carried =
+            camlib::indexed::CarriedStock::of(self.stock()?).map_err(PyValueError::new_err)?;
+        serde_json::to_string(&carried).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
     fn volume_json(&self) -> PyResult<String> {
         dexel_volume_json(self.stock()?)
     }
@@ -1773,7 +1843,7 @@ impl DexelReceiver {
         let stock = py
             .detach(|| {
                 self.inner
-                    .preview_dexel(&chunk.motion, fraction, &AtomicBool::new(false))
+                    .preview_chunk(&chunk, fraction, &AtomicBool::new(false))
             })
             .map_err(PyValueError::new_err)?;
         Ok(DexelView { stock })
@@ -2044,6 +2114,26 @@ impl IntentSession {
             .map_err(PyValueError::new_err)?;
         Ok(PyBytes::new(py, &bytes))
     }
+    /// The feeds to write a refused batch's moves at whose rounded words
+    /// alone broke a feed limit (`IntentChecker::slower_feeds`), one entry
+    /// per event.
+    fn slower_feeds(
+        &self,
+        py: Python<'_>,
+        events_json: &str,
+        decoded_json: &str,
+        step_mm_min: f64,
+    ) -> PyResult<Vec<Option<f64>>> {
+        if events_json.len() > 512 * 1024 || decoded_json.len() > 512 * 1024 {
+            return Err(PyValueError::new_err("slower feeds input byte cap"));
+        }
+        let events: Vec<camlib::motion::Event> =
+            serde_json::from_str(events_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let decoded: Vec<Vec<camlib::motion::Event>> =
+            serde_json::from_str(decoded_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        py.detach(|| self.state.slower_feeds(&events, &decoded, step_mm_min))
+            .map_err(PyValueError::new_err)
+    }
     #[pyo3(signature=(event_json,cancel=None,whole=false))]
     fn start(
         &mut self,
@@ -2268,6 +2358,7 @@ impl IntentSession {
                         },
                         curve,
                         feed_mm_min: feed,
+                        axis: Default::default(),
                     },
                 })
                 .into_iter()
@@ -2475,6 +2566,184 @@ fn replay_controller_offset(
     let replay = camlib::controller_offset::replay(&curves, side, amount_mm, tolerance_mm)
         .map_err(PyValueError::new_err)?;
     serde_json::to_string(&replay).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// The solid wrapped work leaves of a round bar, after the works of `before`
+/// (`camlib::wrap::target_after`), as a surface mesh in JSON. Each work is
+/// its operation and its tool, both as JSON.
+#[pyfunction]
+#[pyo3(signature = (operation_json, tool_json, x_mm, error_mm, before=None))]
+fn wrap_target(
+    py: Python<'_>,
+    operation_json: &str,
+    tool_json: &str,
+    x_mm: [f64; 2],
+    error_mm: f64,
+    before: Option<Vec<(String, String)>>,
+) -> PyResult<String> {
+    let fail = |e: serde_json::Error| PyValueError::new_err(e.to_string());
+    type Work = (camlib::wrap::WrapOperation, camlib::tool::ToolAssembly);
+    let work = |operation: &str, tool: &str| -> PyResult<Work> {
+        let operation: camlib::pocket::Operation = serde_json::from_str(operation).map_err(fail)?;
+        let tool: camlib::tool::ToolAssembly = serde_json::from_str(tool).map_err(fail)?;
+        match operation {
+            camlib::pocket::Operation::Wrap(operation) => Ok((operation, tool)),
+            _ => Err(PyValueError::new_err("a wrap target needs a Wrap")),
+        }
+    };
+    let (operation, tool) = work(operation_json, tool_json)?;
+    let before = before
+        .unwrap_or_default()
+        .iter()
+        .map(|(operation, tool)| work(operation, tool))
+        .collect::<PyResult<Vec<_>>>()?;
+    let mesh = py
+        .detach(|| {
+            let never = AtomicBool::new(false);
+            camlib::wrap::target_after(&operation, &tool, &before, x_mm, error_mm, &never)
+        })
+        .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&mesh).map_err(fail)
+}
+/// A machine's kinematics (`camlib::kinematics::Kinematics` as JSON), checked.
+fn prepared_kinematics(json: &str) -> PyResult<camlib::kinematics::PreparedKinematics> {
+    let declared: camlib::kinematics::Kinematics =
+        serde_json::from_str(json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    declared.prepare().map_err(PyValueError::new_err)
+}
+#[pyfunction]
+fn kinematics_check(kinematics_json: &str) -> PyResult<()> {
+    prepared_kinematics(kinematics_json).map(|_| ())
+}
+/// The rotary values that give a tool axis inside every joint's travel, the
+/// one to take first, as JSON; refused, saying why, when there is none.
+#[pyfunction]
+fn kinematics_reach(kinematics_json: &str, axis: [f64; 3], from_rad: [f64; 2]) -> PyResult<String> {
+    let machine = prepared_kinematics(kinematics_json)?;
+    let found = machine
+        .reach_axis(axis, from_rad)
+        .map_err(PyValueError::new_err)?;
+    if found.is_empty() {
+        return Err(PyValueError::new_err(machine.unreachable(axis)));
+    }
+    serde_json::to_string(&found).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// The linear joints that put the tip at a point of the part.
+#[pyfunction]
+fn kinematics_linear(
+    kinematics_json: &str,
+    tip: [f64; 3],
+    rotary_rad: [f64; 2],
+    gauge_length_mm: f64,
+) -> PyResult<[f64; 3]> {
+    Ok(prepared_kinematics(kinematics_json)?.linear(tip, &rotary_rad, gauge_length_mm))
+}
+/// Planned moves of a turning tool axis as the blocks a controller runs
+/// (`camlib::pose_lowering::lower`): its arguments by name as JSON, the list
+/// of blocks as JSON.
+#[pyfunction]
+#[pyo3(signature = (request_json, cancel=None))]
+fn lower_pose_motions(
+    py: Python<'_>,
+    request_json: &str,
+    cancel: Option<PyRef<'_, PostCancellation>>,
+) -> PyResult<String> {
+    if request_json.len() > 256 * 1024 * 1024 {
+        return Err(PyValueError::new_err("pose lowering input byte cap"));
+    }
+    let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+    py.detach(|| camlib::pose_lowering::lower_json(request_json, &*flag))
+        .map_err(PyValueError::new_err)
+}
+/// The bounds of a block whose joints all move linearly
+/// (`PreparedKinematics::block_bounds`): the tip from its chord (mm), its
+/// speed from the chord's (mm per block), the tool axis from the great circle
+/// (rad), at equal parameter.
+#[pyfunction]
+fn kinematics_block_bounds(
+    kinematics_json: &str,
+    from_mm: [f64; 3],
+    from_rad: [f64; 2],
+    to_mm: [f64; 3],
+    to_rad: [f64; 2],
+    gauge_length_mm: f64,
+) -> PyResult<(f64, f64, f64)> {
+    let at = |linear_mm, rotary_rad| camlib::kinematics::Joints {
+        linear_mm,
+        rotary_rad,
+    };
+    let bound = prepared_kinematics(kinematics_json)?.block_bounds(
+        &at(from_mm, from_rad),
+        &at(to_mm, to_rad),
+        gauge_length_mm,
+    );
+    Ok((bound.tip_mm, bound.tip_speed_mm, bound.axis_rad))
+}
+/// How far rounding a block's words may move the tool at one position of the
+/// joints (`camlib::pose_lowering::check_rounding`), as JSON; refused, naming
+/// the joint and its radius, beyond `tolerance_mm`. `law` is "joints",
+/// "tip_line" or "great_circle".
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn kinematics_rounding(
+    kinematics_json: &str,
+    linear_mm: [f64; 3],
+    rotary_rad: [f64; 2],
+    gauge_length_mm: f64,
+    law: &str,
+    linear_unit_mm: f64,
+    rotary_unit_rad: f64,
+    reach_mm: f64,
+    tolerance_mm: f64,
+) -> PyResult<String> {
+    let law = serde_json::from_value(serde_json::Value::String(law.to_string()))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let bound = camlib::pose_lowering::check_rounding(
+        &prepared_kinematics(kinematics_json)?,
+        &camlib::kinematics::Joints {
+            linear_mm,
+            rotary_rad,
+        },
+        gauge_length_mm,
+        law,
+        linear_unit_mm,
+        rotary_unit_rad,
+        reach_mm,
+        tolerance_mm,
+    )
+    .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&bound).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// A setup's `work_to_machine` with the rotary tables indexed
+/// (`camlib::pose_lowering::indexed_frame`): two work frames as JSON.
+#[pyfunction]
+fn kinematics_indexed_frame(
+    kinematics_json: &str,
+    frame_json: &str,
+    rotary_rad: [f64; 2],
+) -> PyResult<String> {
+    let frame: camlib::motion::WorkFrame =
+        serde_json::from_str(frame_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let placed = camlib::pose_lowering::indexed_frame(
+        &prepared_kinematics(kinematics_json)?,
+        &frame,
+        rotary_rad,
+    )
+    .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&placed).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// The tool axis in part coordinates at these rotary values.
+#[pyfunction]
+fn kinematics_axis(kinematics_json: &str, rotary_rad: [f64; 2]) -> PyResult<[f64; 3]> {
+    Ok(prepared_kinematics(kinematics_json)?.axis(&rotary_rad))
+}
+/// Every setup's planning grid and rotary joint values, chosen in order
+/// (`camlib::indexed::plan_setups`): a job's request and its choices as JSON.
+#[pyfunction]
+fn plan_indexed_setups(request_json: &str) -> PyResult<String> {
+    let request: camlib::indexed::JobRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let choices = camlib::indexed::plan_setups(&request).map_err(PyValueError::new_err)?;
+    serde_json::to_string(&choices).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 #[pyclass]
 #[derive(Clone)]
@@ -2952,6 +3221,9 @@ struct MachineCrashSession {
     inner: camlib::machine::Session,
     failed: bool,
 }
+/// Numeric safety: a stream manifest in one string. A later setup's holds the
+/// whole stock it starts with, ray by ray.
+const MACHINE_MANIFEST_LIMIT: usize = 1024 * 1024 * 1024;
 #[derive(serde::Deserialize)]
 struct MachineDecodedChunk {
     /// The posted blocks: which axes they command decides where the
@@ -2965,7 +3237,7 @@ impl MachineCrashSession {
     #[new]
     fn new(py: Python<'_>, model: &str, manifest: &str, definition: &str) -> PyResult<Self> {
         if model.len() > 2 * 1024 * 1024
-            || manifest.len() > 16 * 1024 * 1024
+            || manifest.len() > MACHINE_MANIFEST_LIMIT
             || definition.len() > 4 * 1024 * 1024
         {
             return Err(PyValueError::new_err("machine check input byte cap"));
@@ -2985,6 +3257,32 @@ impl MachineCrashSession {
             inner,
             failed: false,
         })
+    }
+    /// The program goes on in the job's next setup, whose stock `manifest`
+    /// has (`camlib::machine::Session::next_setup`).
+    #[pyo3(signature=(manifest, cancel=None))]
+    fn next_setup(
+        &mut self,
+        py: Python<'_>,
+        manifest: &str,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<()> {
+        if self.failed {
+            return Err(PyValueError::new_err("machine session is failed"));
+        }
+        self.failed = true;
+        if manifest.len() > MACHINE_MANIFEST_LIMIT {
+            return Err(PyValueError::new_err("machine check input byte cap"));
+        }
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let manifest = serde_json::from_str(manifest)
+                .map_err(|e| format!("machine stock manifest: {e}"))?;
+            self.inner.next_setup(manifest, &*flag)
+        })
+        .map_err(PyValueError::new_err)?;
+        self.failed = false;
+        Ok(())
     }
     #[pyo3(signature=(chunk, cancel=None))]
     fn push(
@@ -3034,6 +3332,116 @@ impl MachineCrashSession {
     }
 }
 
+/// A mill-turn program (#15), planned from a job or replayed from events,
+/// with the stock it leaves (`camlib::turning::mill`).
+#[pyclass]
+struct MillTurnRun {
+    job: camlib::turning::mill::MillTurnJob,
+    run: camlib::turning::mill::MillTurnRun,
+}
+#[pymethods]
+impl MillTurnRun {
+    /// Plan a `MillTurnJob` (JSON).
+    #[staticmethod]
+    #[pyo3(signature=(job, cancel=None))]
+    fn plan(
+        py: Python<'_>,
+        job: &str,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<Self> {
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let job = serde_json::from_str(job).map_err(|e| format!("mill-turn job: {e}"))?;
+            let run = camlib::turning::mill::plan(&job, &*flag)?;
+            Ok::<_, String>(Self { job, run })
+        })
+        .map_err(PyValueError::new_err)
+    }
+    /// The stream manifest (JSON) of a run that plans a `MillTurnJob` (JSON)
+    /// in the simulation process and streams it as it does.
+    #[staticmethod]
+    fn manifest(job: &str, run: &str, revision: &str) -> PyResult<String> {
+        serde_json::from_str::<camlib::turning::mill::MillTurnJob>(job)
+            .map_err(|e| format!("mill-turn job: {e}"))
+            .and_then(|job| {
+                job.manifest(camlib::stream::RunIdentity {
+                    id: run.into(),
+                    revision: revision.into(),
+                })
+            })
+            .and_then(|m| serde_json::to_string(&m).map_err(|e| e.to_string()))
+            .map_err(PyValueError::new_err)
+    }
+    /// Run a program's events (JSON) through every check of the job.
+    #[staticmethod]
+    #[pyo3(signature=(job, events, cancel=None))]
+    fn replay(
+        py: Python<'_>,
+        job: &str,
+        events: &str,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<Self> {
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let job = serde_json::from_str(job).map_err(|e| format!("mill-turn job: {e}"))?;
+            let events =
+                serde_json::from_str(events).map_err(|e| format!("mill-turn events: {e}"))?;
+            let run = camlib::turning::mill::replay(&job, events, &*flag)?;
+            Ok::<_, String>(Self { job, run })
+        })
+        .map_err(PyValueError::new_err)
+    }
+    fn events(&self) -> PyResult<String> {
+        serde_json::to_string(&self.run.events).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+    /// The operations' reports, the volumes and the material checks (JSON).
+    #[pyo3(signature=(cancel=None))]
+    fn report(
+        &self,
+        py: Python<'_>,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<String> {
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let report = self.run.report(&self.job, &*flag)?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .map_err(PyValueError::new_err)
+    }
+    /// The turned body (a lathe stock state's `stock()` as JSON).
+    fn turned(&self) -> PyResult<String> {
+        turn_stock_json(&self.run.turned)
+    }
+    /// The [possible, certain] material along the stock's ray through a point:
+    /// `axis` 0 to 2 for X, Y or Z, `at` the point's next two coordinates in
+    /// turn (Y and Z, Z and X, X and Y).
+    #[allow(clippy::type_complexity)]
+    fn ray(&self, axis: usize, at: [f64; 2]) -> PyResult<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
+        let stock =
+            self.run.stock.as_ref().ok_or_else(|| {
+                PyValueError::new_err("nothing was milled: there is no milled stock")
+            })?;
+        if axis > 2 {
+            return Err(PyValueError::new_err("axis is 0, 1 or 2 (X, Y or Z)"));
+        }
+        let (grid, spec) = (stock.grid(), stock.spec());
+        let [u, v] = camlib::dexel::DexelGrid::cross(axis);
+        let mut index = [0; 2];
+        for (i, w) in [u, v].into_iter().enumerate() {
+            if !(spec.min_mm[w]..=spec.max_mm[w]).contains(&at[i]) {
+                return Err(PyValueError::new_err("the ray is outside the stock's box"));
+            }
+            index[i] =
+                (((at[i] - spec.min_mm[w]) / grid.step_mm[w]) as usize).min(grid.cells[w] - 1);
+        }
+        let ray = &stock.rays(axis)[index[1] * grid.cells[u] + index[0]];
+        Ok((
+            ray.possible.as_slice().to_vec(),
+            ray.certain.as_slice().to_vec(),
+        ))
+    }
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<RegionSession>()?;
@@ -3048,8 +3456,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(apply_delta, module)?)?;
     module.add_function(wrap_pyfunction!(turn_proxy_tools, module)?)?;
     module.add_function(wrap_pyfunction!(turn_stock_carried, module)?)?;
+    module.add_function(wrap_pyfunction!(turn_plan_seconds, module)?)?;
     module.add_function(wrap_pyfunction!(turning_iso_insert, module)?)?;
     module.add_function(wrap_pyfunction!(turning_taper_section, module)?)?;
+    module.add_function(wrap_pyfunction!(turning_insert_range, module)?)?;
     module.add_function(wrap_pyfunction!(turning_iso_code, module)?)?;
     module.add_function(wrap_pyfunction!(turning_holder_approach, module)?)?;
     module.add_function(wrap_pyfunction!(turning_iso_insert_body, module)?)?;
@@ -3082,6 +3492,17 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(format_post_words, module)?)?;
     module.add_function(wrap_pyfunction!(round_circular_words, module)?)?;
     module.add_function(wrap_pyfunction!(replay_controller_offset, module)?)?;
+    module.add_function(wrap_pyfunction!(wrap_target, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_check, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_reach, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_linear, module)?)?;
+    module.add_function(wrap_pyfunction!(lower_pose_motions, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_block_bounds, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_rounding, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_indexed_frame, module)?)?;
+    module.add_function(wrap_pyfunction!(kinematics_axis, module)?)?;
+    module.add_function(wrap_pyfunction!(plan_indexed_setups, module)?)?;
+    module.add_class::<MillTurnRun>()?;
     module.add_function(wrap_pyfunction!(css_rpm_bound, module)?)?;
     module.add_function(wrap_pyfunction!(post_job, module)?)?;
     module.add_function(wrap_pyfunction!(post_program, module)?)?;

@@ -75,6 +75,7 @@ impl CoverageIndex {
                 kind: MoveKind::Cut,
                 curve: stroke.curve(0.),
                 feed_mm_min: Some(1.),
+                axis: Default::default(),
             };
             let path = motion.curve.prepare(tolerance)?;
             let b = path.bounds();
@@ -403,7 +404,7 @@ mod tests {
             Some(0.01),
             0.,
             0.,
-            &|| false,
+            &crate::stock::NEVER,
         )
         .unwrap();
         (plan, m)
@@ -461,7 +462,7 @@ mod tests {
             assert!(arcs > 0);
             // Reordering a subdivided rest plan would invalidate guide groups.
             assert!(
-                rest.schedule_guides(RasterRouting::Economical, &|| false)
+                rest.schedule_guides(RasterRouting::Economical, &crate::stock::NEVER)
                     .is_err()
             );
         }
@@ -482,8 +483,11 @@ mod tests {
         assert!(rest.pending.is_empty());
         let (mut expected, _) = prepared_rest(false, true);
         assert_eq!(
-            rest.next_motion_with_stock(&stock, &|| false).unwrap(),
-            expected.next_motion_with_stock(&stock, &|| false).unwrap()
+            rest.next_motion_with_stock(&stock, &crate::stock::NEVER)
+                .unwrap(),
+            expected
+                .next_motion_with_stock(&stock, &crate::stock::NEVER)
+                .unwrap()
         );
     }
 

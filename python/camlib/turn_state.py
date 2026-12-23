@@ -229,8 +229,9 @@ class TurnStockState:
 
     def stock(self):
         """The turning stock: spec, cells (outer and bore radius bounds per z
-        bin, each [lower, upper]), face-groove rings and partial-bin nose
-        clearance (both [z0, z1, r0, r1]), and the
+        bin, each [lower, upper]), face-groove rings and partial-bin clearance
+        (what a move certainly cut where it covers a bin only in part, outside
+        or in the bore; both [z0, z1, r0, r1]), and the
         remaining volume bounds."""
         shown = self.__dict__.get("_shown")
         return shown if shown is not None else json.loads(self._receiver.stock_json())

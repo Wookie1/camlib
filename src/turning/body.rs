@@ -115,10 +115,13 @@ pub struct InsertBody {
     /// toward +z, leaving the nose): the axis the rake turns about.
     pub edge_deg: f64,
     /// A face grooving blade curved to follow the groove (its maker's
-    /// diameter range for it, [min, max] mm): off the centre plane it stays
-    /// at the radius of its outline, so its body reaches no farther than
-    /// the outline. Every face groove it cuts must lie in the range. None:
-    /// a straight blade, checked as its straight body.
+    /// diameter range for the first cut, [min, max] mm: the least diameter
+    /// of its inner wall and the greatest of its outer one). In a groove
+    /// within the range its body reaches no farther than its outline off
+    /// the centre plane; its first plunge must lie there. In a later plunge
+    /// outside it the side that does not fit stands out by its own circle
+    /// (`rub::BladeCurve`), into the groove already cut. None: a straight
+    /// blade, checked as its straight body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curved_for_diameter_mm: Option<[f64; 2]>,
     /// A grooving or face grooving blade's own front and side clearance
@@ -315,7 +318,7 @@ fn erode_convex(polygon: &[[f64; 2]], d: f64) -> Option<Vec<[f64; 2]>> {
 
 /// A convex polygon with side i (from vertex i to the next) moved inward
 /// by `d[i]`.
-fn erode_convex_by(polygon: &[[f64; 2]], d: &[f64]) -> Option<Vec<[f64; 2]>> {
+pub(super) fn erode_convex_by(polygon: &[[f64; 2]], d: &[f64]) -> Option<Vec<[f64; 2]>> {
     let n = polygon.len();
     let area2: f64 = (0..n)
         .map(|i| {
@@ -773,53 +776,93 @@ fn insert_pieces(
             })
             .collect()
     };
-    // The seat: rake about the major edge, then inclination about the
-    // in-plane direction across it (into the insert), both about the nose.
-    let e = [
-        body.edge_deg.to_radians().cos(),
-        body.edge_deg.to_radians().sin(),
-    ];
-    // Across the edge, into the insert: beyond its major edge (tangent to
-    // the nose) an insert reaches only its nose radius from the nose
-    // center, into itself farther. (Not the side of its vertices' mean: a
-    // circumscribed nose arc has some fifty vertices, which pull the mean
-    // of a wedge with two far corners past the nose center, and the rake
-    // then turned the wrong way.)
-    let reach = |d: [f64; 2]| {
-        polygon
-            .iter()
-            .map(|p| d[0] * p[0] + d[1] * p[1])
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-    let mut q = [-e[1], e[0]];
-    if reach([-q[0], -q[1]]) > reach(q) {
-        q = [-q[0], -q[1]];
-    }
-    let lambda = body.inclination_deg.to_radians();
-    // ISO 3002-1: tan(normal rake) = tan(orthogonal rake) cos(inclination).
-    let gamma_n = (body.rake_deg.to_radians().tan() * lambda.cos()).atan();
-    // Positive angles of this rotation raise the edge away from the nose:
-    // that is a negative inclination.
-    let (theta1, theta2) = (-gamma_n, -lambda);
-    let seat = |v: &mut [f64; 3]| {
-        let (a, b, c) = (v[0] * e[0] + v[1] * e[1], v[0] * q[0] + v[1] * q[1], v[2]);
-        let (b, c) = (
-            b * theta1.cos() - c * theta1.sin(),
-            b * theta1.sin() + c * theta1.cos(),
-        );
-        let (a, c) = (
-            a * theta2.cos() - c * theta2.sin(),
-            a * theta2.sin() + c * theta2.cos(),
-        );
-        *v = [a * e[0] + b * q[0], a * e[1] + b * q[1], c];
-    };
+    let seat = Seat::of(body, polygon);
     for piece in &mut insert {
-        piece.iter_mut().for_each(seat);
+        piece.iter_mut().for_each(|v| seat.turn(v));
     }
     for flank in &mut flanks {
-        flank.points.iter_mut().for_each(seat);
+        flank.points.iter_mut().for_each(|v| seat.turn(v));
     }
     Ok((insert, flanks))
+}
+
+/// How the holder's seat turns an insert: rake about the major edge, then
+/// inclination about the in-plane direction across it (into the insert),
+/// both about the nose.
+struct Seat {
+    /// The major edge's direction and the one across it, in the plane.
+    e: [f64; 2],
+    q: [f64; 2],
+    /// The two rotations, radians.
+    theta1: f64,
+    theta2: f64,
+}
+
+impl Seat {
+    /// The seat of `body` under an insert whose face is `polygon`.
+    fn of(body: &InsertBody, polygon: &[[f64; 2]]) -> Self {
+        let e = [
+            body.edge_deg.to_radians().cos(),
+            body.edge_deg.to_radians().sin(),
+        ];
+        // Across the edge, into the insert: beyond its major edge (tangent to
+        // the nose) an insert reaches only its nose radius from the nose
+        // center, into itself farther. (Not the side of its vertices' mean: a
+        // circumscribed nose arc has some fifty vertices, which pull the mean
+        // of a wedge with two far corners past the nose center, and the rake
+        // then turned the wrong way.)
+        let reach = |d: [f64; 2]| {
+            polygon
+                .iter()
+                .map(|p| d[0] * p[0] + d[1] * p[1])
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let mut q = [-e[1], e[0]];
+        if reach([-q[0], -q[1]]) > reach(q) {
+            q = [-q[0], -q[1]];
+        }
+        let lambda = body.inclination_deg.to_radians();
+        // ISO 3002-1: tan(normal rake) = tan(orthogonal rake) cos(inclination).
+        let gamma_n = (body.rake_deg.to_radians().tan() * lambda.cos()).atan();
+        // Positive angles of this rotation raise the edge away from the nose:
+        // that is a negative inclination.
+        Self {
+            e,
+            q,
+            theta1: -gamma_n,
+            theta2: -lambda,
+        }
+    }
+
+    /// The point `v` (x, z, y) of the insert as drawn, seated.
+    fn turn(&self, v: &mut [f64; 3]) {
+        let (e, q) = (self.e, self.q);
+        let (a, b, c) = (v[0] * e[0] + v[1] * e[1], v[0] * q[0] + v[1] * q[1], v[2]);
+        let (b, c) = (
+            b * self.theta1.cos() - c * self.theta1.sin(),
+            b * self.theta1.sin() + c * self.theta1.cos(),
+        );
+        let (a, c) = (
+            a * self.theta2.cos() - c * self.theta2.sin(),
+            a * self.theta2.sin() + c * self.theta2.cos(),
+        );
+        *v = [a * e[0] + b * q[0], a * e[1] + b * q[1], c];
+    }
+}
+
+/// Where the tool's seat puts the unit x and the unit z of its cutting face
+/// as drawn (each (x, z, y), the nose center kept): the face seated. The
+/// face itself where nothing tilts it (a drill, a solid bar's head, a curved
+/// face grooving blade).
+pub(super) fn seated_axes(tool: &TurningTool, polygon: &[[f64; 2]]) -> [[f64; 3]; 2] {
+    let mut axes = [[1., 0., 0.], [0., 1., 0.]];
+    if let Some(body) = tool.body.as_ref().and_then(|b| b.insert.as_ref())
+        && body.curved_for_diameter_mm.is_none()
+    {
+        let seat = Seat::of(body, polygon);
+        axes.iter_mut().for_each(|v| seat.turn(v));
+    }
+    axes
 }
 
 fn holder_pieces(
@@ -1601,6 +1644,21 @@ mod tests {
         }
     }
 
+    /// The unit direction across the major edge `e` into the insert whose
+    /// face is `poly` (nose center at the origin), as `InsertBody` means it:
+    /// the edge is tangent to the nose, so beyond it the insert reaches only
+    /// its nose radius from the nose center, and farther on its own side.
+    fn across(poly: &[[f64; 2]], e: [f64; 2]) -> [f64; 2] {
+        let q = [-e[1], e[0]];
+        let (mut ahead, mut behind) = (0f64, 0f64);
+        for p in poly {
+            let d = q[0] * p[0] + q[1] * p[1];
+            ahead = ahead.max(d);
+            behind = behind.max(-d);
+        }
+        if ahead >= behind { q } else { [-q[0], -q[1]] }
+    }
+
     /// Independent oracle: dense points of the insert body, built directly
     /// from the face polygon (sampled inside), the taper and the rotation,
     /// not from the pieces' vertices.
@@ -1634,13 +1692,7 @@ mod tests {
             })
         };
         let e = [b.edge_deg.to_radians().cos(), b.edge_deg.to_radians().sin()];
-        let c = poly
-            .iter()
-            .fold([0., 0.], |c, p| [c[0] + p[0], c[1] + p[1]]);
-        let mut q = [-e[1], e[0]];
-        if q[0] * c[0] + q[1] * c[1] < 0. {
-            q = [-q[0], -q[1]];
-        }
+        let q = across(poly, e);
         // The rotation that raises the edge away from the nose is by the
         // inclination's negative.
         let l = -b.inclination_deg.to_radians();
@@ -1775,6 +1827,50 @@ mod tests {
                     hull_max - oracle_max < 0.25,
                     "{rake} {incl} {offset}: {hull_max} {oracle_max}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_oracle_seats_a_wedge_as_the_checks_do() {
+        // #252: the oracle took the side of the vertices' mean, the formula
+        // #220 corrected in the code. The wedge insert's own construction
+        // says where it lies from its major edge (5 degrees from +x): round
+        // by its 80 degrees, so across the edge is 95 degrees from +x.
+        let e = [5f64.to_radians().cos(), 5f64.to_radians().sin()];
+        let into = [95f64.to_radians().cos(), 95f64.to_radians().sin()];
+        for rn in [0.4, 0.8, 1.6] {
+            let insert = Insert::iso_turning(80., 95., 12., rn).unwrap();
+            let t = tool(insert, rn, TurnSide::Outer, body(3., 7., 0., 0., 5.));
+            let poly = t.shape().unwrap().insert;
+            let q = across(&poly, e);
+            assert!((q[0] - into[0]).hypot(q[1] - into[1]) < 1e-12, "{rn} {q:?}");
+            // Its nose arc's fifty vertices pull their mean to the other
+            // side: with s = 100 degrees of arc about 225 degrees, their
+            // sum is about 45 rn across the arc, -29 rn along q, against
+            // the far corners' 11.8 (and -0.8 rn).
+            if rn > 0.5 {
+                let mean: f64 = poly.iter().map(|p| into[0] * p[0] + into[1] * p[1]).sum();
+                assert!(mean < -5., "{rn}: {mean}");
+            }
+            // Seated with a rake (the direction decides which way it
+            // turns), every point of the oracle's body is in the pieces',
+            // in every direction, and they are no larger.
+            for rake in [-6., 12.] {
+                let t = tool(
+                    t.insert.clone(),
+                    rn,
+                    TurnSide::Outer,
+                    body(3., 7., rake, 0., 5.),
+                );
+                let (pieces, _) = body_pieces(&t).unwrap();
+                let points = oracle_points(&t);
+                assert!(points.len() > 1_000);
+                for n in directions() {
+                    let (hull, truth) = (support(&pieces[0], n), support(&points, n));
+                    assert!(truth <= hull + 1e-9, "{rn} {rake} {n:?}: {truth} {hull}");
+                    assert!(hull - truth < 0.7, "{rn} {rake} {n:?}: {truth} {hull}");
+                }
             }
         }
     }

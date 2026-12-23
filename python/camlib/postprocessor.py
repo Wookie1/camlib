@@ -37,11 +37,14 @@ from .motion import (
     Beam,
     BeamMark,
     BeamStart,
+    BeamPower,
     HeightControl,
     SurfaceSpeed,
     FeedPerRev,
     Probe,
+    RotaryClamp,
     WorkFrame,
+    axis_law,
 )
 
 
@@ -125,6 +128,9 @@ _DEFAULT_COMMANDS = tuple(
 # machine's own codes for its marking process and its cutting process
 # (mark_mode, cut_mode), written with the beam off before the beam word.
 # camlib knows no such code: the machine's owner declares both.
+# The beam's power on an analog output (beam_power_moving='analog_output'):
+# the code that sets it in step with the motion (LinuxCNC M67) and the one
+# that sets it at once (M68).
 _CYCLE_EFFECTS = frozenset(
     (
         'tap_cycle',
@@ -137,6 +143,8 @@ _CYCLE_EFFECTS = frozenset(
         'thread_synchronized',
         'mark_mode',
         'cut_mode',
+        'beam_power_synchronized',
+        'beam_power_immediate',
     )
 )
 # Lathe spindle and feed modes, declared per machine: constant surface
@@ -357,6 +365,186 @@ def thread_lead_ratio(dialect, start, end):
     )
 
 
+# What a rotary program's XYZ words may mean (docs/multi-axis.md, 10.1): the
+# joints themselves; the tool centre point in coordinates that turn with the
+# table; a plane the program states; the unwrapped surface of a cylinder; the
+# Cartesian face of a turning part.
+ROTARY_MODES = ('joints', 'tool_centre_point', 'plane', 'cylindrical', 'polar')
+# How a control reads a rotary word (docs/multi-axis-controllers.md):
+# 'linear', the angle on an endless scale (Haas "C960."; LinuxCNC; FANUC ROA =
+# 0); 'wrapped_signed', the angle within a turn, reached in the direction of
+# the word's sign (LinuxCNC [AXIS_L] WRAPPED_ROTARY = 1, interp_find.cc
+# unwrap_rotary); 'shortest', the angle within a turn, reached the shorter way
+# (FANUC parameter 1008: ROA = 1, RAB = 0); 'modulo', the angle within a turn
+# with a word for the direction (Siemens ACP and ACN).
+ROTARY_READINGS = ('linear', 'wrapped_signed', 'shortest', 'modulo')
+
+
+@dataclass(frozen=True)
+class RotaryWords:
+    """How a control reads rotary words, and the modes a program for it may use (#2).
+
+    Every value is a premise of the control and its settings, from its manual: a word whose reading is not declared is
+    not written, and is refused when read. ``control`` holds what one maker's control needs beyond these, as the
+    example posts name it (``examples/*_rotary_post.py``).
+    """
+
+    # Decimals of a rotary word (degrees), and how far the posted tool axis
+    # may be from the planned one: the angle's own Machine.tolerance_mm.
+    decimals: int
+    axis_tolerance_deg: float
+    # One of ROTARY_READINGS, or one for each joint in the kinematics' order.
+    reading: str | tuple
+    # Of ROTARY_MODES, those this program may use.
+    modes: tuple = ('joints',)
+    # What a G0 does: 'linear', every axis arrives together (LinuxCNC; FANUC
+    # LRP = 1); 'independent', each at its own rate ("the axes arrive at the
+    # programmed position at different times", Haas 96-8210, p. 244).
+    # Independent rapids move one axis at a time, or are written as G1.
+    rapids: str = field(kw_only=True)
+    # How the tool's axis moves inside a tool centre point block: 'joints'
+    # (the rotary axes linearly) or 'great_circle'.
+    tool_centre_law: str | None = None
+    # How far the control lets the tip leave its line in that mode (FANUC
+    # parameter 19752): counted in every such block's deviation.
+    tool_centre_deviation_mm: float = 0
+    # The mode is entered (and left) with every rotary joint at zero.
+    tool_centre_at_zero: bool = False
+    # A G0 in the mode keeps the tip on its line.
+    tool_centre_rapids: bool = False
+    # Near the singular direction the control changes the axis's law
+    # (Siemens $MC_TRAFO5_POLE_LIMIT); no great circle is written there.
+    pole_limit_deg: float | None = None
+    # G93: 'minutes' (F = 1 / minutes) or 'seconds' (Centroid parameter 56
+    # bit 3), its largest F and the decimals of that word. None: not used.
+    inverse_time: str | None = None
+    inverse_time_max: float | None = None
+    inverse_time_decimals: int | None = None
+    # The length G94 divides by F when a rotary axis moves outside the tool
+    # centre point mode: 'linear_axes' (X Y Z alone; degrees when only rotary
+    # axes move: LinuxCNC) or 'root_sum' (millimetres and degrees in one root:
+    # FANUC). None: not known, and such a block needs inverse time.
+    per_minute: str | None = None
+    # G94 under the tool centre point mode is the tip's speed.
+    tool_centre_per_minute: bool = False
+    # A machine with a rotary axis in the head and neither a tool centre
+    # point nor a plane function may carry the tool length in its words: the
+    # program then fits only the gauge lengths it was posted for.
+    length_in_program: bool = False
+    # Most axes that may move in one block (Siemens 828D: 4).
+    max_axes: int | None = None
+    # (name, value) pairs of the control's own declarations.
+    control: tuple = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, 'modes', tuple(self.modes))
+        pairs = self.control.items() if hasattr(self.control, 'items') else self.control
+        object.__setattr__(self, 'control', tuple(sorted((str(k), v) for k, v in pairs)))
+        if type(self.decimals) is not int or not 0 <= self.decimals <= 9:
+            raise ValueError('rotary_words decimals must be a whole number from 0 to 9')
+        if not (math.isfinite(self.axis_tolerance_deg) and 0 < self.axis_tolerance_deg <= 1):
+            raise ValueError('rotary_words axis_tolerance_deg must be above 0 and at most 1 degree')
+        if 0.5 * 10**-self.decimals > self.axis_tolerance_deg:
+            raise ValueError('the rounding of a rotary word exceeds axis_tolerance_deg; increase decimals or tolerance')
+        if not isinstance(self.reading, str):
+            object.__setattr__(self, 'reading', tuple(self.reading))
+        readings = (self.reading,) if isinstance(self.reading, str) else self.reading
+        if not readings or any(r not in ROTARY_READINGS for r in readings):
+            raise ValueError(
+                f'rotary_words reading must be one of {", ".join(ROTARY_READINGS)}, or one of them for each joint'
+            )
+        if not self.modes or len(set(self.modes)) != len(self.modes) or not set(self.modes) <= set(ROTARY_MODES):
+            raise ValueError(f'rotary_words modes are distinct values from {", ".join(ROTARY_MODES)}')
+        if self.rapids not in ('linear', 'independent'):
+            raise ValueError("rotary_words rapids must be 'linear' or 'independent'")
+        if ('tool_centre_point' in self.modes) != (self.tool_centre_law is not None):
+            raise ValueError(
+                "declare tool_centre_law with the 'tool_centre_point' mode, and only with it: 'joints' or "
+                "'great_circle', how the control moves the tool's axis inside a block"
+            )
+        if self.tool_centre_law not in (None, 'joints', 'great_circle'):
+            raise ValueError("tool_centre_law must be 'joints' or 'great_circle'")
+        if not (math.isfinite(self.tool_centre_deviation_mm) and self.tool_centre_deviation_mm >= 0):
+            raise ValueError('tool_centre_deviation_mm must be finite and not negative')
+        pole = self.pole_limit_deg
+        if pole is not None and not (math.isfinite(pole) and 0 <= pole < 90):
+            raise ValueError('pole_limit_deg must be from 0 to below 90')
+        if self.inverse_time not in (None, 'minutes', 'seconds'):
+            raise ValueError("inverse_time must be 'minutes', 'seconds' or None")
+        if (self.inverse_time is None) != (self.inverse_time_max is None) or (self.inverse_time is None) != (
+            self.inverse_time_decimals is None
+        ):
+            raise ValueError('declare inverse_time together with its largest F (inverse_time_max) and its decimals')
+        if self.inverse_time is not None and not (
+            math.isfinite(self.inverse_time_max)
+            and self.inverse_time_max > 0
+            and type(self.inverse_time_decimals) is int
+            and 0 <= self.inverse_time_decimals <= 9
+        ):
+            raise ValueError('inverse_time_max must be positive and inverse_time_decimals a whole number from 0 to 9')
+        if self.per_minute not in (None, 'linear_axes', 'root_sum'):
+            raise ValueError("per_minute must be 'linear_axes', 'root_sum' or None")
+        if self.max_axes is not None and (type(self.max_axes) is not int or not 1 <= self.max_axes <= 5):
+            raise ValueError('max_axes must be a whole number from 1 to 5')
+
+    def reading_of(self, joint):
+        """How the word of the ``joint``-th rotary joint is read."""
+        return self.reading if isinstance(self.reading, str) else self.reading[joint]
+
+    def declared(self, name, why):
+        """The control's own setting ``name``, refused by name when it is not declared."""
+        for key, value in self.control:
+            if key == name:
+                return value
+        raise ValueError(f'declare {name} in rotary_words control: {why}')
+
+    def option(self, name, default=None):
+        return next((value for key, value in self.control if key == name), default)
+
+
+@dataclass(frozen=True)
+class RotarySetup:
+    """How one setup is posted on a machine with rotary axes.
+
+    ``rotary_deg`` are the joints the setup is indexed to, in the kinematics' order; None takes the first solution of
+    ``Kinematics.reach`` for the setup's tool axis. ``start_rotary_deg`` is where the joints stand when the program
+    starts: a premise, needed when the control turns relative to where it is. ``index_position_mm`` are the machine
+    X, Y, Z the spindle goes to before the joints turn; None when nothing has to turn. ``mode`` is one of the
+    dialect's modes. ``cylinder_radius_mm`` is the wrap radius of the cylindrical mode.
+
+    ``index_moves`` is the way from the setup before, as the job planned it and proved it clear (``Job.programs``): its
+    moves and ``RotaryClamp`` events, in that setup's coordinates. The post then turns the joints in that order, works
+    the brakes where it does, and the program read back must have the tool at the planned places.
+    """
+
+    rotary_deg: tuple | None = None
+    start_rotary_deg: tuple | None = None
+    index_position_mm: tuple | None = None
+    mode: str | None = None
+    cylinder_radius_mm: float | None = None
+    index_moves: tuple = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, 'index_moves', tuple(self.index_moves))
+        if any(not isinstance(e, (Motion, RotaryClamp)) for e in self.index_moves):
+            raise ValueError('index_moves are the Motion and RotaryClamp events that turn the machine to the setup')
+        for name, count in (('rotary_deg', None), ('start_rotary_deg', None), ('index_position_mm', 3)):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            value = tuple(float(v) for v in value)
+            if not all(math.isfinite(v) for v in value) or count is not None and len(value) != count:
+                raise ValueError(f'{name} must be finite numbers' + (f', {count} of them' if count else ''))
+            object.__setattr__(self, name, value)
+        if self.mode is not None and self.mode not in ROTARY_MODES:
+            raise ValueError(f'setup mode must be one of {", ".join(ROTARY_MODES)}')
+        if (self.mode == 'cylindrical') != (self.cylinder_radius_mm is not None) or (
+            self.cylinder_radius_mm is not None
+            and not (math.isfinite(self.cylinder_radius_mm) and self.cylinder_radius_mm > 0)
+        ):
+            raise ValueError("the 'cylindrical' mode needs its cylinder_radius_mm, a positive radius, and only it does")
+
+
 @dataclass(frozen=True)
 class GCodeDialect:
     """Declared word semantics, independent of any brand/profile name.
@@ -465,6 +653,51 @@ class GCodeDialect:
     # the first cutting beam of the program and at every change between
     # them. The decoder tracks the selected process from those codes alone.
     beam_mark: str | None = None
+    # How the control changes the beam's power on the move, without stopping
+    # (BeamPower: the steps of ThermalCut's corner_ramp, the switching of its
+    # fly_cut), from its manual. None: such a change is refused.
+    # 'speed_word': the S word in the block of the move it belongs to, where
+    # S0 is dark. GRBL 1.1 laser mode ($32=1): "Grbl will move continuously
+    # through consecutive motion commands when programmed with a new S spindle
+    # speed (laser power). The spindle PWM pin will be updated instantaneously
+    # through each motion without stopping", and with S0 "Grbl will disable
+    # the laser instantaneously without stopping for the duration of that
+    # motion and future motions until set greater than zero" (Grbl v1.1 Laser
+    # Mode, gnea/grbl doc/markdown/laser_mode.md, "Laser Mode Operation"). S
+    # is never written alone: a block without a move empties the planner
+    # first (gcode.c gc_execute_line step 4, spindle_control.c spindle_sync),
+    # so the machine would stop. Under M4 the power within a move is also
+    # scaled by the real speed over the programmed one (stepper.c
+    # st_prep_buffer, inv_rate); under M3 it holds.
+    # 'analog_output': an output set in step with the motion, LinuxCNC 2.9
+    # M67 E<n> Q<value>: "The actual change of the specified outputs will
+    # happen at the beginning of the next motion command" (M-code reference,
+    # "M67 Analog Output, Synchronized"), and with the beam off M68, which is
+    # "immediate" and breaks blending ("M68 Analog Output, Immediate"). Its S
+    # word cannot do it: the task waits for the motion before it (emctaskmain.cc
+    # emcTaskCheckPreconditions, EMC_SPINDLE_SPEED). The power is then the
+    # output's (beam_power_output, the E number; beam_power_output_max, its Q
+    # at full power) and the spindle word at beam_s_max only enables the beam:
+    # M5 must switch the laser off in the machine's HAL. The value steps at
+    # the start of the move and holds; what the HAL makes of it is the
+    # machine's. Codes: with_commands(beam_power_synchronized='M67',
+    # beam_power_immediate='M68'), or GCodeDialect.linuxcnc(...).
+    # Either way the program must run in a path mode that carries on through
+    # points on one line: LinuxCNC's G61 ("If two sequential moves are exactly
+    # co-linear movement will not stop"), not G61.1 ("movement will stop at the
+    # end of each programmed segment"; G-code reference, G61, G61.1), which a
+    # Machine refuses with it.
+    beam_power_moving: str | None = None
+    beam_power_output: int | None = None
+    beam_power_output_max: float | None = None
+    # The longest time between the start of a move and its power being
+    # output. LinuxCNC sets it in the servo cycle in which the move takes over
+    # (tp.c tpHandleSplitCycle, tpToggleDIOs), so within one servo period
+    # ([EMCMOT]SERVO_PERIOD of the INI file) of the point; GRBL prepares every
+    # move from its first step (stepper.c st_prep_buffer: "Force update
+    # whenever updating block"): None. A beam switched on or off on the move
+    # must be within Machine.tolerance_mm of its point at the move's feed.
+    beam_power_delay_s: float | None = None
     # How the control reads the lead word of a threading move that is
     # neither along Z nor along X (a tapered thread, #54). 'path': the lead
     # along the move itself (LinuxCNC G33: "K follows the drive line
@@ -507,8 +740,13 @@ class GCodeDialect:
     # Inspection Plus: whether each cycle is wrapped in the probe on/off
     # macros O9832/O9833 (installations that switch the probe on).
     probe_switching: bool = False
+    # Rotary words (A, B, C: the words of the machine's Kinematics) and the
+    # modes that go with them; None: the control moves three linear axes.
+    rotary_words: RotaryWords | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
+        if self.rotary_words is not None and not isinstance(self.rotary_words, RotaryWords):
+            raise TypeError('rotary_words must be camlib.post.RotaryWords')
         for key in ('commands', 'work_offsets', 'axes', 'centers', 'fixed_modes'):
             values = tuple(islice(iter(getattr(self, key)), 129))
             if len(values) > 128:
@@ -604,6 +842,7 @@ class GCodeDialect:
             raise ValueError("mark_mode and cut_mode are the process codes of beam_mark='mode'")
         if self.beam_mark is not None and self.beam_s_max is None:
             raise ValueError('beam_mark needs a declared beam (beam_s_max)')
+        self._check_beam_power(letters)
         if self.height_control_word is not None and not re.fullmatch(r'[A-Z][0-9]+', self.height_control_word):
             raise ValueError('height_control_word must be one address with an integer, e.g. P2')
         if self.oriented_edge_deg is not None and not (
@@ -685,6 +924,49 @@ class GCodeDialect:
         if any(not re.fullmatch(r'G[0-9]+(?:\.[0-9]+)?', s) for s in self.work_offsets):
             raise ValueError('work offsets require numeric G codes')
 
+    def _check_beam_power(self, letters):
+        """How the beam's power changes on the move is declared whole or not
+        at all. (Its codes are added with ``with_commands``, so a dialect may
+        still lack them; a Machine may not.)"""
+        moving = self.beam_power_moving
+        output, full, delay = self.beam_power_output, self.beam_power_output_max, self.beam_power_delay_s
+        if moving not in (None, 'speed_word', 'analog_output'):
+            raise ValueError(
+                "beam_power_moving must be None, 'speed_word' (S in the move's own block, GRBL laser mode) or "
+                "'analog_output' (an output in step with the motion, LinuxCNC M67)"
+            )
+        if moving is not None and self.beam_s_max is None:
+            raise ValueError('beam_power_moving needs a declared beam (beam_s_max)')
+        analog = moving == 'analog_output'
+        if (
+            analog != (output is not None)
+            or analog != (full is not None)
+            or (analog and delay is None)
+            or (moving is None and delay is not None)
+        ):
+            raise ValueError(
+                "beam_power_moving='analog_output' needs its output (beam_power_output, the E number), that output's "
+                'value at full power (beam_power_output_max) and its longest delay (beam_power_delay_s, LinuxCNC: the '
+                'servo period), and only it does'
+            )
+
+        def number(value):
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+        if (
+            (output is not None and (type(output) is not int or not 0 <= output <= 63))
+            or (full is not None and not (number(full) and 0 < full <= 1e6))
+            or (delay is not None and not (number(delay) and 0 <= delay <= 1))
+        ):
+            raise ValueError(
+                'beam_power_output must be 0..63, beam_power_output_max a positive value and beam_power_delay_s a '
+                'time of 0..1 s'
+            )
+        if analog and {'E', 'Q'} & set(letters):
+            raise ValueError(
+                "beam_power_moving='analog_output' writes E and Q words, which this dialect uses for something else"
+            )
+
     def compensation_word_free(self):
         return bool(re.fullmatch('[A-Z]', self.compensation_word)) and self.compensation_word not in (
             *self.axes,
@@ -701,8 +983,14 @@ class GCodeDialect:
     @classmethod
     def linuxcnc(cls, **changes):
         """The LinuxCNC 2.9 dialect (RS274NGC words, G54-G59, M6/G43, arc
-        tolerances from its documented defaults), with optional changes."""
-        return replace(cls().with_commands(cycle_return_r='G99'), **changes)
+        tolerances from its documented defaults), with optional changes.
+        ``beam_power_moving='analog_output'`` adds its codes, M67 and M68, and
+        the exact path mode G61 in place of G61.1, which would stop at every
+        power change."""
+        codes = dict(cycle_return_r='G99')
+        if changes.get('beam_power_moving') == 'analog_output':
+            codes.update(beam_power_synchronized='M67', beam_power_immediate='M68', exact_stop='G61')
+        return replace(cls().with_commands(**codes), **changes)
 
     def radius_accepts(self, r1, r2, error=None):
         """Whether the controller accepts circular words whose start and end
@@ -831,13 +1119,91 @@ class Machine:
     # (G32)", Table 3.2 (a) "Ranges of lead sizes that can be specified",
     # p. 25). None: the lead is written at `decimals`, as every word.
     thread_lead_decimals: int | None = field(default=None, kw_only=True)
+    # The rotary joints (camlib.Kinematics), with the part's own coordinates
+    # placed at its part_to_machine: the stored work offset is at the part's
+    # origin there, its axes along the machine's. With it the machine posts
+    # programs in any frame of the part (frame and work_to_machine are not
+    # read), travel is gauge_travel_mm, and a tool table's position_after_mm
+    # is the tip as the control shows it, from the work offset along the
+    # machine's axes.
+    kinematics: object | None = field(default=None, kw_only=True)
+    # How the setup being posted uses them; None: every value unset.
+    rotary_setup: RotarySetup | None = field(default=None, kw_only=True)
+
+    def _check_kinematics(self):
+        from .kinematics import Kinematics
+
+        if self.kinematics is None:
+            if self.rotary_setup is not None:
+                raise ValueError('rotary_setup needs the machine\'s kinematics (camlib.Kinematics)')
+            return
+        if not isinstance(self.kinematics, Kinematics):
+            raise TypeError('kinematics must be camlib.Kinematics')
+        if self.rotary_setup is not None and not isinstance(self.rotary_setup, RotarySetup):
+            raise TypeError('rotary_setup must be camlib.post.RotarySetup')
+        rw = self.dialect.rotary_words
+        if rw is None:
+            raise ValueError(
+                'a machine with rotary axes needs its dialect to say how the control reads their words: '
+                'GCodeDialect(rotary_words=RotaryWords(...))'
+            )
+        words = [j.word for j in self.kinematics.joints]
+        if not isinstance(rw.reading, str) and len(rw.reading) != len(words):
+            raise ValueError(f'rotary_words reading needs one entry for each of the {len(words)} rotary joints')
+        d = self.dialect
+        used = (*d.axes, *d.centers, d.tool_word, d.length_word, d.feed_word, d.speed_word)
+        if any(w in used for w in words):
+            raise ValueError(f'the rotary words {", ".join(words)} already have another meaning in this dialect')
+        frame = self.work_to_machine
+        if (tuple(frame.origin_mm), tuple(frame.x), tuple(frame.y), tuple(frame.z)) != (
+            (0, 0, 0),
+            (1, 0, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+        ):
+            raise ValueError(
+                'a machine with rotary axes places the part with Kinematics.part_to_machine: leave work_to_machine out'
+            )
+        if self.tip_travel_mm is not None:
+            raise ValueError(
+                'tip_travel_mm is one box of tip positions, which a turning table or head has not: declare the '
+                "machine's own axis travel, gauge_travel_mm"
+            )
+        if self.tool_change_position_mode == 'preserve_carriage':
+            raise ValueError('preserve_carriage is a lathe turret without rotary kinematics')
+        if self.schedule_post_feeds:
+            raise ValueError(
+                'schedule_post_feeds is three-axis: with rotary axes the lowering holds every block to the joint limits'
+            )
+        if rw.rapids == 'independent' and self.traverse_feed_mm_min is None:
+            raise ValueError(
+                'declare traverse_feed_mm_min: this control\'s rapids move each axis at its own rate, so a traverse '
+                'along a straight line is written as a feed move'
+            )
 
     def __post_init__(self):
+        self._check_kinematics()
         if self.dialect.beam_mark == 'mode' and not {'mark_mode', 'cut_mode'} <= {
             c.effect for c in self.dialect.commands
         }:
             raise ValueError(
                 "beam_mark='mode' needs the controller's process codes: with_commands(mark_mode=..., cut_mode=...)"
+            )
+        if self.dialect.beam_power_moving == 'analog_output' and not (
+            self.dialect.declares('beam_power_synchronized') and self.dialect.declares('beam_power_immediate')
+        ):
+            raise ValueError(
+                "beam_power_moving='analog_output' needs the control's codes: "
+                "with_commands(beam_power_synchronized='M67', beam_power_immediate='M68')"
+            )
+        if (
+            self.dialect.beam_power_moving is not None
+            and self.dialect.declares('exact_stop')
+            and self.dialect.code('exact_stop') == 'G61.1'
+        ):
+            raise ValueError(
+                "beam_power_moving changes the beam's power without stopping, and this dialect's path mode G61.1 stops "
+                "at the end of every move: declare the exact path mode, with_commands(exact_stop='G61')"
             )
         if self.crash_model is not None:
             from .machine import MachineModel
@@ -1106,9 +1472,22 @@ class Machine:
             'gauge_travel_mm',
             'tool_change_tip_within_mm',
             'thread_lead_decimals',
+            'kinematics',
+            'rotary_setup',
         ):
             if data[key] is None:
                 data.pop(key)
+        if self.kinematics is not None:
+            # The engine's form of the joints; the brakes' codes beside it.
+            data['kinematics'] = self.kinematics.to_dict()
+            clamps = {j.word: list(j.clamp_codes) for j in self.kinematics.joints if j.clamp_codes is not None}
+            if clamps:
+                data['rotary_clamp_codes'] = clamps
+        if 'rotary_setup' in data:
+            # The way between two setups belongs to one program's posting.
+            data['rotary_setup'].pop('index_moves')
+        if data['dialect']['rotary_words'] is None:
+            data['dialect'].pop('rotary_words')
         if self.crash_model is not None:
             # The model's own form, which leaves its unset options out (#561).
             data['crash_model'] = self.crash_model.to_dict()
@@ -1123,6 +1502,9 @@ class Machine:
             data['dialect'].pop('dwell_max_s')
         if data['dialect']['beam_mark'] is None:
             data['dialect'].pop('beam_mark')
+        for key in ('beam_power_moving', 'beam_power_output', 'beam_power_output_max', 'beam_power_delay_s'):
+            if data['dialect'][key] is None:
+                data['dialect'].pop(key)
         if data['dialect']['thread_taper_lead'] is None:
             data['dialect'].pop('thread_taper_lead')
         if not data['dialect']['arc_word_mismatch_mm']:
@@ -1228,6 +1610,8 @@ def _typed(data):
         for k in ('start', 'end', 'center'):
             if k in c:
                 c[k] = tuple(c[k])
+        if 'axis' in m:
+            m['axis'] = axis_law(m['axis'])
         return Motion(curve={'line': Line, 'arc': Arc, 'helix': Helix}[kind](**c), **m)
     value = dict(data)
     kind = value.pop('kind')
@@ -1246,10 +1630,12 @@ def _typed(data):
         'beam': Beam,
         'beam_mark': BeamMark,
         'beam_start': BeamStart,
+        'beam_power': BeamPower,
         'height_control': HeightControl,
         'surface_speed': SurfaceSpeed,
         'feed_per_rev': FeedPerRev,
         'probe': Probe,
+        'rotary_clamp': RotaryClamp,
     }[kind](**value)
 
 
@@ -1543,6 +1929,21 @@ class PostProcessor(_TransactionCopy):
             'with a post whose machine declares one'
         )
 
+    def on_beam_power(self, event):
+        """The beam's power changed on the move (ThermalCut's ``corner_ramp``
+        and ``fly_cut``). A post writes it only as its controller documents
+        it; there is no general way, so the default refuses."""
+        raise self._no_moving_power()
+
+    def _no_moving_power(self):
+        op = getattr(self, '_operation', None)
+        return ValueError(
+            f'{op + ": " if op else ""}the beam\'s power changes on the move (corner_ramp or fly_cut), and this '
+            'controller\'s post writes no such change: its dialect declares no documented way '
+            "(GCodeDialect.beam_power_moving: 'speed_word', GRBL laser mode; 'analog_output', LinuxCNC M67). Plan "
+            'without them, or post for a control that documents one'
+        )
+
     def on_height_control(self, event):
         raise NotImplementedError
 
@@ -1551,6 +1952,14 @@ class PostProcessor(_TransactionCopy):
 
     def on_feed_per_rev(self, event):
         raise NotImplementedError
+
+    def on_rotary_clamp(self, event):
+        """The brake of a rotary joint on or off. The posts of machines with rotary axes write the machine's own codes
+        (``RotaryJoint.clamp_codes``); any other has none."""
+        raise ValueError(
+            f'the program works the brake of rotary joint {event.joint}, and this machine declares no rotary axes: '
+            'declare Machine.kinematics with the joint\'s clamp_codes'
+        )
 
     def on_probe(self, event):
         raise ValueError('this post writes no probing cycles')
@@ -1620,6 +2029,7 @@ class PostProcessor(_TransactionCopy):
                     or getattr(self.machine, 'compensation_unwritten', False)
                 )
             )
+            and not (name == 'on_beam_power' and getattr(self, '_pending_beam_power', None) is not None)
         ):
             raise ValueError(f'{name} emitted no blocks')
         return self._lines[:]
@@ -2071,11 +2481,49 @@ class GCodePost(PostProcessor):
         if d.beam_mark == 'mode' and getattr(self, '_beam_marking', None) is not False:
             self.emit(d.code('cut_mode'))
             self._beam_marking = False
-        self.emit(
-            d.code(d.beam_effect), self.word(d.speed_word, event.power_percent * d.beam_s_max / 100, dimensional=False)
-        )
+        self._fire(event.power_percent)
+
+    def _fire(self, power_percent):
+        """The beam on at a power (0: armed dark), at rest. Its power is the S
+        word, or the analog output that carries it (LinuxCNC M68 sets that at
+        once), with S then only enabling the beam."""
+        d = self.machine.dialect
+        s = power_percent * d.beam_s_max / 100
+        if d.beam_power_moving == 'analog_output':
+            self.emit(d.code('beam_power_immediate'), *self._output_words(power_percent))
+            s = d.beam_s_max
+        self.emit(d.code(d.beam_effect), self.word(d.speed_word, s, dimensional=False))
         self._spindle_on = True
         self._beam_on = True
+
+    def _output_words(self, power_percent):
+        d = self.machine.dialect
+        return (
+            f'E{d.beam_power_output}',
+            self.word('Q', power_percent * d.beam_power_output_max / 100, dimensional=False),
+        )
+
+    def on_beam_power(self, event):
+        """The beam's power changed on the move, as the dialect declares the
+        control documents it (``beam_power_moving``): the S word, written by
+        ``on_motion`` in the next move's block, or the analog output's block
+        before it. With the beam off, the beam is armed dark at rest."""
+        d = self.machine.dialect
+        if d.beam_power_moving is None or d.beam_s_max is None:
+            raise self._no_moving_power()
+        if not getattr(self, '_beam_on', False):
+            if event.power_percent != 0:
+                raise ValueError('a power change on the move needs the beam fired first')
+            if d.beam_mark == 'mode' and getattr(self, '_beam_marking', None) is not False:
+                self.emit(d.code('cut_mode'))
+                self._beam_marking = False
+            self._fire(0)
+        elif d.beam_power_moving == 'analog_output':
+            self.emit(d.code('beam_power_synchronized'), *self._output_words(event.power_percent))
+        else:
+            self._pending_beam_power = self.word(
+                d.speed_word, event.power_percent * d.beam_s_max / 100, dimensional=False
+            )
 
     def on_beam_mark(self, event):
         """Marking beam on, as the dialect declares the machine marks
@@ -2094,11 +2542,7 @@ class GCodePost(PostProcessor):
         if d.beam_mark == 'mode' and getattr(self, '_beam_marking', None) is not True:
             self.emit(d.code('mark_mode'))
             self._beam_marking = True
-        self.emit(
-            d.code(d.beam_effect), self.word(d.speed_word, event.power_percent * d.beam_s_max / 100, dimensional=False)
-        )
-        self._spindle_on = True
-        self._beam_on = True
+        self._fire(event.power_percent)
 
     def on_height_control(self, event):
         d = self.machine.dialect
@@ -2459,7 +2903,10 @@ class GCodePost(PostProcessor):
         if carried and (isinstance(c, Arc) or effect not in ('rapid', 'linear')):
             raise ValueError('cutter compensation turns on/off over a straight G0/G1 move')
         self._pending_compensation = None
-        self.emit(d.code(effect), *carried, *self.words(addresses, values))
+        power, self._pending_beam_power = getattr(self, '_pending_beam_power', None), None
+        if power is not None and effect == 'rapid':
+            raise ValueError('a beam power change is written in the block of a fed move')
+        self.emit(d.code(effect), *carried, *self.words(addresses, values), power)
 
     def tap(self, motion):
         """A tapping pair: the downward motion is the whole cycle; the return
@@ -2679,6 +3126,9 @@ class GCodeDecoder(_TransactionCopy):
         # The beam process the decoded program selected (beam_mark='mode':
         # True marking, False cutting, None before its first selection).
         self.beam_marking = None
+        # beam_power_moving='analog_output': the power the output was last set
+        # to with the beam off (M68), for the beam word that follows.
+        self.beam_output = None
         # Probing cycles: the declared stylus ball (or cutter) radii, and
         # the O-word labels already used in this program.
         self.probes = frozenset(
@@ -2972,8 +3422,10 @@ class GCodeDecoder(_TransactionCopy):
         if len(effects) == 1 and effects[0] in ('rapid', 'linear', 'arc_cw', 'arc_ccw'):
             if self.cycle_active:
                 raise ValueError('canned cycle still active: cancel it (G80) before other motion')
+            # The power belongs to the move: it takes effect at its start.
+            power = self._moving_power(effects[0], values)
             motion = self._motion(effects[0], values, context)
-            return [] if motion is None else [motion]
+            return power if motion is None else [*power, motion]
         radius = {'radius_left', 'radius_right', 'radius_off'}
         if (
             d.compensation_with_move
@@ -3098,15 +3550,33 @@ class GCodeDecoder(_TransactionCopy):
                     raise ValueError('NC beam without a declared beam_s_max')
                 if effect == 'spindle_off':
                     self.rpm = 0
+                    self.beam_output = None
                     output.append(Beam(0))
                 else:
                     if effect != d.beam_effect or self.tool_pending:
                         raise ValueError('NC beam word differs from the declared beam_effect')
                     used.add(d.speed_word)
                     s = values.get(d.speed_word)
-                    if s is None or not 0 < s <= d.beam_s_max:
+                    # Fired at S, or armed dark (S0) on a control that changes
+                    # S on the move, or enabled at full S with the power on
+                    # its analog output.
+                    analog = d.beam_power_moving == 'analog_output'
+                    if (
+                        s is None
+                        or not 0 <= s <= d.beam_s_max
+                        or (analog and s != d.beam_s_max)
+                        or (s == 0 and d.beam_power_moving is None)
+                    ):
                         raise ValueError('NC beam power S outside 0..beam_s_max')
-                    self.rpm = s
+                    if analog and self.beam_output is None:
+                        raise ValueError('NC beam on before its analog output is set (beam_power_immediate)')
+                    power = self.beam_output if analog else s / d.beam_s_max * 100
+                    # The spindle words' state: running while the beam is
+                    # armed, dark or not.
+                    self.rpm = s or d.beam_s_max
+                    if power == 0:
+                        output.append(BeamPower(0))
+                        continue
                     if d.beam_mark == 'mode':
                         if self.beam_marking is None:
                             raise ValueError('NC beam on before its process (mark_mode or cut_mode) is selected')
@@ -3116,7 +3586,31 @@ class GCodeDecoder(_TransactionCopy):
                         # one; the role is the source event's, the power the
                         # word's.
                         marking = d.beam_mark == 'power' and context is not None and context.get('beam_mark') is True
-                    output.append((BeamMark if marking else Beam)(s / d.beam_s_max * 100))
+                    output.append((BeamMark if marking else Beam)(power))
+            elif effect in ('beam_power_synchronized', 'beam_power_immediate'):
+                at_rest = effect == 'beam_power_immediate'
+                if d.beam_power_output is None or d.beam_power_output_max is None:
+                    raise ValueError('NC beam output without a declared beam_power_output')
+                if (
+                    self.tool_pending
+                    or self.active is None
+                    or self.active.tool not in self.beams
+                    or at_rest == bool(self.rpm)
+                ):
+                    raise ValueError(
+                        'NC beam output: it is set at once only with the beam off, and in step with the motion only '
+                        'with it fired or armed'
+                    )
+                used |= {'E', 'Q'}
+                if values.get('E') != d.beam_power_output:
+                    raise ValueError('NC beam output number differs from beam_power_output')
+                q = values.get('Q')
+                if q is None or not 0 <= q <= d.beam_power_output_max:
+                    raise ValueError('NC beam output Q outside 0..beam_power_output_max')
+                if at_rest:
+                    self.beam_output = q / d.beam_power_output_max * 100
+                else:
+                    output.append(BeamPower(q / d.beam_power_output_max * 100))
             elif effect in ('mark_mode', 'cut_mode'):
                 if (
                     d.beam_mark != 'mode'
@@ -3231,6 +3725,20 @@ class GCodeDecoder(_TransactionCopy):
         if set(values) - used:
             raise ValueError('unused/unsupported NC words: ' + str(sorted(set(values) - used)))
         return output
+
+    def _moving_power(self, effect, values):
+        """The power word of a fed move's block (beam_power_moving
+        'speed_word'), taken out of ``values``: a BeamPower at the start of
+        the move, or nothing when the block has none."""
+        d = self.machine.dialect
+        if d.beam_power_moving != 'speed_word' or d.speed_word not in values:
+            return []
+        if effect == 'rapid' or not self.rpm or self.active is None or self.active.tool not in self.beams:
+            raise ValueError('NC beam power in a move needs a fed move with the beam fired or armed')
+        s = values.pop(d.speed_word)
+        if not 0 <= s <= d.beam_s_max:
+            raise ValueError('NC beam power S outside 0..beam_s_max')
+        return [BeamPower(s / d.beam_s_max * 100)]
 
     def _motion(self, effect, values, context):
         d = self.machine.dialect
@@ -4093,6 +4601,11 @@ class NativeGCodeDecoder(GCodeDecoder):
             or self.machine.dialect.x_diameter
             or self.feed_rev is not None
             or self.regroup_pending
+            or (
+                # A move's block may carry the beam power that belongs to it.
+                self.machine.dialect.beam_power_moving == 'speed_word'
+                and self.machine.dialect.speed_word in line.split(';', 1)[0].upper()
+            )
         ):
             return super().read_line(line, context)
         if self.ended:
@@ -4352,7 +4865,20 @@ class PostEngine:
     ``min(machine.tolerance_mm, setup_tolerance_mm)`` without changing
     ``machine.tolerance_mm`` for position matching, output comparison or other
     machine checks.
+
+    A machine with rotary axes (``Machine.kinematics``) gets ``camlib.multiaxis_post.RotaryPostEngine``: the same
+    lifecycle, with the tool's tip and axis compared.
     """
+
+    def __new__(cls, machine=None, *args, **kwargs):
+        if cls is PostEngine and getattr(machine, 'kinematics', None) is not None:
+            from .multiaxis_post import RotaryPostEngine
+
+            # A post may need more of the engine than the common one does (a
+            # bevel head's beam: examples/bevel_head_post.py).
+            post = args[0] if args else kwargs.get('post')
+            return object.__new__(getattr(post, 'engine_type', RotaryPostEngine))
+        return object.__new__(cls)
 
     def __init__(self, machine, post=GCodePost, *, decoder=NativeGCodeDecoder, lowering=None, setup_tolerance_mm=None):
         self.machine = machine
@@ -4457,6 +4983,8 @@ class PostEngine:
             # Declared by the machine's owner: its controller applies a
             # whole compensation amount from its own setup, with no word.
             settings['compensation_unwritten'] = True
+        if m.dialect.beam_power_delay_s is not None:
+            settings['beam_power_delay_s'] = m.dialect.beam_power_delay_s
         if m.schedule_post_feeds:
             from .dynamics import _settings
 
@@ -4654,6 +5182,7 @@ class PostEngine:
                 and not getattr(post, '_cycle_open', False)
                 and not decoder.cycle_queue
                 and not getattr(post, '_pending_compensation', None)
+                and getattr(post, '_pending_beam_power', None) is None
             ):
                 decoder.validate_initialized()
                 if decoder.active is None or decoder.length is None or decoder.offset is None or decoder.tool_pending:
@@ -4733,6 +5262,61 @@ class PostEngine:
             i += 1
         return post, decoder, blocks, actual, tuple(effects), held
 
+    def _checked_format(self, events, originals, ranges, cancel, check, renumber=False, refusal=None):
+        """Write a batch and ``check(actual, blocks, held)`` it: (post, decoder, chunk). ``refusal``: what the native
+        batch of the default post already refused it for. Where it is refused for words that, rounded, broke a feed
+        limit the plan keeps, those moves are written once more, as fast as their words allow
+        (``IntentSession.slower_feeds``), and checked again. A batch that passes is written as it always was."""
+        try:
+            written = self._format(events, originals, ranges, cancel, renumber)
+        except ValueError as error:
+            raise refusal or error
+        if refusal is None:
+            try:
+                return self._accepted(written, check)
+            except ValueError as error:
+                refusal = error
+        again = self._slowed(events, originals, written[3])
+        if again is None:
+            raise refusal
+        try:
+            return self._accepted(self._format(*again, ranges, cancel, renumber), check)
+        except ValueError:
+            self._session.check_cancel(cancel)
+            raise refusal from None
+
+    def _accepted(self, written, check):
+        post, decoder, blocks, actual, effects, held = written
+        return post, decoder, self._checked_chunk(check(actual, blocks, held), blocks, effects)
+
+    def _slowed(self, events, originals, actual):
+        """(events, originals) of a refused batch with each move slowed whose rounded words alone broke a feed limit;
+        None where there is none."""
+        feeds = self._slower_feeds(events, actual)
+        if feeds is None:
+            return None
+        slowed = [e if f is None else dict(e, motion=dict(e['motion'], feed_mm_min=f)) for e, f in zip(events, feeds)]
+        if self.lowering is None and not self.machine.schedule_post_feeds:
+            # The hooks are given these themselves (`_format`).
+            originals = [o if f is None else replace(o, feed_mm_min=f) for o, f in zip(originals, feeds)]
+        return slowed, originals
+
+    def _slower_feeds(self, events, actual):
+        """The feed to write each event at whose words alone broke a feed limit, None for the others; None where there
+        is none at all."""
+        m = self.machine
+        step = (25.4 if m.output_units == 'inch' else 1) * 10.0**-m.decimals
+        try:
+            feeds = [
+                feed
+                for k in range(0, len(events), 64)
+                for feed in self._session.slower_feeds(_json(events[k : k + 64]), _json(actual[k : k + 64]), step)
+            ]
+        except ValueError:
+            # What was refused stays refused, for its own reason.
+            return None
+        return None if all(f is None for f in feeds) else feeds
+
     @staticmethod
     def _checked_chunk(raw, blocks, effects):
         # Called only after native validation/commit. Snapshot from the exact event
@@ -4755,12 +5339,14 @@ class PostEngine:
         source = [_event_data(e) for e in events]
         fast = self._default_motions(self.post, self.decoder)
         d = self.decoder
+        refusal = None
         if (
             fast is not None
             and source
             and d.tap_return is None
             and not d.cycle_active
             and not getattr(self.post, '_cycle_open', False)
+            and getattr(self.post, '_pending_beam_power', None) is None
             and not d.cycle_queue
             and all(e['kind'] == 'motion' and e['motion']['kind'] != 'tap' for e in source)
         ):
@@ -4768,17 +5354,21 @@ class PostEngine:
             d.validate_initialized()
             if d.active is None or d.length is None or d.offset is None or d.tool_pending:
                 raise ValueError('NC motion with unknown attribution/tool/length/offset')
-            raw, position, plane, placed = self._session.consume_default(
-                _json(source), fast, d.position, d.units, d.plane, d.active.tool, tuple(self.post._placed), cancel
-            )
-            d.position, d.plane = tuple(position), plane
-            self.post._placed = tuple(placed)
-            if plane is not None:
-                d.ready.add('plane')
-                # As in _format_default: the post's plane follows the batch.
-                self.post._plane = plane
-            self.post._operation = source[-1]['motion']['operation']
-            return Chunk(raw)
+            try:
+                raw, position, plane, placed = self._session.consume_default(
+                    _json(source), fast, d.position, d.units, d.plane, d.active.tool, tuple(self.post._placed), cancel
+                )
+            except ValueError as error:
+                refusal = error
+            else:
+                d.position, d.plane = tuple(position), plane
+                self.post._placed = tuple(placed)
+                if plane is not None:
+                    d.ready.add('plane')
+                    # As in _format_default: the post's plane follows the batch.
+                    self.post._plane = plane
+                self.post._operation = source[-1]['motion']['operation']
+                return Chunk(raw)
         originals = [
             e
             if isinstance(
@@ -4797,10 +5387,12 @@ class PostEngine:
                     Beam,
                     BeamMark,
                     BeamStart,
+                    BeamPower,
                     HeightControl,
                     SurfaceSpeed,
                     FeedPerRev,
                     Probe,
+                    RotaryClamp,
                 ),
             )
             else _typed(d)
@@ -4811,13 +5403,15 @@ class PostEngine:
             if self.machine.schedule_post_feeds
             else source
         )
-        post, decoder, blocks, actual, effects, held = self._format(
-            prepared, originals, [(0.0, 1.0)] * len(source), cancel
-        )
-        out = self._checked_chunk(
-            self._session.consume(_json(source), _json(actual), _json(blocks), cancel, _held_blocks_json(held)),
-            blocks,
-            effects,
+        post, decoder, out = self._checked_format(
+            prepared,
+            originals,
+            [(0.0, 1.0)] * len(source),
+            cancel,
+            lambda actual, blocks, held: self._session.consume(
+                _json(source), _json(actual), _json(blocks), cancel, _held_blocks_json(held)
+            ),
+            refusal=refusal,
         )
         self.post = post
         self.decoder = decoder
@@ -4907,19 +5501,55 @@ class PostEngine:
         preview = json.loads(self._session.preview(max_segments, cancel))
         events = [p['event'] for p in preview]
         ranges = [p['source_fraction_interval'] for p in preview]
-        post, decoder, blocks, actual, effects, held = self._format(
-            events, [self._sources[p['source']] for p in preview], ranges, cancel, renumber=True
-        )
-        out = self._checked_chunk(
-            self._session.check_lowered(_json(ranges), _json(actual), _json(blocks), cancel, _held_blocks_json(held)),
-            blocks,
-            effects,
+        post, decoder, out = self._checked_format(
+            events,
+            [self._sources[p['source']] for p in preview],
+            ranges,
+            cancel,
+            lambda actual, blocks, held: self._session.check_lowered(
+                _json(ranges), _json(actual), _json(blocks), cancel, _held_blocks_json(held)
+            ),
+            renumber=True,
         )
         self.post = post
         self.decoder = decoder
         # Sources whose last segment was in this batch are complete.
         del self._sources[: sum(r[1] == 1.0 for r in ranges)]
         return out
+
+    def _write_stretch(self, source, typed, written, cancel, feeds=None):
+        """Write and read one stretch of controller compensation (`_post_stretch`): (post, decoder, blocks, decoded
+        events with every move on the path the controller runs, held blocks). ``feeds``: other feeds than the plan's
+        for some of the events."""
+        curves = iter(written)
+        post = deepcopy(self.post, _machine_memo(self.machine))
+        decoder = self._clone_decoder()
+        decoder.begin_stretch()
+        blocks, read, held = [], [], []
+        for data, original, feed in zip(source, typed, feeds or [None] * len(typed)):
+            self._session.check_cancel(cancel)
+            kind = data['kind']
+            event = replace(original, curve=next(curves)) if kind == 'motion' else original
+            if feed is not None:
+                event = replace(event, feed_mm_min=feed)
+            post.position_mm = decoder.position
+            post.source_event = original
+            post.source_fraction = (0.0, 1.0) if kind == 'motion' else None
+            name = 'on_' + ('motion' if kind == 'motion' else kind)
+            placed = post._placed
+            block = post._call(name, event)
+            if post.machine is not self.machine:
+                raise ValueError('hook changed the machine definition')
+            decoded = decoder.read(block, _context(data))
+            if decoder.ended or decoder.tool_pending:
+                raise ValueError('event ended program or left a partial tool transition')
+            post._hold_placed(name, placed, decoder.held)
+            blocks.append(block)
+            read.append(decoded)
+            held.append(list(decoder.held))
+        path = decoder.end_stretch()
+        actual = [[path[e.index] if isinstance(e, StretchMove) else e for e in r] for r in read]
+        return post, decoder, blocks, actual, held
 
     def _post_stretch(self, first, iterator, cancel):
         """Post one stretch of controller compensation by a whole amount:
@@ -4930,7 +5560,10 @@ class PostEngine:
         (``written_path``), the decoder reads the stretch and replays the
         controller's offset (``GCodeDecoder.end_stretch``), and each
         replayed move is checked against its planned one, in checked batches
-        of at most 64 events. A stretch may be of any length."""
+        of at most 64 events. A stretch may be of any length. Where the
+        rounded words alone make a replayed move break a feed limit, the
+        stretch is written again with that move as fast as its replayed path
+        allows (``_checked_format``)."""
         events = [first]
         off = False
         while True:
@@ -4964,32 +5597,19 @@ class PostEngine:
                     'offsets the written arc): post with lowering=LoweringOptions(native_arcs=True) on a machine '
                     'that takes it'
                 )
-        written = iter(written_path([t.curve for t in motions], typed[0].side, typed[0].amount_mm))
-        post = deepcopy(self.post, _machine_memo(self.machine))
-        decoder = self._clone_decoder()
-        decoder.begin_stretch()
-        blocks, read, held = [], [], []
-        for data, original in zip(source, typed):
-            self._session.check_cancel(cancel)
-            kind = data['kind']
-            event = replace(original, curve=next(written)) if kind == 'motion' else original
-            post.position_mm = decoder.position
-            post.source_event = original
-            post.source_fraction = (0.0, 1.0) if kind == 'motion' else None
-            name = 'on_' + ('motion' if kind == 'motion' else kind)
-            placed = post._placed
-            block = post._call(name, event)
-            if post.machine is not self.machine:
-                raise ValueError('hook changed the machine definition')
-            decoded = decoder.read(block, _context(data))
-            if decoder.ended or decoder.tool_pending:
-                raise ValueError('event ended program or left a partial tool transition')
-            post._hold_placed(name, placed, decoder.held)
-            blocks.append(block)
-            read.append(decoded)
-            held.append(list(decoder.held))
-        path = decoder.end_stretch()
-        actual = [[path[e.index] if isinstance(e, StretchMove) else e for e in r] for r in read]
+        written = written_path([t.curve for t in motions], typed[0].side, typed[0].amount_mm)
+        post, decoder, blocks, actual, held = self._write_stretch(source, typed, written, cancel)
+        # A feed per revolution set inside the stretch is not F per minute.
+        feeds = None
+        if not any(isinstance(t, FeedPerRev) for t in typed):
+            feeds = self._slower_feeds(source, [[e.to_dict() for e in a] for a in actual])
+        if feeds is not None:
+            try:
+                post, decoder, blocks, actual, held = self._write_stretch(source, typed, written, cancel, feeds)
+            except ValueError:
+                # Not writable at another feed: refused below as it was
+                # written first, for its own reason.
+                self._session.check_cancel(cancel)
         for start in range(0, len(source), 64):
             self._session.check_cancel(cancel)
             end = min(start + 64, len(source))

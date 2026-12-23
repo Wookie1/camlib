@@ -309,14 +309,21 @@ class PythonPosts(unittest.TestCase):
             engine = PostEngine(machine, decoder=decoder)
             engine.begin(p)
             engine.consume(p.events[:3])
-            with self.assertRaisesRegex(ValueError, 'decoded motion.*normal acceleration'):
-                engine.consume((source,))
-            self.assertEqual(engine.position_mm, p.initial_position_mm)
-            # Retry the same id after lowering AUTHORED feed explicitly; no
-            # machine or post tolerance is raised to force acceptance.
-            good = engine.consume((replace(source, feed_mm_min=599),))
+            # Radius 2.0004 at 600 mm/min is 49.990 mm/s2, within 49.995; the
+            # written radius 2 is 50. The plan keeps the limit, so the arc is
+            # written at 600 sqrt(49.995 / 50) = 599.96999925, a step down (it
+            # was refused).
+            good = engine.consume((source,))
+            self.assertIn('F599.969', good.data['lines'][-1]['text'])
             self.assertEqual(good.data['checked'][0]['event_index'], 3)
             self.assertEqual(good.data['nominal_normal_acceleration']['source_feed_curves_checked'], 1)
+            engine.finish()
+            # At 599 both keep it: written as planned.
+            engine = PostEngine(machine, decoder=decoder)
+            engine.begin(p)
+            engine.consume(p.events[:3])
+            slower = engine.consume((replace(source, feed_mm_min=599),))
+            self.assertRegex(slower.data['lines'][-1]['text'], r'F599$')
             engine.finish()
 
         class SlightlyFaster(GCodePost):

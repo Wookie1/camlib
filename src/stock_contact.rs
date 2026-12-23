@@ -391,12 +391,12 @@ impl<C: CancelSignal> Search<'_, C> {
     }
     /// The cutter's lowest height at radius `r`, under which a pose removes
     /// everything above it in its footprint. None for cutters that narrow
-    /// toward the spindle (lollipop, dovetail): they leave material above
+    /// toward the spindle (lollipop, dovetail, barrel): they leave material above
     /// their widest section, so they certify no removal here.
     fn bottom_at_radius(&self, r: f64) -> Option<f64> {
         let c = &self.tool.definition().cutter;
         let radius = c.diameter_mm / 2.;
-        if r > radius || c.shape.undercuts() {
+        if r > radius || c.undercuts() {
             return None;
         }
         Some(match c.shape {
@@ -416,6 +416,9 @@ impl<C: CancelSignal> Search<'_, C> {
                 included_angle_rad: a,
                 tip_diameter_mm: d,
             } => (r - d / 2.).max(0.) / (a / 2.).tan(),
+            CutterShape::Barrel { .. } | CutterShape::TaperedBall { .. } => {
+                return self.tool.cutter().tip_height_at_radius(r);
+            }
         })
     }
     /// A fixed earlier pose must cover EVERY point in a tile and reach its old
@@ -961,7 +964,7 @@ mod index_update_tests {
             upper_mm: 10.,
         };
         let mut cells = vec![top; nx * ny];
-        let mut index = HeightIndex::new(&spec, &cells, true, &|| false).unwrap();
+        let mut index = HeightIndex::new(&spec, &cells, true, &crate::stock::NEVER).unwrap();
         for positions in [
             vec![0],
             (0..16).map(|i| (nx * 17) + 32 + i).collect(),
@@ -988,7 +991,7 @@ mod index_update_tests {
                     }
                 }
                 index.update(&cells, nx, &changes);
-                let rebuilt = HeightIndex::new(&spec, &cells, false, &|| false).unwrap();
+                let rebuilt = HeightIndex::new(&spec, &cells, false, &crate::stock::NEVER).unwrap();
                 for (a, b) in index.nodes.iter().zip(&rebuilt.nodes) {
                     assert_eq!((a.lower, a.upper), (b.lower, b.upper));
                 }

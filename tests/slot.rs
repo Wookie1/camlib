@@ -1586,6 +1586,7 @@ fn air_intent_requires_committed_clearance_and_never_clears_stock() {
             center: [8., 12., 9.], plane: Plane::Xy, sweep_rad: TAU,
         },
         feed_mm_min: Some(600.),
+        axis: Default::default(),
     };
     let mut air = Motion {
         id: 2, kind: MoveKind::Air, feed_mm_min: Some(2400.),
@@ -2263,6 +2264,7 @@ fn a_cancelled_step_scene_rebuild_is_redone() {
                         end: [p[0] + 1., p[1], p[2]],
                     },
                     feed_mm_min: None,
+                    axis: Default::default(),
                 },
             );
             assert!(s.generation() > g);

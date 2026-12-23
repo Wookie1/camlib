@@ -334,7 +334,7 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::Value::Null,
         }
-        .prepare(0., 1e-5, &|| false)
+        .prepare(0., 1e-5, &crate::stock::NEVER)
         .unwrap()
     }
     fn fan(center_height: f64) -> Vec<[Vec3; 3]> {
@@ -345,7 +345,7 @@ mod tests {
     }
     fn certified(triangles: Vec<[Vec3; 3]>) -> bool {
         prepare(triangles)
-            .convex_solid(&mut SurfaceWork::default(), &|| false)
+            .convex_solid(&mut SurfaceWork::default(), &crate::stock::NEVER)
             .unwrap()
     }
     #[test]
@@ -410,19 +410,36 @@ mod tests {
     fn compare_support(surface: &PreparedSurface, heights: &[f64], radius: f64, directions: usize) {
         let mut indexed_work = SurfaceWork::default();
         let mut full_work = SurfaceWork::default();
-        assert!(surface.convex_solid(&mut indexed_work, &|| false).unwrap());
+        assert!(
+            surface
+                .convex_solid(&mut indexed_work, &crate::stock::NEVER)
+                .unwrap()
+        );
         for &height in heights {
             for i in 0..directions {
                 let angle = i as f64 * std::f64::consts::TAU / directions as f64;
                 let normal = [angle.cos(), angle.sin()];
                 let projection = |p: Point| p[0] * normal[0] + p[1] * normal[1];
                 let actual = surface
-                    .convex_slice_support(height, radius, normal, &mut indexed_work, &|| false)
+                    .convex_slice_support(
+                        height,
+                        radius,
+                        normal,
+                        &mut indexed_work,
+                        &crate::stock::NEVER,
+                    )
                     .unwrap();
                 let expected = (0..surface.prism_count())
                     .filter_map(|index| {
                         surface
-                            .slice_support(index, height, radius, normal, &mut full_work, &|| false)
+                            .slice_support(
+                                index,
+                                height,
+                                radius,
+                                normal,
+                                &mut full_work,
+                                &crate::stock::NEVER,
+                            )
                             .unwrap()
                     })
                     .map(projection)
@@ -450,7 +467,7 @@ mod tests {
                 .unwrap();
         let mesh: SurfaceMesh =
             serde_json::from_value(saved["operations"][0]["surface"].clone()).unwrap();
-        let surface = mesh.prepare(2., 1e-5, &|| false).unwrap();
+        let surface = mesh.prepare(2., 1e-5, &crate::stock::NEVER).unwrap();
         compare_support(&surface, &[4.5, 6., 8.], 2.01, 32);
     }
     #[test]
@@ -472,10 +489,14 @@ mod tests {
             ..Default::default()
         };
         // Work is counted, never capped: a large prior count still completes.
-        assert!(surface.convex_solid(&mut exhausted, &|| false).unwrap());
         assert!(
             surface
-                .convex_solid(&mut SurfaceWork::default(), &|| false)
+                .convex_solid(&mut exhausted, &crate::stock::NEVER)
+                .unwrap()
+        );
+        assert!(
+            surface
+                .convex_solid(&mut SurfaceWork::default(), &crate::stock::NEVER)
                 .unwrap()
         );
         assert!(
@@ -486,7 +507,7 @@ mod tests {
         // Work is counted, never capped.
         assert!(
             surface
-                .convex_slice_support(3., 1., [1., 0.], &mut exhausted, &|| false)
+                .convex_slice_support(3., 1., [1., 0.], &mut exhausted, &crate::stock::NEVER)
                 .is_ok()
         );
     }

@@ -2033,7 +2033,10 @@ impl WaterlinePlan {
                         cutter.shape,
                         CutterShape::Ball | CutterShape::Flat | CutterShape::Bull { .. }
                     ) && cutter.center_cutting,
-                    "this operation needs a center-cutting ball, flat or bull-nose end mill".into(),
+                    format!(
+                        "this operation needs a center-cutting ball, flat or bull-nose end mill{}",
+                        cutter.shape.why_not_upright()
+                    ),
                 ),
                 (
                     !matches!(cutter.shape, CutterShape::Flat | CutterShape::Bull { .. })
@@ -3308,6 +3311,7 @@ impl WaterlinePlan {
             kind,
             curve,
             feed_mm_min: feed,
+            axis: Default::default(),
         };
         if let Some(depth) = &self.move_depth {
             depth.check(&motion, stock, cancel)?;
@@ -3478,6 +3482,7 @@ impl WaterlinePlan {
                             kind: *kind,
                             curve: curve.clone(),
                             feed_mm_min: *feed,
+                            axis: Default::default(),
                         },
                         stock,
                         cancel,

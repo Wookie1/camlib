@@ -100,7 +100,7 @@ mod tests {
     use std::{cell::Cell, sync::atomic::AtomicUsize};
     #[test]
     fn ordered_results_and_non_sync_cancellation_join_every_worker() {
-        let v = ordered(32, 4, &|| false, |i, _| Ok(31 - i), |_| Ok(())).unwrap();
+        let v = ordered(32, 4, &crate::stock::NEVER, |i, _| Ok(31 - i), |_| Ok(())).unwrap();
         assert_eq!(v, (0..32).rev().collect::<Vec<_>>());
         let entered = AtomicUsize::new(0);
         let ended = AtomicUsize::new(0);
@@ -133,7 +133,7 @@ mod tests {
             ordered(
                 32,
                 4,
-                &|| false,
+                &crate::stock::NEVER,
                 |_, _| Ok(10usize),
                 |n| {
                     total += n;
@@ -151,7 +151,7 @@ mod tests {
             ordered(
                 8,
                 2,
-                &|| false,
+                &crate::stock::NEVER,
                 |i, _| {
                     if i == 0 {
                         panic!("worker test")

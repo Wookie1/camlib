@@ -8,6 +8,7 @@ number always describes a toolpath whose correctness is tested.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 import json
 import math
@@ -15,7 +16,7 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-for path in (ROOT / "python", ROOT / "python" / "tests"):
+for path in (ROOT / "python", ROOT / "python" / "tests", ROOT / "examples"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
@@ -696,6 +697,107 @@ def _vcarve_flat_bottom():
     )
 
 
+# --- milling: round a rotary axis --------------------------------------------
+
+
+def _rotary_options(tools, operations, stock):
+    return dict(
+        stock=stock,
+        tools=tools,
+        operations=operations,
+        revision="bench",
+        initial_position_mm=(0, 0, 45),
+    )
+
+
+def _rotary_post(*joints):
+    """A LinuxCNC mill with rotary tables: "A", about X on the work's own axis, alone for work round a bar, or carrying
+    a table "C" with the tool centre point kinematics for a tool that turns while it cuts."""
+
+    def posting(program, machine):
+        import camlib
+        from camlib.post import RotarySetup, post_setups
+        import linuxcnc_rotary_post as linuxcnc
+
+        tables = dict(
+            A=camlib.RotaryJoint(
+                "A",
+                "work",
+                (-1, 0, 0),
+                (0, 0, 0),
+                9000,
+                **(dict(wraps=True) if len(joints) == 1 else dict(travel_deg=(-120, 120))),
+            ),
+            C=camlib.RotaryJoint("C", "work", (0, 0, -1), (0, 0, 0), 9000, wraps=True),
+        )
+        centre = {} if len(joints) == 1 else dict(tool_centre_words=("M428", "M429"), tool_length_wired=True)
+        words = linuxcnc.rotary_words(
+            decimals=3, axis_tolerance_deg=0.02, wrapped=(False,) * len(joints), inverse_time_decimals=4, **centre
+        )
+        # The tables turn with the spindle high over them.
+        start = RotarySetup(start_rotary_deg=(0,) * len(joints), index_position_mm=(0, 0, 400))
+        machine = replace(
+            machine,
+            dialect=type(machine.dialect).linuxcnc(rotary_words=words, dwell_max_s=1e5),
+            kinematics=camlib.Kinematics(tuple(tables[j] for j in joints)),
+            rotary_setup=start,
+        )
+        return dict(machine=machine, write=lambda: post_setups([(program, start)], machine).text)
+
+    return posting
+
+
+def _wrap_engrave():
+    import camlib
+    import test_rotary as t
+
+    # The Mondrian panel of the flat engraving, 40 mm of it along and 40 round a 60 mm bar.
+    ball = camlib.ToolAssembly(
+        "ball1",
+        camlib.BallEndMill("ball1", diameter=1, flute_length=4, overall_length=60),
+        30,
+        70,
+        (camlib.HolderSection(30, 70, 8, 8),),
+    )
+    flat = camlib.mondrian_trace("engrave", ball, (2, 2), 40, 0, -0.2, 0.5, 5, **CUT, tool_number=1, length_register=1)
+    return _rotary_options((ball,), (camlib.Wrap(flat, t.AXIS, 30),), camlib.DexelStockSpec.round_bar(30, 0, 44, 0.4))
+
+
+def _wrap_pocket():
+    import camlib
+    import test_rotary as t
+
+    tool = t.end_mill(6)
+    return _rotary_options(
+        (tool,),
+        (camlib.Wrap(t.pocket(tool), t.AXIS, 20, walls=camlib.RadialWalls(1)),),
+        camlib.DexelStockSpec.round_bar(20, 0, 18, 0.4),
+    )
+
+
+def _rotary_square():
+    import camlib
+    import test_rotary as t
+
+    tool = t.end_mill(8)
+    common = dict(
+        t.CUT,
+        tool=tool,
+        surface=t.square_bar(10, 40),
+        axis=t.AXIS,
+        x_mm=(0, 40),
+        floor_radius_mm=5,
+        clearance_radius_mm=25,
+    )
+    operations = (
+        camlib.RotaryRoughing(
+            "rough", stock_radius_mm=17, stepdown_mm=2, stepover_mm=3, allowance_mm=0.4, rows="along", **common
+        ),
+        camlib.RotaryFinishing("finish", stepover=camlib.PassDistance(3), pattern="helix", **common),
+    )
+    return _rotary_options((tool,), operations, camlib.DexelStockSpec((0, -12, -12), (40, 12, 12), 0.4))
+
+
 # --- milling: surfaces ------------------------------------------------------
 
 
@@ -1124,6 +1226,24 @@ def _plasma_common_line():
     return _options(t.job(t.cut(count=4)))
 
 
+def _plasma_bevel():
+    """A plate with a 30 degree V bevel all round, its corners looped (#19), on tri-dexel stock."""
+    import test_bevel as t
+
+    return _options(t.job(cell=1))
+
+
+def _plasma_bevel_post(program, machine):
+    """Written for the bevel head of the regression suite: LinuxCNC, a rotator about the vertical and a tilt whose axes
+    meet above the nozzle."""
+    from camlib.post import RotarySetup
+    import test_bevel as t
+
+    start = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=(0, 0, 400))
+    head = replace(t.linuxcnc(t.bridge_mill()), motion_policy=machine.motion_policy, rapid_mm_min=machine.rapid_mm_min)
+    return dict(machine=head, write=lambda: t.heads.post_linuxcnc_bevel(((program, start),), head).text)
+
+
 def _plasma_edge_starts():
     from test_thermal import wincnc_edge_start_job
 
@@ -1371,6 +1491,54 @@ def _lathe_bar_over_size():
             camlib.TurnFinish("finish", "cnmg", feed_mm_rev=0.1, rpm=1200, z_to_mm=-40),
         ),
     )()
+
+
+def _mill_turn(name):
+    """A mill-turn job (#15) of the regression suite, streamed as one run."""
+
+    def build():
+        import test_millturn as t
+
+        return getattr(t, name)().simulation_options(run_id=name.replace("_", "-"))
+
+    return build
+
+
+def _mill_turn_seconds(job, plan):
+    """{operation: seconds} of a mill-turn program at its programmed feeds, without acceleration: a milling block takes
+    as long as the plan says, C axis included; a turning move its path at its feed, a rapid the slowest of its axes."""
+    from camlib.simulation import curve_length
+
+    per_op = defaultdict(float)
+    for event in plan.events:
+        if event["kind"] == "block":
+            per_op[event["block"]["operation"]] += event["block"]["seconds"]
+        elif event["kind"] == "program" and event["event"]["kind"] == "motion":
+            m = event["event"]["motion"]
+            if m["feed_mm_min"] is None:
+                ways = zip(m["curve"]["start"], m["curve"]["end"], job.axes.rapid_mm_min)
+                per_op[m["operation"]] += 60 * max(abs(b - a) / rate for a, b, rate in ways)
+            else:
+                per_op[m["operation"]] += 60 * curve_length(m["curve"]) / m["feed_mm_min"]
+    return dict(total=sum(per_op.values()), per_op=per_op)
+
+
+def _mill_turn_post(name):
+    """Its program for a LinuxCNC lathe: written, read back and run again."""
+
+    def posting(program, machine):
+        import test_millturn as t
+
+        job = getattr(t, name)()
+        plan = job.plan()
+        return dict(machine=machine, write=lambda: plan.post(t.linuxcnc()).text, seconds=_mill_turn_seconds(job, plan))
+
+    return posting
+
+
+def _multiaxis(name):
+    """A five-axis finishing part (#6), its operation and its tri-dexel stock."""
+    return lambda: _options(getattr(_support("multiaxis_parts"), name)())
 
 
 WORKLOADS = (
@@ -1828,6 +1996,30 @@ WORKLOADS = (
         {"plaque-flat": ("Pocket", 37), "plaque-carve": ("VCarve", 37)},
         _vcarve_flat_bottom,
     ),
+    Workload(
+        "wrap-engrave",
+        "mill",
+        "Engrave a 40 mm Mondrian panel round a 60 mm bar",
+        {"engrave": ("Wrap", 4)},
+        _wrap_engrave,
+        posting=_rotary_post("A"),
+    ),
+    Workload(
+        "wrap-pocket-radial",
+        "mill",
+        "Pocket round a 40 mm bar, its walls finished along radii off centre",
+        {"slot": ("Wrap", 4)},
+        _wrap_pocket,
+        posting=_rotary_post("A"),
+    ),
+    Workload(
+        "rotary-square-bar",
+        "mill",
+        "Rough a square bar round from square stock, then finish it in one helix",
+        {"rough": ("RotaryRoughing", 4), "finish": ("RotaryFinishing", 4)},
+        _rotary_square,
+        posting=_rotary_post("A"),
+    ),
     Workload("flat", "mill", "Flat areas of a stepped part", {"flats": ("Flat", 38)}, _flat, _stepped_target),
     Workload(
         "flat-cad-walls",
@@ -2087,6 +2279,14 @@ WORKLOADS = (
         posting=_plasma_edge_post,
     ),
     Workload(
+        "plasma-bevel",
+        "thermal",
+        "A plate with a 30 degree V bevel all round, its four corners turned in loops, on tri-dexel stock",
+        {"bevel": ("BevelCut", 19)},
+        _plasma_bevel,
+        posting=_plasma_bevel_post,
+    ),
+    Workload(
         "lathe-shaft",
         "lathe",
         "Face, rough and finish a stepped shaft",
@@ -2222,11 +2422,77 @@ WORKLOADS = (
         _lathe_second_chucking,
     ),
     Workload(
+        "swarf-twisted",
+        "mill",
+        "A twisted wall cut with the side of an end mill whose axis follows it, on tri-dexel stock",
+        {"wall": ("Swarf", 6)},
+        lambda: _support("swarf").twisted_setup(),
+        posting=_rotary_post("A", "C"),
+    ),
+    Workload(
+        "swarf-upright",
+        "mill",
+        "The same operation round an upright boss, where the axis never turns",
+        {"boss": ("Swarf", 6)},
+        lambda: _support("swarf").upright_setup(),
+    ),
+    Workload(
         "lathe-bar-over-size",
         "lathe",
         "First chucking from a bar well over the largest diameter: the finish feeds out up the wall roughing left",
         {"face": ("TurnFace", 49), "rough": ("TurnRough", 50), "finish": ("TurnFinish", 51)},
         _lathe_bar_over_size,
+    ),
+    Workload(
+        "multiaxis-dome",
+        "mill",
+        "Constant-stepover passes over a dome with a ball leading 15 degrees",
+        {"finish": ("MultiaxisFinish", 6)},
+        _multiaxis("dome_job"),
+        posting=_rotary_post("A", "C"),
+    ),
+    Workload(
+        "multiaxis-blade",
+        "mill",
+        "Rows by scallop height along a twisted blade side with a leading bull-nose cutter, its axis smoothed",
+        {"finish": ("MultiaxisFinish", 6)},
+        _multiaxis("blade_job"),
+        posting=_rotary_post("A", "C"),
+    ),
+    Workload(
+        "multiaxis-cavity",
+        "mill",
+        "A trench floor under a high wall the tool leans away from to keep its holder clear",
+        {"finish": ("MultiaxisFinish", 6)},
+        _multiaxis("cavity_job"),
+        posting=_rotary_post("A", "C"),
+    ),
+    Workload(
+        "mill-turn-shaft",
+        "millturn",
+        "A shaft turned, cross drilled and flatted with live tools, and finished, on one stock",
+        {
+            "facing": ("TurnFace", 49),
+            "rough": ("TurnRough", 50),
+            "cross-hole": ("Drilling", 15),
+            "flat": ("CentrelinePasses", 15),
+            "finish": ("TurnFinish", 51),
+        },
+        _mill_turn("shaft_job"),
+        posting=_mill_turn_post("shaft_job"),
+    ),
+    Workload(
+        "mill-turn-hexagon",
+        "millturn",
+        "A hexagon on the end of a shaft, milled by C and X together",
+        {
+            "facing": ("TurnFace", 49),
+            "rough": ("TurnRough", 50),
+            "finish": ("TurnFinish", 51),
+            "hexagon": ("Contour", 15),
+        },
+        _mill_turn("hexagon_job"),
+        posting=_mill_turn_post("hexagon_job"),
     ),
 )
 

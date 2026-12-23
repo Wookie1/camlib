@@ -2,19 +2,27 @@
 //!
 //! Physical dimensions, calibration bounds, axis ownership and controller
 //! routes are supplied by the caller. This module never controls a machine.
-//! Convex solids translate continuously; rotating index mechanisms require
-//! caller-declared complete swept envelopes, not sampled rotary poses (#2).
+//! Convex solids translate continuously, and turn with the rotary joints the
+//! machine's kinematics declare (`rotary`, #3). Tool changers are not part of
+//! that chain: they need caller-declared complete swept envelopes.
 mod geometry;
+mod lathe;
+mod rotary;
 mod session;
+pub(crate) use lathe::{Lathe, LathePath, LatheStock, LatheTool, WorkSpindle};
+pub use rotary::{JointContact, JointMoveReport};
 pub use session::Session;
 
 use crate::{
+    kinematics::{Kinematics, Side},
     motion::{Vec3, WorkFrame},
     stock::CancelSignal,
+    tool::PreparedAssembly,
     verification::Status,
 };
 pub use geometry::Solid;
 use geometry::{Budget, Shape, add, point, sub};
+use rotary::{Carrier, Measure, Rig, measures};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,6 +46,11 @@ pub enum Mount {
     Head,
     Table,
     Workpiece,
+    /// Turns with the declared rotary joint `joint` (its place in
+    /// `Kinematics::joints`) and with every joint that carries that one.
+    Rotary {
+        joint: usize,
+    },
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +150,16 @@ pub struct Model {
     pub tool_change_routes: BTreeMap<String, ToolRoute>,
     pub program_end_route_mm: Vec<[Option<f64>; 3]>,
     pub options: Options,
+    /// The machine's rotary joints. With them the work's coordinates are the
+    /// part's: `workpiece` bodies and shared stock are placed by
+    /// `Kinematics::part_to_machine` and turn with the last work side joint.
+    /// Left out of the written form when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinematics: Option<Kinematics>,
+    /// Where the rotary joints stand at the start, beside
+    /// `initial_axes_mm`. Absent: every one at its zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_rotary_rad: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -191,10 +214,28 @@ fn transform(frame: &WorkFrame, p: Vec3) -> Vec3 {
     add(vector(frame, p), frame.origin_mm)
 }
 
+/// The sections of a tool assembly as enclosing prisms, tip at the origin.
+fn assembly_shapes<C: CancelSignal>(
+    tool: &PreparedAssembly,
+    resolution: f64,
+    work: &mut Budget<'_, C>,
+) -> Result<Vec<Shape>, String> {
+    crate::verification::parts(tool)?
+        .iter()
+        .map(|part| {
+            let r = part.radius.max_over(part.min, part.max);
+            Shape::cylinder(r, [part.min, part.max], resolution, work)
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 struct Placed {
     id: String,
     shapes: Vec<Shape>,
+    /// What carries it, and the whole body's and each shape's measure.
+    carrier: Carrier,
+    measures: Vec<Measure>,
     coefficients: Vec3,
     workpiece: bool,
     tip: bool,
@@ -205,6 +246,56 @@ pub struct Prepared {
     bodies: BTreeMap<String, Vec<Placed>>,
     allowed: BTreeSet<[String; 2]>,
     digest: String,
+    rig: Rig,
+}
+impl Prepared {
+    fn allows(&self, a: &str, b: &str) -> bool {
+        let mut p = [a.to_string(), b.to_string()];
+        p.sort();
+        self.allowed.contains(&p)
+    }
+    /// Every declared body as it is with `tool` selected ("" for none).
+    fn state(&self, tool: &str) -> Result<Vec<Placed>, String> {
+        let mut bodies = vec![];
+        for (id, variants) in &self.bodies {
+            let variant = if variants.len() == 1
+                && self
+                    .model
+                    .bodies
+                    .iter()
+                    .find(|b| &b.id == id)
+                    .unwrap()
+                    .indexed_solids
+                    .is_empty()
+            {
+                &variants[0]
+            } else {
+                variants
+                    .iter()
+                    .find(|b| b.id == tool)
+                    .ok_or("indexed body state missing")?
+            };
+            let mut b = variant.clone();
+            b.id = id.clone();
+            bodies.push(b);
+        }
+        Ok(bodies)
+    }
+    /// The tool assembly as a body, its shapes placed with every joint at
+    /// zero.
+    fn tool_body(&self, shapes: Vec<Shape>) -> Placed {
+        let carrier = self.rig.spindle();
+        Placed {
+            id: "@tool".into(),
+            measures: measures(&self.rig, &shapes, carrier),
+            shapes,
+            carrier,
+            coefficients: self.model.coefficients(Mount::Head),
+            workpiece: false,
+            tip: true,
+            enclosure_only: true,
+        }
+    }
 }
 impl Model {
     pub fn prepare(&self, cancel: &impl CancelSignal) -> Result<Prepared, String> {
@@ -225,12 +316,36 @@ impl Model {
             return Err("machine model needs version 1, mm, identities, work offset, controller reference and finite positive checking budgets".into());
         }
         self.work_to_machine.validate()?;
-        if self.work_to_machine.z != [0., 0., 1.]
-            || self.process == Process::Turning
-                && (self.work_to_machine.x != [1., 0., 0.]
-                    || self.work_to_machine.y != [0., 1., 0.])
+        if self.kinematics.is_none()
+            && (self.work_to_machine.z != [0., 0., 1.]
+                || self.process == Process::Turning
+                    && (self.work_to_machine.x != [1., 0., 0.]
+                        || self.work_to_machine.y != [0., 1., 0.]))
         {
-            return Err("machine model supports upright three-axis milling and XZ turning; tilted/rotary kinematics require #2/#5".into());
+            return Err("a tilted work frame needs the machine's rotary joints: declare MachineModel.kinematics. Without them the model covers upright three-axis milling and XZ turning".into());
+        }
+        let rig = Rig::new(self)?;
+        if let Some(start) = self.initial_rotary_rad {
+            for (k, &at) in start.iter().enumerate() {
+                let Some(joint) = rig.turns.get(k) else {
+                    if at != 0. {
+                        return Err(
+                            "initial_rotary_rad gives an angle for a rotary joint the kinematics do not declare".into(),
+                        );
+                    }
+                    continue;
+                };
+                if !at.is_finite()
+                    || at.abs() > 1e6
+                    || joint.travel.is_some_and(|[lo, hi]| at < lo || at > hi)
+                {
+                    return Err(format!(
+                        "rotary joint {} starts at {:.3}°, outside its declared travel",
+                        joint.word,
+                        at.to_degrees()
+                    ));
+                }
+            }
         }
         if !range_ok(self.work_error_min_mm, self.work_error_max_mm) || !point(self.initial_axes_mm)
         {
@@ -362,6 +477,16 @@ impl Model {
                     b.id
                 ));
             }
+            if let Mount::Rotary { joint } = b.mount
+                && joint >= rig.turns.len()
+            {
+                return Err(format!(
+                    "machine body {} is mounted on rotary joint {joint}, and the model's kinematics declare {} (counted from 0)",
+                    b.id,
+                    rig.turns.len()
+                ));
+            }
+            let carrier = rig.mount(b.mount);
             let mut variants = vec![];
             let states: Vec<_> = if b.indexed_solids.is_empty() {
                 vec![(String::new(), &b.solids)]
@@ -387,17 +512,17 @@ impl Model {
                 for s in parts {
                     let shape = s.prepare(o.tolerance_mm, &mut work)?;
                     shapes.push(if b.mount == Mount::Workpiece {
-                        shape.transformed(
-                            |p| transform(&self.work_to_machine, p),
-                            |p| vector(&self.work_to_machine, p),
-                        )
+                        let place = rig.place.frame();
+                        shape.transformed(|p| transform(&place, p), |p| vector(&place, p))
                     } else {
                         shape
                     });
                 }
                 variants.push(Placed {
                     id: state,
+                    measures: measures(&rig, &shapes, carrier),
                     shapes,
+                    carrier,
                     coefficients: self.coefficients(b.mount),
                     workpiece: b.mount == Mount::Workpiece,
                     tip: false,
@@ -441,7 +566,7 @@ impl Model {
                 validate_waypoint(p)?;
             }
             for b in &self.bodies {
-                if r.replaces.contains(&b.id) && b.mount != Mount::Head {
+                if r.replaces.contains(&b.id) && rig.mount(b.mount).side != Some(Side::Head) {
                     return Err(format!("route {id} may only replace head-mounted bodies"));
                 }
                 if !b.indexed_solids.is_empty() && !r.replaces.contains(&b.id) {
@@ -457,25 +582,24 @@ impl Model {
             bodies,
             allowed,
             digest: crate::verification::identity(self)?,
+            rig,
         })
     }
     fn coefficients(&self, mount: Mount) -> Vec3 {
-        std::array::from_fn(|k| match mount {
-            Mount::Fixed => 0.,
-            Mount::Head => {
-                if self.axes[k].drive == Drive::Table {
-                    0.
-                } else {
-                    1.
-                }
-            }
-            Mount::Table | Mount::Workpiece => {
-                if self.axes[k].drive == Drive::Table {
-                    -1.
-                } else {
-                    0.
-                }
-            }
+        let side = match mount {
+            Mount::Fixed => None,
+            Mount::Head => Some(Side::Head),
+            Mount::Table | Mount::Workpiece => Some(Side::Work),
+            Mount::Rotary { joint } => self
+                .kinematics
+                .as_ref()
+                .and_then(|k| k.joints.get(joint))
+                .map(|j| j.side),
+        };
+        std::array::from_fn(|k| match (side, self.axes[k].drive) {
+            (Some(Side::Head), Drive::Head | Drive::Fixed) => 1.,
+            (Some(Side::Work), Drive::Table) => -1.,
+            _ => 0.,
         })
     }
 }

@@ -5,8 +5,8 @@
 //! JSON machine states everything the Python one does; only the optional
 //! settings a posted definition leaves out when unset may be left out
 //! (`max_normal_accel_mm_s2`, `max_axis_feed_mm_min`, `motion_policy`,
-//! `schedule_post_feeds`, `crash_model`). The checks are those of the Python
-//! dataclasses, with the same messages.
+//! `schedule_post_feeds`, `crash_model`, `kinematics`). The checks are those
+//! of the Python dataclasses, with the same messages.
 use crate::motion::{Capabilities, Plane, Vec3, WorkFrame};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -80,6 +80,25 @@ pub struct Dialect {
     /// the beam word) or none (marking is refused). Left out when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beam_mark: Option<String>,
+    /// How the control changes the beam's power on the move, without
+    /// stopping (`Event::BeamPower`: ramps at corners, fly cutting), from its
+    /// manual: `'speed_word'` (the S word in the block of the move it belongs
+    /// to: GRBL 1.1 laser mode) or `'analog_output'` (an output set in step
+    /// with the motion, LinuxCNC `M67 E- Q-`, and at rest `M68`; the beam's
+    /// power is then that output's, and the spindle word at `beam_s_max` only
+    /// enables it). None: such a change is refused. Left out when unset, as
+    /// its three settings are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_power_moving: Option<String>,
+    /// The analog output's number (E) and its value at full power (Q).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_power_output: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_power_output_max: Option<f64>,
+    /// The longest time between the start of a move and its power being
+    /// output (LinuxCNC: a servo period); none where none is documented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_power_delay_s: Option<f64>,
     /// How this control reads the lead word of a threading move that is
     /// neither along Z nor along X (a tapered thread, #54): `'path'`, the
     /// lead along the move itself (LinuxCNC G33: "K follows the drive line
@@ -104,6 +123,10 @@ pub struct Dialect {
     #[serde(deserialize_with = "present")]
     pub probe_fast_feed_mm_min: Option<f64>,
     pub probe_switching: bool,
+    /// How the control reads the words of the machine's rotary axes. Left out
+    /// when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_words: Option<super::rotary::RotaryWords>,
 }
 
 /// One entry of the machine tool table (`camlib.post.ToolSetting`).
@@ -211,6 +234,19 @@ pub struct Machine {
     /// at `decimals`, as every word. Left out when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_lead_decimals: Option<u32>,
+    /// The rotary axes, with the part placed at `part_to_machine`: the stored
+    /// work offset is at the part's origin there. `frame` and
+    /// `work_to_machine` are then not read. Left out when unset, as are the
+    /// two below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinematics: Option<crate::kinematics::Kinematics>,
+    /// How the setup being posted uses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_setup: Option<super::rotary::RotarySetup>,
+    /// The M codes that engage and release each rotary axis's brake, by its
+    /// word.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rotary_clamp_codes: std::collections::BTreeMap<String, [String; 2]>,
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -260,7 +296,7 @@ pub(crate) const DEFAULT_EFFECTS: [&str; 41] = [
     "bore_stop_cycle",
     "tap_synchronized",
 ];
-pub(crate) const CYCLE_EFFECTS: [&str; 10] = [
+pub(crate) const CYCLE_EFFECTS: [&str; 12] = [
     "cycle_return_r",
     "tap_cycle",
     "tap_cycle_left",
@@ -271,6 +307,8 @@ pub(crate) const CYCLE_EFFECTS: [&str; 10] = [
     "thread_synchronized",
     "mark_mode",
     "cut_mode",
+    "beam_power_synchronized",
+    "beam_power_immediate",
 ];
 pub(crate) const LATHE_EFFECTS: [&str; 3] = ["css_on", "css_limit", "feed_per_rev"];
 pub(crate) const OPTIONAL_EFFECTS: [&str; 4] = [
@@ -511,6 +549,7 @@ impl Dialect {
         if self.beam_mark.is_some() && self.beam_s_max.is_none() {
             return Err("beam_mark needs a declared beam (beam_s_max)".into());
         }
+        self.validate_beam_power(&letters)?;
         if let Some(w) = &self.height_control_word {
             let b = w.as_bytes();
             if b.len() < 2 || !b[0].is_ascii_uppercase() || !b[1..].iter().all(u8::is_ascii_digit) {
@@ -653,6 +692,69 @@ impl Dialect {
         }
         Ok(())
     }
+    /// How the beam's power changes on the move is declared whole or not at
+    /// all.
+    fn validate_beam_power(&self, letters: &[&str]) -> Result<(), String> {
+        let analog = match self.beam_power_moving.as_deref() {
+            None | Some("speed_word") => false,
+            Some("analog_output") => true,
+            Some(_) => {
+                return Err(
+                    "beam_power_moving must be None, 'speed_word' (S in the move's own block, GRBL laser mode) or 'analog_output' (an output in step with the motion, LinuxCNC M67)"
+                        .into(),
+                );
+            }
+        };
+        if self.beam_power_moving.is_some() && self.beam_s_max.is_none() {
+            return Err("beam_power_moving needs a declared beam (beam_s_max)".into());
+        }
+        if analog != self.beam_power_output.is_some()
+            || analog != self.beam_power_output_max.is_some()
+            || analog && self.beam_power_delay_s.is_none()
+            || self.beam_power_moving.is_none() && self.beam_power_delay_s.is_some()
+        {
+            return Err(
+                "beam_power_moving='analog_output' needs its output (beam_power_output, the E number), that output's value at full power (beam_power_output_max) and its longest delay (beam_power_delay_s, LinuxCNC: the servo period), and only it does"
+                    .into(),
+            );
+        }
+        if self.beam_power_output.is_some_and(|e| e > 63)
+            || self
+                .beam_power_output_max
+                .is_some_and(|q| !(q.is_finite() && 0. < q && q <= 1e6))
+            || self
+                .beam_power_delay_s
+                .is_some_and(|s| !(s.is_finite() && (0. ..=1.).contains(&s)))
+        {
+            return Err(
+                "beam_power_output must be 0..63, beam_power_output_max a positive value and beam_power_delay_s a time of 0..1 s"
+                    .into(),
+            );
+        }
+        if analog
+            && (!self.declares("beam_power_synchronized") || !self.declares("beam_power_immediate"))
+        {
+            return Err(
+                "beam_power_moving='analog_output' needs the control's codes: with_commands(beam_power_synchronized='M67', beam_power_immediate='M68')"
+                    .into(),
+            );
+        }
+        if self.beam_power_moving.is_some()
+            && self
+                .commands
+                .iter()
+                .any(|c| c.effect == "exact_stop" && c.code == "G61.1")
+        {
+            return Err(
+                "beam_power_moving changes the beam's power without stopping, and this dialect's path mode G61.1 stops at the end of every move: declare the exact path mode, with_commands(exact_stop='G61')"
+                    .into(),
+            );
+        }
+        if analog && ["E", "Q"].iter().any(|w| letters.contains(w)) {
+            return Err("beam_power_moving='analog_output' writes E and Q words, which this dialect uses for something else".into());
+        }
+        Ok(())
+    }
     pub fn declares(&self, effect: &str) -> bool {
         self.commands.iter().any(|c| c.effect == effect)
     }
@@ -735,6 +837,7 @@ impl Machine {
                     .into(),
             );
         }
+        super::rotary::validate(self)?;
         if let Some(controller) = &self.controller {
             controller.validate(self)?;
         }
