@@ -1,6 +1,6 @@
 use camlib::{
     facing::TraverseAxis,
-    finishing::{FinishPattern, ParallelOperation, ParallelPlan},
+    finishing::{FinishPattern, ParallelOperation, ParallelPlan, PassAngle},
     motion::{Curve, Motion, MoveKind},
     pocket::Operation,
     stock::{CancelSignal, Stock},
@@ -1041,7 +1041,7 @@ fn pass_angle_rows_run_along_it_and_finish_the_roof() {
         (-90., TraverseAxis::Y),
     ] {
         let mut angled = operation(&m);
-        angled.pass_angle_deg = Some(degrees);
+        angled.pass_angle_deg = Some(PassAngle::Degrees(degrees));
         let mut plain = operation(&m);
         plain.axis = axis;
         let (a, b) = (motions_of(angled), motions_of(plain));
@@ -1054,7 +1054,7 @@ fn pass_angle_rows_run_along_it_and_finish_the_roof() {
     let (u, n) = ([a.cos(), a.sin()], [-a.sin(), a.cos()]);
     for one_way in [false, true] {
         let mut op = operation(&m);
-        op.pass_angle_deg = Some(30.);
+        op.pass_angle_deg = Some(PassAngle::Degrees(30.));
         op.one_way = one_way;
         // The rows themselves: without the links between them (#39), which
         // run across the rows.
@@ -1119,15 +1119,15 @@ fn pass_angle_is_refused_off_the_raster_and_against_axis_y() {
         ParallelPlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).err().unwrap()
     };
     let mut op = operation(&m);
-    op.pass_angle_deg = Some(30.);
+    op.pass_angle_deg = Some(PassAngle::Degrees(30.));
     op.axis = TraverseAxis::Y;
     let error = refused(op);
     assert!(error.contains("disagree"), "{error}");
     let mut op = operation(&m);
-    op.pass_angle_deg = Some(f64::NAN);
+    op.pass_angle_deg = Some(PassAngle::Degrees(f64::NAN));
     assert!(refused(op).contains("must be finite"));
     let mut op = operation(&m);
-    op.pass_angle_deg = Some(30.);
+    op.pass_angle_deg = Some(PassAngle::Degrees(30.));
     op.stepover_mm = 0.;
     op.pattern = FinishPattern::Radial {
         center_mm: [12., 12.],
@@ -1142,7 +1142,7 @@ fn pass_angle_is_refused_off_the_raster_and_against_axis_y() {
     assert!(error.contains("raster pattern only"), "{error}");
     // Axis y with 90 degrees agrees.
     let mut op = operation(&m);
-    op.pass_angle_deg = Some(90.);
+    op.pass_angle_deg = Some(PassAngle::Degrees(90.));
     op.axis = TraverseAxis::Y;
     assert!(ParallelPlan::prepare(op, &m.tools[0], spec, m.initial_position_mm, 1, &cancel).is_ok());
 }
@@ -1324,6 +1324,137 @@ fn axial_stock_raises_or_lowers_the_cuts_by_the_difference() {
             let roof = 4. + q[0].min(24. - q[0]) / 3.;
             let actual = curves.iter().map(|c| swept_height(c, q)).fold(10f64, f64::min);
             assert!(actual >= roof + floor - 1e-7, "{q:?}: swept to {actual}, roof {roof}, stock {floor}");
+        }
+    }
+}
+
+/// #39: the pass angle chosen for the part, against a sweep of given angles by the time their moves take, at the same
+/// scallop. The part is an arch, 14 mm round, 28 mm long and 16 mm wide, turned 30 degrees; its flanks reach 35 degrees
+/// of slope. With `slope_aware_stepover` the scallop is held by the rows' own spacing. Without it each angle is given
+/// the stepover that leaves the same mean scallop, worked out here from the arch itself: on a flank at `f` from the top,
+/// rows at `e` from square across lie `1 / sqrt(1 - sin^2 f sin^2 e)` of the stepover apart, and the scallop goes with
+/// the square of that. The moves of the angle chosen are those of the same angle given.
+#[test]
+fn chosen_pass_angle_is_within_a_few_percent_of_the_best_of_a_sweep() {
+    use camlib::{
+        limits::Limits,
+        planar::{Boundary, Component, PlanarRegion},
+        stock::{HeightBounds, StockSpec},
+    };
+    let m = fixture();
+    const TURN: f64 = 30.;
+    const ROUND: f64 = 14.;
+    let half = (8f64 / ROUND).asin();
+    let place = |along: f64, across: f64| {
+        let (sin, cos) = TURN.to_radians().sin_cos();
+        [22. + along * cos - across * sin, 22. + along * sin + across * cos]
+    };
+    let at = |along: f64, f: f64| {
+        let p = place(along, ROUND * f.sin());
+        [p[0], p[1], 4. + ROUND * (f.cos() - half.cos())]
+    };
+    let mut facets = vec![];
+    for k in 0..48 {
+        let [f, g] = [k, k + 1].map(|k| half * (k as f64 / 24. - 1.));
+        let q = [at(-14., f), at(14., f), at(14., g), at(-14., g)];
+        facets.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
+    }
+    let region = [(-13.5, -7.5), (13.5, -7.5), (13.5, 7.5), (-13.5, 7.5)].map(|(x, y)| {
+        let p = place(x, y);
+        [p[0], p[1], 0.]
+    });
+    let mut op = operation(&m);
+    op.surface = mesh(facets);
+    op.limits = Some(Limits {
+        contain: Some(PlanarRegion {
+            version: 1,
+            units: "mm".into(),
+            name: "arch".into(),
+            boundary_error_mm: 0.,
+            source: serde_json::Value::Null,
+            components: vec![Component { outer: Boundary { vertices: region.to_vec() }, holes: vec![] }],
+        }),
+        avoid: vec![],
+    });
+    op.contain_by = Some(camlib::finishing::ContainBy::Center);
+    let spec = StockSpec { min_mm: [0.; 3], max_mm: [44., 44., 10.], cell_size_mm: 1., ..m.stock.height().unwrap().clone() };
+    // Cut down already, so that no entry meets stock: only the time is asked for.
+    let mut low = Stock::new(spec.clone()).unwrap().snapshot();
+    low.cells.fill(HeightBounds { lower_mm: 1., upper_mm: 1. });
+    let low = Stock::from_snapshot(low).unwrap();
+    let tool = m.tools[0].prepare().unwrap();
+    let run = |op: &ParallelOperation| {
+        let mut plan =
+            ParallelPlan::prepare(op.clone(), &m.tools[0], &spec, m.initial_position_mm, 1, &NEVER).unwrap();
+        let mut stock = low.clone();
+        let (mut moves, mut minutes, mut cut) = (vec![], 0., 0.);
+        while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
+            let (a, b) = (motion.curve.start(), motion.curve.end());
+            let length = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt();
+            // The rapid rate is this test's: any machine's that is well above the feed.
+            minutes += length / motion.feed_mm_min.unwrap_or(5000.);
+            if motion.kind == MoveKind::Cut {
+                cut += length;
+            }
+            let delta = stock.preview_sweep(&tool, &motion, 1., m.sweep, &NEVER).unwrap();
+            stock.apply_delta(&delta).unwrap();
+            moves.push((motion.kind, a, b));
+        }
+        (60. * minutes, cut, moves, plan.report().pass_direction.clone())
+    };
+    let stepover = op.stepover_mm;
+    // The stepover for the mean scallop of rows square across the arch.
+    let even = |degrees: f64| {
+        let e = (degrees - TURN - 90.).to_radians();
+        let reach = (7.5 / (ROUND + 2.)).asin();
+        let mean = (0..1000)
+            .map(|k| 1. / (1. - (reach * (k as f64 + 0.5) / 1000.).sin().powi(2) * e.sin().powi(2)))
+            .sum::<f64>()
+            / 1000.;
+        stepover / mean.sqrt()
+    };
+    for sloped in [true, false] {
+        op.slope_aware_stepover = sloped;
+        op.stepover_mm = stepover;
+        let given = |degrees: f64| {
+            let mut op = op.clone();
+            op.pass_angle_deg = Some(PassAngle::Degrees(degrees));
+            if !sloped {
+                op.stepover_mm = even(degrees);
+            }
+            op
+        };
+        let mut auto = op.clone();
+        auto.pass_angle_deg = Some(PassAngle::Auto);
+        let (_, _, moves, direction) = run(&auto);
+        let direction = direction.unwrap();
+        let chosen = direction.angle_deg;
+        let mut same = op.clone();
+        same.pass_angle_deg = Some(PassAngle::Degrees(chosen));
+        let (_, _, again, none) = run(&same);
+        assert!(none.is_none());
+        assert_eq!(moves, again, "the angle chosen and the same angle given");
+
+        let (seconds, cut, _, _) = run(&given(chosen));
+        let sweep: Vec<(f64, f64)> = (0..12).map(|k| 15. * k as f64).map(|a| (a, run(&given(a)).0)).collect();
+        let best = sweep.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+        let worst = sweep.iter().map(|s| s.1).fold(0., f64::max);
+        assert!(seconds <= 1.05 * best, "{chosen} takes {seconds}: {sweep:?}");
+        // The sweep has something to choose between.
+        assert!(worst > 1.1 * best, "{sweep:?}");
+        // And the path the choice rested on is the path cut, but for the links and the last row, which here are some
+        // 43 mm in 850.
+        let figures = direction.candidates.iter().find(|c| c.angle_deg == chosen).unwrap();
+        assert!((cut / figures.path_mm - 1.).abs() < 0.1, "{cut} cut: {figures:?}");
+        // A sweep of the estimates orders the angles as the moves do, where they are far enough apart to tell.
+        for (a, time) in &sweep {
+            let Some(estimate) = direction.candidates.iter().find(|c| c.angle_deg == *a) else {
+                panic!("no figures at {a}: {direction:?}");
+            };
+            if *time > 1.2 * best {
+                let own = figures.seconds.unwrap();
+                assert!(estimate.seconds.unwrap() > own, "{a} takes {time}: {estimate:?} for {figures:?}");
+            }
         }
     }
 }

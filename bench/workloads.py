@@ -1038,6 +1038,15 @@ def _parallel_dome_arcs():
     return dict(config, operations=(op,))
 
 
+def _parallel_direction(**options):
+    # An arched bar at 35 degrees on a plate, the rows spaced by the slope across them (#39): along a machine axis
+    # against the direction chosen for the part.
+    def build():
+        return _options(_support("arched_bar").job(slope_aware_stepover=True, **options))
+
+    return build
+
+
 def _parallel_linked():
     # The same rows joined at their ends by a cut along the part instead of a retract and a new entry (#693).
     config = _options(_roof())
@@ -2106,6 +2115,20 @@ WORKLOADS = (
         "Parallel finishing of a dome and its floor, rows as arcs in their plane and linked",
         {"finish": ("Parallel", 39)},
         _parallel_dome_arcs,
+    ),
+    Workload(
+        "parallel-turned-bar-along-x",
+        "mill",
+        "Parallel finishing of an arched bar lying at 35 degrees on a plate, rows along X",
+        {"finish": ("Parallel", 39)},
+        _parallel_direction(),
+    ),
+    Workload(
+        "parallel-turned-bar-auto",
+        "mill",
+        "The same bar and plate, the rows' direction chosen for the part",
+        {"finish": ("Parallel", 39)},
+        _parallel_direction(pass_angle_deg="auto"),
     ),
     Workload(
         "spiral", "mill", "Spiral finishing of a roof", {"spiral": ("Spiral", 40)}, _pattern("spiral"), _roof_target

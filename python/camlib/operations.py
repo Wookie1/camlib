@@ -178,7 +178,7 @@ class Parallel:
     # stands above the entries, and one that does is refused.
     entry: object | None = None
     # 'climb' or 'conventional' milling with a clockwise spindle: needs
-    # one_way=True and axis 'x' or 'y', and sets reverse (#618).
+    # one_way=True and axis 'x' or 'y' (or a pass angle), and sets reverse (#618).
     cutting_sense: str | None = field(default=None, kw_only=True)
 
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
@@ -186,7 +186,10 @@ class Parallel:
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
     # Raster pass angle in degrees from +X (#618), in place of axis: 0/180 is axis 'x' and 90/270 axis 'y',
     # exactly; any other angle runs the rows along it and steps them toward the angle plus 90 degrees.
-    pass_angle_deg: float | None = field(default=None, kw_only=True)
+    # 'auto': the angle is chosen for the part, for the least time at the same finish (#39). The report's
+    # pass_direction gives it, the reason and the figures of the others; cutting_sense then sets the direction of
+    # one-way rows.
+    pass_angle_deg: float | str | None = field(default=None, kw_only=True)
 
     # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
     # flat, for ball and bull-nose end mills (#618).
@@ -208,9 +211,14 @@ class Parallel:
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
-        result["reverse"] = _rows_reverse(
-            result.pop("cutting_sense"), self.axis, self.one_way, self.reverse, "one_way=True", self.pass_angle_deg
-        )
+        if self.pass_angle_deg == "auto":
+            _check_auto_rows(result)
+        else:
+            if isinstance(self.pass_angle_deg, str):
+                raise ValueError(f"pass_angle_deg must be degrees or 'auto', not {self.pass_angle_deg!r}")
+            result["reverse"] = _rows_reverse(
+                result.pop("cutting_sense"), self.axis, self.one_way, self.reverse, "one_way=True", self.pass_angle_deg
+            )
         if result["pass_angle_deg"] is None:
             result.pop("pass_angle_deg")
         _entry_dict(result)
@@ -1529,6 +1537,24 @@ def _rows_reverse(cutting_sense, axis, one_way, reverse, needs, pass_angle_deg=N
             f"reverse=True along {axis} is {'climb' if axis == 'x' else 'conventional'} milling, not cutting_sense {cutting_sense!r}: state one"
         )
     return wanted
+
+
+def _check_auto_rows(result):
+    """Rows whose angle the engine chooses. Which of climb and conventional a one-way row cuts depends on the angle
+    (`_rows_reverse`), so the engine is told the sense wanted and sets reverse itself."""
+    if result["axis"] != "x":
+        raise ValueError(
+            f"pass_angle_deg='auto' chooses the rows' direction: leave axis out (it is {result['axis']!r})"
+        )
+    sense = result["cutting_sense"]
+    _check_sense(sense)
+    if sense is None:
+        result.pop("cutting_sense")
+        return
+    if not result["one_way"]:
+        raise ValueError("cutting_sense needs one_way=True: zigzag rows alternate, cutting both climb and conventional")
+    if result["reverse"]:
+        raise ValueError("cutting_sense sets reverse where pass_angle_deg='auto' chooses the angle: give one of them")
 
 
 def _pocket_clockwise(boundary_clockwise, cutting_sense):

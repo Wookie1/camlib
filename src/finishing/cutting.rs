@@ -39,6 +39,38 @@ pub(super) struct FlatContact {
     pub(super) flat: bool,
 }
 impl FlatContact {
+    /// A cutter of `radius` with a `corner` radius (0: a flat end mill) over
+    /// the part, planned `inflated` in place of its radius and leaving the
+    /// `axial` stock on floors.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        op: &ParallelOperation,
+        mesh: &SurfaceMesh,
+        radius: f64,
+        corner: f64,
+        inflated: f64,
+        axial: f64,
+        guard: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        // The offset cutter (grown by the offset in every direction) has its
+        // radius and corner grown, and its tip lowered, by it.
+        let offset = inflated - radius;
+        let guard_offset = mesh.surface_error_mm + 2. * guard;
+        let grow = |c: f64, by: f64| if c == 0. { 0. } else { c + by };
+        Ok(Self {
+            index: crate::flat::Index::new(mesh, op.floor_z_mm, radius, cancel)?,
+            radius: inflated,
+            corner: grow(corner, offset),
+            // The tip's lift is the axial stock (#618); the radius and
+            // corner grow by the radial.
+            lift: axial + mesh.surface_error_mm + op.safety_margin_mm,
+            guard_radius: radius + guard_offset,
+            guard_corner: grow(corner, guard_offset),
+            guard_lift: guard_offset,
+            flat: corner == 0.,
+        })
+    }
     /// Room for the queries of one thread.
     pub(super) fn scratch(&self) -> Scratch {
         RefCell::new((vec![0; self.index.len()], 0))

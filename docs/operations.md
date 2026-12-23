@@ -2507,9 +2507,9 @@ arc fits the chords are merged again as far as the path error allows, so a
 row over a flat is still one line. Measured on a 60 x 50 mm block with a
 20 mm dome, 0.5 mm stepover: 9,365 chords to 405 arcs and 1,642 lines, the
 dome left as the lines left it (within 0.006 mm); posted, each arc is one
-`G2`/`G3` block in G18. Rows at `pass_angle_deg` lie in no machine plane and
-stay lines, as do rows under slope, rest or machining limits. To retain
-G2/G3 where the machine and post precision allow it, use
+`G2`/`G3` block in G18. Rows at a `pass_angle_deg` off the axes lie in no
+machine plane and stay lines, as do rows under slope, rest or machining limits.
+To retain G2/G3 where the machine and post precision allow it, use
 `LoweringOptions(native_arcs=True)`. Existing stock, machine and
 decoded-program verification still apply to the posted output.
 
@@ -2629,6 +2629,72 @@ as the other patterns' passes are, and `slope_aware_stepover` spaces them by
 the slope across them. The angle applies to the raster pattern only, and an
 `axis="y"` that disagrees with it is refused. The report gives
 `pass_angle_deg` for an angle along neither axis.
+
+`pass_angle_deg="auto"` (#39) has the angle chosen for the part, for the least
+time at the same finish. The operation is then planned and checked exactly as if that angle
+had been given. It works with everything a raster takes: rest finishing,
+machining limits, slope limits, a scallop height, slope-aware stepover, one-way
+rows, and flat and bull-nose end mills.
+
+What an angle costs is worked out from the part, without planning a pass:
+
+- **Path.** Where the surface the cutter runs on climbs with gradient `g`, rows
+  along the unit vector `u` a stepover `p` apart take
+  `A sqrt(1 + (g.u)^2) / p` of path over a plan area `A`. That surface is
+  measured once on a grid over what the operation cuts: its containment, avoid
+  areas, slope limits and rest stock, judged by the rule its passes are cut by.
+- **Finish.** On a facet with unit normal `n` the rows lie
+  `p / sqrt(nz^2 + (n.u)^2)` apart: `p` where it slopes along them,
+  `p / cos(slope)` where it slopes across them. The ridge goes with the square
+  of that. Each angle's time is taken at the stepover that would leave the mean
+  ridge the best angle leaves at the stepover given. The mean is over the area
+  of the part's facets, as A. Vijayaraghavan, A. M. Hoover, J. Hartnett and D. A.
+  Dornfeld take it (*Improving endmilling surface finish by workpiece rotation
+  and adaptive toolpath spacing*, International Journal of Machine Tools and
+  Manufacture 49, 2009). With `slope_aware_stepover` the rows keep the ridge
+  themselves, and each angle is taken with the rows that option gives it.
+- **Rows and entries.** The runs the rows are cut in, each ending in a turn,
+  follow from the outline of what is cut. The rows are laid over it and joined by
+  the rule the plan joins them by. A run that is not linked to the one
+  before (`link_within_mm`, one-way rows) costs a plunge from the feed height and
+  the lift back, at the operation's feeds.
+
+On one plane every direction costs the same: path and row spacing multiply to
+the plane's area whichever way the rows run. A direction is better where it
+keeps the spacing even over the whole part, and where it leaves fewer rows to
+turn at. So a half cylinder is cut across its axis, a gentle crown and a level
+plate along their length, and walls sloping all four ways at 45 degrees to
+them. Upright walls do not count: no row is laid over them, and rows parallel to
+one leave it stepped by up to the stepover. Finish them with `Waterline`.
+
+Angles within 2% of the least time are not told apart. The estimate treats the
+rows as a continuum, and at fifty rows one row more or less is 2%; nor does the
+operation know how a machine slows down for a turn. Of those the angles with the
+fewest rows are kept (to 2% and one row), of those the ones with the lowest mean
+ridge at the stepover given (to 2%), and of those the rows along X, then Y. The
+angle is a whole tenth of a degree, the same for the same part, stock and
+operation on every platform and any number of cores.
+
+- `stepover_mm` is cut as given: the choice does not change it. The figures for
+  an equal finish only compare the angles.
+- With `fit_arcs` where arcs can be fitted (a ball without limits or rest), the
+  choice is between X and Y, since other rows lie in no machine plane.
+- One-way rows cut climb or conventional by their angle, so state
+  `cutting_sense`; the engine sets `reverse` once it has the angle. Without it
+  the rows run as `reverse` says.
+- Refused with an `axis` other than `"x"`, with `cutting_sense` and `reverse`
+  together, and off the raster pattern. A part too steep for slope-aware rows at
+  every angle is refused as it is at a given one.
+- Not counted: rapids, since an operation declares no rapid rate, and the links
+  between rows and the last row, which for a convex area come to half its
+  outline at any angle.
+
+The report's `pass_direction` gives `angle_deg`, the `reason`, `area_mm2` (the
+plan area the rows are laid over), `angles_compared`, and `candidates`: for every
+15 degrees and each angle the choice was between, `seconds` and `path_mm` for the
+equal finish, `rows`, `entries`, and with an even stepover `mean_ridge_mm` at the
+stepover given and `equal_finish_stepover_mm`. An angle whose rows cannot be laid
+out has `refused` in place of `seconds`.
 
 Stretches of a pass that cut nothing are left out (`omit_empty_cuts`, on by
 default for Parallel and every pattern; `False` keeps every pass whole). A

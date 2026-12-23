@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 mod ahead;
 mod cutting;
+mod direction;
 mod geodesic;
 mod patterns;
 mod pencil;
@@ -18,6 +19,7 @@ mod scallop;
 mod sieve;
 use ahead::{Ahead, Course, Lifted, Planned};
 use cutting::{CutState, Cutter, FlatContact, Rules, Scratch, Tally, already_there};
+pub use direction::{DirectionFigures, PassAngle, PassDirection};
 pub(crate) use geodesic::contact_paths;
 pub use patterns::{FinishPattern, GeodesicSeed};
 use sieve::{LIMITS, SLOPE, Sieve};
@@ -60,7 +62,7 @@ pub(crate) fn scallop_spacing(
 /// run along neither axis. A multiple of 90 degrees sets `axis` instead (and
 /// clears the angle), so those rasters plan exactly as before.
 fn pass_angle<G>(op: &mut ParallelOperation<G>) -> Result<Option<f64>, String> {
-    let Some(degrees) = op.pass_angle_deg else {
+    let Some(PassAngle::Degrees(degrees)) = op.pass_angle_deg else {
         return Ok(None);
     };
     if !degrees.is_finite() {
@@ -72,28 +74,42 @@ fn pass_angle<G>(op: &mut ParallelOperation<G>) -> Result<Option<f64>, String> {
             op.pattern.name()
         ));
     }
-    let a = degrees.rem_euclid(180.);
-    let along = if a == 0. {
-        Some(TraverseAxis::X)
-    } else if a == 90. {
-        Some(TraverseAxis::Y)
-    } else {
-        None
-    };
-    if op.axis != TraverseAxis::X && Some(op.axis) != along {
+    let (axis, off_axes, angle) = row_direction(degrees);
+    if op.axis != TraverseAxis::X && (off_axes.is_some() || op.axis != axis) {
         return Err(format!(
             "pass_angle_deg {degrees} and axis {:?} disagree: give the pass angle alone",
             op.axis
         ));
     }
-    Ok(match along {
-        Some(axis) => {
-            op.axis = axis;
-            op.pass_angle_deg = None;
-            None
-        }
-        None => Some(a.to_radians()),
-    })
+    if off_axes.is_none() {
+        op.axis = axis;
+        op.pass_angle_deg = None;
+    }
+    Ok(angle)
+}
+
+/// Rows `degrees` from +X: the `axis` they run along and no angle where that is
+/// a multiple of 90 degrees; else the angle as given and, in radians within
+/// (0, pi), as planned.
+fn row_direction(degrees: f64) -> (TraverseAxis, Option<PassAngle>, Option<f64>) {
+    let a = degrees.rem_euclid(180.);
+    if a == 0. {
+        (TraverseAxis::X, None, None)
+    } else if a == 90. {
+        (TraverseAxis::Y, None, None)
+    } else {
+        (
+            TraverseAxis::X,
+            Some(PassAngle::Degrees(degrees)),
+            Some(a.to_radians()),
+        )
+    }
+}
+
+/// How far a to-and-fro raster links its rows unless told otherwise (#39): two
+/// stepovers reach the next row and no farther.
+fn default_link_mm(stepover: f64, radius: f64) -> f64 {
+    (2. * stepover).min(4. * radius)
 }
 
 /// Where the line `c * normal + t * u` crosses the stock grown by `radius`
@@ -180,6 +196,9 @@ fn raster_coordinate(
     }
 }
 
+/// Why rows spaced by the slope across them are refused: the part is too steep.
+const ROWS_TOO_CLOSE: &str = "slope-aware parallel stepover falls below the planning tolerance; use a separate steep-area operation";
+
 #[allow(clippy::too_many_arguments)]
 fn slope_raster_coordinates(
     mesh: &SurfaceMesh,
@@ -249,7 +268,7 @@ fn slope_raster_coordinates(
                 .peek()
                 .map_or(1., |&Reverse((bits, _))| f64::from_bits(bits));
         if pitch <= guard || !pitch.is_finite() {
-            return Err("slope-aware parallel stepover falls below the planning tolerance; use a separate steep-area operation".into());
+            return Err(ROWS_TOO_CLOSE.into());
         }
         position = (position + pitch).min(end);
         if positions.len() == positions.capacity() {
@@ -430,9 +449,11 @@ pub struct ParallelOperation<G = SurfaceMesh> {
     /// 180 are `axis` x, 90 and 270 `axis` y, exactly. Any other angle runs
     /// the rows along it (taken in 0..180) and steps them toward the angle
     /// plus 90 degrees, so one-way rows cut conventional and reversed rows
-    /// climb (clockwise spindle). Raster only.
+    /// climb (clockwise spindle). `"auto"` has the angle chosen for the part
+    /// (#39, `direction`); one-way rows then take `cutting_sense`, since
+    /// which of the two they cut depends on the angle. Raster only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pass_angle_deg: Option<f64>,
+    pub pass_angle_deg: Option<PassAngle>,
     /// Raster: start the first row from the high end. Others require false.
     #[serde(default)]
     pub reverse: bool,
@@ -529,8 +550,10 @@ pub struct ParallelOperation<G = SurfaceMesh> {
     pub omit_empty_cuts: Option<bool>,
     /// Scallop: climb (None or `climb`) or conventional milling with a
     /// clockwise spindle, the stock still to cut on the cutter's right or
-    /// left (#618). Other patterns refuse it: the raster's direction is
-    /// `reverse` with `one_way`, the others have their own.
+    /// left (#618). A raster whose angle is chosen (`pass_angle_deg` auto)
+    /// takes it with `one_way`, and sets `reverse` by the angle. Other
+    /// patterns refuse it: the raster's direction is `reverse` with
+    /// `one_way`, the others have their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutting_sense: Option<crate::adaptive::CuttingSense>,
 }
@@ -654,6 +677,43 @@ impl RestMap {
         }
         false
     }
+}
+/// Where rest finishing (`rest_threshold_mm`) still has stock to cut. `axial`:
+/// the stock to leave on floors.
+fn rest_map(
+    op: &ParallelOperation,
+    mesh: &SurfaceMesh,
+    stock: Option<&Stock>,
+    radius: f64,
+    axial: f64,
+    guard: f64,
+    cancel: &impl CancelSignal,
+) -> Result<Option<RestMap>, String> {
+    let Some(threshold) = op.rest_threshold_mm else {
+        return Ok(None);
+    };
+    crate::heights::require(
+        "rest finishing",
+        [
+            (
+                threshold.is_finite() && threshold > guard && threshold <= 10.,
+                format!("rest_threshold_mm {threshold} must be positive"),
+            ),
+            (
+                stock.is_some(),
+                "rest finishing needs the stock left by the preceding operations".into(),
+            ),
+        ],
+    )?;
+    let target = crate::flat::Index::new(mesh, op.floor_z_mm, radius, cancel)?;
+    RestMap::new(
+        &target,
+        stock.unwrap(),
+        axial + mesh.surface_error_mm,
+        threshold,
+        cancel,
+    )
+    .map(Some)
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -1247,6 +1307,10 @@ pub struct ParallelReport {
     /// The raster's pass angle, when it is not along X or Y (#618).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass_angle_deg: Option<f64>,
+    /// The pass angle chosen for the part, why, and what the other angles
+    /// would have cost (`pass_angle_deg` auto, #39).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_direction: Option<PassDirection>,
     /// What the containment held in, when not the whole cutter (#618).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contain_by: Option<ContainBy>,
@@ -1518,7 +1582,15 @@ impl ParallelPlan {
         if cancel.is_cancelled() {
             return Err("parallel planning cancelled".into());
         }
-        let angle = pass_angle(&mut op)?;
+        let auto = direction::requested(&mut op)?;
+        let mut angle = pass_angle(&mut op)?;
+        if op.pattern.is_raster() && op.axis == TraverseAxis::Auto {
+            // Rows were cut along Y for it, and nothing said so.
+            return Err(
+                "parallel finishing: axis is x or y; pass_angle_deg \"auto\" has the rows' direction chosen"
+                    .into(),
+            );
+        }
         spec.grid()?;
         let prepared = tool.prepare()?;
         let cutter = prepared.cutter().definition();
@@ -1816,6 +1888,53 @@ impl ParallelPlan {
             && !per_move_depth;
         let (mut passes, spoke_pitch, spokes, spiral_least_pitch, morphed, curves) =
             Self::passes(&op, mesh, &surface, spec, radius, refine, cancel)?;
+        let inflated = radius + op.stock_to_leave_mm + mesh.surface_error_mm + op.safety_margin_mm;
+        // Floors keep the axial stock (#618): the ball stands this much
+        // above its rest on the part offset by the radial stock.
+        let axial = op.axial_stock_to_leave_mm.unwrap_or(op.stock_to_leave_mm);
+        let corner = match cutter.shape {
+            CutterShape::Flat => Some(0.),
+            CutterShape::Bull { corner_radius_mm } => Some(corner_radius_mm),
+            _ => None,
+        };
+        let mut slope_work = SurfaceWork::default();
+        // The angle chosen for the part (#39): from here on the operation is
+        // the one with that angle given. What the choice looks at is kept for
+        // the plan, which looks at the same.
+        let (mut chosen_flat, mut chosen_rest, mut pass_direction) = (None, None, None);
+        if let Some(auto) = auto {
+            chosen_flat = corner
+                .map(|c| FlatContact::new(&op, mesh, radius, c, inflated, axial, guard, cancel))
+                .transpose()?;
+            chosen_rest = rest_map(&op, mesh, stock, radius, axial, guard, cancel)?;
+            let direction = direction::choose(
+                &direction::Subject {
+                    op: &op,
+                    mesh,
+                    surface: &surface,
+                    spec,
+                    flat: chosen_flat.as_ref(),
+                    rest: chosen_rest.as_ref(),
+                    slopes: limits,
+                    radius,
+                    corner: corner.unwrap_or(radius),
+                    inflated,
+                    axial,
+                    // Rows are fitted with arcs along X and Y only
+                    // (`Cutter::fitted_cut`).
+                    axes_only: fine_chords(&op)
+                        && corner.is_none()
+                        && axial == op.stock_to_leave_mm
+                        && !per_move_depth,
+                    workers: Ahead::default().workers,
+                },
+                &mut slope_work,
+                cancel,
+            )?;
+            (op.axis, op.pass_angle_deg, angle) = row_direction(direction.angle_deg);
+            op.reverse = auto.reverse(op.reverse, op.axis);
+            pass_direction = Some(direction);
+        }
         let axis = if op.axis == TraverseAxis::X { 0 } else { 1 };
         let cross = 1 - axis;
         // The direction the rows step in, and the rounded rectangle's extent
@@ -1848,10 +1967,6 @@ impl ParallelPlan {
             None => spec.max_mm[cross] - spec.min_mm[cross] + 2. * radius,
             Some(_) => cross_high - cross_low,
         };
-        let inflated = radius + op.stock_to_leave_mm + mesh.surface_error_mm + op.safety_margin_mm;
-        // Floors keep the axial stock (#618): the ball stands this much
-        // above its rest on the part offset by the radial stock.
-        let axial = op.axial_stock_to_leave_mm.unwrap_or(op.stock_to_leave_mm);
         let raster_coordinates = if op.slope_aware_stepover {
             if !(op.pattern.is_raster()
                 || matches!(
@@ -1939,34 +2054,11 @@ impl ParallelPlan {
                 return Err("parallel finishing needs at least one row".into());
             }
         }
-        let mut slope_work = SurfaceWork::default();
-        let corner = match cutter.shape {
-            CutterShape::Flat => Some(0.),
-            CutterShape::Bull { corner_radius_mm } => Some(corner_radius_mm),
-            _ => None,
-        };
-        let flat = if let Some(corner) = corner {
-            let index = crate::flat::Index::new(mesh, op.floor_z_mm, radius, cancel)?;
-            // The offset cutter (grown by the offset in every direction)
-            // has its radius and corner grown, and its tip lowered, by it.
-            let offset = inflated - radius;
-            // The tip's lift is the axial stock (#618); the radius and
-            // corner grow by the radial.
-            let lift = axial + mesh.surface_error_mm + op.safety_margin_mm;
-            let guard_offset = mesh.surface_error_mm + 2. * guard;
-            let grow = |c: f64, by: f64| if c == 0. { 0. } else { c + by };
-            Some(FlatContact {
-                index,
-                radius: inflated,
-                corner: grow(corner, offset),
-                lift,
-                guard_radius: radius + guard_offset,
-                guard_corner: grow(corner, guard_offset),
-                guard_lift: guard_offset,
-                flat: corner == 0.,
-            })
-        } else {
-            None
+        let flat = match chosen_flat {
+            Some(flat) => Some(flat),
+            None => corner
+                .map(|c| FlatContact::new(&op, mesh, radius, c, inflated, axial, guard, cancel))
+                .transpose()?,
         };
         if flat.is_none() {
             surface.prepare_bearings(cancel)?;
@@ -2146,32 +2238,9 @@ impl ParallelPlan {
                 passes = ordered;
             }
         }
-        let rest = match op.rest_threshold_mm {
-            None => None,
-            Some(threshold) => {
-                crate::heights::require(
-                    "rest finishing",
-                    [
-                        (
-                            threshold.is_finite() && threshold > guard && threshold <= 10.,
-                            format!("rest_threshold_mm {threshold} must be positive"),
-                        ),
-                        (
-                            stock.is_some(),
-                            "rest finishing needs the stock left by the preceding operations"
-                                .into(),
-                        ),
-                    ],
-                )?;
-                let target = crate::flat::Index::new(mesh, op.floor_z_mm, radius, cancel)?;
-                Some(RestMap::new(
-                    &target,
-                    stock.unwrap(),
-                    axial + mesh.surface_error_mm,
-                    threshold,
-                    cancel,
-                )?)
-            }
+        let rest = match chosen_rest {
+            Some(rest) => Some(rest),
+            None => rest_map(&op, mesh, stock, radius, axial, guard, cancel)?,
         };
         let region_limits = op
             .limits
@@ -2208,7 +2277,7 @@ impl ParallelPlan {
             // retracts to 6 and 335 s to 175 s, the same material removed
             // and left). Two stepovers reach the next row and no farther.
             None if op.pattern.is_raster() && !op.one_way && op.stepover_mm > 0. => {
-                Some((2. * op.stepover_mm).min(4. * radius))
+                Some(default_link_mm(op.stepover_mm, radius))
             }
             None => None,
             // 0 turns it off: every pass entered and left on its own.
@@ -2452,6 +2521,7 @@ impl ParallelPlan {
             scallop_height_mm: scallop.map(|(h, _)| h),
             scallop_stepover_mm: scallop.map(|(_, s)| s),
             pass_angle_deg: angle.map(f64::to_degrees),
+            pass_direction,
             contain_by: op.contain_by.filter(|b| *b != ContainBy::Cutter),
             slope_aware_stepover: op.slope_aware_stepover,
             rows_completed: 0,

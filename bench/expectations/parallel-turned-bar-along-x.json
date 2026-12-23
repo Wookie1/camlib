@@ -1,0 +1,25 @@
+{
+  "name": "parallel-turned-bar-along-x",
+  "operations": {
+    "finish": {
+      "air_cut_mm": 1135.065,
+      "cut_mm": 13314.612,
+      "cycle_seconds_exact_stop": 982.651,
+      "cycle_seconds_tangent": 932.792,
+      "link_mm": 0.0,
+      "moves": 16041,
+      "plunges": 28,
+      "rapid_mm": 69.587,
+      "removed_mm3": 1945.758,
+      "retracts": 32
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 982.651,
+    "cycle_seconds_tangent": 932.792,
+    "material": null,
+    "moves": 16041,
+    "post_error": null,
+    "posted_blocks": 16064
+  }
+}
