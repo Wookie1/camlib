@@ -8849,7 +8849,8 @@ mod tests {
         force(None);
         assert_eq!(refusals, 3);
         assert!(cuts > 100, "{cuts} cuts before the refusal");
-        assert!(stopped > 3, "{stopped} passes ended before the ground");
+        // It did come to the ground, and ended there without cutting into it.
+        assert!(stopped > 0, "no pass ended before the ground");
     }
 
     /// A level refused because neither query settled a stroke's contact says

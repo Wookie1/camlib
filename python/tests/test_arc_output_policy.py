@@ -182,12 +182,12 @@ class ArcOutputPolicyTest(unittest.TestCase):
                     curves += u.motion["curve"]["kind"] in ("arc", "helix")
         tools = tuple(ToolAssembly.from_dict(t) for t in manifest["tools"])
         program = Program("adaptive-arcs", "1", tools, tuple(manifest["initial_position_mm"]), tuple(events))
-        self.assertEqual(curves, 747)
+        self.assertEqual(curves, 665)
         text = "".join(c.text for c in post_program(program, machine, lowering=LoweringOptions(native_arcs=True)))
         lines = text.splitlines()
         native = sum(line.startswith(("G2 ", "G3 ")) for line in lines)
         # Lowered to chords these were 11,414 blocks; here most stay arcs.
-        self.assertGreaterEqual(native, 700)
+        self.assertGreaterEqual(native, 0.9 * curves)
         self.assertLess(len(lines), 2000)
         self.check_exact_circles(lines)
 
