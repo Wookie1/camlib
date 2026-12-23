@@ -18,6 +18,105 @@ pub use patterns::{FinishPattern, GeodesicSeed};
 /// One XY polyline of a scan pattern.
 type Pass = Vec<[f64; 2]>;
 
+/// One move of a pass planned before it is cut (`ParallelPlan::plan_pass`).
+struct PlannedCut {
+    kind: MoveKind,
+    curve: Curve,
+}
+impl PlannedCut {
+    /// The planned curve from where the tool is. The way to a pass's start
+    /// ends within `MIN_LINE_MM` of it, not always on it to the bit (a ramp
+    /// whose last point is there already: `ParallelPlan::emit`), and a curve
+    /// starts where the one before it ended.
+    fn curve_from(&self, start: Vec3) -> Curve {
+        match self.curve {
+            Curve::Line { end, .. } => Curve::Line { start, end },
+            Curve::Arc {
+                mut end,
+                mut center,
+                plane,
+                sweep_rad,
+                ..
+            } => {
+                let w = plane.axes()[2];
+                end[w] = start[w];
+                center[w] = start[w];
+                Curve::Arc {
+                    start,
+                    end,
+                    center,
+                    plane,
+                    sweep_rad,
+                }
+            }
+            Curve::Helix {
+                end,
+                mut center,
+                plane,
+                sweep_rad,
+                ..
+            } => {
+                let w = plane.axes()[2];
+                center[w] = start[w];
+                Curve::Helix {
+                    start,
+                    end,
+                    center,
+                    plane,
+                    sweep_rad,
+                }
+            }
+        }
+    }
+}
+
+/// A pass planned to its end in one of its two chordings.
+struct PassPlan {
+    vertices: Vec<Vec3>,
+    /// The chording: `ParallelPlan::pass_fine`.
+    fine: bool,
+    cuts: std::collections::VecDeque<PlannedCut>,
+    cut_moves: usize,
+    stats: PassCutStats,
+}
+
+/// The `ParallelReport` fields planning a pass's cuts changes, but the work
+/// counted (work is done whether or not the plan is cut) and the moves and
+/// arcs counted as they are emitted.
+#[derive(Clone, Copy)]
+struct PassCutStats {
+    adaptive_splits: usize,
+    compacted_vertices: usize,
+    reused_segments: usize,
+    vertical_transitions: usize,
+    max_transition_height_mm: f64,
+    max_certified_path_excess_mm: Option<f64>,
+    max_sampled_path_excess_mm: Option<f64>,
+}
+
+impl PassCutStats {
+    fn from_report(r: &ParallelReport) -> Self {
+        Self {
+            adaptive_splits: r.adaptive_splits,
+            compacted_vertices: r.compacted_vertices,
+            reused_segments: r.reused_segments,
+            vertical_transitions: r.vertical_transitions,
+            max_transition_height_mm: r.max_transition_height_mm,
+            max_certified_path_excess_mm: r.max_certified_path_excess_mm,
+            max_sampled_path_excess_mm: r.max_sampled_path_excess_mm,
+        }
+    }
+    fn apply(self, r: &mut ParallelReport) {
+        r.adaptive_splits = self.adaptive_splits;
+        r.compacted_vertices = self.compacted_vertices;
+        r.reused_segments = self.reused_segments;
+        r.vertical_transitions = self.vertical_transitions;
+        r.max_transition_height_mm = self.max_transition_height_mm;
+        r.max_certified_path_excess_mm = self.max_certified_path_excess_mm;
+        r.max_sampled_path_excess_mm = self.max_sampled_path_excess_mm;
+    }
+}
+
 /// The spacing between passes that leaves a scallop (cusp) of height `h`
 /// (#618): two arcs of the cutter's round, radius `rc`, a spacing `s` apart
 /// on a flat meet `h = rc - sqrt(rc^2 - (s/2)^2)` above it, so
@@ -143,14 +242,20 @@ pub(crate) fn rounded_chord(
     .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
+/// A curve passes are cut from: its polyline, and the same in finer chords.
+type Refined = (Pass, patterns::Finer);
+
 /// The pattern's passes, the widest spacing of radial spokes, what a
-/// bounded radial pattern added and a slope-aware spiral's least pitch.
+/// bounded radial pattern added, a slope-aware spiral's least pitch, what a
+/// morph made, and the curves the passes were clipped from, in the passes'
+/// order, where they are chorded finer too (`FINE_CHORD`).
 type PatternPasses = (
     Vec<Pass>,
     f64,
     Option<patterns::RadialSpokes>,
     Option<f64>,
     Option<patterns::Morphed>,
+    Vec<Refined>,
 );
 
 fn raster_coordinate(
@@ -1433,6 +1538,18 @@ pub struct ParallelPlan {
     raster_coordinates: Vec<f64>,
     /// XY polylines of a non-raster pattern (entered by a vertical plunge).
     passes: Vec<Pass>,
+    /// Each of `passes` in finer chords (`FINE_CHORD`), to fit arcs to: the
+    /// same stretch of the same curve. A pass where they do not pay is cut
+    /// as `passes` has it, which is how it is cut without `fit_arcs` (#23).
+    /// Empty where the pattern is not chorded finer.
+    finer_passes: Vec<Option<Pass>>,
+    /// Whether the current pass (`vertices`) leaves part of the path error
+    /// for fitting arcs and merging chords. A pass chorded at the whole path
+    /// error does not: an arc or a merge there would spend it twice.
+    pass_fine: bool,
+    /// The current pass's cuts still to come, where it was planned before it
+    /// was entered (`choose_chords`).
+    planned_cuts: Option<std::collections::VecDeque<PlannedCut>>,
     transition: Vec<(Vec3, MoveKind)>,
     /// Ramp points (tip) down to the pass's air entry, at the entry feed.
     ramp: std::collections::VecDeque<Vec3>,
@@ -1844,8 +1961,16 @@ impl ParallelPlan {
         if op.fit_helices && !op.fit_arcs {
             return Err("fit_helices needs fit_arcs: helices are fitted where arcs are".into());
         }
-        let (mut passes, spoke_pitch, spokes, spiral_least_pitch, morphed) =
-            Self::passes(&op, mesh, &surface, spec, radius, cancel)?;
+        // Chorded finer as well only where `fitted_cut` can fit an arc.
+        let refine = fine_chords(&op)
+            && chorded_pattern(&op.pattern)
+            && matches!(cutter.shape, CutterShape::Ball)
+            && op
+                .axial_stock_to_leave_mm
+                .is_none_or(|axial| axial == op.stock_to_leave_mm)
+            && !per_move_depth;
+        let (mut passes, spoke_pitch, spokes, spiral_least_pitch, morphed, curves) =
+            Self::passes(&op, mesh, &surface, spec, radius, refine, cancel)?;
         let axis = if op.axis == TraverseAxis::X { 0 } else { 1 };
         let cross = 1 - axis;
         // The direction the rows step in, and the rounded rectangle's extent
@@ -2288,6 +2413,20 @@ impl ParallelPlan {
                 ));
             }
         }
+        // The passes are settled (how many, where, from where to where) as
+        // they are without `fit_arcs`; each is now chorded finer, before
+        // links between them put chords in that are on no curve.
+        let bounds = (!matches!(op.pattern, FinishPattern::Project { .. })).then(|| {
+            (
+                [spec.min_mm[0] - radius, spec.min_mm[1] - radius],
+                [spec.max_mm[0] + radius, spec.max_mm[1] + radius],
+            )
+        });
+        let mut finer_passes = if curves.is_empty() {
+            vec![]
+        } else {
+            refine_passes(&passes, &curves, bounds)
+        };
         let mut skipped = [Skipped::default(); 3];
         let mut boundary_passes = None;
         if let (Some(within), false, false) = (link_within, limited, passes.is_empty()) {
@@ -2296,10 +2435,21 @@ impl ParallelPlan {
             } else {
                 radius / 4.
             };
+            let pieces: Vec<Piece> = if finer_passes.is_empty() {
+                vec![]
+            } else {
+                passes
+                    .iter()
+                    .map(|p| (p.len(), p[0], p[p.len() - 1]))
+                    .collect()
+            };
             let (joined, links) =
                 link_passes(passes, within, link_reorder, spacing, |_| Ok(true), cancel)?;
             passes = joined;
             linked_passes = Some(links);
+            if !pieces.is_empty() {
+                finer_passes = join_finer(&passes, &pieces, finer_passes);
+            }
         }
         let rows = if limited {
             let spacing = if op.stepover_mm > 0. {
@@ -2571,6 +2721,9 @@ impl ParallelPlan {
             cursor: 0,
             raster_coordinates,
             passes,
+            finer_passes,
+            pass_fine: false,
+            planned_cuts: None,
             transition: vec![],
             ramp: Default::default(),
             entry_target: 0.,
@@ -2645,23 +2798,21 @@ impl ParallelPlan {
         Ok(())
     }
     /// XY passes of a non-raster pattern, clipped to the stock grown by the
-    /// cutter radius (beyond it the cutter cannot touch stock).
+    /// cutter radius (beyond it the cutter cannot touch stock). `refine`: also
+    /// the curves they were clipped from, in finer chords.
     fn passes(
         op: &ParallelOperation,
         mesh: &SurfaceMesh,
         surface: &PreparedSurface,
         spec: &StockSpec,
         radius: f64,
+        refine: bool,
         cancel: &impl CancelSignal,
     ) -> Result<PatternPasses, String> {
         let lo = [spec.min_mm[0] - radius, spec.min_mm[1] - radius];
         let hi = [spec.max_mm[0] + radius, spec.max_mm[1] + radius];
-        // Reserve part of the pattern error for the optional fitted arc.
-        let sagitta = if fine_chords(op) {
-            op.path_error_mm * FINE_CHORD
-        } else {
-            op.path_error_mm
-        };
+        let sagitta = op.path_error_mm;
+        let finer = refine.then_some(sagitta * FINE_CHORD);
         let guard = 16. * op.tolerance_mm;
         let finite = |v: &[f64]| v.iter().all(|x| x.is_finite() && x.abs() <= 1e6);
         let radii = |center: [f64; 2], inner: f64, outer: Option<f64>| {
@@ -2688,6 +2839,7 @@ impl ParallelPlan {
         let mut spokes = None;
         let mut spiral_least_pitch = None;
         let mut morphed = None;
+        let mut curves: Vec<Refined> = vec![];
         let passes = match &op.pattern {
             // Pencil passes need the prepared surface: found in prepare.
             FinishPattern::Raster
@@ -2703,10 +2855,10 @@ impl ParallelPlan {
                 clockwise,
             } => {
                 let outer = radii(center_mm, inner_radius_mm, outer_radius_mm)?;
-                let points = if op.slope_aware_stepover {
+                let (points, fine) = if op.slope_aware_stepover {
                     // Turns no farther apart than the stepover along the
                     // surface (#40).
-                    let (points, least) = patterns::spiral_sloped(
+                    let (chorded, least) = patterns::spiral_sloped(
                         center_mm,
                         inner_radius_mm,
                         outer,
@@ -2714,13 +2866,14 @@ impl ParallelPlan {
                         outward,
                         clockwise,
                         sagitta,
+                        finer,
                         &mesh.triangles,
                         radius,
                         guard,
                         cancel,
                     )?;
                     spiral_least_pitch = Some(least);
-                    points
+                    chorded
                 } else {
                     patterns::spiral(
                         center_mm,
@@ -2730,9 +2883,12 @@ impl ParallelPlan {
                         outward,
                         clockwise,
                         sagitta,
+                        finer,
                     )?
                 };
-                patterns::clip(&points, lo, hi)
+                let passes = patterns::clip(&points, lo, hi);
+                curves.extend(fine.map(|fine| (points, fine)));
+                passes
             }
             &FinishPattern::Radial {
                 center_mm,
@@ -2810,10 +2966,11 @@ impl ParallelPlan {
                 start_side,
                 end_side,
             } => {
-                let a = patterns::flatten(from, 0, sagitta, guard)
-                    .map_err(|e| format!("invalid morph parameters: {e}"))?;
-                let b = patterns::flatten(to, 1, sagitta, guard)
-                    .map_err(|e| format!("invalid morph parameters: {e}"))?;
+                let flatten = |path, index| {
+                    patterns::flatten(path, index, sagitta, finer, guard)
+                        .map_err(|e| format!("invalid morph parameters: {e}"))
+                };
+                let ((a, fine_a), (b, fine_b)) = (flatten(from, 0)?, flatten(to, 1)?);
                 let spacing = (op.stepover_mm / 2.).min(radius / 4.).max(16. * guard);
                 // Slope-aware: the stepover is measured along the part,
                 // through the points the ball touches (#43).
@@ -2829,22 +2986,32 @@ impl ParallelPlan {
                 };
                 let sides = match (start_side, end_side) {
                     (None, None) => None,
-                    (Some(first), Some(second)) => Some((
-                        patterns::flatten(first, 2, sagitta, guard)
-                            .map_err(|e| format!("invalid morph parameters: {e}"))?,
-                        patterns::flatten(second, 3, sagitta, guard)
-                            .map_err(|e| format!("invalid morph parameters: {e}"))?,
-                    )),
+                    (Some(first), Some(second)) => Some((flatten(first, 2)?, flatten(second, 3)?)),
                     _ => {
                         return Err("invalid morph parameters: give both start_side_path and end_side_path, or neither".into());
                     }
                 };
-                let (found, made) = patterns::morph(
+                let fine_sides = match &sides {
+                    Some(((_, Some(c)), (_, Some(d)))) => {
+                        Some((c.points.as_slice(), d.points.as_slice()))
+                    }
+                    _ => None,
+                };
+                let fine_paths = match (&fine_a, &fine_b) {
+                    (Some(a), Some(b)) => {
+                        Some((a.points.as_slice(), b.points.as_slice(), fine_sides))
+                    }
+                    _ => None,
+                };
+                let (found, fine, made) = patterns::morph(
                     &a,
                     &b,
                     op.stepover_mm,
                     spacing,
-                    sides.as_ref().map(|(c, d)| (c.as_slice(), d.as_slice())),
+                    sides
+                        .as_ref()
+                        .map(|((c, _), (d, _))| (c.as_slice(), d.as_slice())),
+                    fine_paths,
                     op.slope_aware_stepover.then_some(&mut touch),
                     reach,
                     *skip_crowded_passes,
@@ -2852,10 +3019,18 @@ impl ParallelPlan {
                     cancel,
                 )?;
                 morphed = Some(made);
-                found
+                let passes = found
                     .iter()
                     .flat_map(|pass| patterns::clip(pass, lo, hi))
-                    .collect()
+                    .collect();
+                if !fine.is_empty() {
+                    // A pass and its finer one are blended point for point.
+                    curves.extend(found.into_iter().zip(fine).map(|(pass, points)| {
+                        let at = (0..points.len()).map(|k| k as f64).collect();
+                        (pass, patterns::Finer { points, at })
+                    }));
+                }
+                passes
             }
             FinishPattern::Project { paths } => {
                 if paths.is_empty() {
@@ -2863,7 +3038,7 @@ impl ParallelPlan {
                 }
                 let mut passes = Vec::with_capacity(paths.len());
                 for (i, path) in paths.iter().enumerate() {
-                    let points = patterns::flatten(path, i, sagitta, guard)
+                    let (points, fine) = patterns::flatten(path, i, sagitta, finer, guard)
                         .map_err(|e| format!("invalid project parameters: {e}"))?;
                     // As the other patterns' passes, which are kept to a
                     // cutter radius outside the stock: beyond that the
@@ -2880,12 +3055,20 @@ impl ParallelPlan {
                             [spec.max_mm[0], spec.max_mm[1]],
                         ));
                     }
+                    curves.extend(fine.map(|fine| (points.clone(), fine)));
                     passes.push(points);
                 }
                 passes
             }
         };
-        Ok((passes, spoke_pitch, spokes, spiral_least_pitch, morphed))
+        Ok((
+            passes,
+            spoke_pitch,
+            spokes,
+            spiral_least_pitch,
+            morphed,
+            curves,
+        ))
     }
     /// XY extent of raster row `row` (as setup_row), for slope-limited passes.
     fn raster_row(
@@ -2972,20 +3155,25 @@ impl ParallelPlan {
         self.cursor = 0;
         self.stack.clear();
         self.prepared_segment = None;
+        self.pass_fine = self.fine_chords();
+        self.planned_cuts = None;
         self.report.work = work;
         self.row_vertices(cancel)
     }
-    /// A pattern pass is entered and left vertically. Above a contact the
-    /// cutter only moves away from the protected solid, which is extruded
-    /// downward, so those vertical moves need no further clearance proof.
-    fn setup_pass(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        let mut work = self.report.work;
-        let pass = &self.passes[self.row];
+    fn lift_pass(
+        &self,
+        pass: &[[f64; 2]],
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<Vec3>, String> {
         let mut vertices = Vec::with_capacity(pass.len());
         for p in pass {
-            let z = self.contact_z(*p, &mut work, cancel)?;
+            let z = self.contact_z(*p, work, cancel)?;
             vertices.push([p[0], p[1], z]);
         }
+        Ok(vertices)
+    }
+    fn set_pass_vertices(&mut self, vertices: Vec<Vec3>, pass_fine: bool) {
         let (a, b) = (vertices[0], *vertices.last().unwrap());
         self.air_start = a;
         self.air_end = b;
@@ -2995,7 +3183,150 @@ impl ParallelPlan {
         self.cursor = 0;
         self.stack.clear();
         self.prepared_segment = None;
+        self.transition.clear();
+        self.pass_fine = pass_fine;
+    }
+    /// Plan every move of a pass's cut, without cutting it: the operation's
+    /// position, motion ids and report are left as they were, but for the
+    /// work counted.
+    fn plan_pass(
+        &mut self,
+        vertices: Vec<Vec3>,
+        fine: bool,
+        cancel: &impl CancelSignal,
+    ) -> Result<PassPlan, String> {
+        let (position, next_id) = (self.position, self.next_id);
+        let stats = PassCutStats::from_report(&self.report);
+        let fitted = (self.report.fitted_arcs, self.report.fitted_helices);
+        let start = vertices[0];
+        self.set_pass_vertices(vertices, fine);
+        self.position = [start[0], start[1], start[2] - self.tip_offset];
+        let mut cuts = std::collections::VecDeque::new();
+        let mut cut_moves = 0;
+        let outcome = loop {
+            let motion = match self.next_pass_cut(cancel) {
+                Ok(Some(motion)) => motion,
+                Ok(None) => break Ok(()),
+                Err(why) => break Err(why),
+            };
+            if let Some(motion) = motion {
+                cut_moves += usize::from(motion.kind == MoveKind::Cut);
+                cuts.push_back(PlannedCut {
+                    kind: motion.kind,
+                    curve: motion.curve,
+                });
+            }
+            let planned = cuts.len() as u128 * std::mem::size_of::<PlannedCut>() as u128;
+            if let Err(why) = crate::resources::check_memory(planned, "planned finishing cuts") {
+                break Err(why);
+            }
+        };
+        let planned = PassCutStats::from_report(&self.report);
+        stats.apply(&mut self.report);
+        (self.report.fitted_arcs, self.report.fitted_helices) = fitted;
+        (self.position, self.next_id) = (position, next_id);
+        outcome.map(|()| PassPlan {
+            vertices: std::mem::take(&mut self.vertices),
+            fine,
+            cuts,
+            cut_moves,
+            stats: planned,
+        })
+    }
+    /// The next move of the current pass from its vertices: a fitted arc
+    /// where there is one, else a line. The outer None is the pass's end;
+    /// the inner a move too short to be one.
+    fn next_pass_cut(
+        &mut self,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Option<Motion>>, String> {
+        if let Some(arc) = self.fitted_cut(cancel)? {
+            return Ok(Some(Some(arc)));
+        }
+        match self.next_cut(cancel)? {
+            Some((end, kind)) => self.emit(end, kind).map(Some),
+            None => Ok(None),
+        }
+    }
+    /// The pass in its own chords (at the whole path error, as it is cut
+    /// without `fit_arcs`), planned to its end. None where that cannot be
+    /// planned: the finer chords of the same pass, proven on their own, then
+    /// stand. A cancelled plan is no such answer and is passed on.
+    fn plan_unfitted(
+        &mut self,
+        pass: &[[f64; 2]],
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<PassPlan>, String> {
+        let mut work = self.report.work;
+        let lifted = self.lift_pass(pass, &mut work, cancel);
         self.report.work = work;
+        let planned = lifted.and_then(|vertices| self.plan_pass(vertices, false, cancel));
+        match planned {
+            Ok(plan) => Ok(Some(plan)),
+            Err(why) if cancel.is_cancelled() || why.contains("cancelled") => Err(why),
+            Err(_) => Ok(None),
+        }
+    }
+    /// Cut the pass as planned.
+    fn take_plan(&mut self, plan: PassPlan) {
+        plan.stats.apply(&mut self.report);
+        self.set_pass_vertices(plan.vertices, plan.fine);
+        self.planned_cuts = Some(plan.cuts);
+    }
+    /// Set up a pass that is chorded twice (`finer_passes`), in the chords
+    /// that take fewer moves (#23). The finer chords leave room for arcs;
+    /// where none is fitted, or too few to pay for the finer chords between
+    /// them, the pass is cut in its own chords, move for move as without
+    /// `fit_arcs`, so the option adds no blocks. Both are the same stretch of
+    /// the same curve and lie within the path error of it, so whichever is
+    /// cut beside whichever, the passes stay the stepover apart to within
+    /// that error.
+    ///
+    /// Each chording is planned only where it can be the one cut: the finer
+    /// one where the pass has a run an arc can be fitted to, the pass's own
+    /// where it could take fewer moves (`least_moves`).
+    fn choose_chords(
+        &mut self,
+        pass: &[[f64; 2]],
+        finer: &[[f64; 2]],
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        let mut work = self.report.work;
+        let lifted = self.lift_pass(finer, &mut work, cancel);
+        self.report.work = work;
+        let vertices = lifted?;
+        if !self.op.fit_helices && !has_level_run(&vertices, 16. * self.op.tolerance_mm) {
+            match self.plan_unfitted(pass, cancel)? {
+                Some(plan) => self.take_plan(plan),
+                None => self.set_pass_vertices(vertices, true),
+            }
+            return Ok(());
+        }
+        let mut chosen = self.plan_pass(vertices, true, cancel)?;
+        if chosen.cuts.len() >= least_moves(pass, self.op.tolerance_mm)
+            && let Some(unfitted) = self.plan_unfitted(pass, cancel)?
+            && (unfitted.cuts.len() <= chosen.cuts.len() || unfitted.cut_moves < chosen.cut_moves)
+        {
+            chosen = unfitted;
+        }
+        self.take_plan(chosen);
+        Ok(())
+    }
+    /// A pattern pass is entered and left vertically. Above a contact the
+    /// cutter only moves away from the protected solid, which is extruded
+    /// downward, so those vertical moves need no further clearance proof.
+    fn setup_pass(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
+        self.planned_cuts = None;
+        let pass = self.passes[self.row].clone();
+        if let Some(finer) = self.finer_passes.get(self.row).cloned().flatten() {
+            return self.choose_chords(&pass, &finer, cancel);
+        }
+        let mut work = self.report.work;
+        let vertices = self.lift_pass(&pass, &mut work, cancel)?;
+        self.report.work = work;
+        // A curve chorded once is chorded at the whole path error.
+        let fine = self.fine_chords() && !chorded_pattern(&self.op.pattern);
+        self.set_pass_vertices(vertices, fine);
         self.row_vertices(cancel)
     }
     /// After `plan_entry` refused the pass as it is given: the same pass
@@ -3168,6 +3499,7 @@ impl ParallelPlan {
     /// without sampling the arc or spending the same error allowance twice.
     fn fitted_cut(&mut self, cancel: &impl CancelSignal) -> Result<Option<Motion>, String> {
         if !self.op.fit_arcs
+            || !self.pass_fine
             || self.flat.is_some()
             || self.shift != 0.
             || (self.op.pattern.is_raster() && self.op.pass_angle_deg.is_some())
@@ -3235,18 +3567,21 @@ impl ParallelPlan {
             .into_iter()
             .flat_map(|n| [1, 2, 4, 8, 16].map(|k| n.div_ceil(k)))
             .collect();
+        if flat >= 5 {
+            counts.push(flat - 1);
+        }
         counts.sort_unstable_by(|a, b| b.cmp(a));
         counts.dedup();
-        // A shorter attempt keeps the same start and never consumes a
-        // segment until an arc has been proved.
-        for count in counts {
+        let try_count = |count: usize,
+                         work: &mut SurfaceWork|
+         -> Result<Option<(Vec3, Curve, f64, f64)>, String> {
             if count < 4 || budget <= 0. {
-                break;
+                return Ok(None);
             }
             let vertices = &vertices[..count];
             let xy: Vec<_> = vertices.iter().map(|p| [p[0], p[1]]).collect();
             let Some((center, sweep, band)) = arc_band(&xy, budget) else {
-                continue;
+                return Ok(None);
             };
             // The arc starts at the height the tool is at. A level run
             // (its last vertex within rounding of that height) is cut as an
@@ -3276,10 +3611,10 @@ impl ParallelPlan {
             }
             let band = band + rise;
             if band > budget {
-                continue;
+                return Ok(None);
             }
-            let Some(maximum) = self.run_excess(vertices, band, level, &mut work, cancel)? else {
-                continue;
+            let Some(maximum) = self.run_excess(vertices, band, level, work, cancel)? else {
+                return Ok(None);
             };
             let end = [
                 vertices[count - 1][0],
@@ -3304,20 +3639,49 @@ impl ParallelPlan {
                 }
             };
             let Ok(prepared) = curve.prepare(self.op.tolerance_mm) else {
-                continue;
+                return Ok(None);
             };
             let bounds = prepared.bounds();
             if (0..2).any(|k| {
                 bounds.min[k] < self.spec.min_mm[k] - self.radius
                     || bounds.max[k] > self.spec.max_mm[k] + self.radius
             }) {
-                continue;
+                return Ok(None);
+            }
+            Ok(Some((end, curve, maximum, climb)))
+        };
+        // A shorter attempt keeps the same start and never consumes a
+        // segment until an arc has been proved. When a shorter run succeeds
+        // after a longer one failed, binary-search between them to carry the
+        // arc or helix as far as it cleanly fits.
+        let mut found = None;
+        let mut prev_failed = None;
+        for count in counts {
+            if count < 4 || budget <= 0. {
+                break;
+            }
+            if let Some(fit) = try_count(count, &mut work)? {
+                found = Some((count, prev_failed.unwrap_or(count), fit));
+                break;
+            }
+            prev_failed = Some(count);
+        }
+        if let Some((mut lo, mut hi, mut best)) = found {
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if let Some(fit) = try_count(mid, &mut work)? {
+                    lo = mid;
+                    best = fit;
+                } else {
+                    hi = mid;
+                }
             }
             if cancel.is_cancelled() {
                 return Err("parallel planning cancelled".into());
             }
+            let (end, curve, maximum, climb) = best;
             let result = self.emit_curve(end, MoveKind::Cut, None, curve)?;
-            self.cursor = first + count - 1;
+            self.cursor = first + lo - 1;
             self.prepared_segment = None;
             self.report.work = work;
             self.report.max_certified_path_excess_mm = Some(
@@ -3442,6 +3806,48 @@ impl ParallelPlan {
             .take_while(|p| p[w] == row)
             .count();
         let mut work = self.report.work;
+        let try_count =
+            |count: usize, work: &mut SurfaceWork| -> Result<Option<(Vec3, Curve, f64)>, String> {
+                if count < 4 || budget <= 0. {
+                    return Ok(None);
+                }
+                let run: Vec<Vec3> = self.vertices[first..first + count].to_vec();
+                let flat: Vec<[f64; 2]> = run.iter().map(|p| [p[u], p[v]]).collect();
+                let Some((center, sweep, band)) = arc_band(&flat, budget) else {
+                    return Ok(None);
+                };
+                let Some(maximum) = self.run_excess(&run, band, level, work, cancel)? else {
+                    return Ok(None);
+                };
+                let last = run[count - 1];
+                let end = [last[0], last[1], last[2] - self.tip_offset];
+                let mut centre = [0.; 3];
+                centre[u] = center[0];
+                centre[v] = center[1];
+                // The fit is of the ball's centres; the motion is the tip's.
+                centre[2] -= self.tip_offset;
+                centre[w] = self.position[w];
+                let curve = Curve::Arc {
+                    start: self.position,
+                    end,
+                    center: centre,
+                    plane,
+                    sweep_rad: sweep,
+                };
+                let Ok(prepared) = curve.prepare(self.op.tolerance_mm) else {
+                    return Ok(None);
+                };
+                let bounds = prepared.bounds();
+                if (0..2).any(|k| {
+                    bounds.min[k] < self.spec.min_mm[k] - self.radius
+                        || bounds.max[k] > self.spec.max_mm[k] + self.radius
+                }) {
+                    return Ok(None);
+                }
+                Ok(Some((end, curve, maximum)))
+            };
+        let mut found = None;
+        let mut prev_failed = None;
         for count in [
             n,
             n.div_ceil(2),
@@ -3452,44 +3858,28 @@ impl ParallelPlan {
             if count < 4 || budget <= 0. {
                 break;
             }
-            let run: Vec<Vec3> = self.vertices[first..first + count].to_vec();
-            let flat: Vec<[f64; 2]> = run.iter().map(|p| [p[u], p[v]]).collect();
-            let Some((center, sweep, band)) = arc_band(&flat, budget) else {
-                continue;
-            };
-            let Some(maximum) = self.run_excess(&run, band, level, &mut work, cancel)? else {
-                continue;
-            };
-            let last = run[count - 1];
-            let end = [last[0], last[1], last[2] - self.tip_offset];
-            let mut centre = [0.; 3];
-            centre[u] = center[0];
-            centre[v] = center[1];
-            // The fit is of the ball's centres; the motion is the tip's.
-            centre[2] -= self.tip_offset;
-            centre[w] = self.position[w];
-            let curve = Curve::Arc {
-                start: self.position,
-                end,
-                center: centre,
-                plane,
-                sweep_rad: sweep,
-            };
-            let Ok(prepared) = curve.prepare(self.op.tolerance_mm) else {
-                continue;
-            };
-            let bounds = prepared.bounds();
-            if (0..2).any(|k| {
-                bounds.min[k] < self.spec.min_mm[k] - self.radius
-                    || bounds.max[k] > self.spec.max_mm[k] + self.radius
-            }) {
-                continue;
+            if let Some(fit) = try_count(count, &mut work)? {
+                found = Some((count, prev_failed.unwrap_or(count), fit));
+                break;
+            }
+            prev_failed = Some(count);
+        }
+        if let Some((mut lo, mut hi, mut best)) = found {
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if let Some(fit) = try_count(mid, &mut work)? {
+                    lo = mid;
+                    best = fit;
+                } else {
+                    hi = mid;
+                }
             }
             if cancel.is_cancelled() {
                 return Err("parallel planning cancelled".into());
             }
+            let (end, curve, maximum) = best;
             let result = self.emit_curve(end, MoveKind::Cut, None, curve)?;
-            self.cursor = first + count - 1;
+            self.cursor = first + lo - 1;
             self.prepared_segment = None;
             self.report.work = work;
             self.report.max_certified_path_excess_mm = Some(
@@ -3665,16 +4055,21 @@ impl ParallelPlan {
                 break;
             }
             dropped.push(end);
-            // Vertices on one straight line are merged. With `fit_arcs` the
-            // pattern was chorded finer (`FINE_CHORD`), to leave three
-            // quarters of the path error for an arc; where no arc is fitted
-            // those three quarters go to merging chords instead: a chord
-            // may leave out vertices up to that far from it (the pattern is
-            // within the rest of the chords it was given as) (#23).
-            let off_chord = if self.fine_chords() {
-                0.75 * self.op.path_error_mm
-            } else {
+            // Vertices on one straight line are merged. Where the pass
+            // leaves part of the path error for it (`pass_fine`), that part
+            // goes to merging chords no arc was fitted to: a chord may leave
+            // out vertices up to that far from it, as the curve is within
+            // the rest of the chords it was given as (#23): `FINE_CHORD` of
+            // the path error for a pattern chorded that fine, a quarter for
+            // the others. A pass in its own chords has spent the whole path
+            // error on them: only points on the merged chord are left out,
+            // with and without `fit_arcs`.
+            let off_chord = if !self.pass_fine {
                 self.op.tolerance_mm
+            } else if chorded_pattern(&self.op.pattern) {
+                (1. - FINE_CHORD) * self.op.path_error_mm
+            } else {
+                0.75 * self.op.path_error_mm
             };
             if dropped
                 .iter()
@@ -4450,29 +4845,39 @@ impl ParallelPlan {
                     result
                 }
                 Phase::Cut => {
-                    if let Some(arc) = self.fitted_cut(cancel)? {
-                        self.report.cut_segments += 1;
-                        Some(arc)
-                    } else {
-                        match self.next_cut(cancel)? {
-                            Some((end, kind)) => {
-                                let r = self.emit(end, kind)?;
-                                if r.is_some() {
-                                    if kind == MoveKind::Cut {
-                                        self.report.cut_segments += 1;
-                                    } else {
-                                        self.report.transition_moves += 1;
+                    // Planned already, or planned as it is cut. The outer
+                    // None ends the pass.
+                    let next = match self.planned_cuts.as_mut().map(|q| q.pop_front()) {
+                        Some(None) => None,
+                        Some(Some(planned)) => {
+                            let curve = planned.curve_from(self.position);
+                            Some(match curve {
+                                Curve::Line { end, .. } => self.emit(end, planned.kind)?,
+                                _ => {
+                                    let fitted = curve.end();
+                                    self.report.fitted_arcs += 1;
+                                    if matches!(curve, Curve::Helix { .. }) {
+                                        self.report.fitted_helices += 1;
                                     }
+                                    self.emit_curve(fitted, planned.kind, None, curve)?
                                 }
-                                r
-                            }
-                            None => {
-                                self.report.rows_completed += 1;
-                                self.phase = Phase::Exit;
-                                None
-                            }
+                            })
+                        }
+                        None => self.next_pass_cut(cancel)?,
+                    };
+                    match &next {
+                        Some(Some(motion)) if motion.kind == MoveKind::Cut => {
+                            self.report.cut_segments += 1;
+                        }
+                        Some(Some(_)) => self.report.transition_moves += 1,
+                        Some(None) => {}
+                        None => {
+                            self.planned_cuts = None;
+                            self.report.rows_completed += 1;
+                            self.phase = Phase::Exit;
                         }
                     }
+                    next.flatten()
                 }
                 Phase::Exit => {
                     let result = self.emit(
@@ -4546,17 +4951,112 @@ fn fine_chords<G>(op: &ParallelOperation<G>) -> bool {
         && (op.slope_from_deg, op.slope_to_deg) == (0., 90.)
 }
 
+/// Whether a pattern's passes are curves given in plan, chorded within the
+/// path error where they are made (`ParallelPlan::passes`).
+fn chorded_pattern(pattern: &FinishPattern) -> bool {
+    matches!(
+        pattern,
+        FinishPattern::Spiral { .. } | FinishPattern::Project { .. } | FinishPattern::Morph { .. }
+    )
+}
+
+/// Whether four vertices in a row, the fewest `fitted_cut` fits a level arc
+/// to, are within `level` of the height of the first of them. Every vertex
+/// can be that first one: on a slope that turns, a run may start inside
+/// another that is too short.
+fn has_level_run(vertices: &[Vec3], level: f64) -> bool {
+    vertices
+        .windows(4)
+        .any(|run| run.iter().all(|p| (p[2] - run[0][2]).abs() <= level))
+}
+
+/// The fewest moves `ParallelPlan::next_cut` can cut a pass in, where it
+/// merges chords only within `tolerance` of the vertices left out: one more
+/// than the vertices where the pass turns too far to leave out.
+///
+/// Counted are the vertices more than four tolerances off the line between
+/// their neighbours, the pass turning by at most 60 degrees there. The merged
+/// chord over one that is left out cannot reach both its neighbours: with
+/// the three within the tolerance of it, the vertex would be within two of
+/// that line. So it ends on one of the two chords beside the vertex, where
+/// `next_cut` halved it, a part `x` of the way from it, and at least `x` of
+/// the vertex's distance off is left: `x` is under a half. Two vertices next
+/// to each other cannot both be that near one end between them, so there
+/// are at least as many such ends as counted vertices left out.
+fn least_moves(pass: &[[f64; 2]], tolerance: f64) -> usize {
+    let turns = pass.windows(3).filter(|w| {
+        let u = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let v = [w[2][0] - w[1][0], w[2][1] - w[1][1]];
+        let along = u[0] * v[0] + u[1] * v[1];
+        let across = (u[0] * v[1] - u[1] * v[0]).abs();
+        let chord = metallic::hypot(u[0] + v[0], u[1] + v[1]);
+        along >= 0.5 * metallic::hypot(u[0], u[1]) * metallic::hypot(v[0], v[1])
+            && across > 4. * tolerance * chord
+    });
+    1 + turns.count()
+}
+
+/// Each pass in the finer chords of the curve it was clipped from. The
+/// passes come in the order of the curves and along them, so each is found
+/// at or after the end of the one before, by its own vertices
+/// (`patterns::locate`); one that is not found has no finer chords.
+fn refine_passes(
+    passes: &[Pass],
+    curves: &[Refined],
+    bounds: Option<([f64; 2], [f64; 2])>,
+) -> Vec<Option<Pass>> {
+    let (mut curve, mut from) = (0, 0f64);
+    passes
+        .iter()
+        .map(|pass| {
+            let (found, start, end) = (curve..curves.len()).find_map(|k| {
+                let from = if k == curve { from } else { 0. };
+                let (start, end) = patterns::locate(pass, &curves[k].0, from)?;
+                Some((k, start, end))
+            })?;
+            (curve, from) = (found, end);
+            let points = curves[found].1.stretch(start, end, bounds);
+            (points.len() >= 2).then_some(points)
+        })
+        .collect()
+}
+
+/// A pass before it was linked: its number of points, its first and its last.
+type Piece = (usize, [f64; 2], [f64; 2]);
+
+/// The finer chords of passes `link_passes` joined, in order, from those of
+/// the `pieces` it joined: each pass takes pieces until it has all its
+/// points (a start on the end before it is one point). None where a piece
+/// has none, since the pass is then not all in finer chords.
+fn join_finer(joined: &[Pass], pieces: &[Piece], finer: Vec<Option<Pass>>) -> Vec<Option<Pass>> {
+    let mut pieces = pieces.iter().zip(finer);
+    joined
+        .iter()
+        .map(|pass| {
+            let mut whole = Some(vec![]);
+            let (mut taken, mut end) = (0, None);
+            while taken < pass.len() {
+                let (&(points, first, last), piece) = pieces.next()?;
+                taken += points - usize::from(end == Some(first));
+                end = Some(last);
+                whole = whole.zip(piece).map(|(mut whole, piece)| {
+                    for p in piece {
+                        patterns::push_apart(&mut whole, p);
+                    }
+                    whole
+                });
+            }
+            whole
+        })
+        .collect()
+}
+
 /// With `fit_arcs` a pattern is chorded this share of the path error fine,
 /// to leave room for an arc. Three sixteenths, measured against a quarter
 /// (#23): the finer run lies nearer the curve, so more of it fits inside an
-/// arc's band where the mesh's facets make the path wander (a spiral on a
-/// 20 mm dome meshed to 0.01 mm, with helices: 7,955 cut moves at a quarter,
-/// 6,067 here; on a 0.002 mm mesh 2,463 and 2,538). Where no arc fits, two
-/// such chords merged have their middle vertex three quarters of the path
-/// error off the merged chord, the most `next_cut` allows. A pass with no
-/// arc in it still costs blocks with the option (a spiral on a sloping
-/// plane: 2,458 without, 3,610 with), so the option is for surfaces that
-/// have arcs.
+/// arc's band where the mesh's facets make the path wander. A pass where the
+/// arcs do not pay for the finer chords is cut in its own, at the whole path
+/// error (`ParallelPlan::choose_chords`).
 const FINE_CHORD: f64 = 3. / 16.;
 
 /// The most vertices of a run one fitted arc may take (`fitted_cut`): 128
@@ -4868,5 +5368,284 @@ mod air_tests {
         // Not above the top (no stock to leave): nothing is air.
         let flush = air_runs(vec![chords(-4., 14.)], &plate(), 0., 8., 3., &cancel).unwrap();
         assert_eq!(flush.passes, vec![chords(-4., 14.)]);
+    }
+}
+
+#[cfg(test)]
+mod chord_tests {
+    use super::*;
+    use crate::trace::{TracePath, TraceSegment};
+    use std::cell::Cell;
+
+    /// Over the fixture's 16 x 16 x 8 mm stock, a plane at Z 6, or one that
+    /// rises along X from Z 2 to Z 6 (one in four).
+    fn plane(rising: bool) -> SurfaceMesh {
+        let z = if rising { 2. } else { 6. };
+        let (a, b, c, d) = ([0., 0., z], [16., 0., 6.], [16., 16., 6.], [0., 16., z]);
+        SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: std::sync::Arc::new(vec![[a, b, c], [a, c, d]]),
+            surface_error_mm: 0.,
+            source: serde_json::json!({"model": "plane", "revision": "1"}),
+        }
+    }
+
+    /// A circle of radius 4 about (8, 8) projected on `plane`, planned for
+    /// arcs with the fixture's 4 mm ball, a path error of 0.005 mm and a
+    /// tolerance of 1e-5 mm.
+    fn circle(rising: bool) -> ParallelPlan {
+        let m: crate::stream::StreamManifest =
+            serde_json::from_str(include_str!("../fixtures/operations/hemisphere.json")).unwrap();
+        let crate::pocket::Operation::Parallel(op) = &m.operations[0] else {
+            panic!("fixture");
+        };
+        let mut op = op.clone();
+        assert_eq!((op.path_error_mm, op.tolerance_mm), (0.005, 1e-5));
+        op.surface = plane(rising);
+        op.stepover_mm = 0.;
+        op.fit_arcs = true;
+        op.pattern = FinishPattern::Project {
+            paths: vec![TracePath {
+                start_mm: [12., 8.],
+                segments: vec![TraceSegment::Arc {
+                    center_mm: [8., 8.],
+                    sweep_rad: std::f64::consts::TAU,
+                }],
+            }],
+        };
+        ParallelPlan::prepare(
+            op,
+            &m.tools[0],
+            m.stock.height().unwrap(),
+            m.initial_position_mm,
+            1,
+            &|| false,
+        )
+        .unwrap()
+    }
+
+    /// A pass that cannot be planned: farther out than a clearance query
+    /// takes (1e6 mm).
+    fn unplannable() -> Pass {
+        vec![[2e6, 0.], [2e6 + 10., 0.]]
+    }
+
+    fn lifted(plan: &ParallelPlan, pass: &[[f64; 2]], work: &mut SurfaceWork) -> Vec<Vec3> {
+        plan.lift_pass(pass, work, &|| false).unwrap()
+    }
+
+    /// The pass's own chords are the circle's at 0.005 mm: each turns
+    /// 2 acos(1 - 0.005 / 4) = 0.10001 rad, so 6.28319 / 0.10001 = 62.8, 63
+    /// chords. The finer ones, at 3/16 of that: 2 acos(1 - 0.0009375 / 4) =
+    /// 0.043302 rad, 145.1, 146 chords. Both start and end on (12, 8).
+    #[test]
+    fn a_pass_is_chorded_twice_from_one_curve() {
+        let plan = circle(false);
+        let (own, finer) = (&plan.passes[0], plan.finer_passes[0].as_ref().unwrap());
+        assert_eq!((own.len(), finer.len()), (64, 147));
+        assert_eq!((own[0], own[63]), (finer[0], finer[146]));
+        for (pass, error) in [(own, 0.005), (finer, 0.0009375)] {
+            for w in pass.windows(2) {
+                let middle = [(w[0][0] + w[1][0]) / 2., (w[0][1] + w[1][1]) / 2.];
+                let off = 4. - (middle[0] - 8.).hypot(middle[1] - 8.);
+                assert!(off > 0. && off <= error, "{off} of {error}");
+            }
+        }
+    }
+
+    /// The finer chords are proven on their own: that the pass's own chords
+    /// cannot be planned is no reason to refuse the pass (#23).
+    #[test]
+    fn a_pass_whose_own_chords_cannot_be_planned_is_cut_in_the_finer_ones() {
+        let never = || false;
+        // On the level the circle is arcs. The own chords are tried because
+        // two points take one move at least, and the arcs are more.
+        let mut plan = circle(false);
+        plan.setup_pass(&never).unwrap();
+        let arcs = plan.planned_cuts.as_ref().unwrap().len();
+        assert!((2..=4).contains(&arcs), "{arcs}");
+        let own = plan.plan_unfitted(&unplannable(), &never).unwrap();
+        assert!(own.is_none());
+        plan.passes[0] = unplannable();
+        plan.setup_pass(&never).unwrap();
+        assert!(plan.pass_fine);
+        assert_eq!(plan.planned_cuts.as_ref().unwrap().len(), arcs);
+        // On the slope, where no arc is looked for, the finer chords are cut.
+        let mut plan = circle(true);
+        plan.passes[0] = unplannable();
+        plan.setup_pass(&never).unwrap();
+        assert!(plan.pass_fine && plan.planned_cuts.is_none());
+        assert_eq!(plan.vertices.len(), 147);
+    }
+
+    /// Cancelled at any point of choosing the chords, on the level (the
+    /// finer ones planned, and the pass's own when it has only two points)
+    /// and on the slope (its own ones), the plan says so: never the other
+    /// chords in place of the ones it was cancelled in.
+    #[test]
+    fn a_cancelled_choice_of_chords_is_a_cancelled_plan() {
+        let polls = Cell::new(0u64);
+        for (rising, helices) in [(false, false), (true, false), (true, true)] {
+            let mut plan = circle(rising);
+            plan.op.fit_helices = helices;
+            if !rising {
+                plan.passes[0] = vec![[12., 8.], [4., 8.]];
+            }
+            polls.set(0);
+            plan.setup_pass(&|| {
+                polls.set(polls.get() + 1);
+                false
+            })
+            .unwrap();
+            let last = polls.get() - 1;
+            for k in 0..=16 {
+                let allowed = last * k / 16;
+                polls.set(0);
+                let why = plan
+                    .setup_pass(&|| {
+                        polls.set(polls.get() + 1);
+                        polls.get() > allowed
+                    })
+                    .unwrap_err();
+                assert!(why.contains("cancelled"), "{rising} {k}: {why}");
+            }
+        }
+    }
+
+    /// The path error is spent once: chords at the whole of it leave nothing
+    /// for an arc. The same vertices, on the level, are fitted as finer
+    /// chords and not as the pass's own.
+    #[test]
+    fn arcs_are_fitted_to_the_finer_chords_only() {
+        let never = || false;
+        let mut plan = circle(false);
+        let finer = plan.finer_passes[0].clone().unwrap();
+        let vertices = lifted(&plan, &finer, &mut SurfaceWork::default());
+        let start = [vertices[0][0], vertices[0][1], vertices[0][2] - 2.];
+        for fine in [false, true] {
+            plan.set_pass_vertices(vertices.clone(), fine);
+            plan.position = start;
+            let arc = plan.fitted_cut(&never).unwrap();
+            assert_eq!(arc.is_some(), fine);
+        }
+        // A pass chorded once, at the whole path error, has nothing left.
+        plan.finer_passes.clear();
+        plan.setup_pass(&never).unwrap();
+        assert!(!plan.pass_fine);
+    }
+
+    /// One chording is planned where only one can be cut. On the level the
+    /// circle is a few arcs and its own chords take 63 moves at least; on
+    /// the slope no four vertices are level, so no arc can be fitted. The
+    /// work counted is that plan's and the lifting's, and no more.
+    #[test]
+    fn a_pass_is_planned_in_the_chords_that_can_be_cut() {
+        let never = || false;
+        for rising in [false, true] {
+            let mut plan = circle(rising);
+            let before = plan.report.work.nodes;
+            plan.setup_pass(&never).unwrap();
+            let chosen = plan.report.work.nodes - before;
+            assert_eq!(plan.pass_fine, !rising);
+
+            let mut plan = circle(rising);
+            let before = plan.report.work.nodes;
+            let mut work = plan.report.work;
+            let own = plan.passes[0].clone();
+            let finer = plan.finer_passes[0].clone().unwrap();
+            let mut vertices = lifted(&plan, &finer, &mut work);
+            if rising {
+                vertices = lifted(&plan, &own, &mut work);
+            }
+            plan.report.work = work;
+            plan.plan_pass(vertices, !rising, &never).unwrap();
+            assert_eq!(plan.report.work.nodes - before, chosen, "{rising}");
+        }
+    }
+
+    /// Worked by hand, with a tolerance of 1e-5 mm: a vertex counts when it
+    /// is more than 4e-5 mm off the line between its neighbours.
+    #[test]
+    fn the_fewest_moves_of_a_pass_are_never_more_than_it_takes() {
+        // On the line, 3e-5 and 5e-5 off it, and a corner of 90 degrees (not
+        // counted, though it does take a second move).
+        for (y, moves) in [(0., 1), (3e-5, 1), (5e-5, 2), (1., 1)] {
+            let pass = [[0., 0.], [1., y], [2., 0.]];
+            assert_eq!(least_moves(&pass, 1e-5), moves, "{y}");
+        }
+        assert_eq!(least_moves(&[[0., 0.], [1., 0.]], 1e-5), 1);
+        // The circle's 63 chords: each of the 62 vertices between them is
+        // 4 (1 - cos 0.0997) = 0.02 mm off the line between its neighbours.
+        for rising in [false, true] {
+            let mut plan = circle(rising);
+            let own = plan.passes[0].clone();
+            assert_eq!(least_moves(&own, 1e-5), 63);
+            let planned = plan.plan_unfitted(&own, &|| false).unwrap().unwrap();
+            assert!(planned.cuts.len() >= 63, "{}", planned.cuts.len());
+        }
+    }
+
+    /// Two passes, the second starting where the first ends, are linked into
+    /// one; a third is on its own. The finer chords are joined the same way,
+    /// the shared point once. A pass with a piece that has none has none.
+    #[test]
+    fn finer_chords_are_linked_as_their_passes_are() {
+        let passes: Vec<Pass> = vec![
+            vec![[0., 0.], [2., 0.]],
+            vec![[2., 0.], [2., 2.], [0., 2.]],
+            vec![[0., 9.], [2., 9.]],
+        ];
+        let finer = vec![
+            Some(vec![[0., 0.], [1., 0.], [2., 0.]]),
+            Some(vec![[2., 0.], [2., 1.], [2., 2.], [1., 2.], [0., 2.]]),
+            Some(vec![[0., 9.], [1., 9.], [2., 9.]]),
+        ];
+        let pieces: Vec<Piece> = passes
+            .iter()
+            .map(|p| (p.len(), p[0], p[p.len() - 1]))
+            .collect();
+        let (joined, links) =
+            link_passes(passes, 1., false, 0.25, |_| Ok(true), &|| false).unwrap();
+        assert_eq!((joined.len(), joined[0].len(), links), (2, 4, 1));
+        let whole = join_finer(&joined, &pieces, finer.clone());
+        // (2, 0) of the second piece is the first's end again.
+        let mut first = finer[0].clone().unwrap();
+        first.extend_from_slice(&finer[1].as_ref().unwrap()[1..]);
+        assert_eq!(first.len(), 7);
+        assert_eq!(whole, vec![Some(first), finer[2].clone()]);
+        let missing = vec![finer[0].clone(), None, finer[2].clone()];
+        let whole = join_finer(&joined, &pieces, missing);
+        assert_eq!(whole, vec![None, finer[2].clone()]);
+    }
+
+    #[test]
+    fn has_level_run_requires_four_consecutive_level_vertices() {
+        let flat = [
+            [0., 0., 5.],
+            [1., 0., 5.0005],
+            [2., 0., 4.9996],
+            [3., 0., 5.],
+        ];
+        assert!(has_level_run(&flat, 0.001));
+        let slope = [[0., 0., 5.], [1., 0., 5.1], [2., 0., 5.2], [3., 0., 5.3]];
+        assert!(!has_level_run(&slope, 0.001));
+        let short = [[0., 0., 5.], [1., 0., 5.], [2., 0., 5.]];
+        assert!(!has_level_run(&short, 0.001));
+    }
+
+    /// Within 1 of the first of them: Z 0 and 0.9 are a run of two, ended by
+    /// 1.8. Starting inside it, 0.9, 1.8, 1.0 and 1.5 are four.
+    #[test]
+    fn a_level_run_may_start_inside_one_that_is_too_short() {
+        let at = |z: &[f64]| -> Vec<Vec3> {
+            z.iter()
+                .enumerate()
+                .map(|(k, z)| [k as f64, 0., *z])
+                .collect()
+        };
+        assert!(has_level_run(&at(&[0., 0.9, 1.8, 1., 1.5]), 1.));
+        // 3 is 2.1 above 0.9: no four from either of the first two vertices.
+        assert!(!has_level_run(&at(&[0., 0.9, 1.8, 1., 3.]), 1.));
     }
 }
