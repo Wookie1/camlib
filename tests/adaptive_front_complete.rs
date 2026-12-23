@@ -319,13 +319,12 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
                             }
                             _ => true,
                         };
+                        // A pass at the whole width asked for meets material
+                        // up to straight ahead: a sample of half a degree may
+                        // lie past that.
+                        let past = (a - heading).sin() * if conventional { -1. } else { 1. };
                         assert!(
-                            !sided
-                                || if conventional {
-                                    (a - heading).sin() >= -1e-7
-                                } else {
-                                    (a - heading).sin() <= 1e-7
-                                },
+                            !sided || past <= (TAU / 720.).sin(),
                             "sampled material on wrong side at{q:?} of motion {count}: {motion:?}"
                         );
                     }

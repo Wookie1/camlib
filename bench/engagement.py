@@ -241,14 +241,15 @@ _GROUP = 16
 _RECENT = 4
 
 
-def contact_angles(motions, radius, stock, heights, measured=("cut", "link", "lead")):
+def contact_angles(motions, radius, stock, heights, measured=("cut", "link", "lead"), step=STEP, only=None):
     """For each horizontal move of a kind in `measured`: (index into
     `motions`, step lengths, contact angle in degrees at each step).
 
     `motions`: the operation's motion dicts in stream order. `stock`: (min
     x, min y, cell dx, cell dy, nx, ny). `heights`: the stock's cells when
     the operation began, as the stream holds them (lower and upper bound per
-    cell, row by row)."""
+    cell, row by row). `step`: of the path, in cutter radii. `only`: the
+    indices of the moves to look at, when not all of them."""
     feeds = [m for m in motions if m["kind"] not in ("rapid", "shift")]
     order = [i for i, m in enumerate(motions) if m["kind"] not in ("rapid", "shift")]
     moves = _Moves(feeds)
@@ -261,13 +262,15 @@ def contact_angles(motions, radius, stock, heights, measured=("cut", "link", "le
     for index, m in enumerate(feeds):
         if m["kind"] not in measured or moves.z0[index] != moves.z1[index]:
             continue
+        if only is not None and order[index] not in only:
+            continue
         z = moves.z0[index]
         a, b = moves.a[index], moves.b[index]
         if moves.arc[index]:
             length = abs(moves.radius[index] * moves.sweep[index])
         else:
             length = math.hypot(*(b - a))
-        steps = max(1, math.ceil(length / (radius * STEP)))
+        steps = max(1, math.ceil(length / (radius * step)))
         t = (np.arange(steps) + 0.5) / steps
         if moves.arc[index]:
             angle = moves.start[index] + t * moves.sweep[index]
@@ -423,10 +426,14 @@ def summary(motions, radius, stock, heights, limit_deg=None, walls=None):
         cuts = [(i, *steps) for i, *steps in result if motions[i]["kind"] == "cut"]
         clearing = [(lengths, angles) for i, lengths, angles in cuts if i not in walls]
         lengths, angles = map(np.concatenate, zip(*clearing, strict=True)) if clearing else (np.zeros(0),) * 2
+        # A short cut is sampled in a place or two, which its contact may lie between: looked at closely before it is
+        # said to touch nothing.
+        idle = {i for i, _, a in cuts if not a.any()}
+        closely = contact_angles(motions, radius, stock, heights, ("cut",), STEP / 50, idle) if idle else []
         record.update(
             clearing_mm=round(float(lengths.sum()), 3),
             clearing_held_share=share(lengths, angles >= HELD * limit_deg),
-            empty_cuts=sum(not angles.any() for _, _, angles in cuts),
+            empty_cuts=sum(not angles.any() for _, _, angles in closely),
         )
     link_lengths, link_angles = joined("link")
     record.update(

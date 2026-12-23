@@ -2561,10 +2561,11 @@ fn stroke_part(s: Stroke, f0: f64, f1: f64) -> Stroke {
 
 /// Line/arc fit tolerance as a fraction of the steering grid cell.
 const FIT_FRACTION: f64 = 0.25;
-/// Cells of width the steering gives away (see `steering_width`): half a
-/// cell for material next to a wall that the grid does not count
-/// (`Layer::reachable`), and the stroke fit tolerance.
-const STEER_MARGIN_CELLS: f64 = 0.5 + FIT_FRACTION;
+/// The share of a contact angle read off the grid (`rim_contact`) that a pass is
+/// steered by: the reading runs over the exact angle, by measurement on the
+/// benchmark's pockets, where this share holds the passes nearest the limit. An
+/// estimate like the reading itself; the proof of the strokes decides.
+const CONTACT_READ: f64 = 0.9;
 /// The band along the walls whose material no pass is run for, beyond what the
 /// steering grid keeps the passes off a wall: a share of the declared width,
 /// and `SKIN_MOST` of it with that (`EngagementFrontPlan::wall_skin`).
@@ -2582,6 +2583,10 @@ const PROOF_CHUNK: usize = 384;
 const NO_CONTACT_DEG: f64 = 0.01;
 /// How much narrower a pass is steered after a stroke of it was not proven.
 const RETRY_SCALE: f64 = 0.95;
+/// Steps of the first stretch after a stroke was not proven. Each stretch that
+/// is proven doubles the next, up to `PROOF_CHUNK`: a tight spot is passed in
+/// short ones, and a stroke not proven beyond it costs little planning again.
+const RETRY_CHUNK: usize = 4;
 struct PassMark {
     pending: usize,
     journal: usize,
@@ -3795,7 +3800,7 @@ impl EngagementFrontPlan {
         start: Point,
         heading: f64,
         entry: PassEntry,
-        narrow: f64,
+        (narrow, chunk): (f64, usize),
         cancel: &impl CancelSignal,
     ) -> Result<(Vec<Point>, bool, bool), String> {
         // The fourth_review cancellation regression fires only at a poll
@@ -3804,10 +3809,9 @@ impl EngagementFrontPlan {
         #[cfg(test)]
         tests::slot_side_stage(tests::SLOT_SIDE_ADVANCED, tests::SLOT_SIDE_IN_FOLLOW);
         let r = self.r;
-        // Steering width: the declared width less what the grid cannot
-        // resolve (see `steering_width`), narrowed by `narrow` when an
+        // Steering width: the declared width, narrowed by `narrow` when an
         // earlier attempt at this pass was not proven within the limit.
-        let w = narrow * self.steering_width();
+        let w = narrow * self.width;
         let limit = metallic::acos(1. - w / r);
         let side = if self.climb { 1. } else { -1. };
         let remnant = self.remnant;
@@ -3831,7 +3835,6 @@ impl EngagementFrontPlan {
         let mut idle = 0;
         let mut max_eng: f64 = 0.;
         let mut end = 0;
-        let chunk = if narrow < 1. { 4 } else { PROOF_CHUNK };
         for step in 0usize..2_000_000 {
             if step.is_multiple_of(256) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
@@ -3924,7 +3927,7 @@ impl EngagementFrontPlan {
                         (plain.0.to_bits(), plain.1.to_bits())
                     );
                 }
-                a.max(target * contact / limit)
+                a.max(target * CONTACT_READ * contact / limit)
             };
             // Turn from the far side towards the material until a step
             // would reach the target load, then bisect that bracket. The
@@ -5380,9 +5383,16 @@ impl EngagementFrontPlan {
         // The first stroke that is not proven free, and how much of it is.
         let mut at = first;
         let mut contact = None;
-        while let Some((curve, MoveKind::Cut, _)) = self.pending.get(at)
+        while let Some((curve, kind, _)) = self.pending.get(at)
             && let Some(s) = flat_stroke(curve)
         {
+            // A stroke of entry motion, at the entry feed, is made whole.
+            if *kind == MoveKind::Lead {
+                contact = Some((s, 0.));
+            }
+            if *kind != MoveKind::Cut {
+                break;
+            }
             if self.meets_nothing(&scene, s, cancel)? {
                 self.sweep_along(&mut scene, s)?;
                 at += 1;
@@ -5690,14 +5700,6 @@ impl EngagementFrontPlan {
         self.position = mark.position;
     }
 
-    /// The declared width less what the steering grid cannot resolve: the
-    /// fitted strokes may lie `FIT_FRACTION` of a cell from the planned
-    /// points, and a cell's material is known to half a cell.
-    fn steering_width(&self) -> f64 {
-        let c = self.layer.as_ref().unwrap().g.c;
-        (self.width - STEER_MARGIN_CELLS * c).max(0.5 * self.width)
-    }
-
     /// Follow the front from `start`, emit its cuts and prove each of them
     /// within the engagement limit, with the strokes queued since `from` (the
     /// link or entry before them) as premises. A pass with an unproven stroke is
@@ -5726,7 +5728,7 @@ impl EngagementFrontPlan {
     ) -> Result<PassOutcome, String> {
         let origin = self.checkpoint();
         let (mut start, mut heading, mut entry) = (start, heading, entry);
-        let mut narrow = 1.;
+        let (mut narrow, mut chunk) = (1., PROOF_CHUNK);
         let mut kept: Vec<Point> = vec![];
         // Whether what is kept cleared any material: a pass that clears none
         // would be planned again from the same start for ever.
@@ -5744,7 +5746,7 @@ impl EngagementFrontPlan {
             // an unproven stroke to drain on a later call (#309, the review
             // of 6163295).
             let (pts, cut, more) = self
-                .follow(start, heading, entry, narrow, cancel)
+                .follow(start, heading, entry, (narrow, chunk), cancel)
                 .inspect_err(|_| self.rollback(&mark))?;
             if !cut {
                 if cleared {
@@ -5780,6 +5782,7 @@ impl EngagementFrontPlan {
                 start = last;
                 entry = PassEntry::Engaged;
                 narrow = (narrow + 0.15).min(1.);
+                chunk = (2 * chunk).min(PROOF_CHUNK);
                 continue;
             };
             if narrow * RETRY_SCALE < 0.5 {
@@ -5831,6 +5834,7 @@ impl EngagementFrontPlan {
             // Keep the part of the pass before the unproven stroke (its
             // strokes are proven) and steer narrower from there on.
             narrow *= RETRY_SCALE;
+            chunk = RETRY_CHUNK;
             self.rollback(&mark);
             self.report.engagement_replans += 1;
             let split = pts.iter().position(|p| *p == at).unwrap_or(0);
@@ -5931,9 +5935,10 @@ impl EngagementFrontPlan {
     /// a flat front of any depth holds more, so this is met only by what is
     /// left at the end of a clearing.
     fn sliver_at(&mut self, p: Point) -> Option<String> {
-        let w = 0.5 * self.steering_width();
         let layer = self.layer.as_ref().unwrap();
         let c = layer.g.c;
+        // Less what the grid may read too much of.
+        let w = 0.5 * (self.width - (0.5 + FIT_FRACTION) * c).max(0.5 * self.width);
         let step = (0.15 * self.r).min(0.6 * w).max(2. * c);
         layer.gather(p, self.r + 2. * c + step, &mut self.scratch);
         let left = self.scratch.len() as f64 * c * c;
@@ -9026,7 +9031,8 @@ mod tests {
         );
         let clearing = &report["layers"][0]["clearing"];
         assert_eq!(clearing["strategy"], "engagement_front");
-        assert!(motions > 100 && clearing["passes"].as_u64().unwrap() >= 5);
+        let passes = clearing["passes"].as_u64().unwrap();
+        assert!(motions > 50 && passes >= 3, "{motions} {passes}");
     }
 
     #[test]
@@ -10681,7 +10687,7 @@ mod tests {
                 standoff_start.0,
                 heading,
                 PassEntry::Standoff,
-                1.,
+                (1., PROOF_CHUNK),
                 &NeverCancelled,
             )
             .unwrap();
@@ -11091,7 +11097,13 @@ mod tests {
         let side = if plan.climb { 1. } else { -1. };
         let heading = metallic::atan2(side * u[0], -side * u[1]);
         let (pts, cut_any, _) = plan
-            .follow(qf, heading, PassEntry::Front, 1., &NeverCancelled)
+            .follow(
+                qf,
+                heading,
+                PassEntry::Front,
+                (1., PROOF_CHUNK),
+                &NeverCancelled,
+            )
             .unwrap();
         assert!(cut_any && pts.len() >= 2);
         let step0 = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]];
@@ -11235,7 +11247,7 @@ mod tests {
         let r = plan.r;
         let g = plan.layer.as_ref().unwrap().g;
         let c = g.c;
-        let w = plan.steering_width();
+        let w = plan.width;
         let ds = (0.15 * r).min(0.6 * w).max(2. * c);
         let target = w * ds;
         let side = if plan.climb { 1. } else { -1. };
@@ -11289,7 +11301,13 @@ mod tests {
                 plan.layer.as_mut().unwrap().journal.clear();
                 let mark = plan.checkpoint();
                 let (pts, _, _) = plan
-                    .follow(qf, heading, PassEntry::Front, 1., &NeverCancelled)
+                    .follow(
+                        qf,
+                        heading,
+                        PassEntry::Front,
+                        (1., PROOF_CHUNK),
+                        &NeverCancelled,
+                    )
                     .unwrap();
                 plan.rollback(&mark);
                 checked += 1;
