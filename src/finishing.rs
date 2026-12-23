@@ -9,113 +9,20 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+mod ahead;
+mod cutting;
 mod geodesic;
 mod patterns;
 mod pencil;
 mod scallop;
+mod sieve;
+use ahead::{Ahead, Course, Lifted, Planned};
+use cutting::{CutState, Cutter, FlatContact, Rules, Scratch, Tally, already_there};
 pub(crate) use geodesic::contact_paths;
 pub use patterns::{FinishPattern, GeodesicSeed};
+use sieve::{LIMITS, SLOPE, Sieve};
 /// One XY polyline of a scan pattern.
 type Pass = Vec<[f64; 2]>;
-
-/// One move of a pass planned before it is cut (`ParallelPlan::plan_pass`).
-struct PlannedCut {
-    kind: MoveKind,
-    curve: Curve,
-}
-impl PlannedCut {
-    /// The planned curve from where the tool is. The way to a pass's start
-    /// ends within `MIN_LINE_MM` of it, not always on it to the bit (a ramp
-    /// whose last point is there already: `ParallelPlan::emit`), and a curve
-    /// starts where the one before it ended.
-    fn curve_from(&self, start: Vec3) -> Curve {
-        match self.curve {
-            Curve::Line { end, .. } => Curve::Line { start, end },
-            Curve::Arc {
-                mut end,
-                mut center,
-                plane,
-                sweep_rad,
-                ..
-            } => {
-                let w = plane.axes()[2];
-                end[w] = start[w];
-                center[w] = start[w];
-                Curve::Arc {
-                    start,
-                    end,
-                    center,
-                    plane,
-                    sweep_rad,
-                }
-            }
-            Curve::Helix {
-                end,
-                mut center,
-                plane,
-                sweep_rad,
-                ..
-            } => {
-                let w = plane.axes()[2];
-                center[w] = start[w];
-                Curve::Helix {
-                    start,
-                    end,
-                    center,
-                    plane,
-                    sweep_rad,
-                }
-            }
-        }
-    }
-}
-
-/// A pass planned to its end in one of its two chordings.
-struct PassPlan {
-    vertices: Vec<Vec3>,
-    /// The chording: `ParallelPlan::pass_fine`.
-    fine: bool,
-    cuts: std::collections::VecDeque<PlannedCut>,
-    cut_moves: usize,
-    stats: PassCutStats,
-}
-
-/// The `ParallelReport` fields planning a pass's cuts changes, but the work
-/// counted (work is done whether or not the plan is cut) and the moves and
-/// arcs counted as they are emitted.
-#[derive(Clone, Copy)]
-struct PassCutStats {
-    adaptive_splits: usize,
-    compacted_vertices: usize,
-    reused_segments: usize,
-    vertical_transitions: usize,
-    max_transition_height_mm: f64,
-    max_certified_path_excess_mm: Option<f64>,
-    max_sampled_path_excess_mm: Option<f64>,
-}
-
-impl PassCutStats {
-    fn from_report(r: &ParallelReport) -> Self {
-        Self {
-            adaptive_splits: r.adaptive_splits,
-            compacted_vertices: r.compacted_vertices,
-            reused_segments: r.reused_segments,
-            vertical_transitions: r.vertical_transitions,
-            max_transition_height_mm: r.max_transition_height_mm,
-            max_certified_path_excess_mm: r.max_certified_path_excess_mm,
-            max_sampled_path_excess_mm: r.max_sampled_path_excess_mm,
-        }
-    }
-    fn apply(self, r: &mut ParallelReport) {
-        r.adaptive_splits = self.adaptive_splits;
-        r.compacted_vertices = self.compacted_vertices;
-        r.reused_segments = self.reused_segments;
-        r.vertical_transitions = self.vertical_transitions;
-        r.max_transition_height_mm = self.max_transition_height_mm;
-        r.max_certified_path_excess_mm = self.max_certified_path_excess_mm;
-        r.max_sampled_path_excess_mm = self.max_sampled_path_excess_mm;
-    }
-}
 
 /// The spacing between passes that leaves a scallop (cusp) of height `h`
 /// (#618): two arcs of the cutter's round, radius `rc`, a spacing `s` apart
@@ -1143,6 +1050,41 @@ impl Skipped {
     }
 }
 
+/// The points of a pass that `filter_runs_by` judges, at most `spacing` apart
+/// with every vertex among them, each with the way to the next.
+fn each_sample(
+    pass: &[[f64; 2]],
+    spacing: f64,
+    mut visit: impl FnMut([f64; 2], f64) -> Result<(), String>,
+) -> Result<(), String> {
+    for w in pass.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let n = (length / spacing).ceil().max(1.) as usize;
+        for k in 0..n {
+            let t = k as f64 / n as f64;
+            visit(
+                [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])],
+                length / n as f64,
+            )?;
+        }
+    }
+    pass.last().map_or(Ok(()), |&last| visit(last, 0.))
+}
+/// Whether the samples of `passes` fit the memory there is.
+fn sampling_memory(passes: &[Pass], spacing: f64) -> Result<(), String> {
+    let mut samples = 0f64;
+    for pass in passes {
+        for w in pass.windows(2) {
+            samples += ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / spacing).ceil() + 1.;
+        }
+    }
+    if !samples.is_finite() || samples > u32::MAX as f64 {
+        return Err("pass limits need too many samples".into());
+    }
+    crate::resources::check_memory(samples as u128 * 16, "limited passes")
+}
+
 /// The runs kept, and per reason what was left out (`filter_runs_by`).
 type FilteredRuns<const N: usize> = (Vec<Vec<[f64; 2]>>, [Skipped; N]);
 
@@ -1155,16 +1097,7 @@ pub(crate) fn filter_runs_by<const N: usize>(
     spacing: f64,
     mut skip: impl FnMut([f64; 2]) -> Result<Option<usize>, String>,
 ) -> Result<FilteredRuns<N>, String> {
-    let mut samples = 0f64;
-    for pass in &passes {
-        for w in pass.windows(2) {
-            samples += ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / spacing).ceil() + 1.;
-        }
-    }
-    if !samples.is_finite() || samples > u32::MAX as f64 {
-        return Err("pass limits need too many samples".into());
-    }
-    crate::resources::check_memory(samples as u128 * 16, "limited passes")?;
+    sampling_memory(&passes, spacing)?;
     let mut out = vec![];
     let mut skipped = [Skipped::default(); N];
     for pass in passes {
@@ -1195,22 +1128,7 @@ pub(crate) fn filter_runs_by<const N: usize>(
                 before = reason;
                 Ok(())
             };
-        for w in pass.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-            let n = (length / spacing).ceil().max(1.) as usize;
-            for k in 0..n {
-                let t = k as f64 / n as f64;
-                visit(
-                    [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])],
-                    length / n as f64,
-                    &mut out,
-                )?;
-            }
-        }
-        if let Some(&last) = pass.last() {
-            visit(last, 0., &mut out)?;
-        }
+        each_sample(&pass, spacing, |p, step| visit(p, step, &mut out))?;
         if run.len() >= 2 {
             out.push(run);
         }
@@ -1433,79 +1351,10 @@ enum Phase {
     Descend,
     Done,
 }
-#[derive(Clone, Copy)]
-struct Segment {
-    a: Vec3,
-    b: Vec3,
-    depth: usize,
-}
-/// A flat or bull-nose end mill over the part, its reference point at the
-/// tip: exact contacts with the triangles (the flat-area index).
-struct FlatContact {
-    index: crate::flat::Index,
-    /// Contact cutter (radius and corner plus the offset) and the offset lift.
-    radius: f64,
-    corner: f64,
-    lift: f64,
-    /// The no-gouge cutter and lift (without stock to leave).
-    guard_radius: f64,
-    guard_corner: f64,
-    guard_lift: f64,
-    /// A flat end mill (no corner): moving contacts are exact capsule maxima.
-    flat: bool,
-    scratch: std::cell::RefCell<(Vec<u32>, u32)>,
-}
-impl FlatContact {
-    fn max(&self, a: [f64; 2], b: [f64; 2], r: f64) -> f64 {
-        let mut s = self.scratch.borrow_mut();
-        let (seen, stamp) = &mut *s;
-        self.index.max_height(a, b, r, seen, stamp)
-    }
-    fn bull(&self, xy: [f64; 2], r: f64, rc: f64) -> f64 {
-        let mut s = self.scratch.borrow_mut();
-        let (seen, stamp) = &mut *s;
-        self.index.max_bull(xy, r, rc, seen, stamp)
-    }
-    /// Tip height resting on the offset part at `xy`.
-    fn tip(&self, xy: [f64; 2]) -> f64 {
-        if self.flat {
-            self.max(xy, xy, self.radius) + self.lift
-        } else {
-            self.bull(xy, self.radius, self.corner) + self.lift
-        }
-    }
-    /// Proven: the cutter moving straight from tip `a` to tip `b` stays
-    /// above the part (per triangle, the exact maximum of the concave
-    /// contact-minus-tip difference along the chord).
-    fn clear(&self, a: Vec3, b: Vec3) -> bool {
-        let mut s = self.scratch.borrow_mut();
-        let (seen, stamp) = &mut *s;
-        let corner = if self.flat { 0. } else { self.guard_corner };
-        self.index.bull_chord_clear(
-            a,
-            b,
-            self.guard_radius,
-            corner,
-            self.guard_lift,
-            seen,
-            stamp,
-        )
-    }
-    /// How far the chord rises above the offset surface, sampled at seven
-    /// interior points (not a certificate; the gouge check is).
-    fn sampled_excess(&self, a: Vec3, b: Vec3) -> f64 {
-        (1..8)
-            .map(|k| {
-                let t = k as f64 / 8.;
-                let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-                a[2] + t * (b[2] - a[2]) - self.tip(p)
-            })
-            .fold(0., f64::max)
-    }
-}
 pub struct ParallelPlan {
     /// Flat end mill contact (None: ball, through `surface`).
     flat: Option<FlatContact>,
+    flat_scratch: Scratch,
     /// Reference point to tip (the ball radius; 0 for a flat end mill).
     tip_offset: f64,
     op: ParallelOperation,
@@ -1530,10 +1379,10 @@ pub struct ParallelPlan {
     end: Vec3,
     air_start: Vec3,
     air_end: Vec3,
-    stack: Vec<Segment>,
-    /// Current pass, lifted onto the surface; `cursor` is the next chord.
+    /// Current pass, lifted onto the surface, and how far it is cut.
     vertices: Vec<Vec3>,
-    cursor: usize,
+    cut: CutState,
+    ahead: Ahead,
     /// Cross-track coordinates of the optional variable-spacing raster.
     raster_coordinates: Vec<f64>,
     /// XY polylines of a non-raster pattern (entered by a vertical plunge).
@@ -1543,14 +1392,11 @@ pub struct ParallelPlan {
     /// as `passes` has it, which is how it is cut without `fit_arcs` (#23).
     /// Empty where the pattern is not chorded finer.
     finer_passes: Vec<Option<Pass>>,
-    /// Whether the current pass (`vertices`) leaves part of the path error
-    /// for fitting arcs and merging chords. A pass chorded at the whole path
-    /// error does not: an arc or a merge there would spend it twice.
+    /// The current pass's chording (`Cutter::fine`).
     pass_fine: bool,
-    /// The current pass's cuts still to come, where it was planned before it
-    /// was entered (`choose_chords`).
-    planned_cuts: Option<std::collections::VecDeque<PlannedCut>>,
-    transition: Vec<(Vec3, MoveKind)>,
+    /// The current pass's moves, where it was planned before it was entered
+    /// (`Ahead::choose`).
+    planned: Option<Planned>,
     /// Ramp points (tip) down to the pass's air entry, at the entry feed.
     ramp: std::collections::VecDeque<Vec3>,
     /// Where the entry plunge stops (tip): the entry, or a ramp's start.
@@ -1560,7 +1406,6 @@ pub struct ParallelPlan {
     /// The part, for its highest point within a stock cell (entry checks).
     part: crate::flat::Index,
     part_scratch: std::cell::RefCell<(Vec<u32>, u32)>,
-    prepared_segment: Option<(Segment, Option<f64>)>,
     phase: Phase,
     next_id: u64,
     expected_generation: Option<u64>,
@@ -2111,7 +1956,6 @@ impl ParallelPlan {
             let guard_offset = mesh.surface_error_mm + 2. * guard;
             let grow = |c: f64, by: f64| if c == 0. { 0. } else { c + by };
             Some(FlatContact {
-                scratch: std::cell::RefCell::new((vec![0; index.len()], 0)),
                 index,
                 radius: inflated,
                 corner: grow(corner, offset),
@@ -2124,6 +1968,13 @@ impl ParallelPlan {
         } else {
             None
         };
+        if flat.is_none() {
+            surface.prepare_bearings(cancel)?;
+        }
+        let ahead = Ahead::default();
+        let flat_scratch = flat
+            .as_ref()
+            .map_or_else(Scratch::default, FlatContact::scratch);
         let mut geodesic_report = None;
         let conventional = op.cutting_sense == Some(crate::adaptive::CuttingSense::Conventional);
         if matches!(op.pattern, FinishPattern::Scallop) {
@@ -2457,72 +2308,19 @@ impl ParallelPlan {
             } else {
                 radius / 4.
             };
-            let guard_angle = 1e-9;
-            // The limits' margin at a sample: avoid areas for the whole
-            // cutter; the containment for the cutter, the tool centre or the
-            // contact point (`contain_by`).
-            let contain_by = op.contain_by.unwrap_or_default();
-            let contained = |l: &crate::limits::PreparedLimits,
-                             p: [f64; 2],
-                             contact: [f64; 2],
-                             tip: f64|
-             -> Result<f64, String> {
-                match contain_by {
-                    ContainBy::Cutter => l.margin(p, tip, true),
-                    ContainBy::Center => {
-                        Ok(l.avoid_margin(p, tip)?.min(l.contain_point_margin(p)?))
-                    }
-                    ContainBy::Contact => Ok(l
-                        .avoid_margin(p, tip)?
-                        .min(l.contain_point_margin(contact)?)),
-                }
+            let sieve = Sieve {
+                surface: &surface,
+                flat: flat.as_ref(),
+                rest: rest.as_ref().zip(op.rest_threshold_mm),
+                slopes: limits,
+                limits: region_limits.as_ref(),
+                contain_by: op.contain_by.unwrap_or_default(),
+                radius,
+                corner: corner.unwrap_or(radius),
+                inflated,
+                spacing,
             };
-            // Why a sample is left out (`skipped`): the stock there is
-            // within the rest threshold, the contact is outside the slope
-            // limits, or the cutter is outside the machining limits.
-            const REST: usize = 0;
-            const SLOPE: usize = 1;
-            const LIMITS: usize = 2;
-            // (`slope`: false for the passes along the slope limit itself.)
-            let mut check = |p: [f64; 2], slope: bool| -> Result<Option<usize>, String> {
-                if let Some(f) = &flat {
-                    let tip = f.tip(p);
-                    if let (Some(map), Some(threshold)) = (&rest, op.rest_threshold_mm)
-                        && !map.engaged(p, tip, radius, corner.unwrap(), threshold)
-                    {
-                        return Ok(Some(REST));
-                    }
-                    return region_limits.as_ref().map_or(Ok(None), |l| {
-                        contained(l, p, p, tip - spacing)
-                            .map(|m| (m < spacing / 2.).then_some(LIMITS))
-                    });
-                }
-                let here = surface.contact(p, inflated, &mut slope_work, cancel)?;
-                if let (Some(map), Some(threshold)) = (&rest, op.rest_threshold_mm)
-                    && !map.engaged(p, here.center_z - radius, radius, radius, threshold)
-                {
-                    return Ok(Some(REST));
-                }
-                if let (Some((lo, hi)), true) = (limits, slope) {
-                    let angle = here.contact_angle(inflated);
-                    if angle < lo - guard_angle || angle > hi + guard_angle {
-                        return Ok(Some(SLOPE));
-                    }
-                }
-                // The cutter disk here, and to the next sample (half a
-                // spacing either way), is inside the limits; its tip may dip
-                // up to a spacing lower between samples.
-                if let Some(l) = &region_limits
-                    && contained(l, p, here.contact_xy(p), here.center_z - radius - spacing)?
-                        < spacing / 2.
-                {
-                    return Ok(Some(LIMITS));
-                }
-                Ok(None)
-            };
-            let found;
-            (passes, found) = filter_runs_by::<3>(passes, spacing, |p| check(p, true))?;
-            skipped = found;
+            (passes, skipped) = sieve.sift(passes, true, ahead.workers, &mut slope_work, cancel)?;
             if let Some(within) = link_within {
                 // A link may cross what the rest threshold left out (the
                 // stock there is already down), not what the slope limits
@@ -2532,7 +2330,12 @@ impl ParallelPlan {
                     within,
                     link_reorder,
                     spacing,
-                    |p| Ok(!matches!(check(p, true)?, Some(SLOPE) | Some(LIMITS))),
+                    |p| {
+                        let mut near = None;
+                        let work = &mut slope_work;
+                        let why = sieve.reason(p, true, &mut near, &flat_scratch, work, cancel)?;
+                        Ok(!matches!(why, Some(SLOPE | LIMITS)))
+                    },
                     cancel,
                 )?;
                 passes = joined;
@@ -2557,7 +2360,8 @@ impl ParallelPlan {
                     &mut work,
                     cancel,
                 )?);
-                let (kept, left) = filter_runs_by::<3>(curves, spacing, |p| check(p, false))?;
+                let (kept, left) =
+                    sieve.sift(curves, false, ahead.workers, &mut slope_work, cancel)?;
                 for (total, more) in skipped.iter_mut().zip(left) {
                     total.length_mm += more.length_mm;
                     total.stretches += more.stretches;
@@ -2700,6 +2504,7 @@ impl ParallelPlan {
             part,
             part_scratch,
             flat,
+            flat_scratch,
             tip_offset,
             heights,
             initial,
@@ -2716,15 +2521,14 @@ impl ParallelPlan {
             end: initial,
             air_start: initial,
             air_end: initial,
-            stack: vec![],
             vertices: vec![],
-            cursor: 0,
+            cut: CutState::at(initial, 0),
+            ahead,
             raster_coordinates,
             passes,
             finer_passes,
             pass_fine: false,
-            planned_cuts: None,
-            transition: vec![],
+            planned: None,
             ramp: Default::default(),
             entry_target: 0.,
             limits: op
@@ -2733,7 +2537,6 @@ impl ParallelPlan {
                 .filter(|l| !l.is_empty())
                 .map(|l| crate::limits::PreparedLimits::new(l, radius, op.tolerance_mm))
                 .transpose()?,
-            prepared_segment: None,
             lift_split: None,
             phase: Phase::Lift,
             next_id: first_id,
@@ -3096,238 +2899,51 @@ impl ParallelPlan {
             vec![point(lo), point(hi)]
         }
     }
+    fn course(&self) -> Course<'_> {
+        Course {
+            rules: self.rules(),
+            passes: &self.passes,
+            finer: &self.finer_passes,
+            coordinates: &self.raster_coordinates,
+            rows: self.report.rows,
+            pitch: self.report.row_pitch_mm,
+            low: self.low,
+            high: self.high,
+        }
+    }
+    /// `work` done with what was worked out ahead, on the plan as it stands.
+    fn with_ahead<T>(&mut self, work: impl FnOnce(&mut Ahead, &Self) -> T) -> T {
+        let mut ahead = std::mem::replace(&mut self.ahead, Ahead::with(1));
+        let done = work(&mut ahead, self);
+        self.ahead = ahead;
+        done
+    }
+    /// The current pass lifted onto the part, or taken from those lifted
+    /// before their turn.
     fn setup_row(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        if !self.passes.is_empty() {
-            return self.setup_pass(cancel);
-        }
-        let mut a = [0.; 3];
-        let mut b = [0.; 3];
-        let cross = 1 - self.axis;
-        let reverse = self.op.row_reversed(self.row);
-        a[cross] = self
-            .raster_coordinates
-            .get(self.row)
-            .copied()
-            .unwrap_or_else(|| {
-                raster_coordinate(
-                    &self.spec,
-                    self.radius,
-                    cross,
-                    self.report.rows,
-                    self.report.row_pitch_mm,
-                    self.row,
-                )
-            });
-        b[cross] = a[cross];
-        let outside = (self.spec.min_mm[cross] - a[cross])
-            .max(a[cross] - self.spec.max_mm[cross])
-            .max(0.);
-        let extension = (self.radius * self.radius - outside * outside)
-            .max(0.)
-            .sqrt();
-        a[self.axis] = if reverse {
-            self.spec.max_mm[self.axis] + extension
-        } else {
-            self.spec.min_mm[self.axis] - extension
-        };
-        b[self.axis] = if reverse {
-            self.spec.min_mm[self.axis] - extension
-        } else {
-            self.spec.max_mm[self.axis] + extension
-        };
-        let mut work = self.report.work;
-        a[2] = self.contact_z([a[0], a[1]], &mut work, cancel)?;
-        b[2] = self.contact_z([b[0], b[1]], &mut work, cancel)?;
-        let mut air_start = a;
-        let mut air_end = b;
-        air_start[self.axis] = if reverse { self.high } else { self.low };
-        air_end[self.axis] = if reverse { self.low } else { self.high };
-        if !self.clear(air_start, a, &mut work, cancel)?
-            || !self.clear(b, air_end, &mut work, cancel)?
-        {
-            return Err("parallel exterior entry/exit is not continuously clear".into());
-        }
-        self.air_start = air_start;
-        self.air_end = air_end;
-        self.start = a;
-        self.end = b;
-        self.vertices = vec![a, b];
-        self.cursor = 0;
-        self.stack.clear();
-        self.prepared_segment = None;
-        self.pass_fine = self.fine_chords();
-        self.planned_cuts = None;
-        self.report.work = work;
-        self.row_vertices(cancel)
-    }
-    fn lift_pass(
-        &self,
-        pass: &[[f64; 2]],
-        work: &mut SurfaceWork,
-        cancel: &impl CancelSignal,
-    ) -> Result<Vec<Vec3>, String> {
-        let mut vertices = Vec::with_capacity(pass.len());
-        for p in pass {
-            let z = self.contact_z(*p, work, cancel)?;
-            vertices.push([p[0], p[1], z]);
-        }
-        Ok(vertices)
-    }
-    fn set_pass_vertices(&mut self, vertices: Vec<Vec3>, pass_fine: bool) {
-        let (a, b) = (vertices[0], *vertices.last().unwrap());
-        self.air_start = a;
-        self.air_end = b;
-        self.start = a;
-        self.end = b;
-        self.vertices = vertices;
-        self.cursor = 0;
-        self.stack.clear();
-        self.prepared_segment = None;
-        self.transition.clear();
-        self.pass_fine = pass_fine;
-    }
-    /// Plan every move of a pass's cut, without cutting it: the operation's
-    /// position, motion ids and report are left as they were, but for the
-    /// work counted.
-    fn plan_pass(
-        &mut self,
-        vertices: Vec<Vec3>,
-        fine: bool,
-        cancel: &impl CancelSignal,
-    ) -> Result<PassPlan, String> {
-        let (position, next_id) = (self.position, self.next_id);
-        let stats = PassCutStats::from_report(&self.report);
-        let fitted = (self.report.fitted_arcs, self.report.fitted_helices);
-        let start = vertices[0];
-        self.set_pass_vertices(vertices, fine);
-        self.position = [start[0], start[1], start[2] - self.tip_offset];
-        let mut cuts = std::collections::VecDeque::new();
-        let mut cut_moves = 0;
-        let outcome = loop {
-            let motion = match self.next_pass_cut(cancel) {
-                Ok(Some(motion)) => motion,
-                Ok(None) => break Ok(()),
-                Err(why) => break Err(why),
-            };
-            if let Some(motion) = motion {
-                cut_moves += usize::from(motion.kind == MoveKind::Cut);
-                cuts.push_back(PlannedCut {
-                    kind: motion.kind,
-                    curve: motion.curve,
-                });
-            }
-            let planned = cuts.len() as u128 * std::mem::size_of::<PlannedCut>() as u128;
-            if let Err(why) = crate::resources::check_memory(planned, "planned finishing cuts") {
-                break Err(why);
-            }
-        };
-        let planned = PassCutStats::from_report(&self.report);
-        stats.apply(&mut self.report);
-        (self.report.fitted_arcs, self.report.fitted_helices) = fitted;
-        (self.position, self.next_id) = (position, next_id);
-        outcome.map(|()| PassPlan {
-            vertices: std::mem::take(&mut self.vertices),
-            fine,
-            cuts,
-            cut_moves,
-            stats: planned,
-        })
-    }
-    /// The next move of the current pass from its vertices: a fitted arc
-    /// where there is one, else a line. The outer None is the pass's end;
-    /// the inner a move too short to be one.
-    fn next_pass_cut(
-        &mut self,
-        cancel: &impl CancelSignal,
-    ) -> Result<Option<Option<Motion>>, String> {
-        if let Some(arc) = self.fitted_cut(cancel)? {
-            return Ok(Some(Some(arc)));
-        }
-        match self.next_cut(cancel)? {
-            Some((end, kind)) => self.emit(end, kind).map(Some),
-            None => Ok(None),
-        }
-    }
-    /// The pass in its own chords (at the whole path error, as it is cut
-    /// without `fit_arcs`), planned to its end. None where that cannot be
-    /// planned: the finer chords of the same pass, proven on their own, then
-    /// stand. A cancelled plan is no such answer and is passed on.
-    fn plan_unfitted(
-        &mut self,
-        pass: &[[f64; 2]],
-        cancel: &impl CancelSignal,
-    ) -> Result<Option<PassPlan>, String> {
-        let mut work = self.report.work;
-        let lifted = self.lift_pass(pass, &mut work, cancel);
-        self.report.work = work;
-        let planned = lifted.and_then(|vertices| self.plan_pass(vertices, false, cancel));
-        match planned {
-            Ok(plan) => Ok(Some(plan)),
-            Err(why) if cancel.is_cancelled() || why.contains("cancelled") => Err(why),
-            Err(_) => Ok(None),
-        }
-    }
-    /// Cut the pass as planned.
-    fn take_plan(&mut self, plan: PassPlan) {
-        plan.stats.apply(&mut self.report);
-        self.set_pass_vertices(plan.vertices, plan.fine);
-        self.planned_cuts = Some(plan.cuts);
-    }
-    /// Set up a pass that is chorded twice (`finer_passes`), in the chords
-    /// that take fewer moves (#23). The finer chords leave room for arcs;
-    /// where none is fitted, or too few to pay for the finer chords between
-    /// them, the pass is cut in its own chords, move for move as without
-    /// `fit_arcs`, so the option adds no blocks. Both are the same stretch of
-    /// the same curve and lie within the path error of it, so whichever is
-    /// cut beside whichever, the passes stay the stepover apart to within
-    /// that error.
-    ///
-    /// Each chording is planned only where it can be the one cut: the finer
-    /// one where the pass has a run an arc can be fitted to, the pass's own
-    /// where it could take fewer moves (`least_moves`).
-    fn choose_chords(
-        &mut self,
-        pass: &[[f64; 2]],
-        finer: &[[f64; 2]],
-        cancel: &impl CancelSignal,
-    ) -> Result<(), String> {
-        let mut work = self.report.work;
-        let lifted = self.lift_pass(finer, &mut work, cancel);
-        self.report.work = work;
-        let vertices = lifted?;
-        if !self.op.fit_helices && !has_level_run(&vertices, 16. * self.op.tolerance_mm) {
-            match self.plan_unfitted(pass, cancel)? {
-                Some(plan) => self.take_plan(plan),
-                None => self.set_pass_vertices(vertices, true),
-            }
-            return Ok(());
-        }
-        let mut chosen = self.plan_pass(vertices, true, cancel)?;
-        if chosen.cuts.len() >= least_moves(pass, self.op.tolerance_mm)
-            && let Some(unfitted) = self.plan_unfitted(pass, cancel)?
-            && (unfitted.cuts.len() <= chosen.cuts.len() || unfitted.cut_moves < chosen.cut_moves)
-        {
-            chosen = unfitted;
-        }
-        self.take_plan(chosen);
+        let lifted = self.with_ahead(|ahead, plan| {
+            ahead.pass(&plan.course(), plan.row, &plan.flat_scratch, cancel)
+        })?;
+        self.install(lifted);
         Ok(())
     }
-    /// A pattern pass is entered and left vertically. Above a contact the
-    /// cutter only moves away from the protected solid, which is extruded
-    /// downward, so those vertical moves need no further clearance proof.
+    /// The current pass lifted as it now is.
     fn setup_pass(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        self.planned_cuts = None;
-        let pass = self.passes[self.row].clone();
-        if let Some(finer) = self.finer_passes.get(self.row).cloned().flatten() {
-            return self.choose_chords(&pass, &finer, cancel);
-        }
-        let mut work = self.report.work;
-        let vertices = self.lift_pass(&pass, &mut work, cancel)?;
-        self.report.work = work;
-        // A curve chorded once is chorded at the whole path error.
-        let fine = self.fine_chords() && !chorded_pattern(&self.op.pattern);
-        self.set_pass_vertices(vertices, fine);
-        self.row_vertices(cancel)
+        let lifted = self.with_ahead(|ahead, plan| {
+            ahead.lift(&plan.course(), plan.row, &plan.flat_scratch, cancel)
+        })?;
+        self.install(lifted);
+        Ok(())
+    }
+    fn install(&mut self, pass: Lifted) {
+        self.air_start = pass.air_start;
+        self.air_end = pass.air_end;
+        self.start = pass.vertices[0];
+        self.end = pass.vertices[pass.vertices.len() - 1];
+        self.vertices = pass.vertices;
+        self.pass_fine = pass.fine;
+        self.planned = pass.planned;
+        self.report.work += pass.work;
     }
     /// After `plan_entry` refused the pass as it is given: the same pass
     /// taken from another end, where its entry can be planned. True when
@@ -3399,23 +3015,38 @@ impl ParallelPlan {
         self.setup_pass(cancel)?;
         Ok(false)
     }
-    /// The tool's reference height resting on the offset part at `xy`.
+    /// The rules every move follows, and this thread's view of them.
+    fn rules(&self) -> Rules<'_> {
+        Rules {
+            op: &self.op,
+            spec: &self.spec,
+            surface: &self.surface,
+            flat: self.flat.as_ref(),
+            tip_offset: self.tip_offset,
+            radius: self.radius,
+            inflated: self.inflated,
+            protected: self.protected,
+            shift: self.shift,
+            axis: self.axis,
+            deep: self.move_depth.is_some(),
+        }
+    }
+    fn cutter(&self) -> Cutter<'_> {
+        Cutter {
+            rules: self.rules(),
+            vertices: &self.vertices,
+            fine: self.pass_fine,
+            scratch: &self.flat_scratch,
+        }
+    }
     fn contact_z(
         &self,
         xy: [f64; 2],
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<f64, String> {
-        match &self.flat {
-            Some(f) => Ok(f.tip(xy)),
-            None => Ok(self
-                .surface
-                .contact(xy, self.inflated, work, cancel)?
-                .center_z
-                + self.shift),
-        }
+        self.cutter().contact_z(xy, work, cancel)
     }
-    /// Proven: the move between reference points `a` and `b` does not gouge.
     fn clear(
         &self,
         a: Vec3,
@@ -3423,787 +3054,7 @@ impl ParallelPlan {
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
-        match &self.flat {
-            Some(f) => {
-                if cancel.is_cancelled() {
-                    return Err("parallel planning cancelled".into());
-                }
-                Ok(f.clear(a, b))
-            }
-            // Proven on the path before its shift to the axial stock (#618),
-            // exactly as without one: the moved path is that one translated.
-            None => self.surface.segment_clear(
-                [a[0], a[1], a[2] - self.shift],
-                [b[0], b[1], b[2] - self.shift],
-                self.protected,
-                work,
-                cancel,
-            ),
-        }
-    }
-    /// The reference height at the chord's middle, and the chord's excess
-    /// over the offset surface (certified for a ball, sampled for a flat).
-    fn mid_excess(
-        &self,
-        a: Vec3,
-        b: Vec3,
-        work: &mut SurfaceWork,
-        cancel: &impl CancelSignal,
-    ) -> Result<(f64, Option<f64>), String> {
-        let xy = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
-        if let Some(f) = &self.flat {
-            return Ok((f.tip(xy), Some(f.sampled_excess(a, b))));
-        }
-        let contact = self.surface.contact(xy, self.inflated, work, cancel)?;
-        Ok((
-            contact.center_z + self.shift,
-            self.path_excess(a, b, contact, work, cancel)?,
-        ))
-    }
-    fn path_excess(
-        &self,
-        a: Vec3,
-        b: Vec3,
-        contact: crate::surface::Contact,
-        work: &mut SurfaceWork,
-        cancel: &impl CancelSignal,
-    ) -> Result<Option<f64>, String> {
-        // Measured against the offset part the ball rests on: the chord
-        // before its shift to the axial stock (#618).
-        let (a, b) = (
-            [a[0], a[1], a[2] - self.shift],
-            [b[0], b[1], b[2] - self.shift],
-        );
-        let original = self.surface.excess_bound(a, b, contact, self.inflated);
-        if original.is_some_and(|e| e <= self.op.path_error_mm) {
-            return Ok(original);
-        }
-        Ok(self
-            .surface
-            .horizontal_excess_bound(a, b, self.inflated, self.op.path_error_mm, work, cancel)?
-            .or(original))
-    }
-    fn transition_corner(s: Segment) -> Vec3 {
-        if s.b[2] > s.a[2] {
-            [s.a[0], s.a[1], s.b[2]]
-        } else {
-            [s.b[0], s.b[1], s.a[2]]
-        }
-    }
-    fn fine_chords(&self) -> bool {
-        fine_chords(&self.op)
-    }
-    /// Try a bounded run of whole lifted segments. The tube enclosing the
-    /// arc is checked with an enlarged protected ball and a smaller contact
-    /// ball. These bound gouge and path excess at every point of the arc,
-    /// without sampling the arc or spending the same error allowance twice.
-    fn fitted_cut(&mut self, cancel: &impl CancelSignal) -> Result<Option<Motion>, String> {
-        if !self.op.fit_arcs
-            || !self.pass_fine
-            || self.flat.is_some()
-            || self.shift != 0.
-            || (self.op.pattern.is_raster() && self.op.pass_angle_deg.is_some())
-            || self.op.limits.is_some()
-            || self.op.rest_threshold_mm.is_some()
-            || self.move_depth.is_some()
-            || (self.op.slope_from_deg, self.op.slope_to_deg) != (0., 90.)
-            || !self.transition.is_empty()
-            || !self.stack.is_empty()
-        {
-            return Ok(None);
-        }
-        let budget = (self.op.path_error_mm / 2.).min((self.inflated - self.protected) / 2.);
-        let mut work = self.report.work;
-        // Where the run starts: the vertex the tool is at. After a line,
-        // `next_cut` has the segment that follows it ready
-        // (`prepared_segment`) and the cursor on that segment's end, so the
-        // tool is at the vertex before the cursor; an arc from there takes
-        // that segment's place. (Refusing while a segment was ready meant no
-        // arc was ever tried after the first line of a pass, #23.)
-        let first = if self.prepared_segment.is_some() {
-            let Some(first) = self.cursor.checked_sub(1) else {
-                return Ok(None);
-            };
-            first
-        } else {
-            self.cursor
-        };
-        let vertices = &self.vertices[first..];
-        let Some(&start) = vertices.first() else {
-            return Ok(None);
-        };
-        // A run at one height: to within rounding. The heights of a pass
-        // lifted onto a level face come out a few 1e-15 mm apart (each is
-        // its own contact solution), and asking them to be equal to the bit
-        // left a circle on a flat top as chords. What they differ by is
-        // added to the arc's band below, so it is paid for like the arc's
-        // own distance from the run.
-        let level = 16. * self.op.tolerance_mm;
-        if start[0] != self.position[0]
-            || start[1] != self.position[1]
-            || (start[2] - self.tip_offset - self.position[2]).abs() > level
-        {
-            return Ok(None);
-        }
-        if self.op.pattern.is_raster() {
-            return self.fitted_row_arc(first, budget, level, cancel);
-        }
-        // With `fit_helices` a run need not be level (#40): a turn that
-        // climbs evenly is a helix, fitted below with its height linear in
-        // the angle.
-        let n = if self.op.fit_helices {
-            vertices.len().min(FITTED_RUN)
-        } else {
-            0
-        };
-        // The level run from here, as before: tried at its own lengths too,
-        // so a level stretch that a climb follows is fitted whole.
-        let flat = vertices
-            .iter()
-            .take(FITTED_RUN)
-            .take_while(|p| (p[2] - start[2]).abs() <= level)
-            .count();
-        let mut counts: Vec<usize> = [n, flat]
-            .into_iter()
-            .flat_map(|n| [1, 2, 4, 8, 16].map(|k| n.div_ceil(k)))
-            .collect();
-        if flat >= 5 {
-            counts.push(flat - 1);
-        }
-        counts.sort_unstable_by(|a, b| b.cmp(a));
-        counts.dedup();
-        let try_count = |count: usize,
-                         work: &mut SurfaceWork|
-         -> Result<Option<(Vec3, Curve, f64, f64)>, String> {
-            if count < 4 || budget <= 0. {
-                return Ok(None);
-            }
-            let vertices = &vertices[..count];
-            let xy: Vec<_> = vertices.iter().map(|p| [p[0], p[1]]).collect();
-            let Some((center, sweep, band)) = arc_band(&xy, budget) else {
-                return Ok(None);
-            };
-            // The arc starts at the height the tool is at. A level run
-            // (its last vertex within rounding of that height) is cut as an
-            // arc at that height. Any other is cut as a helix to the last
-            // vertex's height, the height linear in the angle about the
-            // centre; `rise` is the most the run's chords are off that in
-            // height: the most a vertex is, and, along a chord, where the
-            // angle about the centre is not linear in the way along the
-            // chord (by less than 0.045 of the chord's angle for chords of
-            // up to a quarter turn, which `arc_band` holds them to), a
-            // twentieth of the height the helix gains over that chord.
-            let height = self.position[2] + self.tip_offset;
-            let last = vertices[count - 1][2];
-            let climb = if (last - height).abs() <= level {
-                0.
-            } else {
-                last - height
-            };
-            let mut turned = 0.;
-            let mut rise: f64 = 0.;
-            for w in vertices.windows(2) {
-                let [a, b] = std::array::from_fn(|i| [w[i][0] - center[0], w[i][1] - center[1]]);
-                let angle = metallic::atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]);
-                turned += angle;
-                let on_helix = height + climb * (turned / sweep).clamp(0., 1.);
-                rise = rise.max((w[1][2] - on_helix).abs() + 0.05 * (climb * angle / sweep).abs());
-            }
-            let band = band + rise;
-            if band > budget {
-                return Ok(None);
-            }
-            let Some(maximum) = self.run_excess(vertices, band, level, work, cancel)? else {
-                return Ok(None);
-            };
-            let end = [
-                vertices[count - 1][0],
-                vertices[count - 1][1],
-                self.position[2] + climb,
-            ];
-            let curve = if climb == 0. {
-                Curve::Arc {
-                    start: self.position,
-                    end,
-                    center: [center[0], center[1], end[2]],
-                    plane: Plane::Xy,
-                    sweep_rad: sweep,
-                }
-            } else {
-                Curve::Helix {
-                    start: self.position,
-                    end,
-                    center: [center[0], center[1], self.position[2]],
-                    plane: Plane::Xy,
-                    sweep_rad: sweep,
-                }
-            };
-            let Ok(prepared) = curve.prepare(self.op.tolerance_mm) else {
-                return Ok(None);
-            };
-            let bounds = prepared.bounds();
-            if (0..2).any(|k| {
-                bounds.min[k] < self.spec.min_mm[k] - self.radius
-                    || bounds.max[k] > self.spec.max_mm[k] + self.radius
-            }) {
-                return Ok(None);
-            }
-            Ok(Some((end, curve, maximum, climb)))
-        };
-        // A shorter attempt keeps the same start and never consumes a
-        // segment until an arc has been proved. When a shorter run succeeds
-        // after a longer one failed, binary-search between them to carry the
-        // arc or helix as far as it cleanly fits.
-        let mut found = None;
-        let mut prev_failed = None;
-        for count in counts {
-            if count < 4 || budget <= 0. {
-                break;
-            }
-            if let Some(fit) = try_count(count, &mut work)? {
-                found = Some((count, prev_failed.unwrap_or(count), fit));
-                break;
-            }
-            prev_failed = Some(count);
-        }
-        if let Some((mut lo, mut hi, mut best)) = found {
-            while lo + 1 < hi {
-                let mid = (lo + hi) / 2;
-                if let Some(fit) = try_count(mid, &mut work)? {
-                    lo = mid;
-                    best = fit;
-                } else {
-                    hi = mid;
-                }
-            }
-            if cancel.is_cancelled() {
-                return Err("parallel planning cancelled".into());
-            }
-            let (end, curve, maximum, climb) = best;
-            let result = self.emit_curve(end, MoveKind::Cut, None, curve)?;
-            self.cursor = first + lo - 1;
-            self.prepared_segment = None;
-            self.report.work = work;
-            self.report.max_certified_path_excess_mm = Some(
-                self.report
-                    .max_certified_path_excess_mm
-                    .unwrap_or(0.)
-                    .max(maximum),
-            );
-            self.report.fitted_arcs += 1;
-            if climb != 0. {
-                self.report.fitted_helices += 1;
-            }
-            return Ok(result);
-        }
-        self.report.work = work;
-        Ok(None)
-    }
-
-    /// The proof of a fitted run (`fitted_cut`): every chord of it clear of
-    /// the part with the protected ball enlarged by `band`, and its excess
-    /// over the part bounded with the contact ball reduced by it. The most
-    /// excess of its chords, or None where a chord fails either.
-    fn run_excess(
-        &self,
-        vertices: &[Vec3],
-        band: f64,
-        level: f64,
-        work: &mut SurfaceWork,
-        cancel: &impl CancelSignal,
-    ) -> Result<Option<f64>, String> {
-        let mut maximum: f64 = 0.;
-        for w in vertices.windows(2) {
-            if !self
-                .surface
-                .segment_clear(w[0], w[1], self.protected + band, work, cancel)?
-            {
-                return Ok(None);
-            }
-            // On the machining base (beside the part, where the ball
-            // rests on the floor plane and on no face) there is no face
-            // to bound the chord against, and none is needed: the ball
-            // can go no lower than the base, so the smaller contact
-            // ball is the band below the chord and no more. (Without
-            // this no arc was fitted beside a part: half the chords of
-            // a spiral round a 60 x 50 mm block stayed lines, #40.)
-            let on_base = w[0][2].max(w[1][2]) <= self.op.floor_z_mm + self.inflated + level;
-            let excess = if on_base {
-                Some(band)
-            } else if (w[0][2] - w[1][2]).abs() <= level {
-                self.surface.horizontal_excess_bound(
-                    w[0],
-                    w[1],
-                    self.inflated - band,
-                    self.op.path_error_mm,
-                    work,
-                    cancel,
-                )?
-            } else {
-                // A chord that climbs: bounded over its whole length
-                // against what supports the smaller ball at its middle
-                // (`excess_bound`, as a line's own certificate is).
-                // Where that support does not reach the chord's ends
-                // (another facet under them) the chord is halved and
-                // each half bounded against its own, as a line is
-                // split: the chord is the same, only the proof is in
-                // pieces.
-                let mut pieces = vec![(w[0], w[1], 0u8)];
-                let mut worst = Some(0f64);
-                while let Some((a, b, depth)) = pieces.pop() {
-                    let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
-                    let contact =
-                        self.surface
-                            .contact(middle, self.inflated - band, work, cancel)?;
-                    let bound = self
-                        .surface
-                        .excess_bound(a, b, contact, self.inflated - band)
-                        .filter(|e| *e <= self.op.path_error_mm);
-                    match bound {
-                        Some(e) => worst = worst.map(|w| w.max(e)),
-                        None if depth < 6 => {
-                            let m = [middle[0], middle[1], (a[2] + b[2]) / 2.];
-                            pieces.push((a, m, depth + 1));
-                            pieces.push((m, b, depth + 1));
-                        }
-                        None => {
-                            worst = None;
-                            break;
-                        }
-                    }
-                }
-                worst
-            };
-            let Some(excess) = excess.filter(|e| *e <= self.op.path_error_mm) else {
-                return Ok(None);
-            };
-            maximum = maximum.max(excess);
-        }
-        Ok(Some(maximum))
-    }
-
-    /// A row of an axis raster as arcs in its own vertical plane (#39): a
-    /// row over a cylinder, a fillet or a dome is circular arcs there (G18
-    /// for rows along X, G19 for rows along Y). The fit and the proof are
-    /// `fitted_cut`'s, in that plane: the circle through the run's first,
-    /// middle and last vertex, every vertex and chord within the band of
-    /// it, and every chord proven with the band added.
-    fn fitted_row_arc(
-        &mut self,
-        first: usize,
-        budget: f64,
-        level: f64,
-        cancel: &impl CancelSignal,
-    ) -> Result<Option<Motion>, String> {
-        let plane = if self.axis == 0 { Plane::Xz } else { Plane::Yz };
-        let [u, v, w] = plane.axes();
-        // The run stays in the row: where rows are joined into one pass
-        // (`link_within_mm`), up to the link to the next row.
-        let row = self.vertices[first][w];
-        let n = self.vertices[first..]
-            .iter()
-            .take(FITTED_RUN)
-            .take_while(|p| p[w] == row)
-            .count();
-        let mut work = self.report.work;
-        let try_count =
-            |count: usize, work: &mut SurfaceWork| -> Result<Option<(Vec3, Curve, f64)>, String> {
-                if count < 4 || budget <= 0. {
-                    return Ok(None);
-                }
-                let run: Vec<Vec3> = self.vertices[first..first + count].to_vec();
-                let flat: Vec<[f64; 2]> = run.iter().map(|p| [p[u], p[v]]).collect();
-                let Some((center, sweep, band)) = arc_band(&flat, budget) else {
-                    return Ok(None);
-                };
-                let Some(maximum) = self.run_excess(&run, band, level, work, cancel)? else {
-                    return Ok(None);
-                };
-                let last = run[count - 1];
-                let end = [last[0], last[1], last[2] - self.tip_offset];
-                let mut centre = [0.; 3];
-                centre[u] = center[0];
-                centre[v] = center[1];
-                // The fit is of the ball's centres; the motion is the tip's.
-                centre[2] -= self.tip_offset;
-                centre[w] = self.position[w];
-                let curve = Curve::Arc {
-                    start: self.position,
-                    end,
-                    center: centre,
-                    plane,
-                    sweep_rad: sweep,
-                };
-                let Ok(prepared) = curve.prepare(self.op.tolerance_mm) else {
-                    return Ok(None);
-                };
-                let bounds = prepared.bounds();
-                if (0..2).any(|k| {
-                    bounds.min[k] < self.spec.min_mm[k] - self.radius
-                        || bounds.max[k] > self.spec.max_mm[k] + self.radius
-                }) {
-                    return Ok(None);
-                }
-                Ok(Some((end, curve, maximum)))
-            };
-        let mut found = None;
-        let mut prev_failed = None;
-        for count in [
-            n,
-            n.div_ceil(2),
-            n.div_ceil(4),
-            n.div_ceil(8),
-            n.div_ceil(16),
-        ] {
-            if count < 4 || budget <= 0. {
-                break;
-            }
-            if let Some(fit) = try_count(count, &mut work)? {
-                found = Some((count, prev_failed.unwrap_or(count), fit));
-                break;
-            }
-            prev_failed = Some(count);
-        }
-        if let Some((mut lo, mut hi, mut best)) = found {
-            while lo + 1 < hi {
-                let mid = (lo + hi) / 2;
-                if let Some(fit) = try_count(mid, &mut work)? {
-                    lo = mid;
-                    best = fit;
-                } else {
-                    hi = mid;
-                }
-            }
-            if cancel.is_cancelled() {
-                return Err("parallel planning cancelled".into());
-            }
-            let (end, curve, maximum) = best;
-            let result = self.emit_curve(end, MoveKind::Cut, None, curve)?;
-            self.cursor = first + lo - 1;
-            self.prepared_segment = None;
-            self.report.work = work;
-            self.report.max_certified_path_excess_mm = Some(
-                self.report
-                    .max_certified_path_excess_mm
-                    .unwrap_or(0.)
-                    .max(maximum),
-            );
-            self.report.fitted_arcs += 1;
-            return Ok(result);
-        }
-        self.report.work = work;
-        Ok(None)
-    }
-
-    /// With `fit_arcs`, a raster row is given the vertices an arc can be
-    /// fitted to before it is cut (#39). A row is otherwise two points,
-    /// split as it is cut wherever the path error needs it, and those splits
-    /// are not vertices: the fit never saw them. Here the row is taken at
-    /// points a cutter radius apart and each stretch is halved while the
-    /// ball's height at its middle is more than a quarter of the arc's band
-    /// off the chord's (down to a thirty-second of the radius, which is as
-    /// far as a wall is followed). Chords that fine fit inside an arc's
-    /// band; where no arc fits they are merged again as far as the path
-    /// error allows (`next_cut`), so a row over a flat is still one line.
-    fn row_vertices(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
-        if !(self.fine_chords() && self.op.pattern.is_raster() && self.op.pass_angle_deg.is_none())
-            || self.flat.is_some()
-        {
-            return Ok(());
-        }
-        let budget = (self.op.path_error_mm / 2.).min((self.inflated - self.protected) / 2.);
-        let (limit, shortest) = (budget / 4., self.radius / 32.);
-        let mut work = self.report.work;
-        let source = self.vertices.clone();
-        let mut dense = vec![source[0]];
-        for pair in source.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / self.radius)
-                .ceil()
-                .max(1.) as usize;
-            let mut from = a;
-            for k in 1..=n {
-                if cancel.is_cancelled() {
-                    return Err("parallel planning cancelled".into());
-                }
-                let to = if k == n {
-                    b
-                } else {
-                    let t = k as f64 / n as f64;
-                    let xy = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-                    [xy[0], xy[1], self.contact_z(xy, &mut work, cancel)?]
-                };
-                let mut stack = vec![(from, to)];
-                while let Some((p, q)) = stack.pop() {
-                    let xy = [(p[0] + q[0]) / 2., (p[1] + q[1]) / 2.];
-                    let z = self.contact_z(xy, &mut work, cancel)?;
-                    let length = (q[0] - p[0]).hypot(q[1] - p[1]);
-                    if (z - (p[2] + q[2]) / 2.).abs() > limit && length > shortest {
-                        let m = [xy[0], xy[1], z];
-                        stack.push((m, q));
-                        stack.push((p, m));
-                    } else {
-                        crate::resources::check_memory(
-                            dense.len() as u128 * 24,
-                            "raster row vertices",
-                        )?;
-                        dense.push(q);
-                    }
-                }
-                from = to;
-            }
-        }
-        self.vertices = dense;
-        self.report.work = work;
-        Ok(())
-    }
-
-    fn next_cut(&mut self, cancel: &impl CancelSignal) -> Result<Option<(Vec3, MoveKind)>, String> {
-        if cancel.is_cancelled() {
-            return Err("parallel planning cancelled".into());
-        }
-        if let Some(next) = self.transition.pop() {
-            return Ok(Some(next));
-        }
-        // Transactional local stack/work: cancellation cannot consume a segment.
-        let mut stack = self.stack.clone();
-        let mut cursor = self.cursor;
-        let mut work = self.report.work;
-        let mut splits = 0;
-        let reused = self.prepared_segment.is_some();
-        let first = if let Some(prepared) = self.prepared_segment {
-            Some(prepared)
-        } else {
-            self.next_segment(&mut stack, &mut cursor, &mut work, &mut splits, cancel)?
-        };
-        let Some((first, error)) = first else {
-            return Ok(None);
-        };
-        let Some(mut error) = error else {
-            // A vertical offset-graph cliff needs an entry/exit, not a false
-            // finishing-error certificate. Both complete legs were checked
-            // against the original protected solid in next_segment.
-            if cancel.is_cancelled() {
-                return Err("parallel planning cancelled".into());
-            }
-            let mut corner = Self::transition_corner(first);
-            let mut end = first.b;
-            let ascending = end[2] > first.a[2];
-            corner[2] -= self.tip_offset;
-            end[2] -= self.tip_offset;
-            self.transition.push((
-                end,
-                if ascending {
-                    MoveKind::Lead
-                } else {
-                    MoveKind::Plunge
-                },
-            ));
-            self.stack = stack;
-            self.cursor = cursor;
-            self.prepared_segment = None;
-            self.report.reused_segments += usize::from(reused);
-            self.report.work = work;
-            self.report.adaptive_splits += splits;
-            self.report.vertical_transitions += 1;
-            self.report.max_transition_height_mm = self
-                .report
-                .max_transition_height_mm
-                .max((first.b[2] - first.a[2]).abs());
-            return Ok(Some((
-                corner,
-                if ascending {
-                    MoveKind::Retract
-                } else {
-                    MoveKind::Lead
-                },
-            )));
-        };
-        let mut end = first.b;
-        let mut compacted = 0;
-        let mut prepared = None;
-        // The vertices a merge drops: each must lie on the merged chord in
-        // XY (within the tolerance), so merging removes only collinear
-        // points (subdivision midpoints, straight runs) and never moves the
-        // planned path sideways. The height certificate below bounds only
-        // the vertical error, so on a flat face it would accept any chord.
-        let mut dropped: Vec<Vec3> = vec![];
-        // Greedy bounded lookahead removes subdivision artifacts only after
-        // proving the replacement against the original protected solid and
-        // original contact graph. No endpoint-only path simplification.
-        for _ in 0..16 {
-            let mut candidate = stack.clone();
-            let mut candidate_cursor = cursor;
-            let Some((next, next_error)) = self.next_segment(
-                &mut candidate,
-                &mut candidate_cursor,
-                &mut work,
-                &mut splits,
-                cancel,
-            )?
-            else {
-                break;
-            };
-            // The next segment and its complete clearance/error certificate
-            // are independent of a proposed merge. Retain them if merging
-            // fails, with the corresponding remaining stack. Commit only after
-            // the final cancellation check, just like emitted geometry.
-            prepared = Some((next, next_error));
-            stack = candidate;
-            cursor = candidate_cursor;
-            if next_error.is_none() {
-                break;
-            }
-            dropped.push(end);
-            // Vertices on one straight line are merged. Where the pass
-            // leaves part of the path error for it (`pass_fine`), that part
-            // goes to merging chords no arc was fitted to: a chord may leave
-            // out vertices up to that far from it, as the curve is within
-            // the rest of the chords it was given as (#23): `FINE_CHORD` of
-            // the path error for a pattern chorded that fine, a quarter for
-            // the others. A pass in its own chords has spent the whole path
-            // error on them: only points on the merged chord are left out,
-            // with and without `fit_arcs`.
-            let off_chord = if !self.pass_fine {
-                self.op.tolerance_mm
-            } else if chorded_pattern(&self.op.pattern) {
-                (1. - FINE_CHORD) * self.op.path_error_mm
-            } else {
-                0.75 * self.op.path_error_mm
-            };
-            if dropped
-                .iter()
-                .any(|q| xy_off_chord(*q, first.a, next.b) > off_chord)
-            {
-                break;
-            }
-            let (_, bound) = self.mid_excess(first.a, next.b, &mut work, cancel)?;
-            let Some(bound) = bound.filter(|b| *b <= self.op.path_error_mm) else {
-                break;
-            };
-            if !self.clear(first.a, next.b, &mut work, cancel)? {
-                break;
-            }
-            prepared = None;
-            end = next.b;
-            error = error.max(bound);
-            compacted += 1;
-        }
-        if cancel.is_cancelled() {
-            return Err("parallel planning cancelled".into());
-        }
-        self.stack = stack;
-        self.cursor = cursor;
-        self.prepared_segment = prepared;
-        self.report.reused_segments += usize::from(reused);
-        self.report.work = work;
-        self.report.adaptive_splits += splits;
-        self.report.compacted_vertices += compacted;
-        if self.flat.is_some() {
-            self.report.max_sampled_path_excess_mm = Some(
-                self.report
-                    .max_sampled_path_excess_mm
-                    .unwrap_or(0.)
-                    .max(error),
-            );
-        } else {
-            self.report.max_certified_path_excess_mm = Some(
-                self.report
-                    .max_certified_path_excess_mm
-                    .unwrap_or(0.)
-                    .max(error),
-            );
-        }
-        end[2] -= self.tip_offset;
-        Ok(Some((end, MoveKind::Cut)))
-    }
-    fn next_segment(
-        &self,
-        stack: &mut Vec<Segment>,
-        cursor: &mut usize,
-        work: &mut SurfaceWork,
-        splits: &mut usize,
-        cancel: &impl CancelSignal,
-    ) -> Result<Option<(Segment, Option<f64>)>, String> {
-        loop {
-            let s = match stack.pop() {
-                Some(s) => s,
-                None if *cursor + 1 < self.vertices.len() => {
-                    *cursor += 1;
-                    Segment {
-                        a: self.vertices[*cursor - 1],
-                        b: self.vertices[*cursor],
-                        depth: 0,
-                    }
-                }
-                None => return Ok(None),
-            };
-            let xy = [(s.a[0] + s.b[0]) / 2., (s.a[1] + s.b[1]) / 2.];
-            let (mid_z, excess) = self.mid_excess(s.a, s.b, work, cancel)?;
-            if let Some(error) = excess.filter(|e| *e <= self.op.path_error_mm)
-                && self.clear(s.a, s.b, work, cancel)?
-            {
-                return Ok(Some((s, Some(error))));
-            }
-            if s.depth >= 48
-                || (s.a[0] - s.b[0]).hypot(s.a[1] - s.b[1]) <= 32. * self.op.tolerance_mm
-            {
-                let corner = Self::transition_corner(s);
-                if (s.b[2] - s.a[2]).abs() > self.op.path_error_mm
-                    && self.clear(s.a, corner, work, cancel)?
-                    && self.clear(corner, s.b, work, cancel)?
-                {
-                    return Ok(Some((s, None)));
-                }
-                let clear = self.clear(s.a, s.b, work, cancel)?;
-                // The support under the chord's middle need not reach its
-                // ends: where the cutter rests on an edge at its widest
-                // point, the cap about that edge stops within the chord.
-                // The supports under the two ends are part points too, so
-                // each bounds the whole chord just as soundly.
-                if clear && self.flat.is_none() {
-                    let mut best: Option<f64> = None;
-                    for end in [s.a, s.b] {
-                        let contact =
-                            self.surface
-                                .contact([end[0], end[1]], self.inflated, work, cancel)?;
-                        if let Some(e) = self.path_excess(s.a, s.b, contact, work, cancel)? {
-                            best = Some(best.map_or(e, |b| b.min(e)));
-                        }
-                    }
-                    if let Some(error) = best.filter(|e| *e <= self.op.path_error_mm) {
-                        return Ok(Some((s, Some(error))));
-                    }
-                }
-                return Err(format!(
-                    "the cutter's path at X{:.3} Y{:.3} Z{:.3} cannot be proven within path_error_mm={} of the surface: the cutter rests on an edge at its widest point there, as a ball does in a slot or beside a step of its own width; use a cutter of another diameter, keep the passes off that edge, or raise path_error_mm (the move from {:?} to {:?} is {}; error bound {excess:?})",
-                    xy[0],
-                    xy[1],
-                    mid_z - self.tip_offset,
-                    self.op.path_error_mm,
-                    s.a,
-                    s.b,
-                    if clear {
-                        "clear of the part"
-                    } else {
-                        "not clear of the part"
-                    },
-                ));
-            }
-            let mid = [xy[0], xy[1], mid_z];
-            let depth = s.depth + 1;
-            stack.push(Segment {
-                a: mid,
-                b: s.b,
-                depth,
-            });
-            stack.push(Segment {
-                a: s.a,
-                b: mid,
-                depth,
-            });
-            *splits += 1;
-        }
+        self.cutter().clear(a, b, work, cancel)
     }
     /// How the pass is entered, decided before the cutter travels to it.
     /// A straight plunge where the live stock under the cutter's lower face
@@ -4692,14 +3543,7 @@ impl ParallelPlan {
         kind: MoveKind,
         plunge_feed: Option<f64>,
     ) -> Result<Option<Motion>, String> {
-        // Shorter than a motion line can be (1e-9 mm): already there. Two
-        // passes whose end and start coincide but for rounding (Project
-        // paths, flow rows) link without a move.
-        let d = (0..3)
-            .map(|k| (end[k] - self.position[k]).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        if end == self.position || d < 1e-9 {
+        if already_there(self.position, end) {
             return Ok(None);
         }
         let curve = Curve::Line {
@@ -4842,42 +3686,55 @@ impl ParallelPlan {
                         MoveKind::Lead,
                     )?;
                     self.phase = Phase::Cut;
+                    self.cut = CutState::at(self.position, 0);
+                    if let Some(planned) = &self.planned {
+                        planned.tally.add_to(&mut self.report);
+                    }
                     result
                 }
                 Phase::Cut => {
-                    // Planned already, or planned as it is cut. The outer
-                    // None ends the pass.
-                    let next = match self.planned_cuts.as_mut().map(|q| q.pop_front()) {
-                        Some(None) => None,
-                        Some(Some(planned)) => {
-                            let curve = planned.curve_from(self.position);
-                            Some(match curve {
-                                Curve::Line { end, .. } => self.emit(end, planned.kind)?,
-                                _ => {
-                                    let fitted = curve.end();
-                                    self.report.fitted_arcs += 1;
-                                    if matches!(curve, Curve::Helix { .. }) {
-                                        self.report.fitted_helices += 1;
-                                    }
-                                    self.emit_curve(fitted, planned.kind, None, curve)?
-                                }
-                            })
-                        }
-                        None => self.next_pass_cut(cancel)?,
+                    // Planned already, or planned as it is cut.
+                    let (moved, tally, after) = if let Some(planned) = &self.planned {
+                        let moved = planned.cuts.front().map(|m| m.starting_at(self.position));
+                        let curve = moved.as_ref().and_then(|m| m.curve.as_ref());
+                        let tally = Tally::fitted(curve);
+                        (moved, tally, None)
+                    } else {
+                        let step = self.with_ahead(|ahead, plan| {
+                            ahead.step(&plan.cutter(), &plan.cut, cancel)
+                        })?;
+                        (step.moved, step.tally, Some(step.after))
                     };
-                    match &next {
-                        Some(Some(motion)) if motion.kind == MoveKind::Cut => {
-                            self.report.cut_segments += 1;
+                    let result = match moved {
+                        Some(cut) => {
+                            let kind = cut.kind;
+                            let made = match cut.curve {
+                                Some(arc) => self.emit_curve(cut.end, kind, None, arc)?,
+                                None => self.emit(cut.end, kind)?,
+                            };
+                            if made.is_some() {
+                                if kind == MoveKind::Cut {
+                                    self.report.cut_segments += 1;
+                                } else {
+                                    self.report.transition_moves += 1;
+                                }
+                            }
+                            made
                         }
-                        Some(Some(_)) => self.report.transition_moves += 1,
-                        Some(None) => {}
                         None => {
-                            self.planned_cuts = None;
                             self.report.rows_completed += 1;
                             self.phase = Phase::Exit;
+                            None
                         }
+                    };
+                    tally.add_to(&mut self.report);
+                    // Past the move only now that it is made.
+                    if let Some(after) = after {
+                        self.cut = after;
+                    } else if let Some(planned) = &mut self.planned {
+                        planned.cuts.pop_front();
                     }
-                    next.flatten()
+                    result
                 }
                 Phase::Exit => {
                     let result = self.emit(
@@ -4970,7 +3827,7 @@ fn has_level_run(vertices: &[Vec3], level: f64) -> bool {
         .any(|run| run.iter().all(|p| (p[2] - run[0][2]).abs() <= level))
 }
 
-/// The fewest moves `ParallelPlan::next_cut` can cut a pass in, where it
+/// The fewest moves `Cutter::next_cut` can cut a pass in, where it
 /// merges chords only within `tolerance` of the vertices left out: one more
 /// than the vertices where the pass turns too far to leave out.
 ///
@@ -5056,7 +3913,7 @@ fn join_finer(joined: &[Pass], pieces: &[Piece], finer: Vec<Option<Pass>>) -> Ve
 /// (#23): the finer run lies nearer the curve, so more of it fits inside an
 /// arc's band where the mesh's facets make the path wander. A pass where the
 /// arcs do not pay for the finer chords is cut in its own, at the whole path
-/// error (`ParallelPlan::choose_chords`).
+/// error (`Ahead::choose`).
 const FINE_CHORD: f64 = 3. / 16.;
 
 /// The most vertices of a run one fitted arc may take (`fitted_cut`): 128
@@ -5414,7 +4271,7 @@ mod chord_tests {
                 }],
             }],
         };
-        ParallelPlan::prepare(
+        let mut plan = ParallelPlan::prepare(
             op,
             &m.tools[0],
             m.stock.height().unwrap(),
@@ -5422,7 +4279,10 @@ mod chord_tests {
             1,
             &crate::stock::NEVER,
         )
-        .unwrap()
+        .unwrap();
+        // On one thread, so that the signal is asked as often every time.
+        plan.ahead = Ahead::with(1);
+        plan
     }
 
     /// A pass that cannot be planned: farther out than a clearance query
@@ -5431,8 +4291,24 @@ mod chord_tests {
         vec![[2e6, 0.], [2e6 + 10., 0.]]
     }
 
-    fn lifted(plan: &ParallelPlan, pass: &[[f64; 2]], work: &mut SurfaceWork) -> Vec<Vec3> {
-        plan.lift_pass(pass, work, &crate::stock::NEVER).unwrap()
+    fn lifted(plan: &ParallelPlan, pass: &[[f64; 2]], fine: bool) -> Lifted {
+        plan.course()
+            .lift_pass(pass, fine, &plan.flat_scratch, &crate::stock::NEVER)
+            .unwrap()
+    }
+    /// The moves of a pass planned in its own chords.
+    fn own_moves(plan: &ParallelPlan, pass: &[[f64; 2]]) -> Option<usize> {
+        let (scratch, mut work) = (&plan.flat_scratch, SurfaceWork::default());
+        Ahead::with(1)
+            .plan_own(
+                &plan.course(),
+                pass,
+                scratch,
+                &mut work,
+                &crate::stock::NEVER,
+            )
+            .unwrap()
+            .map(|own| own.planned.unwrap().cuts.len())
     }
 
     /// The pass's own chords are the circle's at 0.005 mm: each turns
@@ -5463,19 +4339,28 @@ mod chord_tests {
         // two points take one move at least, and the arcs are more.
         let mut plan = circle(false);
         plan.setup_pass(&never).unwrap();
-        let arcs = plan.planned_cuts.as_ref().unwrap().len();
+        let arcs = plan.planned.as_ref().unwrap().cuts.len();
         assert!((2..=4).contains(&arcs), "{arcs}");
-        let own = plan.plan_unfitted(&unplannable(), &never).unwrap();
-        assert!(own.is_none());
+        assert_eq!(own_moves(&plan, &unplannable()), None);
         plan.passes[0] = unplannable();
         plan.setup_pass(&never).unwrap();
         assert!(plan.pass_fine);
-        assert_eq!(plan.planned_cuts.as_ref().unwrap().len(), arcs);
+        assert_eq!(plan.planned.as_ref().unwrap().cuts.len(), arcs);
+        // Nor do finer chords that cannot be planned refuse a pass its own
+        // chords can cut; where neither can, the reason is the finer ones'.
+        // (With helices to fit, the finer ones are planned in any case.)
+        let mut plan = circle(false);
+        plan.op.fit_helices = true;
+        plan.finer_passes[0] = Some(unplannable());
+        plan.setup_pass(&never).unwrap();
+        assert!(!plan.pass_fine && plan.planned.is_some());
+        plan.passes[0] = unplannable();
+        assert!(plan.setup_pass(&never).is_err());
         // On the slope, where no arc is looked for, the finer chords are cut.
         let mut plan = circle(true);
         plan.passes[0] = unplannable();
         plan.setup_pass(&never).unwrap();
-        assert!(plan.pass_fine && plan.planned_cuts.is_none());
+        assert!(plan.pass_fine && plan.planned.is_none());
         assert_eq!(plan.vertices.len(), 147);
     }
 
@@ -5521,13 +4406,16 @@ mod chord_tests {
         let never = || false;
         let mut plan = circle(false);
         let finer = plan.finer_passes[0].clone().unwrap();
-        let vertices = lifted(&plan, &finer, &mut SurfaceWork::default());
+        let vertices = lifted(&plan, &finer, true).vertices;
         let start = [vertices[0][0], vertices[0][1], vertices[0][2] - 2.];
         for fine in [false, true] {
-            plan.set_pass_vertices(vertices.clone(), fine);
-            plan.position = start;
-            let arc = plan.fitted_cut(&never).unwrap();
-            assert_eq!(arc.is_some(), fine);
+            let cutter = Cutter {
+                vertices: &vertices,
+                fine,
+                ..plan.cutter()
+            };
+            let step = cutter.step(&CutState::at(start, 0), &never).unwrap();
+            assert_eq!(step.moved.unwrap().curve.is_some(), fine);
         }
         // A pass chorded once, at the whole path error, has nothing left.
         plan.finer_passes.clear();
@@ -5549,18 +4437,18 @@ mod chord_tests {
             let chosen = plan.report.work.nodes - before;
             assert_eq!(plan.pass_fine, !rising);
 
-            let mut plan = circle(rising);
-            let before = plan.report.work.nodes;
-            let mut work = plan.report.work;
-            let own = plan.passes[0].clone();
-            let finer = plan.finer_passes[0].clone().unwrap();
-            let mut vertices = lifted(&plan, &finer, &mut work);
+            let plan = circle(rising);
+            let mut cut = lifted(&plan, plan.finer_passes[0].as_ref().unwrap(), true);
+            let mut work = cut.work;
             if rising {
-                vertices = lifted(&plan, &own, &mut work);
+                cut = lifted(&plan, &plan.passes[0], false);
+                work += cut.work;
             }
-            plan.report.work = work;
-            plan.plan_pass(vertices, !rising, &never).unwrap();
-            assert_eq!(plan.report.work.nodes - before, chosen, "{rising}");
+            let (course, scratch) = (plan.course(), &plan.flat_scratch);
+            Ahead::with(1)
+                .plan(&course, &cut, scratch, &mut work, &never)
+                .unwrap();
+            assert_eq!(work.nodes, chosen, "{rising}");
         }
     }
 
@@ -5578,14 +4466,10 @@ mod chord_tests {
         // The circle's 63 chords: each of the 62 vertices between them is
         // 4 (1 - cos 0.0997) = 0.02 mm off the line between its neighbours.
         for rising in [false, true] {
-            let mut plan = circle(rising);
-            let own = plan.passes[0].clone();
-            assert_eq!(least_moves(&own, 1e-5), 63);
-            let planned = plan
-                .plan_unfitted(&own, &crate::stock::NEVER)
-                .unwrap()
-                .unwrap();
-            assert!(planned.cuts.len() >= 63, "{}", planned.cuts.len());
+            let plan = circle(rising);
+            assert_eq!(least_moves(&plan.passes[0], 1e-5), 63);
+            let moves = own_moves(&plan, &plan.passes[0]).unwrap();
+            assert!(moves >= 63, "{moves}");
         }
     }
 

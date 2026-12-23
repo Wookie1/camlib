@@ -72,3 +72,7 @@ path = "bench/model_body_cost.rs"
 [[example]]
 name = "pose-sweep"
 path = "bench/pose_sweep.rs"
+
+[[example]]
+name = "parallel-finish"
+path = "bench/parallel_finish.rs"

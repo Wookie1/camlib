@@ -84,6 +84,29 @@ fn line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
     }
     Ok(Some(bytes))
 }
+/// The standard output without the standard library's line buffer, which cuts
+/// a frame in two at the last byte that happens to be a newline: two writes,
+/// and a reader woken for half a frame, at nearly every move (#39).
+fn unbuffered(output: &io::Stdout) -> io::Result<Option<std::fs::File>> {
+    #[cfg(unix)]
+    let whole = {
+        use std::os::fd::AsFd;
+        Some(output.as_fd().try_clone_to_owned()?.into())
+    };
+    #[cfg(windows)]
+    let whole = {
+        use std::os::windows::io::AsHandle;
+        Some(output.as_handle().try_clone_to_owned()?.into())
+    };
+    // No such handle elsewhere (WebAssembly): written through the buffer.
+    #[cfg(not(any(unix, windows)))]
+    let whole = {
+        let _ = output;
+        None
+    };
+    Ok(whole)
+}
+
 fn run() -> Result<(), String> {
     let mut input = io::stdin().lock();
     let setup = line(&mut input)?.ok_or("stream requires manifest as first JSON line")?;
@@ -103,12 +126,17 @@ fn run() -> Result<(), String> {
     // Locked for each frame, not for the run: a run that reports planning
     // progress writes those frames from its timer thread.
     let output = io::stdout();
+    let whole = unbuffered(&output).map_err(|e| e.to_string())?;
     let send = |bytes: &[u8]| -> Result<(), String> {
         let mut output = output.lock();
-        output
-            .write_all(bytes)
-            .and_then(|()| output.flush())
-            .map_err(|e| e.to_string())
+        match &whole {
+            Some(whole) => {
+                let mut whole: &std::fs::File = whole;
+                whole.write_all(bytes)
+            }
+            None => output.write_all(bytes).and_then(|()| output.flush()),
+        }
+        .map_err(|e| e.to_string())
     };
     send(&encode_manifest(
         &manifest,

@@ -45,6 +45,26 @@ pub fn capture<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<&'static str, Measureme
     );
     (result, state.rows)
 }
+/// Whether this thread's spans are being captured.
+pub fn is_active() -> bool {
+    ACTIVE.with(|p| p.borrow().is_some())
+}
+/// Add the spans a helper thread captured to this thread's capture, if it has
+/// one. They are the helper's time, not this thread's: rows that hold them may
+/// add up to more than the clock, and the span this thread was in while it
+/// waited still counts the wait as its own.
+pub fn absorb(rows: BTreeMap<&'static str, Measurement>) {
+    ACTIVE.with(|p| {
+        if let Some(state) = p.borrow_mut().as_mut() {
+            for (name, more) in rows {
+                let row = state.rows.entry(name).or_default();
+                row.calls += more.calls;
+                row.inclusive_ns += more.inclusive_ns;
+                row.self_ns += more.self_ns;
+            }
+        }
+    });
+}
 /// Owned snapshot of completed spans only. Open spans are deliberately absent;
 /// later work cannot modify this prefix. Not a CAM/verification authority.
 pub fn completed_measurements() -> Option<BTreeMap<&'static str, Measurement>> {
@@ -116,6 +136,25 @@ mod tests {
         assert_eq!(full["early"].calls, 1);
         assert_eq!(full["late"].calls, 1);
         assert_eq!(full["open_job"].calls, 1);
+        assert!(completed_measurements().is_none());
+    }
+    #[test]
+    fn a_helper_threads_spans_are_added_to_the_capture_that_asked_for_them() {
+        let work = || {
+            let _span = span("shared");
+        };
+        let ((), rows) = capture(|| {
+            assert!(is_active());
+            work();
+            let helper = std::thread::spawn(move || {
+                assert!(!is_active());
+                capture(work).1
+            });
+            absorb(helper.join().unwrap());
+        });
+        assert_eq!(rows["shared"].calls, 2);
+        assert!(!is_active());
+        absorb(rows);
         assert!(completed_measurements().is_none());
     }
 }

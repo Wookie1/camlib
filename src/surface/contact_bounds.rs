@@ -89,6 +89,7 @@ impl<'a> ContactEnclosure<'a> {
         let mut best = Contact {
             center_z: (surface.floor + radius).max(self.minimum_center_z),
             support: Support::Base,
+            facet: NO_FACET,
         };
         if let Some(witness) = self.witness {
             if !charge(work)? {
@@ -107,6 +108,7 @@ impl<'a> ContactEnclosure<'a> {
                             best = Contact {
                                 center_z: z,
                                 support: witness,
+                                facet: NO_FACET,
                             };
                         }
                     }

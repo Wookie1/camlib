@@ -401,6 +401,76 @@ fn motion(curve: Curve) -> Motion {
     }
 }
 
+/// A turning tool's sweep is shared out by rows: put together, whatever their
+/// number, they are the sweep made in one go, to the last bit.
+#[test]
+fn a_sweep_in_parts_is_the_sweep() {
+    let base = stock(0.1);
+    let options = SweepOptions::default();
+    for (name, shape) in [
+        ("flat", CutterShape::Flat),
+        ("ball", CutterShape::Ball),
+        (
+            "bull",
+            CutterShape::Bull {
+                corner_radius_mm: 0.5,
+            },
+        ),
+    ] {
+        let tool = assembly(shape, 3., 12., None);
+        let start = [0.1f64.sin(), 0., 0.1f64.cos()];
+        let mut cut = motion(Curve::Line {
+            start: [1.5, 2., 5.2],
+            end: [6.5, 5., 4.9],
+        });
+        cut.axis = AxisLaw::Turn {
+            start,
+            about: [0., 1., 0.],
+            angle_rad: -0.2,
+        };
+        let pose = PoseMove::of(&cut, &WorkFrame::identity(), 1e-5, None).unwrap();
+        let bodies = cutting_bodies(&tool, options.chord_error_mm).unwrap();
+        let mut kernel = base.pose_kernel(&pose, 1., &bodies, options).unwrap();
+        let mut changed = 0;
+        for a in 0..3 {
+            let shadows = DexelStock::shadows(&mut kernel, &bodies, a).unwrap();
+            let [first, last] = all_rows(&base.shadow_rows(a, &shadows)).unwrap();
+            let rows = |kernel: &mut Kernel, rows| {
+                let sight = (&bodies[..], &shadows[..]);
+                base.cut_rows(
+                    (a, rows),
+                    sight,
+                    kernel,
+                    options,
+                    u64::MAX,
+                    &crate::stock::NEVER,
+                )
+                .unwrap()
+            };
+            let whole = rows(&mut kernel, [first, last]);
+            for size in [1, 3, 7] {
+                let mut parts = Rows::default();
+                for from in (first..=last).step_by(size) {
+                    let mut fresh = base.pose_kernel(&pose, 1., &bodies, options).unwrap();
+                    let part = rows(&mut fresh, [from, (from + size - 1).min(last)]);
+                    parts.changes.extend(part.changes);
+                    parts.contact |= part.contact;
+                    parts.visits += part.visits;
+                }
+                assert_eq!(parts.changes, whole.changes, "{name} {a} {size}");
+                assert_eq!((parts.contact, parts.visits), (whole.contact, whole.visits));
+            }
+            changed += whole.changes.len();
+        }
+        assert!(changed > 500, "{name}: {changed}");
+        // And so it is as the run asks for it.
+        let delta = base
+            .preview_sweep_pose(&tool, &cut, &pose, 1., options, &crate::stock::NEVER)
+            .unwrap();
+        assert_eq!(delta.changes().len(), changed, "{name}");
+    }
+}
+
 /// The same move along each signed stock axis through both kernels: what one
 /// calls certain the other calls possible, on every ray, and the general
 /// kernel leaves at most a third more undecided than the exact one.

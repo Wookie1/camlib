@@ -41,7 +41,7 @@ use super::{
 use crate::{
     kinematics::{PoseMove, PosePiece},
     motion::{AxisLaw, Motion, MoveKind, Vec3, WorkFrame},
-    stock::{CancelSignal, SweepOptions, cancelled},
+    stock::{CancelSignal, Signal, SweepOptions, cancelled},
     tool::{CutterShape, PreparedAssembly, ProfilePiece, rotational::ProfileRegion, valid_id},
 };
 use std::f64::consts::FRAC_PI_2;
@@ -1523,6 +1523,34 @@ struct Budget {
     most: u64,
 }
 
+/// The rows between the first and the last that any shadow reaches.
+fn all_rows(rows: &[Option<[usize; 2]>]) -> Option<[usize; 2]> {
+    rows.iter()
+        .flatten()
+        .copied()
+        .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+}
+
+/// The most threads one sweep is shared out to.
+const MOST_WORKERS: usize = 16;
+/// Rows of a turning tool's sweep that one worker cuts at a time: each ray in
+/// them is halved many times, so these are a millisecond's work or more.
+const ROWS: usize = 4;
+fn workers() -> usize {
+    static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_WORKERS))
+    })
+}
+/// What some rows of a sweep come to.
+#[derive(Default)]
+struct Rows {
+    changes: Vec<RayChange>,
+    /// The cutting part may have met material.
+    contact: bool,
+    visits: u64,
+}
+
 impl DexelStock {
     fn cells_between(&self, k: usize, lo: f64, hi: f64) -> Option<[usize; 2]> {
         let (from, to) = (self.spec.min_mm[k], self.spec.max_mm[k]);
@@ -1537,21 +1565,10 @@ impl DexelStock {
         Some([cell(lo), cell(hi)])
     }
 
-    /// Visit, in index order, the rays of grid `a` that a shadow covers where
-    /// they hold possible material, with the shadows that do. `f` ends the
-    /// visit by returning false.
-    fn shadowed(
-        &self,
-        a: usize,
-        shadows: &[Shadow],
-        budget: &mut Budget,
-        cancel: &impl CancelSignal,
-        mut f: impl FnMut(&Cell, usize, &[usize]) -> Result<bool, String>,
-    ) -> Result<(), String> {
-        let [u, v] = DexelGrid::cross(a);
-        let step = self.grid.step_mm;
-        let half = [step[u] / 2., step[v] / 2.];
-        let rows: Vec<Option<[usize; 2]>> = shadows
+    /// The rows of cells of grid `a` each shadow reaches.
+    fn shadow_rows(&self, a: usize, shadows: &[Shadow]) -> Vec<Option<[usize; 2]>> {
+        let [_, v] = DexelGrid::cross(a);
+        shadows
             .iter()
             .map(|s| {
                 let y = s.points.map(|p| p[1]);
@@ -1559,15 +1576,29 @@ impl DexelStock {
                 let hi = y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 self.cells_between(v, lo - s.reach, hi + s.reach)
             })
-            .collect();
-        let Some([first, last]) = rows
-            .iter()
-            .flatten()
-            .copied()
-            .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
-        else {
+            .collect()
+    }
+    /// Visit, in index order, the rays of grid `a` that a shadow covers where
+    /// they hold possible material, with the shadows that do; only those in
+    /// the rows `within`, where it is given. `f` ends the visit by returning
+    /// false.
+    fn shadowed(
+        &self,
+        a: usize,
+        shadows: &[Shadow],
+        within: Option<[usize; 2]>,
+        budget: &mut Budget,
+        cancel: &impl CancelSignal,
+        mut f: impl FnMut(&Cell, usize, &[usize]) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let [u, v] = DexelGrid::cross(a);
+        let step = self.grid.step_mm;
+        let half = [step[u] / 2., step[v] / 2.];
+        let rows = self.shadow_rows(a, shadows);
+        let Some([first, last]) = all_rows(&rows) else {
             return Ok(());
         };
+        let [first, last] = within.map_or([first, last], |w| [first.max(w[0]), last.min(w[1])]);
         let mut in_row: Vec<([usize; 2], usize)> = Vec::with_capacity(shadows.len());
         let mut here: Vec<usize> = Vec::with_capacity(shadows.len());
         for iv in first..=last {
@@ -1690,7 +1721,7 @@ impl DexelStock {
         for a in grids {
             let shadows = Self::shadows(&mut kernel, bodies, a)?;
             let mut clear = true;
-            self.shadowed(a, &shadows, budget, cancel, |cell, index, here| {
+            self.shadowed(a, &shadows, None, budget, cancel, |cell, index, here| {
                 let possible = self.rays[a][index].possible.as_slice();
                 for i in here {
                     let s = &shadows[*i];
@@ -2011,11 +2042,87 @@ impl DexelStock {
     ) -> Result<bool, String> {
         let mut kernel = self.pose_kernel(pose, fraction, bodies, options)?;
         stats.segments = kernel.pieces.held.len();
-        let mut found = Found::default();
         let mut contact = false;
         for a in 0..3 {
             let shadows = Self::shadows(&mut kernel, bodies, a)?;
-            self.shadowed(a, &shadows, budget, cancel, |cell, index, here| {
+            let Some([first, last]) = all_rows(&self.shadow_rows(a, &shadows)) else {
+                continue;
+            };
+            // A ray is cut by itself, so rows may be shared out and are put
+            // together in order: the same changes whatever the threads. A tool
+            // that does not turn costs less than starting them.
+            let parts = (last + 1 - first).div_ceil(ROWS);
+            let most = budget.most.saturating_sub(budget.visits);
+            let done = if pose.fixed_axis() || parts < 2 || workers() < 2 {
+                let part = self.cut_rows(
+                    (a, [first, last]),
+                    (bodies, &shadows),
+                    &mut kernel,
+                    options,
+                    most,
+                    cancel,
+                )?;
+                vec![part]
+            } else {
+                crate::roughing::parallel::ordered(
+                    parts,
+                    workers(),
+                    cancel,
+                    |i, stop: &dyn CancelSignal| {
+                        let from = first + i * ROWS;
+                        self.cut_rows(
+                            (a, [from, (from + ROWS - 1).min(last)]),
+                            (bodies, &shadows),
+                            &mut self.pose_kernel(pose, fraction, bodies, options)?,
+                            options,
+                            most,
+                            &Signal(stop),
+                        )
+                    },
+                    |_| Ok(()),
+                )
+                .map_err(|e| e.replace("roughing layer", "dexel sweep"))?
+            };
+            for mut part in done {
+                budget.visits += part.visits;
+                contact |= part.contact;
+                changes.append(&mut part.changes);
+            }
+            if budget.visits > budget.most {
+                return Err("dexel sweep ray-visit budget exceeded".into());
+            }
+            if changes.len() > options.max_changed_cells {
+                return Err("sweep changed-ray budget exceeded".into());
+            }
+        }
+        for root in 0..stats.segments {
+            let error = kernel.pieces.get(root, 1)?.tip_error;
+            stats.max_path_error_mm = stats.max_path_error_mm.max(error);
+        }
+        Ok(contact)
+    }
+
+    /// `cut_rays` for some rows of one grid.
+    fn cut_rows(
+        &self,
+        (a, rows): (usize, [usize; 2]),
+        (bodies, shadows): (&[Body], &[Shadow]),
+        kernel: &mut Kernel,
+        options: SweepOptions,
+        most: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Rows, String> {
+        let mut budget = Budget { visits: 0, most };
+        let mut found = Found::default();
+        let mut out = Rows::default();
+        let within = Some(rows);
+        self.shadowed(
+            a,
+            shadows,
+            within,
+            &mut budget,
+            cancel,
+            |cell, index, here| {
                 let before = &self.rays[a][index];
                 found.outer.clear();
                 found.inner.clear();
@@ -2031,7 +2138,7 @@ impl DexelStock {
                 {
                     return Ok(true);
                 }
-                contact = true;
+                out.contact = true;
                 let possible = subtract(before.possible.as_slice(), &found.inner);
                 let certain = subtract(
                     &subtract(before.certain.as_slice(), &found.outer),
@@ -2043,10 +2150,10 @@ impl DexelStock {
                 {
                     return Ok(true);
                 }
-                if changes.len() >= options.max_changed_cells {
+                if out.changes.len() >= options.max_changed_cells {
                     return Err("sweep changed-ray budget exceeded".into());
                 }
-                changes.push(RayChange {
+                out.changes.push(RayChange {
                     axis: a as u8,
                     index: index as u32,
                     before: before.clone(),
@@ -2056,13 +2163,10 @@ impl DexelStock {
                     },
                 });
                 Ok(true)
-            })?;
-        }
-        for root in 0..stats.segments {
-            let error = kernel.pieces.get(root, 1)?.tip_error;
-            stats.max_path_error_mm = stats.max_path_error_mm.max(error);
-        }
-        Ok(contact)
+            },
+        )?;
+        out.visits = budget.visits;
+        Ok(out)
     }
 
     /// Whether a straight feed down the tool's own axis, whichever way that

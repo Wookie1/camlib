@@ -519,6 +519,18 @@ none (its columns reach its box's faces).
   including when the planar offset library trims an arc. Keep the same
   precision from planning through stock replay. Rounding the output can
   conceal a different cut or a different stock bound.
+- The number of cores changes no result. A finishing pass's moves are worked
+  out ahead on every core (`src/finishing/ahead.rs`): each move is a function
+  of the state the last one left (`Cutter::step`), so a worker starts from the
+  state the plan is expected to come to, and the plan takes a move made ahead
+  only from that very state, bit for bit; otherwise it makes the move itself.
+  With `fit_arcs`, a pass chorded twice is planned to its end by the same
+  function, in one chording or both, before it is entered.
+  A search told where to look (`PreparedSurface::contact_near`,
+  `segment_clear_over`) returns what the full search returns, and what it was
+  told is part of the state, so even the counts of work in a report are the
+  same on one core and on sixteen. Those counts say how much was looked at and
+  change when a search gets better; nothing else in a report does.
 - When investigating a platform difference, compare the input geometry first,
   then the individual motions, stock changes and posted blocks. Aggregate
   lengths and material volumes can agree even when those records differ.

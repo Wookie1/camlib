@@ -3,11 +3,14 @@
 use crate::{Point, motion::Vec3, stock::CancelSignal};
 use robust::{Coord, orient2d};
 use serde::{Deserialize, Serialize};
+mod bearing;
 mod contact_bounds;
 mod convex;
 mod material;
 pub mod oblique;
 pub mod spline_bounds;
+pub(crate) use bearing::Bearing;
+use bearing::SegmentQuery;
 pub(crate) use contact_bounds::ContactEnclosure;
 
 #[derive(Clone, Debug)]
@@ -153,6 +156,13 @@ pub struct SurfaceWork {
     pub contact_tests: usize,
     pub distance_tests: usize,
 }
+impl std::ops::AddAssign for SurfaceWork {
+    fn add_assign(&mut self, more: Self) {
+        self.nodes += more.nodes;
+        self.contact_tests += more.contact_tests;
+        self.distance_tests += more.distance_tests;
+    }
+}
 impl SurfaceWork {
     /// Work counters are reported, not capped: callers bound run time by
     /// cancellation (or an explicit budget), never by a fixed constant.
@@ -254,6 +264,12 @@ impl PlaneBound {
         // back to the original distance tests near contact.
         minimum - self.offset > radius * self.length_upper + 512. * f64::EPSILON * scale
     }
+    /// `separates` for one ball about `p`.
+    fn separates_ball(&self, p: Vec3, radius: f64) -> bool {
+        let scale = 1. + self.source_scale + radius + 3. * (p[0].abs() + p[1].abs() + p[2].abs());
+        dot(sub(p, self.origin), self.normal) - self.offset
+            > radius * self.length_upper + 512. * f64::EPSILON * scale
+    }
 }
 impl Triangle {
     fn new(p: [Vec3; 3]) -> Self {
@@ -315,6 +331,7 @@ impl Triangle {
                         z - radius * t.normal[2],
                     ],
                 },
+                facet: index,
             };
         }
         for k in 0..3 {
@@ -347,6 +364,7 @@ impl Triangle {
                     *result = Contact {
                         center_z: z,
                         support: Support::Point(q),
+                        facet: index,
                     };
                 }
             }
@@ -393,8 +411,16 @@ pub enum Support {
 pub struct Contact {
     pub center_z: f64,
     support: Support,
+    /// The facet the support belongs to (`NO_FACET` on the base).
+    facet: usize,
 }
+/// `Contact::facet` of a ball on the machining base.
+const NO_FACET: usize = usize::MAX;
 impl Contact {
+    /// The facet of the part the ball rests on; None on the base.
+    pub(crate) fn facet(&self) -> Option<usize> {
+        (self.facet != NO_FACET).then_some(self.facet)
+    }
     /// Angle (radians) between the tool axis and the ball's contact normal:
     /// 0 on flat areas (and the base), pi/2 against a vertical wall. This is
     /// the usual CAM contact (slope) angle.
@@ -443,6 +469,31 @@ struct Node {
     children: Option<[usize; 2]>,
     contact_plane: Option<PlaneBound>,
     horizontal_top: Option<f64>,
+}
+/// The nodes a query has still to visit, without an allocation. `build` halves
+/// the facets at every node, so the tree has fewer levels than a `usize` has
+/// bits, and a walk that takes the last node and puts back at most its two
+/// children holds at most one node a level and the one it takes next.
+struct Pending {
+    nodes: [usize; usize::BITS as usize + 1],
+    len: usize,
+}
+impl Pending {
+    fn from_root() -> Self {
+        Self {
+            nodes: [0; usize::BITS as usize + 1],
+            len: 1,
+        }
+    }
+    fn pop(&mut self) -> Option<usize> {
+        self.len = self.len.checked_sub(1)?;
+        Some(self.nodes[self.len])
+    }
+    /// The second is taken first.
+    fn push(&mut self, children: [usize; 2]) {
+        self.nodes[self.len..self.len + 2].copy_from_slice(&children);
+        self.len += 2;
+    }
 }
 // Preparation work is charged before each facet/node visit, projected vertex,
 // sort comparison/swap, and reserved triangle/node record. A sort needs no
@@ -556,6 +607,10 @@ pub struct PreparedSurface {
     nodes: Vec<Node>,
     floor: f64,
     convex_solid: std::sync::OnceLock<bool>,
+    bearings: std::sync::OnceLock<bearing::Bearings>,
+    /// Answer queries by the walks that define them (`query_tests`).
+    #[cfg(test)]
+    plain: std::sync::atomic::AtomicBool,
 }
 /// Why clipping at `floor` is refused: a facet piece no merge resolves.
 fn sub_resolution(floor: f64, tolerance: f64, at: Vec3) -> String {
@@ -808,6 +863,9 @@ impl SurfaceMesh {
             nodes,
             floor,
             convex_solid: std::sync::OnceLock::new(),
+            bearings: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            plain: Default::default(),
         };
         result.build(0..count, work, max_work, cancel, legacy_sort)?;
         Ok(result)
@@ -829,6 +887,14 @@ fn level_height(p: [Vec3; 3]) -> Option<f64> {
     let high = p[0][2].max(p[1][2]).max(p[2][2]);
     (high - low <= LEVEL_SPREAD * (1. + low.abs().max(high.abs()))).then_some(low)
 }
+
+/// How far below a contact height already found, as a part of the size of the
+/// numbers it came from, the highest contact of a facet must lie for the facet
+/// not to be looked at (`contact_near`): 1.5e-6 mm at 100 mm. A contact on a
+/// facet of slope n_z is right to about 2e-16 / n_z of its height, so this is
+/// wider than the rounding of every facet up to 1e-7 rad from vertical, and it
+/// costs nothing: two facets that near in height are both looked at.
+const KNOWN_SLACK: f64 = 1.5e-8;
 
 impl PreparedSurface {
     pub(crate) fn allocation_bytes(&self) -> u128 {
@@ -1290,7 +1356,7 @@ impl PreparedSurface {
         }
         let low: Vec3 = std::array::from_fn(|i| t[0][i].min(t[1][i]).min(t[2][i]));
         let high: Vec3 = std::array::from_fn(|i| t[0][i].max(t[1][i]).max(t[2][i]));
-        let mut stack = vec![0];
+        let mut stack = Pending::from_root();
         while let Some(i) = stack.pop() {
             work.nodes += 1;
             work.check(cancel)?;
@@ -1307,7 +1373,7 @@ impl PreparedSurface {
                 continue;
             }
             if let Some(children) = n.children {
-                stack.extend(children);
+                stack.push(children);
                 continue;
             }
             for index in n.range.clone() {
@@ -1419,6 +1485,9 @@ impl PreparedSurface {
             nodes: Vec::with_capacity(node_capacity),
             floor: self.floor,
             convex_solid: std::sync::OnceLock::new(),
+            bearings: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            plain: Default::default(),
         };
         surface.build(0..surface.triangles.len(), &mut 0, u64::MAX, cancel, true)?;
         Ok(Some(surface))
@@ -1430,11 +1499,51 @@ impl PreparedSurface {
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<Contact, String> {
-        let mut result = Contact {
+        self.contact_near(xy, radius, None, work, cancel)
+    }
+    /// `contact`, told of a facet the ball may rest on (the one it rested on
+    /// a little way off): the same contact, found by looking at less.
+    ///
+    /// Whatever facet is named, the ball rests at least as high at `xy` as it
+    /// does on that facet alone (`known`): the height is the most over all
+    /// facets, and that one's is worked out by the very function that takes
+    /// part in the maximum. A node or facet whose highest possible contact is
+    /// below `known` can therefore neither be the support nor tie with it, and
+    /// the others are visited in the order they always were (the order does
+    /// not depend on what was found so far), so the first of equal supports is
+    /// the same one. The name is a hint about where to look and never a bound
+    /// carried over from another place. `known` is lowered by `KNOWN_SLACK`,
+    /// far more than the rounding of any contact, before anything is left out
+    /// for it.
+    pub(crate) fn contact_near(
+        &self,
+        xy: [f64; 2],
+        radius: f64,
+        near: Option<usize>,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<Contact, String> {
+        #[cfg(feature = "profile-planning")]
+        let _profile = crate::planning_profile::span("surface.contact");
+        #[cfg(test)]
+        if self.plain.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(query_tests::plain_contact(self, xy, radius));
+        }
+        let base = Contact {
             center_z: self.floor + radius,
             support: Support::Base,
+            facet: NO_FACET,
         };
-        let mut stack = vec![0];
+        let slack = |z: f64| KNOWN_SLACK * (1. + radius + z.abs() + xy[0].abs() + xy[1].abs());
+        let mut known = f64::NEG_INFINITY;
+        if let Some(facet) = near {
+            work.contact_tests += 1;
+            let mut there = base;
+            self.triangles[facet].raise_contact(facet, xy, radius, &mut there);
+            known = there.center_z - slack(there.center_z);
+        }
+        let mut result = base;
+        let mut stack = Pending::from_root();
         while let Some(i) = stack.pop() {
             work.nodes += 1;
             work.check(cancel)?;
@@ -1445,12 +1554,13 @@ impl PreparedSurface {
             let upper = n.max[2] + (radius * radius - d2).max(0.).sqrt();
             let rounding =
                 512. * f64::EPSILON * (1. + radius + n.max[2].abs() + xy[0].abs() + xy[1].abs());
-            if d2 > radius * radius || upper + rounding < result.center_z {
+            let least = result.center_z.max(known);
+            if d2 > radius * radius || upper + rounding < least {
                 continue;
             }
             if n.contact_plane
                 .as_ref()
-                .is_some_and(|plane| plane.separates([[xy[0], xy[1], result.center_z]; 3], radius))
+                .is_some_and(|plane| plane.separates_ball([xy[0], xy[1], least], radius))
             {
                 continue;
             }
@@ -1472,15 +1582,26 @@ impl PreparedSurface {
                     }
                 };
                 if bound(left) > bound(right) {
-                    stack.extend([right, left]);
+                    stack.push([right, left]);
                 } else {
-                    stack.extend([left, right]);
+                    stack.push([left, right]);
                 }
                 continue;
             }
             for ti in n.range.clone() {
+                // The facet's own box, as the node's: most facets of a leaf
+                // are beside the ball or below where it already rests.
+                let t = &self.triangles[ti];
+                let d2 = (0..2)
+                    .map(|k| (t.min[k] - xy[k]).max(0.).max(xy[k] - t.max[k]).powi(2))
+                    .sum::<f64>();
+                let upper = t.max[2] + (radius * radius - d2).max(0.).sqrt();
+                let least = known.max(result.center_z - slack(result.center_z));
+                if d2 > radius * radius * (1. + KNOWN_SLACK) || upper + slack(upper) < least {
+                    continue;
+                }
                 work.contact_tests += 1;
-                self.triangles[ti].raise_contact(ti, xy, radius, &mut result);
+                t.raise_contact(ti, xy, radius, &mut result);
             }
         }
         Ok(result)
@@ -1518,7 +1639,7 @@ impl PreparedSurface {
         };
         let mut intervals = vec![];
         let mut height = f64::INFINITY;
-        let mut stack = vec![0];
+        let mut stack = Pending::from_root();
         while let Some(index) = stack.pop() {
             work.nodes += 1;
             work.check(cancel)?;
@@ -1529,7 +1650,7 @@ impl PreparedSurface {
                 continue;
             }
             if let Some(children) = node.children {
-                stack.extend(children);
+                stack.push(children);
                 continue;
             }
             for index in node.range.clone() {
@@ -1683,6 +1804,22 @@ impl PreparedSurface {
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
+        self.segment_clear_over(a, b, radius, None, work, cancel)
+    }
+    /// `segment_clear`, told what a ball rests on under the segment
+    /// (`Bearing`): the same answer, found by looking at less. See
+    /// `bearing` for what is done with it and why the answer stands.
+    pub(crate) fn segment_clear_over(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        radius: f64,
+        bearing: Option<Bearing>,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        #[cfg(feature = "profile-planning")]
+        let _profile = crate::planning_profile::span("surface.segment_clear");
         if !radius.is_finite()
             || radius <= 0.
             || a.iter().chain(&b).any(|v| !v.is_finite() || v.abs() > 1e6)
@@ -1692,65 +1829,92 @@ impl PreparedSurface {
         if a[2].min(b[2]) < self.floor + radius {
             return Ok(false);
         }
+        #[cfg(test)]
+        if self.plain.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(query_tests::plain_clear(self, a, b, radius));
+        }
         // Each candidate prism below checks the initial point for containment.
         // Its complete boundary checks then cover the connected segment. This
         // avoids a separate global nearest-distance traversal for every query.
-        let low: Vec3 = std::array::from_fn(|i| a[i].min(b[i]));
-        let high: Vec3 = std::array::from_fn(|i| a[i].max(b[i]));
-        let mut stack = vec![0];
+        let query = SegmentQuery::new(a, b, radius, self.bearings.get(), bearing);
+        // The facet under the segment is the likeliest to stand in its way.
+        // Any facet that does decides the answer, so the order is free; one
+        // whose distances are not to be trusted is left to its turn.
+        let first = bearing
+            .map(|b| b.facet)
+            .filter(|&f| self.bearings.get().is_some_and(|known| !known.measured(f)));
+        if let Some(facet) = first
+            && self.prism_blocks(facet, &query, work)
+        {
+            return Ok(false);
+        }
+        let mut stack = Pending::from_root();
         while let Some(i) = stack.pop() {
             work.nodes += 1;
             work.check(cancel)?;
             let n = &self.nodes[i];
-            if segment_box_separates(low, high, n.min, n.max, self.floor, radius) {
+            if segment_box_separates(query.low, query.high, n.min, n.max, self.floor, radius)
+                || query.leaves_node_behind(i, n)
+            {
                 continue;
             }
             if n.contact_plane
                 .as_ref()
-                .is_some_and(|plane| plane.separates([a, b, mul(add(a, b), 0.5)], radius))
+                .is_some_and(|plane| plane.separates(query.points, radius))
             {
                 continue;
             }
             if let Some(children) = n.children {
-                stack.extend(children);
+                stack.push(children);
                 continue;
             }
             for ti in n.range.clone() {
-                let source = &self.triangles[ti];
-                work.distance_tests += 1;
-                if segment_box_separates(low, high, source.min, source.max, self.floor, radius) {
-                    continue;
-                }
-                work.distance_tests += 1;
-                let midpoint = mul(add(a, b), 0.5);
-                if source.separates_triangle([a, b, midpoint], radius, self.floor) {
-                    continue;
-                }
-                if a[2] >= self.floor && source.height_at(a).is_some_and(|z| a[2] <= z) {
+                if Some(ti) != first && self.prism_blocks(ti, &query, work) {
                     return Ok(false);
-                }
-                let t = source.p;
-                work.distance_tests += 1;
-                if segment_triangle_sq(a, b, t) < radius * radius {
-                    return Ok(false);
-                }
-                for k in 0..3 {
-                    let c = t[k];
-                    let d = t[(k + 1) % 3];
-                    let cf = [c[0], c[1], self.floor];
-                    let df = [d[0], d[1], self.floor];
-                    for side in [[c, d, df], [c, df, cf]] {
-                        work.distance_tests += 1;
-                        let n = cross(sub(side[1], side[0]), sub(side[2], side[0]));
-                        if dot(n, n) > 1e-30 && segment_triangle_sq(a, b, side) < radius * radius {
-                            return Ok(false);
-                        }
-                    }
                 }
             }
         }
         work.check(cancel)?;
         Ok(true)
+    }
+    /// Whether one facet's prism comes within the query's radius of its
+    /// segment.
+    fn prism_blocks(&self, ti: usize, query: &SegmentQuery, work: &mut SurfaceWork) -> bool {
+        let source = &self.triangles[ti];
+        let (radius, [a, b, _]) = (query.radius, query.points);
+        work.distance_tests += 1;
+        if segment_box_separates(
+            query.low, query.high, source.min, source.max, self.floor, radius,
+        ) || query.leaves_facet_behind(ti, source)
+        {
+            return false;
+        }
+        work.distance_tests += 1;
+        if source.separates_triangle(query.points, radius, self.floor) {
+            return false;
+        }
+        if a[2] >= self.floor && source.height_at(a).is_some_and(|z| a[2] <= z) {
+            return true;
+        }
+        let t = source.p;
+        work.distance_tests += 1;
+        if segment_triangle_sq(a, b, t) < radius * radius {
+            return true;
+        }
+        for k in 0..3 {
+            let c = t[k];
+            let d = t[(k + 1) % 3];
+            let cf = [c[0], c[1], self.floor];
+            let df = [d[0], d[1], self.floor];
+            for side in [[c, d, df], [c, df, cf]] {
+                work.distance_tests += 1;
+                let n = cross(sub(side[1], side[0]), sub(side[2], side[0]));
+                if dot(n, n) > 1e-30 && segment_triangle_sq(a, b, side) < radius * radius {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 /// Both complete objects are contained in these boxes. Their separation is a
@@ -1957,6 +2121,9 @@ pub fn segment_triangle_sq(a: Vec3, b: Vec3, t: [Vec3; 3]) -> f64 {
 
 #[cfg(test)]
 mod clearance_tests;
+
+#[cfg(test)]
+mod query_tests;
 
 #[cfg(test)]
 mod wire_tests;

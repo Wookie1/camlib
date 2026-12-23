@@ -14,6 +14,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 mod indexable;
+mod piece;
 
 /// Plan-view distance from a point to the closed rectangle `lo`..`hi` (zero inside).
 fn point_rect_distance(p: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
@@ -1712,10 +1713,18 @@ impl Stock {
     pub fn cell_center(&self, index: usize) -> Option<[f64; 2]> {
         (index < self.cells.len()).then(|| {
             [
-                self.spec.min_mm[0] + (index % self.nx) as f64 * self.step[0] + self.step[0] / 2.,
-                self.spec.min_mm[1] + (index / self.nx) as f64 * self.step[1] + self.step[1] / 2.,
+                self.column_center(index % self.nx),
+                self.row_center(index / self.nx),
             ]
         })
+    }
+    /// The X of the centre of the cells of column `i`.
+    fn column_center(&self, i: usize) -> f64 {
+        self.spec.min_mm[0] + i as f64 * self.step[0] + self.step[0] / 2.
+    }
+    /// The Y of the centre of the cells of row `j`.
+    fn row_center(&self, j: usize) -> f64 {
+        self.spec.min_mm[1] + j as f64 * self.step[1] + self.step[1] / 2.
     }
     pub fn snapshot(&self) -> StockSnapshot {
         StockSnapshot {
@@ -2291,6 +2300,7 @@ impl Stock {
                 }];
             }
             stats.materialized_segments = segments.len();
+            let columns = self.column_centers(&rect);
             for s in &segments {
                 cancelled(cancel)?;
                 stats.max_path_error_mm = stats.max_path_error_mm.max(s.error);
@@ -2301,6 +2311,18 @@ impl Stock {
                 ) else {
                     continue;
                 };
+                if !buried {
+                    let mut reach = piece::Reach {
+                        rect: &rect,
+                        cells: &mut scratch,
+                        columns: &columns,
+                    };
+                    let cutter = tool.cutter();
+                    self.sweep_piece(cutter, s, &r, &mut reach, &mut stats, options, cancel)?;
+                    continue;
+                }
+                // Material stands above the cutting part somewhere: each cell
+                // is classified against the neck and the shoulder.
                 let dx = s.b[0] - s.a[0];
                 let dy = s.b[1] - s.a[1];
                 let length2 = dx * dx + dy * dy;
@@ -2328,15 +2350,15 @@ impl Stock {
                             continue;
                         }
                         let tip = s.a[2].min(s.b[2]) - s.error;
-                        let under = match (&undercut, buried) {
-                            (Some(u), true) => u.classify(
+                        let under = match &undercut {
+                            Some(u) => u.classify(
                                 self.cells[j * self.nx + i],
                                 tip,
                                 d,
                                 cell_radius,
                                 s.error,
                             )?,
-                            _ => false,
+                            None => false,
                         };
                         if near > radius {
                             continue;

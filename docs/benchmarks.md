@@ -77,3 +77,37 @@ line is one workload: its seconds, the milliseconds a move, the rays looked at
 and changed, and the bounds on the volume removed. Compare two commits on the
 same machine, one after the other; the rays and the bounds are the result and
 change only when the sweep itself does.
+
+## Planning of parallel finishing
+
+`engine_seconds` of the `parallel` workloads is the time between two frames of a run: planning, the
+stock sweep, writing the frames and reading them in Python. To see planning and the sweep on their
+own, on the same roof and on surfaces of 200,000 and 480,000 facets:
+
+```sh
+cargo run --release --example parallel-finish                 # all but the large one
+cargo run --release --example parallel-finish -- large        # 300 x 200 mm, 800 rows
+taskset -c 0 target/release/examples/parallel-finish waves    # one core
+cargo run --release --features profile-planning --example parallel-finish -- waves
+```
+
+Every line is one workload: the seconds of preparing, planning and sweeping, the time to the first
+move, and digests of the moves, the stock left and the report. The digests of two commits, and of one
+commit on any number of cores, must be equal: a faster plan is the same plan. `work` counts the index
+nodes and facets looked at; it is the same on any number of cores and falls when a query looks at less.
+
+The last command prints the spans of `camlib::planning_profile` after each workload, as calls,
+`self_ns` and `inclusive_ns`:
+
+| Span | What it times |
+|---|---|
+| `finishing.lift` | A pass lifted onto the part, or short passes lifted and cut together; with `fit_arcs`, also planning a pass in the chords it is cut in |
+| `finishing.step` | One move, taken from those made ahead or made in turn |
+| `finishing.window` | Waiting for a window of moves made ahead |
+| `finishing.sift` | A pass's samples judged against rest, slope and machining limits |
+| `surface.contact`, `surface.segment_clear` | The two surface queries; `calls` over the moves is how many each move takes |
+| `stock.preview`, `stock.commit` | The stock's sweep |
+
+The surface spans of the worker threads are added to the caller's, so they add up to processor time
+and may exceed the seconds on the line above. The spans' own cost is in every figure: take times from a
+build without the feature, and proportions and calls from this one.
