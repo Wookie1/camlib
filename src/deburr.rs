@@ -1657,6 +1657,7 @@ impl DeburrPlan {
             kind,
             curve,
             feed_mm_min: feed,
+            axis: Default::default(),
         };
         self.next_id += 1;
         self.position = m.curve.end();
@@ -1718,6 +1719,7 @@ impl DeburrPlan {
                             kind: MoveKind::Plunge,
                             curve: line(start),
                             feed_mm_min: Some(self.op.plunge_mm_min),
+                            axis: Default::default(),
                         };
                         let mut work = usize::MAX;
                         if stock.may_remove_material(

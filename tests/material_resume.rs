@@ -37,6 +37,7 @@ fn manifest() -> StreamManifest {
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
         version: 1,
         run: RunIdentity {
             id: "resume".into(),
@@ -80,6 +81,8 @@ fn manifest() -> StreamManifest {
         operations: vec![],
         verification: Some(Config {
             stock_contact: None,
+            solid: None,
+            swarf: vec![],
             scene: None,
             material: vec![MaterialCheck {
                 after_operation: None,
@@ -206,6 +209,7 @@ fn motions() -> Vec<Motion> {
                 kind: MoveKind::Cut,
                 curve,
                 feed_mm_min: Some(900.),
+                axis: Default::default(),
             }
         })
         .collect()
@@ -229,7 +233,7 @@ fn finish(p: &mut StreamProducer, m: &StreamManifest) -> (serde_json::Value, Swe
     else {
         panic!("expected a material record")
     };
-    (serde_json::to_value(&report).unwrap(), sweep_proof.unwrap())
+    (serde_json::to_value(&report).unwrap(), *sweep_proof.unwrap())
 }
 
 fn push(p: &mut StreamProducer, motions: &[Motion]) {

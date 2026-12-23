@@ -64,7 +64,7 @@ mod tests {
     use super::*;
     fn label(region: &PreparedRegion, point: Point) -> Option<usize> {
         region
-            .interior_component(point, &mut 0, 100_000, &|| false)
+            .interior_component(point, &mut 0, 100_000, &crate::stock::NEVER)
             .unwrap()
     }
     #[test]
@@ -121,7 +121,7 @@ mod tests {
         assert_eq!(label(&region, [1., 3.]), None);
         assert!(
             region
-                .interior_component([1., 1.], &mut 0, 0, &|| false)
+                .interior_component([1., 1.], &mut 0, 0, &crate::stock::NEVER)
                 .unwrap_err()
                 .contains("work")
         );

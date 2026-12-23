@@ -2,7 +2,9 @@
 //! Validate/prepare once, then query analytic radii without allocation.
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod profile;
 pub mod rotational;
+pub use profile::ProfilePiece;
 
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -55,6 +57,27 @@ pub enum CutterShape {
     Dovetail {
         flank_angle_rad: f64,
     },
+    /// A barrel (circle-segment) cutter: a tip of corner radius
+    /// `corner_radius_mm`, then a flank that is an arc of the large radius
+    /// `flank_radius_mm`, widest (`diameter_mm`) at `widest_height_mm` above
+    /// the tip. The corner round is tangent to the tip plane and to the
+    /// flank. Where the four numbers put the corner round on the axis the tip
+    /// is a ball of that radius: the tangential form of the makers'
+    /// catalogues. A cutting length beyond the widest height narrows again:
+    /// the general barrel form, which cuts under material above it.
+    Barrel {
+        flank_radius_mm: f64,
+        corner_radius_mm: f64,
+        widest_height_mm: f64,
+    },
+    /// A tapered ball cutter: a ball tip of `ball_radius_mm`, tangent to a
+    /// flank that widens toward the spindle by `taper_angle_rad` per side, up
+    /// to `diameter_mm` (its widest cut); a cutting length beyond that is a
+    /// cylinder.
+    TaperedBall {
+        ball_radius_mm: f64,
+        taper_angle_rad: f64,
+    },
     /// Mounted insert geometry and operating limits. Filled-disk cutter
     /// queries do not describe this shape; use the prepared indexable profile.
     Indexable {
@@ -69,11 +92,27 @@ impl CutterShape {
             None
         }
     }
-    /// Whether the cutting part narrows toward the spindle: it then cuts
-    /// under material above its widest section, which only tri-dexel stock
-    /// represents.
+    /// Whether a cutting part of this shape may narrow toward the spindle. A
+    /// barrel does only where its cutting length passes its widest height:
+    /// [`Cutter::undercuts`] knows.
     pub fn undercuts(&self) -> bool {
-        matches!(self, Self::Lollipop | Self::Dovetail { .. })
+        matches!(
+            self,
+            Self::Lollipop | Self::Dovetail { .. } | Self::Barrel { .. }
+        )
+    }
+    /// What to add to a refusal of a planner that keeps the tool axis
+    /// upright and plans with a ball, flat or bull-nose end.
+    pub(crate) fn why_not_upright(&self) -> &'static str {
+        match self {
+            Self::Barrel { .. } => {
+                "; a barrel cutter cuts with its flank, so it needs a tilted tool axis: use it in a multi-axis operation, or choose a ball end mill here"
+            }
+            Self::TaperedBall { .. } => {
+                "; a tapered ball cutter is wider above its ball than this operation allows for: use it in a multi-axis or rotary operation, or choose a ball end mill here"
+            }
+            _ => "",
+        }
     }
 }
 
@@ -116,9 +155,21 @@ pub struct PreparedCutter {
     slope: f64,
     shoulder: f64,
     indexable: Option<rotational::PreparedIndexableGeometry>,
+    solid: Option<profile::Solid>,
 }
 
 impl Cutter {
+    /// Whether the cutting part narrows toward the spindle: it then cuts
+    /// under material above its widest section, which only tri-dexel stock
+    /// represents.
+    pub fn undercuts(&self) -> bool {
+        match self.shape {
+            CutterShape::Barrel {
+                widest_height_mm, ..
+            } => self.cutting_length_mm > widest_height_mm,
+            _ => self.shape.undercuts(),
+        }
+    }
     pub fn prepare(&self) -> Result<PreparedCutter, String> {
         if !valid_id(&self.id) {
             return Err(
@@ -263,10 +314,78 @@ impl Cutter {
                 let slope = angle_slope(included_angle_rad)?;
                 ((radius - tip_diameter_mm / 2.) / slope, slope)
             }
+            CutterShape::Barrel {
+                flank_radius_mm: flank,
+                corner_radius_mm: corner,
+                widest_height_mm: widest,
+            } => {
+                if ![flank, corner, widest].into_iter().all(positive) {
+                    return Err("a barrel cutter's flank radius, corner radius and widest height must be positive and finite".into());
+                }
+                if corner >= flank {
+                    return Err(format!(
+                        "a barrel cutter's corner radius {corner} must be smaller than its flank radius {flank}"
+                    ));
+                }
+                let length = self.cutting_length_mm;
+                if widest > length {
+                    return Err(format!(
+                        "a barrel cutter's widest height {widest} is above its cutting length {length}: give the height above the tip at which the cutting part has its full diameter"
+                    ));
+                }
+                if profile::barrel_corner(radius, flank, corner, widest).is_none() {
+                    return Err(format!(
+                        "a barrel cutter of diameter {} with its widest height at {widest} has no corner round of {corner} tangent to its tip and to a flank of {flank}: the corner radius must be at most the widest height, and the flank must still be off the axis where it meets the corner (a larger flank radius, a smaller corner radius or a lower widest height)",
+                        self.diameter_mm
+                    ));
+                }
+                let above = length - widest;
+                if above >= flank
+                    || radius - flank + ((flank - above) * (flank + above)).sqrt() <= 0.
+                {
+                    return Err(format!(
+                        "a barrel cutter with a flank of {flank} ends on its axis before its cutting length {length}: shorten the cutting length"
+                    ));
+                }
+                (widest, 0.)
+            }
+            CutterShape::TaperedBall {
+                ball_radius_mm: ball,
+                taper_angle_rad: taper,
+            } => {
+                if !positive(ball)
+                    || !taper.is_finite()
+                    || !(0.001..std::f64::consts::FRAC_PI_2 - 0.001).contains(&taper)
+                {
+                    return Err("a tapered ball cutter needs a positive ball radius and a taper per side between 0.001 rad and just under 90 degrees (a ball end mill has no taper)".into());
+                }
+                let slope = metallic::tan(taper);
+                // Where the flank leaves the ball: its normal is the taper's.
+                let cos = 1. / (1. + slope * slope).sqrt();
+                let (out, up) = (ball * cos, ball * (1. - slope * cos));
+                if radius < out {
+                    return Err(format!(
+                        "a tapered ball cutter's diameter {} is its widest cut: at least {:.4}, where the taper leaves the ball",
+                        self.diameter_mm,
+                        2. * out
+                    ));
+                }
+                let full = up + (radius - out) / slope;
+                let length = self.cutting_length_mm;
+                if full > length + 1e-9 {
+                    return Err(format!(
+                        "a tapered ball cutter's diameter {} is its widest cut, but the taper only reaches {:.4} at the cutting length {length}: give that diameter, or the longer cutting length",
+                        self.diameter_mm,
+                        2. * (out + (length - up) * slope)
+                    ));
+                }
+                (full.min(length), slope)
+            }
         };
         if tip_height > self.cutting_length_mm {
             return Err("cutting length does not contain the complete tool tip geometry".into());
         }
+        let solid = profile::cutting_solid(self, radius, tip_height, slope);
         Ok(PreparedCutter {
             definition: self.clone(),
             radius,
@@ -274,6 +393,7 @@ impl Cutter {
             slope,
             shoulder,
             indexable,
+            solid,
         })
     }
 }
@@ -310,6 +430,9 @@ impl PreparedCutter {
             CutterShape::Chamfer {
                 tip_diameter_mm, ..
             } => (radius_mm - tip_diameter_mm / 2.).max(0.) / self.slope,
+            CutterShape::Barrel { .. } | CutterShape::TaperedBall { .. } => {
+                return self.solid_height(radius_mm);
+            }
         })
     }
     /// Heights of the cutting part whose radius reaches `radius_mm`: one
@@ -325,6 +448,15 @@ impl PreparedCutter {
                     .sqrt())
             .min(top),
             CutterShape::Dovetail { .. } => ((self.radius - radius_mm) * self.slope).min(top),
+            CutterShape::Barrel {
+                flank_radius_mm: flank,
+                widest_height_mm: widest,
+                ..
+            } => {
+                // The flank arc's upper side, about its centre inside.
+                let out = (radius_mm - (self.radius - flank)).max(0.);
+                (widest + ((flank - out) * (flank + out)).max(0.).sqrt()).min(top)
+            }
             _ => top,
         };
         Some([low, high])
@@ -347,6 +479,10 @@ impl PreparedCutter {
                 (z_mm * (2. * self.radius - z_mm)).max(0.).sqrt()
             } else if let CutterShape::Dovetail { .. } = self.definition.shape {
                 self.radius - z_mm / self.slope
+            } else if let CutterShape::Barrel { .. } | CutterShape::TaperedBall { .. } =
+                self.definition.shape
+            {
+                self.solid_radius(z_mm)?
             } else if z_mm >= self.tip_height {
                 self.radius
             } else {
@@ -355,7 +491,9 @@ impl PreparedCutter {
                     CutterShape::Flat
                     | CutterShape::Beam
                     | CutterShape::Lollipop
-                    | CutterShape::Dovetail { .. } => self.radius,
+                    | CutterShape::Dovetail { .. }
+                    | CutterShape::Barrel { .. }
+                    | CutterShape::TaperedBall { .. } => self.radius,
                     CutterShape::Ball | CutterShape::Probe => {
                         (z_mm * (2. * self.radius - z_mm)).max(0.).sqrt()
                     }
@@ -409,10 +547,19 @@ pub struct ToolAssembly {
     pub holders: Vec<HolderSection>,
 }
 
+/// A part of the assembly that does not cut, as a solid.
+pub(crate) struct AssemblyPart {
+    pub name: &'static str,
+    pub solid: profile::Solid,
+}
+
 pub struct PreparedAssembly {
     definition: ToolAssembly,
     cutter: PreparedCutter,
     indexable_noncutting: Option<rotational::PreparedProfile>,
+    parts: Vec<AssemblyPart>,
+    /// One cylinder around all of `parts`.
+    around: profile::Solid,
 }
 
 impl ToolAssembly {
@@ -488,17 +635,86 @@ impl ToolAssembly {
         } else {
             None
         };
+        let parts = self.solids(&cutter, indexable_noncutting.as_ref())?;
+        let bounds = parts.iter().fold(
+            [f64::INFINITY, f64::NEG_INFINITY, 0.],
+            |b: [f64; 3], part| {
+                let [low, high] = part.solid.heights();
+                [b[0].min(low), b[1].max(high), b[2].max(part.solid.rim())]
+            },
+        );
         Ok(PreparedAssembly {
             definition: self.clone(),
             cutter,
             indexable_noncutting,
+            parts,
+            around: profile::Solid::frustum([bounds[0], bounds[1]], [bounds[2]; 2]),
         })
+    }
+    /// The parts that do not cut, tip upward.
+    fn solids(
+        &self,
+        cutter: &PreparedCutter,
+        indexable_noncutting: Option<&rotational::PreparedProfile>,
+    ) -> Result<Vec<AssemblyPart>, String> {
+        let part = |name, z: [f64; 2], r: [f64; 2]| AssemblyPart {
+            name,
+            solid: profile::Solid::frustum(z, r),
+        };
+        let mut parts = vec![];
+        if let Some(body) = indexable_noncutting {
+            for region in &body.definition().regions {
+                let rotational::ProfileRegion::AnnularFrustum {
+                    z_mm,
+                    outer_radius_mm,
+                    ..
+                } = *region
+                else {
+                    return Err("unsupported indexable body envelope".into());
+                };
+                let name = if z_mm[0] >= self.stickout_mm {
+                    "holder"
+                } else {
+                    "cutter body"
+                };
+                parts.push(part(name, z_mm, outer_radius_mm));
+            }
+            return Ok(parts);
+        }
+        let c = &self.cutter;
+        if let Some(neck) = &c.neck {
+            parts.push(part(
+                "neck",
+                [c.cutting_length_mm, cutter.shoulder],
+                [neck.diameter_mm / 2.; 2],
+            ));
+        }
+        if self.stickout_mm > cutter.shoulder {
+            parts.push(part(
+                "shank",
+                [cutter.shoulder, self.stickout_mm],
+                [c.shank_diameter_mm / 2.; 2],
+            ));
+        }
+        for h in &self.holders {
+            parts.push(part(
+                "holder",
+                [h.z_min_mm, h.z_max_mm],
+                [h.radius_min_mm, h.radius_max_mm],
+            ));
+        }
+        Ok(parts)
     }
 }
 
 impl PreparedAssembly {
     pub(crate) fn indexable_noncutting(&self) -> Option<&rotational::PreparedProfile> {
         self.indexable_noncutting.as_ref()
+    }
+    /// The parts that do not cut as solids, tip upward, and one cylinder
+    /// around them all.
+    pub(crate) fn noncutting_solids(&self) -> (&[AssemblyPart], &profile::Solid) {
+        (&self.parts, &self.around)
     }
     pub fn cutter(&self) -> &PreparedCutter {
         &self.cutter

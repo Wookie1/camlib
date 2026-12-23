@@ -4,6 +4,10 @@ use camlib::{
     surface::SurfaceMesh,
 };
 use std::sync::atomic::AtomicBool;
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn flat(x0: f64, x1: f64, z: f64, shift: [f64; 3]) -> Vec<[[f64; 3]; 3]> {
     let p = |x, y| [x + shift[0], y + shift[1], z + shift[2]];
     vec![
@@ -248,7 +252,7 @@ fn dense_faceted_access_completes_with_default_budget_and_analytic_residual_boun
     let r = d
         .prepare(Options::default())
         .unwrap()
-        .check_stock(&s, &|| false)
+        .check_stock(&s, &NEVER)
         .unwrap();
     let f = r.finishing.unwrap();
     assert!(
@@ -284,7 +288,7 @@ fn stock_ceiling_eliminates_irrelevant_contact_without_inventing_inner_access() 
     let r = d
         .prepare(Options::default())
         .unwrap()
-        .check_stock(&stock([0.; 3], 6.), &|| false)
+        .check_stock(&stock([0.; 3], 6.), &NEVER)
         .unwrap();
     let f = r.finishing.unwrap();
     assert!(r.complete && f.complete);
@@ -317,7 +321,7 @@ fn stock_below_scope_needs_no_access_search_but_keeps_raw_gouge_and_depth_residu
         let r = d
             .prepare(Options::default())
             .unwrap()
-            .check_stock(&s, &|| false)
+            .check_stock(&s, &NEVER)
             .unwrap();
         let f = r.finishing.unwrap();
         assert!(r.complete && f.complete);
@@ -359,7 +363,7 @@ fn zero_allowance_is_exact_even_with_source_uncertainty_or_unexamined_cells() {
             let r = d
                 .prepare(Options::default())
                 .unwrap()
-                .check_stock(&stock([0.; 3], 6.), &|| false)
+                .check_stock(&stock([0.; 3], 6.), &NEVER)
                 .unwrap();
             let f = r.finishing.unwrap();
             assert_eq!(f.within_allowance.volume_mm3, [0.; 2]);
@@ -416,7 +420,7 @@ fn normal_allowance_is_applied_before_clipping_to_the_stock_analysis_box() {
                 let r = d
                     .prepare(Options::default())
                     .unwrap()
-                    .check_stock(&Stock::from_snapshot(snapshot).unwrap(), &|| false)
+                    .check_stock(&Stock::from_snapshot(snapshot).unwrap(), &NEVER)
                     .unwrap();
                 let f = r.finishing.unwrap();
                 assert!(r.complete && f.complete);
@@ -467,7 +471,7 @@ fn finding_uncertainty_counts_include_truncated_cells_and_preserve_inner_premise
             ..Default::default()
         })
         .unwrap()
-        .check_stock(&s, &|| false)
+        .check_stock(&s, &NEVER)
         .unwrap();
     let f = r.finishing.unwrap();
     let u = f.uncertainty.unwrap();
@@ -489,7 +493,7 @@ fn finding_uncertainty_counts_include_truncated_cells_and_preserve_inner_premise
     let f = d
         .prepare(Options::default())
         .unwrap()
-        .check_stock(&s, &|| false)
+        .check_stock(&s, &NEVER)
         .unwrap()
         .finishing
         .unwrap();

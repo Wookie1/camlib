@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 import collections
 import hashlib
+import itertools
 import json
 import math
 import struct
@@ -82,6 +83,16 @@ def _motion_digest(m):
     ]
     if c['kind'] != 'line':
         parts.append(struct.pack('<3dBd', *c['center'], _PLANES.index(c['plane']), c['sweep_rad']))
+    axis = m.get('axis')
+    if axis is not None:
+        # Only a tool axis that leaves the program's +Z is written, so a
+        # three-axis motion keeps its digest.
+        values = (
+            (*axis['start'], *axis['about'], axis['angle_rad'])
+            if axis['law'] == 'turn'
+            else (*axis['from_rad'], *axis['to_rad'])
+        )
+        parts.append(axis['law'].encode() + struct.pack(f'<{len(values)}d', *values))
     return hashlib.sha256(b''.join(parts)).digest()
 
 
@@ -112,6 +123,10 @@ def check_tool_change_pose(machine, config):
                 raise ValueError(
                     f"{op['id']}: the tool's D register needs a declared max_register_wear_mm no larger than clearance_wear_mm ({bound})"
                 )
+    if getattr(machine, 'kinematics', None) is not None:
+        # The setup's coordinates turn with the machine: the pose is compared
+        # where both are known, in the program as read back.
+        return
     mode = machine.tool_change_position_mode
     change = config.get('tool_change')
     gauges = {t['id']: t['gauge_length_mm'] for t in config['tools']}
@@ -358,7 +373,9 @@ class OperationEvents:
     direction, coolant and work offset also omits the previous operation's
     spindle/coolant stop and its own restart (as commercial CAM does between
     sections). Any difference keeps every stop and start. Segmented runs never
-    merge across a segment boundary.
+    merge across a segment boundary. ``active_tool`` is the assignment (tool,
+    number, length register) already in the spindle where the run starts: the
+    setup before it in the same program left it there.
     """
 
     def __init__(
@@ -366,6 +383,7 @@ class OperationEvents:
         simulation,
         *,
         reuse_active_tool=False,
+        active_tool=None,
         on_operation=None,
         on_verification=None,
         on_progress=None,
@@ -383,7 +401,7 @@ class OperationEvents:
         self._controls = collections.deque()
         self._on_verification = on_verification
         self._reuse_active_tool = reuse_active_tool
-        self._active_tool = None
+        self._active_tool = active_tool
         self._on_operation = on_operation
         self.segmented = False
         self.boundary = None
@@ -397,6 +415,11 @@ class OperationEvents:
 
     def __iter__(self):
         return self
+
+    @property
+    def active_tool(self):
+        """The assignment (tool, number, length register) the events so far leave in the spindle."""
+        return self._active_tool
 
     def ready(self):
         """Whether the next event comes from memory, without waiting for the
@@ -549,7 +572,11 @@ class PostedRun(RecordedRun):
         if 'rapid_mm_min' in options and options['rapid_mm_min'] != machine.rapid_mm_min:
             raise ValueError("the posted replay's rapid rate is the machine's (Machine.rapid_mm_min)")
         options['rapid_mm_min'] = machine.rapid_mm_min
-        if machine.tool_change_position_mode == 'z_home':
+        planned_tool_change = options.pop('planned_tool_change', None)
+        if getattr(machine, 'kinematics', None) is not None:
+            # In the setup's own coordinates, which turn with the machine.
+            options['tool_change'] = planned_tool_change
+        elif machine.tool_change_position_mode == 'z_home':
             # The decoded program's tool changes go to Z home: the replay
             # stock run accepts exactly that pose.
             from .simulation import ToolChangePosition
@@ -658,18 +685,38 @@ class PostedRun(RecordedRun):
                 if not self._material_stages <= known:
                     raise ValueError('unknown source operation material stage')
                 owner.segmented = True
+            self._ahead = []
+            start = tuple(begin['decoded_initial_position_mm'])
+            if getattr(machine, 'kinematics', None) is not None:
+                start = self._first_pose(start, options)
             super().__init__(
                 stock,
                 self._source_header.tools,
                 self._posted_motions(),
                 revision=program.revision,
-                initial_position_mm=tuple(begin['decoded_initial_position_mm']),
+                initial_position_mm=start,
                 run_id=run_id,
                 **options,
             )
         except BaseException:
             self._close_events()
             raise
+
+    def _first_pose(self, start, options):
+        """Where the replay starts on a machine with rotary axes: its opening blocks may take the spindle to an index
+        position before there is a tool, whose tip is known only with the first tool and move. Posts as far as that move
+        and keeps the chunks for the journal."""
+        self._leading = self._engine.consume_events(self._events, cancel=self._post_cancel)
+        for chunk in self._leading:
+            self._ahead.append(chunk)
+            motion = next(iter(chunk.motions), None)
+            if motion is None:
+                continue
+            axis = self._engine.start_axis(motion)
+            if axis is not None and options.get('indexed') is not None:
+                options['indexed'] = dict(options['indexed'], start_axis=axis)
+            return tuple(motion.curve.start)
+        return start
 
     def _describe_error(self, text):
         """A replay's refusal of a bounded tool change (#424) with what only
@@ -728,21 +775,30 @@ class PostedRun(RecordedRun):
             ):
                 self._append_post(self._begin, chunks, index, moves)
                 self._begin = None
+                source = None
+                if self._ahead:
+                    source = itertools.chain(self._ahead, self._leading)
+                    self._ahead = []
                 while True:
-                    for chunk in self._engine.consume_events(self._events, cancel=self._post_cancel):
+                    if source is None:
+                        source = self._engine.consume_events(self._events, cancel=self._post_cancel)
+                    for chunk in source:
                         data = self._append_post(chunk, chunks, index, moves)
                         # Motions from the authoritative raw proof: `data` is
                         # this module's own parse of chunk.raw, never a cache
                         # supplied by the caller.
                         yield from (check['motion'] for check in data['checked'] if check['motion'] is not None)
                         del data
+                    source = None
                     boundary = getattr(self._event_owner, 'boundary', None)
                     if boundary is None:
                         break
                     if boundary in self._material_stages:
                         yield MaterialStage(boundary)
                     self._event_owner.boundary = None
-                self._append_post(self._engine.finish(cancel=self._post_cancel), chunks, index, moves)
+                # Leaving a control's rotary mode may take the spindle clear.
+                data = self._append_post(self._engine.finish(cancel=self._post_cancel), chunks, index, moves)
+                yield from (check['motion'] for check in data['checked'] if check['motion'] is not None)
                 with self._condition:
                     self._post_finished = True
                     self._condition.notify_all()
@@ -1130,17 +1186,9 @@ class PostedRun(RecordedRun):
         manifest = self.posting_manifest()
         model = manifest["definition"]["machine"].get("crash_model")
         if model is None:
-            return dict(
-                status="unchecked_machine",
-                complete=False,
-                findings=[
-                    dict(
-                        kind="unchecked_machine",
-                        bodies=["machine", "program"],
-                        detail="no declared machine crash model; supply Machine.crash_model or explicitly accept unchecked_machine",
-                    )
-                ],
-            )
+            from .export import unchecked_machine
+
+            return unchecked_machine()
         # Configuration errors are actionable errors, never clear results.
         session = native.MachineCrashSession(
             _encode(model).decode(),
@@ -1163,7 +1211,7 @@ class PostedRun(RecordedRun):
         Uses the exact export checks, including actual decoded stock/machine
         replay. Acceptance stays explicit and is retained in the report.
         """
-        from .export import accepted, gate, material_status, unchecked
+        from .export import accepted, gate, machine_results, material_status, unchecked
 
         kinds = accepted(accept)
         self.wait(timeout)
@@ -1201,17 +1249,7 @@ class PostedRun(RecordedRun):
             if status != "clear":
                 findings.append(dict(completed=player.cursor.completed, status=status, findings=[material]))
         machine = self.check_machine(timeout=timeout)
-        if machine["status"] != "clear":
-            # Preserve each severity: accepting uncertainty must not accept a
-            # definite collision elsewhere in the same machine report.
-            groups = {}
-            for finding in machine["findings"]:
-                status = finding.get("status", machine["status"])
-                groups.setdefault(status, []).append(finding)
-            for status, detail in groups.items():
-                # A group is at its earliest move (a route has none).
-                moves = [f["motion_id"] for f in detail if f.get("motion_id") is not None]
-                findings.append(dict(completed=min(moves, default=None), status=status, findings=detail))
+        findings.extend(machine_results(machine))
         gate(findings, kinds)
         released_statuses = {f["status"] for f in findings}
         # Missing-model acceptance has its own explicit machine report and

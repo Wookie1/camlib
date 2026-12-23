@@ -3,6 +3,10 @@ use std::{
     f64::consts::{PI, TAU},
     sync::atomic::AtomicBool,
 };
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 #[test]
 fn clear_prescreen_poses_never_certify_an_unsafe_interval_between_them() {
     let scene = EngagementScene::new(
@@ -30,6 +34,7 @@ fn clear_prescreen_poses_never_certify_an_unsafe_interval_between_them() {
             plane: Plane::Xy,
             sweep_rad: 2. * TAU,
         },
+        axis: Default::default(),
     };
     let path = motion.curve.prepare(1e-5).unwrap();
     for f in [0., 0.5, 1.] {
@@ -43,7 +48,7 @@ fn clear_prescreen_poses_never_certify_an_unsafe_interval_between_them() {
     // pi/2+2asin(sqrt(2)-1.1), exceeding the authored90degree limit.
     assert!(PI / 2. + 2. * (2f64.sqrt() - 1.1).asin() > PI / 2.);
     let result = scene
-        .check(&motion, 1., 90., EngagementOptions::default(), &|| false)
+        .check(&motion, 1., 90., EngagementOptions::default(), &NEVER)
         .unwrap();
     assert_eq!(result.status, EngagementStatus::Unresolved);
     assert!(
@@ -70,6 +75,7 @@ fn motion(curve: Curve) -> Motion {
         kind: MoveKind::Cut,
         curve,
         feed_mm_min: Some(600.),
+        axis: Default::default(),
     }
 }
 fn line(a: [f64; 3], b: [f64; 3]) -> Motion {
@@ -111,12 +117,12 @@ fn one_whole_filled_sweep_witness_discharges_all_sides_before_unneeded_history_w
         ..Default::default()
     };
     for result in [
-        scene.check(&candidate, 1., 0., options, &|| false).unwrap(),
+        scene.check(&candidate, 1., 0., options, &NEVER).unwrap(),
         scene
-            .check_material_side(&candidate, 1., true, options, &|| false)
+            .check_material_side(&candidate, 1., true, options, &NEVER)
             .unwrap(),
         scene
-            .check_material_side(&candidate, 1., false, options, &|| false)
+            .check_material_side(&candidate, 1., false, options, &NEVER)
             .unwrap(),
     ] {
         assert_eq!(result.status, EngagementStatus::Bounded);
@@ -129,7 +135,7 @@ fn one_whole_filled_sweep_witness_discharges_all_sides_before_unneeded_history_w
     };
     assert_eq!(
         scene
-            .check(&candidate, 1., 0., exhausted, &|| false)
+            .check(&candidate, 1., 0., exhausted, &NEVER)
             .unwrap()
             .status,
         EngagementStatus::Unresolved
@@ -138,7 +144,7 @@ fn one_whole_filled_sweep_witness_discharges_all_sides_before_unneeded_history_w
         EngagementScene::new(stock(), vec![support(&arc([0., 0., 5.], 2., 0., TAU), 1.)]).unwrap();
     assert_eq!(
         annular
-            .check(&candidate, 1., 0., options, &|| false)
+            .check(&candidate, 1., 0., options, &NEVER)
             .unwrap()
             .status,
         EngagementStatus::Unresolved,
@@ -547,7 +553,7 @@ fn material_side_follows_instantaneous_feed_instead_of_orbit_sign_alone() {
                 1.,
                 !right,
                 EngagementOptions::default(),
-                &|| false,
+                &NEVER,
             )
             .unwrap();
         assert_eq!(wrong_result.status, EngagementStatus::Unresolved);
@@ -577,7 +583,7 @@ fn material_side_follows_instantaneous_feed_instead_of_orbit_sign_alone() {
                     1.,
                     !right,
                     EngagementOptions::default(),
-                    &|| false
+                    &NEVER
                 )
                 .unwrap()
                 .status,
@@ -616,7 +622,7 @@ fn material_side_keeps_real_annular_holes_and_unknown_budget_outcomes() {
     };
     assert_eq!(
         scene
-            .check_material_side(&candidate, 1., false, limited, &|| false)
+            .check_material_side(&candidate, 1., false, limited, &NEVER)
             .unwrap()
             .status,
         EngagementStatus::Unresolved

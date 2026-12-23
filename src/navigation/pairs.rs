@@ -229,7 +229,7 @@ mod tests {
             .collect();
         let radii = vec![1.; points.len()];
         let mut groups = Groups::new(points.len());
-        let mut search = Pairs::new(&points, &radii, &mut groups, &|| false).unwrap();
+        let mut search = Pairs::new(&points, &radii, &mut groups, &crate::stock::NEVER).unwrap();
         let [a, b] = search.nodes[0].children.unwrap();
         search.heap.clear();
         search.boxes(a, b).unwrap();
@@ -261,9 +261,9 @@ mod tests {
                 }
             }
         }
-        let mut search = Pairs::new(&points, &radii, &mut groups, &|| false).unwrap();
+        let mut search = Pairs::new(&points, &radii, &mut groups, &crate::stock::NEVER).unwrap();
         let mut actual = vec![];
-        while let Some(p) = search.next(&mut groups, &|| false).unwrap() {
+        while let Some(p) = search.next(&mut groups, &crate::stock::NEVER).unwrap() {
             actual.push(p);
         }
         for p in actual.windows(2) {
@@ -281,11 +281,11 @@ mod tests {
         for i in 1..points.len() {
             g.join(i / 4096 * 4096, i);
         }
-        let mut search = Pairs::new(&points, &radii, &mut g, &|| false).unwrap();
-        let p = search.next(&mut g, &|| false).unwrap().unwrap();
+        let mut search = Pairs::new(&points, &radii, &mut g, &crate::stock::NEVER).unwrap();
+        let p = search.next(&mut g, &crate::stock::NEVER).unwrap().unwrap();
         assert_eq!((p.2, p.3), (4095, 4096));
         g.join(p.2, p.3);
-        assert!(search.next(&mut g, &|| false).unwrap().is_none());
+        assert!(search.next(&mut g, &crate::stock::NEVER).unwrap().is_none());
         assert!(search.visited < 200_000);
     }
     #[test]
@@ -294,9 +294,9 @@ mod tests {
         let radii = vec![0.; 2];
         let mut g = Groups::new(2);
         assert!(Pairs::new(&points, &radii, &mut g, &|| true).is_err());
-        let mut s = Pairs::new(&points, &radii, &mut g, &|| false).unwrap();
+        let mut s = Pairs::new(&points, &radii, &mut g, &crate::stock::NEVER).unwrap();
         // Search work is counted, never capped.
         s.visited = 1_000_000_000;
-        assert!(s.next(&mut g, &|| false).is_ok());
+        assert!(s.next(&mut g, &crate::stock::NEVER).is_ok());
     }
 }

@@ -1,0 +1,831 @@
+"""Mill-turn (#15) through the Python API: a shaft turned, cross drilled, tapped, flatted, milled on its face and
+engraved round its diameter in one job; posted for LinuxCNC (C a rotary axis) and for a Haas lathe (G112, G107), read
+back, and refused when one mode word is wrong. Positions are checked here from the words of the program by arithmetic
+of the test's own."""
+
+import importlib.util
+import json
+import math
+from pathlib import Path
+import tempfile
+import unittest
+
+import camlib
+from camlib import machine as crash
+from camlib.millturn import (
+    CAxis,
+    CentrelinePasses,
+    CrashModel,
+    Face,
+    LatheAxes,
+    LiveTool,
+    Mill,
+    MillTurnJob,
+    Radial,
+    RevolvedBody,
+    Round,
+    SpindleAxis,
+    Turret,
+    bolt_circle,
+    flat,
+    polygon,
+    post_mill_turn,
+)
+from camlib.operations import Contour, Drilling, FineBore, Reaming, Tapping, Trace, TraceLine, TracePath
+from camlib.planar import Boundary, Component, PlanarRegion
+from camlib.playback import Cursor, Player, RecordedRun
+from camlib.simulation import SimulationError
+from camlib.tools import BoringBar, Cutter, HolderSection, ToolAssembly
+from test_turning import SHAFT, cnmg
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def example(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"examples/{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+LINUXCNC = example("linuxcnc_millturn_post")
+HAAS = example("haas_millturn_post")
+
+
+def mill(id, diameter, cutting=20, stickout=30, shape=(("kind", "flat"),)):
+    return ToolAssembly(
+        id,
+        Cutter(
+            id=f"{id}-cutter",
+            name=id,
+            shape=shape,
+            diameter_mm=diameter,
+            cutting_length_mm=cutting,
+            overall_length_mm=stickout + 20,
+            shank_diameter_mm=diameter,
+            flutes=2,
+            center_cutting=True,
+            material="carbide",
+        ),
+        stickout_mm=stickout,
+        gauge_length_mm=stickout + 30,
+        holders=(HolderSection(stickout, stickout + 30, diameter / 2 + 3, diameter / 2 + 3),),
+    )
+
+
+TOOLS = (
+    LiveTool(mill("cross", 5, 45, 50), 5, 5, "radial"),
+    LiveTool(mill("tap", 5, 45, 50), 6, 6, "radial"),
+    LiveTool(mill("keymill", 10), 7, 7, "radial"),
+    LiveTool(mill("face", 4, 10, 25), 8, 8, "axial"),
+    LiveTool(mill("engraver", 1, 5, 20), 9, 9, "radial"),
+)
+
+
+def axes(**changes):
+    return LatheAxes(
+        **{
+            **dict(
+                c=CAxis(positive_about_z=True, max_rate_deg_min=36000, clamped=True),
+                x_travel_mm=(-30, 60),
+                z_travel_mm=(-60, 60),
+                rapid_mm_min=(10000, 10000, 10000),
+                independent_rapids=False,
+                max_feed_mm_min=5000,
+            ),
+            **changes,
+        }
+    )
+
+
+HAAS_AXES = dict(independent_rapids=True, polar_traverse_mm_min=3000, cylindrical_traverse_mm_min=3000)
+
+
+def job(*operations, on=None, **changes):
+    values = dict(
+        id="shaft",
+        stock=camlib.TurnStockSpec(-60, 2, 20),
+        turning=camlib.TurningSetup(profile=SHAFT, chuck_z_mm=-50, clearance_mm=2, tolerance_mm=1e-3),
+        tools=(camlib.TurnToolSetting(cnmg(), 1, 1),),
+        live_tools=TOOLS,
+        operations=operations,
+        initial_position_mm=(40, 20),
+        axes=on or axes(),
+        cell_size_mm=0.5,
+        tolerance_mm=0.005,
+    )
+    values.update(changes)
+    return MillTurnJob(**values)
+
+
+def turned():
+    return (
+        camlib.TurnFace("facing", "cnmg", z_mm=0, feed_mm_rev=0.15, rpm=1200),
+        camlib.TurnRough("rough", "cnmg", depth_of_cut_mm=2, allowance_mm=0.3, feed_mm_rev=0.25, rpm=1200),
+        camlib.TurnFinish("finish", "cnmg", feed_mm_rev=0.1, rpm=1500),
+    )
+
+
+def hole(id, tool, centers, depth, at, clearance=25, **changes):
+    return Mill(
+        Drilling(
+            id,
+            tool,
+            centers,
+            depth_z_mm=depth,
+            clearance_z_mm=clearance,
+            **{
+                **dict(
+                    feed_mm_min=200,
+                    retract_feed_mm_min=1000,
+                    spindle_rpm=2000,
+                    tool_number=5,
+                    length_register=5,
+                    coolant="flood",
+                ),
+                **changes,
+            },
+        ),
+        at,
+    )
+
+
+def trace(id, tool, paths, top, depth, clearance, at, stepdown=1):
+    return Mill(
+        Trace(
+            id,
+            tool,
+            tuple(TracePath(start, tuple(TraceLine(p) for p in rest)) for start, *rest in paths),
+            top_z_mm=top,
+            depth_z_mm=depth,
+            stepdown_mm=stepdown,
+            clearance_z_mm=clearance,
+            feed_mm_min=300,
+            plunge_mm_min=100,
+            spindle_rpm=5000,
+            tool_number=8,
+            length_register=8,
+            coolant="off",
+        ),
+        at,
+    )
+
+
+def wrapped_line(start, end):
+    """A straight engraving on the 30 mm diameter, drawn on the unwrapped cylinder: x along the spindle toward the
+    chuck, y round the part."""
+    drawn = trace("mark", TOOLS[4].tool, [[start, end]], 0, -0.2, 7, None, stepdown=0.5).op
+    return camlib.Wrap(drawn, SpindleAxis(), radius_mm=15, stock_radius_mm=20, tolerance_mm=0.002)
+
+
+def shaft_flat():
+    return CentrelinePasses(
+        id="flat",
+        tool="keymill",
+        angles_deg=(180,),
+        z_from_mm=12,
+        z_to_mm=-5,
+        top_radius_mm=10,
+        floor_radius_mm=9,
+        stepdown_mm=0.5,
+        clearance_radius_mm=22,
+        feed_mm_min=300,
+        plunge_feed_mm_min=100,
+        spindle_rpm=3000,
+        coolant="flood",
+    )
+
+
+def shaft_job():
+    """The benchmark's shaft: turned, then a cross hole and a flat with live tools, then finished."""
+    face, rough, finish = turned()
+    cross = hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,)))
+    return job(face, rough, cross, shaft_flat(), finish)
+
+
+def hexagon_job():
+    """A hexagon 18 across flats on the end of the shaft, 5 deep, by an axial end mill without a Y axis: C turns the
+    work and X follows, so each side is a line of blocks."""
+    corner = 9 / math.cos(math.pi / 6)
+    corners = [(corner * math.cos(a), corner * math.sin(a)) for a in (math.radians(30 + 60 * k) for k in range(6))]
+    region = PlanarRegion("hexagon", (Component(Boundary.polygon(corners)),))
+    sides = Mill(
+        Contour(
+            "hexagon",
+            "hexmill",
+            region,
+            floor_z_mm=-5,
+            stepdown_mm=2.5,
+            clearance_z_mm=5,
+            feed_mm_min=300,
+            plunge_mm_min=100,
+            spindle_rpm=3000,
+            tool_number=10,
+            length_register=10,
+            coolant="flood",
+        ),
+        Face(path="joints"),
+    )
+    return job(*turned(), sides, live_tools=(*TOOLS, LiveTool(mill("hexmill", 10), 10, 10, "axial")))
+
+
+def linuxcnc(on=None, **changes):
+    return LINUXCNC.LinuxCNCMillTurnMachine(
+        **{
+            **dict(
+                name="mill-turn",
+                axes=on or axes(),
+                decimals=4,
+                angle_decimals=4,
+                tolerance_mm=0.005,
+                max_spindle_rpm=4000,
+                max_live_rpm=6000,
+                to_c_axis=("M428",),
+                to_turning=("M429",),
+                live_spindle_number=1,
+                wrapped_rotary=False,
+                brake_codes=("M110", "M111"),
+                lower_arcs=True,
+            ),
+            **changes,
+        }
+    )
+
+
+def haas(on=None, **changes):
+    return HAAS.HaasMillTurnMachine(
+        **{
+            **dict(
+                name="ST",
+                axes=on or axes(**HAAS_AXES),
+                decimals=3,
+                angle_decimals=3,
+                tolerance_mm=0.005,
+                max_spindle_rpm=4000,
+                max_live_rpm=6000,
+                program_number=1501,
+                c_axis_codes=("M154", "M155"),
+                cylinder_y_positive=True,
+                lower_arcs=True,
+            ),
+            **changes,
+        }
+    )
+
+
+# Where each tool of the job is on a turret whose axis is parallel to the spindle's: its tip from the turret's middle,
+# and the turret's angle with it at work.
+STATIONS = dict(
+    cnmg=((100, 0, 0), 0),
+    cross=((100, 0, 0), 60),
+    tap=((100, 0, 0), 120),
+    keymill=((100, 0, 0), 180),
+    face=((100, 0, 55), 240),
+    engraver=((100, 0, 0), 300),
+)
+
+
+def lathe(on, start, stations=STATIONS, first="cnmg", offsets=None):
+    """A synthetic lathe: a chuck 90 square on C, a tailstock well back, and an 80 square turret."""
+    offsets = offsets or {"cnmg": 1, **{t.tool.id: t.offset for t in TOOLS}}
+    gauge = stations[first][0]
+
+    def body(component, mount, low, high):
+        return crash.MachineBody(component, component, mount, (crash.Box(low, high),), {})
+
+    return CrashModel(
+        crash.MachineModel(
+            version=1,
+            units="mm",
+            id="synthetic-mill-turn",
+            revision="1",
+            process="turning",
+            axes=(crash.Axis("head", -500, 500), crash.Axis("fixed", 0, 0), crash.Axis("head", -500, 500)),
+            work_offset=1,
+            work_to_machine=camlib.WorkFrame(),
+            work_error_min_mm=(0, 0, 0),
+            work_error_max_mm=(0, 0, 0),
+            initial_axes_mm=(start[0] + gauge[0], 0, start[1] + gauge[2]),
+            initial_tool=first,
+            rapid_mode="axis_independent" if on.independent_rapids else "linear",
+            controller_reference="synthetic controller, exact stop",
+            tools=tuple(crash.ToolCalibration(tool, offsets[tool], (), g, g) for tool, (g, _) in stations.items()),
+            bodies=(
+                body("chuck", crash.RotaryMount("C"), (-45, -45, -120), (45, 45, -50)),
+                body("turret", "head", (-40, -40, -15), (40, 40, 15)),
+                body("tailstock", "fixed", (-30, -30, 200), (30, 30, 300)),
+            ),
+            absent_components={
+                name: "synthetic lathe without one"
+                for name in ("other_tools", "quill", "steady_rest", "bed", "enclosure")
+            },
+            allowed_contacts=(),
+            tool_change_routes={},
+            program_end_route_mm=(),
+            options=crash.MachineCheckOptions(1e-5, 0.05, 20_000_000, 16, camlib.StockContactOptions()),
+            kinematics=on.kinematics("radial"),
+        ),
+        Turret(axis=(0, 0, 1), point_mm=(0, 0, 0), stations_deg={tool: angle for tool, (_, angle) in stations.items()}),
+    )
+
+
+def words(line):
+    return {w[0]: float(w[1:]) for w in line.split() if w[0] in "XYZCFKRQ"}
+
+
+class MillTurnTest(unittest.TestCase):
+    def test_a_shaft_with_a_cross_hole_and_a_flat_posts_for_both_controls(self):
+        operations = (*turned(), hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,))), shaft_flat())
+        for machine, on in ((linuxcnc(), None), (haas(), axes(**HAAS_AXES))):
+            with self.subTest(machine.name):
+                plan = job(*operations, on=on).plan()
+                posted = plan.post(machine)
+                self.assertLess(posted.furthest_mm, 0.005)
+                # Both features in one stock, as planned and as the posted program leaves it.
+                for run in (plan, posted.run):
+                    self.assertEqual(run.ray("y", (-10.25, 0.25))[0], ())
+                    possible, certain = run.ray("x", (0.25, -4.25))
+                    # The flat, 9 from the axis on the -X side (to half a cell's diagonal), and the turned side.
+                    self.assertAlmostEqual(possible[0][0], -9, delta=0.36)
+                    self.assertAlmostEqual(certain[0][0], -9, delta=0.36)
+                    self.assertAlmostEqual(possible[0][1], 10, delta=0.05)
+                lines = posted.text.splitlines()
+                # Drilled at C -90 (a positive C turns the work about +Z), X a diameter: from 21 to -12 radius.
+                at = next(i for i, line in enumerate(lines) if words(line).get("C") == -90)
+                drilled = next(line for line in lines[at:] if line.startswith("G1") and "X" in words(line))
+                self.assertEqual(words(drilled)["X"], -24)
+                clamp = lines.index("M110" if machine.name == "mill-turn" else "M14")
+                self.assertLess(at, clamp)
+                self.assertLess(clamp, lines.index(drilled))
+
+    def test_the_mode_words_of_each_control(self):
+        plan = job(*turned(), hole("cross-hole", "cross", ((0, -10),), -12, Radial((0,)))).plan()
+        lines = plan.post(linuxcnc()).text.splitlines()
+        self.assertEqual([line for line in lines if line in ("M428", "M429")], ["M428", "M429"])
+        self.assertIn("M3 S2000 $1", lines)
+        self.assertIn("M5 $1", lines)
+        self.assertEqual(lines[-1], "M2")
+        # The main spindle is stopped before it is the C axis, the live one before it is a spindle again.
+        self.assertLess(lines.index("M5"), lines.index("M428"))
+        self.assertLess(lines.index("M5 $1"), lines.index("M429"))
+        on = axes(**HAAS_AXES)
+        plan = job(*turned(), hole("cross-hole", "cross", ((0, -10),), -12, Radial((0,))), on=on).plan()
+        lines = plan.post(haas()).text.splitlines()
+        self.assertEqual((lines[0], lines[1], lines[-2], lines[-1]), ("%", "O01501", "M30", "%"))
+        for word in ("M154", "P2000 M133", "M14", "M15", "M135", "M155", "T0505"):
+            self.assertIn(word, lines)
+        # Software that engages the C axis by itself has no word for it.
+        lines = plan.post(haas(c_axis_codes=None)).text.splitlines()
+        self.assertFalse({"M154", "M155"} & set(lines))
+
+    def test_one_wrong_mode_word_is_caught(self):
+        def refused(plan, machine, message, **methods):
+            """The same post but for the methods given; its program must not pass."""
+            base = type(machine)
+            post = type("Wrong", (base.post,), methods)
+            wrong = type("WrongMachine", (base,), dict(post=post))
+            other = object.__new__(wrong)
+            other.__dict__.update(machine.__dict__)
+            plan.post(machine)
+            with self.assertRaisesRegex(ValueError, message):
+                post_mill_turn(plan, other)
+
+        plan = job(*turned(), hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,)))).plan()
+        # M429 where M428 belongs: the spindle stays a spindle.
+        refused(plan, linuxcnc(), "spindle_mode", spindle_mode=lambda self, mode: ["M429"])
+        # The live spindle's M3 without its $1 starts the main spindle.
+        refused(plan, linuxcnc(), "C axis", live_spindle=lambda self, live: ["M3 S2000"] if live["rpm"] else ["M5 $1"])
+        # The brake's release where it should set.
+        refused(plan, linuxcnc(), "clamp", clamp_code=lambda self, on: "M111" if on else "M110")
+        # A minute's feed where the block's time is meant.
+        line = trace("line", "face", [[(-9, 5), (11, 5)]], 0, -1, 3, Face(path="joints"))
+        plan = job(*turned(), line).plan()
+        refused(plan, linuxcnc(), "feed per minute|broken|time", inverse_time="G94")
+        # Haas: G112 left out, and G113 left out.
+        on = axes(**HAAS_AXES)
+        plan = job(*turned(), trace("line", "face", [[(-9, 5), (11, 5)]], 0, -1, 3, Face(path="polar")), on=on).plan()
+        base = HAAS.HaasMillTurnPost.interpolate
+
+        def without(word):
+            return lambda self, before, after: [w for w in base(self, before, after) if w != word]
+
+        refused(plan, haas(), "interpolation", interpolate=without("G112"))
+        refused(plan, haas(), "interpolation", interpolate=without("G113"))
+
+    def test_a_line_on_the_face_by_c_and_x_is_on_the_line(self):
+        line = trace("line", "face", [[(-9, 5), (11, 5)]], 0, -1, 3, Face((30,), path="joints"))
+        plan = job(*turned(), line).plan()
+        text = plan.post(linuxcnc()).text
+        # Read here: X a diameter, C degrees, G93's F the reciprocal of a block's minutes; the work turned by C about
+        # +Z sees the tool turned back by C. Every block's path stays within the tolerance of the line, drawn 5 from
+        # the axis in the face's frame, which stands at 30 degrees.
+        state, cutting, minutes, points = dict(X=0.0, Z=0.0, C=0.0), False, 0.0, []
+        for block in text.splitlines():
+            if block in ("G93", "G94"):
+                cutting = block == "G93"
+            before = dict(state)
+            state.update({k: v for k, v in words(block).items() if k in state})
+            if cutting and block.startswith("G1"):
+                minutes += 1 / words(block)["F"]
+                for k in range(21):
+                    x, c = (before[a] + k / 20 * (state[a] - before[a]) for a in "XC")
+                    angle = math.radians(-c - 30)
+                    points.append((x / 2 * math.cos(angle), x / 2 * math.sin(angle)))
+        self.assertGreater(len(points), 40)
+        self.assertLess(max(abs(y - 5) for _, y in points), 0.0052)
+        self.assertAlmostEqual(points[0][0], -9, delta=0.001)
+        self.assertAlmostEqual(points[-1][0], 11, delta=0.001)
+        # 20 mm at 300 mm/min.
+        self.assertAlmostEqual(minutes, 20 / 300, delta=2e-3 * 20 / 300)
+
+    def test_the_polar_mode_writes_the_face_in_x_and_y(self):
+        on = axes(**HAAS_AXES)
+        square = [[(-5, -5), (5, -5), (5, 5), (-5, 5), (-5, -5)]]
+        plan = job(*turned(), trace("square", "face", square, 0, -1, 3, Face(path="polar")), on=on).plan()
+        lines = plan.post(haas()).text.splitlines()
+        inside = lines[lines.index("G112") + 1 : lines.index("G113")]
+        self.assertFalse(any("C" in words(line) for line in inside))
+        corners = [(words(line).get("X"), words(line).get("Y")) for line in inside if line.startswith("G1")]
+        # X is a radius here, and only what changes is written.
+        for corner in ((5, None), (None, 5), (-5, None), (None, -5)):
+            self.assertIn(corner, corners)
+        # C stands at zero when the mode begins, and the brake is off.
+        before = lines[: lines.index("G112")]
+        self.assertEqual([words(line)["C"] for line in before if "C" in words(line)][-1], 0)
+        self.assertNotIn("M14", before)
+
+    def test_a_bolt_circle_on_the_face(self):
+        self.assertEqual(len(bolt_circle(4, 14)), 4)
+        centers = bolt_circle(3, 12, start_deg=90)
+        self.assertAlmostEqual(centers[0][0], 0)
+        self.assertAlmostEqual(centers[0][1], 6)
+        self.assertAlmostEqual(centers[1][1], -3)
+        for machine, on in ((linuxcnc(), None), (haas(), axes(**HAAS_AXES))):
+            with self.subTest(machine.name):
+                drilled = hole("bolts", "face", centers, -4, Face(), clearance=5)
+                plan = job(*turned(), drilled, on=on).plan()
+                lines = plan.post(machine).text.splitlines()
+                # Each hole is brought under the tool by C, 6 from the axis (X 12), and drilled along Z.
+                places = {round(words(line)["C"]) % 360 for line in lines if "C" in words(line)}
+                self.assertTrue({270, 150, 30} <= places, places)
+                self.assertEqual(sum(words(line).get("X") == 12 for line in lines), 1)
+                # (By the word: turning passes to beyond Z -40 begin with the same letters.)
+                drills = [line for line in lines if line.startswith("G1") and words(line).get("Z") == -4]
+                self.assertEqual(len(drills), 3)
+                self.assertAlmostEqual(plan.ray("z", (0.25, 6.25))[0][-1][1], -4, delta=0.01)
+
+    def test_a_tapped_cross_hole(self):
+        drilled = hole("tap-drill", "cross", ((0, -10),), -4, Radial((0,)))
+        for hand, linux, haas_code in (("right", "M3 S500 $1", "G195"), ("left", "M4 S500 $1", "G196")):
+            tapped = Mill(
+                Tapping(
+                    "tap-m6",
+                    "tap",
+                    ((0, -10),),
+                    pitch_mm=1,
+                    depth_z_mm=0,
+                    clearance_z_mm=25,
+                    spindle_rpm=500,
+                    tool_number=6,
+                    length_register=6,
+                    coolant="flood",
+                    hand=hand,
+                ),
+                Radial((0,)),
+            )
+            with self.subTest(hand=hand, control="LinuxCNC"):
+                lines = job(*turned(), drilled, tapped).plan().post(linuxcnc()).text.splitlines()
+                self.assertIn(linux, lines)
+                self.assertIn("G33.1 X0 K1 $1", lines)
+            with self.subTest(hand=hand, control="Haas"):
+                on = axes(**HAAS_AXES)
+                lines = job(*turned(), drilled, tapped, on=on).plan().post(haas()).text.splitlines()
+                k = lines.index(f"{haas_code} X0. F1.")
+                self.assertEqual((lines[k - 1], lines[k + 1], lines[k + 2]), ("G99", "G80", "G98"))
+                self.assertIn("S500", lines)
+
+    def test_engraving_wrapped_round_the_diameter(self):
+        # Half round the 30 mm diameter (15 pi of arc) and 4 along it toward the chuck, 0.2 deep.
+        half = 15 * math.pi
+        plan = job(*turned(), Mill(wrapped_line((28, 0), (32, half)), Round())).plan()
+        lines = plan.post(linuxcnc()).text.splitlines()
+        cut = [line for line in lines if line.startswith("G1") and "C" in words(line)]
+        # One block of X, Z and C, however many moves the plan wrote it as: C from 0 to -180.
+        self.assertEqual(len(cut), 1)
+        self.assertAlmostEqual(words(cut[0])["C"], -180, places=3)
+        self.assertEqual(words(cut[0])["Z"], -32)
+        # The Haas mode maps it on the cylinder: half its circumference of Y.
+        on = axes(**HAAS_AXES)
+        mapped = Round("cylindrical", cylinder_radius_mm=15)
+        plan = job(*turned(), Mill(wrapped_line((28, 0), (32, half)), mapped), on=on).plan()
+        lines = plan.post(haas()).text.splitlines()
+        self.assertIn("G107 Y0. C0. Q30.", lines)
+        cut = next(line for line in lines if line.startswith("G1") and "Z-32." in line)
+        # Positive C is against the part's angles here, and Y with C.
+        self.assertAlmostEqual(words(cut)["Y"], -half, places=2)
+        self.assertEqual(lines.count("G107"), 1)
+        # Which way Y turns C is not in the manual: it has to be declared.
+        with self.assertRaisesRegex(ValueError, "cylinder_y_positive"):
+            plan.post(haas(cylinder_y_positive=None))
+        with self.assertRaisesRegex(ValueError, "cylinder_radius_mm"):
+            Round("cylindrical").to_dict()
+
+    def test_flats_and_polygons_need_y(self):
+        options = dict(
+            top_radius_mm=10,
+            z_mm=(-8, 6),
+            stepdown_mm=1,
+            stepover_mm=4,
+            clearance_z_mm=22,
+            feed_mm_min=300,
+            plunge_mm_min=100,
+            spindle_rpm=3000,
+            tool_number=7,
+            length_register=7,
+            coolant="flood",
+        )
+        tool = TOOLS[2].tool
+        hexagon = polygon("hexagon", tool, sides=6, across_flats_mm=18, **options)
+        self.assertEqual(hexagon.at.angles_deg, (0, 60, 120, 180, 240, 300))
+        self.assertEqual(hexagon.op.floor_z_mm, 9)
+        with self.assertRaisesRegex(ValueError, "no Y axis"):
+            job(*turned(), flat("one", tool, angles_deg=(0,), distance_mm=9, **options)).plan()
+        on = axes(y_travel_mm=(-40, 40))
+        plan = job(*turned(), hexagon, on=on).plan()
+        # Across the flats at 0 and 180 degrees: 18.
+        possible, _ = plan.ray("x", (0.25, -4.25))
+        self.assertAlmostEqual(possible[0][0], -9, delta=0.36)
+        self.assertAlmostEqual(possible[0][1], 9, delta=0.36)
+        # Behind them the shaft is round.
+        self.assertAlmostEqual(plan.ray("x", (0.25, -17.25))[0][0][1], 10, delta=0.05)
+        posted = plan.post(linuxcnc(on))
+        self.assertLess(posted.furthest_mm, 0.005)
+        self.assertTrue(any("Y" in words(line) for line in posted.text.splitlines()))
+
+    def test_turning_follows_milling_and_posts(self):
+        face, rough, finish = turned()
+        plan = job(face, rough, hole("cross-hole", "cross", ((0, -10),), -12, Radial((0,))), finish).plan()
+        text = plan.post(linuxcnc()).text
+        lines = text.splitlines()
+        self.assertLess(lines.index("M429"), len(lines) - 1 - lines[::-1].index("T1 M6"))
+        self.assertEqual(plan.ray("x", (0.25, -10.25))[0], ())
+        carried = camlib.TurnStockSpec.from_turned(plan.turned_stock())
+        self.assertAlmostEqual(carried.z_max_mm, 0)
+
+    def test_the_tailstock_is_named_in_a_refusal(self):
+        centre = RevolvedBody("the tailstock", (((-1, 9), (0, 5.77)), ((9, 50), (12, 12))))
+        line = trace("line", "face", [[(-4, 0), (4, 0)]], 0, -1, 3, Face())
+        with self.assertRaisesRegex(ValueError, "the tailstock"):
+            job(*turned(), line, on=axes(bodies=(centre,))).plan()
+
+    def test_a_haas_lathe_refuses_what_its_manual_rules_out(self):
+        on = axes(**HAAS_AXES)
+        # C and X together at a feed: no word for the block's time.
+        line = [[(-9, 5), (11, 5)]]
+        plan = job(*turned(), trace("line", "face", line, 0, -1, 3, Face(path="joints")), on=on).plan()
+        with self.assertRaisesRegex(ValueError, "polar or cylindrical mode"):
+            plan.post(haas())
+        # Across the spindle's centre in G112.
+        with self.assertRaisesRegex(ValueError, "never cross the spindle centerline"):
+            job(*turned(), trace("line", "face", [[(-9, 0), (9, 0)]], 0, -1, 3, Face(path="polar")), on=on).plan()
+
+    def test_a_machine_says_what_it_leaves_open(self):
+        with self.assertRaisesRegex(ValueError, "WRAPPED_ROTARY"):
+            linuxcnc(wrapped_rotary=True)
+        with self.assertRaisesRegex(ValueError, "independent_rapids"):
+            haas(axes())
+        with self.assertRaisesRegex(ValueError, "axes are not"):
+            job(shaft_flat()).plan().post(linuxcnc(axes(x_travel_mm=(-10, 60))))
+
+    def test_a_hexagon_is_milled_by_turning_c(self):
+        plan = hexagon_job().plan()
+        cuts = [e["block"] for e in plan.events if e["kind"] == "block" and e["block"]["kind"] == "cut"]
+        self.assertGreater(len(cuts), 12)
+        # The hexagon's sides are 9 from the axis and 2 x 9 tan 30 long.
+        half = 9 * math.tan(math.pi / 6)
+        for block in cuts:
+            (x0, y0, _), (x1, y1, _) = block["curve"]["start"], block["curve"]["end"]
+            self.assertEqual((y0, y1), (0, 0))
+            for k in range(21):
+                # The work turned by C sees the tool at -C. The nearest side is the one its direction is within 30
+                # degrees of. The cutter, 5 in radius, touches the hexagon all the way round: beside a side its centre
+                # is 14 from the axis across it; round a corner it is 5 from the corner, 9 / cos 30 + 5 = 15.392 from
+                # the axis, which is only 13.330 across either side and cuts nothing.
+                x, c = (a + k / 20 * (b - a) for a, b in ((x0, x1), block["c_rad"]))
+                off = (-c + math.pi / 6) % (math.pi / 3) - math.pi / 6
+                across, beside = x * math.cos(off) - 9, abs(x * math.sin(off)) - half
+                near = math.hypot(max(across, 0), max(beside, 0))
+                # The contour's own 0.01 and the blocks' 0.005.
+                self.assertAlmostEqual(near, 5, delta=0.01 + 0.005 + 1e-6)
+        possible, certain = plan.ray("x", (0.25, -2.25))
+        self.assertAlmostEqual(possible[0][0], -9, delta=0.36)
+        self.assertAlmostEqual(certain[0][1], 9, delta=0.36)
+        self.assertLess(plan.post(linuxcnc()).furthest_mm, 0.005)
+
+    def test_tapped_holes_on_the_face(self):
+        tools = (*TOOLS, LiveTool(mill("facetap", 4, 20, 30), 10, 10, "axial"))
+        centers = bolt_circle(2, 12)
+        drilled = hole("tap-drill", "face", centers, -8, Face(), clearance=5)
+        for hand, linux, haas_code in (("right", "M3 S500 $1", "G95"), ("left", "M4 S500 $1", "G186")):
+            tapped = Mill(
+                Tapping(
+                    "tap-m6",
+                    "facetap",
+                    centers,
+                    pitch_mm=1,
+                    depth_z_mm=-6,
+                    clearance_z_mm=5,
+                    spindle_rpm=500,
+                    tool_number=10,
+                    length_register=10,
+                    coolant="flood",
+                    hand=hand,
+                ),
+                Face(),
+            )
+            with self.subTest(hand=hand, control="LinuxCNC"):
+                plan = job(*turned(), drilled, tapped, live_tools=tools).plan()
+                lines = plan.post(linuxcnc()).text.splitlines()
+                self.assertIn(linux, lines)
+                # One cycle a hole, each brought to X 6 by C.
+                self.assertEqual(lines.count("G33.1 Z-6 K1 $1"), 2)
+            with self.subTest(hand=hand, control="Haas"):
+                plan = job(*turned(), drilled, tapped, live_tools=tools, on=axes(**HAAS_AXES)).plan()
+                lines = plan.post(haas()).text.splitlines()
+                self.assertEqual(sum(line.startswith(f"{haas_code} Z-6. ") for line in lines), 2)
+
+    def test_fine_boring_stops_the_live_spindle_and_shifts_off_the_wall(self):
+        bar = BoringBar("bar", diameter=7, bar_diameter=5, reach=41, overall_length=70, shank_diameter=7)
+        bar = ToolAssembly("bar", bar, stickout_mm=45, gauge_length_mm=75, holders=(HolderSection(45, 75, 6.5, 6.5),))
+        across = LiveTool(bar, 10, 10, "radial")
+        along = LiveTool(bar, 10, 10, "axial")
+
+        def bored(centers, depth, clearance, edge, at):
+            return Mill(
+                Reaming(
+                    "bore",
+                    "bar",
+                    centers,
+                    5,
+                    depth_z_mm=depth,
+                    clearance_z_mm=clearance,
+                    feed_mm_min=60,
+                    retract_feed_mm_min=60,
+                    spindle_rpm=1000,
+                    tool_number=10,
+                    length_register=10,
+                    coolant="flood",
+                    fine_bore=FineBore(shift_mm=0.5, edge_angle_deg=edge),
+                ),
+                at,
+            )
+
+        # Across the shaft: the edge along the spindle, so the bar goes out at Z -10.5.
+        cross = hole("pilot", "cross", ((0, -10),), -12, Radial())
+        drilled = (*turned(), cross, bored(((0, -10),), -11, 25, 90, Radial()))
+        plan = job(*drilled, live_tools=(*TOOLS, across)).plan()
+        machine = linuxcnc(live_orient=(30, 90), live_orient_wait_s=5)
+        lines = plan.post(machine).text.splitlines()
+        at = lines.index("M19 R30 Q5 $1")
+        self.assertEqual(lines[at + 1 : at + 5], ["G0 Z-10.5", "G0 X50", "G0 Z-10", "M3 S1000 $1"])
+        on = axes(**HAAS_AXES)
+        plan = job(*drilled, live_tools=(*TOOLS, across), on=on).plan()
+        lines = plan.post(haas(live_orient=(270, 90))).text.splitlines()
+        at = lines.index("M219 P270.")
+        self.assertEqual(lines[at + 1 : at + 5], ["G0 Z-10.5", "G0 X50.", "G0 Z-10.", "P1000 M133"])
+        self.assertIn("M219 R12.5", "".join(plan.post(haas(live_orient=(12.5, 90))).text.splitlines()))
+        # What the machine does not say is not guessed.
+        with self.assertRaisesRegex(ValueError, "live_orient"):
+            plan.post(haas())
+        with self.assertRaisesRegex(ValueError, "not where this machine's live_orient"):
+            plan.post(haas(live_orient=(270, -90)))
+
+        # On the face: C brings each bore to X 6 (12 on the diameter), the edge along X, out at X 5.5 (11).
+        pilots = hole("pilot", "cross", ((6, 0), (0, 6)), -8, Face(), clearance=5)
+        tools = (LiveTool(TOOLS[0].tool, 5, 5, "axial"), *TOOLS[1:], along)
+        plan = job(*turned(), pilots, bored(((6, 0), (0, 6)), -6, 5, 0, Face()), live_tools=tools).plan()
+        lines = plan.post(linuxcnc(live_orient=(0, 0), live_orient_wait_s=5)).text.splitlines()
+        self.assertEqual(lines.count("M19 R0 Q5 $1"), 2)
+        for at in (i for i, line in enumerate(lines) if line.startswith("M19")):
+            self.assertEqual(lines[at + 1 : at + 4], ["G0 X11", "G0 Z5", "G0 X12"])
+
+    def test_a_new_tool_says_where_it_goes(self):
+        # Its offset puts its tip somewhere else than the last one's, so an X or Z that did not change is said again.
+        plan = job(*turned(), hole("cross-hole", "cross", ((0, -10),), -12, Radial((0,)))).plan()
+        text = plan.post(linuxcnc()).text
+        lines = text.splitlines()
+        self.assertEqual(lines[lines.index("G43 H5") + 1], "G0 X80 Z20")
+        base = LINUXCNC.LinuxCNCMillTurnPost
+
+        class Wrong(base):
+            def place(self, position):
+                return ["G0 X80"]
+
+        machine = linuxcnc()
+        wrong = type("WrongMachine", (type(machine),), dict(post=Wrong))
+        other = object.__new__(wrong)
+        other.__dict__.update(machine.__dict__)
+        with self.assertRaisesRegex(ValueError, "new tool's Z is not said"):
+            post_mill_turn(plan, other)
+
+    def test_the_declared_lathe_checks_the_posted_program(self):
+        safe = (45, 30)
+        operations = (*turned(), hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,))), shaft_flat())
+        for control, on in ((linuxcnc, axes()), (haas, axes(**HAAS_AXES))):
+            with self.subTest(control.__name__):
+                declared = lathe(on, (40, 20))
+                checked = job(*operations, on=on, crash_model=declared, tool_change_position_mm=safe).plan()
+                self.assertTrue(checked.report()["machine_checked"])
+                posted = checked.post(control(on))
+                # The way to the change position and back is in the program: 45 is 90 on the diameter.
+                lines = [words(line) for line in posted.text.splitlines()]
+                self.assertTrue(any(w.get("X") == 90 for w in lines))
+                self.assertEqual({k: v for w in lines for k, v in w.items() if k in "XZ"}, dict(X=80, Z=20))
+                with tempfile.TemporaryDirectory() as directory:
+                    path = posted.export(Path(directory) / "shaft.nc")
+                    self.assertEqual(path.read_text(encoding="ascii"), posted.text)
+                    with self.assertRaises(FileExistsError):
+                        posted.export(path)
+        # Without it nothing has shown the rest of the turret clear, and there is no file.
+        posted = job(*operations).plan().post(linuxcnc())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shaft.nc"
+            with self.assertRaisesRegex(ValueError, "no machine model"):
+                posted.export(path)
+            self.assertFalse(path.exists())
+            self.assertTrue(posted.export(path, accept={"unchecked_machine"}).exists())
+
+    def test_a_long_tool_beside_the_one_that_cuts_is_named(self):
+        # A drill 45 long points at the chuck 12 degrees from the turning tool, as far out on the turret: facing to the
+        # centre puts its holder, 6 in radius, 20.9 from the spindle's axis over a bar of 20.
+        on = axes()
+        long = LiveTool(mill("long", 6, 4, 15), 10, 10, "axial")
+        offsets = {"cnmg": 1, "long": 10, **{t.tool.id: t.offset for t in TOOLS}}
+        stations = {**STATIONS, "long": ((100, 0, 45), 12)}
+        declared = lathe(on, (40, 20), stations, offsets=offsets)
+        with self.assertRaisesRegex(ValueError, "facing.*tool long"):
+            job(*turned(), on=on, live_tools=(*TOOLS, long), crash_model=declared).plan()
+        # The same job with it taken out.
+        job(*turned(), on=on, crash_model=lathe(on, (40, 20))).plan()
+
+    def test_a_run_is_recorded_played_back_saved_and_cancelled(self):
+        face, rough, finish = turned()
+        cross = hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,)))
+        made = job(face, rough, cross, shaft_flat(), finish, tool_change_position_mm=(45, 25))
+        plan = made.plan()
+        with tempfile.TemporaryDirectory() as directory:
+            with made.record(directory=directory) as run:
+                status = run.wait(120)
+                self.assertTrue(status["finished"])
+                began = [c["operation"] for c in run.operation_controls() if c["stage"] == "begin"]
+                self.assertEqual(began, ["facing", "rough", "cross-hole", "flat", "finish"])
+                saved = run.save(Path(directory) / "saved")
+                player = Player(run)
+                self.assertEqual(player.state.position, (40, 0, 20))
+                volumes = []
+                moves = status["available"]
+                for completed in (0, moves // 3, 2 * moves // 3, moves):
+                    player.seek(Cursor(completed))
+                    volumes.append(player.state.volume()["remaining_upper_mm3"])
+                self.assertEqual(volumes, sorted(volumes, reverse=True))
+                self.assertGreater(volumes[0], volumes[-1])
+                self.assertEqual(player.state.position, (40, 0, 20))
+            with RecordedRun.open(saved) as opened:
+                player = Player(opened)
+                player.seek(Cursor(moves))
+                self.assertEqual(player.state.volume()["remaining_upper_mm3"], volumes[-1])
+                # The planned stock and the shown one are one: the hole along Y at x 0.25, z -10.25.
+                grid = player.state.grid
+                cells, step, low = grid["cells"], grid["step_mm"], grid["spec"]["min_mm"]
+                iz, ix = (int((v - low[k]) / step[k]) for v, k in ((-10.25, 2), (0.25, 0)))
+                self.assertEqual(player.state.ray("y", ix * cells[2] + iz)[0], ())
+                self.assertEqual(plan.ray("y", (-10.25, 0.25))[0], ())
+                # Half way through a move, a lathe tool's or a live one's, the stock is between what it was and what it
+                # will be.
+                tools = set()
+                for completed in range(0, moves, max(1, moves // 12)):
+                    left = []
+                    for cursor in (Cursor(completed), Cursor(completed, 0.5), Cursor(completed + 1)):
+                        player.seek(cursor)
+                        left.append(player.state.volume()["remaining_upper_mm3"])
+                    self.assertEqual(left, sorted(left, reverse=True))
+                    tools.add(player.motion["tool"])
+                self.assertGreater(len(tools), 1)
+            with made.record(directory=directory) as run:
+                run.wait_ready()
+                run.cancel()
+                self.assertTrue(run.wait_stopped(5))
+                with self.assertRaisesRegex(SimulationError, "cancelled"):
+                    run.wait()
+
+    def test_the_job_is_plain_json(self):
+        data = job(*turned(), shaft_flat()).to_dict()
+        read = json.loads(json.dumps(data, allow_nan=False))
+        self.assertEqual([o["kind"] for o in read["operations"]], ["turn", "turn", "turn", "centreline"])
+        self.assertEqual(read["turning"]["operations"], [])
+        with self.assertRaisesRegex(ValueError, "a mill-turn operation is"):
+            job("cross-hole").to_dict()
+
+
+if __name__ == "__main__":
+    unittest.main()

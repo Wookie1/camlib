@@ -1045,6 +1045,7 @@ impl ProbePlan {
             kind,
             curve,
             feed_mm_min: feed,
+            axis: Default::default(),
         };
         self.position = end;
         self.next_id += 1;

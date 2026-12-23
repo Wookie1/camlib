@@ -48,6 +48,12 @@ while the Rust side does the planning and the checking.
      planned move; they are never part of that operation's cache entry, and
      the tool-change pose is still computed by every consumer from the
      position they leave.
+     A move is a tip curve and a law of the tool's axis (`motion::AxisLaw`):
+     along the setup's Z, turning at a steady rate, or with the rotary joints.
+     `Swarf`, `MultiaxisFinish` and `MultiaxisContour` (`src/multiaxis/`) and
+     the operations round a rotary axis (`src/wrap.rs` and its neighbours) are
+     `OperationPlan`s like the others; a tool that leans or turns needs
+     tri-dexel stock.
    - Lathe: `regeneration::run_turning` plans each operation with
      `turning::ops::TurnSession` when the run reaches it. Every move carries its
      exact `TurnDelta`.
@@ -89,7 +95,7 @@ CRC-32), then the payload. Kinds (`src/stream.rs`):
 | 8 | Verification | A check record for a move or a material stage (JSON) |
 | 9 | Control | Typed control events (version 2 runs) |
 | 10 | Turn chunk | One lathe move and its turning stock change |
-| 11 | Dexel chunk | One milling move on tri-dexel stock and the rays it changed |
+| 11 | Dexel chunk | One milling move on tri-dexel stock and the rays it changed. The curve's kind byte holds the law of the tool's axis in its high four bits (0: it stands; else the law's numbers follow the curve). The move is in the setup's coordinates, the rays in the stock's |
 | 12 | Progress | Planning progress (JSON); sent only when asked, never stored (#198) |
 
 Every frame carries the run id, revision and manifest digest. A frame from
@@ -179,12 +185,27 @@ can say clear, violation or uncertain honestly.
   cutting-length check and stock contact all use this one proof (#200).
 - **Turning** (`src/turning/stock.rs`, `TurnStock`): per z bin, bounds of the
   outer radius and of the bore radius, plus rings certainly removed (face
-  grooves inside the material, and the part of a bin an outside nose's
-  straight move cleared where it covers the bin only in part, #509: a wall a
-  rounding short of a bin boundary leaves only its sliver at full height).
-  Clearance records stay above the cell’s lower OD bound. Move frames and
-  checkpoints store them in an optional `NOSE` section after the face-groove
-  rings. Earlier recordings end after the face-groove rings and remain readable.
+  grooves inside the material, and the part of a bin a cutting move cleared
+  where it covers the bin only in part, #509 and #252: a wall a rounding short
+  of a bin boundary leaves only its sliver at full height, and a pass that
+  stops inside a bin leaves the bin's old surface only beyond its front).
+  A move's previews lower a bin to the bottom of the cut; it is kept lowered
+  only as far down from the old surface as the face, on this move and earlier
+  ones, swept the bin's whole length
+  (`TurnStock::hold_up`). An edge past square leaves the bar hanging over the
+  nose where a pass stopped: that bin keeps its old bound, and the records
+  hold what was opened beside and under the overhang, for the cut that takes it.
+  Those partial-bin records are rectangles inside the space the certain part
+  of the cutting face swept (`TurnStock::line_rings`, `opened_rings`; along an
+  arc, inside the sweep along its chord of the face drawn in by the sagitta),
+  above the cell's lower OD bound or within its bore's upper bound, and they
+  count only from the known surface inward (`outer_top`, `inner_open`): what
+  the face did not reach still stands. They are state of the stock, not of a
+  replay: move frames and checkpoints store them in an optional `NOSE` section
+  after the face-groove rings, so a preview, a resumed receiver and a replay
+  check the next move against the same stock the planner did. Earlier
+  recordings end after the face-groove rings and remain readable; a reader
+  from before #252 refuses a recording that has them inside a bore.
   Lathe moves carry their changes computed by the
   turning planner's move kernel (`Planner::emit` for a line, `emit_arc` for
   an XZ arc), which also checks the insert against the part, bore and chuck,
@@ -192,8 +213,14 @@ can say clear, violation or uncertain honestly.
   part of the tool but its cutting face is held to the stock as it is at
   each instant: the stock the move found, less what the face has swept by
   then, so a part ahead of or beside the face cannot pass through material
-  the same move removes later (`src/turning/rub.rs` states the condition
-  and its closed form for a straight move). An arc is checked in pieces
+  the same move removes later (`src/turning/rub.rs` states the condition,
+  its closed form for a straight move, the enclosure of an arc piece's by its
+  chord, and a threading pass's, whose groove climbs: each piece of the body
+  is traced back round the axis, the tool back along the lead, to where its
+  neighbouring material met the seated face). The feed of the part of a turn
+  since the work beside a point met the face is counted on every other cut,
+  and a face grooving blade is held to the ring beside its plunge, less the
+  rings recorded for the plunges before it. An arc is checked in pieces
   (each inside the triangle of its ends and their tangents' corner, within a
   quarter of the tolerance), each against the stock the pieces before it
   leave, and committed as one move. The insert that is checked is its body
@@ -201,7 +228,11 @@ can say clear, violation or uncertain honestly.
   its insert's size tolerance (ISO 1832 d and m), everything an insert of
   that tolerance can occupy relative to its measured nose
   (`src/turning/size.rs`): the nose and the two cutting edges at it are
-  fixed, so the cut and the program do not change with it. A stock that is
+  fixed, so the cut and the program do not change with it. A range of nose
+  radii and side directions does change the cut: `src/turning/range.rs`
+  replays a program's moves for every insert of a declared range and bounds
+  stock, clearance, gouge, rubbing and the surface left
+  ([insert-ranges.md](insert-ranges.md)), outside the run. A stock that is
   not a bar is declared in its spec as sections along z with a cell's own
   bounds (`TurnStockSpec.sections`); `TurnStock::carried` writes a finished
   stock that way for the next chucking, turned end for end, so the planner,
@@ -220,9 +251,20 @@ can say clear, violation or uncertain honestly.
   removes the cutting part's sweep conservatively per ray (outer interval
   from certain, inner from possible) and refuses a move whose neck, shank or
   holder may meet possible material unless one grid proves that sweep
-  empty. The run keeps a **height view**: per Z ray, the top of the certain
-  material from the stock bottom (lower) and of the possible material
-  (upper). It is a valid height-field bound, so planners, the retract
+  empty. In a straight feed down the tool's own axis a part thinner than the
+  cutter follows it into the bore the move itself makes, so only the place it
+  starts from has to be shown empty (`Profile::following`). A tool along no stock axis, or one whose axis turns, takes the
+  general kernel (`src/dexel/pose.rs`; `docs/multi-axis.md`, section 5): each
+  piece of the move is a convex body on a chord, met by each ray in closed
+  form, grown and shrunk by what the piece leaves out; a piece is halved for
+  the rays that need it until its error is within
+  `SweepOptions.axis_error_mm`. Off +Z, what the height view proves along it
+  (a shank or an air move inside passes cut before, an insert's depth) is
+  proven in the setup's own frame (`src/dexel/setup.rs`), and
+  `DexelStock::setup_view` gives a setup the stock's heights along its Z, an
+  upper bound over every column (`src/dexel/view.rs`). The run keeps a
+  **height view**: per Z ray, the top of the certain material from the stock
+  bottom (lower) and of the possible material (upper). It is a valid height-field bound, so planners, the retract
   policy, height-field stock contact, the material verifier and the machine
   replay read it unchanged; its native proof records are added only for moves
   that pass under no material. Frames carry ray changes; receivers derive
@@ -238,6 +280,15 @@ field does not record the mark; the run carries the move. `Stock::preview_sweep`
 refuses a mark over a cell that is or may be cut through, or beyond the
 sheet, so a mark after the cut around it fails in the planned run and in the
 replay of the decoded program.
+
+A laser's power changes on the move (`Event::BeamPower`; #305) belong to the
+move that follows them: the program validator takes no other event between the
+two, a post may write both in one block (GRBL's S word), and the decoded move's
+checked record then holds the change before the motion. The stock removes
+what the beam is on over: a sweep's dark stretches are fed `Rapid` moves,
+which never cut, and the validator refuses a cutting move in the dark and a
+traverse with the beam on. `thermal/fly.rs` reads its own finished sweeps back
+(`check`) against the holes' edges before any of them is given out.
 
 A flat cutter's `MoveKind::Air` also removes nothing. It retains its role through
 posting and decoding. Before accepting it, native stock replay proves the whole
@@ -276,6 +327,20 @@ none (its columns reach its box's faces).
   leaves uncertain is clear when one ray grid proves the swept assembly misses
   possible material (`DexelStock::proves_clear`); violations come from the
   height view's certain material.
+- **One stock for a job's setups** (`src/indexed.rs`, #3, #5): the manifest's
+  `indexed` places the run's setup in the stock's (the part's) coordinates,
+  with the stock the setup before left (`stock_before`, every ray to the last
+  bit), the machine and its joint values, and the setup the machine turns to
+  next. Motions stay in setup coordinates everywhere; `PoseMove::of(motion,
+  frame, ..)` places one in the part, and sweep, contact, travel and gouge
+  proofs take that. The producer plans on a height view along the setup's axis
+  (`DexelStock::setup_view`), taken again before each operation and an upper
+  bound in between; a receiver holds the stock only. The index move is the end
+  of the run it leaves, its beginning marked by an "index" operation control.
+  A checkpoint written while the tool leans holds its direction (flag 4). The
+  run's one check against the finished part is its last verification record
+  (`Check::Solid`), made before the end frame; a run that asks for it does not
+  finish without it.
 - **Tri-dexel material** (`src/dexel/material.rs`,
   `DexelStock::compare_solid`, Python `DexelStockState.compare_solid`):
   dexel stock against a closed triangle mesh of the part with a stated
@@ -399,6 +464,15 @@ none (its columns reach its box's faces).
   refusal says to move the parts, the work offset or the start inside the
   travel (#489).
 
+- **What a swarf pass is allowed** (`src/multiaxis/swarf.rs`, `CertifiedWalls`):
+  a straight flank cannot lie on a twisted wall, and the operation certifies how
+  far it goes in. The checks of the finished part know that wall from the
+  operation itself (`Config.swarf`; the job fills it in, for a posted program and
+  for later setups too) and lay it again, which gives the same certificate. On that
+  wall's faces a move, and the stock, may be that much deeper than the part
+  allows, never more than the operation's `wall_tolerance_mm`; everywhere else
+  the part's own tolerance stands. What was allowed is reported (`deviations`).
+
 ## Posting
 
 1. A `camlib.motion.Program` (typed events: motions, tool changes, spindle,
@@ -413,6 +487,10 @@ none (its columns reach its box's faces).
    controller decoder) reads the written blocks back into motion, which is
    compared with the source move within the machine's tolerance. A mismatch
    fails the post. The decoder never trusts the post that produced the output.
+   On a machine with rotary joints `camlib.multiaxis_post` does both: planned
+   moves of a turning tool are lowered to straight blocks (`src/pose_lowering.rs`)
+   and the decoder finds tip and axis by running the declared joints forward
+   (`Kinematics.pose`), which shares no code with the solving.
 5. Without Python, `src/gcode/` holds a port of the default post and decoder
    (`GCodePost`, `NativeGCodeDecoder`) driven by the same intent checker, and
    `src/post_job.rs` the whole `Job.post_nc` run (stock replay, machine model,

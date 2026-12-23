@@ -39,7 +39,9 @@ pub struct Input {
     pub manifest: StreamManifest,
     /// The program id (the setup id).
     pub program_id: String,
-    /// The setup's work frame; it must equal the machine's `frame`.
+    /// The setup's work frame; it must equal the machine's `frame`. (Setups
+    /// at other angles go to a machine with rotary axes, which the Python post
+    /// writes.)
     pub frame: WorkFrame,
     /// `camlib.post.Machine.to_dict()`.
     pub machine: Value,
@@ -104,7 +106,7 @@ pub fn run(input: &str, cancel: &impl CancelSignal) -> Result<String, String> {
 
 /// An item of the source event stream (`posted.OperationEvents`).
 enum Item {
-    Event(Event),
+    Event(Box<Event>),
     /// An operation ended (segmented runs only).
     Boundary(String),
 }
@@ -121,6 +123,16 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     let kinds: Vec<String> = input.accept.clone();
     if let Some(k) = kinds.iter().find(|k| !ACCEPTABLE.contains(&k.as_str())) {
         return Err(format!("accept takes {ACCEPTABLE:?}, not {k:?}"));
+    }
+    if input
+        .machine
+        .get("kinematics")
+        .is_some_and(|k| !k.is_null())
+    {
+        return Err(
+            "machines with rotary axes are not supported by the Rust post yet: post them with the Python post"
+                .into(),
+        );
     }
     let machine = Machine::from_json(input.machine)?;
     let manifest = input.manifest;
@@ -199,7 +211,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     let mut segment = vec![];
     for item in items {
         match item {
-            Item::Event(e) => segment.push(e),
+            Item::Event(e) => segment.push(*e),
             Item::Boundary(op) => {
                 engine.consume_events(std::mem::take(&mut segment), cancel, |o| {
                     chunks.push(o);
@@ -247,6 +259,15 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         rapid_retracts: true,
         turning: None,
         end_position: None,
+        // The same setup on the same stock; the moves that turn the machine
+        // to the next one are in the program.
+        indexed: manifest
+            .indexed
+            .clone()
+            .map(|setup| crate::indexed::IndexedSetup {
+                next: None,
+                ..setup
+            }),
     };
     let identity_bytes = crate::stream::identity_bytes(&replay)?;
     let mut producer = StreamProducer::new(replay.clone())?;
@@ -288,6 +309,9 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         record(&started)?;
         record(&producer.finish_material_verification(cancel)?)?;
     }
+    if let Some(solid) = producer.finish_solid_verification(cancel)? {
+        record(&solid)?;
+    }
     producer.finish(DEFAULT_FRAME_LIMIT)?;
 
     // Findings, as PostedRun.export gathers them.
@@ -307,6 +331,18 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
                 }
             };
             (Some(material_status(report, proof)), vec![detail])
+        } else if kind == "solid" {
+            let report = &check["report"];
+            let finding = json!({
+                "kind": "part_gouge",
+                "object_id": report["target_id"],
+                "status": report["status"],
+                "detail": report["detail"],
+                "source": "solid",
+                "moves": report["moves"],
+                "solid": report["solid"],
+            });
+            (report["status"].as_str().map(String::from), vec![finding])
         } else if kind == "motion" {
             (motion_status(check), motion_findings(check))
         } else {
@@ -571,7 +607,7 @@ fn operation_events(updates: Vec<Update>, initial: Vec3, segmented: bool) -> Vec
                     continue;
                 }
             }
-            out.push(Item::Event(event));
+            out.push(Item::Event(Box::new(event)));
         }
         if segmented && let Some(h) = held.take() {
             controls = h.into();
@@ -625,7 +661,7 @@ fn operation_events(updates: Vec<Update>, initial: Vec3, segmented: bool) -> Vec
             }
             Update::Motion(motion) => {
                 position = motion.curve.end();
-                out.push(Item::Event(Event::Motion { motion }));
+                out.push(Item::Event(Box::new(Event::Motion { motion })));
             }
         }
     }
@@ -948,9 +984,10 @@ fn unchecked_checks(manifest: &StreamManifest) -> Vec<String> {
         Value::Object(o) => !o.is_empty(),
         _ => true,
     };
+    let given = |k: &str| config.get(k).is_some_and(truthy);
     ["scene", "stock_contact", "material"]
         .into_iter()
-        .filter(|k| !config.get(*k).is_some_and(truthy))
+        .filter(|k| !(given(k) || *k == "material" && given("solid")))
         .map(String::from)
         .collect()
 }
@@ -992,6 +1029,11 @@ fn describe(result: &Finding) -> String {
             .and_then(Value::as_str)
             .unwrap_or("(no object)")
     );
+    if kind == "part_gouge"
+        && let Some(why) = d.get("detail").and_then(Value::as_str)
+    {
+        return format!("{text}: {why}");
+    }
     // Where, by how much, and (when the finding states it) which axis and
     // limit (#489; as `camlib.export.describe`).
     if kind == "machine_travel" {

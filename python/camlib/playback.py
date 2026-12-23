@@ -31,7 +31,8 @@ from .simulation import (
     VerificationUpdate,
     VerificationStream,
     _Decoder,
-    checked_length,
+    motion_seconds,
+    rotary_joints,
 )
 
 
@@ -119,6 +120,7 @@ class RecordedRun:
         turning=None,
         initial_stock=None,
         end_position=None,
+        indexed=None,
         # How often an operation run reports its planning progress
         # (planning_progress()); None: not at all. Never recorded.
         progress_interval_s=0.25,
@@ -142,7 +144,9 @@ class RecordedRun:
         self._cancel = threading.Event()
         # A lathe run's operations are its turning setup's; given motions
         # (a posted program read back) are replayed on its stock instead.
-        self._operations = bool(operations) or turning is not None and motions is None
+        # A mill-turn run's are its job's (camlib.millturn).
+        mill_turned = (indexed or {}).get("mill_turn") is not None
+        self._operations = bool(operations) or (turning is not None or mill_turned) and motions is None
         self._source = iter(()) if motions is None else iter(motions)
         self._available, self._checkpoint_count, self._bytes = 0, 0, 0
         self._control_bytes = 0
@@ -172,6 +176,7 @@ class RecordedRun:
             turning=turning,
             initial_stock=initial_stock,
             end_position=end_position,
+            indexed=indexed,
             _on_spawn=self._spawned,
         )
         self._verification = verification.to_dict() if hasattr(verification, "to_dict") else verification
@@ -366,6 +371,7 @@ class RecordedRun:
                         self._manifest_frame, self._checkpoint_count = simulation.manifest_frame, 1
                         self._condition.notify_all()
                     last_checkpoint, changed_since = 0, 0
+                    joints = rotary_joints(simulation.state._manifest)
                     previous_issue = previous_material = 0
                     # Motion frames are written as they arrive and published
                     # (flushed, then made available to readers) in groups,
@@ -426,6 +432,8 @@ class RecordedRun:
                                 and update.status != "clear"
                                 or data["kind"] == "material"
                                 and any(report[k]["assessment"] != "within_tolerance" for k in ("residual", "gouge"))
+                                or data["kind"] == "solid"
+                                and report["status"] != "clear"
                             )
                             self._quota(len(update.frame.raw) + 48)
                             number = self._verification_count
@@ -457,7 +465,7 @@ class RecordedRun:
                         if rate is None:
                             rate = self.rapid_mm_min
                         # The committed chunk was decoded with its curve checks.
-                        duration = checked_length(update.motion["curve"]) / rate * 60
+                        duration = motion_seconds(update.motion, rate, joints)
                         if not math.isfinite(duration):
                             raise SimulationError("nominal playback duration exceeds numeric range")
                         start_time = pending[-1][1] if pending else self._elapsed
@@ -593,6 +601,8 @@ class RecordedRun:
             and update.status != "clear"
             or data["kind"] == "material"
             and any(report[k]["assessment"] != "within_tolerance" for k in ("residual", "gouge"))
+            or data["kind"] == "solid"
+            and report["status"] != "clear"
         )
         if entry[2] != int(issue) + 2 * int(material):
             raise ProtocolError("verification index/result flags mismatch")
@@ -676,10 +686,30 @@ class RecordedRun:
                 # the existing paged verification journal.
                 result["material"]["finishing"] = {k: v for k, v in report["finishing"].items() if k != "findings"}
 
+        if update.kind == "solid":
+            # The run's last record: the finished part (SolidCheck).
+            report = update.check["report"]
+            result["solid"] = {k: report[k] for k in ("target_id", "status", "detail", "solid")}
+            if report.get("deviations"):
+                result["solid"]["deviations"] = report["deviations"]
+
         issue = low if entry[2] & 1 else entry[5]
         while issue and len(result["samples"]) < sample_limit:
             value, issue_entry = self._verification_record(issue - 1, count)
             data, report = value.check, value.check["report"]
+            if data["kind"] == "solid":
+                result["samples"].append(
+                    dict(
+                        kind="solid",
+                        completed=value.completed,
+                        target_id=report["target_id"],
+                        status=report["status"],
+                        detail=report["detail"][:256],
+                        seconds=self.motion_time(value.completed - 1)[1] if value.completed else 0.0,
+                    )
+                )
+                issue = issue_entry[5]
+                continue
             remaining = sample_limit - len(result["samples"])
             findings = (
                 list(itertools.islice(value.findings(), remaining + 1))

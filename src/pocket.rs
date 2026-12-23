@@ -51,6 +51,8 @@ pub enum Operation<G = crate::surface::SurfaceMesh> {
     Waterline(crate::waterline::WaterlineOperation<G>),
     Trace(crate::trace::TraceOperation),
     Undercut(crate::undercut::UndercutOperation),
+    MultiaxisFinish(crate::multiaxis::finish::MultiaxisFinishOperation<G>),
+    MultiaxisContour(crate::multiaxis::contour::MultiaxisContourOperation<G>),
     ThreadMill(crate::holes::ThreadMillOperation),
     Tapping(crate::holes::TappingOperation),
     Reaming(crate::holes::ReamingOperation),
@@ -58,9 +60,17 @@ pub enum Operation<G = crate::surface::SurfaceMesh> {
     VCarve(crate::vcarve::VCarveOperation),
     ThermalCut(crate::thermal::ThermalCutOperation),
     ThermalMark(crate::thermal_mark::ThermalMarkOperation),
+    BevelCut(Box<crate::thermal::bevel::BevelCutOperation>),
     Probe(crate::probe::ProbeOperation),
     /// The caller's own moves, run unchanged (#157).
     SuppliedToolpath(crate::supplied::SuppliedToolpathOperation),
+    /// Ruled walls cut with the side of a cutter whose axis turns (#6).
+    Swarf(crate::multiaxis::swarf::SwarfOperation<G>),
+    /// Planar work wrapped onto a cylinder, and a mesh roughed and finished
+    /// round a rotary axis (#4).
+    Wrap(crate::wrap::WrapOperation),
+    RotaryRough(crate::rotary::RotaryRoughOperation<G>),
+    RotaryFinish(crate::rotary::RotaryFinishOperation<G>),
 }
 impl<G> Operation<G> {
     /// Hole operations whose retract feed is a declared process parameter
@@ -97,6 +107,8 @@ impl<G> Operation<G> {
             Self::Waterline(op) => Operation::Waterline(op.map_geometry(f)?),
             Self::Trace(op) => Operation::Trace(op),
             Self::Undercut(op) => Operation::Undercut(op),
+            Self::MultiaxisFinish(op) => Operation::MultiaxisFinish(op.map_geometry(f)?),
+            Self::MultiaxisContour(op) => Operation::MultiaxisContour(op.map_geometry(f)?),
             Self::ThreadMill(op) => Operation::ThreadMill(op),
             Self::Tapping(op) => Operation::Tapping(op),
             Self::Reaming(op) => Operation::Reaming(op),
@@ -104,8 +116,13 @@ impl<G> Operation<G> {
             Self::VCarve(op) => Operation::VCarve(op),
             Self::ThermalCut(op) => Operation::ThermalCut(op),
             Self::ThermalMark(op) => Operation::ThermalMark(op),
+            Self::BevelCut(op) => Operation::BevelCut(op),
             Self::Probe(op) => Operation::Probe(op),
             Self::SuppliedToolpath(op) => Operation::SuppliedToolpath(op),
+            Self::Swarf(op) => Operation::Swarf(op.map_geometry(f)?),
+            Self::Wrap(op) => Operation::Wrap(op),
+            Self::RotaryRough(op) => Operation::RotaryRough(op.map_geometry(f)?),
+            Self::RotaryFinish(op) => Operation::RotaryFinish(op.map_geometry(f)?),
         })
     }
 }
@@ -133,6 +150,8 @@ impl Operation {
             Self::Waterline(p) => &p.id,
             Self::Trace(p) => &p.id,
             Self::Undercut(p) => &p.id,
+            Self::MultiaxisFinish(p) => &p.id,
+            Self::MultiaxisContour(p) => &p.id,
             Self::ThreadMill(p) => &p.id,
             Self::Tapping(p) => &p.id,
             Self::Reaming(p) => &p.id,
@@ -140,8 +159,13 @@ impl Operation {
             Self::VCarve(p) => &p.id,
             Self::ThermalCut(p) => &p.id,
             Self::ThermalMark(p) => &p.id,
+            Self::BevelCut(p) => &p.id,
             Self::Probe(p) => &p.id,
             Self::SuppliedToolpath(p) => &p.id,
+            Self::Swarf(p) => &p.id,
+            Self::Wrap(p) => &p.id,
+            Self::RotaryRough(p) => &p.id,
+            Self::RotaryFinish(p) => &p.id,
         }
     }
     pub fn tool(&self) -> &str {
@@ -160,6 +184,8 @@ impl Operation {
             Self::Waterline(p) => &p.tool,
             Self::Trace(p) => &p.tool,
             Self::Undercut(p) => &p.tool,
+            Self::MultiaxisFinish(p) => &p.tool,
+            Self::MultiaxisContour(p) => &p.tool,
             Self::ThreadMill(p) => &p.tool,
             Self::Tapping(p) => &p.tool,
             Self::Reaming(p) => &p.tool,
@@ -167,8 +193,13 @@ impl Operation {
             Self::VCarve(p) => &p.tool,
             Self::ThermalCut(p) => &p.tool,
             Self::ThermalMark(p) => &p.tool,
+            Self::BevelCut(p) => &p.tool,
             Self::Probe(p) => &p.tool,
             Self::SuppliedToolpath(p) => &p.tool,
+            Self::Swarf(p) => &p.tool,
+            Self::Wrap(p) => &p.tool,
+            Self::RotaryRough(p) => &p.tool,
+            Self::RotaryFinish(p) => &p.tool,
         }
     }
     /// The operation's machining limits, if any.
@@ -188,6 +219,7 @@ impl Operation {
             Self::Waterline(p) => p.limits.as_ref(),
             Self::Trace(p) => p.limits.as_ref(),
             Self::Undercut(_) => None,
+            Self::MultiaxisFinish(_) | Self::MultiaxisContour(_) => None,
             Self::ThreadMill(p) => p.limits.as_ref(),
             Self::Tapping(p) => p.limits.as_ref(),
             Self::Reaming(p) => p.limits.as_ref(),
@@ -195,8 +227,13 @@ impl Operation {
             Self::VCarve(p) => p.limits.as_ref(),
             Self::ThermalCut(p) => p.limits.as_ref(),
             Self::ThermalMark(p) => p.limits.as_ref(),
+            Self::BevelCut(p) => p.limits.as_ref(),
             Self::Probe(p) => p.limits.as_ref(),
             Self::SuppliedToolpath(p) => p.limits.as_ref(),
+            Self::Swarf(_) => None,
+            Self::Wrap(p) => p.limits.as_ref(),
+            Self::RotaryRough(p) => p.limits.as_ref(),
+            Self::RotaryFinish(p) => p.limits.as_ref(),
         }
         .filter(|l| !l.is_empty())
     }
@@ -216,6 +253,8 @@ impl Operation {
             Self::Waterline(p) => p.work_offset,
             Self::Trace(p) => p.work_offset,
             Self::Undercut(p) => p.work_offset,
+            Self::MultiaxisFinish(p) => p.work_offset,
+            Self::MultiaxisContour(p) => p.work_offset,
             Self::ThreadMill(p) => p.work_offset,
             Self::Tapping(p) => p.work_offset,
             Self::Reaming(p) => p.work_offset,
@@ -223,8 +262,13 @@ impl Operation {
             Self::VCarve(p) => p.work_offset,
             Self::ThermalCut(p) => p.work_offset,
             Self::ThermalMark(p) => p.work_offset,
+            Self::BevelCut(p) => p.work_offset,
             Self::Probe(p) => p.work_offset,
             Self::SuppliedToolpath(p) => p.work_offset,
+            Self::Swarf(p) => p.work_offset,
+            Self::Wrap(p) => p.work_offset(),
+            Self::RotaryRough(p) => p.work_offset,
+            Self::RotaryFinish(p) => p.work_offset,
         }
     }
 }
@@ -2851,6 +2895,7 @@ impl PocketPlan {
                     kind: MoveKind::Cut,
                     curve: stroke.curve(from),
                     feed_mm_min: Some(o.feed_mm_min),
+                    axis: Default::default(),
                 };
                 let mut work = u64::MAX;
                 if !stock.history_clearance(&swept, self.radius, 0., &mut work, cancel)? {
@@ -3310,6 +3355,7 @@ impl PocketPlan {
             kind: MoveKind::Cut,
             curve: s.curve(z),
             feed_mm_min: Some(self.operation.feed_mm_min),
+            axis: Default::default(),
         };
         if !self.material_on_motion(stock, &candidate, tolerance, cancel)? {
             return Ok(false);
@@ -3385,6 +3431,7 @@ impl PocketPlan {
                         kind: MoveKind::Cut,
                         curve: s.curve(z),
                         feed_mm_min: Some(self.operation.feed_mm_min),
+                        axis: Default::default(),
                     };
                     if proof.may_omit(
                         stock.ok_or("missing empty-cut stock")?,
@@ -3491,6 +3538,7 @@ impl PocketPlan {
                             end: start,
                         },
                         feed_mm_min: Some(self.operation.feed_mm_min),
+                        axis: Default::default(),
                     };
                     if let Some(tolerance) = self.operation.rest_tolerance_mm {
                         link = !self.material_on_motion(
@@ -3539,6 +3587,7 @@ impl PocketPlan {
                                 kind: MoveKind::Link,
                                 curve: curve.clone(),
                                 feed_mm_min: Some(self.operation.feed_mm_min),
+                                axis: Default::default(),
                             };
                             if proof.may_link(
                                 stock.ok_or("missing empty-route stock")?,
@@ -3614,6 +3663,7 @@ impl PocketPlan {
             },
             kind,
             curve,
+            axis: Default::default(),
         };
         if let Some((feed, radius)) = self.exterior_link
             && kind == MoveKind::Link
@@ -3914,6 +3964,7 @@ mod stock_top_tests {
             kind,
             curve: Curve::Line { start, end },
             feed_mm_min: (kind != MoveKind::Rapid).then_some(600.),
+            axis: Default::default(),
         }
     }
 
@@ -3947,7 +3998,8 @@ mod stock_top_tests {
             boundary_slack_mm: 0.,
         };
         let stock = walled();
-        let (spec, bound) = StockTop::prepare(&stock, 8., 1e-5, &scope, &|| false).unwrap();
+        let (spec, bound) =
+            StockTop::prepare(&stock, 8., 1e-5, &scope, &crate::stock::NEVER).unwrap();
         assert_eq!(spec.max_mm[2], 8.);
         let mut bound = bound.unwrap();
         assert_eq!(bound.report.outside_upper_z_mm, Some(60.));
@@ -3960,9 +4012,11 @@ mod stock_top_tests {
         }
         replacement.cells[40 * 120 + 30].upper_mm = 8.0001;
         let replacement = Stock::from_snapshot(replacement).unwrap();
-        let error = bound.validate(&replacement, &|| false).unwrap_err();
+        let error = bound
+            .validate(&replacement, &crate::stock::NEVER)
+            .unwrap_err();
         assert!(error.contains("stock changed after planning"), "{error}");
-        bound.validate(&stock, &|| false).unwrap();
+        bound.validate(&stock, &crate::stock::NEVER).unwrap();
         // Inside the centre set (3 mm in from the edge) at any planned depth.
         bound
             .admit(&motion(MoveKind::Cut, [13., 13., 4.], [19., 27., 4.]))
@@ -3999,15 +4053,15 @@ mod stock_top_tests {
                 &cut,
                 1.,
                 crate::stock::SweepOptions::default(),
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
         stock.apply_delta(&delta).unwrap();
-        bound.validate(&stock, &|| false).unwrap();
+        bound.validate(&stock, &crate::stock::NEVER).unwrap();
         let restored = Stock::from_snapshot(stock.snapshot()).unwrap();
-        let error = bound.validate(&restored, &|| false).unwrap_err();
+        let error = bound.validate(&restored, &crate::stock::NEVER).unwrap_err();
         assert!(error.contains("stock changed during planning"), "{error}");
-        bound.validate(&stock, &|| false).unwrap();
+        bound.validate(&stock, &crate::stock::NEVER).unwrap();
     }
 
     #[test]

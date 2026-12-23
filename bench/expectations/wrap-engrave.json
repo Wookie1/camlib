@@ -1,0 +1,25 @@
+{
+  "name": "wrap-engrave",
+  "operations": {
+    "engrave": {
+      "air_cut_mm": 78.387,
+      "cut_mm": 1152.584,
+      "cycle_seconds_exact_stop": 201.55,
+      "cycle_seconds_tangent": 201.55,
+      "link_mm": 0.0,
+      "moves": 830,
+      "plunges": 42,
+      "rapid_mm": 330.939,
+      "removed_mm3": 0.0,
+      "retracts": 162
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 201.55,
+    "cycle_seconds_tangent": 201.55,
+    "material": null,
+    "moves": 830,
+    "post_error": null,
+    "posted_blocks": 339
+  }
+}

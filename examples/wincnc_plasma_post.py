@@ -364,6 +364,11 @@ class WinCNCPlasmaPost(GCodePost):
 
     def on_beam(self, event):
         m = self.machine
+        if event.power_percent not in (0, 100):
+            raise ValueError(
+                f'the cut asks for {event.power_percent:g} % power, and WinCNC plasma takes no power from the '
+                'program: the torch cuts at its material setup; plan with power_percent=100'
+            )
         self._edge_delay = False
         if event.power_percent == 0:
             self._stretch_open = False

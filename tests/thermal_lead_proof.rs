@@ -232,6 +232,7 @@ fn motion(curve: Curve) -> Motion {
         curve,
         kind: MoveKind::Cut,
         feed_mm_min: Some(2500.),
+        axis: Default::default(),
     }
 }
 

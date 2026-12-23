@@ -10,6 +10,10 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
@@ -422,7 +426,7 @@ fn cold_prefix_publishes_real_stock_before_cache_identity_or_files_and_warm_stil
     let mut producer = StreamProducer::new(m.clone()).unwrap();
     let mut first = false;
     let mut end = None;
-    regeneration::run(&mut producer, directory.options(), &|| false, |frame| {
+    regeneration::run(&mut producer, directory.options(), &NEVER, |frame| {
         match u16::from_le_bytes([frame[10], frame[11]]) {
             1 => {
                 receiver.accept(frame, DEFAULT_FRAME_LIMIT)?;
@@ -483,7 +487,7 @@ fn cold_prefix_without_definite_removal_flushes_at_bound_and_advisory_hints_cann
     let mut receiver = StreamReceiver::new(m.clone()).unwrap();
     let mut producer = StreamProducer::new(m.clone()).unwrap();
     let mut checked = false;
-    regeneration::run(&mut producer, directory.options(), &|| false, |frame| {
+    regeneration::run(&mut producer, directory.options(), &NEVER, |frame| {
         if u16::from_le_bytes([frame[10], frame[11]]) == 1 {
             receiver.accept(frame, DEFAULT_FRAME_LIMIT)?;
             if receiver.completed() == 33 {

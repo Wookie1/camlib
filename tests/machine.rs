@@ -2,6 +2,10 @@
 use camlib::{machine::*, motion::*, stock::*, stream::*, tool::*, verification::Status};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn manifest() -> StreamManifest {
     StreamManifest {
         initial_stock: None,
@@ -51,6 +55,7 @@ fn manifest() -> StreamManifest {
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
     }
 }
 fn box_(lo: Vec3, hi: Vec3) -> Solid {
@@ -126,6 +131,8 @@ fn model() -> Model {
             max_findings: 128,
             stock_contact: camlib::stock_contact::Options::default(),
         },
+        kinematics: None,
+        initial_rotary_rad: None,
     }
 }
 fn definition(m: &Model) -> serde_json::Value {
@@ -156,6 +163,7 @@ fn motion(end: Vec3, rapid: bool) -> Event {
                 end,
             },
             feed_mm_min: if rapid { None } else { Some(100.) },
+            axis: Default::default(),
         },
     }
 }
@@ -171,16 +179,16 @@ fn fixture(m: &mut Model, lo: Vec3, hi: Vec3) {
 #[test]
 fn clear_full_decoded_motion_and_named_spindle_crash() {
     let mut s = session(model());
-    s.event(motion([10., 0., 35.], true), 3, &|| false).unwrap();
-    let r = s.finish(1, &|| false).unwrap();
+    s.event(motion([10., 0., 35.], true), 3, &NEVER).unwrap();
+    let r = s.finish(1, &NEVER).unwrap();
     assert!(r.complete);
     assert_eq!(r.status, Status::Clear);
     assert_eq!(r.decoded_motions, 1);
     let mut m = model();
     fixture(&mut m, [4., -2., 61.], [6., 2., 69.]);
     let mut s = session(m);
-    s.event(motion([10., 0., 35.], true), 3, &|| false).unwrap();
-    let r = s.finish(1, &|| false).unwrap();
+    s.event(motion([10., 0., 35.], true), 3, &NEVER).unwrap();
+    let r = s.finish(1, &NEVER).unwrap();
     let hit = r
         .findings
         .iter()
@@ -195,14 +203,14 @@ fn independent_axes_enclose_dogleg_interior_and_feed_traverses_stay_linear() {
     let mut m = model();
     fixture(&mut m, [9., -0.5, 35.], [11., 0.5, 40.]);
     let mut s = session(m.clone());
-    s.event(motion([20., 20., 35.], true), 0, &|| false)
+    s.event(motion([20., 20., 35.], true), 0, &NEVER)
         .unwrap();
-    assert_eq!(s.finish(1, &|| false).unwrap().status, Status::Clear);
+    assert_eq!(s.finish(1, &NEVER).unwrap().status, Status::Clear);
     m.rapid_mode = RapidMode::AxisIndependent;
     let mut s = session(m.clone());
-    s.event(motion([20., 20., 35.], true), 0, &|| false)
+    s.event(motion([20., 20., 35.], true), 0, &NEVER)
         .unwrap();
-    let r = s.finish(1, &|| false).unwrap();
+    let r = s.finish(1, &NEVER).unwrap();
     assert_eq!(r.status, Status::Uncertain);
     assert!(
         r.findings
@@ -210,17 +218,17 @@ fn independent_axes_enclose_dogleg_interior_and_feed_traverses_stay_linear() {
             .any(|f| f.bodies.contains(&"clamp".to_string()))
     );
     let mut s = session(m);
-    s.event(motion([20., 20., 35.], false), 0, &|| false)
+    s.event(motion([20., 20., 35.], false), 0, &NEVER)
         .unwrap();
-    assert_eq!(s.finish(1, &|| false).unwrap().status, Status::Clear);
+    assert_eq!(s.finish(1, &NEVER).unwrap().status, Status::Clear);
 }
 #[test]
 fn machine_travel_uses_offset_and_gauge_and_checks_curve_interiors() {
     let mut m = model();
     m.axes[2].max_mm = 65.;
     let mut s = session(m);
-    s.event(motion([10., 0., 45.], true), 1, &|| false).unwrap();
-    let r = s.finish(1, &|| false).unwrap();
+    s.event(motion([10., 0., 45.], true), 1, &NEVER).unwrap();
+    let r = s.finish(1, &NEVER).unwrap();
     assert!(
         r.findings
             .iter()
@@ -244,14 +252,15 @@ fn machine_travel_uses_offset_and_gauge_and_checks_curve_interiors() {
                     sweep_rad: -std::f64::consts::PI,
                 },
                 feed_mm_min: Some(100.),
+                axis: Default::default(),
             },
         },
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     assert!(
-        s.finish(1, &|| false)
+        s.finish(1, &NEVER)
             .unwrap()
             .findings
             .iter()
@@ -259,7 +268,7 @@ fn machine_travel_uses_offset_and_gauge_and_checks_curve_interiors() {
     );
 }
 fn travel_finding(s: &mut Session, motions: u64) -> Option<Finding> {
-    s.finish(motions, &|| false)
+    s.finish(motions, &NEVER)
         .unwrap()
         .findings
         .iter()
@@ -273,7 +282,7 @@ fn axis_travel_follows_the_one_travel_rule() {
     // check's tolerance (1e-5 mm) decides nothing.
     let run = |m: Model, tip_z: f64| {
         let mut s = session(m);
-        s.event(motion([10., 0., tip_z], false), 1, &|| false)
+        s.event(motion([10., 0., tip_z], false), 1, &NEVER)
             .unwrap();
         travel_finding(&mut s, 1)
     };
@@ -333,10 +342,10 @@ fn axis_travel_follows_the_one_travel_rule() {
     // beyond it the model is refused.
     let mut m = model();
     m.axes[2].max_mm = 60.;
-    m.prepare(&|| false).map(|_| ()).unwrap();
+    m.prepare(&NEVER).map(|_| ()).unwrap();
     m.axes[2].max_mm = 60. - 1e-9;
     assert!(
-        m.prepare(&|| false)
+        m.prepare(&NEVER)
             .map(|_| ())
             .unwrap_err()
             .contains("initial position inside")
@@ -358,10 +367,10 @@ fn tool_change_routes_and_complete_index_enclosures_are_checked() {
             position_after_mm: [0., 0., 35.],
         },
         2,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
-    let r = s.finish(0, &|| false).unwrap();
+    let r = s.finish(0, &NEVER).unwrap();
     assert_eq!(r.tool_changes, 1);
     assert!(r.findings.iter().any(|f| f.status == Status::Violation
         && f.route.as_deref().unwrap_or("").contains("before_index")));
@@ -377,12 +386,12 @@ fn tool_change_routes_and_complete_index_enclosures_are_checked() {
                 position_after_mm: [0., 0., 35.]
             },
             2,
-            &|| false
+            &NEVER
         )
         .unwrap_err()
         .contains("does not enclose")
     );
-    assert!(s.finish(0, &|| false).is_err());
+    assert!(s.finish(0, &NEVER).is_err());
 }
 #[test]
 fn stock_and_end_routes_and_initial_pose_are_checked() {
@@ -397,9 +406,9 @@ fn stock_and_end_routes_and_initial_pose_are_checked() {
         max_cells: 1000,
     }
     .into();
-    let mut s = Session::new(m.clone(), stock, &definition(&m), &|| false).unwrap();
-    s.event(motion([10., 0., 35.], true), 0, &|| false).unwrap();
-    let r = s.finish(1, &|| false).unwrap();
+    let mut s = Session::new(m.clone(), stock, &definition(&m), &NEVER).unwrap();
+    s.event(motion([10., 0., 35.], true), 0, &NEVER).unwrap();
+    let r = s.finish(1, &NEVER).unwrap();
     assert!(
         r.findings
             .iter()
@@ -410,7 +419,7 @@ fn stock_and_end_routes_and_initial_pose_are_checked() {
     m.program_end_route_mm = vec![[Some(10.), None, None]];
     let mut s = session(m);
     assert!(
-        s.finish(0, &|| false)
+        s.finish(0, &NEVER)
             .unwrap()
             .findings
             .iter()
@@ -421,18 +430,18 @@ fn stock_and_end_routes_and_initial_pose_are_checked() {
 fn malformed_models_missing_registers_and_incomplete_checks_refuse() {
     let mut m = model();
     m.absent_components.remove("enclosure");
-    assert!(m.prepare(&|| false).is_err());
+    assert!(m.prepare(&NEVER).is_err());
     let mut s = session(model());
-    assert!(s.finish(1, &|| false).is_err());
-    assert!(s.finish(0, &|| false).is_err());
+    assert!(s.finish(1, &NEVER).is_err());
+    assert!(s.finish(0, &NEVER).is_err());
     let mut s = session(model());
     assert!(
-        s.event(Event::WorkOffset { number: 2 }, 1, &|| false)
+        s.event(Event::WorkOffset { number: 2 }, 1, &NEVER)
             .is_err()
     );
     let mut m = model();
     m.tools[0].length_register = 2;
-    assert!(Session::new(m.clone(), manifest(), &definition(&m), &|| false).is_err());
+    assert!(Session::new(m.clone(), manifest(), &definition(&m), &NEVER).is_err());
     assert!(model().prepare(&|| true).is_err());
 }
 
@@ -442,21 +451,21 @@ fn table_axis_moves_workpiece_fixture_past_stationary_head() {
     m.axes[0].drive = Drive::Table;
     fixture(&mut m, [4., -2., 61.], [6., 2., 69.]);
     let mut s = session(m.clone());
-    s.event(motion([10., 0., 35.], true), 1, &|| false).unwrap();
-    assert_eq!(s.finish(1, &|| false).unwrap().status, Status::Clear);
+    s.event(motion([10., 0., 35.], true), 1, &NEVER).unwrap();
+    assert_eq!(s.finish(1, &NEVER).unwrap().status, Status::Clear);
     m.bodies.iter_mut().find(|b| b.id == "clamp").unwrap().mount = Mount::Workpiece;
     let mut s = session(m);
-    s.event(motion([10., 0., 35.], true), 1, &|| false).unwrap();
-    assert_eq!(s.finish(1, &|| false).unwrap().status, Status::Violation);
+    s.event(motion([10., 0., 35.], true), 1, &NEVER).unwrap();
+    assert_eq!(s.finish(1, &NEVER).unwrap().status, Status::Violation);
 }
 #[test]
 fn incomplete_replay_preserves_prior_definite_collision() {
     let mut m = model();
     fixture(&mut m, [4., -2., 61.], [6., 2., 69.]);
     let mut s = session(m);
-    s.event(motion([10., 0., 35.], true), 1, &|| false).unwrap();
+    s.event(motion([10., 0., 35.], true), 1, &NEVER).unwrap();
     assert!(
-        s.event(Event::WorkOffset { number: 2 }, 2, &|| false)
+        s.event(Event::WorkOffset { number: 2 }, 2, &NEVER)
             .is_err()
     );
     let r = s.incomplete("wrong offset after collision".into());
@@ -472,15 +481,15 @@ fn work_offset_and_calibration_bounds_affect_machine_clearance() {
     m.initial_axes_mm[0] = 100.;
     fixture(&mut m, [104., -2., 61.], [106., 2., 69.]);
     let mut s = session(m);
-    s.event(motion([10., 0., 35.], true), 1, &|| false).unwrap();
-    assert_eq!(s.finish(1, &|| false).unwrap().status, Status::Violation);
+    s.event(motion([10., 0., 35.], true), 1, &NEVER).unwrap();
+    assert_eq!(s.finish(1, &NEVER).unwrap().status, Status::Violation);
     let mut m = model();
     m.axes[0].max_mm = 10.5;
     m.work_error_min_mm = [-1., 0., 0.];
     m.work_error_max_mm = [1., 0., 0.];
     let mut s = session(m);
-    s.event(motion([10., 0., 35.], true), 1, &|| false).unwrap();
-    assert_eq!(s.finish(1, &|| false).unwrap().status, Status::Uncertain);
+    s.event(motion([10., 0., 35.], true), 1, &NEVER).unwrap();
+    assert_eq!(s.finish(1, &NEVER).unwrap().status, Status::Uncertain);
 }
 
 #[test]
@@ -519,13 +528,14 @@ fn convex_mesh_fixture_and_arc_helix_interiors_are_checked() {
                     kind: MoveKind::Cut,
                     curve,
                     feed_mm_min: Some(100.),
+                    axis: Default::default(),
                 },
             },
             1,
-            &|| false,
+            &NEVER,
         )
         .unwrap();
-        let r = s.finish(1, &|| false).unwrap();
+        let r = s.finish(1, &NEVER).unwrap();
         assert_eq!(r.status, Status::Violation, "{r:?}");
         assert!(
             r.findings
@@ -591,11 +601,14 @@ fn posted(header: &[&str], blocks: &[Block]) -> (Vec<camlib::post::Line>, Vec<ca
                 kind: MoveKind::Rapid,
                 curve: Curve::Line { start, end },
                 feed_mm_min: None,
+                axis: Default::default(),
             }),
             deviation_bound_mm: None,
             control_effects: Some(vec![]),
             cycle_event_index: None,
             opens_cycle: false,
+            seconds: None,
+            axis_move: None,
         });
     }
     (lines, checked)
@@ -610,10 +623,10 @@ fn dialect_definition(m: &Model) -> serde_json::Value {
 /// The machine-travel findings of `blocks` posted to the homed mill.
 fn exact_axes_travel(m: Model, header: &[&str], blocks: &[Block]) -> Vec<Finding> {
     let (lines, checked) = posted(header, blocks);
-    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &|| false).unwrap();
-    s.chunk(&lines, &checked, &|| false).unwrap();
+    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &NEVER).unwrap();
+    s.chunk(&lines, &checked, &NEVER).unwrap();
     let motions = checked.iter().filter(|c| c.motion.is_some()).count() as u64;
-    s.finish(motions, &|| false)
+    s.finish(motions, &NEVER)
         .unwrap()
         .findings
         .iter()
@@ -637,14 +650,14 @@ fn axes_at_home_are_exact_until_a_block_commands_them() {
     // unknown), every position carries the calibration interval: the start
     // at home straddles the X minimum, as the refused job reported.
     let m = homed(WorkFrame::identity());
-    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &|| false).unwrap();
+    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &NEVER).unwrap();
     let (_, checked) = posted(&[], &first);
     for check in &checked {
         let motion = check.motion.clone().unwrap();
-        s.event(Event::Motion { motion }, check.event_index, &|| false)
+        s.event(Event::Motion { motion }, check.event_index, &NEVER)
             .unwrap();
     }
-    let report = s.finish(2, &|| false).unwrap().clone();
+    let report = s.finish(2, &NEVER).unwrap().clone();
     assert_eq!(report.status, Status::Uncertain);
     // Both moves start at home, where the interval straddles the limits: X
     // and Y on their minimums (and Z on its maximum, for the first).
@@ -774,14 +787,14 @@ fn a_commanded_axis_carries_the_interval_and_real_overtravel_is_caught() {
         );
     }
     let (lines, checked) = posted(&[], &[down]);
-    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &|| false).unwrap();
-    s.chunk(&lines[..0], &checked, &|| false).unwrap();
+    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &NEVER).unwrap();
+    s.chunk(&lines[..0], &checked, &NEVER).unwrap();
     assert_eq!(travel_finding(&mut s, 1).unwrap().status, Status::Uncertain);
     // A definition without the dialect's axis words: every block commands
     // every axis.
     let (lines, checked) = posted(&["G21"], &[down]);
-    let mut s = Session::new(m.clone(), manifest(), &definition(&m), &|| false).unwrap();
-    s.chunk(&lines, &checked, &|| false).unwrap();
+    let mut s = Session::new(m.clone(), manifest(), &definition(&m), &NEVER).unwrap();
+    s.chunk(&lines, &checked, &NEVER).unwrap();
     assert_eq!(travel_finding(&mut s, 1).unwrap().status, Status::Uncertain);
     // A declared route waypoint puts its axes back at a machine position:
     // after a tool change whose route homes Z, then X and Y, the next move
@@ -816,9 +829,9 @@ fn a_commanded_axis_carries_the_interval_and_real_overtravel_is_caught() {
             position_after_mm: after,
         }]);
         lines[2].motion_id = None;
-        let mut s = Session::new(m.clone(), stock, &dialect_definition(&m), &|| false).unwrap();
-        s.chunk(&lines, &checked, &|| false).unwrap();
-        let r = s.finish(3, &|| false).unwrap().clone();
+        let mut s = Session::new(m.clone(), stock, &dialect_definition(&m), &NEVER).unwrap();
+        s.chunk(&lines, &checked, &NEVER).unwrap();
+        let r = s.finish(3, &NEVER).unwrap().clone();
         assert_eq!(r.tool_changes, 1);
         r.findings
             .into_iter()
@@ -853,9 +866,9 @@ fn a_block_the_decoder_reads_as_moving_no_axis_commands_none() {
         for line in &mut lines[3..5] {
             line.holds_axes = held;
         }
-        let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &|| false).unwrap();
-        s.chunk(&lines, &checked, &|| false).unwrap();
-        let report = s.finish(2, &|| false).unwrap().clone();
+        let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &NEVER).unwrap();
+        s.chunk(&lines, &checked, &NEVER).unwrap();
+        let report = s.finish(2, &NEVER).unwrap().clone();
         (
             report.status,
             report
@@ -991,6 +1004,7 @@ fn line(id: u64, start: Vec3, end: Vec3, kind: MoveKind) -> Event {
             kind,
             curve: Curve::Line { start, end },
             feed_mm_min: (kind != MoveKind::Rapid).then_some(100.),
+            axis: Default::default(),
         },
     }
 }
@@ -1030,10 +1044,10 @@ fn faced_then(m: Model, last: impl Fn(Vec3) -> (Vec3, MoveKind)) -> (Report, u64
     let mut at = [0., 0., 35.];
     let n = steps.len();
     for (i, (to, kind)) in steps.into_iter().enumerate() {
-        s.event(line(i as u64 + 1, at, to, kind), i, &|| false).unwrap();
+        s.event(line(i as u64 + 1, at, to, kind), i, &NEVER).unwrap();
         at = to;
     }
-    (s.finish(n as u64, &|| false).unwrap().clone(), n as u64)
+    (s.finish(n as u64, &NEVER).unwrap().clone(), n as u64)
 }
 
 fn stock_findings(r: &Report, id: u64) -> Vec<&Finding> {
@@ -1047,9 +1061,9 @@ fn run(m: Model, moves: Vec<Event>) -> Report {
     let mut s = session(m);
     let n = moves.len();
     for (i, e) in moves.into_iter().enumerate() {
-        s.event(e, i, &|| false).unwrap();
+        s.event(e, i, &NEVER).unwrap();
     }
-    s.finish(n as u64, &|| false).unwrap().clone()
+    s.finish(n as u64, &NEVER).unwrap().clone()
 }
 
 #[test]
@@ -1133,11 +1147,14 @@ fn posted_cycle(
                 kind: MoveKind::Rapid,
                 curve: Curve::Line { start: *start, end: *end },
                 feed_mm_min: None,
+                axis: Default::default(),
             }),
             deviation_bound_mm: None,
             control_effects: Some(vec![]),
             cycle_event_index: Some(cycle),
             opens_cycle: false,
+            seconds: None,
+            axis_move: None,
         });
     }
     assert!(after.is_empty(), "the cycle is the last block here");
@@ -1146,10 +1163,10 @@ fn posted_cycle(
 
 fn cycle_travel(m: Model, blocks: &[Block], cycle: usize, covered: &[(Vec3, Vec3)]) -> Vec<Finding> {
     let (lines, checked) = posted_cycle(blocks, cycle, covered);
-    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &|| false).unwrap();
-    s.chunk(&lines, &checked, &|| false).unwrap();
+    let mut s = Session::new(m.clone(), manifest(), &dialect_definition(&m), &NEVER).unwrap();
+    s.chunk(&lines, &checked, &NEVER).unwrap();
     let motions = checked.iter().filter(|c| c.motion.is_some()).count() as u64;
-    s.finish(motions, &|| false)
+    s.finish(motions, &NEVER)
         .unwrap()
         .findings
         .iter()

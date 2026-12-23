@@ -486,6 +486,7 @@ mod tests {
             kind: MoveKind::Cut,
             feed_mm_min: Some(600.),
             curve: Curve::Line { start, end },
+            axis: Default::default(),
         }
     }
 
@@ -500,18 +501,27 @@ mod tests {
         let t = tool("ball6s", 3., 12., 40., 17.5);
         let depth = MoveDepth::new("wl", &t, 1e-5).unwrap();
         let pass = cut("ball6s", [80.405, -4.495, 18.], [80.195, -3.010, 18.]);
-        depth.check(&pass, &block, &|| false).unwrap();
+        depth.check(&pass, &block, &crate::stock::NEVER).unwrap();
         // The stock sweep's own cutting-length check asks the same of the
         // flutes, by the same bound.
         let prepared = t.prepare().unwrap();
-        let sweep =
-            |m: &Motion| block.preview_sweep(&prepared, m, 1., SweepOptions::default(), &|| false);
+        let sweep = |m: &Motion| {
+            block.preview_sweep(
+                &prepared,
+                m,
+                1.,
+                SweepOptions::default(),
+                &crate::stock::NEVER,
+            )
+        };
         sweep(&pass).unwrap();
         // 0.01 mm into the block's outline: refused, naming the corner cell.
         let into = cut("ball6s", [80.405, -4.495, 18.], [80.195, -2.990, 18.]);
         let reach = sweep(&into).unwrap_err();
         assert!(reach.contains("cutting length cannot span"), "{reach}");
-        let error = depth.check(&into, &block, &|| false).unwrap_err();
+        let error = depth
+            .check(&into, &block, &crate::stock::NEVER)
+            .unwrap_err();
         assert!(
             error.contains(
                 "shank (from 12 mm above the tip) would meet remaining stock up to Z30.000"
@@ -546,10 +556,16 @@ mod tests {
         let depth = MoveDepth::new("finish", &t, 1e-5).unwrap();
         let pass = cut("em10", [9.844, -5., 10.044], [69.844, -5., 44.646]);
         let high = stock([80., 60., 45.], 1., ramp);
-        depth.check(&pass, &high, &|| false).unwrap();
+        depth.check(&pass, &high, &crate::stock::NEVER).unwrap();
         let prepared = t.prepare().unwrap();
         let sweep = |m: &Motion, s: &Stock| {
-            s.preview_sweep(&prepared, m, 1., SweepOptions::default(), &|| false)
+            s.preview_sweep(
+                &prepared,
+                m,
+                1.,
+                SweepOptions::default(),
+                &crate::stock::NEVER,
+            )
         };
         sweep(&pass, &high).unwrap();
         // The same step beside the low end, where the shank stands at
@@ -561,7 +577,7 @@ mod tests {
         );
         let reach = sweep(&pass, &low).unwrap_err();
         assert!(reach.contains("cutting length cannot span"), "{reach}");
-        let error = depth.check(&pass, &low, &|| false).unwrap_err();
+        let error = depth.check(&pass, &low, &crate::stock::NEVER).unwrap_err();
         let refusal = ReachRefusal::parse(&error).unwrap();
         assert_eq!(refusal.limit, ReachLimit::Shank);
         assert_eq!(refusal.top_z_mm, 45.);
@@ -595,7 +611,13 @@ mod tests {
             m.id = id;
             m.operation = "rough".into();
             let delta = block
-                .preview_sweep(&rougher, &m, 1., SweepOptions::default(), &|| false)
+                .preview_sweep(
+                    &rougher,
+                    &m,
+                    1.,
+                    SweepOptions::default(),
+                    &crate::stock::NEVER,
+                )
                 .unwrap();
             block.apply_delta(&delta).unwrap();
             x += 2.5;
@@ -604,10 +626,12 @@ mod tests {
         let t = tool("em6", 3., 6., 12., 10.);
         let depth = MoveDepth::new("finish", &t, 1e-5).unwrap();
         let beside = cut("em6", [22.8, 2., 5.], [22.8, 38., 5.]);
-        depth.check(&beside, &block, &|| false).unwrap();
+        depth.check(&beside, &block, &crate::stock::NEVER).unwrap();
         // 0.2 mm into the wall: refused at the wall, by the holder.
         let into = cut("em6", [23.2, 2., 5.], [23.2, 38., 5.]);
-        let error = depth.check(&into, &block, &|| false).unwrap_err();
+        let error = depth
+            .check(&into, &block, &crate::stock::NEVER)
+            .unwrap_err();
         let refusal = ReachRefusal::parse(&error).unwrap();
         assert_eq!(refusal.limit, ReachLimit::Holder);
         assert_eq!(refusal.top_z_mm, 40.);

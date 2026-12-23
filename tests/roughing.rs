@@ -9,6 +9,10 @@ use camlib::{planar::ConstructionOptions, roughing::PreparedRoughingTarget, surf
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::AtomicBool;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 /// Helical entries are emitted one full turn per motion. Number of motions
 /// added by that split: helix motions that continue the previous helix.
 fn continued_entry_turns<'a>(curves: impl IntoIterator<Item = &'a Curve>) -> usize {
@@ -1213,13 +1217,13 @@ fn engagement_front_frustum_clears_every_layer_without_touching_the_part() {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut history: Vec<camlib::motion::Motion> = Vec::new();
     let mut current = m.initial_position_mm;
     let mut nominal = 0.;
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         assert!(history.len() < 60000, "unbounded engagement_front path");
         assert_eq!(motion.id, history.len() as u64 + 1);
         assert_eq!(motion.curve.start(), current);
@@ -1263,12 +1267,12 @@ fn engagement_front_frustum_clears_every_layer_without_touching_the_part() {
             / motion.feed_mm_min.unwrap_or(6000.)
             * 60.;
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(report["completed_layers"], 4);
     let mut helices = 0;
@@ -1346,7 +1350,7 @@ fn engagement_front_ramps_into_the_enclosed_opening_of_the_frustum() {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut history: Vec<camlib::motion::Motion> = Vec::new();
@@ -1360,7 +1364,7 @@ fn engagement_front_ramps_into_the_enclosed_opening_of_the_frustum() {
             .fold(10f64, f64::min)
     };
     let (mut legs, mut air) = (0, 0f64);
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         assert!(history.len() < 60000, "unbounded engagement_front path");
         assert_eq!(motion.curve.start(), current);
         let start = current;
@@ -1415,12 +1419,12 @@ fn engagement_front_ramps_into_the_enclosed_opening_of_the_frustum() {
             legs += 1;
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(report["completed_layers"], 4);
     assert_eq!(report["helical_entries"], 0);
@@ -1472,7 +1476,7 @@ fn engagement_front_ramps_into_the_enclosed_opening_of_the_frustum() {
             refused.stock.height().unwrap(),
             refused.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .map(|_| ())
         .unwrap_err();
@@ -1496,11 +1500,11 @@ fn run_engagement_front(m: &StreamManifest) -> (Vec<camlib::motion::Motion>, f64
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let (mut history, mut nominal) = (Vec::new(), 0.);
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         assert!(history.len() < 60000, "unbounded engagement_front path");
         certify_part(&motion.curve);
         nominal += motion
@@ -1511,7 +1515,7 @@ fn run_engagement_front(m: &StreamManifest) -> (Vec<camlib::motion::Motion>, f64
             / motion.feed_mm_min.unwrap_or(6000.)
             * 60.;
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
@@ -1556,13 +1560,13 @@ fn issue_167_open_block_is_cleared_from_the_stock_edge_within_its_engagement() {
             &stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .unwrap();
         let mut leading = LeadingOracle::new(r, footprint);
         let mut motions = vec![];
         let (mut cut, mut link, mut plunges) = (0., 0., 0);
-        while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+        while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
             assert!(motions.len() < 1000, "unbounded path");
             let c = &motion.curve;
             assert!(
@@ -1608,12 +1612,12 @@ fn issue_167_open_block_is_cleared_from_the_stock_edge_within_its_engagement() {
                 _ => {}
             }
             let delta = stock
-                .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+                .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
                 .unwrap();
             stock.apply_delta(&delta).unwrap();
             motions.push(motion);
         }
-        plan.finish_report(&|| false).unwrap();
+        plan.finish_report(&NEVER).unwrap();
         // Independent of the planner and its proof: the leading contact of
         // every cutting and link stroke, sampled (3 degrees of slack).
         assert!(leading.worst_deg <= limit + 3., "{}", leading.worst_deg);
@@ -1724,7 +1728,7 @@ fn engagement_front_rapid_descent_stops_above_proven_cut_stock() {
             &stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .err()
         .unwrap_or_default()
@@ -1837,7 +1841,7 @@ fn engagement_front_refuses_orbits_empty_cut_omission_and_helix_only_entry() {
             &stock,
             m.initial_position_mm,
             1,
-            &|| false,
+            &NEVER,
         )
         .err()
         .unwrap_or_default()
@@ -3056,7 +3060,7 @@ fn already_cleared_roughing_finishes_without_motion_controls_or_stock_changes() 
             &stock,
             position,
             next_id,
-            &|| false,
+            &NEVER,
         )
         .unwrap_or_else(|e| {
             panic!("already-cleared roughing must complete as a verified no-op: {e}")
@@ -3072,11 +3076,11 @@ fn already_cleared_roughing_finishes_without_motion_controls_or_stock_changes() 
                 <= report["target_z_mm"].as_f64().unwrap()
         );
         assert!(
-            plan.next_motion_with_stock(&stock, &|| false)
+            plan.next_motion_with_stock(&stock, &NEVER)
                 .unwrap()
                 .is_none()
         );
-        plan.finish_report(&|| false).unwrap();
+        plan.finish_report(&NEVER).unwrap();
         let report = serde_json::to_value(plan.report()).unwrap();
         assert_eq!(report["motions"], 0);
         assert_eq!(report["layers"], serde_json::json!([]));
@@ -3096,7 +3100,7 @@ fn empty_roughing_proof_is_strict_and_cannot_cross_stock_instances_or_generation
             s,
             position,
             next_id,
-            &|| false,
+            &NEVER,
         )
     };
     let mut plan = prepare(&stock).unwrap();
@@ -3106,11 +3110,11 @@ fn empty_roughing_proof_is_strict_and_cannot_cross_stock_instances_or_generation
     // Public reconstruction with identical spec/height/generation cannot inherit
     // the live plan's private native-stock proof. A new plan must scan it anew.
     let restored = Stock::from_snapshot(stock.snapshot()).unwrap();
-    assert!(plan.next_motion_with_stock(&restored, &|| false).is_err());
+    assert!(plan.next_motion_with_stock(&restored, &NEVER).is_err());
     assert!(
         prepare(&restored)
             .unwrap()
-            .next_motion_with_stock(&restored, &|| false)
+            .next_motion_with_stock(&restored, &NEVER)
             .unwrap()
             .is_none()
     );
@@ -3118,14 +3122,14 @@ fn empty_roughing_proof_is_strict_and_cannot_cross_stock_instances_or_generation
     different_spec.spec.max_mm[2] = 7.;
     let different_spec = Stock::from_snapshot(different_spec).unwrap();
     assert!(
-        plan.next_motion_with_stock(&different_spec, &|| false)
+        plan.next_motion_with_stock(&different_spec, &NEVER)
             .is_err()
     );
     let floor = pending["target_z_mm"].as_f64().unwrap();
     let mut near = stock.snapshot();
     near.cells.last_mut().unwrap().upper_mm = floor + 4e-5;
     let near = Stock::from_snapshot(near).unwrap();
-    assert!(plan.next_motion_with_stock(&near, &|| false).is_err());
+    assert!(plan.next_motion_with_stock(&near, &NEVER).is_err());
     let error = match prepare(&near) {
         Ok(_) => panic!("air-depth skip tolerance must not prove an empty operation"),
         Err(e) => e,
@@ -3148,22 +3152,23 @@ fn empty_roughing_proof_is_strict_and_cannot_cross_stock_instances_or_generation
         },
         kind: MoveKind::Rapid,
         feed_mm_min: None,
+        axis: Default::default(),
     };
     let delta = advanced
-        .preview_sweep(&m.tools[0].prepare().unwrap(), &air, 1., m.sweep, &|| false)
+        .preview_sweep(&m.tools[0].prepare().unwrap(), &air, 1., m.sweep, &NEVER)
         .unwrap();
     advanced.apply_delta(&delta).unwrap();
     assert_eq!(advanced.cells(), stock.cells());
     assert_ne!(advanced.generation(), stock.generation());
-    assert!(plan.next_motion_with_stock(&advanced, &|| false).is_err());
+    assert!(plan.next_motion_with_stock(&advanced, &NEVER).is_err());
     assert_eq!(serde_json::to_value(plan.report()).unwrap(), pending);
     assert!(
-        plan.next_motion_with_stock(&stock, &|| false)
+        plan.next_motion_with_stock(&stock, &NEVER)
             .unwrap()
             .is_none()
     );
     assert!(plan.finish_report(&|| true).is_err());
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
 }
 
 #[test]
@@ -3207,7 +3212,7 @@ fn empty_roughing_still_validates_tool_source_pose_setup_entry_and_all_strategy_
                     &stock,
                     position,
                     next_id,
-                    &|| false
+                    &NEVER
                 )
                 .is_err(),
                 "invalid authoring case {i}, adaptive={adaptive}"
@@ -3221,7 +3226,7 @@ fn empty_roughing_still_validates_tool_source_pose_setup_entry_and_all_strategy_
                     &stock,
                     initial,
                     next_id,
-                    &|| false
+                    &NEVER
                 )
                 .is_err()
             );
@@ -3235,7 +3240,7 @@ fn empty_roughing_still_validates_tool_source_pose_setup_entry_and_all_strategy_
                 &stock,
                 position,
                 next_id,
-                &|| false
+                &NEVER
             )
             .is_err()
         );
@@ -3250,7 +3255,7 @@ fn empty_roughing_still_validates_tool_source_pose_setup_entry_and_all_strategy_
                 &stock,
                 position,
                 next_id,
-                &|| false
+                &NEVER
             )
             .is_ok()
         );
@@ -3313,7 +3318,7 @@ fn empty_roughing_still_validates_tool_source_pose_setup_entry_and_all_strategy_
                     &stock,
                     position,
                     next_id,
-                    &|| false
+                    &NEVER
                 )
                 .is_err()
             );
@@ -3541,7 +3546,7 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let prepared = serde_json::to_value(plan.report()).unwrap();
@@ -3549,7 +3554,7 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
     let mut count = 0u64;
     let mut curves = Vec::new();
     let mut observed_layers = std::collections::BTreeSet::new();
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         count += 1;
         curves.push(motion.curve.clone());
         // Leave long intervals without readers, then demand the current full
@@ -3576,13 +3581,13 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
             assert_eq!(serde_json::to_value(plan.report()).unwrap(), before);
             assert!(plan.next_motion_with_stock(&stock, &|| true).is_err());
             assert_eq!(serde_json::to_value(plan.report()).unwrap(), before);
-            assert!(plan.next_motion_with_stock(&stock, &|| false).is_err());
+            assert!(plan.next_motion_with_stock(&stock, &NEVER).is_err());
             assert_eq!(serde_json::to_value(plan.report()).unwrap(), before);
-            assert!(plan.finish_report(&|| false).is_err());
+            assert!(plan.finish_report(&NEVER).is_err());
             assert_eq!(serde_json::to_value(plan.report()).unwrap(), before);
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
     }
@@ -3607,12 +3612,12 @@ fn roughing_reports_preserve_progress_across_reads_rejections_and_finalization()
     assert_eq!(drained["geometric_residual_status"], "pending");
     assert!(plan.finish_report(&|| true).is_err());
     assert_eq!(serde_json::to_value(plan.report()).unwrap(), drained);
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let finished = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(finished["geometric_residual_status"], "estimated");
     assert_eq!(finished["layers"], drained["layers"]);
     assert!(
-        plan.next_motion_with_stock(&stock, &|| false)
+        plan.next_motion_with_stock(&stock, &NEVER)
             .unwrap()
             .is_none()
     );
@@ -4304,7 +4309,7 @@ fn engagement_front_link_chip_thinning_needs_a_link_feed() {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .err()
     .unwrap();
@@ -4452,14 +4457,14 @@ fn run_bar_job(
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut history: Vec<camlib::motion::Motion> = Vec::new();
     let mut current = m.initial_position_mm;
     let (mut first_cut, mut first_passes) = (0f64, 0usize);
     let (mut in_cut, mut run_cut, mut run_on_wall) = (false, 0f64, false);
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         assert!(history.len() < 60000, "unbounded engagement_front path");
         assert_eq!(motion.curve.start(), current);
         current = motion.curve.end();
@@ -4514,12 +4519,12 @@ fn run_bar_job(
             (in_cut, run_cut, run_on_wall) = (false, 0., false);
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     let layers = report["layers"].as_array().unwrap();
     assert_eq!(report["completed_layers"], layers.len());
@@ -4684,21 +4689,21 @@ fn engagement_front_empty_step_up_keeps_the_cleared_memory() {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut cut_at = std::collections::HashMap::<u64, f64>::new();
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         if motion.kind == MoveKind::Cut {
             let (a, b) = (motion.curve.start(), motion.curve.end());
             *cut_at.entry(a[2].to_bits()).or_default() += (b[0] - a[0]).hypot(b[1] - a[1]);
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     let layers = report["layers"].as_array().unwrap();
     let ups: Vec<_> = layers
@@ -4757,14 +4762,14 @@ fn run_bar_travel(clearance: Option<f64>) -> (f64, serde_json::Value) {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut history: Vec<camlib::motion::Motion> = Vec::new();
     let mut current = m.initial_position_mm;
     let mut travel = 0.;
     let (r, top) = (3., 12.);
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         assert!(history.len() < 60000, "unbounded engagement_front path");
         assert_eq!(motion.curve.start(), current);
         current = motion.curve.end();
@@ -4812,7 +4817,7 @@ fn run_bar_travel(clearance: Option<f64>) -> (f64, serde_json::Value) {
             }
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         if matches!(motion.kind, MoveKind::Rapid | MoveKind::Retract) {
             assert!(
@@ -4823,7 +4828,7 @@ fn run_bar_travel(clearance: Option<f64>) -> (f64, serde_json::Value) {
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     (travel, serde_json::to_value(plan.report()).unwrap())
 }
 
@@ -4943,7 +4948,7 @@ fn run_bar_clamp(clearance: Option<f64>, ends: bool) -> ClampStats {
         &stock,
         m.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let guard =
@@ -4955,7 +4960,7 @@ fn run_bar_clamp(clearance: Option<f64>, ends: bool) -> ClampStats {
         ..Default::default()
     };
     let mut count = 0;
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         count += 1;
         assert!(count < 60000, "unbounded engagement_front path");
         let (a, b) = (motion.curve.start(), motion.curve.end());
@@ -4982,11 +4987,11 @@ fn run_bar_clamp(clearance: Option<f64>, ends: bool) -> ClampStats {
             }
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., m.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     stats.lowered = report["layers"]
         .as_array()
@@ -5033,10 +5038,10 @@ fn bounded_front_on_large_blank_keeps_independent_pocket_engagement_and_stock_ch
     let prepared = m.tools[0].prepare().unwrap();
     let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
     let mut plan = OperationPlan::prepare_with_stock(m.operations[0].clone(), &m.tools[0], &stock,
-        m.initial_position_mm, 1, &|| false).unwrap();
+        m.initial_position_mm, 1, &NEVER).unwrap();
     let mut leading = LeadingOracle::new(2., [[0., 0.], [1000., 1000.]]);
     let (mut moves, mut cuts) = (0, 0);
-    while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+    while let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap() {
         moves += 1;
         assert!(moves < 2000);
         let c = &motion.curve;
@@ -5057,7 +5062,7 @@ fn bounded_front_on_large_blank_keeps_independent_pocket_engagement_and_stock_ch
             cuts += usize::from(check);
             leading.feed(c, check);
         }
-        let delta = stock.preview_sweep(&prepared, &motion, 1., m.sweep, &|| false).unwrap();
+        let delta = stock.preview_sweep(&prepared, &motion, 1., m.sweep, &NEVER).unwrap();
         stock.apply_delta(&delta).unwrap();
     }
     assert!(cuts > 10);

@@ -351,6 +351,7 @@ fn manifest(stock: RunStockSpec) -> StreamManifest {
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
         version: 1,
         run: RunIdentity {
             id: "run-1".into(),
@@ -444,6 +445,7 @@ fn checks_see_the_real_stock_not_the_box() {
         kind: MoveKind::Cut,
         curve: Curve::Line { start: a, end: b },
         feed_mm_min: Some(1000.),
+        axis: Default::default(),
     };
     let may_cut = |stock: &Stock, m: &Motion| {
         stock
@@ -473,6 +475,7 @@ fn slotted() -> Stock {
             end: [17., 10., 6.],
         },
         feed_mm_min: Some(1000.),
+        axis: Default::default(),
     };
     let delta = stock
         .preview_sweep(&tool, &m, 1., SweepOptions::default(), &never())

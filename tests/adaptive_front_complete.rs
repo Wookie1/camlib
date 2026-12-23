@@ -11,6 +11,10 @@ use camlib::{
     verification::{BodyRole, Options, Prism, Representation, Scene, Status},
 };
 use std::f64::consts::TAU;
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> PlanarRegion {
     PlanarRegion {
         version: 1,
@@ -204,7 +208,7 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
         &stock,
         manifest.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut count = 0;
@@ -215,7 +219,7 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
     let (mut places, mut past_front) = (0, 0);
     let started = std::time::Instant::now();
     loop {
-        let next = plan.next_motion_with_stock(&stock, &|| false);
+        let next = plan.next_motion_with_stock(&stock, &NEVER);
         let motion = match next {
             Ok(Some(m)) => m,
             Ok(None) => break,
@@ -236,7 +240,7 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
             );
         }
         assert!(count < 10000, "front did not complete in bounded work");
-        let checked = verifier.verify_motion(&tool, &motion, &|| false).unwrap();
+        let checked = verifier.verify_motion(&tool, &motion, &NEVER).unwrap();
         assert_eq!(
             checked.status,
             Status::Clear,
@@ -337,7 +341,7 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
             }
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., manifest.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., manifest.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
@@ -350,7 +354,7 @@ fn saved_real_cad_case(conventional: bool, rotated: bool) {
         past_front * 20 <= places,
         "material past straight ahead at {past_front} of {places} places"
     );
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     eprintln!(
         "complete CAD front conventional={conventional},rotated={rotated}, {count} motions: {report}"
@@ -468,13 +472,13 @@ fn adaptive_pocket_completes_disconnected_components_at_two_depths() {
         &stock,
         manifest.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut history = Vec::new();
     let mut floors = std::collections::BTreeSet::new();
     while let Some(motion) = plan
-        .next_motion_with_stock(&stock, &|| false)
+        .next_motion_with_stock(&stock, &NEVER)
         .unwrap_or_else(|e| {
             panic!(
                 "multi-component/depth incomplete at {}: {e}; {}",
@@ -487,7 +491,7 @@ fn adaptive_pocket_completes_disconnected_components_at_two_depths() {
             history.len() < 10000,
             "multi-component/depth did not complete"
         );
-        let checked = verifier.verify_motion(&tool, &motion, &|| false).unwrap();
+        let checked = verifier.verify_motion(&tool, &motion, &NEVER).unwrap();
         assert_eq!(
             checked.status,
             Status::Clear,
@@ -498,12 +502,12 @@ fn adaptive_pocket_completes_disconnected_components_at_two_depths() {
             floors.insert(motion.curve.end()[2] as i32);
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., manifest.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., manifest.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     eprintln!(
         "complete disconnected/depth {} motions: {}",
@@ -613,17 +617,17 @@ fn elongated_pocket_exercises_mandatory_reentry_descent_checks() {
         &stock,
         manifest.initial_position_mm,
         1,
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     let mut history = Vec::new();
     let mut reentry_descents = 0usize;
     while let Some(motion) = plan
-        .next_motion_with_stock(&stock, &|| false)
+        .next_motion_with_stock(&stock, &NEVER)
         .unwrap_or_else(|e| panic!("chambered pocket incomplete at {}: {e}", history.len()))
     {
         assert!(history.len() < 10000, "chambered pocket did not complete");
-        let checked = verifier.verify_motion(&tool, &motion, &|| false).unwrap();
+        let checked = verifier.verify_motion(&tool, &motion, &NEVER).unwrap();
         assert_eq!(
             checked.status,
             Status::Clear,
@@ -646,12 +650,12 @@ fn elongated_pocket_exercises_mandatory_reentry_descent_checks() {
             }
         }
         let delta = stock
-            .preview_sweep(&tool, &motion, 1., manifest.sweep, &|| false)
+            .preview_sweep(&tool, &motion, 1., manifest.sweep, &NEVER)
             .unwrap();
         stock.apply_delta(&delta).unwrap();
         history.push(motion);
     }
-    plan.finish_report(&|| false).unwrap();
+    plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     assert_eq!(report["completed_layers"], 1);
     assert_eq!(report["helical_entries"], 1);

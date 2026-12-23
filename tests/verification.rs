@@ -11,6 +11,10 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Boundary {
     Boundary {
         vertices: vec![[x0, y0, 0.], [x1, y0, 0.], [x1, y1, 0.], [x0, y1, 0.]],
@@ -168,6 +172,7 @@ fn motion(curve: Curve) -> Motion {
         kind: MoveKind::Cut,
         curve,
         feed_mm_min: Some(600.),
+        axis: Default::default(),
     }
 }
 fn line(a: [f64; 3], b: [f64; 3]) -> Motion {
@@ -229,7 +234,7 @@ fn short_holder_hits_tall_fixture_even_when_cutter_clears() {
     let clear = s
         .prepare(Options::default())
         .unwrap()
-        .verify_motion(&long.prepare().unwrap(), &motion, &|| false)
+        .verify_motion(&long.prepare().unwrap(), &motion, &NEVER)
         .unwrap();
     assert_eq!(clear.status, Status::Clear);
 }
@@ -553,7 +558,7 @@ fn normal_acceleration_limits_bind_identity_scope_validation_and_finding_caps() 
         sweep_rad: TAU,
     });
     let report = prepared
-        .verify_motion(&tool().prepare().unwrap(), &m, &|| false)
+        .verify_motion(&tool().prepare().unwrap(), &m, &NEVER)
         .unwrap();
     assert_eq!(report.findings.len(), 1);
     assert!(report.stats.findings_truncated);
@@ -562,7 +567,7 @@ fn normal_acceleration_limits_bind_identity_scope_validation_and_finding_caps() 
     rapid.feed_mm_min = None;
     assert!(
         prepared
-            .verify_motion(&tool().prepare().unwrap(), &rapid, &|| false)
+            .verify_motion(&tool().prepare().unwrap(), &rapid, &NEVER)
             .is_err()
     );
     rapid.curve = Curve::Line {
@@ -570,7 +575,7 @@ fn normal_acceleration_limits_bind_identity_scope_validation_and_finding_caps() 
         end: [1., 0., 0.],
     };
     let report = prepared
-        .verify_motion(&tool().prepare().unwrap(), &rapid, &|| false)
+        .verify_motion(&tool().prepare().unwrap(), &rapid, &NEVER)
         .unwrap();
     assert!(!report.coverage.nominal_normal_accel_checked);
     assert_eq!(report.status, Status::Clear);
@@ -1303,10 +1308,10 @@ fn explicit_target_floor_tolerance_keeps_strict_contact_as_the_default() {
     let prepared = scene(vec![target.clone()]).prepare(options).unwrap();
     assert_ne!(strict.digest(), prepared.digest());
     let tool = tool().prepare().unwrap();
-    let verify = |m: &Motion| prepared.verify_motion(&tool, m, &|| false).unwrap();
+    let verify = |m: &Motion| prepared.verify_motion(&tool, m, &NEVER).unwrap();
     assert_eq!(
         strict
-            .verify_motion(&tool, &floor, &|| false)
+            .verify_motion(&tool, &floor, &NEVER)
             .unwrap()
             .status,
         Status::Uncertain
@@ -1346,7 +1351,7 @@ fn explicit_target_floor_tolerance_keeps_strict_contact_as_the_default() {
     let uncertain = scene(vec![target])
         .prepare(options)
         .unwrap()
-        .verify_motion(&tool, &floor, &|| false)
+        .verify_motion(&tool, &floor, &NEVER)
         .unwrap();
     assert_eq!(uncertain.status, Status::Uncertain);
     let legacy = serde_json::from_value::<Options>(serde_json::json!({
@@ -1367,7 +1372,7 @@ fn target_floor_tolerance_never_relaxes_fixtures_holders_or_work_limits() {
     let fixture = scene(vec![body("fixture", [-2., -1., 2., 1.], [0., 3.])])
         .prepare(options)
         .unwrap()
-        .verify_motion(&tool().prepare().unwrap(), &m, &|| false)
+        .verify_motion(&tool().prepare().unwrap(), &m, &NEVER)
         .unwrap();
     assert_eq!(fixture.status, Status::Uncertain);
     let mut holder_body = body("holder-contact", [2.2, -0.1, 2.4, 0.1], [7., 8.]);
@@ -1378,7 +1383,7 @@ fn target_floor_tolerance_never_relaxes_fixtures_holders_or_work_limits() {
         .verify_motion(
             &tool().prepare().unwrap(),
             &line([0., 0., 0.], [0., 0.01, 0.]),
-            &|| false,
+            &NEVER,
         )
         .unwrap();
     assert_eq!(report.status, Status::Uncertain);
@@ -1396,7 +1401,7 @@ fn target_floor_tolerance_never_relaxes_fixtures_holders_or_work_limits() {
             ..options
         })
         .unwrap()
-        .verify_motion(&tool().prepare().unwrap(), &m, &|| false)
+        .verify_motion(&tool().prepare().unwrap(), &m, &NEVER)
         .unwrap();
     assert_eq!(exhausted.status, Status::Uncertain);
     assert!(exhausted.stats.budget_exhausted);
@@ -1627,7 +1632,7 @@ fn axis_feed_verification_binds_limits_coverage_caps_cancel_and_identity() {
             ..Default::default()
         })
         .unwrap()
-        .verify_motion(&tool().prepare().unwrap(), &m, &|| false)
+        .verify_motion(&tool().prepare().unwrap(), &m, &NEVER)
         .unwrap();
     assert_eq!(capped.findings.len(), 1);
     assert!(capped.stats.findings_truncated);

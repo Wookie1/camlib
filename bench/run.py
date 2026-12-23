@@ -17,7 +17,9 @@ Toolpath data (deterministic for the same inputs):
 Engine performance (wall clock, median of --repeat runs):
   total run time (planning plus streamed simulation), time to the first move,
   each operation's time from its begin to its end in the stream, posting time,
-  and the process's peak memory.
+  and the process's peak memory. For the lathe workloads also the planning time
+  alone and the part of it the rub checks take (the tool's body and holder
+  against the stock at each instant of a cutting move).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import UTC, datetime
+import itertools
 import json
 import os
 import platform
@@ -56,14 +59,16 @@ def _machine(family, program):
     for e in program.events:
         if isinstance(e, ToolChange):
             numbers.setdefault(e.tool, (e.number, e.length_register))
+    # A tool no change calls (one a lathe holds in its turret for other work) gets a number of its own.
+    free = (n for n in itertools.count(1) if all(n not in pair for pair in numbers.values()))
+    for t in program.tools:
+        if t.id not in numbers:
+            numbers[t.id] = (next(free),) * 2
     tools = tuple(
         ToolSetting.for_tool(
-            t,
-            number=numbers.get(t.id, (i, i))[0],
-            length_register=numbers.get(t.id, (i, i))[1],
-            position_after_mm=program.initial_position_mm,
+            t, number=numbers[t.id][0], length_register=numbers[t.id][1], position_after_mm=program.initial_position_mm
         )
-        for i, t in enumerate(program.tools, 1)
+        for t in program.tools
     )
     if family == "lathe":
         # LinuxCNC lathe: radius-mode X, spindle-synchronized threading (G33, its lead word K along the
@@ -255,6 +260,27 @@ def _run_once(workload):
     )
 
 
+def _plan_seconds(manifest):
+    """(planning, its rub checks) of a lathe run's operations, planned once in this process, in seconds."""
+    from camlib._buffers import native
+
+    return native.turn_plan_seconds(manifest.decode())
+
+
+def _rub_check(manifest, repeat, plan_seconds=_plan_seconds):
+    """How long a lathe run's rub checks take (#252): its operations (the run's canonical manifest) planned again,
+    with the checks that hold the tool's body and holder to the stock at each instant timed. Medians of
+    ``repeat`` plans, in seconds, and the checks' share of the planning time. Outside every other figure."""
+    plans = [plan_seconds(manifest) for _ in range(repeat)]
+    planning = statistics.median(p[0] for p in plans)
+    rub = statistics.median(p[1] for p in plans)
+    return dict(
+        planning_seconds=round(planning, 6),
+        rub_check_seconds=round(rub, 6),
+        rub_check_share=round(rub / planning, 4) if planning else None,
+    )
+
+
 def _engagement(run):
     """{operation id: its engagement record}, and the seconds measuring took
     (after the run: none of it is engine time)."""
@@ -279,6 +305,8 @@ def measure(name, repeat):
     program, machine = run["program"], _machine(workload.family, run["program"])
     posting = dict(machine=machine) if workload.posting is None else workload.posting(program, machine)
     machine = posting["machine"]
+    # What writes the program, where that is not `post_program`: a machine with rotary axes, a mill-turn lathe.
+    write = posting.pop("write", None)
 
     from dataclasses import replace
 
@@ -286,9 +314,14 @@ def measure(name, repeat):
     from camlib.post import LoweringOptions, post_program
 
     timing = {}
-    for junction in ("exact_stop", "tangent"):
+    if (seconds := posting.pop("seconds", None)) is not None:
+        # A mill-turn program is timed by its own plan: the schedule has no lathe with a C axis.
+        timing = dict.fromkeys(("exact_stop", "tangent"), seconds)
+    for junction in () if timing else ("exact_stop", "tangent"):
         m = replace(machine, motion_policy=replace(machine.motion_policy, junction_mode=junction))
-        report = schedule(program, m, adjust_feeds=False).report
+        # A rotary joint that cannot follow the feed slows the move, as the post writes it.
+        rotary = machine.kinematics is not None
+        report = schedule(program, m, adjust_feeds=rotary).report
         per_op = defaultdict(float)
         for s in report["segments"]:
             per_op[run["op_of"].get(s["motion_id"], "?")] += s["seconds"]
@@ -299,7 +332,11 @@ def measure(name, repeat):
         try:
             # Arcs not exactly writable at the machine's decimals become
             # checked segments (the real output of a 3-decimal controller).
-            text = "".join(c.text for c in post_program(program, **posting, lowering=LoweringOptions(native_arcs=True)))
+            if write is not None:
+                text = write()
+            else:
+                chunks = post_program(program, **posting, lowering=LoweringOptions(native_arcs=True))
+                text = "".join(c.text for c in chunks)
         except ValueError as error:
             # A program the posting engine refuses is a result, recorded.
             post_error = str(error)
@@ -355,6 +392,9 @@ def measure(name, repeat):
             # Time spent on the contact-angle measure, outside every timed
             # figure above.
             engagement_measure_seconds=round(engagement_seconds, 3) if engagement else None,
+            # A lathe run's planning time and its rub checks' part of it
+            # (`_rub_check`); absent for milling and thermal runs.
+            **(_rub_check(run["state"].canonical_manifest, repeat) if workload.family == "lathe" else {}),
         ),
     )
 

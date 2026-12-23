@@ -1,6 +1,10 @@
 use camlib::{fixtures, motion::*, planar::*, pocket::*, stock::*, tool::*};
 use std::{collections::BTreeSet, sync::atomic::AtomicBool};
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Boundary {
     Boundary {
         vertices: vec![[x0, y0, 0.], [x1, y0, 0.], [x1, y1, 0.], [x0, y1, 0.]],
@@ -404,27 +408,27 @@ fn rest_does_not_advance_on_partial_foreign_or_wrong_tool_commits() {
     let mut wrong_spec = stock();
     wrong_spec.cell_size_mm *= 2.;
     assert!(
-        p.next_motion_with_stock(&Stock::new(wrong_spec).unwrap(), &|| false)
+        p.next_motion_with_stock(&Stock::new(wrong_spec).unwrap(), &NEVER)
             .is_err()
     );
     let assembly = tool();
     let prepared = assembly.prepare().unwrap();
     let motion = loop {
         let motion = p
-            .next_motion_with_stock(&material, &|| false)
+            .next_motion_with_stock(&material, &NEVER)
             .unwrap()
             .unwrap();
         if motion.kind == MoveKind::Cut {
             break motion;
         }
         let delta = material
-            .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &|| false)
+            .preview_sweep(&prepared, &motion, 1., SweepOptions::default(), &NEVER)
             .unwrap();
         material.apply_delta(&delta).unwrap();
     };
     let sweep = |tool: &PreparedAssembly, motion: &Motion, fraction| {
         material
-            .preview_sweep(tool, motion, fraction, SweepOptions::default(), &|| false)
+            .preview_sweep(tool, motion, fraction, SweepOptions::default(), &NEVER)
             .unwrap()
     };
     let full = sweep(&prepared, &motion, 1.);
@@ -439,17 +443,17 @@ fn rest_does_not_advance_on_partial_foreign_or_wrong_tool_commits() {
         let mut invalid = material.clone();
         invalid.apply_delta(&delta).unwrap();
         assert!(
-            p.next_motion_with_stock(&invalid, &|| false).is_err(),
+            p.next_motion_with_stock(&invalid, &NEVER).is_err(),
             "rest advanced past an uncommitted full motion"
         );
     }
     let mut valid = material.clone();
     valid.apply_delta(&full).unwrap();
     let restored = Stock::from_snapshot(valid.snapshot()).unwrap();
-    assert!(p.next_motion_with_stock(&restored, &|| false).is_err());
+    assert!(p.next_motion_with_stock(&restored, &NEVER).is_err());
     material.apply_delta(&full).unwrap();
     let next = p
-        .next_motion_with_stock(&material, &|| false)
+        .next_motion_with_stock(&material, &NEVER)
         .unwrap()
         .unwrap();
     assert_eq!(next.id, motion.id + 1);
@@ -497,6 +501,7 @@ fn rest_requires_fresh_stock_and_conservative_queries_retain_unknown_material() 
             end: [3., 2., 10.],
         },
         feed_mm_min: Some(100.),
+        axis: Default::default(),
     };
     let mut budget = 0;
     assert!(

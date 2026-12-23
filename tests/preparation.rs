@@ -4,6 +4,10 @@ use camlib::{
     stock::{InitialStock, StockSpec},
     surface::SurfaceMesh,
 };
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn mesh() -> SurfaceMesh {
     SurfaceMesh {
         version: 1,
@@ -45,7 +49,7 @@ fn request() -> BlankRequest {
 #[test]
 fn blank_encloses_whole_cells_not_centre_samples() {
     let r = request();
-    let result = enclose_blank(&r, &|| false).unwrap();
+    let result = enclose_blank(&r, &NEVER).unwrap();
     assert_eq!(result.bounds.len(), 9);
     let centre = &result.bounds[4];
     assert!(centre.lower_mm <= 1. + (1. - 0.2) / 2.6);
@@ -53,21 +57,36 @@ fn blank_encloses_whole_cells_not_centre_samples() {
     assert!(centre.upper_mm - centre.lower_mm > 0.38);
 }
 #[test]
+fn a_blank_another_way_up_is_bounded_above_only() {
+    // The same surface as an outer solid: the tops are the same cell by cell,
+    // and nothing is claimed under them.
+    let upright = enclose_blank(&request(), &NEVER).unwrap();
+    let mut r = request();
+    r.source_enclosure = "outer_solid".into();
+    let any = enclose_blank(&r, &NEVER).unwrap();
+    assert!(upright.bounds.iter().any(|b| b.lower_mm > 0.));
+    for (a, b) in upright.bounds.iter().zip(&any.bounds) {
+        assert_eq!((b.lower_mm, b.upper_mm), (0., a.upper_mm));
+    }
+    r.source_enclosure = "closed_mesh".into();
+    assert!(enclose_blank(&r, &NEVER).is_err());
+}
+#[test]
 fn blank_error_is_outer_and_refuses_clipping_or_partial_work() {
     let mut r = request();
     r.declaration.uncertainty_mm = 0.1;
-    let b = enclose_blank(&r, &|| false).unwrap();
+    let b = enclose_blank(&r, &NEVER).unwrap();
     assert!(b.bounds.iter().all(|v| v.lower_mm == 0.));
     r.declaration.uncertainty_mm = 0.3;
     assert!(
-        enclose_blank(&r, &|| false)
+        enclose_blank(&r, &NEVER)
             .unwrap_err()
             .contains("outside")
     );
     r = request();
     r.max_work = 1;
     assert!(
-        enclose_blank(&r, &|| false)
+        enclose_blank(&r, &NEVER)
             .unwrap_err()
             .contains("work limit")
     );
@@ -133,7 +152,7 @@ fn reach_uses_real_shapes_and_deterministic_tested_projection() {
     ] {
         let mut r = reach_request();
         r.tools[0].assembly.cutter.shape = shape;
-        let report = reach(&r, &|| false).unwrap();
+        let report = reach(&r, &NEVER).unwrap();
         assert!(report.complete);
         assert_eq!(report.rows[0].status, "clear", "{:?}", report);
         assert_eq!(report.selected.len(), 1);
@@ -143,13 +162,13 @@ fn reach_uses_real_shapes_and_deterministic_tested_projection() {
 fn reach_never_selects_incomplete_or_unwitnessed_results() {
     let mut r = reach_request();
     r.max_work = 1;
-    let report = reach(&r, &|| false).unwrap();
+    let report = reach(&r, &NEVER).unwrap();
     assert!(!report.complete);
     assert!(report.selected.is_empty());
     assert_eq!(report.rows.len(), 1);
     r = reach_request();
     r.samples[0].point_mm[2] = 0.5;
-    let report = reach(&r, &|| false).unwrap();
+    let report = reach(&r, &NEVER).unwrap();
     assert!(report.selected.is_empty());
     assert!(
         report.rows[0]
@@ -157,7 +176,7 @@ fn reach_never_selects_incomplete_or_unwitnessed_results() {
             .contains(&"source_point_not_witnessed".into())
     );
     r.samples[0].normal = [0., 0., -1.];
-    assert!(reach(&r, &|| false).is_err());
+    assert!(reach(&r, &NEVER).is_err());
 }
 
 #[test]
@@ -205,7 +224,7 @@ fn reach_validates_native_mesh_metadata_facets_and_base() {
     ] {
         let mut request = reach_request();
         edit(&mut request);
-        assert!(reach(&request, &|| false).is_err(), "accepted {name}");
+        assert!(reach(&request, &NEVER).is_err(), "accepted {name}");
     }
 }
 
@@ -233,7 +252,7 @@ fn reach_matches_independent_inclined_plane_contacts_for_all_supported_ends() {
         request.samples[0].point_mm = [0., 0., 20.];
         request.samples[0].normal = [-0.6, 0., 0.8];
         request.tools[0].assembly.cutter.shape = shape;
-        let report = reach(&request, &|| false).unwrap();
+        let report = reach(&request, &NEVER).unwrap();
         assert!(report.complete);
         assert_eq!(report.rows[0].status, "clear", "{report:?}");
         let tip = report.rows[0].tip_mm.unwrap();
@@ -282,7 +301,7 @@ fn reach_rejects_fixture_and_holder_only_approach_obstruction() {
     ] {
         let mut request = reach_request();
         request.scene.bodies.push(fixture(x, z));
-        let report = reach(&request, &|| false).unwrap();
+        let report = reach(&request, &NEVER).unwrap();
         assert!(report.complete);
         assert_eq!(report.rows[0].status, "obstructed", "{report:?}");
         assert!(report.selected.is_empty());
@@ -319,7 +338,7 @@ fn reach_selects_smallest_clear_calibrated_projection_and_breaks_ties_by_id() {
     // At the final tip, the shortest holder reaches this fixture; its cutter
     // and shank are too narrow. Both 25 mm calibrated variants remain clear.
     request.scene.bodies.push(fixture([3., 3.5], [21.5, 22.]));
-    let report = reach(&request, &|| false).unwrap();
+    let report = reach(&request, &NEVER).unwrap();
     assert!(report.complete);
     assert_eq!(report.rows.len(), 4);
     assert_eq!(report.rows[0].tool_id, "short-blocked");
@@ -350,7 +369,7 @@ fn reach_index_setup_is_bounded_before_overlapping_facet_allocations() {
     // Validation plus an entry-count pass; no traversal of ~17 million entries.
     assert!(polls.get() < 2 * count);
     request.max_work = 3 * count as u64;
-    let report = reach(&request, &|| false).unwrap();
+    let report = reach(&request, &NEVER).unwrap();
     assert!(!report.complete);
     assert_eq!(report.rows.len(), 1);
     assert_eq!(report.rows[0].status, "unresolved");
@@ -398,12 +417,12 @@ fn reach_work_budget_covers_curved_preparation_and_pair_queries_together() {
     second.assembly.id = "t2".into();
     request.tools.push(second);
     request.max_work = 6000;
-    let partial = reach(&request, &|| false).unwrap();
+    let partial = reach(&request, &NEVER).unwrap();
     assert!(!partial.complete);
     assert_eq!(partial.rows.len(), 2);
     assert!(partial.selected.is_empty());
     request.max_work = 10000;
-    let complete = reach(&request, &|| false).unwrap();
+    let complete = reach(&request, &NEVER).unwrap();
     assert!(complete.complete);
     assert!(complete.rows.iter().all(|row| row.status == "clear"));
 }
@@ -444,16 +463,16 @@ fn surface_preparation_guards_triangle_and_bvh_allocation_for_both_apis() {
             if bounded {
                 request
                     .surface
-                    .prepare_bounded(0., 1e-6, &mut 0, 1_000_000_000, &|| false)
+                    .prepare_bounded(0., 1e-6, &mut 0, 1_000_000_000, &NEVER)
             } else {
-                request.surface.prepare(0., 1e-6, &|| false)
+                request.surface.prepare(0., 1e-6, &NEVER)
             }
             .err()
             .unwrap()
         });
         assert!(error.contains("surface preparation needs"), "{error}");
     }
-    let error = camlib::resources::with_memory_budget(1024, || enclose_blank(&request, &|| false))
+    let error = camlib::resources::with_memory_budget(1024, || enclose_blank(&request, &NEVER))
         .unwrap_err();
     assert!(error.contains("surface preparation needs"), "{error}");
 }
@@ -493,17 +512,17 @@ fn blank_preparation_and_material_queries_share_the_same_work_counter() {
     let mut work = request.surface.triangles.len() as u64 + 18; // domain scan + nine allocations/validations
     request
         .surface
-        .prepare_bounded(0., 1e-6, &mut work, 100000, &|| false)
+        .prepare_bounded(0., 1e-6, &mut work, 100000, &NEVER)
         .unwrap();
     request.max_work = work;
     // Exactly enough for preparation leaves no work for even the first cell.
     assert!(
-        enclose_blank(&request, &|| false)
+        enclose_blank(&request, &NEVER)
             .unwrap_err()
             .contains("work limit")
     );
     request.max_work = work + 100000;
-    assert_eq!(enclose_blank(&request, &|| false).unwrap().bounds.len(), 9);
+    assert_eq!(enclose_blank(&request, &NEVER).unwrap().bounds.len(), 9);
 }
 
 #[test]
@@ -522,9 +541,9 @@ fn bounded_and_ordinary_surface_preparation_keep_analytic_query_results() {
         triangles: triangles.into(),
         ..mesh()
     };
-    let ordinary = mesh.prepare(0., 1e-6, &|| false).unwrap();
+    let ordinary = mesh.prepare(0., 1e-6, &NEVER).unwrap();
     let bounded = mesh
-        .prepare_bounded(0., 1e-6, &mut 0, 1_000_000_000, &|| false)
+        .prepare_bounded(0., 1e-6, &mut 0, 1_000_000_000, &NEVER)
         .unwrap();
     assert_eq!(ordinary.prism_count(), bounded.prism_count());
     assert_eq!(ordinary.max_z(), bounded.max_z());
@@ -532,7 +551,7 @@ fn bounded_and_ordinary_surface_preparation_keep_analytic_query_results() {
         let exact = at(xy[0], xy[1])[2] + 0.5 * 1.05f64.sqrt();
         for surface in [&ordinary, &bounded] {
             let contact = surface
-                .contact(xy, 0.5, &mut SurfaceWork::default(), &|| false)
+                .contact(xy, 0.5, &mut SurfaceWork::default(), &NEVER)
                 .unwrap();
             assert!((contact.center_z - exact).abs() < 1e-12);
         }
@@ -544,10 +563,10 @@ fn bounded_and_ordinary_surface_preparation_keep_analytic_query_results() {
         [18., 18., 9.],
     ] {
         let a = ordinary
-            .point_distance(point, &mut SurfaceWork::default(), &|| false)
+            .point_distance(point, &mut SurfaceWork::default(), &NEVER)
             .unwrap();
         let b = bounded
-            .point_distance(point, &mut SurfaceWork::default(), &|| false)
+            .point_distance(point, &mut SurfaceWork::default(), &NEVER)
             .unwrap();
         assert!((a.distance_mm - b.distance_mm).abs() < 1e-12);
     }
@@ -579,7 +598,7 @@ fn blank_placement_error_cannot_partially_or_fully_cancel_mesh_error() {
         request.surface.surface_error_mm = 0.1;
         request.declaration.uncertainty_mm = placement_error;
         assert!(
-            enclose_blank(&request, &|| false).is_err(),
+            enclose_blank(&request, &NEVER).is_err(),
             "accepted {placement_error}"
         );
     }
@@ -588,14 +607,14 @@ fn blank_placement_error_cannot_partially_or_fully_cancel_mesh_error() {
     request.declaration.uncertainty_mm = 0.9;
     request.stock.min_mm = [-2.; 3];
     request.stock.max_mm = [5.; 3];
-    let result = enclose_blank(&request, &|| false).unwrap();
+    let result = enclose_blank(&request, &NEVER).unwrap();
     assert_eq!(result.uncertainty_mm, 1.);
     assert_eq!(result.source_id, request.declaration.source_id);
     assert_eq!(result.revision, request.declaration.revision);
     assert_eq!(result.source_sha256, request.declaration.source_sha256);
     request.declaration.uncertainty_mm = 0.91;
     assert!(
-        enclose_blank(&request, &|| false)
+        enclose_blank(&request, &NEVER)
             .unwrap_err()
             .contains("combined finite error")
     );

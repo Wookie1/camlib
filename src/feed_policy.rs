@@ -869,6 +869,7 @@ pub fn apply(
                 | Event::Beam { .. }
                 | Event::BeamMark { .. }
                 | Event::BeamStart { .. }
+                | Event::BeamPower { .. }
                 | Event::HeightControl { .. }
         ) || matches!(e, Event::Motion {motion} if motion.kind == MoveKind::Thread)
     }) {
@@ -895,6 +896,7 @@ pub fn apply(
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
     })?;
     // Initial irregular stock is enclosed by its StockSpec box here. Missing
     // material can only overstate engagement. Supports are added exclusively

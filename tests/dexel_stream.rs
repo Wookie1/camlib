@@ -10,6 +10,7 @@ fn manifest() -> StreamManifest {
         rapid_retracts: false,
         turning: None,
         end_position: None,
+        indexed: None,
         version: 1,
         run: RunIdentity {
             id: "run-1".into(),
@@ -24,6 +25,7 @@ fn manifest() -> StreamManifest {
             cell_size_mm: 0.25,
             max_rays: 1_000_000,
             max_intervals: 10_000_000,
+            blank: None,
         }),
         tools: vec![ToolAssembly {
             id: "t1".into(),
@@ -108,6 +110,7 @@ fn motions() -> Vec<Motion> {
         kind,
         curve,
         feed_mm_min: (kind != MoveKind::Rapid).then_some(1000.),
+        axis: Default::default(),
     })
     .collect()
 }

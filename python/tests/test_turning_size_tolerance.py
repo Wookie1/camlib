@@ -132,6 +132,9 @@ class PlanTest(unittest.TestCase):
                 length_mm=100,
                 insert_thickness_mm=insert.thickness_mm,
                 insert_clearance_deg=insert.clearance_deg,
+                # A negative insert: its clearance is its seat's. (On a flat one its sides rub: 4.76 mm below the edge
+                # at r 15 the work was cut 0.05 of a turn before, 0.0126 mm of a 0.25 mm feed back.)
+                seat=camlib.TurningSeat(-6, -6),
                 **declared,
             )
             return job(profile=SHAFT, tools=(camlib.TurnToolSetting(t, 1, 1),)).plan()

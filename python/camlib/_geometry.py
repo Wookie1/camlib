@@ -7,16 +7,44 @@ These helpers only transform transport; standalone operation dictionaries stay i
 import json
 
 
+def _swarf_slots(op):
+    if op.get('part') is not None:
+        yield op, 'part'
+    for wall in op.get('walls', ()):
+        if 'surface' in wall:
+            yield wall, 'surface'
+
+
 def _slots(manifest):
     for op in manifest.get('operations', ()):
         key = 'target' if op.get('kind') == 'roughing' else 'surface'
-        if op.get('kind') in ('roughing', 'parallel', 'waterline', 'flat', 'deburr') and key in op:
-            yield op, key
+        if op.get('kind') in ('roughing', 'parallel', 'waterline', 'flat', 'deburr', 'rotary_rough', 'rotary_finish'):
+            if key in op:
+                yield op, key
+        if op.get('kind') in ('multiaxis_finish', 'multiaxis_contour'):
+            for key in ('surface', 'part'):
+                if key in op:
+                    yield op, key
+        if op.get('kind') == 'swarf':
+            yield from _swarf_slots(op)
     config = manifest.get('verification') or {}
     for check in config.get('material', ()):
         target = check['target']
         if 'surface' in target:
             yield target, 'surface'
+    if config.get('solid') is not None:
+        yield config['solid'], 'surface'
+    for walls in config.get('swarf', ()):
+        yield from _swarf_slots(walls['operation'])
+
+
+def _own_operation(op):
+    """A copy whose meshes can be replaced without touching the authored dictionary."""
+    op = dict(op)
+    # A swarf operation in the checks' configuration has no kind.
+    if op.get('kind', 'swarf') == 'swarf' and 'walls' in op:
+        op['walls'] = [dict(wall) for wall in op['walls']]
+    return op
 
 
 def share_geometry(manifest):
@@ -28,10 +56,14 @@ def share_geometry(manifest):
     """
     result = dict(manifest)
     if 'operations' in result:
-        result['operations'] = [dict(op) for op in result['operations']]
+        result['operations'] = [_own_operation(op) for op in result['operations']]
     if result.get('verification') is not None:
         config = result['verification'] = dict(result['verification'])
         config['material'] = [dict(check, target=dict(check['target'])) for check in config.get('material', ())]
+        if config.get('solid') is not None:
+            config['solid'] = dict(config['solid'])
+        if config.get('swarf'):
+            config['swarf'] = [dict(w, operation=_own_operation(w['operation'])) for w in config['swarf']]
     slots = list(_slots(result))
     if not slots:
         return result

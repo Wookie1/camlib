@@ -6,6 +6,10 @@ use camlib::{
     verification::{Status, ToolPart},
 };
 use std::{cell::Cell, sync::atomic::AtomicBool};
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn spec(cell: f64) -> StockSpec {
     StockSpec {
         version: 1,
@@ -54,6 +58,7 @@ fn line(a: Vec3, b: Vec3, kind: MoveKind) -> Motion {
         } else {
             Some(100.)
         },
+        axis: Default::default(),
     }
 }
 fn check(stock: &Stock, t: &ToolAssembly, m: &Motion) -> stock_contact::Report {
@@ -177,7 +182,11 @@ fn all_rotational_profiles_and_conical_holder_witnesses_match_analytic_sections(
             } => 0.8 + (z.min(c) * (2. * c - z.min(c))).sqrt(),
             CutterShape::Drill { .. } => z.min(1.),
             CutterShape::Chamfer { .. } => (0.1 + z).min(1.),
-            CutterShape::Lollipop | CutterShape::Dovetail { .. } | CutterShape::Indexable { .. } => {
+            CutterShape::Lollipop
+            | CutterShape::Dovetail { .. }
+            | CutterShape::Barrel { .. }
+            | CutterShape::TaperedBall { .. }
+            | CutterShape::Indexable { .. } => {
                 unreachable!("not among the shapes above")
             }
         };
@@ -327,6 +336,7 @@ fn fed_arc_helix_and_non_xy_holder_hits_are_between_clear_endpoints() {
             kind: MoveKind::Cut,
             curve,
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         };
         let r = check(&s, &t, &m);
         assert_eq!(r.status, Status::Violation, "{r:?}");
@@ -426,7 +436,7 @@ fn repeated_native_cut_proves_a_buried_shank_but_snapshot_and_budget_do_not() {
             &cut,
             1.,
             SweepOptions::default(),
-            &|| false,
+            &NEVER,
         )
         .unwrap();
     s.apply_delta(&delta).unwrap();
@@ -438,7 +448,7 @@ fn repeated_native_cut_proves_a_buried_shank_but_snapshot_and_budget_do_not() {
     assert_eq!(native.status, Status::Clear);
     assert!(native.stats.removal_certificates > 0);
     let mut rebuilt = Stock::from_snapshot(s.snapshot()).unwrap();
-    rebuilt.enable_contact_queries(&|| false).unwrap();
+    rebuilt.enable_contact_queries(&NEVER).unwrap();
     assert_eq!(
         check(&rebuilt, &following, &motion).status,
         Status::Uncertain
@@ -451,7 +461,7 @@ fn repeated_native_cut_proves_a_buried_shank_but_snapshot_and_budget_do_not() {
             max_nodes: 1,
             ..Options::default()
         },
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     assert_eq!(capped.status, Status::Uncertain);

@@ -110,6 +110,7 @@ mod tests {
                 end: [3., 3., 5.],
             },
             feed_mm_min: Some(600.),
+            axis: Default::default(),
         };
         let before = serde_json::to_value(stock.snapshot()).unwrap();
         let mut p = EmptyCutReport::default();

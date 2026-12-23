@@ -94,6 +94,35 @@ class SharedGeometryTest(unittest.TestCase):
             self.assertEqual(len(changed['geometry']), 2 if mesh.triangles[0][0][0].hex().startswith('-') else 1)
             self.assertNotEqual(changed['operations'][0]['surface'], changed['operations'][1]['surface'])
 
+    def test_every_operation_with_a_mesh_is_read_back_from_a_native_manifest(self):
+        # The engine writes every mesh to the shared table, whichever operation holds it: a kind the reader does not
+        # know leaves a definition over, and with it no manifest of such a run can be read (nor its program posted).
+        from support import swarf
+
+        setup = swarf.twisted_setup()
+        with Simulation(**setup, executable=os.environ.get('CAMLIB_TEST_ENGINE')) as sim:
+            (operation,) = sim.state.manifest['operations']
+            self.assertEqual(operation['kind'], 'swarf')
+            part = setup['operations'][0].part.to_dict()
+            for name in ('triangles', 'vertices', 'indices'):
+                self.assertEqual(name in operation['part'], name in part)
+        mesh = SurfaceMesh((((0.0, 0.0, 1.0), (2.0, 0.0, 1.0), (0.0, 2.0, 1.0)),)).to_dict()
+        walls = [dict(kind='face', surface=mesh, ruled_tolerance_mm=0.01)]
+        original = dict(
+            operations=[
+                dict(kind='swarf', walls=walls, part=mesh),
+                dict(kind='rotary_rough', surface=mesh),
+                dict(kind='rotary_finish', surface=mesh),
+            ],
+            verification=dict(material=[], swarf=[dict(operation=dict(walls=walls), earlier=True)]),
+        )
+        before = encoded(original)
+        compact = share_geometry(original)
+        self.assertEqual(encoded(original), before)
+        self.assertEqual(len(compact['geometry']), 1)
+        self.assertNotIn(b'"triangles":', encoded({k: v for k, v in compact.items() if k != 'geometry'}))
+        self.assertEqual(json.loads(encoded(resolve_geometry(json.loads(encoded(compact))))), json.loads(before))
+
     def test_large_native_posted_material_and_fractional_seek(self):
         j = job()
         setup = j.setups[0]

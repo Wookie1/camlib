@@ -173,6 +173,7 @@ fn machine(stock: &mut Stock, start: Vec3, path: &[Vec3]) {
                 end: *end,
             },
             feed_mm_min: Some(500.),
+            axis: Default::default(),
         };
         commit(stock, &em, &m);
         position = *end;

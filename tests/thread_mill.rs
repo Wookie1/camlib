@@ -228,6 +228,7 @@ fn external_thread_goes_down_clockwise_beside_a_cleared_boss() {
                 kind: MoveKind::Cut,
                 curve,
                 feed_mm_min: Some(600.),
+                axis: Default::default(),
             };
             commit(&mut stock, mill, &motion);
         }

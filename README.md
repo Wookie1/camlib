@@ -19,8 +19,8 @@
 
 # camlib
 
-camlib is a CAM engine for three-axis milling, turning and plasma/laser
-cutting that you embed in your own application.
+camlib is a CAM engine for milling on three to five axes, turning, mill-turn
+and plasma/laser cutting that you embed in your own application.
 You describe stock, tools and operations in Python (or Rust); camlib plans the
 toolpaths, simulates material removal while it streams them, checks the moves,
 and writes G-code through a postprocessor you can read and change.
@@ -55,11 +55,17 @@ and writes G-code through a postprocessor you can read and change.
 | Trace / engrave | Open or closed line/arc paths at depth, no radius offset; or the cutter beside an open path (left/right side offset) |
 | Perfect Mondrian partition panel | A pattern: a square divided into 42 rectangles of equal area, no two the same shape (a published, machine-checked partition), its lines engraved (`mondrian_trace`) or marked on sheet (`mondrian_mark`), each line once; no machining benefit claimed |
 | Undercut | T-slot, keyseat, lollipop and dovetail cutters under material, on tri-dexel stock (3D stock that holds undercuts) |
+| Swarf milling | Ruled walls cut with the side of an end mill whose axis follows them, from guide curves or a face of the part; the deviation on a twisted wall certified and held to a stated tolerance |
+| Five-axis finishing, multi-axis contouring | Surfaces and edges with the tool's axis turning: lead and tilt, through a point or curve, tilted away from collisions, smoothed for the machine; ball, bull-nose, flat, barrel and tapered ball cutters, on tri-dexel stock ([how to choose](docs/operations.md#five-axis-finishing-multiaxisfinish-multiaxiscontour)) |
+| Several setups on one stock (3+1, 3+2) | The setups of a part cut one tri-dexel stock, turned by hand or by up to two rotary joints; joint values solved, the turn between setups proven clear, one program for the job ([details](docs/operations.md#several-setups-on-one-stock)) |
+| Wrapped and rotary work | Pockets, contours, traces, chamfers and V-carving wrapped onto a cylinder; roughing and finishing of a mesh round an axis ([details](docs/operations.md#round-a-rotary-axis-wrap-rotaryroughing-rotaryfinishing)) |
+| Mill-turn | Live radial and axial tools with a C axis, and optionally Y, on one stock with the turning ([mill-turn](docs/mill-turn.md)) |
 | Supplied toolpath | Moves planned elsewhere, run unchanged as one operation of the job: same stock simulation, checks, export gate and posting; malformed moves refused by index |
 | Flat-area finishing | Horizontal faces at their exact heights, flat end mills |
 | Parallel, spiral, radial, project, pencil, scallop, waterline, ramp, steep-and-shallow, morph, flow finishing | Triangle-mesh surfaces: ball (certified error), flat and bull-nose end mills; slope limits; rest finishing from the stock |
 | Machining limits | Avoid areas (clamps) and containment regions for every operation, rapids and links |
-| Plasma and laser cutting | Kerf-compensated sheet parts: leads, pierce clearance, inner features first, small holes, micro-joints, common-line cutting, torch height control, programmed or controller heights |
+| Plasma and laser cutting | Kerf-compensated sheet parts: leads, pierce clearance, inner features first, small holes, micro-joints, common-line cutting, torch height control, programmed or controller heights; for lasers power and feed per feature, feed and power ramps at corners and fly cutting of straight-edged holes |
+| Plasma and laser bevels | V, A, Y, X and K weld preparations on a turning and tilting head: the kerf offset in three dimensions, corner loops proven clear, torch clearance at every tilt |
 | Plasma and laser marking | Part numbers and lines marked before the cut, in the marking process the machine declares; marks proven on their parts, the sheet left whole under them |
 | Sheet nesting | Parts with holes and arcs placed on a sheet or remnant (bottom-left fill, declared spacing, margin, rotations and quantities), also in holes of other parts; every layout proven by an independent exact check; unplaced parts refused or listed ([nesting](docs/nesting.md)) |
 | Feeds and speeds | rpm and feed from cutting data (chip thinning, ball effective diameter) |
@@ -68,6 +74,7 @@ and writes G-code through a postprocessor you can read and change.
 
 Turning uses the supplied insert profile for cutting and clearance checks.
 For a straight round-insert cut, a decoded move can also report the taper radius range at a drawing station.
+For an insert known only within a range of nose radii and side directions, the posted program's stock, clearance, gouge, rubbing and surface deviations are bounded over the whole range ([insert ranges](docs/insert-ranges.md)).
 See the [turning insert premises](docs/operations.md#turning-insert-premises).
 
 Every setup (milling, plasma/laser and lathe) runs as one stream: each move
@@ -82,17 +89,24 @@ is decoded again, compared with the plan and replayed on the stock. Exporting
 the program refuses it while a violation or uncertain check result has not
 been accepted on purpose. A declared machine model is required at export;
 missing coverage requires explicit `accept={"unchecked_machine"}`. Head/table
-kinematics, convex mesh fixtures, independent-axis rapid envelopes, absolute
+kinematics with up to two rotary joints, convex mesh fixtures, independent-axis rapid envelopes, absolute
 travel limits and complete declared tool-change/indexing routes apply to actual
 decoded output. [Machine checking](docs/machine.md) explains conservative
-refusals, overhang/rotary limits (#1/#2), and external setup premises.
+refusals, turning tables and heads, overhang limits (#1), and external setup
+premises.
 
 Postprocessors: every machine is a `camlib.post.Machine` with a declared dialect
 (`GCodeDialect.linuxcnc()` for LinuxCNC). Documented Python controller posts:
 GRBL 1.1h (with laser mode), Haas NGC, [Makera Carvera](docs/carvera-post.md), FANUC 0i-MB and FANUC lathes (system A), LNC milling (LNC-M8000),
 Siemens 808D (native and ISO) and Centroid CNC12 (mill, lathe and plasma),
-LinuxCNC QtPlasmaC and WinCNC (plasma). Not
-supported yet: 4/5-axis, undercuts.
+LinuxCNC QtPlasmaC and WinCNC (plasma). Posts for rotary axes: LinuxCNC,
+Haas NGC, FANUC 30i/31i/32i-B, SINUMERIK 840D sl and Centroid CNC12
+([machines with rotary axes](docs/posts.md#machines-with-rotary-axes)); for
+mill-turn: LinuxCNC and Haas lathes.
+How to write a multi-axis job and check a machine's signs before its first cut:
+[multi-axis guide](docs/multi-axis-guide.md). Its limits: at most two rotary
+joints; milling with a leaning or turning tool only on tri-dexel stock; the
+rotary centres are taken as declared.
 Details and limits: [capabilities](docs/library-capabilities.md). Measured
 toolpath quality and engine performance for every toolpath:
 [benchmarks](docs/benchmarks.md).

@@ -4,6 +4,10 @@
 use camlib::{dexel::*, motion::*, stock::*, stream::*, tool::*};
 use std::f64::consts::PI;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 fn assembly(cutter: Cutter) -> Result<PreparedAssembly, String> {
     ToolAssembly {
         id: "t".into(),
@@ -61,6 +65,7 @@ fn line(id: u64, a: Vec3, b: Vec3) -> Motion {
         kind: MoveKind::Cut,
         curve: Curve::Line { start: a, end: b },
         feed_mm_min: Some(300.),
+        axis: Default::default(),
     }
 }
 
@@ -137,6 +142,7 @@ fn undercut_cutters_remove_within_their_bounds() {
             cell_size_mm: 0.25,
             max_rays: 1_000_000,
             max_intervals: 10_000_000,
+            blank: None,
         };
         let mut stock = DexelStock::new(spec.clone()).unwrap();
         // Side cuts where the narrowing part of the cutter lies inside the
@@ -152,7 +158,7 @@ fn undercut_cutters_remove_within_their_bounds() {
         ];
         for m in &moves {
             let d = stock
-                .preview_sweep(&tool, m, 1., SweepOptions::default(), &|| false)
+                .preview_sweep(&tool, m, 1., SweepOptions::default(), &NEVER)
                 .unwrap();
             stock.apply_delta(&d).unwrap();
         }
@@ -219,7 +225,7 @@ fn height_field_refuses_narrowing_cutters() {
                 &line(1, [-5., 3., 1.5], [15., 3., 1.5]),
                 1.,
                 SweepOptions::default(),
-                &|| false,
+                &NEVER,
             )
             .unwrap_err();
         assert!(e.contains("tri-dexel"), "{e}");
@@ -240,6 +246,7 @@ fn height_field_refuses_narrowing_cutters() {
             rapid_retracts: false,
             turning: None,
             end_position: None,
+            indexed: None,
         };
         let e = StreamReceiver::new(manifest).err().unwrap();
         assert!(e.contains("tri-dexel"), "{e}");

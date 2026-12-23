@@ -331,6 +331,7 @@ fn a_tool_length_set_after_probing_the_work_offset_is_refused() {
                     end: [0., 0., 50.],
                 },
                 feed_mm_min: None,
+                axis: Default::default(),
             },
         });
         out

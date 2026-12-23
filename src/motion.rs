@@ -1,5 +1,7 @@
 //! Controller-independent tip motion in mm, feed in mm/min, angles in radians.
 //! These contracts validate geometry/state, not collision-free machining.
+use crate::dynamics::RotaryProgram;
+use crate::pose_lowering::Pointing;
 use crate::tool::{ToolAssembly, valid_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -77,7 +79,7 @@ impl Bounds3 {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PreparedCurve {
     curve: Curve,
     radius: f64,
@@ -232,6 +234,18 @@ impl Curve {
 }
 
 impl PreparedCurve {
+    /// How far a stretch of the curve, `share` of its length, strays from its
+    /// chord at equal parameter: the error of linear interpolation, r a^2 / 8
+    /// for an arc of radius r turning by a (a helix's rise is linear).
+    pub fn chord_error(&self, share: f64) -> f64 {
+        match self.curve {
+            Curve::Line { .. } => 0.,
+            Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. } => {
+                let turn = sweep_rad * share;
+                self.radius * turn * turn / 8.
+            }
+        }
+    }
     pub fn curve(&self) -> &Curve {
         &self.curve
     }
@@ -582,6 +596,46 @@ impl MoveKind {
     }
 }
 
+/// What the tool's axis does during a move (#2; `docs/multi-axis.md` 3.1).
+/// The axis is the unit vector from the tip toward the spindle, in the
+/// program's coordinates. Every law but the first has a straight tip line:
+/// the curve's two ends are the tip's. (Rotary joints that stand still, `from`
+/// equal to `to`, may run an arc: a program read back, whose rotary words put
+/// the tool as near the program's +Z as they can say.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "law", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AxisLaw {
+    /// Along the program's +Z throughout: all three-axis and indexed work.
+    #[default]
+    Fixed,
+    /// From `start`, at a constant rate about the fixed unit vector `about`,
+    /// by `angle_rad` in all: what a planner plans.
+    Turn {
+        start: Vec3,
+        about: Vec3,
+        angle_rad: f64,
+    },
+    /// The rotary joints move linearly from one set of values to the other
+    /// while the tip runs its straight line: a controller in tool centre
+    /// point mode. The machine's kinematics give the axis.
+    TipLine {
+        from_rad: [f64; 2],
+        to_rad: [f64; 2],
+    },
+    /// Every joint, linear and rotary, moves linearly: a controller without
+    /// that mode, and rapids. The tip is on the curve's line only at its two
+    /// ends; `kinematics::PoseMove` gives where it is between them.
+    Joints {
+        from_rad: [f64; 2],
+        to_rad: [f64; 2],
+    },
+}
+impl AxisLaw {
+    pub fn is_fixed(&self) -> bool {
+        matches!(self, Self::Fixed)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Motion {
@@ -591,6 +645,10 @@ pub struct Motion {
     pub kind: MoveKind,
     pub curve: Curve,
     pub feed_mm_min: Option<f64>,
+    /// Left out of the written form when fixed, so a three-axis program is
+    /// written as it always was.
+    #[serde(default, skip_serializing_if = "AxisLaw::is_fixed")]
+    pub axis: AxisLaw,
 }
 
 impl Motion {
@@ -606,11 +664,92 @@ impl Motion {
                 && self.id == planned.id
                 && self.operation == planned.operation
                 && self.tool == planned.tool
-                && self.curve == planned.curve)
+                && self.curve == planned.curve
+                && self.axis == planned.axis)
+    }
+    /// The tool axis law is well formed and one this kind of move may have.
+    pub fn validate_axis(&self) -> Result<(), String> {
+        let refuse = |why: &str| Err(format!("motion {}: {why}", self.id));
+        let angles =
+            |a: &[f64; 2], b: &[f64; 2]| a.iter().chain(b).all(|v| v.is_finite() && v.abs() <= 1e6);
+        match &self.axis {
+            AxisLaw::Fixed => return Ok(()),
+            AxisLaw::Turn {
+                start,
+                about,
+                angle_rad,
+            } => {
+                // Numeric safety: unit vectors up to their rounding, as a
+                // work frame's.
+                if [start, about].iter().any(|v| {
+                    let square = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                    !square.is_finite() || (square - 1.).abs() > 1e-12
+                }) {
+                    return refuse(
+                        "the tool axis and the direction it turns about must be unit vectors",
+                    );
+                }
+                if !angle_rad.is_finite() || angle_rad.abs() > TAU {
+                    return refuse(
+                        "the tool axis turns by a finite angle, one turn at most, in one move",
+                    );
+                }
+            }
+            AxisLaw::TipLine { from_rad, to_rad } | AxisLaw::Joints { from_rad, to_rad } => {
+                if !angles(from_rad, to_rad) {
+                    return refuse("rotary joint values must be finite angles");
+                }
+            }
+        }
+        let standing =
+            matches!(&self.axis, AxisLaw::Joints { from_rad, to_rad } if from_rad == to_rad);
+        if !standing && !matches!(self.curve, Curve::Line { .. }) {
+            return refuse("a move whose tool axis turns has a straight tip line");
+        }
+        // A tool that stands along one direction, whatever it is, may also be
+        // tapped with, or shifted with its spindle stopped.
+        let held = match &self.axis {
+            AxisLaw::Fixed => true,
+            AxisLaw::Turn { angle_rad, .. } => *angle_rad == 0.,
+            AxisLaw::TipLine { from_rad, to_rad } | AxisLaw::Joints { from_rad, to_rad } => {
+                from_rad == to_rad
+            }
+        };
+        let may = match self.kind {
+            MoveKind::Rapid
+            | MoveKind::Cut
+            | MoveKind::Plunge
+            | MoveKind::Lead
+            | MoveKind::Link
+            | MoveKind::Retract => true,
+            MoveKind::Tap | MoveKind::Shift => held,
+            // Rotary joints that stand still, as a program is read back.
+            _ => standing,
+        };
+        if !may {
+            return refuse(
+                "the tool axis stays fixed during an air, tapping, threading, probing, marking or oriented move",
+            );
+        }
+        Ok(())
+    }
+    /// [`Self::validate_pose_feed`], for a consumer that reads the move as a
+    /// tip curve with the tool along the program's +Z. A move whose axis
+    /// turns is refused here, so nothing takes it for a three-axis one.
+    pub fn validate_feed(&self, max_feed_mm_min: Option<f64>) -> Result<(), String> {
+        if !self.axis.is_fixed() {
+            return Err(format!(
+                "motion {}: the tool axis turns during this move, and this check reads three-axis moves only",
+                self.id
+            ));
+        }
+        self.validate_pose_feed(max_feed_mm_min)
     }
     /// Check interpolation/feed semantics independently of stock or program state.
     /// A fed clearance traverse keeps Rapid intent and never authorizes cutting.
-    pub fn validate_feed(&self, max_feed_mm_min: Option<f64>) -> Result<(), String> {
+    /// For a consumer that takes the tool's whole motion, its axis included.
+    pub fn validate_pose_feed(&self, max_feed_mm_min: Option<f64>) -> Result<(), String> {
+        self.validate_axis()?;
         if self.kind == MoveKind::Air
             && (self.curve.start()[2] != self.curve.end()[2]
                 || !matches!(
@@ -742,6 +881,17 @@ pub enum Event {
     Beam {
         power_percent: f64,
     },
+    /// The beam's power from the start of the next move on, without the
+    /// machine stopping: a laser's ramp at a corner, or 0, dark, over the
+    /// webs of a fly-cut sweep. The next event is that move, and it is fed.
+    /// From the beam off only 0 is taken: the beam is then armed dark, to
+    /// come on at a move, where `Beam` fires it at rest. `Beam {
+    /// power_percent: 0 }` turns it off. Only fed traverses run dark, and no
+    /// traverse with the beam on. A post writes it only where its controller
+    /// documents a power change that moves on (`beam_power_moving`).
+    BeamPower {
+        power_percent: f64,
+    },
     /// Torch height control (THC) on or off, while the beam is on.
     HeightControl {
         on: bool,
@@ -815,6 +965,16 @@ pub enum Event {
     Probe {
         cycle: crate::probe::ProbeCycle,
         covers: u32,
+    },
+    /// The brake of the rotary joint `joint` (its word: A, B or C) on or
+    /// off, between moves: off before the joint turns to another setup and on
+    /// again once it stands (Haas, Mill Operator's Manual, Next Generation
+    /// Control, 2020, p. 245: "M10/M11 engages/disengages the fourth axis
+    /// brake. M12/M13 engages/disengages the fifth axis brake"). Only where
+    /// the machine declares that its program works the brake.
+    RotaryClamp {
+        joint: String,
+        on: bool,
     },
 }
 
@@ -1115,6 +1275,11 @@ pub struct ProgramValidator {
     beam_on: bool,
     /// The beam is on in the marking process (`Event::BeamMark`).
     beam_marking: bool,
+    /// The power the last `Event::BeamPower` set (none: the beam was fired
+    /// or turned off by another event since), and whether the move that
+    /// takes it up is still to come.
+    beam_level: Option<f64>,
+    beam_change: bool,
     height_control: bool,
     /// Probe tools, and every tool's cutter radius (a probe's ball).
     probes: HashSet<String>,
@@ -1125,10 +1290,23 @@ pub struct ProgramValidator {
     /// radius a tool setter stored.
     probed_offsets: Vec<u8>,
     radius_set: HashSet<String>,
+    /// Where the tool points, on a machine with rotary joints.
+    pointing: Option<Pointing>,
     pub summary: ProgramSummary,
 }
 impl ProgramValidator {
+    /// A program of a machine without rotary joints: the tool along its +Z.
     pub fn new(program: &Program, capabilities: Option<&Capabilities>) -> Result<Self, String> {
+        Self::for_machine(program, capabilities, None)
+    }
+    /// With `rotary`, a program on a machine with rotary joints: its frame may
+    /// be at any angle in the part, its moves may turn the tool axis, and
+    /// each begins with the tool where the one before left it.
+    pub fn for_machine(
+        program: &Program,
+        capabilities: Option<&Capabilities>,
+        rotary: Option<&RotaryProgram>,
+    ) -> Result<Self, String> {
         // The tolerance as `Curve::prepare` bounds it: numeric safety below,
         // camlib's coarsest proven tolerance above.
         if program.version != 1
@@ -1144,11 +1322,11 @@ impl ProgramValidator {
         program.frame.validate()?;
         if let Some(c) = capabilities {
             c.validate()?;
-            // Initial three-axis profile: manual setup/work coordinates must
-            // already align their tool axis with machine +Z.
-            // Upright up to rounding (numeric safety).
-            if distance(program.frame.z, [0., 0., 1.]) > 1e-12 {
-                return Err("three-axis profile does not support tilted tool axis".into());
+            // Without rotary joints nothing turns the part or the spindle, so
+            // the setup's tool axis must already be along the machine's +Z,
+            // up to rounding (numeric safety).
+            if rotary.is_none() && distance(program.frame.z, [0., 0., 1.]) > 1e-12 {
+                return Err("the setup's Z axis is tilted, and the machine declares no rotary joints to turn it to the spindle: declare them (Machine.kinematics), or clamp the part with this side up and give the setup an upright frame".into());
             }
         }
         let mut tools = HashSet::new();
@@ -1188,6 +1366,8 @@ impl ProgramValidator {
                 .collect(),
             beam_on: false,
             beam_marking: false,
+            beam_level: None,
+            beam_change: false,
             height_control: false,
             probes: program
                 .tools
@@ -1203,6 +1383,9 @@ impl ProgramValidator {
             probe_legs: Default::default(),
             probed_offsets: vec![],
             radius_set: HashSet::new(),
+            pointing: rotary
+                .map(|rotary| Pointing::new(&program.frame, rotary))
+                .transpose()?,
             summary: ProgramSummary {
                 motions: 0,
                 events: 0,
@@ -1246,12 +1429,15 @@ impl ProgramValidator {
         let mut oriented = self.oriented;
         let mut beam_on = self.beam_on;
         let mut beam_marking = self.beam_marking;
+        let mut beam_level = self.beam_level;
+        let mut beam_change = self.beam_change;
         let mut height_control = self.height_control;
         let mut css = self.css;
         let mut feed_rev = self.feed_rev;
         let mut probe_legs = self.probe_legs.clone();
         let mut probed_offsets = self.probed_offsets.clone();
         let mut radius_set = self.radius_set.clone();
+        let mut pointing = self.pointing.clone();
         let beam_tool = |t: &Option<String>| t.as_ref().is_some_and(|t| self.beams.contains(t));
         let tools = &self.tools;
         let capabilities = self.capabilities.as_ref();
@@ -1291,7 +1477,13 @@ impl ProgramValidator {
                     "only oriented-spindle shifts until the spindle restarts after an oriented stop",
                 ));
             }
+            if beam_change && !matches!(event, Event::Motion { .. }) {
+                return Err(error(
+                    "a beam power change takes effect at the start of a move: the next event must be that move",
+                ));
+            }
             let mut in_probe = false;
+            let in_cycle = covered > 0;
             if covered > 0 {
                 if let Some(leg) = probe_legs.pop_front() {
                     // A probing cycle covers exactly the moves it lays out.
@@ -1491,6 +1683,36 @@ impl ProgramValidator {
                     }
                     beam_on = *power_percent > 0.;
                     beam_marking = false;
+                    beam_level = None;
+                }
+                Event::BeamPower { power_percent } => {
+                    // A percentage, as for `Beam`.
+                    if !power_percent.is_finite() || !(0. ..=100.).contains(power_percent) {
+                        return Err(error("beam power must be 0..100 percent"));
+                    }
+                    if !beam_tool(&active_tool) {
+                        return Err(error(
+                            "the beam needs an active beam tool (torch or laser head)",
+                        ));
+                    }
+                    if beam_marking {
+                        return Err(error(
+                            "the beam is on in the marking process: its power changes only between marks",
+                        ));
+                    }
+                    if !beam_on && *power_percent != 0. {
+                        return Err(error(
+                            "a power change on the move needs the beam fired first (Beam), or armed dark (a change to 0)",
+                        ));
+                    }
+                    if height_control && *power_percent == 0. {
+                        return Err(error(
+                            "turn torch height control off before the beam goes dark",
+                        ));
+                    }
+                    beam_on = true;
+                    beam_level = Some(*power_percent);
+                    beam_change = true;
                 }
                 Event::BeamStart { power_percent } => {
                     // A percentage, as for `Beam`.
@@ -1511,6 +1733,7 @@ impl ProgramValidator {
                     }
                     beam_on = true;
                     beam_marking = false;
+                    beam_level = None;
                 }
                 Event::BeamMark {
                     power_percent,
@@ -1542,6 +1765,7 @@ impl ProgramValidator {
                     }
                     beam_on = true;
                     beam_marking = true;
+                    beam_level = None;
                 }
                 Event::HeightControl { on } => {
                     if *on && !beam_on {
@@ -1825,6 +2049,13 @@ impl ProgramValidator {
                     probe_legs = legs.into();
                     covered = *covers;
                 }
+                Event::RotaryClamp { joint, .. } => {
+                    if !matches!(joint.as_str(), "A" | "B" | "C") {
+                        return Err(error(
+                            "a rotary brake is that of joint A, B or C (its controller word)",
+                        ));
+                    }
+                }
                 Event::Motion { motion: m } => {
                     let m_error = |message: &str| {
                         format!(
@@ -1845,6 +2076,20 @@ impl ProgramValidator {
                         return Err(m_error(
                             "discontinuous motion start; declare tool-tip reset with a tool change",
                         ));
+                    }
+                    // A compensated path and a canned cycle are defined with
+                    // the tool along the axis square to their plane.
+                    if !m.axis.is_fixed() {
+                        if compensation != CompensationSide::Off || compensation_move {
+                            return Err(m_error(
+                                "cutter compensation is on, and it is not defined while the tool axis turns: turn it off before the rotary joints move",
+                            ));
+                        }
+                        if in_cycle {
+                            return Err(m_error(
+                                "the tool axis turns inside a canned cycle: write its moves out",
+                            ));
+                        }
                     }
                     if compensation != CompensationSide::Off || compensation_move {
                         let (start, end) = (m.curve.start(), m.curve.end());
@@ -1917,13 +2162,46 @@ impl ProgramValidator {
                         }
                         compensation_move = false;
                     }
-                    let curve = m
-                        .curve
-                        .prepare(self.tolerance_mm)
-                        .map_err(|e| m_error(&e))?;
+                    // The tip may stand still while the tool axis turns.
+                    let in_place = !m.axis.is_fixed()
+                        && point_ok(m.curve.start())
+                        && point_ok(m.curve.end())
+                        && distance(m.curve.start(), m.curve.end()) < MIN_LINE_MM;
+                    let length_mm = if in_place {
+                        0.
+                    } else {
+                        m.curve
+                            .prepare(self.tolerance_mm)
+                            .map_err(|e| m_error(&e))?
+                            .length_mm()
+                    };
                     // Numeric safety here; the machine's maximum feed below,
                     // where what makes up the feed can be named.
-                    m.validate_feed(None).map_err(|e| m_error(&e))?;
+                    if let Some(pointing) = &mut pointing {
+                        m.validate_pose_feed(None)
+                            .and_then(|()| pointing.follow(m))
+                            .map_err(|e| m_error(&e))?;
+                    } else {
+                        m.validate_feed(None).map_err(|e| m_error(&e))?;
+                    }
+                    if beam_change && m.feed_mm_min.is_none() {
+                        return Err(m_error(
+                            "the move a beam power change belongs to must be fed: a rapid runs at the machine's own speed",
+                        ));
+                    }
+                    beam_change = false;
+                    if let Some(level) = beam_level {
+                        if m.kind.is_rapid() && level > 0. {
+                            return Err(m_error(
+                                "a traverse with the beam on: change its power to 0 first",
+                            ));
+                        }
+                        if !m.kind.is_rapid() && level == 0. {
+                            return Err(m_error(
+                                "a cutting motion with the beam dark: change its power first",
+                            ));
+                        }
+                    }
                     if m.kind == MoveKind::Shift {
                         // On the ray from the oriented stop away from the edge.
                         let Some((stop, edge)) = oriented else {
@@ -2022,7 +2300,7 @@ impl ProgramValidator {
                         }
                     }
                     if m.kind.is_rapid() {
-                        summary.rapid_length_mm += curve.length_mm();
+                        summary.rapid_length_mm += length_mm;
                     } else {
                         if m.kind == MoveKind::Thread && !matches!(m.curve, Curve::Line { .. }) {
                             return Err(m_error("a threading move is a straight line"));
@@ -2072,7 +2350,7 @@ impl ProgramValidator {
                                 return Err(m_error("cutting motion requires running spindle"));
                             }
                         }
-                        summary.fed_length_mm += curve.length_mm();
+                        summary.fed_length_mm += length_mm;
                     }
                     if let Some(c) = capabilities {
                         match m.curve {
@@ -2144,12 +2422,15 @@ impl ProgramValidator {
         self.oriented = oriented;
         self.beam_on = beam_on;
         self.beam_marking = beam_marking;
+        self.beam_level = beam_level;
+        self.beam_change = beam_change;
         self.height_control = height_control;
         self.css = css;
         self.feed_rev = feed_rev;
         self.probe_legs = probe_legs;
         self.probed_offsets = probed_offsets;
         self.radius_set = radius_set;
+        self.pointing = pointing;
         self.summary = summary;
         Ok(())
     }

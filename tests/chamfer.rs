@@ -6,6 +6,10 @@ use std::{
     cell::Cell,
     sync::{OnceLock, atomic::AtomicBool},
 };
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn fixture() -> StreamManifest {
     serde_json::from_str(include_str!("../fixtures/operations/chamfer.json")).unwrap()
 }
@@ -756,12 +760,12 @@ fn a_restored_chamfer_stock_cannot_reuse_another_walls_clearance() {
     let op = chamfer_at_16((0., 0., 100., 60.), None);
     let clear = stepped(100., 60., 16., &[]);
     let blocked = stepped(100., 60., 16., &[(1., 20., 21., 40., 20.)]);
-    let mut plan = ChamferPlan::prepare_with_stock(op, &fixture().tools[1], &clear, [0., 0., 22.], 1, &|| false).unwrap();
+    let mut plan = ChamferPlan::prepare_with_stock(op, &fixture().tools[1], &clear, [0., 0., 22.], 1, &NEVER).unwrap();
     assert_eq!(blocked.generation(), clear.generation());
-    let err = plan.next_motion_with_stock(&blocked, &|| false).unwrap_err();
+    let err = plan.next_motion_with_stock(&blocked, &NEVER).unwrap_err();
     assert!(err.contains("cone would cut"), "{err}");
     let restored = Stock::from_snapshot(clear.snapshot()).unwrap();
-    let first = plan.next_motion_with_stock(&restored, &|| false).unwrap().unwrap();
+    let first = plan.next_motion_with_stock(&restored, &NEVER).unwrap().unwrap();
     assert_eq!(first.id, 1);
 }
 

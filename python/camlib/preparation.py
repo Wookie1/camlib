@@ -77,8 +77,11 @@ def enclose_blank(surface, stock, declaration, *, tolerance_mm, max_work, source
     """Bound every whole grid cell using native facet/rectangle enclosures.
 
     Mesh is already in setup coordinates, declaration.bounds_mm must be empty.
-    The explicit source_enclosure must be 'top_down_outer'; arbitrary closed
-    meshes with voids/undercuts cannot establish that physical premise.
+    The explicit source_enclosure is 'top_down_outer'; arbitrary closed
+    meshes with voids/undercuts cannot establish that physical premise. For
+    such a mesh, or a blank lying another way up, 'outer_solid' states only
+    that no material lies outside the closed mesh: each cell is then bounded
+    above and claims no certain material.
     """
     row = _query(
         'blank',
@@ -116,12 +119,15 @@ def blank_placements(
     source_enclosure,
     cancel=None,
 ):
-    """Finite upright bounding-box alignment proposals, never an ICP/physical fit proof.
+    """Finite bounding-box alignment proposals, never an ICP/physical fit proof.
 
     For each declared orientation align the rotated box centre in XY and bottom
     in Z to the reference box. Score is max absolute extent mismatch (mm), lower
     is better. A tie/near tie remains ambiguous. Every proposed mesh is enclosed
-    natively; outside-domain proposals carry a refusal reason.
+    natively; outside-domain proposals carry a refusal reason. An orientation
+    that is not upright (z not +Z) turns the blank over, where a top-down
+    source no longer says what is under its surface: it needs
+    source_enclosure='outer_solid'.
     """
     orientations = _finite(orientations, 'blank orientations')
     if (
@@ -137,8 +143,13 @@ def blank_placements(
         raise ValueError('supply ordered reference bounds, finite ambiguity gap and candidate budget')
     rows = []
     for orientation in orientations:
-        if not isinstance(orientation, WorkFrame) or tuple(orientation.z) != (0, 0, 1):
-            raise ValueError('registration supports explicitly declared upright WorkFrames')
+        if not isinstance(orientation, WorkFrame):
+            raise ValueError('registration needs explicitly declared WorkFrames')
+        if tuple(orientation.z) != (0, 0, 1) and source_enclosure != 'outer_solid':
+            raise ValueError(
+                "an orientation that is not upright needs source_enclosure='outer_solid': the blank's closed outer "
+                'surface, whichever way up it lies'
+            )
 
         # Native validation checks orthonormality after the placement is constructed.
         def transform(p):

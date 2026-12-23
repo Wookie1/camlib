@@ -325,6 +325,56 @@ class TurningInsert:
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class TurnInsertRange:
+    """The inserts a tool may hold, for ``CompiledSetup.insert_range_bounds``.
+
+    ``nose_radius_mm``: the least and most radius of the cutting corner (of a
+    round insert: half its diameter), with the tool's own radius between
+    them. ``major_side_deg`` and ``minor_side_deg``: how far each cutting side
+    may be turned from its drawn direction, (least, most) degrees, positive
+    opening the corner; the major side is the one facing the feed. Both are
+    required for an insert with sides, ``(0, 0)`` for a side known to be as
+    drawn; a round insert takes neither.
+
+    ``datum``: how the offsets were established. ``"touch_off"``: the insert
+    touched on a diameter and on a face. ``"nose_center"``: the centre of the
+    nose circle was measured. ``measured_by``: the measuring method and its
+    source, in your words; the report repeats it. camlib supplies none of
+    these values. The mathematics is in docs/insert-ranges.md."""
+
+    nose_radius_mm: tuple
+    datum: str
+    measured_by: str
+    major_side_deg: tuple | None = None
+    minor_side_deg: tuple | None = None
+
+    def to_dict(self):
+        def ends(value, what):
+            pair = [float(v) for v in value]
+            if len(pair) != 2:
+                raise ValueError(f"{what} is the least and the most value")
+            return pair
+
+        if self.datum not in ("touch_off", "nose_center"):
+            raise ValueError(
+                f"datum is touch_off (touched on a diameter and a face) or nose_center, not {self.datum!r}"
+            )
+        data = dict(
+            nose_radius_mm=ends(self.nose_radius_mm, "nose_radius_mm"),
+            datum=self.datum,
+            measured_by=str(self.measured_by),
+        )
+        if (self.major_side_deg is None) != (self.minor_side_deg is None):
+            raise ValueError("give both major_side_deg and minor_side_deg ((0, 0) for a side known to be as drawn)")
+        if self.major_side_deg is not None:
+            data["sides"] = dict(
+                major_deg=ends(self.major_side_deg, "major_side_deg"),
+                minor_deg=ends(self.minor_side_deg, "minor_side_deg"),
+            )
+        return data
+
+
 @dataclass(frozen=True)
 class GrooveInsert:
     """A grooving or parting insert ``width_mm`` wide, ``depth_mm`` deep."""
@@ -749,7 +799,8 @@ class TurningTool:
       for an ``InsertOutline`` not built by ``TurningInsert`` (grooving,
       threading and face grooving inserts know theirs).
     - ``curved_for_diameter_mm``: a face grooving blade curved to follow
-      the groove, its maker's (min, max) diameter range; without it the
+      the groove, its maker's (min, max) diameter range for the first cut
+      (its inner wall at least, its outer wall at most); without it the
       blade is checked as straight.
     - the holder's ``y_mm`` (and a ``Bar``'s ``axis_y_mm``), or the holder
       as its maker's model: ``Holder.from_model(ToolModel(...))`` (#110).
@@ -1346,7 +1397,11 @@ class TurnThread:
     times the starts, and each start's passes begin one pitch further out
     along Z (the cut starts at the same spindle angle, so each groove is
     one start's share of a turn round from the last). ``passes`` and
-    ``spring_passes`` are each start's.
+    ``spring_passes`` are each start's. The insert's body is held to the
+    groove as it climbs with that lead (#252): on a lead steep for its
+    diameter a pass is refused where the insert's flank would rub, naming the
+    angle; more flank clearance, or a seat tilted by that angle
+    (``TurningSeat``'s ``inclination_deg``), clears it.
 
     ``alternate_flanks`` (#54) steps the passes down the two flanks in
     turn, by ``infeed_angle_deg``, so both edges of the insert wear alike
@@ -1413,7 +1468,10 @@ class TurnFaceGroove:
     """Face grooving with a ``FaceGrooveInsert`` tool: axial plunges across a
     groove declared in ``TurningJob.face_grooves`` (same radii and bottom),
     overlapping by ``overlap_mm``, in pecks of ``peck_mm`` if set. The blade
-    is checked to stay inside the declared groove below the face."""
+    is checked to stay inside the declared groove below the face, and clear
+    of the ring standing beside each plunge: they go from the inner wall
+    outward where that is clear, else from the outer wall inward, or from the
+    largest plunge a curved blade fits."""
 
     id: str
     tool: str

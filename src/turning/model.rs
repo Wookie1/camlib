@@ -1967,15 +1967,18 @@ mod tests {
                 manifest.stock.height().unwrap(),
                 manifest.initial_position_mm,
                 1,
-                &|| false,
+                &crate::stock::NEVER,
             )
             .unwrap();
             let mut stock = Stock::new(manifest.stock.height().unwrap().clone()).unwrap();
             let mut holder_hits = 0;
             let mut motions = 0;
-            while let Some(motion) = plan.next_motion_with_stock(&stock, &|| false).unwrap() {
+            while let Some(motion) = plan
+                .next_motion_with_stock(&stock, &crate::stock::NEVER)
+                .unwrap()
+            {
                 let report = scene
-                    .verify_motion(&prepared_tool, &motion, &|| false)
+                    .verify_motion(&prepared_tool, &motion, &crate::stock::NEVER)
                     .unwrap();
                 if !collision {
                     assert_eq!(report.status, Status::Clear);
@@ -1987,7 +1990,13 @@ mod tests {
                     holder_hits += 1;
                 }
                 let delta = stock
-                    .preview_sweep(&prepared_tool, &motion, 1., manifest.sweep, &|| false)
+                    .preview_sweep(
+                        &prepared_tool,
+                        &motion,
+                        1.,
+                        manifest.sweep,
+                        &crate::stock::NEVER,
+                    )
                     .unwrap();
                 stock.apply_delta(&delta).unwrap();
                 motions += 1;

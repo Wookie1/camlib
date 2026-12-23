@@ -17,6 +17,10 @@ use camlib::{
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
+
 /// The issue's block, 104 x 64 x 21 mm with Z0 on top, at 0.5 mm cells. It
 /// is faced to Z-1, then `second` runs, with one flat end mill of
 /// `diameter` for both.
@@ -241,6 +245,8 @@ fn machine_findings(m: &StreamManifest, moves: &[Motion], rapid_mode: RapidMode)
             max_findings: 128,
             stock_contact: camlib::stock_contact::Options::default(),
         },
+        kinematics: None,
+        initial_rotary_rad: None,
     };
     let definition = json!({"machine": {"frame": WorkFrame::identity(),
         "work_to_machine": model.work_to_machine, "work_offset": 1,
@@ -248,11 +254,11 @@ fn machine_findings(m: &StreamManifest, moves: &[Motion], rapid_mode: RapidMode)
     let mut session = Session::new(model, m.clone(), &definition, &AtomicBool::new(false)).unwrap();
     for (i, motion) in moves.iter().enumerate() {
         session
-            .event(Event::Motion { motion: motion.clone() }, i, &|| false)
+            .event(Event::Motion { motion: motion.clone() }, i, &NEVER)
             .unwrap();
     }
     session
-        .finish(moves.len() as u64, &|| false)
+        .finish(moves.len() as u64, &NEVER)
         .unwrap()
         .findings
         .clone()
@@ -432,6 +438,7 @@ fn a_retract_is_a_rapid_only_where_the_cell_bounds_show_it_clear() {
         kind,
         curve: Curve::Line { start, end },
         feed_mm_min: (kind != MoveKind::Rapid).then_some(1000.),
+        axis: Default::default(),
     };
     // Rows 3 mm apart over Y20..44 at Z-5, from X20 to X80, then back along
     // the middle row to X50: the 12 mm cutter there stands on cut floor

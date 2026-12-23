@@ -443,9 +443,24 @@ struct Accumulator {
 }
 impl Accumulator {
     fn add(&mut self, height: [f64; 2], area: f64, tolerance: f64) -> Assessment {
+        self.add_known(height, area, tolerance, false)
+    }
+    /// `certified`: excess that is certainly over the tolerance is no more
+    /// than a swarf operation is certified to take there, which the per-move
+    /// proof decides.
+    fn add_known(
+        &mut self,
+        height: [f64; 2],
+        area: f64,
+        tolerance: f64,
+        certified: bool,
+    ) -> Assessment {
         self.lower.add(height[0] * area * (1. - 32. * f64::EPSILON));
         self.upper.add(height[1] * area * (1. + 32. * f64::EPSILON));
-        let class = assess(height, tolerance);
+        let class = match assess(height, tolerance) {
+            Assessment::DefiniteExcess if certified => Assessment::PossibleExcess,
+            class => class,
+        };
         match class {
             Assessment::DefiniteExcess => {
                 self.definite += 1;
@@ -721,7 +736,7 @@ fn check_material(
         .map(|t| finishing::FinishingAccumulator::new(t, spec))
         .transpose()?;
     let (mut residual, mut gouge) = (Accumulator::default(), Accumulator::default());
-    let mut decided = 0;
+    let (mut decided, mut certified) = (0, 0);
     let mut deepest_gouge: Option<GougeCell> = None;
     let mut deepest_undecided: Option<GougeCell> = None;
     let area = step[0] * step[1];
@@ -841,12 +856,24 @@ fn check_material(
                     g[0] = 0.;
                 }
                 let rc = residual.add(r, area, options.residual_tolerance());
-                let gc = gouge.add(g, area, options.gouge_tolerance());
+                // The place asked about is the stock's possible top over the
+                // middle of the cell: the deepest that is certainly cut there.
+                let known = g[0] > options.gouge_tolerance()
+                    && proof.is_some_and(|p| {
+                        p.is_certified([
+                            spec.min_mm[0] + (x as f64 + 0.5) * step[0],
+                            spec.min_mm[1] + (y as f64 + 0.5) * step[1],
+                            actual[1],
+                        ])
+                    });
+                certified += usize::from(known);
+                let gc = gouge.add_known(g, area, options.gouge_tolerance(), known);
                 // The report stays the cell comparison (reproducible from
                 // the stock alone); the per-move proof counts, beside it,
                 // the possible-only gouge cells it rules out (no swept
                 // point deeper than the tolerance into the part, no
-                // unproven motion on the cell). Definite cells never.
+                // unproven motion on the cell). Definite cells never, but for
+                // what is certified on a swarf wall.
                 if gc == Assessment::PossibleExcess
                     && let Some(proof) = proof
                 {
@@ -947,6 +974,7 @@ fn check_material(
         report,
         Decided {
             cells: decided,
+            certified,
             deepest_undecided,
         },
     ))
@@ -956,5 +984,8 @@ fn check_material(
 /// cells: how many it decides, and the deepest it does not.
 pub(crate) struct Decided {
     pub(crate) cells: usize,
+    /// Cells certainly cut, but no deeper than a swarf operation is certified
+    /// to cut its own wall there: counted as possible-only.
+    pub(crate) certified: usize,
     pub(crate) deepest_undecided: Option<GougeCell>,
 }

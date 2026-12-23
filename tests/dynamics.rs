@@ -3,6 +3,10 @@ use std::{
     cell::Cell,
     f64::consts::{PI, TAU},
 };
+
+/// A run nobody stops: one type for every call, so that the engine is compiled
+/// for it once (`main.rs`).
+const NEVER: fn() -> bool = || false;
 fn settings(mode: JunctionMode) -> Settings {
     Settings {
         policy: Policy {
@@ -18,6 +22,7 @@ fn settings(mode: JunctionMode) -> Settings {
         work_to_machine: WorkFrame::identity(),
         feed_quantum_mm_min: 0.001,
         adjust_feeds: true,
+        rotary: None,
     }
 }
 fn program(curves: Vec<Curve>, feeds: Vec<f64>) -> Program {
@@ -49,6 +54,7 @@ fn program(curves: Vec<Curve>, feeds: Vec<f64>) -> Program {
                     kind: MoveKind::Cut,
                     curve,
                     feed_mm_min: Some(feed),
+                    axis: Default::default(),
                 },
             }),
     );
@@ -78,7 +84,7 @@ fn exact_stop_triangle_and_trapezoid_match_integrated_velocity() {
     for (length, expected) in [(1., 0.2), (20., 1.2)] {
         // a100, programmed20mm/s
         let p = program(vec![line(0., length)], vec![1200.]);
-        let r = schedule(&p, settings(JunctionMode::ExactStop), &|| false).unwrap();
+        let r = schedule(&p, settings(JunctionMode::ExactStop), &NEVER).unwrap();
         // 20mm: two .2s ramps cover4mm, remaining16mm cruise .8s.
         near(r.motion_seconds, expected);
         assert_eq!(r.feed_limited_motions, 0);
@@ -90,12 +96,12 @@ fn timing_handles_finite_feeds_and_accelerations_across_scales() {
     let mut s = settings(JunctionMode::Tangent);
     s.policy.tangential_accel_mm_s2 = 1e308;
     s.max_feed_mm_min = 1e300;
-    let r = schedule(&p, s, &|| false).unwrap();
+    let r = schedule(&p, s, &NEVER).unwrap();
     // A single triangle over 20 mm: accelerate for 10 mm, then brake.
     let expected = 2. * (20.0_f64 / 1e308).sqrt();
     assert!((r.motion_seconds / expected - 1.).abs() < 1e-12);
     let slow = program(vec![line(0., 1.)], vec![6e-8]);
-    let r = schedule(&slow, settings(JunctionMode::ExactStop), &|| false).unwrap();
+    let r = schedule(&slow, settings(JunctionMode::ExactStop), &NEVER).unwrap();
     assert!((r.motion_seconds / 1e9 - 1.).abs() < 1e-12);
 }
 #[test]
@@ -103,14 +109,14 @@ fn finite_block_delays_must_have_a_representable_total() {
     let p = program(vec![line(0., 20.), line(20., 40.)], vec![1200.; 2]);
     let mut s = settings(JunctionMode::ExactStop);
     s.policy.per_block_s = f64::MAX;
-    assert!(schedule(&p, s, &|| false).unwrap_err().contains("motion 2: motion time"));
+    assert!(schedule(&p, s, &NEVER).unwrap_err().contains("motion 2: motion time"));
 }
 #[test]
 fn fixed_stop_cost_matches_synthetic_controller_timeline() {
     let p = program(vec![line(0., 20.), line(20., 40.), line(40., 60.)], vec![1200.; 3]);
     let mut s = settings(JunctionMode::ExactStop);
     s.policy.per_block_s = 0.125;
-    let exact = schedule(&p, s.clone(), &|| false).unwrap();
+    let exact = schedule(&p, s.clone(), &NEVER).unwrap();
     // Each 20 mm block has two 0.2 s ramps, 0.8 s cruise and 0.125 s at rest.
     near(exact.motion_seconds, 3.975);
     for segment in &exact.segments {
@@ -118,7 +124,7 @@ fn fixed_stop_cost_matches_synthetic_controller_timeline() {
         near(segment.exit_mm_s, 0.);
     }
     s.policy.junction_mode = JunctionMode::Tangent;
-    let tangent = schedule(&p, s, &|| false).unwrap();
+    let tangent = schedule(&p, s, &NEVER).unwrap();
     // A 60 mm continuous path takes 3.2 s, followed by one 0.125 s stop.
     near(tangent.motion_seconds, 3.325);
     near(tangent.segments[0].exit_mm_s, 20.);
@@ -135,12 +141,12 @@ fn omitted_stop_cost_defaults_to_zero_and_preserves_schedule_identity() {
     let restored: Settings = serde_json::from_value(legacy.clone()).unwrap();
     near(restored.policy.per_block_s, 0.);
     assert_eq!(serde_json::to_value(&zero).unwrap(), legacy);
-    let plain = schedule(&p, restored, &|| false).unwrap();
+    let plain = schedule(&p, restored, &NEVER).unwrap();
     near(plain.motion_seconds, 1.2);
-    assert_eq!(schedule(&p, zero.clone(), &|| false).unwrap().identity, plain.identity);
+    assert_eq!(schedule(&p, zero.clone(), &NEVER).unwrap().identity, plain.identity);
     let mut with_cost = zero;
     with_cost.policy.per_block_s = 0.125;
-    let changed = schedule(&p, with_cost, &|| false).unwrap();
+    let changed = schedule(&p, with_cost, &NEVER).unwrap();
     near(changed.motion_seconds, 1.325);
     assert_ne!(changed.identity, plain.identity);
 }
@@ -151,16 +157,16 @@ fn stop_cost_requires_finite_nonnegative_seconds() {
     for invalid in [-0.001, f64::NAN, f64::INFINITY] {
         let mut s = settings(JunctionMode::ExactStop);
         s.policy.per_block_s = invalid;
-        let err = schedule(&p, s, &|| false).unwrap_err();
+        let err = schedule(&p, s, &NEVER).unwrap_err();
         assert!(err.contains("per_block_s"), "{invalid} -> {err}");
     }
     // Previously refused only by the invented 10 s cap (#433).
     let mut s = settings(JunctionMode::ExactStop);
     s.policy.per_block_s = 10.001;
-    near(schedule(&p, s, &|| false).unwrap().motion_seconds, 11.201);
+    near(schedule(&p, s, &NEVER).unwrap().motion_seconds, 11.201);
     let mut s = settings(JunctionMode::ExactStop);
     s.policy.per_block_s = 10.;
-    near(schedule(&p, s, &|| false).unwrap().motion_seconds, 11.2);
+    near(schedule(&p, s, &NEVER).unwrap().motion_seconds, 11.2);
 }
 
 #[test]
@@ -169,14 +175,14 @@ fn lookahead_brakes_before_short_slow_block_and_recovers_at_tangent_join() {
         vec![line(0., 10.), line(10., 10.1), line(10.1, 20.1)],
         vec![6000., 60., 6000.],
     );
-    let r = schedule(&p, settings(JunctionMode::Tangent), &|| false).unwrap();
+    let r = schedule(&p, settings(JunctionMode::Tangent), &NEVER).unwrap();
     near(r.segments[0].exit_mm_s, 1.);
     near(r.segments[1].entry_mm_s, 1.);
     near(r.segments[1].exit_mm_s, 1.);
     let a = schedule(
         &program(vec![line(0., 10.), line(10., 20.)], vec![1200.; 2]),
         settings(JunctionMode::Tangent),
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     near(a.motion_seconds, 1.2);
@@ -184,7 +190,7 @@ fn lookahead_brakes_before_short_slow_block_and_recovers_at_tangent_join() {
     let stops = schedule(
         &program(vec![line(0., 10.), line(10., 20.)], vec![1200.; 2]),
         settings(JunctionMode::ExactStop),
-        &|| false,
+        &NEVER,
     )
     .unwrap();
     near(stops.motion_seconds, 1.4);
@@ -214,7 +220,7 @@ fn corners_reversals_state_events_and_rapid_boundaries_stop() {
                 motion.feed_mm_min = None;
             }
         }
-        let r = schedule(&p, settings(JunctionMode::Tangent), &|| false).unwrap();
+        let r = schedule(&p, settings(JunctionMode::Tangent), &NEVER).unwrap();
         near(r.segments[0].exit_mm_s, 0.);
         near(r.segments[1].entry_mm_s, 0.);
         if variant == 3 {
@@ -255,7 +261,7 @@ fn arcs_helices_planes_and_rotated_axes_obey_independent_physical_caps() {
                 s.max_axis_feed_mm_min = Some([240., 300., 360.]);
                 s.work_to_machine.x = [0., 1., 0.];
                 s.work_to_machine.y = [-1., 0., 0.];
-                let r = schedule(&program(vec![c.clone()], vec![6000.]), s, &|| false).unwrap();
+                let r = schedule(&program(vec![c.clone()], vec![6000.]), s, &NEVER).unwrap();
                 let row = &r.segments[0];
                 let feed = row.scheduled_feed_mm_min.unwrap();
                 let radius = 2.;
@@ -298,7 +304,7 @@ fn tangent_arc_connection_and_profile_energy_are_continuous() {
         ],
         vec![300.; 2],
     );
-    let r = schedule(&p, settings(JunctionMode::Tangent), &|| false).unwrap();
+    let r = schedule(&p, settings(JunctionMode::Tangent), &NEVER).unwrap();
     near(r.segments[0].exit_mm_s, 5.);
     for s in r.segments {
         assert!(s.peak_mm_s <= s.speed_cap_mm_s);
@@ -325,21 +331,21 @@ fn cancellation_invalid_source_identity_and_check_only_have_no_partial_result() 
         .contains("cancelled")
     );
     let s = settings(JunctionMode::Tangent);
-    let id = schedule(&p, s.clone(), &|| false).unwrap().identity;
+    let id = schedule(&p, s.clone(), &NEVER).unwrap().identity;
     let mut changed = p.clone();
     changed.revision = "r2".into();
     assert_ne!(
         id,
-        schedule(&changed, s.clone(), &|| false).unwrap().identity
+        schedule(&changed, s.clone(), &NEVER).unwrap().identity
     );
     let mut changed_s = s.clone();
     changed_s.policy.tangential_accel_mm_s2 = 90.;
-    assert_ne!(id, schedule(&p, changed_s, &|| false).unwrap().identity);
+    assert_ne!(id, schedule(&p, changed_s, &NEVER).unwrap().identity);
     let mut s = s;
     s.max_feed_mm_min = 100.;
     s.adjust_feeds = false;
     assert!(
-        schedule(&p, s, &|| false)
+        schedule(&p, s, &NEVER)
             .unwrap_err()
             .contains("adjust_feeds")
     );
@@ -351,9 +357,10 @@ fn cancellation_invalid_source_identity_and_check_only_have_no_partial_result() 
             kind: MoveKind::Cut,
             curve: line(2., 3.),
             feed_mm_min: Some(100.),
+            axis: Default::default(),
         },
     };
-    assert!(schedule(&changed, settings(JunctionMode::Tangent), &|| false).is_err());
+    assert!(schedule(&changed, settings(JunctionMode::Tangent), &NEVER).is_err());
 }
 
 #[test]
@@ -367,7 +374,7 @@ fn dense_finish_junction_uses_the_same_unit_directions_on_every_host() {
         vec![Curve::Line { start: a, end: b }, Curve::Line { start: b, end: c }],
         vec![600.; 2],
     );
-    let report = schedule(&p, settings(JunctionMode::Tangent), &|| false).unwrap();
+    let report = schedule(&p, settings(JunctionMode::Tangent), &NEVER).unwrap();
     assert!(report.segments[0].exit_mm_s > 0.);
     assert_eq!(report.segments[0].exit_mm_s, report.segments[1].entry_mm_s);
 }

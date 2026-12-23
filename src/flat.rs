@@ -436,8 +436,8 @@ pub(crate) fn assembly_sections(
 ) -> Result<Vec<Section>, String> {
     sections_of(tool, false)
 }
-/// As `assembly_sections`, with a ball or bull-nose end replaced by the flat
-/// end of the same radius. That cylinder contains the curved end (whose
+/// As `assembly_sections`, with a curved end replaced by the flat end of the
+/// same radius (`enclosing_end` names the end it stands for). That cylinder contains the curved end (whose
 /// lower surface is never below the tip), so a proof that the enclosing
 /// sections stay clear holds for the real tool; it is only conservative.
 pub(crate) fn enclosing_sections(
@@ -454,11 +454,8 @@ pub(crate) fn bounded_sections(
     height_step: f64,
 ) -> Result<Vec<Section>, String> {
     let mut sections = enclosing_sections(tool)?;
-    let r = tool.cutter().definition().diameter_mm / 2.;
-    let rc = match tool.cutter().definition().shape {
-        CutterShape::Ball => r,
-        CutterShape::Bull { corner_radius_mm } => corner_radius_mm,
-        _ => return Ok(sections),
+    let Some([r, rc]) = enclosing_end(tool.cutter().definition()) else {
+        return Ok(sections);
     };
     if !height_step.is_finite() || height_step <= 0. || (rc / height_step).ceil() > 4096. {
         return Err("curved cutter enclosure exceeds section budget".into());
@@ -480,6 +477,22 @@ pub(crate) fn bounded_sections(
         });
     }
     Ok(sections)
+}
+/// The ball or bull-nose end (radius, corner radius) that the cutter's first
+/// enclosing section stands for: the end itself, the ball of a tapered ball
+/// cutter (its flank is the section after it), or for a barrel the bull-nose
+/// end of its full diameter and corner radius, which contains it.
+pub(crate) fn enclosing_end(cutter: &crate::tool::Cutter) -> Option<[f64; 2]> {
+    let radius = cutter.diameter_mm / 2.;
+    match cutter.shape {
+        CutterShape::Ball => Some([radius, radius]),
+        CutterShape::Bull { corner_radius_mm }
+        | CutterShape::Barrel {
+            corner_radius_mm, ..
+        } => Some([radius, corner_radius_mm]),
+        CutterShape::TaperedBall { ball_radius_mm, .. } => Some([ball_radius_mm; 2]),
+        _ => None,
+    }
 }
 fn sections_of(
     tool: &crate::tool::PreparedAssembly,
@@ -540,12 +553,21 @@ fn sections_of(
             rise: cutter.tip_height_at_radius(radius).ok_or("drill profile")? / radius,
             arc: 0.,
         },
-        // A lollipop or dovetail lies inside the cylinder of its widest
-        // radius from the tip up to its cutting length.
+        // The ball: its flank follows.
+        CutterShape::TaperedBall { ball_radius_mm, .. } if enclose_curved => Section {
+            z0: 0.,
+            r0: ball_radius_mm,
+            r1: ball_radius_mm,
+            rise: 0.,
+            arc: 0.,
+        },
+        // A lollipop, dovetail or barrel lies inside the cylinder of its
+        // widest radius from the tip up to its cutting length.
         CutterShape::Ball
         | CutterShape::Bull { .. }
         | CutterShape::Lollipop
         | CutterShape::Dovetail { .. }
+        | CutterShape::Barrel { .. }
             if enclose_curved =>
         {
             Section {
@@ -576,6 +598,23 @@ fn sections_of(
             return Err("tool sections cover flat, chamfer, drill, ball and bull-nose ends".into());
         }
     }];
+    if let CutterShape::TaperedBall {
+        ball_radius_mm,
+        taper_angle_rad,
+    } = c.shape
+    {
+        // The taper's lower side, from the circle where it leaves the ball.
+        // The ball is above the cone outside that circle and inside the
+        // cutter within it, so the two sections are the whole cutter.
+        let (sin, cos) = metallic::sincos(taper_angle_rad);
+        out.push(Section {
+            z0: ball_radius_mm * (1. - sin),
+            r0: (ball_radius_mm * cos).min(radius),
+            r1: radius,
+            rise: cos / sin,
+            arc: 0.,
+        });
+    }
     // Neck and shank below the holder: cylinders at their lower ends.
     let mut breaks = vec![c.cutting_length_mm];
     if let Some(neck) = &c.neck {
@@ -1239,7 +1278,7 @@ impl Index {
         seen: &mut [u32],
         stamp: &mut u32,
     ) -> f64 {
-        self.max_sections_cancel(p, sections, seen, stamp, &|| false)
+        self.max_sections_cancel(p, sections, seen, stamp, &crate::stock::NEVER)
             .expect("uncancelled section query")
     }
     /// Pessimistic traversal and facet/section work, including duplicate bin entries.
@@ -1474,7 +1513,7 @@ impl Index {
         stamp: &mut u32,
         f: impl FnMut(&Tri) -> bool,
     ) {
-        self.visit_cancel(p, q, r, seen, stamp, &|| false, f)
+        self.visit_cancel(p, q, r, seen, stamp, &crate::stock::NEVER, f)
             .expect("uncancelled triangle query");
     }
     #[allow(clippy::too_many_arguments)]
@@ -3614,6 +3653,7 @@ impl FlatPlan {
                     MoveKind::Plunge => Some(ramp_feed.unwrap_or(self.op.plunge_mm_min)),
                     _ => Some(self.op.feed_mm_min),
                 },
+                axis: Default::default(),
             };
             self.position = end;
             self.next_id += 1;
@@ -6153,7 +6193,7 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::json!({}),
         };
-        let index = Index::new(&mesh, -1., 3., &|| false).unwrap();
+        let index = Index::new(&mesh, -1., 3., &crate::stock::NEVER).unwrap();
         let mut seen = vec![0; index.len()];
         let mut stamp = 0;
         let mut checked = (0, 0);
@@ -6360,7 +6400,7 @@ mod tests {
             surface_error_mm: 0.,
             source: serde_json::json!({}),
         };
-        let index = Index::new(&mesh, -1., 3., &|| false).unwrap();
+        let index = Index::new(&mesh, -1., 3., &crate::stock::NEVER).unwrap();
         let mut seen = vec![0; index.len()];
         let mut stamp = 0;
         let cone = [Section {
@@ -6447,7 +6487,9 @@ mod tests {
             source: serde_json::Value::Null,
         };
         let error = crate::resources::with_memory_budget(1_048_576, || {
-            Index::new(&mesh, 0., 1., &|| false).err().unwrap()
+            Index::new(&mesh, 0., 1., &crate::stock::NEVER)
+                .err()
+                .unwrap()
         });
         assert!(error.contains("triangle index needs"), "{error}");
     }
@@ -6473,7 +6515,7 @@ mod tests {
                 .contains("cancelled")
         );
         assert_eq!(polls.get(), 300);
-        let index = Index::new(&mesh, 0., 1., &|| false).unwrap();
+        let index = Index::new(&mesh, 0., 1., &crate::stock::NEVER).unwrap();
         polls.set(0);
         let error = index
             .max_sections_cancel(

@@ -490,7 +490,7 @@ mod tests {
                 .unwrap();
         let mesh: SurfaceMesh =
             serde_json::from_value(saved["operations"][0]["surface"].clone()).unwrap();
-        mesh.prepare(2., 1e-5, &|| false).unwrap()
+        mesh.prepare(2., 1e-5, &crate::stock::NEVER).unwrap()
     }
     fn settings() -> ContourOptions {
         ContourOptions {
@@ -511,11 +511,17 @@ mod tests {
         let parallel_surface = hemisphere();
         let (mut serial, mut parallel) = (builder(1), builder(4));
         let a = serial
-            .polygon(&serial_surface, None, settings(), 12, &|| false)
+            .polygon(&serial_surface, None, settings(), 12, &crate::stock::NEVER)
             .unwrap()
             .unwrap();
         let b = parallel
-            .polygon(&parallel_surface, None, settings(), 12, &|| false)
+            .polygon(
+                &parallel_surface,
+                None,
+                settings(),
+                12,
+                &crate::stock::NEVER,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(a.points, b.points);
@@ -534,7 +540,7 @@ mod tests {
         let surface = hemisphere();
         assert!(
             surface
-                .convex_solid(&mut SurfaceWork::default(), &|| false)
+                .convex_solid(&mut SurfaceWork::default(), &crate::stock::NEVER)
                 .unwrap()
         );
         let normals: Vec<_> = (0..32)
@@ -549,7 +555,7 @@ mod tests {
         limited.work.nodes = 19_999_990;
         assert!(
             limited
-                .query_many(&surface, None, settings(), &normals, &|| false)
+                .query_many(&surface, None, settings(), &normals, &crate::stock::NEVER)
                 .is_ok()
         );
         assert!(limited.work.contact_tests + limited.work.distance_tests > 0);
@@ -567,10 +573,10 @@ mod tests {
         );
         assert_eq!(total(cancelled_builder.work) + cancelled_builder.queries, 0);
         let actual = cancelled_builder
-            .query_many(&surface, None, settings(), &normals, &|| false)
+            .query_many(&surface, None, settings(), &normals, &crate::stock::NEVER)
             .unwrap();
         let expected = builder(1)
-            .query_many(&surface, None, settings(), &normals, &|| false)
+            .query_many(&surface, None, settings(), &normals, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(actual, expected);
     }

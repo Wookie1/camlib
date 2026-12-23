@@ -162,11 +162,22 @@ Key settings:
   ramp (move 3) feeds Z at 2600 mm/min, faster than the machine's Z axis
   allows (at most 2286 mm/min, Machine.max_axis_feed_mm_min): lower its
   plunge or ramp feed (plunge_mm_min, or the entry's own feed) below 2286
-  mm/min`. When the posted words make a move faster than planned (a feed or
-  coordinates rounded to the output's decimals), the refusal says so and
-  that writing more decimals is the other fix.
+  mm/min`. The posted words can make a move faster than planned: a feed
+  rounded up, a line's rounded end, an arc's rounded end and centre. Where
+  the plan keeps `max_feed_mm_min`, every axis's limit and
+  `max_normal_accel_mm_s2` (an arc's rounded words can make it tighter) and the
+  words alone would not, that move is written at the most its words allow, on the next
+  lower step of `F`; every other move is written as planned. (5000 mm/min in
+  inches at 4 decimals is `F196.8504`, 5000.0002 mm/min; at a limit of 5000 it
+  is written `F196.8503`.) A post that writes its own feed instead is still
+  refused, saying that it is the written words and that writing more decimals
+  is the other fix. A move under compensation by an amount the control applies
+  itself is held by the path the control runs. Canned cycles and taps are not
+  slowed.
 - **Dynamics**: `max_normal_accel_mm_s2` and `max_axis_feed_mm_min` report curve
-  feeds the machine cannot reach. `motion_policy=MotionPolicy(
+  feeds the machine cannot reach. On a machine with rotary axes the
+  acceleration is the linear axes' own, which a tool centre point move asks for
+  too ([multi-axis.md](multi-axis.md), 4.3). `motion_policy=MotionPolicy(
   tangential_accel_mm_s2, rapid_feed_mm_min, junction_mode="exact_stop" or
   "tangent")` enables `machine.schedule(program)` (time estimate, feeds that
   respect the limits) and `schedule_post_feeds=True` (posts the scheduled feeds).
@@ -225,6 +236,7 @@ Key settings:
 | `feed_per_rev` | Feed per revolution (`FeedPerRev` events): `G95 F<mm/rev>` (Centroid/FANUC lathes `G99`, with `feed_per_minute="G98"` and `cycle_return_initial=None`), back to `G94` at 0. The written F must keep the feed within `feed_tolerance_mm_min` at `max_spindle_rpm`, otherwise the post refuses and names the nearest feed the control writes (e.g. a metric feed in inch output: 0.15 mm is `F0.0059`, 0.14986 mm). A thread lead (`thread_synchronized`) is held the same way at the thread's spindle speed (#469), written at `Machine.thread_lead_decimals` where declared: a lead the word cannot hold is refused, never rounded to another thread (#493) |
 | `beam_s_max`, `beam_effect` | Plasma/laser: S at full power and the spindle code that fires the beam (`spindle_cw` M3, `spindle_ccw` M4); M5 turns it off. None refuses beam tools. Under `spindle_ccw` (GRBL dynamic laser power) the beam is off while the machine stands still, so the default post refuses a dwell with the beam fired (a pierce delay) and the decoder refuses to read one; the GRBL example post writes it at constant power instead |
 | `beam_mark` | How the machine marks with its beam ([`ThermalMark`](operations.md#plasma-and-laser-marking-thermalmark), `BeamMark` events), declared by its owner. `None` (default): a marking program is refused. `"power"`: the beam word at the marking power (a laser; GRBL v1.1 laser mode scales the laser power with S). `"mode"`: the controller has a marking process; its codes are declared with `with_commands(mark_mode="M..", cut_mode="M..")` and written with the beam off before the program's first marking beam, before its first cutting beam, and at every change. camlib knows no such code. See [Beam marking](#beam-marking) |
+| `beam_power_moving`, `beam_power_output`, `beam_power_output_max`, `beam_power_delay_s` | How the control changes the beam's power on the move, without stopping (`BeamPower` events: `ThermalCut`'s `corner_ramp` and `fly_cut`). `None` (default): refused. `"speed_word"`: S in the move's own block (GRBL 1.1 laser mode). `"analog_output"`: an output in step with the motion (LinuxCNC `M67 E- Q-`), its number, its value at full power and its longest delay. See [Beam power on the move](#beam-power-on-the-move) |
 | `height_control_word` | Word after the `height_control_on`/`off` codes (e.g. `P2` for QtPlasmaC `M63 P2`/`M62 P2`) |
 | `probing` | Probing back end: `None` (probing cycles are refused), `"g38"` (LinuxCNC G38.x) or `"inspection_plus"` (Renishaw Inspection Plus macros); see [Probing](#probing) |
 | `probe_fast_feed_mm_min`, `probe_switching` | Inspection Plus: the installed fast feed #119 (at most `Machine.max_feed_mm_min`), and whether each cycle switches the probe on and off (`G65 P9832`/`P9833`) |
@@ -295,6 +307,55 @@ moves are not taken from a source here; post them with `probing="g38"`.
 Premises: the macros installed (some controls embed them behind an M code),
 the probe calibrated with `O9801`-`O9804`, and the macros restoring the modal
 state they change.
+
+## Beam power on the move
+
+`BeamPower(power_percent)` changes the beam's power from the start of the next
+move on, without stopping: the steps of `ThermalCut`'s `corner_ramp`, and the
+switching of its `fly_cut` (0 is dark; from the beam off it arms the beam dark
+for a sweep's run-up). A post writes it only as its controller documents it, so
+the dialect declares the way or the post refuses.
+
+```python
+# GRBL 1.1 laser mode: examples/grbl_post.py declares it for every laser.
+#   M4 S0 / G1 X5 F6000 / G1 X11 F6000 S800 / G1 X17 F6000 S0 ... M5
+GCodeDialect(beam_s_max=1000, beam_power_moving="speed_word").with_commands(exact_stop="G61")
+# LinuxCNC 2.9: the laser's power on motion.analog-out-00, 0 to 10 at full power.
+#   M68 E0 Q0 / M3 S100 / G1 X5 F600 / M67 E0 Q8 / G1 X11 F600 / M67 E0 Q0 / G1 X17 F600 ... M5
+GCodeDialect.linuxcnc(beam_s_max=100, beam_power_moving="analog_output", beam_power_output=0,
+                      beam_power_output_max=10, beam_power_delay_s=0.001)
+```
+
+| Declared | Source | Written and read |
+| --- | --- | --- |
+| `"speed_word"` | "Grbl will move continuously through consecutive motion commands when programmed with a new S spindle speed (laser power). The spindle PWM pin will be updated instantaneously through each motion without stopping"; `S0` turns the laser off "for the duration of that motion and future motions until set greater than zero" (Grbl v1.1 Laser Mode, gnea/grbl `doc/markdown/laser_mode.md`, *Laser Mode Operation*) | S in the block of the move, only where it changes. Never alone: gcode.c (step 4) empties the planner for an S without a move, so the machine would stop; the decoder refuses such a block |
+| `"analog_output"` | `M67`: "The actual change of the specified outputs will happen at the beginning of the next motion command"; `M68` acts at once and "will break blending" (LinuxCNC 2.9 M-code reference). The S word cannot do it: the task waits for the motion before it (emctaskmain.cc `emcTaskCheckPreconditions`) | `M67 E Q` before the move; `M68 E Q` and `M3 S<beam_s_max>` to fire at rest. The power is the output's and S only enables the beam, so `M5` must switch the laser off in the machine's HAL |
+
+Premises and limits:
+
+- The path mode must carry on through points on one line. LinuxCNC's `G61`
+  does ("If two sequential moves are exactly co-linear movement will not
+  stop"), its `G61.1` stops at every block (G-code reference), so a machine that
+  declares `beam_power_moving` with `G61.1` is refused; `GCodeDialect.linuxcnc`
+  writes `G61` with `"analog_output"`. GRBL's junction speed on a straight line
+  has no limit (planner.c). The dark stretches of a sweep are `G1` moves at the
+  sweep's feed on both: a `G0` has another speed, and LinuxCNC does not blend
+  one with a feed move (tp.c `handleModeChange`).
+- `beam_power_delay_s` is the longest time between the start of a move and its
+  power. LinuxCNC sets it in the servo cycle in which the move takes over (tp.c
+  `tpHandleSplitCycle`): one `SERVO_PERIOD` (1 ms by default). A beam switched on
+  or off is then that time times the feed away from its point, and the posted
+  program is refused where that is more than `Machine.tolerance_mm`, with the
+  feed that fits: 600 mm/min at 0.01 mm and 1 ms. A power changed between two
+  values that both burn is a step of a ramp and has no such edge. GRBL prepares
+  each block's power from its first step and documents no delay.
+- GRBL: `$32=1`, `$30` equal to `beam_s_max` and `$31=0` (a higher `$31` raises
+  every lower S to it).
+- The decoded power is held to the planned one within 0.5 % of full power, or a
+  twentieth of a power under 10 %; dark must read as dark. A change that is not
+  written in its own move's block, or not followed by a fed move, is refused.
+- `schedule_post_feeds` is refused with it: it would change the feed the power
+  was planned with.
 
 ## Beam marking
 
@@ -503,7 +564,7 @@ class MyShopPost(GCodePost):
 Hooks: `on_begin(program)`, `on_work_offset`, `on_tool_change`,
 `on_spindle`, `on_coolant`, `on_stop`, `on_dwell`, `on_motion(motion)`,
 `on_cycle`, `on_cutter_compensation`, `on_spindle_orient`, `on_beam`,
-`on_beam_mark`, `on_height_control`, `on_surface_speed`, `on_feed_per_rev`, `on_finish()`. The default `on_dwell` writes the dialect's `dwell` code (G4)
+`on_beam_mark`, `on_beam_power`, `on_height_control`, `on_surface_speed`, `on_feed_per_rev`, `on_finish()`. The default `on_dwell` writes the dialect's `dwell` code (G4)
 with the time in seconds in `dwell_word` (P), rounded up to
 `dwell_resolution_s` and checked against `dwell_max_s`. `dwell_max_s` has no
 default (`None`): when unset, `on_dwell` and canned-cycle dwells refuse by
@@ -580,6 +641,180 @@ controller's moves, and each is checked against the planned motion it covers.
 Pass it with `job.post(..., post=MyShopPost)`. See
 [`examples/python_post.py`](../examples/python_post.py).
 
+## Machines with rotary axes
+
+A machine with one or two rotary axes, in the table or the head, is declared
+with `Machine(kinematics=camlib.Kinematics(...))` and a dialect that says how
+its control reads rotary words, `GCodeDialect(rotary_words=RotaryWords(...))`.
+The example posts build both from the control's settings
+(`<control>.rotary_words(...)`, `<control>.define_machine(...)`). What each
+control's words mean is quoted from its manual in
+[Multi-axis controllers](multi-axis-controllers.md); the mathematics is in
+[Multi-axis machining](multi-axis.md). Whole jobs, and how to check a machine's
+signs before it cuts, are in the [multi-axis guide](multi-axis-guide.md).
+
+`post_setups` writes one program from several setups of a part:
+
+```python
+from camlib import Kinematics, RotaryJoint
+from camlib.motion import WorkFrame
+from camlib.post import RotarySetup
+from linuxcnc_rotary_post import define_machine, post_linuxcnc, rotary_words
+
+trunnion = Kinematics(
+    (
+        # Which way a positive word turns the part, and a point on the axis (machine mm).
+        RotaryJoint("A", "work", (-1, 0, 0), (0, 10, -50), 3000, travel_deg=(-30, 120)),
+        RotaryJoint("C", "work", (0, 0, -1), (5, 0, 0), 6000, wraps=True),
+    ),
+    part_to_machine=WorkFrame((15, 20, -10)),
+)
+words = rotary_words(decimals=3, axis_tolerance_deg=0.01, wrapped=(False, True), inverse_time_decimals=4)
+machine = define_machine("My trunnion mill", tool_settings, trunnion, words, **declared)
+
+done = post_linuxcnc(
+    [
+        (top, RotarySetup(start_rotary_deg=(0, 0), index_position_mm=(0, 0, 200))),
+        (front, RotarySetup(index_position_mm=(0, 0, 200))),
+    ],
+    machine,
+)
+done.text    # the program
+done.setups  # each setup's decoded moves, in its own coordinates, and its joint blocks
+done.report  # the largest tip and axis errors, the time, the premises it relies on
+```
+
+Each `Program` keeps its own coordinates, and `Program.frame` places them in
+the part with its Z along the tool. `Job.post_program` does the same for a
+job's setups and runs the program, as read back, on their shared stock.
+
+**Where the work offset is.** The stored work offset (`G54`) is the place of
+the part's origin on the machine with every rotary axis at 0, its axes along
+the machine's: `Kinematics.part_to_machine`. The program never changes it, and
+the rotary axes' own offsets are 0. `ToolSetting.position_after_mm` is what the
+control shows after the tool change, in those coordinates.
+
+**Turning the machine.** Before the rotary axes move, the spindle goes to
+`RotarySetup.index_position_mm`, machine X, Y and Z in `G53` words, Z first; a
+setup that has to turn and names no such place is refused. It must be clear of
+the part, the fixture and the machine for the whole turn: `Job(stock=...)`
+proves that against the stock (see [Operations](operations.md#several-setups-on-one-stock)). With
+`rotary_deg` left out the post takes the first angles that point the tool along
+the setup's Z. A control whose rapids do not run on a line turns one axis after
+the other.
+
+The brakes a program works (`RotaryJoint.clamp_codes`, the code that engages
+and the one that releases, each a block of its own: `"M10"`, or `"M64 P0"` for a
+digital output) are released for the turn and engaged for a setup that holds its
+angles. Each is a `camlib.motion.RotaryClamp` event: the post's
+`on_rotary_clamp` writes it, the decoder reads it back from the declared code,
+and a program in which one is missing is refused.
+
+`RotarySetup.index_moves` is the way from the setup before as a job planned it
+and proved it clear (`Job.programs` gives it). The joints then turn in its
+order, the brakes are worked where it works them, and the program read back must
+have the tool at the planned places before and after each turn.
+
+Where the joints stand as the program starts is a premise:
+`RotarySetup.start_rotary_deg`, or the crash model's `initial_rotary_deg`.
+Without either the first setup needs its own index position, and the program
+turns every axis to it there.
+
+**The modes** (`RotarySetup.mode`):
+
+| Mode | What the words are | Use |
+| --- | --- | --- |
+| `joints` | the machine's own X, Y, Z and the rotary angles, worked out from the declared axis centres. When the part is moved on the table the program is posted again | every control |
+| `plane` | the setup's own coordinates on a tilted plane the control knows (`G68.2`, `CYCLE800`, `G268`), or the work offset carried round with the table (`G254`); arcs and drilling cycles stay whole | a tilted setup |
+| `tool_centre_point` | the tip on the part, with the angles; the control moves X, Y and Z to keep it there (`G43.4`, `TRAORI`, `G234`, switched kinematics) | a tool that turns while it cuts |
+| `cylindrical` | the wall of a cylinder unrolled (`G7.1`, `TRACYL`, `G107`) | wrapped work on one table |
+| `polar` | a face, with the turning axis as its second direction (`G12.1`, `TRANSMIT`) | milling on a lathe face |
+
+Left out, a setup is posted in `plane` where the dialect has it (in
+`tool_centre_point` when its tool turns while it cuts), else in `joints`.
+
+**Tool length.** `G43` acts along machine Z, which is right only while the
+spindle is upright. With a tilted head the plane and tool centre point modes
+apply the length along the tool. A head machine without either may carry the
+length in the program's own coordinates (`RotaryWords(length_in_program=True)`):
+that program fits only the declared gauge lengths, and `report["premises"]`
+says so.
+
+**A tool that turns while it cuts** is lowered to straight blocks by
+`native.lower_pose_motions`, by the law the control follows between two block
+ends, so that tip and axis stay within `Machine.tolerance_mm` and
+`RotaryWords.axis_tolerance_deg` over the whole block, and every joint within
+its rate. Blocks that turn an axis are timed with `G93` where the control has
+it, and otherwise by the control's own rule for `F`. Where the tip stands still
+while the tool turns about it, the block is timed so that the spindle's gauge
+point keeps the programmed feed.
+
+**What is checked.** The decoder has the program's text and the declared
+machine alone. It keeps the control's modes, reads each rotary word by the
+control's rule (as it stands, within a turn by the sign, by the shorter way, or
+by `ACP`/`ACN`), and gets the tip and the axis from `Kinematics.pose`, which
+runs joints forward and never solves for them. Every block's tip, axis, travel,
+axis rates and time are compared with the plan over the whole block, the
+rounding of the words included. A rotary word that would wind the table a turn
+too far, a cancel left out, a plane still active at `M30` and a wrong `G93` time
+are each refused. As in three axes this proves the program against the declared
+machine, not the declaration: axis directions, centres and settings have to be
+those of the machine that runs it.
+
+Programs with rotary words are also run in LinuxCNC's own interpreter
+([below](#checked-in-linuxcncs-own-interpreter)). `schedule_post_feeds` is for
+three axes; `Machine.schedule` times a program with its rotary joints.
+
+**In Rust** the Haas NGC and Carvera posts, and the default post, write setups
+held at an angle by a table in the `joints` mode from the same JSON
+(`kinematics`, `rotary_setup`, `rotary_clamp_codes`, `dialect.rotary_words`).
+Heads and the other modes are the Python posts'.
+
+### Bevel heads
+
+`examples/bevel_head_post.py` posts [`BevelCut`](operations.md#plasma-and-laser-bevel-cutting-bevelcut)
+for a torch on a rotator and a tilt. What the words mean is quoted in
+[Multi-axis controllers](multi-axis-controllers.md), sections 4 and 6.
+
+A cut is taken as a whole, from the rapids that bring the torch to it to the
+end of the beam. The head turns to it with the beam off. Where an upright cut
+is followed by a tilted one, the rotator turns on the way along the upright cut;
+a head that would have to turn over one place with the beam on is refused, and
+so is any program read back with its beam on in a rapid or while the head turns
+on the spot.
+
+| | LinuxCNC (`post_linuxcnc_bevel`) | EDGE Connect (`post_edge_connect`) |
+| --- | --- | --- |
+| Head | `five_axis_kins`: C about Z, B the other way than usual, as the module has it | `tilt_rotator`: C about Z, then A, through one point of the torch's line, no transformation |
+| Plan with | either `head` | `head="follows"`, `Lead`s with a radius, `power_percent=100` |
+| `X Y (Z)` | the nozzle, between `M428` and `M429` | the pivot point; no Z: the height is the control's |
+| Rotator | the word `C` | follows the path (`M29`), aligned before each cut (`M90`) from home (`M76`) where its travel asks for it; held (`M28`) while the tilt changes |
+| Pierce | `G4 P` after `M3 S1`, and with `arc_ok` a wait for the arc that aborts | `CHT`, `PHT` and `PTO` on the `M07` line, or `G59 V601`-`V603` |
+| Arcs of a tilted cut | short lines | `G02`/`G03` |
+| Must be declared | the kinematics words, the pivot length and its pin, W at 0, the `G64` blend | which way a positive A leans, the travel C is 0 for, the pivot's place on the beam, the process blocks, the lift after `M08`, how far the nozzle may move along its beam |
+
+EDGE Connect moves the head straight down from the pierce height to the cut
+height, so a tilted beam pierced higher than it cuts comes in from the side:
+`pierce_shift_mm` allows it, and that much more belongs in
+`pierce_clearance_mm`. A program cannot move the height during a cut, so the pivot
+stays at one height while the tilt changes. Where the beam's foot on the plate is
+the pivot (the nozzle `cut_height_mm` up the beam from it) the nozzle stays that
+far up the beam, as it is planned; on another head it rises or sinks, up to
+`standoff_tolerance_mm`. The program's points are placed so that the beam's line
+stays the planned one.
+
+### Writing a post for another control
+
+`camlib.multiaxis_post.RotaryPost` and `RotaryDecoder` are mixed into a
+three-axis post and its decoder (`class MyPost(RotaryPost, MyThreeAxisPost)`).
+The post's hooks write words: `enter_mode` and `leave_mode` (a mode's start and
+end), `on_turn`, `on_rotary_clamp`, `on_machine_move`, `on_straight`,
+`on_feed_mode`, `on_law`, `tip_words`. One that writes F on other decimals than
+the machine's says so in `feed_rounding`. A post that needs more of the engine
+names its own (`engine_type`). The decoder's `mode_block` reads the mode words back, from the
+manual and not from the post. `RotaryGCodePost` and `RotaryGCodeDecoder` are
+the pair for a control with explicit positions only.
+
 ## Controller examples
 
 These are ordinary Python files in [`examples/`](../examples). Each targets one
@@ -588,8 +823,8 @@ them against your machine before use:
 
 | File | Controller | Notes |
 | --- | --- | --- |
-| `GCodeDialect.linuxcnc()` | LinuxCNC 2.9 | `GCodeDialect.linuxcnc(beam_s_max=...)` writes a beam as `M3 S`/`M5`; `probing="g38"` writes probing cycles |
-| `grbl_post.py` | GRBL 1.1h | Lines only (arcs as checked segments), one preloaded tool, checked with GRBL's own binary32 arithmetic; vertical moves are written with Z only. `define_machine(..., beam_s_max=1000)` (= `$30`) writes a laser as `M4 S` (laser mode `$32=1`); with `beam_mark="power"` it also marks, as `M4 S<marking power>`. A pierce delay is written with the beam on: `G1 M3` (with `F` at the declared maximum feed until the program has stated a feed; no move is made at it), `G4 P<s>`, `M4`, since under M4 the laser is off while the machine stands still and is on only in G1/G2/G3 (Grbl v1.1 Laser Mode); the decoder checks the beam is on at every dwell. `grbl_linear.py` is a complete example |
+| `GCodeDialect.linuxcnc()` | LinuxCNC 2.9 | `GCodeDialect.linuxcnc(beam_s_max=...)` writes a beam as `M3 S`/`M5`, and with `beam_power_moving="analog_output"` its power on an output that changes on the move (`M67`/`M68`); `probing="g38"` writes probing cycles |
+| `grbl_post.py` | GRBL 1.1h | Lines only (arcs as checked segments), one preloaded tool, checked with GRBL's own binary32 arithmetic; vertical moves are written with Z only. `define_machine(..., beam_s_max=1000)` (= `$30`) writes a laser as `M4 S` (laser mode `$32=1`), a power change on the move as S in that move's block; with `beam_mark="power"` it also marks, as `M4 S<marking power>`. A pierce delay is written with the beam on: `G1 M3` (with `F` at the declared maximum feed until the program has stated a feed; no move is made at it), `G4 P<s>`, `M4`, since under M4 the laser is off while the machine stands still and is on only in G1/G2/G3 (Grbl v1.1 Laser Mode); the decoder checks the beam is on at every dwell. `grbl_linear.py` is a complete example |
 | `carvera_post.py` | Makera Carvera (metric milling) | Python and Rust named pair; [setup and retract premises](carvera-post.md) |
 | `haas_ngc_post.py` | Haas NGC (2020 manual) | [setup notes](haas-ngc-post.md) |
 | `fanuc_0imb_post.py` | FANUC 0i-MB | [setup notes](fanuc-0imb-post.md); `inspection_plus_fast_feed_mm_min=` posts probing as Renishaw Inspection Plus macros |
@@ -598,6 +833,12 @@ them against your machine before use:
 | `siemens808d_post.py` | SINUMERIK 808D native | [setup notes](siemens808d-post.md); CYCLE84 rigid tapping in both hands with the declared spindle premises |
 | `siemens808d_iso_post.py` | SINUMERIK 808D ISO mode | [setup notes](siemens808d-iso-post.md); G84/G74 rigid tapping with the declared GUD settings |
 | `centroid_post.py` | Centroid CNC12 mill (Acorn, Oak, ...) | [setup notes](centroid-post.md) |
+| `fanuc_30i_rotary_post.py` | FANUC 30i/31i/32i-B, 0i-F, rotary axes | [setup notes](fanuc-rotary-post.md); explicit positions, `G68.2`+`G53.1`, `G43.4`, `G7.1`, `G12.1` |
+| `siemens840d_rotary_post.py` | SINUMERIK 840D sl, 828D, ONE, rotary axes | [setup notes](siemens-rotary-post.md); explicit positions, `CYCLE800`, `TRAORI`, `TRACYL`, `TRANSMIT` |
+| `haas_rotary_post.py` | Haas NGC, rotary axes | [setup notes](haas-rotary-post.md); explicit positions, `G254`, `G268`, `G234`, `G107` |
+| `linuxcnc_rotary_post.py` | LinuxCNC 2.9, rotary axes | [setup notes](linuxcnc-rotary-post.md); explicit positions, tool centre point through switchable kinematics |
+| `centroid_rotary_post.py` | Centroid CNC12 mill, rotary axes | [setup notes](centroid-rotary-post.md); explicit positions, `G43.4` |
+| `bevel_head_post.py` | LinuxCNC 2.9 with `5axiskins`, and Hypertherm EDGE Connect with a tilt-rotator (bevel cutting) | [Bevel heads](#bevel-heads); `M428`, `M3`/`M5`, `G93`; or `M29`, `M90`, `G01 X Y A`, `M07`/`M08` |
 | `qtplasmac_post.py` | LinuxCNC 2.9 QtPlasmaC (plasma) | [setup notes](qtplasmac-post.md) |
 | `centroid_plasma_post.py` | Centroid CNC12 plasma (Acorn THC) | [setup notes](centroid-plasma-post.md) |
 | `wincnc_plasma_post.py` | WinCNC 3.x plasma (WinCNC THC) | [setup notes](wincnc-plasma-post.md) |
@@ -736,7 +977,8 @@ The machine and its dialect cross as JSON: `Machine.to_dict()`, the same form
 a posted run records as its `definition["machine"]`, with the #116
 `crash_model` inside. Every field is required, except the optional settings
 `to_dict()` leaves out when unset (`max_normal_accel_mm_s2`,
-`max_axis_feed_mm_min`, `motion_policy`, `schedule_post_feeds`, `crash_model`, `controller`).
+`max_axis_feed_mm_min`, `motion_policy`, `schedule_post_feeds`, `crash_model`, `controller`, and
+`kinematics`, `rotary_setup`, `rotary_clamp_codes` of a [machine with rotary axes](#machines-with-rotary-axes)).
 A JSON machine is checked with the Python rules and messages.
 
 | Entry point | What it does |
@@ -760,7 +1002,9 @@ definition, arc output). A block that does not decode to its planned event is
 an error, as in Python: nothing is released.
 
 Not supported yet in Rust, and refused with a message: lathe setups (the
-turning replay) and `schedule_post_feeds`.
+turning replay), `schedule_post_feeds`, and on a machine with rotary axes a head
+that swivels, a tool that turns while it cuts, every mode but `joints`, and a
+control that reads its rotary words within a turn.
 
 ### Named controller posts
 
@@ -852,6 +1096,7 @@ What runs, and what is compared besides the path:
 |---|---|---|
 | Milling (`GCodeDialect.linuxcnc()`) | facing and pockets, arcs, two tools with a tool change, drilling as G81/G83/G73 cycles and as explicit moves, a contour with G41 wear compensation, G33.1 rigid tapping | spindle speed and direction, coolant, tool |
 | Turning (G7 or G8) | facing, roughing, finishing with arcs, grooving and parting off, drilling on the axis, boring, threading outside and inside | X as a diameter or a radius; constant surface speed and its rpm limit (`G96 D S`); feed per revolution (`G95`); each threading pass synchronised (`G33`) with the planned lead |
+| Rotary axes (`linuxcnc_rotary_post.py`) | a bar cut on four faces of a table, setups at compound angles on a trunnion, blocks that turn an axis with X Y Z still and moving, a tool centre point pass | where every axis of the machine goes, block by block: the interpreter has the tool's length in its table and the part's place in `G54`, so a `G53` position, a length offset and a work offset are its own to apply; rotary words within a turn (`WRAPPED_ROTARY`) and on an endless scale; the time `G93` gives; the brakes' outputs |
 | Plasma (QtPlasmaC post) | a plate with holes and a washer at a fixed height and with programmed heights; marking part numbers, then cutting | the torch on for every cut and lead and off for every rapid (`M3 $0 S1`, `M5 $0`); torch height control on and off where planned (`M63 P2`, `M62 P2`); feed hold (`M52 P1`) |
 
 Each group also has tests that change one word of a program (a coordinate
@@ -869,6 +1114,11 @@ Limits, so this is not read as more than it is:
 - The interpreter is started at the position the `Machine` declares the
   tool is at when the program begins (a canned cycle takes its initial plane
   from there), with a tool table of zero offsets.
+- It runs no kinematics module: it does not know the words that switch the tool
+  centre point on (`M428`, `M429`: the configuration's own remaps) and stops at
+  them. That pass is run without them, which shows that the interpreter reads
+  the tip's place and the angles as they were planned and how long each block
+  takes, and nothing of what the module then does.
 - A rigid tap's lead (the `K` of `G33.1`) is not in the interpreter's
   output; camlib's decoder checks it.
 - QtPlasmaC changes material with `M190`, a script of its configuration and

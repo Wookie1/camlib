@@ -135,6 +135,7 @@ def render(data):
         lines += ["", "¹ The posting engine refused these programs at 3 decimals:", ""]
         for w in refused:
             lines.append(f"- `{w['name']}`: {w['toolpath']['post_error'].split('.')[0]}.")
+    lines += _rub_checks(data)
     if data.get("failures"):
         lines += ["", "## Failed workloads", ""]
         for name, message in data["failures"].items():
@@ -143,6 +144,32 @@ def render(data):
         lines += ["", "## Baseline provenance", ""]
         lines.extend(f"- {note}" for note in data["baseline_notes"])
     return "\n".join(lines) + "\n"
+
+
+def _rub_checks(data):
+    """The lathe rub checks' time, for results that record it (bench/run.py)."""
+    rows = [w for w in data["workloads"] if w["engine"].get("rub_check_seconds") is not None]
+    if not rows:
+        return []
+    lines = [
+        "",
+        "## Lathe rub checks",
+        "",
+        "While a lathe move cuts, every part of the tool but its cutting face (the insert's body, the holder,",
+        "the bar) is held to the stock as it is at each instant. This is the time those checks take: finding",
+        "the stock each cutting step meets, recording what its face clears inside a stock bin, and the check",
+        "itself, measured inside the planner on the same operations planned again without the stream.",
+        "",
+        "| Workload | Planning ms | Rub checks ms | Share of planning |",
+        "|---|---:|---:|---:|",
+    ]
+    for w in rows:
+        e = w["engine"]
+        lines.append(
+            f"| `{w['name']}` | {1000 * e['planning_seconds']:.2f} | {1000 * e['rub_check_seconds']:.2f} |"
+            f" {_share(e['rub_check_share'])} |"
+        )
+    return lines
 
 
 def _share(value):

@@ -453,6 +453,7 @@ impl SuppliedToolpathPlan {
             kind,
             curve,
             feed_mm_min,
+            axis: Default::default(),
         }))
     }
 }

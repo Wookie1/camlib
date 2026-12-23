@@ -107,7 +107,11 @@ impl SourceCursor {
         total: Option<u64>,
         actual_start: Vec3,
     ) -> Result<Self, String> {
-        let prepared = if let Event::Motion { motion } = &event {
+        // A move whose tool axis turns goes out whole: `pose_lowering` has
+        // already split it into blocks the controller runs.
+        let prepared = if let Event::Motion { motion } = &event
+            && motion.axis.is_fixed()
+        {
             Some(motion.curve.prepare(tolerance)?)
         } else {
             None
@@ -168,8 +172,9 @@ impl SourceCursor {
         if !a.is_finite() || !b.is_finite() || a < 0. || b <= a || b > 1. {
             return Err("invalid source interval".into());
         }
-        if let Event::Motion { motion } = &self.event {
-            let curve = self.prepared.as_ref().unwrap();
+        if let Event::Motion { motion } = &self.event
+            && let Some(curve) = &self.prepared
+        {
             let mut motion = motion.clone();
             motion.id = posted_id;
             if self.whole {
@@ -195,9 +200,16 @@ impl SourceCursor {
             };
             Ok(Event::Motion { motion })
         } else if a == 0. && b == 1. {
-            Ok(self.event.clone())
+            let mut event = self.event.clone();
+            if let Event::Motion { motion } = &mut event {
+                motion.id = posted_id;
+            }
+            Ok(event)
         } else {
-            Err("control source requires whole interval".into())
+            Err(
+                "a control source, or a move whose tool axis turns, requires the whole interval"
+                    .into(),
+            )
         }
     }
 }
@@ -309,6 +321,12 @@ pub(crate) fn certify_with_limit(
         || source.kind != decoded.kind
     {
         return Err("lowered motion attribution/kind mismatch".into());
+    }
+    if !source.axis.is_fixed() || !decoded.axis.is_fixed() {
+        return Err(
+            "this certificate compares tip curves with the tool axis fixed; a turning axis is compared pose by pose (pose_lowering::pose_deviation)"
+                .into(),
+        );
     }
     let Curve::Line { start, end } = &decoded.curve else {
         return Err("lowering certificate requires decoded line".into());

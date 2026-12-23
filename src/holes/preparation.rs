@@ -68,7 +68,7 @@ fn cone(m: &StreamManifest, op: &DrillingOperation) -> Result<Cone, String> {
     if !op.tolerance_mm.is_finite()
         || op.tolerance_mm <= 0.
         || !tip.is_finite()
-        || tip >= m.stock.view()?.max_mm[2]
+        || tip >= m.view_spec()?.max_mm[2]
     {
         return Err(format!(
             "drilling preparation {} needs a finite target below the stock top and a positive tolerance",
@@ -156,7 +156,7 @@ pub fn preparation_report(
         Ok((i, op))
     };
     let d = cone(m, drill)?;
-    let top = m.stock.view()?.max_mm[2];
+    let top = m.view_spec()?.max_mm[2];
     let mut first_angle = d.angle;
     let mut first_tip = d.tip;
     let mut pilot_index = None;
