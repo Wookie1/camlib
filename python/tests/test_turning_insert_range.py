@@ -9,7 +9,7 @@ import math
 import unittest
 
 import camlib
-from camlib.post import post_program
+from camlib.post import GCodeDialect, post_program
 from test_turning import cnmg, job, lathe, tool
 from test_turning_arcs import ROUNDED
 
@@ -138,6 +138,42 @@ class InsertRangeTest(unittest.TestCase):
         least, most = surface["deviation_mm"]
         self.assertAlmostEqual(least, -0.1, delta=1.5e-3)
         self.assertAlmostEqual(most, 0.1, delta=1.5e-3)
+
+    def test_the_other_tools_back_out_of_what_they_cut(self):
+        # A drill pecks and rapids back out of its own hole, and a threading tool pulls straight out of its groove:
+        # both touch nothing but what they have just cut, whichever tool of the program has the range.
+        cone = 8 / math.tan(math.radians(59))
+        shank = dict(width_mm=10, length_mm=80, side="inner")
+        insert = camlib.TurningInsert.iso(
+            included_angle_deg=55, approach_angle_deg=95, edge_length_mm=6, nose_radius_mm=0.4
+        )
+        tools = (
+            tool("drill16", camlib.DrillInsert(16, 118, 50), nose_radius_mm=0, width_mm=40, length_mm=60),
+            tool("bar", insert, nose_radius_mm=0.4, offset_mm=1, **shank),
+            tool("thread_in", camlib.ThreadInsert(60, 2), nose_radius_mm=0.1, offset_mm=2, **shank),
+        )
+        planned = job(
+            stock=camlib.TurnStockSpec(-60, 0, 20),
+            profile=((0, 0, 0), (18, 0, 0), (18, -40, 0)),
+            bore=((11, 0, 0), (11, -25, 0), (8, -25, 0), (0, -25 - cone, 0)),
+            tools=tuple(camlib.TurnToolSetting(t, i, i) for i, t in enumerate(tools, 1)),
+            operations=(
+                camlib.TurnDrill("drill", "drill16", -25 - cone, peck_mm=10, feed_mm_rev=0.12, rpm=900),
+                camlib.TurnBoreRough("rough", "bar", -24, feed_mm_rev=0.15, rpm=1000),
+                camlib.TurnBoreFinish("finish", "bar", -24, feed_mm_rev=0.08, rpm=1200),
+                camlib.TurnThread("thread", "thread_in", 0, -15, 12, 1.5, 0.92, rpm=600),
+            ),
+        ).plan()
+        dialect = GCodeDialect().with_commands(lathe_radius_mode="G8", thread_synchronized="G33")
+        setup = planned.job.compile().setup("lathe")
+        chunks = list(post_program(planned.program, machine=lathe(planned, dialect)))
+        report = setup.insert_range_bounds(chunks, {"bar": limits((0.39, 0.41))})
+        made = {(move["operation"], move["kind"]) for move in report["moves"]}
+        self.assertLessEqual({("drill", "rapid"), ("thread", "thread"), ("thread", "rapid")}, made)
+        (surface,) = surfaces(report, "finish", 0)[:1]
+        least, most = surface["deviation_mm"]
+        self.assertLessEqual(least, 0)
+        self.assertGreaterEqual(most, 0)
 
     def test_a_range_must_be_declared_whole(self):
         setup, chunks = posted(job().plan())

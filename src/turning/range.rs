@@ -2358,8 +2358,10 @@ struct Cut {
 pub struct RangeReplay {
     job: TurningJob,
     /// The ordinary replay, for the moves of tools without a range (or with
-    /// one of no width).
+    /// one of no width), and whether it made the move before: then it knows
+    /// what that one cut, which a way back out of a hole or a thread goes by.
     replay: TurnReplay,
+    replayed: bool,
     /// By the setup's tools.
     families: Vec<Option<Family>>,
     stock: TurnStock,
@@ -2410,6 +2412,7 @@ impl RangeReplay {
         };
         Ok(Self {
             replay,
+            replayed: true,
             families,
             stock: TurnStock::new(job.stock.clone())?,
             part: job.part.envelope(sag)?,
@@ -2934,9 +2937,12 @@ impl RangeReplay {
         if let Some(family) = family {
             cut = self.bound(index, family, motion, &mut bounds)?;
         }
-        if family.is_none_or(|f| f.exact) {
+        let ordinary = family.is_none_or(|f| f.exact);
+        if ordinary {
             // One insert: the ordinary replay's own change and refusals.
-            self.replay.resume(self.stock.clone(), self.last.clone());
+            if !self.replayed {
+                self.replay.resume(self.stock.clone(), self.last.clone());
+            }
             bounds.stock = self.replay.motion(motion).map_err(|error| {
                 if self.families.iter().flatten().any(|f| !f.exact) {
                     format!(
@@ -2953,6 +2959,7 @@ impl RangeReplay {
             &bounds.stock.nose_rings,
         )?;
         self.last_cut = cut;
+        self.replayed = ordinary;
         let (Curve::Line { end, .. } | Curve::Arc { end, .. } | Curve::Helix { end, .. }) =
             motion.curve;
         self.last = Some((motion.tool.clone(), [end[0], end[2]]));

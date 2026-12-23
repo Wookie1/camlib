@@ -125,8 +125,8 @@ def job(**changes):
 
 def lathe(plan, dialect=None):
     tools = tuple(
-        ToolSetting.for_tool(t, number=1, length_register=1, position_after_mm=plan.program.initial_position_mm)
-        for t in plan.program.tools
+        ToolSetting.for_tool(t, number=i, length_register=i, position_after_mm=plan.program.initial_position_mm)
+        for i, t in enumerate(plan.program.tools, 1)
     )
     return Machine(
         "lathe",
