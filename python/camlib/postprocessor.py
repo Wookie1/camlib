@@ -2877,7 +2877,7 @@ class GCodeDecoder(_TransactionCopy):
                 elif unwritten is not None and self.rpm and e.kind != 'rapid':
                     raise ValueError(
                         'this controller offsets every move it cuts by its own kerf (unwritten compensation): '
-                        'only planned compensated loops can be cut on it, not crop, skeleton, chain or '
+                        'only cuts planned with compensation="control" can be cut on it, not chain or '
                         'micro-joint moves'
                     )
             out.append(e)

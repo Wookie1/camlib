@@ -3,7 +3,7 @@
   "operations": {
     "open": {
       "air_cut_mm": 157.33,
-      "cut_mm": 1149.321,
+      "cut_mm": 1149.322,
       "cycle_seconds_exact_stop": 130.661,
       "cycle_seconds_tangent": 130.661,
       "link_mm": 23.332,

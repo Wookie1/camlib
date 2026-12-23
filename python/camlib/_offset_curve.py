@@ -158,36 +158,49 @@ def _segment_exact_hp(hp, a, b, lo, hi):
     return cur
 
 
-def _exact_hp_shifted_float(hp_exact):
-    """Translate exact homogeneous poles to local origin `P0` in exact `Fraction` arithmetic,
-    then convert to float `(pts, weights)` with zero coordinate-offset cancellation."""
+def _local_derivatives(hp_exact, span, order, center=False):
+    """The poles of a homogeneous Bezier arc over a parameter interval `span` long, and of its first `order`
+    derivatives: `(pts, weights, numerators, denominators)` in float, `numerators[k]` and `denominators[k]` the poles
+    of the k-th derivative of the weighted position and of the weight (empty past the arc's degree). Positions are
+    taken from the arc's first pole, or from the middle of its chord (`center`).
+
+    The differences are exact, and only the results are rounded. An edge that ends a hair inside a knot span leaves an
+    arc 1e-10 long, whose poles differ by 1e-10 and their second differences by 1e-20: taken in float, those are the
+    rounding of the poles themselves, and divided by the span two and three times they bounded the second derivative of
+    a gently curved offset wall by tens of thousands."""
     dim = len(hp_exact[0][0])
-    w0 = hp_exact[0][1]
-    origin = tuple(hp_exact[0][0][k] / w0 for k in range(dim))
-    pts = [tuple(float(wp[k] / w - origin[k]) for k in range(dim)) for wp, w in hp_exact]
-    weights = [float(w) for _, w in hp_exact]
-    return pts, weights
+    first, w0 = hp_exact[0]
+    last, w1 = hp_exact[-1]
+    origin = tuple((first[k] / w0 + last[k] / w1) / 2 if center else first[k] / w0 for k in range(dim))
+    span = Fraction(span)
+    top = [tuple(wp[k] - w * origin[k] for k in range(dim)) for wp, w in hp_exact]
+    bottom = [(w,) for _, w in hp_exact]
+    pts = [tuple(float(c / w) for c in p) for p, (w,) in zip(top, bottom)]
+
+    def rounded(poles):
+        return [tuple(float(c) for c in p) for p in poles]
+
+    def derivative(poles):
+        scale = (len(poles) - 1) / span
+        return [tuple(scale * (b - a) for a, b in zip(p, q)) for p, q in zip(poles, poles[1:])]
+
+    numerators, denominators = [rounded(top)], [rounded(bottom)]
+    for _ in range(order):
+        top, bottom = derivative(top), derivative(bottom)
+        numerators.append(rounded(top))
+        denominators.append(rounded(bottom))
+    return pts, [w for (w,) in denominators[0]], numerators, denominators
 
 
 def _bezier_bounds_exact_hp(hp_exact, span):
     """Convex-hull bounds for rational Bezier first/second derivatives from exact homogeneous poles."""
     if not math.isfinite(span) or span <= 0.0:
         raise ValueError("GeomAbs_OffsetCurve: invalid parameter interval")
-    pts, weights = _exact_hp_shifted_float(hp_exact)
+    pts, weights, (_, n1, n2), (_, w1, w2) = _local_derivatives(hp_exact, span, 2)
     w_min = min(weights)
     if w_min <= 0.0:
         raise ValueError("GeomAbs_OffsetCurve: all weights must be positive")
     radius = max((_norm(p) for p in pts), default=0.0)
-    numerator = [tuple(w * c for c in p) for p, w in zip(pts, weights)]
-
-    def derivative(poles):
-        deg = len(poles) - 1
-        return [tuple(deg * (q[k] - p[k]) / span for k in range(len(p))) for p, q in zip(poles, poles[1:])]
-
-    n1 = derivative(numerator)
-    n2 = derivative(n1)
-    w1 = derivative([(w,) for w in weights])
-    w2 = derivative(w1)
     n1max = max(map(_norm, n1), default=0.0)
     n2max = max(map(_norm, n2), default=0.0)
     w1max = max(map(_norm, w1), default=0.0)
@@ -202,25 +215,10 @@ def _bound_bezier_hp(hp0, t0, t1, offset, dimension, direction):
         raise ValueError("GeomAbs_OffsetCurve: invalid parameter interval")
     half = Fraction(1, 2)
 
-    def _subdivide(hp, a, b, depth):
-        span = b - a
-        local_pts, local_weights = _exact_hp_shifted_float(hp)
+    def _subdivide(hp, a, b, span, depth):
+        shifted, local_weights, (_, n1, n2, n3), (_, d1, d2, d3) = _local_derivatives(hp, span, 3, center=True)
         w_min = min(local_weights)
         w_max = max(local_weights)
-        anchor = tuple(0.5 * (x + y) for x, y in zip(local_pts[0], local_pts[-1]))
-        shifted = [tuple(x - y for x, y in zip(p, anchor)) for p in local_pts]
-        numerator = [tuple(w * c for c in s) for s, w in zip(shifted, local_weights)]
-
-        def derivative(poles):
-            deg = len(poles) - 1
-            return [tuple(deg * (q[k] - p[k]) / span for k in range(len(p))) for p, q in zip(poles, poles[1:])]
-
-        n1 = derivative(numerator)
-        n2 = derivative(n1)
-        n3 = derivative(n2)
-        d1 = derivative([(w,) for w in local_weights])
-        d2 = derivative(d1)
-        d3 = derivative(d2)
         radius = max((_norm(s) for s in shifted), default=0.0)
         d1_max = max((abs(x[0]) for x in d1), default=0.0)
         d2_max = max((abs(x[0]) for x in d2), default=0.0)
@@ -264,15 +262,15 @@ def _bound_bezier_hp(hp0, t0, t1, offset, dimension, direction):
                 )
             left, right = _split_exact_hp(hp, half)
             mid = 0.5 * (a + b)
-            return _subdivide(left, a, mid, depth + 1) + _subdivide(right, mid, b, depth + 1)
+            return _subdivide(left, a, mid, span / 2, depth + 1) + _subdivide(right, mid, b, span / 2, depth + 1)
         if depth < _TIGHTEN_DEPTH and s_min < 0.75 * w0:
             left, right = _split_exact_hp(hp, half)
             mid = 0.5 * (a + b)
-            return _subdivide(left, a, mid, depth + 1) + _subdivide(right, mid, b, depth + 1)
+            return _subdivide(left, a, mid, span / 2, depth + 1) + _subdivide(right, mid, b, span / 2, depth + 1)
         sp, ac = _offset_derivatives(m1, m2, w1, w2, s_min * (1.0 - 1e-12), abs(offset))
         return [(a, b, sp * (1.0 + 1e-12), ac * (1.0 + 1e-12))]
 
-    return _subdivide(hp0, t0, t1, 0)
+    return _subdivide(hp0, t0, t1, Fraction(t1) - Fraction(t0), 0)
 
 
 def _extract_offset_curve(adaptor, dimension):
@@ -469,7 +467,9 @@ def offset_curve_bounds(adaptor, dimension):
             c0_knots = []
             if period is not None:
                 c0_knots = [basis.Knot(i) for i in range(1, basis.NbKnots()) if basis.Multiplicity(i) >= deg]
-                spans = [(k0, k1, *_bezier_bounds_exact_hp(hp, k1 - k0)) for hp, _rat, k0, k1 in arcs]
+                spans = [
+                    (k0, k1, *_bezier_bounds_exact_hp(hp, Fraction(k1) - Fraction(k0))) for hp, _rat, k0, k1 in arcs
+                ]
                 return _OffsetCurveBounds(spans, c0_knots, (u0, u0 + b_period), b_period)
             for i in range(1, basis.NbKnots()):
                 if basis.Multiplicity(i) >= deg:
@@ -480,7 +480,9 @@ def offset_curve_bounds(adaptor, dimension):
                         k = k0 + m * b_period
                         if first < k < last:
                             c0_knots.append(k)
-            spans = [(lo, hi, *_bezier_bounds_exact_hp(hp, hi - lo)) for hp, _rat, lo, hi in clipped]
+            spans = [
+                (lo, hi, *_bezier_bounds_exact_hp(hp, Fraction(hi) - Fraction(lo))) for hp, _rat, lo, hi in clipped
+            ]
             return _OffsetCurveBounds(spans, c0_knots, (first, last), None)
 
         ba = BasisAdaptor(basis, first, last)

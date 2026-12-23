@@ -548,6 +548,58 @@ fn add(p: [f64; 2], v: [f64; 2], k: f64) -> [f64; 2] {
     [p[0] + k * v[0], p[1] + k * v[1]]
 }
 
+/// The beam's path along a line that is no part's outline (a crop cut, a
+/// skeleton cut) on a controller that offsets every cut by its own kerf: its
+/// offset turns on over the first `on` mm, from the written point `half` a kerf
+/// beside the line on the side away from the offset, and off over the last
+/// `off` mm to the written point beside the line's end. Between them the beam
+/// runs on the line. `scrap`: 1 when the controller offsets to the left of
+/// travel, -1 to the right.
+fn offset_line(
+    points: &[[f64; 2]],
+    scrap: f64,
+    half: f64,
+    on: f64,
+    off: f64,
+    guard: f64,
+) -> Result<Vec<[f64; 2]>, String> {
+    let way = |k: usize| {
+        let (a, b) = (points[k], points[k + 1]);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        ([(b[0] - a[0]) / length, (b[1] - a[1]) / length], length)
+    };
+    let last = points.len() - 2;
+    // What a corner trims off the written side of the edges that meet there.
+    let trim = |k: usize| {
+        let (a, b) = (way(k).0, way(k + 1).0);
+        let turn = (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]);
+        half * (turn / 2.).tan().abs()
+    };
+    for (k, from) in points[..=last].iter().enumerate() {
+        let need = if k == 0 { on } else { 0. }
+            + if k == last { off } else { 0. }
+            + if k > 0 { trim(k - 1) } else { 0. }
+            + if k < last { trim(k) } else { 0. }
+            + guard;
+        let length = way(k).1;
+        if length <= need {
+            return Err(format!(
+                "the control applies the kerf itself (compensation=\"control\") and turns its offset on over the first {on:.3} mm (the lead-in's length_mm) and off over the last {off:.3} mm (the lead-out's length_mm): the cut's {length:.3} mm from ({:.3}, {:.3}) must be longer than {need:.3} mm; make it longer or shorten the leads",
+                from[0], from[1]
+            ));
+        }
+    }
+    let (first, end) = (way(0).0, way(last).0);
+    let mut path = vec![
+        add(points[0], rot_left(first), -scrap * half),
+        add(points[0], first, on),
+    ];
+    path.extend(&points[1..=last]);
+    path.push(add(points[last + 1], end, -off));
+    path.push(add(points[last + 1], rot_left(end), -scrap * half));
+    Ok(path)
+}
+
 /// A lead's arc as it is cut: one arc, or with `split` (the controller
 /// offsets it, `compensation="control"`) pieces of at most a quarter turn
 /// each, like the loop's own arcs there (`thermal/control.rs`).
@@ -2966,14 +3018,29 @@ impl ThermalCutPlan {
         let mut crop_length_mm = None;
         let (mut skeleton_cuts, mut skeleton_length) = (0usize, 0.);
         let mut last_cuts: Vec<(Vec<[f64; 2]>, &str, bool)> = vec![];
+        // compensation="control": the controller offsets these cuts by its
+        // kerf as it does a loop's, so each is one compensated stretch: its
+        // offset turns on over the first of the line, the cut's lead-in
+        // length, and off over the last of it, the lead-out length
+        // (`offset_line`). The beam is up to half a kerf beside the line
+        // there, which the skeleton cut-up plans for.
+        let control = op.compensation == Compensation::Control;
+        let (beside_mm, on_off_mm) = if control {
+            (
+                kerf / 2.,
+                op.lead_in.length_mm + op.lead_out.length_mm + kerf,
+            )
+        } else {
+            (0., 0.)
+        };
         if let Some(rules) = &op.skeleton {
             let step = (kerf / 16.).clamp(0.02, 0.25);
             let reach = skeleton::Reach {
                 // Samples that far apart both clear leave everything
                 // between them clear by half a step less.
-                cut: offset + rules.part_clearance_mm + step,
-                pierce: offset + pierce_clearance + step,
-                min_length: 2. * kerf,
+                cut: offset + beside_mm + rules.part_clearance_mm + step,
+                pierce: offset + beside_mm + pierce_clearance + step,
+                min_length: (2. * kerf).max(on_off_mm),
                 step,
             };
             let cuts = skeleton::plan(
@@ -3017,17 +3084,32 @@ impl ThermalCutPlan {
         for (points, what, thc) in &last_cuts {
             let (what, thc) = (*what, *thc);
             let low = |p: [f64; 2]| at_z(p, z_check);
+            let path = if control {
+                offset_line(
+                    points,
+                    if op.reverse { -1. } else { 1. },
+                    kerf / 2.,
+                    op.lead_in.length_mm,
+                    op.lead_out.length_mm,
+                    guard,
+                )
+                .map_err(|e| format!("thermal cut {}: {what}: {e}", op.id))?
+            } else {
+                points.clone()
+            };
+            let first = path[0];
+            let cuts = path.len() - 1;
             probe(
                 &crater_probe,
-                line(at_z(points[0], top + 1.), low(points[0])),
+                line(at_z(first, top + 1.), low(first)),
                 &format!("{what}'s pierce point"),
             )?;
-            for w in points.windows(2) {
+            for w in path.windows(2) {
                 probe(&kerf_probe, line(low(w[0]), low(w[1])), what)?;
             }
             let detour = match &op.avoid_cut_parts {
                 Some(avoid) => freed
-                    .route([pos[0], pos[1]], points[0], avoid.clearance_mm, leaving)
+                    .route([pos[0], pos[1]], first, avoid.clearance_mm, leaving)
                     .map_err(|e| format!("thermal cut {}: {what}: {e}", op.id))?,
                 None => vec![],
             };
@@ -3047,16 +3129,10 @@ impl ThermalCutPlan {
             }
             if program {
                 let z = pos[2];
+                push_move(&mut steps, at_z(first, z), &mut pos, MoveKind::Rapid, None);
                 push_move(
                     &mut steps,
-                    at_z(points[0], z),
-                    &mut pos,
-                    MoveKind::Rapid,
-                    None,
-                );
-                push_move(
-                    &mut steps,
-                    at_z(points[0], z_pierce),
+                    at_z(first, z_pierce),
                     &mut pos,
                     MoveKind::Rapid,
                     None,
@@ -3064,7 +3140,7 @@ impl ThermalCutPlan {
             } else {
                 push_move(
                     &mut steps,
-                    at_z(points[0], z_cut),
+                    at_z(first, z_cut),
                     &mut pos,
                     MoveKind::Rapid,
                     None,
@@ -3080,26 +3156,58 @@ impl ThermalCutPlan {
             }
             push_move(
                 &mut steps,
-                at_z(points[0], z_cut),
+                at_z(first, z_cut),
                 &mut pos,
                 MoveKind::Plunge,
                 op.plunge_mm_min,
             );
-            if thc {
+            if thc && !control {
                 steps.push_back(Step::Event(Event::HeightControl { on: true }));
             }
-            let mut length = 0.;
-            for w in points.windows(2) {
-                length += (w[0][0] - w[1][0]).hypot(w[0][1] - w[1][1]);
+            for (k, w) in path.windows(2).enumerate() {
+                let (on, off) = (control && k == 0, control && k == cuts - 1);
+                if on {
+                    steps.push_back(Step::Event(Event::CutterCompensation {
+                        side: if op.reverse {
+                            CompensationSide::Right
+                        } else {
+                            CompensationSide::Left
+                        },
+                        plane: crate::motion::Plane::Xy,
+                        max_wear_mm: None,
+                        amount_mm: Some(kerf / 2.),
+                    }));
+                }
+                // As over a loop: height control off while the offset turns
+                // on and off.
+                if thc && control && (k == 1 || off) {
+                    steps.push_back(Step::Event(Event::HeightControl { on: !off }));
+                }
+                if off {
+                    steps.push_back(Step::Event(Event::CutterCompensation {
+                        side: CompensationSide::Off,
+                        plane: crate::motion::Plane::Xy,
+                        max_wear_mm: None,
+                        amount_mm: None,
+                    }));
+                }
                 push_move(
                     &mut steps,
                     at_z(w[1], z_cut),
                     &mut pos,
-                    MoveKind::Cut,
+                    if on || off {
+                        MoveKind::Lead
+                    } else {
+                        MoveKind::Cut
+                    },
                     Some(op.feed_mm_min),
                 );
             }
-            if thc {
+            let length: f64 = points
+                .windows(2)
+                .map(|w| (w[0][0] - w[1][0]).hypot(w[0][1] - w[1][1]))
+                .sum();
+            if thc && !control {
                 steps.push_back(Step::Event(Event::HeightControl { on: false }));
             }
             steps.push_back(Step::Event(Event::Beam { power_percent: 0. }));

@@ -3,7 +3,7 @@
   "operations": {
     "clear-pocket": {
       "air_cut_mm": 66.776,
-      "cut_mm": 3213.538,
+      "cut_mm": 3213.544,
       "cycle_seconds_exact_stop": 366.219,
       "cycle_seconds_tangent": 366.179,
       "link_mm": 202.553,

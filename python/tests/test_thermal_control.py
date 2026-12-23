@@ -197,11 +197,11 @@ class ControllerKerfTest(unittest.TestCase):
         self.assertEqual(material, expected)
         self.assertFalse(any(line.startswith(("G41", "G42")) for line in material))
         # Its premises: the plan's kerf is the material's, cut to the left of
-        # travel, and only compensated loops (the control offsets every cut).
+        # travel, and only cuts planned for it (the control offsets every cut).
         for declared, cut, message in (
             (dict(material_kerf_mm=2.0), {}, "material setup"),
             ({}, dict(reverse=True), "left of travel"),
-            ({}, dict(crop=camlib.CropCut(((150, 0), (150, 120)))), "every cut"),
+            ({}, dict(compensation="computer"), "every cut"),
         ):
             with self.subTest(message):
                 tool, j = setup_job(**cut)
@@ -209,6 +209,83 @@ class ControllerKerfTest(unittest.TestCase):
                 values.update(declared)
                 with self.assertRaisesRegex(Exception, message):
                     post(self.w, j, wincnc_machine(self.w, j, tool, **values))
+
+    def crop_moves(self, points, kerf_by, reverse=False, **cut):
+        """The crop cut's written moves (mm): from the rapid to its pierce to the torch going off."""
+        tool, j = setup_job(crop=camlib.CropCut(points), reverse=reverse, **cut)
+        declared = (
+            dict(control_kerf="g41") if kerf_by == "g41" else dict(control_kerf="material", material_kerf_mm=KERF)
+        )
+        lines = post(self.w, j, wincnc_machine(self.w, j, tool, "mm", cutcomp_full_circle_mm=0, **declared))
+        on = max(k for k, line in enumerate(lines) if line.startswith("M61"))
+        off = lines.index("M62", on)
+        rapid = max(k for k in range(on) if lines[k].startswith("G0 "))
+        return lines[on:off], moves_of(lines[rapid:off], 1)
+
+    def test_a_crop_cut_is_written_for_the_control_to_offset(self):
+        # #718: a control that applies the kerf itself offsets a crop cut too, half a kerf to the left of travel
+        # (the right, reversed). Written that much to the other side, the kerf runs on the line asked for: the offset
+        # turns on over the lead-in's length (3 mm) and off over the lead-out's (1.5 mm).
+        half, near = KERF / 2, 0.0011
+        for kerf_by, reverse in (("material", False), ("g41", False), ("g41", True)):
+            for x_from, x_to in (((150, 0), (150, 120)), ((150, 120), (150, 0))):
+                with self.subTest(kerf_by=kerf_by, reverse=reverse, start=x_from):
+                    lines, moves = self.crop_moves((x_from, x_to), kerf_by, reverse)
+                    up = 1 if x_to[1] > x_from[1] else -1
+                    # Right of travel going up is +X; the control's left offset takes it back onto X150.
+                    x = 150 + half * up * (-1 if reverse else 1)
+                    ys = [x_from[1], x_from[1] + 3 * up, x_to[1] - 1.5 * up, x_to[1]]
+                    self.assertEqual([m[0] for m in moves], ["G0", "G1", "G1", "G1"])
+                    for (_, p, _), y in zip(moves, ys):
+                        self.assertLess(math.dist(p, (x, y)), near)
+                    words = [line for line in lines if line.startswith(("G40", "G41", "G42"))]
+                    self.assertEqual(
+                        words, [] if kerf_by == "material" else ["G42 O0.8" if reverse else "G41 O0.8", "G40"]
+                    )
+
+    def test_an_l_crop_is_trimmed_or_run_on_at_its_corner(self):
+        # Round the plate's far corner: left of the turn the written corner is run on, right of it trimmed; the
+        # control's own offsets then meet on the L's corner.
+        half, near = KERF / 2, 0.0011
+        for points, corner in (
+            (((150, 0), (150, 100), (0, 100)), (150 + half, 100 + half)),
+            (((0, 100), (150, 100), (150, 0)), (150 - half, 100 - half)),
+        ):
+            with self.subTest(points=points):
+                _, moves = self.crop_moves(points, "material")
+                self.assertEqual([m[0] for m in moves], ["G0", "G1", "G1", "G1", "G1"])
+                self.assertLess(math.dist(moves[2][1], corner), near)
+
+    def test_a_crop_too_short_for_the_offset_or_too_near_a_part_is_refused(self):
+        for points, message in (
+            (((150, 0), (150, 4)), "must be longer than 4.5"),
+            (((150, 0), (150, 100), (148, 100)), "must be longer than"),
+            # The kerf runs clear beside the plate (X120), its pierce half a kerf nearer does not.
+            (((122.5, 60), (122.5, 0)), "crop cut's pierce point"),
+        ):
+            with self.subTest(message):
+                with self.assertRaisesRegex(Exception, message):
+                    self.crop_moves(points, "material")
+        # Computed kerf: the same line pierces on itself, and is cut.
+        tool, j = setup_job(compensation="computer", crop=camlib.CropCut(((122.5, 60), (122.5, 0))))
+        j.compile()
+
+    def test_a_skeleton_cut_up_is_written_for_the_control_to_offset(self):
+        rules = camlib.SkeletonCutUp(60, part_clearance_mm=0, run_off_mm=2, area_mm=(0, 0, 200, 120))
+        for declared in (dict(control_kerf="g41"), dict(control_kerf="material", material_kerf_mm=KERF)):
+            with self.subTest(**declared):
+                tool, j = setup_job(skeleton=rules)
+                lines = post(self.w, j, wincnc_machine(self.w, j, tool, "mm", cutcomp_full_circle_mm=0, **declared))
+                fired = [k for k, line in enumerate(lines) if line.startswith("M61")]
+                self.assertGreater(len(fired), 2, "the hole, the outline and at least one cut-up line")
+                for k in fired[2:]:
+                    cut = moves_of(lines[k : lines.index("M62", k)], 1)
+                    self.assertEqual([m[0] for m in cut], ["G1", "G1", "G1"])
+                    # One straight written line: the offset turns on and off along it.
+                    (ax, ay), (bx, by), (cx, cy) = (m[1] for m in cut)
+                    self.assertLess(
+                        abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) / math.dist((ax, ay), (cx, cy)), 0.002
+                    )
 
     def test_wear_compensation_still_posts_and_decodes(self):
         # #391: G41/G42 with the head's D register (wear) on a WinCNC table

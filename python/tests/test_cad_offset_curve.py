@@ -40,6 +40,22 @@ def spline_pocket():
     return cq.Workplane("XY").box(60.0, 50.0, 15.0).cut(_wire().extrude(-5.0)).val()
 
 
+def wavy_plate():
+    """A plate with a pocket round an island, the island's outline a closed spline through 120 points offset 2 mm:
+    the edges the kernel makes of it end a hair (1e-10) past the spline's knots."""
+    points = []
+    for n in range(120):
+        a = 2 * math.pi * n / 120
+        points.append(((22 + 1.5 * math.sin(3 * a)) * math.cos(a), (14 + 1.5 * math.cos(2 * a)) * math.sin(a)))
+    outline = cq.Wire.assembleEdges([cq.Edge.makeSpline([cq.Vector(*p) for p in points], periodic=True)])
+    outline = outline.offset2D(2.0)[0]
+    island = cq.Workplane(obj=cq.Solid.extrudeLinear(outline, [], cq.Vector(0, 0, 6.0)))
+    pocket = cq.Workplane("XY").rect(70.0, 44.0).extrude(6.0).cut(island)
+    return (
+        cq.Workplane("XY").box(90.0, 60.0, 15.0, centered=(True, True, False)).cut(pocket.translate((0, 0, 9.0))).val()
+    )
+
+
 def offset_curves(shape):
     """Every offset curve of the solid as the adapter meets it: (what, adaptor, dimension)."""
     from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d
@@ -88,6 +104,21 @@ class OffsetCurveBoundTest(unittest.TestCase):
             # Near them, too: a bound many times the real derivative is a mesh many times too fine.
             self.assertLessEqual(speed, 2 * real_speed, name)
             self.assertLessEqual(accel, 4 * real_accel, name)
+
+    def test_an_edge_that_ends_a_hair_past_a_knot_is_bounded_near_its_real_derivatives(self):
+        # The sliver of the spline's next arc is about 1e-10 long: its derivatives taken as float differences of its
+        # poles were their rounding, and bounded one of 0.2 by 9,761.
+        found = [(name, curve) for name, curve, dimension in offset_curves(wavy_plate()) if dimension == 3]
+        self.assertGreater(len(found), 2)
+        for name, curve in found:
+            speed, accel = cad._curve_bounds(curve, 3)
+            first, last = curve.FirstParameter(), curve.LastParameter()
+            samples = [derivatives(curve, 3, first + (last - first) * n / 400) for n in range(401)]
+            real_speed, real_accel = max(s for s, _ in samples), max(a for _, a in samples)
+            self.assertGreaterEqual(speed, real_speed - 1e-9, name)
+            self.assertGreaterEqual(accel, real_accel - 1e-9, name)
+            self.assertLessEqual(speed, 2 * real_speed, name)
+            self.assertLessEqual(accel, 4 * real_accel + 1, name)
 
     def test_a_trims_reach_covers_its_span_and_follows_its_real_sag(self):
         trims = [(name, curve) for name, curve, dimension in offset_curves(offset_pocket()) if dimension == 2]
@@ -218,6 +249,18 @@ class OffsetCurveSolidTest(unittest.TestCase):
         )
         for direction, value in measured.items():
             self.assertLessEqual(value, declared, (direction, measured))
+
+    def test_a_plate_whose_edges_end_a_hair_past_a_knot_is_meshed_like_any_other(self):
+        # Refused before: "needs about 12,802,919 facets ... and about 9.16 GiB of memory".
+        shape = wavy_plate()
+        surface = export_surface_mesh(shape, source=dict(model="wavy plate", revision="1"), max_error_mm=MAX_ERROR)
+        self.assertEqual(unmatched_edges(surface.triangles), [])
+        self.assertLess(len(surface.triangles), 25_000)
+        reach = 4 * MAX_ERROR
+        self.assertLessEqual(
+            distance_to_mesh(surface_points(shape), surface.triangles, reach), surface.surface_error_mm
+        )
+        self.assertLessEqual(distance_to_solid(shape, surface.triangles), surface.surface_error_mm)
 
     def test_the_offset_costs_a_bounded_multiple_of_the_same_pocket_without_it(self):
         # With the whole curve's bound on every chord of a trim this solid took 400,610 facets; the same pocket on

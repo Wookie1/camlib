@@ -1536,17 +1536,27 @@ impl Crossing {
         }
         Some(range)
     }
+    pub(crate) fn is_vertical_line(&self) -> bool {
+        self.circle.is_none() && self.a[0] == self.b[0]
+    }
     pub(crate) fn x_at(&self, y: f64) -> Option<f64> {
+        self.x_at_with_exact(y).map(|(x, _)| x)
+    }
+    /// Like `x_at`, but also reports whether the crossing is an exact vertical
+    /// boundary segment (zero intersection rounding error).
+    pub(crate) fn x_at_with_exact(&self, y: f64) -> Option<(f64, bool)> {
         if y < self.a[1].min(self.b[1]) || y >= self.a[1].max(self.b[1]) {
             return None;
         }
-        Some(match self.circle {
+        let exact = self.is_vertical_line();
+        let x = match self.circle {
             None => self.a[0] + (y - self.a[1]) / (self.b[1] - self.a[1]) * (self.b[0] - self.a[0]),
             Some((c, r, sign)) => {
                 let d = (y - c[1]).abs().min(r);
                 c[0] + sign * ((r - d) * (r + d)).sqrt()
             }
-        })
+        };
+        Some((x, exact))
     }
 }
 
@@ -2011,19 +2021,30 @@ impl PocketPlan {
                     }
                     let y = ymin + (row as f64 + 0.5) * (ymax - ymin) / rows as f64;
                     xs.clear();
-                    xs.extend(crossings.iter().filter_map(|c| c.x_at(y)));
-                    xs.sort_by(f64::total_cmp);
+                    xs.extend(crossings.iter().filter_map(|c| c.x_at_with_exact(y)));
+                    xs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                     if xs.len() % 2 != 0 {
                         return Err("ambiguous pocket scan intersection parity".into());
                     }
                     let start = strokes.len();
                     for pair in xs.as_chunks::<2>().0 {
-                        let width = pair[1] - pair[0];
+                        let width = pair[1].0 - pair[0].0;
                         if width <= 8. * op.tolerance_mm {
                             continue;
                         }
                         let trim = (4. * op.tolerance_mm).min(width / 4.);
-                        let (a, b) = ([pair[0] + trim, y], [pair[1] - trim, y]);
+                        // On a non-rest pocket, exact vertical boundary segments
+                        // already lie on the certified offset boundary with zero
+                        // intersection rounding error, so trimming them inward
+                        // would leave a 4 * tolerance_mm sliver along the wall
+                        // cleanup pass. Rest pockets keep the inward trim so
+                        // interior raster rows stay inside the prior tool's
+                        // cleared envelope and can be skipped; sloped/curved
+                        // crossings also keep the trim.
+                        let allow_exact = op.rest_tolerance_mm.is_none();
+                        let left_trim = if allow_exact && pair[0].1 { 0. } else { trim };
+                        let right_trim = if allow_exact && pair[1].1 { 0. } else { trim };
+                        let (a, b) = ([pair[0].0 + left_trim, y], [pair[1].0 - right_trim, y]);
                         strokes.push(if row % 2 == 0 {
                             Stroke { a, b, arc: None }
                         } else {
@@ -3987,5 +4008,36 @@ mod stock_top_tests {
         let error = bound.validate(&restored, &|| false).unwrap_err();
         assert!(error.contains("stock changed during planning"), "{error}");
         bound.validate(&stock, &|| false).unwrap();
+    }
+
+    #[test]
+    fn vertical_crossings_are_exact_while_sloped_and_arc_crossings_stay_trimmed() {
+        // A vertical boundary segment has zero intersection rounding error.
+        let vertical = Crossing::split(Stroke::line([22., 17.], [22., 43.]));
+        assert_eq!(vertical.len(), 1);
+        assert!(vertical[0].is_vertical_line());
+        assert_eq!(vertical[0].x_at_with_exact(25.), Some((22., true)));
+
+        // A sloped line is interpolated, so its crossing is never exact.
+        let sloped = Crossing::split(Stroke::line([22., 17.], [25., 43.]));
+        assert_eq!(sloped.len(), 1);
+        assert!(!sloped[0].is_vertical_line());
+        let (_, exact) = sloped[0].x_at_with_exact(25.).unwrap();
+        assert!(!exact);
+
+        // The lower semicircle about (40, 30) of radius 7 splits at its bottom
+        // (40, 23); both pieces cross Y 25, and neither is an exact vertical.
+        let arc = Stroke {
+            a: [47., 30.],
+            b: [33., 30.],
+            arc: Some(([40., 30.], -PI)),
+        };
+        let pieces = Crossing::split(arc);
+        assert_eq!(pieces.len(), 2);
+        for piece in &pieces {
+            assert!(!piece.is_vertical_line());
+            let (_, exact) = piece.x_at_with_exact(25.).unwrap();
+            assert!(!exact);
+        }
     }
 }

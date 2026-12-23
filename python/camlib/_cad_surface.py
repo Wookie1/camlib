@@ -866,6 +866,13 @@ class _MesherMismatch(ValueError):
     (or is missing): another triangulation of the solid may."""
 
 
+def _is_point(ids):
+    """Whether the kernel meshed a trim as one node: an edge so short that it
+    merged the ends (#714: two offsets of a spline outline leave edges a few
+    nanometres long). It is then a point of the face's mesh, not a side."""
+    return all(i == ids[0] for i in ids)
+
+
 def _face_data(face, cancel, spline=None):
     """Check UV mesh orientation/incidence and every trim's parameter chain."""
     from OCP.BRep import BRep_Tool
@@ -996,8 +1003,12 @@ def _face_data(face, cancel, spline=None):
             # The chain's ends are within `guard` of the trim's: what the
             # pcurve can travel in that is part of every chord's reach.
             ends = _curve_bounds(curve, 2)[0] * (abs(params[0] - first) + abs(params[-1] - last))
+            point = _is_point(ids)
             for p, q, t0, t1 in zip(ids, ids[1:], params, params[1:]):
-                represented[tuple(sorted((p, q)))] += 1
+                # A trim the kernel gave one node bounds nothing here: how far
+                # it strays from that node is charged like any chord's reach.
+                if not point:
+                    represented[tuple(sorted((p, q)))] += 1
                 reach = ends + reach_of(t0, t1, uv[p], uv[q], shift)
                 trim_error = max(trim_error, speed(uv[p], uv[q], reach) * reach)
                 trim_segments += 1
@@ -2191,13 +2202,37 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
 
     edges = {}
 
+    # An edge some face's mesh holds as one node (`_is_point`) is one vertex
+    # of the solid's mesh on all its faces: its two ends are welded. Where that
+    # puts a node off a face is measured there like any other (`weld`).
+    welded = {}
+
+    def weld_root(index):
+        while welded.get(index, index) != index:
+            index = welded[index]
+        return index
+
+    collapsed = set()
+    for row in data:
+        for edge, _, _, ids, _ in row[6]:
+            if not _is_point(ids) or BRep_Tool.Degenerated_s(edge):
+                continue
+            ends = [TopExp.FirstVertex_s(edge, False), TopExp.LastVertex_s(edge, False)]
+            if any(end.IsNull() for end in ends):
+                raise ValueError('a CAD edge meshed as one point has no vertices')
+            collapsed.add(shapes.FindIndex(edge))
+            a, b = sorted(weld_root(shapes.FindIndex(end)) for end in ends)
+            welded[b] = a
+
     def edge_record(edge):
         eid = shapes.FindIndex(edge)
         if eid not in edges:
             ends = []
             for end in (TopExp.FirstVertex_s(edge, False), TopExp.LastVertex_s(edge, False)):
-                ends.append(None if end.IsNull() else (('v', shapes.FindIndex(end)), BRep_Tool.Pnt_s(end).Coord))
-            degenerated = BRep_Tool.Degenerated_s(edge)
+                ends.append(
+                    None if end.IsNull() else (('v', weld_root(shapes.FindIndex(end))), BRep_Tool.Pnt_s(end).Coord)
+                )
+            degenerated = BRep_Tool.Degenerated_s(edge) or eid in collapsed
             if degenerated and ends[0] is None:
                 raise ValueError('CAD degenerated edge has no vertex')
             edges[eid] = (None if degenerated else BRepAdaptor_Curve(edge), ends, None)
@@ -2245,6 +2280,8 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
                 if mesh.gid[node] not in (None, gid):
                     raise ValueError(f'CAD trims of face {index} disagree at a shared mesh node')
                 mesh.gid[node] = gid
+            if _is_point(ids):
+                continue
             for p, q, t0, t1 in zip(ids, ids[1:], params, params[1:]):
                 a, b, ta, tb = (p, q, t0, t1) if mesh.has_edge(p, q) else (q, p, t1, t0)
                 mesh.trim[(a, b)] = (eid, ta, tb, curve, shift)
