@@ -1,0 +1,25 @@
+{
+  "name": "wrap-pocket-radial",
+  "operations": {
+    "slot": {
+      "air_cut_mm": 1.512,
+      "cut_mm": 122.125,
+      "cycle_seconds_exact_stop": 28.828,
+      "cycle_seconds_tangent": 28.828,
+      "link_mm": 15.176,
+      "moves": 193,
+      "plunges": 3,
+      "rapid_mm": 56.257,
+      "removed_mm3": 0.0,
+      "retracts": 32
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 28.828,
+    "cycle_seconds_tangent": 28.828,
+    "material": null,
+    "moves": 193,
+    "post_error": null,
+    "posted_blocks": 122
+  }
+}

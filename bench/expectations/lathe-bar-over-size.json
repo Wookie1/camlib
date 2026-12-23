@@ -14,7 +14,7 @@
       "retracts": 2
     },
     "finish": {
-      "air_cut_mm": 22.7,
+      "air_cut_mm": 13.2,
       "cut_mm": 68.613,
       "cycle_seconds_exact_stop": 35.776,
       "cycle_seconds_tangent": 35.768,
@@ -22,7 +22,7 @@
       "moves": 12,
       "plunges": 1,
       "rapid_mm": 105.3,
-      "removed_mm3": 1164.974,
+      "removed_mm3": 1365.978,
       "retracts": 1
     },
     "rough": {
@@ -34,7 +34,7 @@
       "moves": 37,
       "plunges": 0,
       "rapid_mm": 293.3,
-      "removed_mm3": 42659.505,
+      "removed_mm3": 42458.5,
       "retracts": 15
     }
   },

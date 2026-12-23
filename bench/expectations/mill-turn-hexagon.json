@@ -1,0 +1,61 @@
+{
+  "name": "mill-turn-hexagon",
+  "operations": {
+    "facing": {
+      "air_cut_mm": 4.0,
+      "cut_mm": 49.6,
+      "cycle_seconds_exact_stop": 16.91,
+      "cycle_seconds_tangent": 16.91,
+      "link_mm": 0.0,
+      "moves": 8,
+      "plunges": 0,
+      "rapid_mm": 62.8,
+      "removed_mm3": 2549.558,
+      "retracts": 2
+    },
+    "finish": {
+      "air_cut_mm": 15.2,
+      "cut_mm": 61.113,
+      "cycle_seconds_exact_stop": 25.152,
+      "cycle_seconds_tangent": 25.152,
+      "link_mm": 0.0,
+      "moves": 12,
+      "plunges": 1,
+      "rapid_mm": 117.8,
+      "removed_mm3": 1219.997,
+      "retracts": 1
+    },
+    "hexagon": {
+      "air_cut_mm": 75.754,
+      "cut_mm": 222.591,
+      "cycle_seconds_exact_stop": 52.001,
+      "cycle_seconds_tangent": 52.001,
+      "link_mm": 0.0,
+      "moves": 476,
+      "plunges": 2,
+      "rapid_mm": 90.098,
+      "removed_mm3": 158.274,
+      "retracts": 3
+    },
+    "rough": {
+      "air_cut_mm": 4.243,
+      "cut_mm": 221.743,
+      "cycle_seconds_exact_stop": 45.951,
+      "cycle_seconds_tangent": 45.951,
+      "link_mm": 0.0,
+      "moves": 32,
+      "plunges": 0,
+      "rapid_mm": 267.1,
+      "removed_mm3": 33330.16,
+      "retracts": 13
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 140.015,
+    "cycle_seconds_tangent": 140.015,
+    "material": null,
+    "moves": 528,
+    "post_error": null,
+    "posted_blocks": 564
+  }
+}

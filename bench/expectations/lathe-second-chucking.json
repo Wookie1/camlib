@@ -22,7 +22,7 @@
       "moves": 11,
       "plunges": 1,
       "rapid_mm": 77.8,
-      "removed_mm3": 516.99,
+      "removed_mm3": 565.025,
       "retracts": 1
     },
     "rough": {
@@ -44,7 +44,7 @@
     "material": {
       "leftover_mm3": [
         2.077,
-        361.298
+        313.263
       ],
       "overcut_mm3": [
         0.0,

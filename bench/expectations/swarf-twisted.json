@@ -1,0 +1,25 @@
+{
+  "name": "swarf-twisted",
+  "operations": {
+    "wall": {
+      "air_cut_mm": 24.414,
+      "cut_mm": 68.288,
+      "cycle_seconds_exact_stop": 11.083,
+      "cycle_seconds_tangent": 11.083,
+      "link_mm": 0.0,
+      "moves": 70,
+      "plunges": 1,
+      "rapid_mm": 62.706,
+      "removed_mm3": 1904.374,
+      "retracts": 3
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 11.083,
+    "cycle_seconds_tangent": 11.083,
+    "material": null,
+    "moves": 70,
+    "post_error": null,
+    "posted_blocks": 282
+  }
+}

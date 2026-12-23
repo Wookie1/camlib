@@ -1,0 +1,37 @@
+{
+  "name": "rotary-square-bar",
+  "operations": {
+    "finish": {
+      "air_cut_mm": 57.362,
+      "cut_mm": 1402.552,
+      "cycle_seconds_exact_stop": 210.96,
+      "cycle_seconds_tangent": 210.96,
+      "link_mm": 0.0,
+      "moves": 4227,
+      "plunges": 1,
+      "rapid_mm": 14.54,
+      "removed_mm3": 1810.467,
+      "retracts": 2
+    },
+    "rough": {
+      "air_cut_mm": 1364.049,
+      "cut_mm": 4872.172,
+      "cycle_seconds_exact_stop": 659.217,
+      "cycle_seconds_tangent": 641.325,
+      "link_mm": 0.0,
+      "moves": 3454,
+      "plunges": 7,
+      "rapid_mm": 328.364,
+      "removed_mm3": 4444.131,
+      "retracts": 127
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 870.177,
+    "cycle_seconds_tangent": 852.285,
+    "material": null,
+    "moves": 7681,
+    "post_error": null,
+    "posted_blocks": 7754
+  }
+}

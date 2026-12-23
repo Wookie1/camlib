@@ -1,0 +1,25 @@
+{
+  "name": "multiaxis-blade",
+  "operations": {
+    "finish": {
+      "air_cut_mm": 0.0,
+      "cut_mm": 743.452,
+      "cycle_seconds_exact_stop": 83.651,
+      "cycle_seconds_tangent": 83.651,
+      "link_mm": 0.0,
+      "moves": 387,
+      "plunges": 22,
+      "rapid_mm": 341.26,
+      "removed_mm3": 921.835,
+      "retracts": 65
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 83.651,
+    "cycle_seconds_tangent": 83.651,
+    "material": null,
+    "moves": 387,
+    "post_error": null,
+    "posted_blocks": 3831
+  }
+}
