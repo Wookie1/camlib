@@ -770,9 +770,9 @@ fn a_slanted_radial_wall_is_as_far_off_as_it_says() {
     let number = |key: &str| told[key].as_f64().unwrap();
     let stock = number("stock_mm");
     assert!(most > 0.03, "{most}");
-    // No less, and more by the path's own error, a quarter of the tolerance,
-    // and an eighth at most.
-    assert!(stock >= most - 1e-6 && stock <= most + 0.0375, "{stock} {most}");
+    // No less, and more by three eighths of the path's 0.004 at most, but for
+    // the brute force's own steps.
+    assert!(stock >= most - 1e-6 && stock <= most + 0.004, "{stock} {most}");
     assert!((number("x_mm") - 40.).abs() < 1e-6, "{told}");
     assert!((number("radius_mm") - 14.).abs() < 0.1, "{told}");
     assert!((number("turn_rad") - 0.3054).abs() < 0.02, "{told}");
