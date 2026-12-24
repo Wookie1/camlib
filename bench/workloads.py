@@ -385,6 +385,52 @@ def _adaptive_rect_wide():
     )
 
 
+def _adaptive_plate():
+    """A plate with six separate 30 x 24 mm pockets, 12 mm apart, each 9 mm deep in three levels (#26)."""
+    from camlib.operations import AdaptivePocket
+    from camlib.planar import Boundary, Component, PlanarRegion
+    from camlib.simulation import StockSpec
+    from camlib.tools import EndMill, HolderSection, ToolAssembly
+
+    tool = ToolAssembly(
+        "t1",
+        EndMill("em8", diameter=8, flute_length=20, overall_length=60),
+        35,
+        95,
+        (HolderSection(35, 95, 16, 16),),
+    )
+    pockets = tuple(
+        Component(Boundary.polygon(((x, y), (x + 30, y), (x + 30, y + 24), (x, y + 24))))
+        for y in (10, 46)
+        for x in (10, 52, 94)
+    )
+    operation = AdaptivePocket(
+        "pockets",
+        tool,
+        PlanarRegion("six pockets", pockets),
+        15,
+        6,
+        3,
+        2,
+        25,
+        retract_z_mm=18,
+        feed_z_mm=17,
+        feed_mm_min=1000,
+        plunge_mm_min=300,
+        spindle_rpm=9000,
+        tool_number=1,
+        length_register=1,
+        coolant="off",
+    )
+    return dict(
+        stock=StockSpec((0, 0, 0), (134, 80, 15), 0.5),
+        tools=(tool,),
+        operations=(operation,),
+        revision="adaptive-plate",
+        initial_position_mm=(0, 0, 25),
+    )
+
+
 def _roughing(**kind):
     return lambda: _options(_support("roughing").roughing_job(**kind))
 
@@ -1779,6 +1825,13 @@ WORKLOADS = (
         "Rectangular 50 x 30 x 8 mm adaptive pocket, 10 mm cutter at 3 mm (30% D) radial engagement (#211, #26)",
         {"pocket": ("AdaptivePocket", 26)},
         _adaptive_rect_wide,
+    ),
+    Workload(
+        "adaptive-pocket-plate",
+        "mill",
+        "Plate with six separate 30 x 24 mm pockets, three 3 mm levels each, 8 mm cutter at 2 mm (25% D) engagement (#26)",
+        {"pockets": ("AdaptivePocket", 26)},
+        _adaptive_plate,
     ),
     Workload(
         "roughing-raster",

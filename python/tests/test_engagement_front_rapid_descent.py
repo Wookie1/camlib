@@ -1,6 +1,7 @@
 """engagement_front rapid descents that camlib's own stream check certifies.
 
-With rapid_descent_clearance_mm, a descent into a column the committed cuts
+With rapid_descent_clearance_mm (or without it, at the distance the feed height
+keeps from the stock, #26), a descent into a column the committed cuts
 prove clear is rapid down to just above it. The proof is exact, but the
 stream's stock-contact check reads whole-cell stock bounds: a rapid that
 stopped above the exact height only, beside a partly cut cell still bounded
@@ -81,9 +82,17 @@ class RapidDescentTest(unittest.TestCase):
         self.assertEqual(statuses, [])
         self.assertGreater(deep, 0)
         self.assertGreater(report["completed_layers"], 2)
-        plain, none_deep, _ = self.run_rough(None)
+        # 0: every descent feeds from the feed height.
+        plain, none_deep, off = self.run_rough(0)
         self.assertEqual(plain, [])
         self.assertEqual(none_deep, 0)
+        self.assertNotIn("rapid_descent_clearance_mm", off)
+        # Unset it is as near as the feed height (Z11) is to the top of the stock (Z10): the 1 mm asked for above.
+        default, same_deep, defaulted = self.run_rough(None)
+        self.assertEqual(default, [])
+        self.assertEqual(same_deep, deep)
+        self.assertEqual(defaulted["rapid_descent_clearance_mm"], 1.0)
+        self.assertEqual(defaulted["motions"], report["motions"])
 
 
 if __name__ == "__main__":

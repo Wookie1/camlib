@@ -60,15 +60,21 @@ class OffsetClearingTest(unittest.TestCase):
         self.assertEqual(OffsetClearing(0.8).to_dict(), dict(kind='offset', stepover_mm=0.8, coverage_margin_mm=0.01))
         result = offset_run()
         self.assertEqual(result['report']['clearing'], 'offset')
-        self.assertEqual(result['report']['completed_layers'], 4)
+        # Round the frustum and in its opening, four layers each (#26).
+        self.assertEqual(result['report']['completed_layers'], 8)
+        rings = {}
         for layer in result['report']['layers']:
+            z = layer['tip_z_mm']
+            rings[z] = max(rings.get(z, 0), layer['clearing']['offset']['levels'])
             r = layer['clearing']
             self.assertEqual(r['raster_strokes'], 0)
             self.assertEqual(r['boundary_strokes'], r['xy_strokes'])
-            self.assertGreater(r['offset']['levels'], 1)
+            self.assertGreaterEqual(r['offset']['levels'], 1)
             self.assertGreater(r['offset']['coverage_tiles'], 0)
             self.assertLessEqual(r['offset']['coverage_max_bound_mm'], 0.99)
             self.assertLessEqual(r['offset']['work'], 20_000_000)
+        self.assertEqual(len(rings), 4)
+        self.assertGreater(min(rings.values()), 1)
         c = offset_config()
         header = Program('offset-program', '1', c['tools'], c['initial_position_mm'], (), tolerance_mm=1e-5)
         program = dict(header.to_dict(), events=result['events'])

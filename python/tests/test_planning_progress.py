@@ -90,7 +90,8 @@ class PlanningProgressTest(unittest.TestCase):
     def test_roughing_counts_layers(self):
         progress = self.check("roughing", "rough", "layers")
         total = progress[1].total
-        self.assertEqual(total, 4)  # 10 mm down to 2 mm in 2 mm steps
+        # 10 mm down to 2 mm in 2 mm steps, round the frustum and in its opening (#26).
+        self.assertEqual(total, 8)
         self.assertEqual([u.done for u in progress[1:]], list(range(total + 1)))
         self.assertEqual([u.fraction for u in progress[1:]], [done / total for done in range(total + 1)])
         self.assertTrue(all(u.area_left_mm2 is None for u in progress))

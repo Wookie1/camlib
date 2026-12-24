@@ -98,9 +98,10 @@ fn roughing_reports_layers_done_of_layers_planned() {
     assert_eq!(rest, plain);
     assert!(plain.iter().all(|frame| !is_progress(frame)));
     check_one_operation(&updates, "rough", Basis::Layers);
-    // Depth levels 10 -> 2 mm in 2 mm steps: each count once, in order.
+    // Depth levels 10 -> 2 mm in 2 mm steps, round the frustum and in its
+    // opening (#26): each count once, in order.
     let total = updates[1].total.unwrap();
-    assert_eq!(total, 4);
+    assert_eq!(total, 8);
     let done: Vec<_> = updates[1..].iter().map(|u| u.done.unwrap()).collect();
     assert_eq!(done, (0..=total).collect::<Vec<_>>());
     for update in &updates[1..] {

@@ -762,9 +762,15 @@ fn roughing_refuses_an_enclosed_slot_no_entry_fits() {
     assert_eq!(seen.error, None);
     assert!(seen.motions.iter().any(|motion| motion.kind == MoveKind::Cut));
     assert!(untouched(&seen.stock, slot(NARROW)));
+    // The strip and the slot, two layers each (#26): the slot's list it.
     let layers = seen.report["layers"].as_array().unwrap();
-    assert_eq!(layers.len(), 2);
-    for layer in layers {
+    assert_eq!(layers.len(), 4);
+    let listed: Vec<_> = layers
+        .iter()
+        .filter(|l| l["clearing"].get("unentered_areas").is_some())
+        .collect();
+    assert_eq!(listed.len(), 2);
+    for layer in listed {
         let areas = layer["clearing"]["unentered_areas"].as_array().unwrap();
         assert_eq!(areas.len(), 1, "{layer}");
         let area = &areas[0];
@@ -811,12 +817,16 @@ fn roughing_refuses_an_enclosed_slot_no_entry_fits() {
     assert_eq!(tight.error, None);
     assert_eq!(wide.error, None);
     assert!(untouched(&tight.stock, slot(2.3)));
+    let mut listed = 0;
     for (layer, cut) in tight.report["layers"]
         .as_array()
         .unwrap()
         .iter()
         .zip(wide.report["layers"].as_array().unwrap())
+        // The strip is an area of its own (#26), with nothing to list.
+        .filter(|(layer, _)| layer["clearing"].get("unentered_areas").is_some())
     {
+        listed += 1;
         let areas = layer["clearing"]["unentered_areas"].as_array().unwrap();
         assert_eq!(areas.len(), 1, "{layer}");
         assert_eq!(areas[0]["reason"], "tighter_than_planner_resolves");
@@ -837,6 +847,7 @@ fn roughing_refuses_an_enclosed_slot_no_entry_fits() {
         // The slot's stock within the cutter's reach: about 12 x 2 mm.
         assert!(unresolved(layer) > unresolved(cut) + 15., "{layer}");
     }
+    assert_eq!(listed, 2);
     // Raster and offset layers fit their entries before any motion: refused
     // there, or cut.
     for clearing in [
@@ -918,9 +929,15 @@ fn roughing_lists_an_area_whose_only_entry_is_a_forbidden_helix() {
                 }
             }
         }
+        // The strip and the slot, two layers each (#26): the slot's list it.
         let layers = seen.report["layers"].as_array().unwrap();
-        assert_eq!(layers.len(), 2, "{}", seen.report);
-        for layer in layers {
+        assert_eq!(layers.len(), 4, "{}", seen.report);
+        let listed: Vec<_> = layers
+            .iter()
+            .filter(|l| l["clearing"].get("unentered_areas").is_some())
+            .collect();
+        assert_eq!(listed.len(), 2, "{}", seen.report);
+        for layer in listed {
             let areas = layer["clearing"]["unentered_areas"].as_array().unwrap();
             assert_eq!(areas.len(), 1, "{layer}");
             assert_eq!(areas[0]["reason"], "no_helix_allowed", "{layer}");

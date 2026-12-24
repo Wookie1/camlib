@@ -8,6 +8,23 @@ use std::{
     time::Duration,
 };
 
+/// The workers independent jobs are shared among: one per core, at most 16.
+/// Their number changes how long a plan takes, never the plan.
+pub(crate) fn workers() -> usize {
+    #[cfg(test)]
+    if let Some(n) = WORKERS.with(std::cell::Cell::get) {
+        return n;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16)
+}
+#[cfg(test)]
+thread_local! {
+    /// The workers a test of the same plan on one core and on several asks for.
+    pub(crate) static WORKERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn ordered<T: Send, F, A>(
     count: usize,
     workers: usize,

@@ -67,6 +67,7 @@ fn operation(top: f64, adaptive: bool) -> Operation {
             cutting_sense: None,
             max_engagement_deg: 90.,
             rapid_descent_clearance_mm: None,
+            region_first: None,
             ramp_clearance_mm: None,
             link_feed_mm_min: None,
             link_chip_thinning: false,

@@ -9,12 +9,18 @@
 //! stock an earlier operation removed, where the committed cuts prove it
 //! air), and every cutting stroke is proven within the contact angle of the
 //! declared width, acos(1 - w/r).
+//!
+//! A region of several separate parts is cut part by part, each through its
+//! levels before the next (`crate::area_order`), unless `region_first` is
+//! off or the tool could reach a part still standing.
 use crate::{
     adaptive::{AdaptivePocketOperation, CuttingSense},
+    area_order::{self, AreaOrderReport},
     entry::PocketEntry,
     motion::{Event, Motion, Vec3},
+    planar::{ConstructionOptions, PlanarRegion},
     pocket::ResidualStatus,
-    roughing::EngagementFrontPlan,
+    roughing::{EngagementFrontPlan, Leave},
     stock::{CancelSignal, Stock, StockSpec},
     tool::ToolAssembly,
 };
@@ -37,7 +43,9 @@ pub struct PocketFrontReport {
     pub max_engagement_deg: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_corner_engagement_deg: Option<f64>,
-    /// Each depth level's tip height and its `EngagementFrontReport`.
+    /// Each depth level's tip height and its `EngagementFrontReport`, in the
+    /// order they are cut: with the areas ordered, one for each area of each
+    /// level.
     pub layers: Vec<PocketFrontLayer>,
     pub completed_layers: usize,
     pub active_layer: usize,
@@ -51,6 +59,14 @@ pub struct PocketFrontReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_ramp_angle_deg: Option<f64>,
     pub geometric_residual_status: ResidualStatus,
+    /// How the region's separate areas were ordered (None: it has one, or
+    /// one level, or `region_first` is off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_order: Option<AreaOrderReport>,
+    /// How near a rapid descent comes to a height the committed cuts prove
+    /// clear (`rapid_descent_clearance_mm`, resolved).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rapid_descent_clearance_mm: Option<f64>,
     pub diagnostics: Vec<String>,
     /// A `top_z_mm` below the stock's top, proven against the committed
     /// stock as for `Pocket` (`crate::pocket::StockTop`).
@@ -60,13 +76,31 @@ pub struct PocketFrontReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct PocketFrontLayer {
     pub tip_z_mm: f64,
+    /// With the areas ordered: the separate area, counted in the order they
+    /// are cut, and which part of the region it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component_index: Option<usize>,
     pub clearing: serde_json::Value,
+}
+/// One level of the region, or of one area of it.
+struct Level {
+    level: usize,
+    z: f64,
+    /// The stock envelope it is planned in.
+    spec: StockSpec,
 }
 
 pub struct PocketFrontPlan {
     plans: VecDeque<EngagementFrontPlan>,
     prefix: Vec<Event>,
     suffix: Vec<Event>,
+    /// The depth level of each of the report's layers.
+    levels: Vec<usize>,
+    /// The areas of the first level are looked at for an entry before any of
+    /// them is cut, as a level cut whole is when it starts (#250).
+    entries_checked: bool,
     activated: bool,
     position: Vec3,
     next_id: u64,
@@ -94,7 +128,7 @@ impl PocketFrontPlan {
             return Err("engagement_front links through its own proven-clear moves and plans from the committed stock; leave max_stay_down_mm and rest_tolerance_mm unset".into());
         }
         // Entry and link options, by Roughing's rules (one validator).
-        let motion = op.front_motion_options();
+        let mut motion = op.front_motion_options();
         motion.validate(&format!("adaptive pocket {}", pocket.id), None)?;
         let r = tool.prepare()?.cutter().definition().diameter_mm / 2.;
         // The radial width is the operation's stepover: how far each pass
@@ -162,11 +196,17 @@ impl PocketFrontPlan {
         });
         let climb = op.cutting_sense.unwrap_or(CuttingSense::Climb) == CuttingSense::Climb;
         let guard = 16. * pocket.tolerance_mm;
+        motion.resolve_descent(
+            pocket.clearance_z_mm,
+            pocket.retract_z_mm,
+            pocket.feed_z_mm,
+            spec.max_mm[2].max(pocket.top_z_mm),
+            guard,
+        );
         let levels = ((pocket.top_z_mm - floor) / pocket.stepdown_mm)
             .ceil()
             .max(1.) as usize;
-        let mut plans = VecDeque::new();
-        let mut layers = vec![];
+        let mut depths = vec![];
         let mut above: Option<f64> = None;
         for level in 0..levels {
             if cancel.is_cancelled() {
@@ -182,13 +222,25 @@ impl PocketFrontPlan {
             {
                 layer_spec.max_mm[2] = above + guard;
             }
-            let cut_depth = layer_spec.max_mm[2] - z;
+            depths.push(Level {
+                level,
+                z,
+                spec: layer_spec,
+            });
+            above = Some(z);
+        }
+        // Level `at` of `region`: the operation's, or one area of it.
+        let plan_level = |at: &Level,
+                          region: &PlanarRegion|
+         -> Result<EngagementFrontPlan, String> {
+            let Level { level, z, spec } = at;
+            let cut_depth = spec.max_mm[2] - z;
             if cut_depth > tool.cutter.cutting_length_mm {
                 return Err(crate::reach::ReachRefusal::cutting_length(
                     &pocket.id,
                     &tool.id,
-                    layer_spec.max_mm[2],
-                    z,
+                    spec.max_mm[2],
+                    *z,
                     tool.cutter.cutting_length_mm,
                 )
                 .error(format_args!(
@@ -197,48 +249,194 @@ impl PocketFrontPlan {
                 )));
             }
             let mut layer = pocket.clone();
-            layer.top_z_mm = layer_spec.max_mm[2];
-            layer.floor_z_mm = z;
-            layer.stepdown_mm = layer_spec.max_mm[2] - z;
+            layer.region = region.clone();
+            layer.top_z_mm = spec.max_mm[2];
+            layer.floor_z_mm = *z;
+            layer.stepdown_mm = spec.max_mm[2] - z;
             layer.bottom_allowance_mm = 0.;
             layer.entry = entry.clone();
-            let plan = EngagementFrontPlan::prepare(
-                layer,
-                tool,
-                &layer_spec,
-                initial,
-                width,
-                climb,
-                cancel,
+            Ok(
+                EngagementFrontPlan::prepare(layer, tool, spec, initial, width, climb, cancel)
+                    .map_err(|e| format!("adaptive pocket level {level} at Z{z}: {e}"))?
+                    // A pocket's walls are finished surfaces.
+                    .with_wall_pass(true)
+                    .with_corner_engagement_limit(op.max_corner_engagement_deg)
+                    // A pocket is asked to clear its whole region: an area of it
+                    // no entry reaches refuses the level, as `Pocket` refuses one
+                    // (#250, `crate::entry::UnenteredArea`).
+                    .with_unentered_refused(true)
+                    // Each level proves its own rapid descents and fast links from
+                    // the stock committed when it plans them, as a roughing layer
+                    // does: the level's operation is built the same way (its top the
+                    // stock top, or just above the level before it).
+                    .with_motion_options(motion),
             )
-            .map_err(|e| format!("adaptive pocket level {level} at Z{z}: {e}"))?
-            // A pocket's walls are finished surfaces.
-            .with_wall_pass(true)
-            .with_corner_engagement_limit(op.max_corner_engagement_deg)
-            // A pocket is asked to clear its whole region: an area of it
-            // no entry reaches refuses the level, as `Pocket` refuses one
-            // (#250, `crate::entry::UnenteredArea`).
-            .with_unentered_refused(true)
-            // Each level proves its own rapid descents and fast links from
-            // the stock committed when it plans them, as a roughing layer
-            // does: the level's operation is built the same way (its top the
-            // stock top, or just above the level before it).
-            .with_motion_options(motion);
-            // The cutter fits nowhere in the region: the pocket can do
-            // nothing it was asked to (#250).
-            if !plan.cutter_fits() {
-                return Err(crate::pocket::cutter_fits_nowhere(
-                    &format!("adaptive pocket {}", pocket.id),
-                    r,
-                    pocket.radial_allowance_mm,
+        };
+        // The cutter fits nowhere in the region: the pocket can do nothing it
+        // was asked to (#250).
+        let fits_nowhere = || {
+            crate::pocket::cutter_fits_nowhere(
+                &format!("adaptive pocket {}", pocket.id),
+                r,
+                pocket.radial_allowance_mm,
+            )
+        };
+        let mut plans = VecDeque::new();
+        let mut layers = vec![];
+        let mut area_order = None;
+        // The region area by area, each through its levels.
+        let by_area = || -> Result<Option<(Vec<_>, AreaOrderReport)>, String> {
+            let options = ConstructionOptions {
+                tolerance_mm: pocket.tolerance_mm,
+            };
+            let reach = r + pocket.radial_allowance_mm;
+            let parts = area_order::split(&pocket.region, reach, options, |part| {
+                let Some(limits) = &pocket.limits else {
+                    return Ok(false);
+                };
+                // A part the limits take at every level is never cut.
+                let taken = depths
+                    .iter()
+                    .filter(|at| {
+                        limits
+                            .restrict_region(part.definition(), at.z, pocket.tolerance_mm)
+                            .is_err()
+                    })
+                    .count();
+                if taken == 0 || taken == depths.len() {
+                    return Ok(taken > 0);
+                }
+                Err("the limits leave nothing of one area at some of its levels".into())
+            })?;
+            if parts.len() < 2 {
+                return Ok(None);
+            }
+            let pieces: Vec<_> = depths
+                .iter()
+                .flat_map(|at| {
+                    (0..parts.len()).map(|area| area_order::Piece {
+                        area,
+                        layer: at.level,
+                        floor_mm: at.z,
+                    })
+                })
+                .collect();
+            let top = spec.max_mm[2].max(pocket.top_z_mm) + guard;
+            let rule = area_order::Rule::new(&tool.prepare()?, spec, top, pocket.tolerance_mm)?;
+            let (areas, parts): (Vec<_>, Vec<_>) = parts
+                .into_iter()
+                .map(|p| (p.area, (p.component, p.region)))
+                .unzip();
+            let start = [initial[0], initial[1]];
+            let order = area_order::order(&areas, &pieces, &rule, start, cancel)?;
+            if !order.changes(&pieces) {
+                return Ok(Some((vec![], order.report(false))));
+            }
+            let mut plans = Vec::with_capacity(pieces.len());
+            for &i in &order.sequence {
+                if cancel.is_cancelled() {
+                    return Err("adaptive pocket preparation cancelled".into());
+                }
+                let (component, region) = &parts[pieces[i].area];
+                let at = &depths[pieces[i].layer];
+                plans.push((
+                    at,
+                    Some((order.group[i], *component)),
+                    plan_level(at, region)?,
                 ));
             }
+            // One steering grid for every area, so that each hands on what
+            // it knows of the stock.
+            let bounds = plans
+                .iter()
+                .filter_map(|(_, _, p)| p.region_bounds())
+                .reduce(|a, b| {
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                });
+            let last = plans.iter().rposition(|(_, _, p)| p.cutter_fits());
+            for (k, (_, _, plan)) in plans.iter_mut().enumerate() {
+                plan.steer_within(bounds);
+                plan.leave_for_next(if !plan.cutter_fits() {
+                    Leave::Stay
+                } else if last == Some(k) {
+                    Leave::Clearance
+                } else {
+                    Leave::Retract
+                });
+            }
+            Ok(Some((plans, order.report(true))))
+        };
+        let mut planned = vec![];
+        if op.region_first != Some(false) && depths.len() > 1 {
+            match by_area() {
+                Ok(Some((plans, report))) => {
+                    planned = plans;
+                    area_order = Some(report);
+                }
+                Ok(None) => (),
+                // No pocket is refused for the order of its areas: what stops
+                // it by area either stops the whole levels too, below, or is
+                // no reason to refuse them.
+                Err(_) if cancel.is_cancelled() => {
+                    return Err("adaptive pocket preparation cancelled".into());
+                }
+                Err(reason) => {
+                    area_order = Some(AreaOrderReport {
+                        applied: false,
+                        areas: 0,
+                        pieces: 0,
+                        held_pairs: 0,
+                        reason: Some(reason.chars().take(240).collect()),
+                    });
+                }
+            }
+        }
+        if planned.is_empty() {
+            for at in &depths {
+                if cancel.is_cancelled() {
+                    return Err("adaptive pocket preparation cancelled".into());
+                }
+                let plan = plan_level(at, &pocket.region)?;
+                if !plan.cutter_fits() {
+                    return Err(fits_nowhere());
+                }
+                planned.push((at, None, plan));
+            }
+        } else if depths.iter().any(|at| {
+            !planned
+                .iter()
+                .any(|(level, _, plan)| level.level == at.level && plan.cutter_fits())
+        }) {
+            return Err(fits_nowhere());
+        }
+        let mut in_level = vec![];
+        let entries_checked = planned.iter().all(|(_, at, _)| at.is_none());
+        for (level, at, plan) in planned {
+            in_level.push(level.level);
             layers.push(PocketFrontLayer {
-                tip_z_mm: z,
+                tip_z_mm: level.z,
+                region_index: at.map(|(area, _)| area),
+                component_index: at.map(|(_, component)| component),
                 clearing: serde_json::to_value(plan.report()).unwrap(),
             });
             plans.push_back(plan);
-            above = Some(z);
+        }
+        let mut diagnostics = vec![
+            "Each depth level follows the boundary between cut and uncut stock inside the pocket region; every cutting stroke is proven within max_engagement_deg = acos(1 - stepover/r) against the committed cleared sweeps".into(),
+        ];
+        if let Some(order) = &area_order {
+            diagnostics.push(match &order.reason {
+                None => format!(
+                    "{} separate areas, each finished through its levels before the next",
+                    order.areas
+                ),
+                Some(reason) => format!("kept level by level: {reason}"),
+            });
         }
         let prefix = plans.front().map_or_else(Vec::new, |p| p.prefix_events());
         let suffix = plans.front().map_or_else(Vec::new, |p| p.suffix_events());
@@ -246,6 +444,8 @@ impl PocketFrontPlan {
             plans,
             prefix,
             suffix,
+            levels: in_level,
+            entries_checked,
             activated: false,
             position: initial,
             next_id: first_id,
@@ -270,9 +470,9 @@ impl PocketFrontPlan {
                 max_ramp_angle_deg: None,
                 geometric_residual_status: ResidualStatus::Pending,
                 stock_top: None,
-                diagnostics: vec![
-                    "Each depth level follows the boundary between cut and uncut stock inside the pocket region; every cutting stroke is proven within max_engagement_deg = acos(1 - stepover/r) against the committed cleared sweeps".into(),
-                ],
+                diagnostics,
+                area_order,
+                rapid_descent_clearance_mm: motion.rapid_descent_clearance_mm.filter(|d| *d > 0.),
             },
         })
     }
@@ -365,6 +565,19 @@ impl PocketFrontPlan {
         if let Some(bound) = &mut self.stock_top {
             bound.validate(stock, cancel)?;
         }
+        let refused = |error: String, level: usize, z: f64| {
+            format!("{error}; adaptive pocket level {level} at Z{z}")
+        };
+        if !self.entries_checked {
+            for (k, plan) in self.plans.iter_mut().enumerate() {
+                let (level, z) = (self.levels[k], self.report.layers[k].tip_z_mm);
+                if level == 0 {
+                    plan.check_entries(stock, cancel)
+                        .map_err(|error| refused(error, level, z))?;
+                }
+            }
+            self.entries_checked = true;
+        }
         loop {
             let Some(plan) = self.plans.front_mut() else {
                 return Ok(None);
@@ -382,9 +595,10 @@ impl PocketFrontPlan {
             let motion = match plan.next_motion_with_stock(stock, cancel) {
                 Ok(motion) => motion,
                 Err(error) => {
-                    let error = format!(
-                        "{error}; adaptive pocket level {layer} at Z{}",
-                        self.report.layers[layer].tip_z_mm
+                    let error = refused(
+                        error,
+                        self.levels[layer],
+                        self.report.layers[layer].tip_z_mm,
                     );
                     if plan.corner_cap_refused() {
                         self.corner_refusal = Some(error.clone());

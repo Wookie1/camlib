@@ -2,10 +2,10 @@
   "name": "adaptive-pocket",
   "operations": {
     "adaptive": {
-      "air_cut_mm": 275.971,
-      "cut_mm": 782.052,
-      "cycle_seconds_exact_stop": 106.283,
-      "cycle_seconds_tangent": 101.486,
+      "air_cut_mm": 274.971,
+      "cut_mm": 781.052,
+      "cycle_seconds_exact_stop": 105.946,
+      "cycle_seconds_tangent": 101.149,
       "engagement": {
         "clearing_held_share": 0.9451,
         "clearing_mm": 297.17,
@@ -58,16 +58,16 @@
         "within_10_share": 0.6262
       },
       "link_mm": 286.173,
-      "moves": 584,
+      "moves": 585,
       "plunges": 2,
-      "rapid_mm": 20.641,
+      "rapid_mm": 21.641,
       "removed_mm3": 472.318,
       "retracts": 4
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 106.283,
-    "cycle_seconds_tangent": 101.486,
+    "cycle_seconds_exact_stop": 105.946,
+    "cycle_seconds_tangent": 101.149,
     "material": {
       "leftover_mm3": [
         0.0,
@@ -78,8 +78,8 @@
         56.037
       ]
     },
-    "moves": 584,
+    "moves": 585,
     "post_error": null,
-    "posted_blocks": 607
+    "posted_blocks": 608
   }
 }

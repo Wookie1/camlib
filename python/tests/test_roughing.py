@@ -146,9 +146,9 @@ class RoughingTest(unittest.TestCase):
                         self.assertIsNotNone(report)
                         self.assertEqual(report["region_first_applied"], not connected, report["diagnostics"])
                         if not connected:
-                            self.assertEqual(
-                                [layer["region_index"] for layer in report["layers"]], [0] * 4 + [1] * 4 + [2] * 4
-                            )
+                            # The two pockets, one after the other. (Round the part there is no stock to cut, so
+                            # since #612 the layers have no exterior area.)
+                            self.assertEqual([layer["region_index"] for layer in report["layers"]], [0] * 4 + [1] * 4)
                     header = compiled.program_header()
                     machine = replace(
                         fixture()[1],
@@ -184,11 +184,13 @@ class RoughingTest(unittest.TestCase):
                             for m in moves
                             if m["kind"] == "rapid"
                         )
-                        retracts = sum(
+                        # A lift beside standing stock is two moves, fed past it and rapid from there (#441).
+                        up = [
                             m["curve"]["end"][2] > m["curve"]["start"][2]
                             and m["curve"]["start"][:2] == m["curve"]["end"][:2]
                             for m in moves
-                        )
+                        ]
+                        retracts = sum(now and not before for before, now in zip([False, *up], up))
                         player = Player(posted)
                         player.seek(Cursor(posted.status()["available"]))
                         measurements.append((result["text"], rapid, retracts, seconds, player.state.volume()))
@@ -240,11 +242,13 @@ class RoughingTest(unittest.TestCase):
                 if isinstance(update, OperationUpdate) and update.stage == 'end':
                     report = update.report
             self.assertTrue(sim.state.finished)
-            self.assertEqual(report['completed_layers'], 4)
+            # Round the frustum and in its opening, four layers each (#26).
+            self.assertEqual(report['completed_layers'], 8)
             self.assertEqual(report['motions'], sim.state.completed)
             self.assertLess(sim.state.completed, 20000)
             self.assertGreater(sim.state.volume()['removed_lower_mm3'], 5500)
             self.assertGreaterEqual(report['helical_entries'], 1)
+            proved = {}
             for layer in report['layers']:
                 front = layer['clearing']
                 self.assertEqual(front['strategy'], 'engagement_front')
@@ -256,7 +260,11 @@ class RoughingTest(unittest.TestCase):
                 self.assertAlmostEqual(front['engagement_limit_deg'], limit)
                 self.assertLessEqual(front['proven_max_engagement_deg'], limit)
                 self.assertLessEqual(front['proven_max_engagement_mm'], 0.25)
-                self.assertGreater(front['engagement_proved_strokes'], 100)
+                self.assertGreater(front['engagement_proved_strokes'], 0)
+                z = layer['tip_z_mm']
+                proved[z] = proved.get(z, 0) + front['engagement_proved_strokes']
+            self.assertEqual(len(proved), 4)
+            self.assertGreater(min(proved.values()), 100)
 
     def test_issue_167_adaptive_roughing_around_a_block_starts_at_the_stock_edge(self):
         """#167: a 100 x 60 x 20 mm block in a 130 x 90 mm stock, one 7 mm layer.
@@ -350,7 +358,8 @@ class RoughingTest(unittest.TestCase):
             result = stream(adaptive)
             report = result['report']
             self.assertEqual(report['strategy'], 'roughing')
-            self.assertEqual(report['completed_layers'], 4)
+            # Round the frustum and in its opening, four layers each (#26).
+            self.assertEqual(report['completed_layers'], 8)
             self.assertGreaterEqual(report['stock_edge_entries'], 4)
             self.assertGreaterEqual(report['helical_entries'], 4)
             self.assertEqual(report['motions'], result['count'])

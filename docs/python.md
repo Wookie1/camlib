@@ -107,7 +107,7 @@ which operation it is planning and how far along it is with
 | --- | --- |
 | `operation`, `index`, `operations` | The operation being planned: its id, and its index among the setup's `operations` operations |
 | `basis` | What `fraction` counts: `"layers"`, `"area"`, `"passes"`, or `None` |
-| `done`, `total` | Depth levels (`"layers"`, `"area"`) or finishing passes (`"passes"`) done and planned, to show "layer 3 of 8" |
+| `done`, `total` | Depth levels (`"layers"`, `"area"`) or finishing passes (`"passes"`) done and planned, to show "layer 3 of 8". Where separate areas are finished one at a time (`Roughing`, `AdaptivePocket`), each area's levels count for themselves |
 | `fraction` | Completed fraction, 0 to 1; `None` when `basis` is `None` |
 | `area_left_mm2`, `area_start_mm2` | `"area"` only: the reachable material area left in the current level and at the level's start |
 

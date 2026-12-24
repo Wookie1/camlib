@@ -37,8 +37,14 @@ pub struct AdaptivePocketOperation {
     /// See `RoughingOperation::rapid_descent_clearance_mm`.
     /// The proof is per depth level: a descent into a level below one
     /// already cut is rapid down to this far above what the committed sweeps
-    /// prove clear for the whole tool. None: rapid descent stops at `feed_z_mm`.
+    /// prove clear for the whole tool. None: as near as `feed_z_mm` is to the
+    /// top of the stock. 0: every descent feeds from `feed_z_mm`.
     pub rapid_descent_clearance_mm: Option<f64>,
+    /// See `RoughingOperation::region_first`: finish each separate part of
+    /// the region through its levels before the next (None and true, where
+    /// it is shown to change nothing but the travel), or cut every level
+    /// before the next (false).
+    pub region_first: Option<bool>,
     /// See `RoughingOperation::ramp_clearance_mm`.
     pub ramp_clearance_mm: Option<f64>,
     /// See `RoughingOperation::link_feed_mm_min`.
@@ -160,6 +166,12 @@ impl TryFrom<serde_json::Value> for AdaptivePocketOperation {
                 .unwrap_or(serde_json::Value::Bool(false)),
         )
         .map_err(|e| format!("link_chip_thinning: {e}"))?;
+        let region_first = serde_json::from_value(
+            fields
+                .remove("region_first")
+                .unwrap_or(serde_json::Value::Null),
+        )
+        .map_err(|e| format!("region_first: {e}"))?;
         let pocket =
             serde_json::from_value(serde_json::Value::Object(fields)).map_err(|e| e.to_string())?;
         Ok(Self {
@@ -169,6 +181,7 @@ impl TryFrom<serde_json::Value> for AdaptivePocketOperation {
             max_engagement_deg,
             max_corner_engagement_deg,
             rapid_descent_clearance_mm,
+            region_first,
             ramp_clearance_mm,
             link_feed_mm_min,
             link_chip_thinning,
@@ -200,6 +213,9 @@ impl From<AdaptivePocketOperation> for serde_json::Value {
             if let Some(v) = value {
                 fields.insert(name.into(), v.into());
             }
+        }
+        if let Some(on) = op.region_first {
+            fields.insert("region_first".into(), on.into());
         }
         if op.link_chip_thinning {
             fields.insert("link_chip_thinning".into(), true.into());

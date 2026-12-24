@@ -14,10 +14,10 @@
       "retracts": 1
     },
     "pocket": {
-      "air_cut_mm": 533.17,
-      "cut_mm": 1716.012,
-      "cycle_seconds_exact_stop": 140.204,
-      "cycle_seconds_tangent": 135.074,
+      "air_cut_mm": 532.17,
+      "cut_mm": 1715.012,
+      "cycle_seconds_exact_stop": 140.067,
+      "cycle_seconds_tangent": 134.937,
       "engagement": {
         "clearing_held_share": 0.9197,
         "clearing_mm": 856.752,
@@ -58,19 +58,19 @@
         "within_10_share": 0.8375
       },
       "link_mm": 538.006,
-      "moves": 415,
+      "moves": 416,
       "plunges": 1,
-      "rapid_mm": 82.549,
+      "rapid_mm": 83.549,
       "removed_mm3": 11184.0,
       "retracts": 2
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 224.297,
-    "cycle_seconds_tangent": 219.167,
+    "cycle_seconds_exact_stop": 224.161,
+    "cycle_seconds_tangent": 219.031,
     "material": null,
-    "moves": 439,
+    "moves": 440,
     "post_error": null,
-    "posted_blocks": 470
+    "posted_blocks": 471
   }
 }

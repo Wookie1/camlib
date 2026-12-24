@@ -2618,6 +2618,7 @@ struct PassMark {
     report: EngagementFrontReport,
     position: [f64; 3],
     heading: Option<Point>,
+    at_wall: bool,
 }
 
 type Pending = (Curve, MoveKind, Option<f64>);
@@ -2853,6 +2854,32 @@ pub(crate) struct EngagementFrontPlan {
     /// (`with_unentered_refused`), instead of listing it in the report.
     refuse_unentered: bool,
     entry_areas_checked: bool,
+    /// The box the steering grid of a large blank is cut to (`steer_within`);
+    /// None: this level's own region.
+    steered: Option<[f64; 4]>,
+    /// Where the level leaves the cutter (`leave_for_next`).
+    leave: Leave,
+    /// The cutter's true position while the level is entered from the one
+    /// below without a lift, until the first move is handed out: `position`
+    /// is already at this level, straight above it.
+    rise_from: Option<Vec3>,
+    /// The level was entered so, and has not looked yet whether the cutter
+    /// must first step off a wall (`step_off_wall`).
+    at_wall: bool,
+}
+
+/// Where a level leaves the cutter for the next one (#26).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Leave {
+    /// At the clearance height.
+    #[default]
+    Clearance,
+    /// At the retract height, for another area of the same operation.
+    Retract,
+    /// In the cut, for a level over it: that level raises the cutter, and
+    /// links from there or lifts from there, as from any of its own passes.
+    /// The rise is the first part of the lift it replaces.
+    Stay,
 }
 
 /// The entry and link options of an engagement_front clearing, as `Roughing`
@@ -2871,6 +2898,24 @@ pub(crate) struct FrontMotionOptions {
     pub path_acceleration_mm_s2: Option<f64>,
 }
 impl FrontMotionOptions {
+    /// The descent clearance an operation that states none uses: the distance
+    /// between its feed height and the highest stock it meets, which is how
+    /// near its caller lets a rapid come to stock. Heights that do not
+    /// resolve are left to the refusal the levels give them.
+    pub(crate) fn resolve_descent(
+        &mut self,
+        clearance: f64,
+        retract: Option<f64>,
+        feed: Option<f64>,
+        material_top: f64,
+        guard: f64,
+    ) {
+        if self.rapid_descent_clearance_mm.is_none()
+            && let Ok(h) = Heights::resolve(clearance, retract, feed, material_top, guard)
+        {
+            self.rapid_descent_clearance_mm = Some(h.feed - material_top);
+        }
+    }
     /// `what` names the operation in messages ("roughing"). `other` is set
     /// when the operation's strategy is not engagement_front: every option
     /// is then refused by name, and `other` says what to do about it.
@@ -2896,6 +2941,10 @@ impl FrontMotionOptions {
                 "path_acceleration_mm_s2" => 1e9,
                 _ => 1e3,
             };
+            // 0: no descent is rapid below the feed height.
+            if name == "rapid_descent_clearance_mm" && d == 0. {
+                continue;
+            }
             if !d.is_finite() || d <= 0. || d > max {
                 if name == "path_acceleration_mm_s2" {
                     return Err(format!(
@@ -3038,6 +3087,10 @@ impl EngagementFrontPlan {
             link_failed: std::cell::Cell::new(None),
             refuse_unentered: false,
             entry_areas_checked: false,
+            steered: None,
+            leave: Leave::default(),
+            rise_from: None,
+            at_wall: false,
         })
     }
     /// See `RoughingOperation::ramp_clearance_mm` (validated there).
@@ -3092,8 +3145,23 @@ impl EngagementFrontPlan {
     }
     /// See `RoughingOperation::rapid_descent_clearance_mm` (validated there).
     pub(crate) fn with_rapid_descent(mut self, clearance: Option<f64>) -> Self {
-        self.rapid_descent = clearance;
+        self.rapid_descent = clearance.filter(|d| *d > 0.);
         self
+    }
+    /// The bounds of the level's region, and the box a steering grid cut to
+    /// the operation's region is cut to instead: the levels and areas of one
+    /// operation hand each other what they know of the stock
+    /// (`FrontMemory`), which takes one grid for all of them. The box holds
+    /// this level's region.
+    pub(crate) fn region_bounds(&self) -> Option<[f64; 4]> {
+        self.guides.source_region().bounds()
+    }
+    pub(crate) fn steer_within(&mut self, bounds: Option<[f64; 4]>) {
+        self.steered = bounds;
+    }
+    /// Where to leave the cutter when the level is done.
+    pub(crate) fn leave_for_next(&mut self, leave: Leave) {
+        self.leave = leave;
     }
     /// See `RoughingOperation::travel_clearance_mm` (validated there).
     pub(crate) fn with_travel_clearance(mut self, clearance: Option<f64>) -> Self {
@@ -3117,8 +3185,24 @@ impl EngagementFrontPlan {
         if self.report.motions != 0 || self.generation.is_some() {
             return Err("cannot activate a used engagement_front layer".into());
         }
-        self.guides.activate_layer(initial, first_id, stock)?;
+        // (The guide plan makes no motion: it is told a height it takes.)
+        let above = initial[2].max(self.op.clearance_z_mm);
+        self.guides
+            .activate_layer([initial[0], initial[1], above], first_id, stock)?;
         self.position = initial;
+        // Left in the cut by the level below (`Leave::Stay`). A level the
+        // cutter fits nowhere in makes no motion and passes it on.
+        if initial[2] < self.heights.feed && self.cutter_fits() {
+            if initial[2] > self.z {
+                return Err(format!(
+                    "engagement_front level Z{} cannot be entered from Z{} without a lift: this is a planner defect, please report it",
+                    self.z, initial[2]
+                ));
+            }
+            self.position[2] = self.z;
+            self.rise_from = (initial[2] < self.z).then_some(initial);
+            self.at_wall = true;
+        }
         self.heading = None;
         self.next_id = first_id;
         self.spec = stock.clone();
@@ -3235,7 +3319,7 @@ impl EngagementFrontPlan {
         // prepared bounds include arcs; the same exterior margin keeps the
         // grid border outside all region, cutter and steering queries (#193).
         if cells(nx, ny) > DENSE_CELLS as u128
-            && let Some(bounds) = self.guides.source_region().bounds()
+            && let Some(bounds) = self.steered.or_else(|| self.region_bounds())
         {
             let lo = [
                 (((bounds[0] - margin - x0) / c).floor() - 1.).max(0.) as usize,
@@ -5137,6 +5221,13 @@ impl EngagementFrontPlan {
                 }
                 continue;
             }
+            match self.step_off_wall(stock, cancel) {
+                Ok(false) => (),
+                stepped => {
+                    self.layer.as_mut().unwrap().candidates.extend(kept_valid);
+                    return stepped;
+                }
+            }
             let here = self.position;
             let at_layer = (here[2] - z).abs() < 1e-9;
             let from = [here[0], here[1]];
@@ -5334,6 +5425,77 @@ impl EngagementFrontPlan {
             self.report.passes += 1;
             return Ok(true);
         }
+    }
+
+    /// A level entered from the one below without a lift (`Leave::Stay`)
+    /// starts where that level ended, often on a wall pass: nearer the wall
+    /// than the steering grid lets a link start. Queue the short way straight
+    /// off the wall to the nearest place it does, if it is certified and
+    /// proven to meet nothing. Whether it is queued; without it the cutter
+    /// lifts, as from anywhere no link leads on. Asked once, when the level
+    /// has something to cut.
+    fn step_off_wall(&mut self, stock: &Stock, cancel: &impl CancelSignal) -> Result<bool, String> {
+        if !self.at_wall {
+            return Ok(false);
+        }
+        // (An interrupted search is asked again.)
+        let mark = self.checkpoint();
+        let stepped = self
+            .off_wall(stock, cancel)
+            .inspect_err(|_| self.rollback(&mark))?;
+        self.at_wall = false;
+        Ok(stepped)
+    }
+    fn off_wall(&mut self, stock: &Stock, cancel: &impl CancelSignal) -> Result<bool, String> {
+        let from = [self.position[0], self.position[1]];
+        let layer = self.layer.as_ref().unwrap();
+        let g = layer.g;
+        let Some((ci, cj)) = g.cell(from).filter(|_| !layer.allowed_at(from)) else {
+            return Ok(false);
+        };
+        // A pass on a wall is about two cells nearer to it than the grid
+        // allows (`grid_clearance`), and in an inside corner to two walls.
+        const AROUND: usize = 6;
+        let mut places: Vec<(f64, usize)> = (cj.saturating_sub(AROUND)
+            ..=(cj + AROUND).min(g.ny - 1))
+            .flat_map(|j| {
+                (ci.saturating_sub(AROUND)..=(ci + AROUND).min(g.nx - 1)).map(move |i| (i, j))
+            })
+            .map(|(i, j)| g.idx(i, j))
+            .filter(|&k| layer.allowed[k])
+            .map(|k| {
+                let p = g.center(k);
+                (metallic::hypot(p[0] - from[0], p[1] - from[1]), k)
+            })
+            .collect();
+        places.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        places.truncate(8);
+        let (scene, cursor) = self.committed_scene(stock, cancel)?;
+        let mut found = Ok(None);
+        for (_, k) in places {
+            let to = g.center(k);
+            match self.clear_way(&scene, from, to, cancel) {
+                Ok(false) => (),
+                Ok(true) => {
+                    found = Ok(Some(to));
+                    break;
+                }
+                Err(e) => {
+                    found = Err(e);
+                    break;
+                }
+            }
+        }
+        self.proof = Some((scene, cursor));
+        let Some(to) = found? else {
+            return Ok(false);
+        };
+        let way = Stroke::line(from, to);
+        self.certify(way)?;
+        // (To meet nothing is to be within the engagement limit.)
+        self.report.engagement_proved_strokes += 1;
+        self.link(stock, way, 0., cancel)?;
+        Ok(true)
     }
 
     /// Whether every link of the way queued to a pass (since `from`) is proven
@@ -5791,6 +5953,7 @@ impl EngagementFrontPlan {
             report: self.report.clone(),
             position: self.position,
             heading: self.heading,
+            at_wall: self.at_wall,
         }
     }
     fn rollback(&mut self, mark: &PassMark) {
@@ -5801,6 +5964,7 @@ impl EngagementFrontPlan {
         self.report.engagement_replans = replans;
         self.position = mark.position;
         self.heading = mark.heading;
+        self.at_wall = mark.at_wall;
     }
 
     /// Follow the front from `start`, emit its cuts and prove each of them
@@ -6874,6 +7038,9 @@ impl EngagementFrontPlan {
         if let Some(e) = failed {
             return Err(e);
         }
+        if !walls.is_empty() && self.step_off_wall(stock, cancel)? {
+            self.stand();
+        }
         while !walls.is_empty() {
             if cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
@@ -7433,6 +7600,22 @@ impl EngagementFrontPlan {
         }
         Some(self.report.unentered_areas.first()?.message(&self.op.id))
     }
+    /// Whether the level would be refused for an area no entry reaches if it
+    /// started on this stock, before the operation makes its first motion.
+    /// Nothing is kept: the level looks again when it starts.
+    pub(crate) fn check_entries(
+        &mut self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        let report = self.report.clone();
+        let checked = self
+            .build_layer(stock, cancel)
+            .and_then(|()| self.note_unentered(cancel));
+        self.layer = None;
+        self.report = report;
+        checked
+    }
     /// At the start of the level: list the areas no entry reaches, and
     /// refuse with the first where the operation asks for that.
     fn note_unentered(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
@@ -7847,8 +8030,39 @@ impl EngagementFrontPlan {
                     continue;
                 }
                 let here = self.position;
-                self.lift(here, self.op.clearance_z_mm);
+                match self.leave {
+                    Leave::Clearance => {
+                        self.lift(here, self.op.clearance_z_mm);
+                    }
+                    Leave::Retract => {
+                        self.lift(here, self.heights.retract);
+                    }
+                    Leave::Stay => (),
+                }
                 self.finished = true;
+            }
+        }
+        // Entered from the level below: up to this one first, in one move
+        // with the lift if that is what comes next.
+        if !self.pending.is_empty()
+            && let Some(from) = self.rise_from.take()
+            && let Some((first, kind, _)) = self.pending.front_mut()
+        {
+            let at = first.start();
+            match first {
+                Curve::Line { start, end }
+                    if *kind == MoveKind::Retract && end[0] == at[0] && end[1] == at[1] =>
+                {
+                    *start = from;
+                }
+                _ => self.pending.push_front((
+                    Curve::Line {
+                        start: from,
+                        end: at,
+                    },
+                    MoveKind::Retract,
+                    None,
+                )),
             }
         }
         let Some((mut curve, kind, entry_feed)) = self.pending.pop_front() else {

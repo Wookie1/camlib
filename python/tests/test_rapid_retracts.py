@@ -4,6 +4,7 @@ rapid where the stock proves it clear, cut history and whole-cell bounds both
 the tool, the retract feeds only through it and the rest is a rapid (#441)."""
 
 import math
+from dataclasses import replace
 import unittest
 
 import camlib
@@ -217,6 +218,11 @@ class AdaptiveHeightsTest(unittest.TestCase):
             length_register=1,
             coolant="flood",
         )
+        for descent in (0, None):
+            with self.subTest(rapid_descent_clearance_mm=descent):
+                self.check(t, replace(op, rapid_descent_clearance_mm=descent))
+
+    def check(self, t, op):
         setup = camlib.Setup(
             "top",
             stock=camlib.StockSpec((0, 0, 0), (40, 40, 10), 0.25),
@@ -235,8 +241,12 @@ class AdaptiveHeightsTest(unittest.TestCase):
         high = [i for i, m in enumerate(travel) if max(m["curve"]["start"][2], m["curve"]["end"][2]) > 13 + 1e-9]
         self.assertEqual(high, [high[0], high[0] + 1, high[0] + 2], high)
         self.assertTrue(all(travel[i]["kind"] == "rapid" for i in high))
-        # Rapid descents stop at the feed height; below it the tool feeds.
-        for m in moves:
-            a, b = m["curve"]["start"], m["curve"]["end"]
-            if m["kind"] == "rapid" and b[2] < a[2]:
-                self.assertGreaterEqual(b[2], 11 - 1e-9, m)
+        # Rapid descents stop at the feed height, below which the tool feeds; by default (#26) those over a floor
+        # already cut go on to as near it as the feed height is to the stock's top, 1 mm. (The stock-contact check
+        # above read every one of them.)
+        lowest = min(m["curve"]["end"][2] for m in moves if m["kind"] == "rapid")
+        if op.rapid_descent_clearance_mm == 0:
+            self.assertGreaterEqual(lowest, 11 - 1e-9)
+        else:
+            self.assertLess(lowest, 11 - 1e-9)
+            self.assertGreaterEqual(lowest, 6 + 1 - 1e-9)

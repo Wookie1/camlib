@@ -2,75 +2,75 @@
   "name": "roughing-adaptive-deep-step-up",
   "operations": {
     "rough": {
-      "air_cut_mm": 2104.327,
-      "cut_mm": 5382.108,
-      "cycle_seconds_exact_stop": 700.134,
-      "cycle_seconds_tangent": 682.003,
+      "air_cut_mm": 1579.026,
+      "cut_mm": 4955.328,
+      "cycle_seconds_exact_stop": 569.961,
+      "cycle_seconds_tangent": 551.999,
       "engagement": {
         "corners_by_kind": {
           "cut>cut": {
             "20-60": 0,
-            "5-20": 2,
-            "60-100": 7,
+            "5-20": 3,
+            "60-100": 0,
             "over 100": 0
           },
           "cut>link": {
-            "20-60": 14,
-            "5-20": 37,
-            "60-100": 0,
-            "over 100": 25
+            "20-60": 25,
+            "5-20": 41,
+            "60-100": 1,
+            "over 100": 19
           },
           "lead>cut": {
             "20-60": 0,
             "5-20": 0,
-            "60-100": 64,
+            "60-100": 4,
             "over 100": 0
           },
           "link>cut": {
-            "20-60": 45,
-            "5-20": 2,
-            "60-100": 2,
-            "over 100": 23
+            "20-60": 59,
+            "5-20": 0,
+            "60-100": 3,
+            "over 100": 24
           },
           "link>lead": {
             "20-60": 0,
             "5-20": 0,
-            "60-100": 7,
+            "60-100": 8,
             "over 100": 0
           },
           "link>link": {
             "20-60": 11,
-            "5-20": 5,
+            "5-20": 7,
             "60-100": 0,
             "over 100": 0
           }
         },
-        "corners_over_5": 244,
-        "cut_mm": 4520.908,
-        "entry_feed_mean_deg": 36.59,
-        "entry_feed_mm": 13.635,
+        "corners_over_5": 205,
+        "cut_mm": 4412.425,
+        "entry_feed_mean_deg": 72.24,
+        "entry_feed_mm": 6.896,
         "limit_deg": 41.41,
-        "link_mm": 250.872,
-        "link_none_share": 0.6444,
+        "link_mm": 353.581,
+        "link_none_share": 0.5824,
         "max_deg": 41.5,
-        "mean_deg": 32.95,
-        "none_share": 0.0245,
+        "mean_deg": 33.63,
+        "none_share": 0.0011,
         "over_share": 0.0,
-        "under_10_20_share": 0.139,
-        "under_20_share": 0.1604,
-        "within_10_share": 0.6761
+        "under_10_20_share": 0.14,
+        "under_20_share": 0.1682,
+        "within_10_share": 0.6907
       },
-      "link_mm": 250.872,
-      "moves": 2653,
-      "plunges": 42,
-      "rapid_mm": 339.004,
+      "link_mm": 353.581,
+      "moves": 2380,
+      "plunges": 4,
+      "rapid_mm": 88.21,
       "removed_mm3": 5891.316,
-      "retracts": 84
+      "retracts": 22
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 700.134,
-    "cycle_seconds_tangent": 682.003,
+    "cycle_seconds_exact_stop": 569.961,
+    "cycle_seconds_tangent": 551.999,
     "material": {
       "leftover_mm3": [
         903.349,
@@ -81,8 +81,8 @@
         138.295
       ]
     },
-    "moves": 2653,
+    "moves": 2380,
     "post_error": null,
-    "posted_blocks": 2676
+    "posted_blocks": 2403
   }
 }

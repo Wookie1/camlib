@@ -57,6 +57,7 @@
 //! assert!(stock.volume().removed_upper_mm3 > 0.);
 //! ```
 pub mod adaptive;
+pub mod area_order;
 pub mod buffers;
 pub mod chamfer;
 pub mod contour;

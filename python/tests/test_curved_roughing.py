@@ -40,7 +40,9 @@ class CurvedRoughingTest(unittest.TestCase):
             self.assertLess(cold['volumes']['rest'], cold['volumes']['finish'])
             rest = cold['ends']['rest']
             self.assertEqual(rest['rest_tolerance_mm'], 0.01)
-            self.assertEqual(rest['completed_layers'], 4)
+            # Four layers, each in the areas its rest lies in (#26).
+            self.assertEqual(rest['completed_layers'], len(rest['layers']))
+            self.assertEqual(len({layer['tip_z_mm'] for layer in rest['layers']}), 4)
             layers = [layer['clearing'] for layer in rest['layers']]
             self.assertGreater(sum(layer['rest_skipped_strokes'] for layer in layers), 0)
             self.assertFalse(any(layer['rest_query_work_exhausted'] for layer in layers))

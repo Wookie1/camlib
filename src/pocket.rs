@@ -1661,6 +1661,9 @@ pub struct PocketPlan {
     /// How much further from the walls than the cutter and helix need a
     /// helical entry is fitted (`prepare_layer`, #562); 0 otherwise.
     entry_margin_mm: f64,
+    /// Whether the cutter comes from the retract height of the area before,
+    /// and goes to that of the area after (`join_areas`).
+    joined: [bool; 2],
 }
 
 impl PocketPlan {
@@ -2273,6 +2276,7 @@ impl PocketPlan {
             expected_stock_generation: None,
             stock_top: None,
             entry_margin_mm: 0.,
+            joined: [false; 2],
         };
         // Independent proof of the constructed path: every planned cutter-centre
         // stroke must keep radius + allowance (+ source error and guards) from
@@ -2973,7 +2977,12 @@ impl PocketPlan {
             || self.position != self.initial
             || first_id == 0
             || initial.iter().any(|x| !x.is_finite() || x.abs() > 1e6)
-            || initial[2] < self.operation.clearance_z_mm
+            || initial[2]
+                < if self.joined[0] {
+                    self.operation.retract_z()
+                } else {
+                    self.operation.clearance_z_mm
+                }
             || envelope != self.stock_spec
             || stock.max_mm[2] < self.stock_spec.max_mm[2]
         {
@@ -2984,6 +2993,13 @@ impl PocketPlan {
         self.next_id = first_id;
         self.stock_spec = stock.clone();
         Ok(())
+    }
+    /// One of an operation's areas, cut one after the other (#26): it is
+    /// come to from the retract height of the area `before`, and left at it
+    /// for the area `after`, as the parts of one region are. Without them it
+    /// starts and ends at the clearance height.
+    pub(crate) fn join_areas(&mut self, before: bool, after: bool) {
+        self.joined = [before, after];
     }
     pub(crate) fn guide_strokes(&self) -> &[Stroke] {
         &self.strokes
@@ -3413,7 +3429,12 @@ impl PocketPlan {
                 return Err("rest generation cancelled; prefix remains partial".into());
             }
             if self.pass == self.report.depth_passes || self.strokes.is_empty() {
-                self.queue_lift(self.position, self.operation.clearance_z_mm);
+                let to = if self.joined[1] {
+                    self.operation.retract_z()
+                } else {
+                    self.operation.clearance_z_mm
+                };
+                self.queue_lift(self.position, to);
                 self.finished = true;
             } else {
                 let z = (self.operation.top_z_mm

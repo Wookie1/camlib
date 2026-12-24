@@ -24,6 +24,7 @@ macro_rules! modules {
 modules! {
     adaptive,
     adaptive_front_complete,
+    area_order,
     assembly_reach,
     bevel,
     bound_sources,

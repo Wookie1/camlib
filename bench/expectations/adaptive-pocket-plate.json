@@ -1,0 +1,76 @@
+{
+  "name": "adaptive-pocket-plate",
+  "operations": {
+    "pockets": {
+      "air_cut_mm": 2566.767,
+      "cut_mm": 11240.514,
+      "cycle_seconds_exact_stop": 944.653,
+      "cycle_seconds_tangent": 913.895,
+      "engagement": {
+        "clearing_held_share": 0.947,
+        "clearing_mm": 5299.976,
+        "corners_by_kind": {
+          "cut>link": {
+            "20-60": 9,
+            "5-20": 0,
+            "60-100": 45,
+            "over 100": 432
+          },
+          "lead>cut": {
+            "20-60": 0,
+            "5-20": 0,
+            "60-100": 72,
+            "over 100": 0
+          },
+          "lead>link": {
+            "20-60": 0,
+            "5-20": 0,
+            "60-100": 0,
+            "over 100": 18
+          },
+          "link>cut": {
+            "20-60": 78,
+            "5-20": 6,
+            "60-100": 111,
+            "over 100": 291
+          },
+          "link>lead": {
+            "20-60": 0,
+            "5-20": 0,
+            "60-100": 0,
+            "over 100": 18
+          }
+        },
+        "corners_over_5": 1080,
+        "cut_mm": 6610.584,
+        "empty_cuts": 0,
+        "entry_feed_mean_deg": 94.91,
+        "entry_feed_mm": 331.662,
+        "limit_deg": 60.0,
+        "link_mm": 3022.006,
+        "link_none_share": 0.8999,
+        "max_deg": 60.0,
+        "mean_deg": 50.25,
+        "none_share": 0.0078,
+        "over_share": 0.0,
+        "under_10_20_share": 0.0168,
+        "under_20_share": 0.218,
+        "within_10_share": 0.7575
+      },
+      "link_mm": 3022.006,
+      "moves": 3261,
+      "plunges": 18,
+      "rapid_mm": 452.339,
+      "removed_mm3": 35585.96,
+      "retracts": 54
+    }
+  },
+  "toolpath": {
+    "cycle_seconds_exact_stop": 944.653,
+    "cycle_seconds_tangent": 913.895,
+    "material": null,
+    "moves": 3261,
+    "post_error": null,
+    "posted_blocks": 3284
+  }
+}

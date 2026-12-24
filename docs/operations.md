@@ -24,7 +24,7 @@ machine, so they have no defaults: pass them as keyword arguments.
 | `length_register` | (required) | H (tool length offset) register |
 | `work_offset` | 1 | 1..9 → G54..G59.x |
 | `retract_z_mm` | `clearance_z_mm` | Rapid travel height between passes (Pocket, RestPocket, AdaptivePocket, Roughing, Contour, Chamfer, Facing, TrochoidalSlot, Bore, Parallel, Spiral, Radial, Project, Waterline, Trace) |
-| `feed_z_mm` | `retract_z_mm` | Rapid descent stops here and plunge feed begins; leaving a pass, feed changes to rapid here |
+| `feed_z_mm` | `retract_z_mm` | Rapid descent stops here and plunge feed begins; leaving a pass, feed changes to rapid here. Adaptive clearing goes on at a rapid where the cuts are proven to have emptied the column, to as near what is left as this height is to the stock's top (`rapid_descent_clearance_mm`) |
 | `boundary_tolerance_mm` | 0.01 | Allowed construction error of offset boundaries (Contour, Chamfer, Bore, TrochoidalSlot) |
 | `reverse` | off | Run the passes the other way: Facing and Parallel start each pass from the opposite end, Waterline cuts its contours the other way (`None` = from `cutting_sense`), Contour/Chamfer (`None` = from `cutting_sense`) reverse the loop direction |
 | `one_way` | off | Parallel: cut every row in the same direction instead of alternating (see [Parallel finishing](#parallel-finishing-parallel)); Facing has `mode="one_way"` |
@@ -766,12 +766,20 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   cutter).
 - `cutting_sense`: `"climb"` (default) or `"conventional"` with a clockwise
   spindle.
+- **A region of several separate parts** is cut part by part, each through its
+  levels before the next (#26), by the rule and with the report fields of
+  [3D roughing](#3d-roughing-roughing-restroughing) (`area_order`, and
+  `region_index` and `component_index` on `layers`, which then has an entry for
+  each part of each level). All parts of the first level are looked at for an
+  entry before the first motion, so an area no entry reaches still refuses the
+  pocket before anything is cut. `region_first=False` cuts every level before the
+  next.
 - **Links and entries** take the options `Roughing`'s adaptive clearing has
   (described with their proofs under
-  [3D roughing](#3d-roughing-roughing-restroughing)). All five are unset by
-  default. The link options change feeds only: the path is the same, move
-  for move. The entry options change how the cutter comes down, never a
-  cutting pass. The path acceleration changes passes and links.
+  [3D roughing](#3d-roughing-roughing-restroughing)). The link options change
+  feeds only: the path is the same, move for move. The entry options change how
+  the cutter comes down, never a cutting pass. The path acceleration changes
+  passes and links. Unset, each is off, but for the rapid descents.
   - `link_feed_mm_min`: between passes the cutter returns at depth across
     stock it has already cut (a stay-down link). Without this option those
     links run at `feed_mm_min`. With it, each stretch of a link (at most
@@ -791,7 +799,8 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   - `rapid_descent_clearance_mm`: a level below one already cut is entered
     by a rapid down to this far above the height the committed cuts prove
     clear for the whole tool (and above every stock cell bound under it),
-    then the plunge feed. Without it every descent feeds from `feed_z_mm`.
+    then the plunge feed. Unset, it is the distance between the feed height and
+    the top of the stock (#26); 0 feeds every descent from the feed height.
     An entry beside the material it cuts comes down a few stock cells back
     from it and feeds across at depth, which adds a short link.
   - `ramp_clearance_mm`: each helix starts this far above the material it
@@ -861,15 +870,41 @@ keeps the exact shadow, as it would with `contour_tolerance_mm` 0, and
 disk of half the cutter's radius are protected too, since the cutter cannot
 enter them (the layer report's `shadow.filled_holes`).
 
-Set `region_first=True` to try roughing two independent enclosed pockets
-one at a time with raster or offset clearing. The mode requires persistent
-pocket footprints, a separating retained perimeter, and clearance for
-the full tool assembly between regions. The exterior runs first, then
-each admitted pocket runs through its normal levels. If the geometry or
-the existing layer preparation cannot prove that ordering, CAMLib uses
-the ordinary depth-by-depth schedule. The optional report field
-`region_first_applied` indicates whether the mode was used. Stock, entry,
-fixture and posted-program checks apply to both schedules.
+**Separate areas are finished one at a time (#26).** Where a layer's region
+falls into several connected parts (pockets in a plate, the ground round a boss
+and the opening in it), cutting layer by layer sends the cutter from one to the
+next on every layer. By default each area is cut through all its layers, the
+step-up layers included, before the next, for every clearing (raster, offset,
+adaptive) and for `RestRoughing`. An area that splits in two deeper down is
+finished one branch at a time, and the areas are visited in the order the
+search behind `HoleOrdering` finds shortest, measured in XY distance.
+
+The material removed and the clearances are those of the layer-by-layer order:
+two parts of layers change places only if
+
+- their regions lie more than two diagonals of a stock cell apart (plus both
+  regions' stated errors and 64 `tolerance_mm`), and
+- no section of the tool assembly wider than the cutter could reach over: with
+  the tip on the later part's floor, each such section stands above the top of
+  the operation's stock, or its extra radius is less than what the regions lie
+  further apart than that.
+
+So a part always waits for the layers above it, and a short or wide holder that
+could meet a neighbour's uncut stock keeps the layers in order.
+[`src/area_order.rs`](../src/area_order.rs) has the proof. Moves are proven and
+checked against the committed stock as before, whatever the order.
+
+The report's `area_order` says what was done: `applied`, the number of `areas`
+and of `pieces` (the separate parts of all the layers), `held_pairs` (pairs
+kept in depth order only for the tool's reach) and, where the layers were kept
+in order, the `reason`. With the areas ordered, `layers` has an entry for each
+piece in the order they are cut, with its `region_index` (the area, counted in
+the order they are cut) and `component_index` (which part of the layer's region
+it is), and `completed_layers` and the planning progress count those entries.
+
+`region_first=False` cuts every layer before the next, as was the default before;
+`True`, which saved jobs may hold, is the default's order.
+`region_first_applied` is reported when either is stated or areas are ordered.
 
 A target mesh whose faces were tessellated separately has hairline seams
 between neighbouring faces (their shared edge is subdivided differently on
@@ -1058,11 +1093,14 @@ refused with its location: export the mesh with shared edge vertices
     an area has none (for example with `StockEdgeEntry(helix=None)` and an
     enclosed area), naming the area, what was tried and the options. They
     leave no area without an entry, so they list none.
-  With `rapid_descent_clearance_mm`
-  (opt-in, on `Roughing`), a descent into a column that the committed cuts
-  prove clear for the whole tool assembly is rapid down to that far above
-  the proven height, and only the rest is fed; otherwise every entry feeds
-  down from `feed_z_mm` through material already cut. An entry beside the
+  A descent into a column that the committed cuts
+  prove clear for the whole tool assembly is rapid down to
+  `rapid_descent_clearance_mm` above the proven height, and only the rest is
+  fed. Unset (the default, #26) that clearance is the distance between the feed
+  height (`feed_z_mm`, else `retract_z_mm`, else `clearance_z_mm`) and the top
+  of the stock, which is how near the job already lets a rapid come to
+  material; the report gives it. `0` turns it off: every descent then feeds from
+  the feed height, as one without the proof always does. An entry beside the
   material it cuts (where the whole-cell stock bounds still hold that
   material) then plunges a few stock cells back, where the bounds let the
   rapid come lower, and feeds across at depth. With `travel_clearance_mm`
@@ -1152,8 +1190,7 @@ cleared. Further options:
   its passes (#616). Material thinner than the
   radial allowance (or the tolerance) between the part and the stock's face is
   left for finishing like any other allowance, and a layer with no material
-  outside the part has no passes. With independently bounded pockets the region
-  stays the grown stock outline. `engagement_front` plans
+  outside the part has no passes. `engagement_front` plans
   its passes from the committed stock and takes no such option
   (`omit_empty_cuts=True` is refused).
 - `require_part_at_first_depth=True` refuses a first layer above the top of the
@@ -1164,7 +1201,10 @@ cleared. Further options:
   at most `stepup_mm` apart climb back up through that layer's depth, each
   clearing only a band next to the part (the layer's shadow grown by three
   times the cutter radius plus radial allowance, which contains every point
-  the full layer could not reach). The stair a full stepdown leaves on sloped
+  the full layer could not reach). With adaptive clearing a step-up layer goes
+  on from where the layer below it ended: the cutter rises to it in the cut
+  and links on at depth, and lifts out only where no link leads to its first
+  pass (#26; `region_first=False` lifts out after every layer). The stair a full stepdown leaves on sloped
   and stepped walls shrinks to one step-up. Each step-up layer is reported
   with `step_up_of_z_mm`, the full layer it climbs from. Must be positive and
   smaller than `stepdown_mm`. Measured on the roughing test part (2 mm

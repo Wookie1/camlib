@@ -955,7 +955,7 @@ fn engagement_front_pocket_links_feed_fast_only_clear_of_stock() {
 /// are the ones planned without the options.
 #[test]
 fn engagement_front_pocket_rapid_descent_stays_clear_of_stock() {
-    let plain = front_run(|_| ()).unwrap();
+    let plain = front_run(|op| op.rapid_descent_clearance_mm = Some(0.)).unwrap();
     let quick = front_run(|op| {
         op.rapid_descent_clearance_mm = Some(0.25);
         op.ramp_clearance_mm = Some(0.5);
@@ -969,11 +969,17 @@ fn engagement_front_pocket_rapid_descent_stays_clear_of_stock() {
             .map(|m| m.curve.end()[2])
             .fold(f64::INFINITY, f64::min)
     };
-    // Without the option every rapid stops at the feed height above the
-    // stock top (Z10); with it, rapids reach into the first level (floor Z9).
+    // Off (0), every rapid stops at the feed height (Z12) above the stock top
+    // (Z10); with it, rapids reach into the first level (floor Z9).
     // With zero mid-level retracts on level 2, the lowest rapid stops at the
     // helical entry's start height: floor Z9 + ramp_clearance (0.5) + skin.
-    assert!(lowest(&plain) >= 10., "{}", lowest(&plain));
+    assert_eq!(lowest(&plain), 12.);
+    // Unset, they stop as far above the first level's floor as the feed
+    // height is above the stock's top (#26).
+    let default = front_run(|_| ()).unwrap();
+    assert!((9.98..=11.02).contains(&lowest(&default)), "{}", lowest(&default));
+    assert_eq!(default.report["rapid_descent_clearance_mm"], 2.);
+    assert!(plain.report.get("rapid_descent_clearance_mm").is_none());
     assert!(lowest(&quick) < 9.6, "{}", lowest(&quick));
     // With a tighter ramp clearance (0.2 mm), the rapid descent reaches all
     // the way down to floor Z9 + rapid_descent_clearance (0.25) < 9.5.

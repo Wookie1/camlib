@@ -450,7 +450,13 @@ class FrontStreamTest(unittest.TestCase):
         base = example().adaptive_job()
         op = base["operations"][0]
         radius, cutting = 2.0, op.feed_mm_min
-        for key in ("link_feed_mm_min", "link_chip_thinning", "rapid_descent_clearance_mm", "ramp_clearance_mm"):
+        for key in (
+            "link_feed_mm_min",
+            "link_chip_thinning",
+            "rapid_descent_clearance_mm",
+            "ramp_clearance_mm",
+            "region_first",
+        ):
             self.assertNotIn(key, op.to_dict())
         full = replace(op, link_feed_mm_min=3000, link_chip_thinning=True, rapid_descent_clearance_mm=0.25)
         self.assertEqual(
@@ -554,7 +560,12 @@ class FrontStreamTest(unittest.TestCase):
         # material adds a short link at depth.
         quick, _, quick_removed, _ = run(rapid_descent_clearance_mm=0.25, ramp_clearance_mm=0.5)
         lowest = lambda moves: min(m["curve"]["end"][2] for m in moves if m["kind"] == "rapid")  # noqa: E731
-        self.assertGreaterEqual(lowest(plain), 10)
+        # Unset, a rapid comes as near to a floor as the feed height (Z12) is to the stock's top (Z10): over the
+        # first level's floor, Z9, to Z11 (#26). 0: none goes below the feed height.
+        self.assertTrue(9.98 <= lowest(plain) <= 11.02, lowest(plain))
+        fed, _, fed_removed, _ = run(rapid_descent_clearance_mm=0)
+        self.assertEqual(lowest(fed), 12)
+        self.assertEqual(fed_removed, plain_removed)
         # Level 2 completes from its single helical entry (no mid-level retracts), so the lowest
         # rapid stops at floor Z9 + ramp_clearance_mm (0.5) + skin = 9.50001.
         self.assertLess(lowest(quick), 9.6)
@@ -566,7 +577,8 @@ class FrontStreamTest(unittest.TestCase):
         self.assertTrue(all(c in curves(quick, "link") for c in curves(plain, "link")))
         self.assertTrue(all(math.dist(c["start"], c["end"]) <= radius for c in added), added)
         plunged = lambda moves: sum(c["start"][2] - c["end"][2] for c in curves(moves, "plunge"))  # noqa: E731
-        self.assertLess(plunged(quick), plunged(plain) / 2)
+        self.assertLess(plunged(quick), plunged(fed) / 2)
+        self.assertLess(plunged(plain), plunged(fed))
         self.assertEqual(quick_removed, plain_removed)
         # Validation and refusals.
         with self.assertRaisesRegex(Exception, "link_chip_thinning needs link_feed_mm_min"):

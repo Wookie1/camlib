@@ -135,3 +135,18 @@ declared minimum (MSRV 1.88), and installs and tests a Windows wheel; the Python
 extension targets CPython 3.12+ (abi3); lint rules are explicit so tool upgrades
 don't change what is checked. Other platforms (macOS, ARM64) are welcome
 contributions with their own CI.
+
+## 18. Separate areas are finished one at a time
+
+**Why:** cutting every layer before the next sends the cutter back and forth
+between the areas of a part on every one of them, and none of that travel cuts
+(#26). **So:** `Roughing`, `RestRoughing` and `AdaptivePocket` finish an area
+through its layers before the next, by default and for every clearing, because
+it is shown to leave the same stock with the same clearances: two pieces of
+work change places only where neither the cells one changes nor any wider
+section of the tool lets the one see the other (`src/area_order.rs`, with the
+proof). Where that is not shown the layers stay in order and the report says
+why; a job is never refused for its order. `region_first=False` turns it off.
+In the same way a descent through a column the cuts are proven to have emptied
+is rapid by default, as near to the floor as the job's own feed height lets a
+rapid come to the stock.

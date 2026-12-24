@@ -3,6 +3,7 @@
 use crate::{
     Point,
     adaptive::{AdaptivePathStrategy, CuttingSense},
+    area_order::{self, AreaOrderReport},
     motion::{Coolant, Event, Motion, Vec3},
     planar::{
         Boolean, Boundary, Component, ConstructionOptions, FilledHoles, PlanarRegion,
@@ -23,7 +24,7 @@ use std::collections::VecDeque;
 mod engagement_front;
 pub(crate) mod parallel;
 pub use engagement_front::EngagementFrontReport;
-pub(crate) use engagement_front::{EngagementFrontPlan, FrontMotionOptions};
+pub(crate) use engagement_front::{EngagementFrontPlan, FrontMotionOptions, Leave};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ShadowReport {
@@ -997,9 +998,14 @@ pub struct RoughingOperation<G = SurfaceMesh> {
     /// stock and takes no such filter (#609).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omit_empty_cuts: Option<bool>,
-    /// Try clearing each proven independent enclosed pocket through its depths.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub region_first: bool,
+    /// Finish each separate area through its layers before the next, wherever
+    /// that is shown to change nothing but the travel between them
+    /// (`crate::area_order`), and let adaptive step-up layers go on from the
+    /// layer below without a lift. None, the default, and true: yes. False:
+    /// every layer is cut before the next, and each starts from the
+    /// clearance height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_first: Option<bool>,
     #[serde(default, skip_serializing_if = "no_part_depth_check")]
     pub require_part_at_first_depth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1012,9 +1018,10 @@ pub struct RoughingOperation<G = SurfaceMesh> {
     pub contour_tolerance_mm: Option<f64>,
     /// engagement_front only. A descent into a column that the committed
     /// sweeps prove clear for the whole tool assembly is rapid down to this
-    /// far above the proven height, and only the rest is fed; without it
-    /// every entry feeds down from `feed_z_mm` through material already
-    /// cut. None: rapid descent stops at `feed_z_mm`.
+    /// far above the proven height, and only the rest is fed; a descent
+    /// without that proof feeds from `feed_z_mm`. None: as near as
+    /// `feed_z_mm` is to the top of the stock, which is how near the caller
+    /// lets a rapid come to it. 0: every descent feeds from `feed_z_mm`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rapid_descent_clearance_mm: Option<f64>,
     /// engagement_front only. A rapid between passes travels this far above
@@ -1145,9 +1152,14 @@ impl<G> RoughingOperation<G> {
 #[derive(Clone, Serialize)]
 pub struct RoughingLayerReport {
     pub tip_z_mm: f64,
-    /// 0 is the exterior, 1 and 2 are isolated pockets.
+    /// With the areas ordered (`area_order`): the separate area this piece
+    /// belongs to, counted in the order the areas are cut, and which part of
+    /// the layer's region it is. The report then has an entry per piece, in
+    /// the order they are cut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component_index: Option<usize>,
     /// For a step-up layer: the full stepdown layer below it whose band it cuts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_up_of_z_mm: Option<f64>,
@@ -1199,9 +1211,18 @@ pub struct RoughingReport {
     pub max_radial_engagement_mm: Option<f64>,
     pub max_engagement_deg: Option<f64>,
     pub layers: Vec<RoughingLayerReport>,
-    /// True when the requested schedule was proved, false on fallback.
+    /// True when areas are finished one at a time; false when that was
+    /// asked for by name, or refused by name, and is not done.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region_first_applied: Option<bool>,
+    /// How the layers' separate areas were ordered (None: no layer has more
+    /// than one, or `region_first` is off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_order: Option<AreaOrderReport>,
+    /// How near a rapid descent comes to a height the committed cuts prove
+    /// clear (`RoughingOperation::rapid_descent_clearance_mm`, resolved).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rapid_descent_clearance_mm: Option<f64>,
     pub completed_layers: usize,
     pub active_layer: usize,
     pub prepared_guides: usize,
@@ -1212,112 +1233,65 @@ pub struct RoughingReport {
     pub helical_entries: usize,
     pub diagnostics: Vec<String>,
 }
-type XyBox = [Point; 2];
-
-fn linear_bounds(boundary: &Boundary) -> Option<XyBox> {
-    let mut lo = [f64::INFINITY; 2];
-    let mut hi = [f64::NEG_INFINITY; 2];
-    for &[x, y, bulge] in &boundary.vertices {
-        if bulge != 0. {
-            return None;
-        }
-        lo = [lo[0].min(x), lo[1].min(y)];
-        hi = [hi[0].max(x), hi[1].max(y)];
-    }
-    (lo[0] < hi[0] && lo[1] < hi[1]).then_some([lo, hi])
+/// A layer's region, before it is planned.
+struct LayerShape {
+    /// None: the layer has nothing to remove.
+    region: Option<PlanarRegion>,
+    shadow: ShadowReport,
+    /// The stock envelope the layer is planned in: its top is the stock's
+    /// while the flutes span it, and just above the full layer before it
+    /// deeper down.
+    spec: StockSpec,
+    entry_margin_mm: f64,
+    work: usize,
 }
-
-/// Require a rectangular retained perimeter separating the exterior from
-/// exactly two enclosed components, with room for the full assembly between
-/// every component. Refuse uncertain topology before any motion is emitted.
-fn independent_pockets(region: &PlanarRegion, reach: f64) -> Option<([usize; 3], [XyBox; 2])> {
-    if region.components.len() != 3 {
-        return None;
+impl LayerShape {
+    fn simplified(&self) -> bool {
+        self.shadow
+            .simplified
+            .as_ref()
+            .is_some_and(|s| s.reason.is_none())
     }
-    let exterior = region.components.iter().position(|c| c.holes.len() == 1)?;
-    let wall = &region.components[exterior].holes[0];
-    let [lo, hi] = linear_bounds(wall)?;
-    // The Boolean may subdivide a straight side at mesh seams. All
-    // consecutive edges still have to run along the rectangle's boundary.
-    for (a, b) in wall
-        .vertices
-        .iter()
-        .zip(wall.vertices.iter().cycle().skip(1))
-    {
-        if !(0..2).any(|k| a[k] == b[k] && (a[k] == lo[k] || a[k] == hi[k])) {
-            return None;
-        }
-    }
-    let mut pockets = [(0, [[0.; 2]; 2]); 2];
-    for (slot, (id, component)) in pockets.iter_mut().zip(
-        region
-            .components
-            .iter()
-            .enumerate()
-            .filter(|(id, _)| *id != exterior),
-    ) {
-        if !component.holes.is_empty() {
-            return None;
-        }
-        let bounds = linear_bounds(&component.outer)?;
-        *slot = (id, bounds);
-    }
-    let gap = 2. * (reach + region.boundary_error_mm);
-    if pockets
-        .iter()
-        .any(|(_, [a, b])| (0..2).any(|k| a[k] - lo[k] <= gap || hi[k] - b[k] <= gap))
-    {
-        return None;
-    }
-    let [(_, a), (_, b)] = pockets;
-    if !(0..2).any(|k| (b[0][k] - a[1][k]).max(a[0][k] - b[1][k]) > gap) {
-        return None;
-    }
-    pockets.sort_by(|(_, a), (_, b)| {
-        a[0][0]
-            .total_cmp(&b[0][0])
-            .then(a[0][1].total_cmp(&b[0][1]))
-    });
-    Some((
-        [exterior, pockets[0].0, pockets[1].0],
-        [pockets[0].1, pockets[1].1],
-    ))
 }
-
-#[cfg(test)]
-#[test]
-fn region_first_requires_full_assembly_separation() {
-    let rectangle = |lo: Point, hi: Point| Boundary {
-        vertices: vec![
-            [lo[0], lo[1], 0.],
-            [hi[0], lo[1], 0.],
-            [hi[0], hi[1], 0.],
-            [lo[0], hi[1], 0.],
-        ],
-    };
-    let pocket = |x: f64| Component {
-        outer: rectangle([x, -6.], [x + 12., 6.]),
-        holes: vec![],
-    };
-    let mut region = PlanarRegion {
-        version: 1,
-        name: "pockets".into(),
-        units: "mm".into(),
-        boundary_error_mm: 0.,
-        components: vec![
-            pocket(9.),
-            Component {
-                outer: rectangle([-40., -25.], [40., 25.]),
-                holes: vec![rectangle([-30., -15.], [30., 15.])],
-            },
-            pocket(-21.),
-        ],
-        source: serde_json::Value::Null,
-    };
-    assert_eq!(independent_pockets(&region, 3.).unwrap().0, [1, 2, 0]);
-    assert!(independent_pockets(&region, 5.).is_none());
-    region.components.pop();
-    assert!(independent_pockets(&region, 3.).is_none());
+/// A planned layer, or one area of it.
+struct PreparedLayer {
+    plan: LayerPlan,
+    report: RoughingLayerReport,
+    vertices: usize,
+    guides: usize,
+    error: f64,
+}
+/// Where each plan leaves the cutter for the next that cuts. A step-up layer
+/// lies over the layer cut before it, inside what that opened, and goes on
+/// from there without a lift where `beside` says the two lie together
+/// (`EngagementFrontPlan::leave_for_next`). Between areas (`areas`) the
+/// cutter travels at the retract height, as it does between the areas of one
+/// layer; otherwise a layer ends at the clearance height.
+fn leave_for_next(
+    layers: &mut [PreparedLayer],
+    areas: bool,
+    beside: impl Fn(usize, usize) -> bool,
+) {
+    let moves: Vec<bool> = layers.iter().map(|l| l.plan.moves()).collect();
+    let mut from_retract = false;
+    for k in 0..layers.len() {
+        let next = (k + 1..layers.len()).find(|&n| moves[n]);
+        let z = layers[k].report.tip_z_mm;
+        let up = next.is_some_and(|n| layers[n].report.tip_z_mm > z && beside(k, n));
+        match &mut layers[k].plan {
+            LayerPlan::Pocket(p) => {
+                p.join_areas(from_retract, areas && next.is_some());
+                from_retract = areas && next.is_some();
+            }
+            LayerPlan::Engagement(p) => p.leave_for_next(if !moves[k] || up {
+                Leave::Stay
+            } else if areas && next.is_some() {
+                Leave::Retract
+            } else {
+                Leave::Clearance
+            }),
+        }
+    }
 }
 
 enum LayerPlan {
@@ -1338,6 +1312,14 @@ impl LayerPlan {
         match self {
             Self::Pocket(p) => p.construction_error_mm(),
             Self::Engagement(p) => p.construction_error_mm(),
+        }
+    }
+    /// Whether the cutter fits anywhere in the layer's region: without that
+    /// the plan makes no motion.
+    fn moves(&self) -> bool {
+        match self {
+            Self::Pocket(p) => p.report().center_components > 0,
+            Self::Engagement(p) => p.cutter_fits(),
         }
     }
     fn activate(&mut self, p: Vec3, id: u64, spec: &StockSpec) -> Result<(), String> {
@@ -1755,7 +1737,7 @@ impl RoughingPlan {
         } else {
             None
         };
-        let front = FrontMotionOptions {
+        let mut front = FrontMotionOptions {
             rapid_descent_clearance_mm: op.rapid_descent_clearance_mm,
             travel_clearance_mm: op.travel_clearance_mm,
             ramp_clearance_mm: op.ramp_clearance_mm,
@@ -1767,6 +1749,15 @@ impl RoughingPlan {
             "roughing",
             (!matches!(op.clearing, RoughingClearing::Adaptive { .. })).then_some(""),
         )?;
+        if matches!(op.clearing, RoughingClearing::Adaptive { .. }) {
+            front.resolve_descent(
+                op.clearance_z_mm,
+                op.retract_z_mm,
+                op.feed_z_mm,
+                material_spec.max_mm[2],
+                numeric_guard,
+            );
+        }
         match op.clearing {
             RoughingClearing::Offset {
                 coverage_margin_mm, ..
@@ -1820,409 +1811,592 @@ impl RoughingPlan {
         // ordered collection and shared cancellation; use that path for a
         // multi-layer job as well as for expensive individual mesh shadows.
         let workers = if depths.len() >= 4 || target.mesh.triangles.len() >= 4096 {
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(16)
+            parallel::workers()
         } else {
             1
         };
-        let prepare_layers = |region_reach: Option<f64>| {
-            let (mut work, mut vertices, mut guides) = (0usize, 0usize, 0usize);
-            let prepared = parallel::ordered(
-                depths.len(),
-                workers,
-                cancel,
-                |i, signal| {
-                    let cancel = || signal.is_cancelled();
-                    let (z, step_up_of, cleared_above) = depths[i];
-                    // Earlier layers clear the space above this one. Keep the
-                    // original entry plane while the flutes span it; deeper
-                    // layers admit only their actual increment below the last
-                    // full layer above them (a step-up's band cut clears less),
-                    // with a reserve for that sweep's conservative height bound.
-                    let mut layer_spec = material_spec.clone();
-                    if tool.cutter.shape.indexable().is_some()
-                        || material_spec.max_mm[2] - z > tool.cutter.cutting_length_mm
-                    {
-                        layer_spec.max_mm[2] = match cleared_above {
-                            None => material_spec.max_mm[2],
-                            Some(above) => above + 16. * op.tolerance_mm,
-                        };
-                    }
-                    let cut_depth = layer_spec.max_mm[2] - z;
-                    let depth_reserve = 16. * op.tolerance_mm;
-                    // A layer whose tip is the cutting length or more
-                    // below the stock top (within the guard) has its shank
-                    // proven inside what the layers above cut, its bottom at
-                    // or under the stock top (`engagement::cover`, #228): its
-                    // helical entry is fitted 64 tolerances inside their
-                    // outermost pass instead of tangent to it (#562), more
-                    // than the two paths' errors (each at most a tolerance
-                    // and a rounding guard, `verification::path_error`), so
-                    // that proof has a margin to show. The layers above it
-                    // are entered at the same place: then a deep layer's way
-                    // from the helix to its first row is theirs again, which
-                    // a shank as wide as the cutter needs beside a wall
-                    // (#725). A job without such a layer keeps the tangent
-                    // fit.
-                    let deep_entry_margin = if material_spec.max_mm[2] - floor
-                        + 16. * op.tolerance_mm
-                        >= tool.cutter.cutting_length_mm
-                    {
-                        64. * op.tolerance_mm
-                    } else {
-                        0.
-                    };
-                    // The layer's top carries its stock proof's guard
-                    // (16 tolerances above the layer cut before it), and the
-                    // first layer's top is the committed stock's upper bound,
-                    // which a facing pass leaves a tolerance above its floor.
-                    // Neither is depth of cut (#611): a stepdown equal to the
-                    // cutting length, an indexable cutter's published maximum
-                    // depth of cut, is accepted, and one over it refused. The
-                    // guard stays in the stock proof, and every move's real
-                    // engagement is still checked against the stock
-                    // (`stock::indexable`).
-                    if cut_depth - depth_reserve
-                        > tool.cutter.cutting_length_mm
-                            + crate::pocket::reserve_slack(depth_reserve)
-                    {
-                        return Err(crate::reach::ReachRefusal::cutting_length(&op.id, &tool.id, layer_spec.max_mm[2], z, tool.cutter.cutting_length_mm).error(format_args!(
-                        "roughing layer {i} at Z{z}: actual cut depth {cut_depth} mm exceeds cutting length {} mm; use a smaller stepdown or longer flutes",
-                        tool.cutter.cutting_length_mm
-                    )));
-                    }
-                    let mut work = 0;
-                    let shadow = target
+        let depth_reserve = 16. * op.tolerance_mm;
+        // The region of layer `i`. `exact`: why its simplified shadow is not
+        // used (the refusal it led to).
+        let layer_shape = |i: usize,
+                           exact: Option<&str>,
+                           signal: &dyn CancelSignal|
+         -> Result<LayerShape, String> {
+            let cancel = || signal.is_cancelled();
+            let (z, step_up_of, cleared_above) = depths[i];
+            // Earlier layers clear the space above this one. Keep the
+            // original entry plane while the flutes span it; deeper
+            // layers admit only their actual increment below the last
+            // full layer above them (a step-up's band cut clears less),
+            // with a reserve for that sweep's conservative height bound.
+            let mut layer_spec = material_spec.clone();
+            if tool.cutter.shape.indexable().is_some()
+                || material_spec.max_mm[2] - z > tool.cutter.cutting_length_mm
+            {
+                layer_spec.max_mm[2] = match cleared_above {
+                    None => material_spec.max_mm[2],
+                    Some(above) => above + 16. * op.tolerance_mm,
+                };
+            }
+            let cut_depth = layer_spec.max_mm[2] - z;
+            // A layer whose tip is the cutting length or more
+            // below the stock top (within the guard) has its shank
+            // proven inside what the layers above cut, its bottom at
+            // or under the stock top (`engagement::cover`, #228): its
+            // helical entry is fitted 64 tolerances inside their
+            // outermost pass instead of tangent to it (#562), more
+            // than the two paths' errors (each at most a tolerance
+            // and a rounding guard, `verification::path_error`), so
+            // that proof has a margin to show. The layers above it are
+            // entered at the same place: then a deep layer's way from the
+            // helix to its first row is theirs again, which a shank as
+            // wide as the cutter needs beside a wall (#725). A job without
+            // such a layer keeps the tangent fit.
+            let deep_entry_margin = if material_spec.max_mm[2] - floor + 16. * op.tolerance_mm
+                >= tool.cutter.cutting_length_mm
+            {
+                64. * op.tolerance_mm
+            } else {
+                0.
+            };
+            // The layer's top carries its stock proof's guard
+            // (16 tolerances above the layer cut before it), and the
+            // first layer's top is the committed stock's upper bound,
+            // which a facing pass leaves a tolerance above its floor.
+            // Neither is depth of cut (#611): a stepdown equal to the
+            // cutting length, an indexable cutter's published maximum
+            // depth of cut, is accepted, and one over it refused. The
+            // guard stays in the stock proof, and every move's real
+            // engagement is still checked against the stock
+            // (`stock::indexable`).
+            if cut_depth - depth_reserve
+                > tool.cutter.cutting_length_mm + crate::pocket::reserve_slack(depth_reserve)
+            {
+                return Err(crate::reach::ReachRefusal::cutting_length(&op.id, &tool.id, layer_spec.max_mm[2], z, tool.cutter.cutting_length_mm).error(format_args!(
+                "roughing layer {i} at Z{z}: actual cut depth {cut_depth} mm exceeds cutting length {} mm; use a smaller stepdown or longer flutes",
+                tool.cutter.cutting_length_mm
+            )));
+            }
+            let mut work = 0;
+            let mut shadow = target
+                .shadow_simplified(
+                    z,
+                    op.bottom_allowance_mm,
+                    r,
+                    if exact.is_some() { 0. } else { contour },
+                    &mut work,
+                    &cancel,
+                )
+                .map_err(|e| format!("roughing shadow at Z{z}: {e}"))?;
+            if let Some(e) = exact {
+                shadow.report.simplified = Some(SimplifiedShadow {
+                    tolerance_mm: contour,
+                    exact_vertices: shadow.report.output_vertices,
+                    reason: Some(format!(
+                        "kept the exact shadow: the simplified one left a region no entry reaches ({e})"
+                    )),
+                });
+            }
+            let band = match step_up_of {
+                Some(below) => Some(
+                    target
                         .shadow_simplified(
-                            z,
+                            below,
                             op.bottom_allowance_mm,
                             r,
                             contour,
                             &mut work,
                             &cancel,
                         )
-                        .map_err(|e| format!("roughing shadow at Z{z}: {e}"))?;
-                    let band = match step_up_of {
-                        Some(below) => Some(
-                            target
-                                .shadow_simplified(
-                                    below,
-                                    op.bottom_allowance_mm,
-                                    r,
-                                    contour,
-                                    &mut work,
-                                    &cancel,
-                                )
-                                .and_then(|parent| {
-                                    stepup_band(&parent, r + op.radial_allowance_mm, options)
-                                })
-                                .map_err(|e| format!("roughing step-up band at Z{z}: {e}"))?,
-                        ),
-                        None => None,
+                        .and_then(|parent| {
+                            stepup_band(&parent, r + op.radial_allowance_mm, options)
+                        })
+                        .map_err(|e| format!("roughing step-up band at Z{z}: {e}"))?,
+                ),
+                None => None,
+            };
+            let region = (|| -> Result<Option<PlanarRegion>, String> {
+                let protected = shadow.region.prepare(options)?;
+                let mut region = expanded.boolean(&protected, Boolean::Difference)?.region;
+                if !matches!(op.clearing, RoughingClearing::Adaptive { .. }) {
+                    // Keep only the margin around material this layer
+                    // removes. Material thinner than twice `opening`
+                    // lies within the radial allowance of the part (or
+                    // the construction tolerance) and is left anyway.
+                    let opening = (op.radial_allowance_mm / 2.).max(op.tolerance_mm);
+                    let material = stock_outline
+                        .boolean(&protected, Boolean::Difference)?
+                        .region;
+                    let core = if material.components.is_empty() {
+                        material
+                    } else {
+                        material.prepare(options)?.offset(opening)?.region
                     };
-                    let plan_layer = |shadow: RoughingShadow| -> Result<_, String> {
-                        let protected = shadow.region.prepare(options)?;
-                        let mut region = expanded.boolean(&protected, Boolean::Difference)?.region;
-                        if region_reach.is_none()
-                            && !matches!(op.clearing, RoughingClearing::Adaptive { .. })
-                        {
-                            // Keep only the margin around material this layer
-                            // removes. Material thinner than twice `opening`
-                            // lies within the radial allowance of the part (or
-                            // the construction tolerance) and is left anyway.
-                            let opening = (op.radial_allowance_mm / 2.).max(op.tolerance_mm);
-                            let material = stock_outline
-                                .boolean(&protected, Boolean::Difference)?
-                                .region;
-                            let core = if material.components.is_empty() {
-                                material
-                            } else {
-                                material.prepare(options)?.offset(opening)?.region
-                            };
-                            if core.components.is_empty() {
-                                return Ok((vec![], None));
-                            }
-                            let near = stock_bands(
-                                &core,
-                                &stock_outline,
-                                [
-                                    [spec.min_mm[0], spec.min_mm[1]],
-                                    [spec.max_mm[0], spec.max_mm[1]],
-                                ],
-                                margin,
-                                2. * opening,
-                                margin + opening,
-                                options,
-                            )?;
-                            let banded = region
-                                .prepare(options)?
-                                .boolean(&near, Boolean::Intersection)?
-                                .region;
-                            // Material reaching every side keeps the whole
-                            // band: the layer keeps its region as it was.
-                            let (was, is) = (region_area(&region), region_area(&banded));
-                            if was - is > 1e-9 * was.max(1.) {
-                                region = banded;
-                            }
+                    if core.components.is_empty() {
+                        return Ok(None);
+                    }
+                    let near = stock_bands(
+                        &core,
+                        &stock_outline,
+                        [
+                            [spec.min_mm[0], spec.min_mm[1]],
+                            [spec.max_mm[0], spec.max_mm[1]],
+                        ],
+                        margin,
+                        2. * opening,
+                        margin + opening,
+                        options,
+                    )?;
+                    let banded = region
+                        .prepare(options)?
+                        .boolean(&near, Boolean::Intersection)?
+                        .region;
+                    // Material reaching every side keeps the whole
+                    // band: the layer keeps its region as it was.
+                    let (was, is) = (region_area(&region), region_area(&banded));
+                    if was - is > 1e-9 * was.max(1.) {
+                        region = banded;
+                    }
+                }
+                if let Some(band) = &band {
+                    region = region
+                        .prepare(options)?
+                        .boolean(&band.prepare(options)?, Boolean::Intersection)?
+                        .region;
+                }
+                Ok(Some(region))
+            })()?;
+            Ok(LayerShape {
+                region,
+                shadow: shadow.report,
+                spec: layer_spec,
+                entry_margin_mm: deep_entry_margin,
+                work,
+            })
+        };
+        // Plan `region`, the region of layer `i` or a part of it. `at`: the
+        // area it belongs to, and which part it is.
+        let plan_region = |i: usize,
+                           shape: &LayerShape,
+                           region: PlanarRegion,
+                           at: Option<(usize, usize)>,
+                           signal: &dyn CancelSignal|
+         -> Result<PreparedLayer, String> {
+            let cancel = || signal.is_cancelled();
+            let (z, step_up_of, _) = depths[i];
+            let layer_vertices = count_vertices(&region);
+            let step = match op.clearing {
+                RoughingClearing::Raster { stepover_mm, .. }
+                | RoughingClearing::Offset { stepover_mm, .. } => stepover_mm,
+                RoughingClearing::Adaptive { .. } => r,
+            };
+            let pocket = PocketOperation {
+                wall_passes: None,
+                rows_by_area: false,
+                max_stay_down_mm: None,
+                link_feed_mm_min: None,
+                limits: op.limits.clone(),
+                id: op.id.clone(),
+                tool: op.tool.clone(),
+                region,
+                top_z_mm: shape.spec.max_mm[2],
+                floor_z_mm: z,
+                stepdown_mm: shape.spec.max_mm[2] - z,
+                stepover_mm: step,
+                feed_mm_min: op.feed_mm_min,
+                plunge_mm_min: op.plunge_mm_min,
+                clearance_z_mm: op.clearance_z_mm,
+                radial_allowance_mm: op.radial_allowance_mm,
+                bottom_allowance_mm: 0.,
+                tolerance_mm: op.tolerance_mm,
+                spindle_rpm: op.spindle_rpm,
+                work_offset: op.work_offset,
+                tool_number: op.tool_number,
+                length_register: op.length_register,
+                coolant: op.coolant,
+                rest_tolerance_mm: op.rest_tolerance_mm,
+                boundary_clockwise: Some(op.clockwise),
+                entry: Some(op.entry.clone()),
+                retract_z_mm: op.retract_z_mm,
+                feed_z_mm: op.feed_z_mm,
+            };
+            let mut plan = match op.clearing {
+                RoughingClearing::Offset {
+                    coverage_margin_mm, ..
+                } => LayerPlan::Pocket(Box::new(PocketPlan::prepare_layer(
+                    pocket,
+                    tool,
+                    &shape.spec,
+                    initial,
+                    1,
+                    Some(coverage_margin_mm),
+                    shape.entry_margin_mm,
+                    depth_reserve,
+                    &cancel,
+                )?)),
+                RoughingClearing::Raster { routing, .. } => {
+                    let p = PocketPlan::prepare_layer(
+                        pocket,
+                        tool,
+                        &shape.spec,
+                        initial,
+                        1,
+                        None,
+                        shape.entry_margin_mm,
+                        depth_reserve,
+                        &cancel,
+                    )?;
+                    LayerPlan::Pocket(Box::new(if let Some(policy) = routing {
+                        p.with_routing(policy, &cancel)?
+                    } else {
+                        p
+                    }))
+                }
+                RoughingClearing::Adaptive {
+                    max_radial_engagement_mm,
+                    cutting_sense,
+                    ..
+                } => LayerPlan::Engagement(Box::new(
+                    EngagementFrontPlan::prepare(
+                        pocket,
+                        tool,
+                        &shape.spec,
+                        initial,
+                        max_radial_engagement_mm,
+                        cutting_sense.unwrap_or(CuttingSense::Climb) == CuttingSense::Climb,
+                        &cancel,
+                    )?
+                    .with_motion_options(front)
+                    // The walls are left with the allowance asked
+                    // for, not with the cusps between pass ends.
+                    .with_wall_runs(true),
+                )),
+            };
+            if let (Some((feed, radius)), LayerPlan::Pocket(p)) = (exterior_link, &mut plan) {
+                p.enable_exterior_links(feed, radius);
+                p.enable_cleared_links(feed);
+            }
+            if op.omit_empty_cuts.unwrap_or(true) {
+                match &mut plan {
+                    LayerPlan::Pocket(p) => p.enable_empty_cuts(),
+                    LayerPlan::Engagement(_) => (),
+                }
+            }
+            let layer_error = plan.construction_error_mm();
+            if op
+                .clearing_tolerance_mm
+                .is_some_and(|budget| layer_error > budget)
+            {
+                return Err(format!(
+                    "roughing clearing_tolerance_mm cannot enclose layer construction error {layer_error} at Z{z}"
+                ));
+            }
+            let layer_guides = match &plan {
+                LayerPlan::Pocket(p) => p.report().xy_strokes,
+                LayerPlan::Engagement(_) => 0,
+            };
+            let report = RoughingLayerReport {
+                tip_z_mm: z,
+                step_up_of_z_mm: step_up_of,
+                region_index: at.map(|(area, _)| area),
+                component_index: at.map(|(_, component)| component),
+                shadow: shape.shadow.clone(),
+                clearing: plan.report(),
+            };
+            Ok(PreparedLayer {
+                plan,
+                report,
+                vertices: layer_vertices,
+                guides: layer_guides,
+                error: layer_error,
+            })
+        };
+        // A simplified shadow only grows the protected area, so it can narrow
+        // a gap the cutter still fits until no entry reaches it (#123): that
+        // layer keeps the exact shadow.
+        let needs_exact = |shape: &LayerShape, error: &str| {
+            shape.simplified() && error.contains(crate::entry::NO_ENTRY)
+        };
+        let memory = |vertices: usize, guides: usize| {
+            crate::resources::check_memory(
+                (vertices as u128 * 3 + guides as u128 * 8) * 8,
+                "prepared roughing layers",
+            )
+        };
+        // Every layer whole, in the order of the depths.
+        let whole_layers = |known: Option<&[LayerShape]>| -> Result<_, String> {
+            let (mut work, mut vertices, mut guides) = (0usize, 0usize, 0usize);
+            let prepared = parallel::ordered(
+                depths.len(),
+                workers,
+                cancel,
+                |i, signal| {
+                    let own;
+                    let shape = match known {
+                        Some(shapes) => &shapes[i],
+                        None => {
+                            own = layer_shape(i, None, signal)?;
+                            &own
                         }
-                        if let Some(band) = &band {
-                            region = region
-                                .prepare(options)?
-                                .boolean(&band.prepare(options)?, Boolean::Intersection)?
-                                .region;
-                        }
-                        let (parts, bounds) = if let Some(reach) = region_reach {
-                            let (ids, bounds) = independent_pockets(&region, reach + numeric_guard)
-                                .ok_or("roughing layer lacks two independently bounded pockets")?;
-                            let parts = ids
-                                .into_iter()
-                                .map(|id| PlanarRegion {
-                                    components: vec![region.components[id].clone()],
-                                    ..region.clone()
-                                })
-                                .collect();
-                            (parts, Some(bounds))
-                        } else {
-                            (vec![region], None)
-                        };
-                        let mut layer_plans = Vec::with_capacity(parts.len());
-                        for (i, region) in parts.into_iter().enumerate() {
-                            let layer_vertices = count_vertices(&region);
-                            let step = match op.clearing {
-                                RoughingClearing::Raster { stepover_mm, .. }
-                                | RoughingClearing::Offset { stepover_mm, .. } => stepover_mm,
-                                RoughingClearing::Adaptive { .. } => r,
-                            };
-                            let pocket = PocketOperation {
-                                wall_passes: None,
-                                rows_by_area: false,
-                                max_stay_down_mm: None,
-                                link_feed_mm_min: None,
-                                limits: op.limits.clone(),
-                                id: op.id.clone(),
-                                tool: op.tool.clone(),
-                                region,
-                                top_z_mm: layer_spec.max_mm[2],
-                                floor_z_mm: z,
-                                stepdown_mm: layer_spec.max_mm[2] - z,
-                                stepover_mm: step,
-                                feed_mm_min: op.feed_mm_min,
-                                plunge_mm_min: op.plunge_mm_min,
-                                clearance_z_mm: op.clearance_z_mm,
-                                radial_allowance_mm: op.radial_allowance_mm,
-                                bottom_allowance_mm: 0.,
-                                tolerance_mm: op.tolerance_mm,
-                                spindle_rpm: op.spindle_rpm,
-                                work_offset: op.work_offset,
-                                tool_number: op.tool_number,
-                                length_register: op.length_register,
-                                coolant: op.coolant,
-                                rest_tolerance_mm: op.rest_tolerance_mm,
-                                boundary_clockwise: Some(op.clockwise),
-                                entry: Some(op.entry.clone()),
-                                retract_z_mm: op.retract_z_mm,
-                                feed_z_mm: op.feed_z_mm,
-                            };
-                            let mut plan = match op.clearing {
-                                RoughingClearing::Offset {
-                                    coverage_margin_mm, ..
-                                } => LayerPlan::Pocket(Box::new(PocketPlan::prepare_layer(
-                                    pocket,
-                                    tool,
-                                    &layer_spec,
-                                    initial,
-                                    1,
-                                    Some(coverage_margin_mm),
-                                    deep_entry_margin,
-                                    depth_reserve,
-                                    &cancel,
-                                )?)),
-                                RoughingClearing::Raster { routing, .. } => {
-                                    let p = PocketPlan::prepare_layer(
-                                        pocket,
-                                        tool,
-                                        &layer_spec,
-                                        initial,
-                                        1,
-                                        None,
-                                        deep_entry_margin,
-                                        depth_reserve,
-                                        &cancel,
-                                    )?;
-                                    LayerPlan::Pocket(Box::new(if let Some(policy) = routing {
-                                        p.with_routing(policy, &cancel)?
-                                    } else {
-                                        p
-                                    }))
-                                }
-                                RoughingClearing::Adaptive {
-                                    max_radial_engagement_mm,
-                                    cutting_sense,
-                                    ..
-                                } => LayerPlan::Engagement(Box::new(
-                                    EngagementFrontPlan::prepare(
-                                        pocket,
-                                        tool,
-                                        &layer_spec,
-                                        initial,
-                                        max_radial_engagement_mm,
-                                        cutting_sense.unwrap_or(CuttingSense::Climb)
-                                            == CuttingSense::Climb,
-                                        &cancel,
-                                    )?
-                                    .with_motion_options(front)
-                                    // The walls are left with the allowance asked
-                                    // for, not with the cusps between pass ends.
-                                    .with_wall_runs(true),
-                                )),
-                            };
-                            if let (Some((feed, radius)), LayerPlan::Pocket(p)) =
-                                (exterior_link, &mut plan)
-                            {
-                                p.enable_exterior_links(feed, radius);
-                                p.enable_cleared_links(feed);
-                            }
-                            if op.omit_empty_cuts.unwrap_or(true) {
-                                match &mut plan {
-                                    LayerPlan::Pocket(p) => p.enable_empty_cuts(),
-                                    LayerPlan::Engagement(_) => (),
-                                }
-                            }
-                            let layer_error = plan.construction_error_mm();
-                            if op
-                                .clearing_tolerance_mm
-                                .is_some_and(|budget| layer_error > budget)
-                            {
-                                return Err(format!(
-                                    "roughing clearing_tolerance_mm cannot enclose layer construction error {layer_error} at Z{z}"
-                                ));
-                            }
-                            let layer_guides = match &plan {
-                                LayerPlan::Pocket(p) => p.report().xy_strokes,
-                                LayerPlan::Engagement(_) => 0,
-                            };
-                            let report = RoughingLayerReport {
-                                tip_z_mm: z,
-                                step_up_of_z_mm: step_up_of,
-                                region_index: bounds.map(|_| i),
-                                shadow: shadow.report.clone(),
-                                clearing: plan.report(),
-                            };
-                            layer_plans.push((
-                                plan,
-                                report,
-                                layer_vertices,
-                                layer_guides,
-                                layer_error,
-                            ));
-                        }
-                        Ok((layer_plans, bounds))
                     };
-                    // The simplified shadow only grows the protected area, so it
-                    // can narrow a gap the cutter still fits until no entry
-                    // reaches it (#123): that layer keeps the exact shadow.
-                    let simplified = shadow
-                        .report
-                        .simplified
-                        .as_ref()
-                        .is_some_and(|s| s.reason.is_none());
-                    let (plans, bounds) = match plan_layer(shadow) {
-                        Err(e) if simplified && e.contains(crate::entry::NO_ENTRY) => {
-                            let exact = target
-                                .shadow_simplified(
-                                    z,
-                                    op.bottom_allowance_mm,
-                                    r,
-                                    0.,
-                                    &mut work,
-                                    &cancel,
-                                )
-                                .map_err(|e| format!("roughing shadow at Z{z}: {e}"))?;
-                            let exact_vertices = exact.report.output_vertices;
-                            let (mut plans, bounds) = plan_layer(exact)?;
-                            for (_, report, _, _, _) in &mut plans {
-                                report.shadow.simplified = Some(SimplifiedShadow {
-                                    tolerance_mm: contour,
-                                    exact_vertices,
-                                    reason: Some(format!(
-                                        "kept the exact shadow: the simplified one left a region no entry reaches ({e})"
-                                    )),
-                                });
-                            }
-                            (plans, bounds)
-                        }
-                        result => result?,
+                    let Some(region) = shape.region.clone() else {
+                        return Ok((None, shape.work));
                     };
-                    Ok((plans, bounds, work))
+                    match plan_region(i, shape, region, None, signal) {
+                        Err(e) if needs_exact(shape, &e) => {
+                            let exact = layer_shape(i, Some(&e), signal)?;
+                            let layer = exact
+                                .region
+                                .clone()
+                                .map(|region| plan_region(i, &exact, region, None, signal))
+                                .transpose()?;
+                            Ok((layer, shape.work + exact.work))
+                        }
+                        layer => Ok((Some(layer?), shape.work)),
+                    }
                 },
-                |(plans, _, layer_work)| {
-                    for (_, _, layer_vertices, layer_guides, _) in plans {
-                        vertices += layer_vertices;
-                        guides += layer_guides;
+                |(layer, layer_work)| {
+                    if let Some(layer) = layer {
+                        vertices += layer.vertices;
+                        guides += layer.guides;
                     }
                     work += layer_work;
-                    crate::resources::check_memory(
-                        (vertices as u128 * 3 + guides as u128 * 8) * 8,
-                        "prepared roughing layers",
-                    )
+                    memory(vertices, guides)
                 },
             )?;
-            if let Some((_, Some(first), _)) = prepared.first()
-                && prepared.iter().any(|(_, bounds, _)| {
-                    bounds.as_ref().is_none_or(|b| {
-                        first
-                            .iter()
-                            .flatten()
-                            .flatten()
-                            .zip(b.iter().flatten().flatten())
-                            .any(|(a, b)| (a - b).abs() > numeric_guard)
-                    })
-                })
-            {
-                return Err("roughing pocket bounds change between depths".into());
-            }
-            let mut ordered: Vec<_> = prepared
+            let layers: Vec<PreparedLayer> = prepared
                 .into_iter()
-                .flat_map(|(plans, _, _)| plans)
+                .filter_map(|(layer, _)| layer)
                 .collect();
-            if region_reach.is_some() {
-                ordered.sort_by_key(|(_, report, _, _, _)| report.region_index);
-            }
-            Ok::<_, String>((ordered, work, vertices, guides))
+            Ok((layers, work, vertices, guides))
         };
-        let eligible = op.region_first
-            && depths.len() > 1
-            && op.stepup_mm.is_none()
-            && op.limits.is_none()
-            && op.rest_tolerance_mm.is_none()
-            && !matches!(op.clearing, RoughingClearing::Adaptive { .. })
-            && material_spec.max_mm[2] - floor <= tool.cutter.cutting_length_mm;
-        let mut applied = false;
-        let mut fallback = None;
-        let (prepared, work, vertices, guides) = if eligible {
-            let reach = crate::verification::parts(&prepared_tool)?
-                .iter()
-                .map(|p| p.radius.max_over(p.min, p.max))
-                .fold(r, f64::max);
-            match prepare_layers(Some(reach)) {
-                Ok(plans) => {
-                    applied = true;
-                    plans
+        // Every separate area of the layers a plan of its own, in the order
+        // `area_order` finds; or why the layers stay whole (None: none has
+        // more than one area).
+        type ByArea = Result<(Vec<PreparedLayer>, AreaOrderReport), Option<AreaOrderReport>>;
+        let by_area = |shapes: &mut [LayerShape]| -> Result<ByArea, String> {
+            // The stock less a hair along its sides: what a part holds of that
+            // lies along its own boundary, nearer than a cutter centre comes.
+            let hair = 32. * op.tolerance_mm;
+            let inner_stock = rect_region(
+                stock_outline.definition(),
+                [spec.min_mm[0] + hair, spec.min_mm[1] + hair],
+                [spec.max_mm[0] - hair, spec.max_mm[1] - hair],
+            )
+            .prepare(options)?;
+            let rule = area_order::Rule::new(
+                &prepared_tool,
+                spec,
+                material_spec.max_mm[2],
+                op.tolerance_mm,
+            )?;
+            loop {
+                let splits = parallel::ordered(
+                    shapes.len(),
+                    workers,
+                    cancel,
+                    |i, _| {
+                        let Some(region) = &shapes[i].region else {
+                            return Ok(Ok(None));
+                        };
+                        let reach = r + op.radial_allowance_mm;
+                        let split = area_order::split(region, reach, options, |part| {
+                            // Outside the stock there is nothing to
+                            // follow; whole raster and offset layers run
+                            // over all of their region.
+                            if matches!(op.clearing, RoughingClearing::Adaptive { .. })
+                                && inner_stock
+                                    .boolean(part, Boolean::Intersection)
+                                    .is_ok_and(|both| both.region.components.is_empty())
+                            {
+                                return Ok(true);
+                            }
+                            Ok(op.limits.as_ref().is_some_and(|limits| {
+                                limits
+                                    .restrict_region(
+                                        part.definition(),
+                                        depths[i].0,
+                                        op.tolerance_mm,
+                                    )
+                                    .is_err_and(|e| e.contains("leave nothing"))
+                            }))
+                        });
+                        Ok(split.map(Some))
+                    },
+                    |_: &Result<_, String>| Ok(()),
+                )?;
+                // (Of several refusals the first layer's, on any number of
+                // cores: the report repeats it.)
+                let splits = splits.into_iter().collect::<Result<Vec<_>, _>>()?;
+                if splits.iter().flatten().all(|parts| parts.len() < 2) {
+                    return Ok(Err(None));
                 }
+                let (mut areas, mut pieces, mut parts) = (vec![], vec![], vec![]);
+                // Layers nothing is cut in: planned whole for their report.
+                let mut idle = vec![];
+                for (layer, split) in splits.into_iter().enumerate() {
+                    let Some(split) = split else { continue };
+                    if split.is_empty() {
+                        idle.push(layer);
+                    }
+                    for part in split {
+                        pieces.push(area_order::Piece {
+                            area: areas.len(),
+                            layer,
+                            floor_mm: depths[layer].0,
+                        });
+                        areas.push(part.area);
+                        parts.push((part.component, part.region));
+                    }
+                }
+                let order =
+                    area_order::order(&areas, &pieces, &rule, [initial[0], initial[1]], cancel)?;
+                if !order.changes(&pieces) {
+                    return Ok(Err(Some(order.report(false))));
+                }
+                let (mut vertices, mut guides) = (0usize, 0usize);
+                let prepared = parallel::ordered(
+                    pieces.len() + idle.len(),
+                    workers,
+                    cancel,
+                    |k, signal| {
+                        let (layer, region, at) = match order.sequence.get(k) {
+                            Some(&piece) => {
+                                let (component, region) = &parts[piece];
+                                let at = Some((order.group[piece], *component));
+                                (pieces[piece].layer, region.clone(), at)
+                            }
+                            None => {
+                                let layer = idle[k - pieces.len()];
+                                let region = shapes[layer].region.clone();
+                                (layer, region.ok_or("an idle layer has no region")?, None)
+                            }
+                        };
+                        let planned = plan_region(layer, &shapes[layer], region, at, signal);
+                        Ok(planned.map_err(|e| (layer, e)))
+                    },
+                    |planned: &Result<PreparedLayer, (usize, String)>| {
+                        if let Ok(layer) = planned {
+                            vertices += layer.vertices;
+                            guides += layer.guides;
+                        }
+                        memory(vertices, guides)
+                    },
+                )?;
+                let mut layers = Vec::with_capacity(prepared.len());
+                let mut exact = vec![];
+                for planned in prepared {
+                    match planned {
+                        Ok(layer) => layers.push(layer),
+                        Err((layer, _)) if exact.contains(&layer) => (),
+                        // Its areas are others then, and are ordered again.
+                        Err((layer, e)) if needs_exact(&shapes[layer], &e) => {
+                            let work = shapes[layer].work;
+                            shapes[layer] = layer_shape(layer, Some(&e), cancel)?;
+                            shapes[layer].work += work;
+                            exact.push(layer);
+                        }
+                        Err((_, e)) => return Err(e),
+                    }
+                }
+                if !exact.is_empty() {
+                    continue;
+                }
+                // One steering grid for every area, so that each hands on
+                // what it knows of the stock.
+                let bounds = layers
+                    .iter()
+                    .filter_map(|l| match &l.plan {
+                        LayerPlan::Engagement(p) => p.region_bounds(),
+                        LayerPlan::Pocket(_) => None,
+                    })
+                    .reduce(|a, b| {
+                        [
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[2].max(b[2]),
+                            a[3].max(b[3]),
+                        ]
+                    });
+                for layer in &mut layers {
+                    if let LayerPlan::Engagement(p) = &mut layer.plan {
+                        p.steer_within(bounds);
+                    }
+                }
+                leave_for_next(&mut layers, true, |a, b| {
+                    match (order.sequence.get(a), order.sequence.get(b)) {
+                        (Some(&a), Some(&b)) => order.beside(a, b),
+                        _ => false,
+                    }
+                });
+                return Ok(Ok((layers, order.report(true))));
+            }
+        };
+        let region_first = op.region_first != Some(false) && depths.len() > 1;
+        let mut area_order = None;
+        let mut applied = false;
+        let (prepared, work, vertices, guides) = if region_first {
+            let mut vertices = 0usize;
+            let mut shapes = parallel::ordered(
+                depths.len(),
+                workers,
+                cancel,
+                |i, signal| layer_shape(i, None, signal),
+                |shape| {
+                    vertices += shape.region.as_ref().map_or(0, count_vertices);
+                    memory(vertices, 0)
+                },
+            )?;
+            let ordered = by_area(&mut shapes);
+            check(cancel)?;
+            let kept = match ordered {
+                Ok(Ok((layers, report))) => {
+                    applied = true;
+                    let work = shapes.iter().map(|s| s.work).sum();
+                    let vertices = layers.iter().map(|l| l.vertices).sum();
+                    let guides = layers.iter().map(|l| l.guides).sum();
+                    area_order = Some(report);
+                    Some((layers, work, vertices, guides))
+                }
+                Ok(Err(report)) => {
+                    area_order = report;
+                    None
+                }
+                // No job is refused for the order of its areas: what stops
+                // it by area either stops the whole layers too, below, or is
+                // no reason to refuse them.
                 Err(reason) => {
-                    check(cancel)?;
-                    fallback = Some(reason);
-                    prepare_layers(None)?
+                    area_order = Some(AreaOrderReport {
+                        applied: false,
+                        areas: 0,
+                        pieces: 0,
+                        held_pairs: 0,
+                        reason: Some(reason.chars().take(240).collect()),
+                    });
+                    None
+                }
+            };
+            match kept {
+                Some(layers) => layers,
+                None => {
+                    let mut layers = whole_layers(Some(&shapes))?;
+                    leave_for_next(&mut layers.0, false, |_, _| true);
+                    layers
                 }
             }
         } else {
-            prepare_layers(None)?
+            whole_layers(None)?
         };
         // One clearance scene for all layers: each layer extends it with the
         // sweeps committed since, instead of rebuilding from the whole job.
         let entry_scene = crate::pocket::EntrySceneCache::default();
-        for (mut plan, report, _, _, error) in prepared {
+        for PreparedLayer {
+            mut plan,
+            report,
+            error,
+            ..
+        } in prepared
+        {
             maximum_error = maximum_error.max(error);
             if let LayerPlan::Pocket(p) = &mut plan {
                 p.share_entry_scene(&entry_scene);
@@ -2253,18 +2427,23 @@ impl RoughingPlan {
         let mut report=RoughingReport{rest_tolerance_mm:op.rest_tolerance_mm,no_op,maximum_construction_error_mm:op.clearing_tolerance_mm.map(|_|maximum_error),height_schedule,strategy:"roughing",geometric_residual_status:ResidualStatus::Pending,clearing,source_error_mm:target.mesh.surface_error_mm,
             requested_floor_z_mm:op.floor_z_mm,target_z_mm:floor,floor_geometry_guard_mm:guard,
             radial_allowance_mm:op.radial_allowance_mm,bottom_allowance_mm:op.bottom_allowance_mm,
-            max_radial_engagement_mm:width,max_engagement_deg:engagement,layers:reports,region_first_applied:op.region_first.then_some(applied),completed_layers:0,active_layer:0,
+            max_radial_engagement_mm:width,max_engagement_deg:engagement,layers:reports,region_first_applied:op.region_first.map(|_|applied).or(applied.then_some(true)),area_order,
+            rapid_descent_clearance_mm:front.rapid_descent_clearance_mm.filter(|d|*d>0.),completed_layers:0,active_layer:0,
             prepared_guides:guides,prepared_region_vertices:vertices,clipping_work:work,motions:0,stock_edge_entries:0,helical_entries:0,
             diagnostics:vec!["Flat-cutter column shadows protect the downward closure of all original facets above each tip; source/Boolean engineering errors included".into(),
                 "Per-layer nominal residual areas are estimates; actual remaining stock and independent part/assembly/fixture checks are separate".into()]};
-        if op.region_first && !applied {
-            let reason = fallback
-                .as_deref()
-                .unwrap_or("operation is outside the supported schedule");
-            report.diagnostics.push(format!(
-                "kept depth-by-depth roughing: {}",
-                reason.chars().take(240).collect::<String>()
-            ));
+        if let Some(order) = &report.area_order {
+            report.diagnostics.push(match &order.reason {
+                None => format!(
+                    "{} separate areas, each finished through its layers before the next",
+                    order.areas
+                ),
+                Some(reason) => format!("kept depth-by-depth roughing: {reason}"),
+            });
+        } else if op.region_first == Some(true) {
+            report.diagnostics.push(
+                "kept depth-by-depth roughing: no layer has more than one area to cut".into(),
+            );
         }
         check(cancel)?;
         Ok(Self {
@@ -2351,7 +2530,11 @@ impl RoughingPlan {
                 .report
                 .layers
                 .iter()
-                .find(|l| l.tip_z_mm + self.height_guard_mm < top)
+                // The highest full layer below the stock's top, in whatever
+                // order the areas are cut.
+                .filter(|l| l.step_up_of_z_mm.is_none())
+                .filter(|l| l.tip_z_mm + self.height_guard_mm < top)
+                .max_by(|a, b| a.tip_z_mm.total_cmp(&b.tip_z_mm))
                 && self
                     .part_depth_limit
                     .is_some_and(|limit| first.tip_z_mm > limit)
@@ -2810,5 +2993,67 @@ mod shadow_cache_tests {
                 .shadow_for_cutter(f64::NAN, 0., 5., &mut 0, &cancel)
                 .err()
         );
+    }
+}
+
+#[cfg(test)]
+mod area_tests {
+    use super::*;
+    use crate::stock::NEVER;
+
+    /// Layers and their areas are planned on all cores; the plan does not
+    /// depend on how many there are.
+    #[test]
+    fn the_plan_is_the_same_on_one_core_and_on_several() {
+        for adaptive in [false, true] {
+            let text = if adaptive {
+                include_str!("../fixtures/operations/roughing-adaptive.json")
+            } else {
+                include_str!("../fixtures/operations/roughing.json")
+            };
+            let m: crate::stream::StreamManifest = serde_json::from_str(text).unwrap();
+            let crate::pocket::Operation::Roughing(op) = m.operations[0].clone() else {
+                panic!("a roughing fixture")
+            };
+            let tool = m.tools[0].prepare().unwrap();
+            let run = |workers: usize| {
+                parallel::WORKERS.with(|w| w.set(Some(workers)));
+                let mut stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+                let mut plan = RoughingPlan::prepare_with_stock(
+                    op.clone(),
+                    &m.tools[0],
+                    &stock,
+                    m.initial_position_mm,
+                    1,
+                    &NEVER,
+                )
+                .unwrap();
+                parallel::WORKERS.with(|w| w.set(None));
+                let mut curves = vec![];
+                // (The first areas of an adaptive run say enough.)
+                while curves.len() < 1500
+                    && let Some(motion) = plan.next_motion_with_stock(&stock, &NEVER).unwrap()
+                {
+                    let delta = stock
+                        .preview_sweep(&tool, &motion, 1., m.sweep, &NEVER)
+                        .unwrap();
+                    stock.apply_delta(&delta).unwrap();
+                    curves.push((motion.kind, motion.curve));
+                }
+                let layers = &plan.report().layers;
+                let order: Vec<_> = layers
+                    .iter()
+                    .map(|l| (l.region_index, l.component_index, l.tip_z_mm.to_bits()))
+                    .collect();
+                (curves, order)
+            };
+            let (curves, order) = run(1);
+            assert_eq!(order.len(), 8, "round the frustum and in its opening");
+            for workers in [2, 7] {
+                let (again, same) = run(workers);
+                assert_eq!(same, order, "{workers} workers");
+                assert!(again == curves, "{workers} workers plan other moves");
+            }
+        }
     }
 }

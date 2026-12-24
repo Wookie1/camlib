@@ -516,7 +516,15 @@ fn adaptive_pocket_completes_disconnected_components_at_two_depths() {
         report
     );
     assert_eq!(report["geometric_residual_status"], "estimated");
-    assert_eq!(report["completed_layers"], 2);
+    // Two pockets of two levels, the one finished before the other (#26).
+    assert_eq!(report["completed_layers"], 4);
+    let order: Vec<_> = report["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["region_index"].as_u64().unwrap(), l["tip_z_mm"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(order, [(0, 9.), (0, 8.), (1, 9.), (1, 8.)]);
     assert_eq!(floors, std::collections::BTreeSet::from([8, 9]));
     assert!(stock.volume().removed_lower_mm3 > 300.);
     // Analytic reachable C for each 10mm square is its radius3 inset.
