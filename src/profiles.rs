@@ -109,6 +109,13 @@ pub(crate) struct ProfileMotion {
     /// reversal, and the tool never comes straight down into material.
     pub entry_ramp: Option<crate::entry::RampEntry>,
     pub ramp_feed: f64,
+    /// The depths at which the ramp entry's descent is cut flat round the
+    /// loop, the last one its final depth; empty: that one alone. A descent
+    /// deeper than the flutes needs them (#727): the laps leave a slope, and
+    /// what is over the flutes may come down only where it was cut flat. At
+    /// each but the last the tool also goes out over the lead-out and back,
+    /// which clears the way for the lead-out below it.
+    pub ramp_levels: Vec<f64>,
     /// Per loop, an XY point the tool plunges at instead of the tangent
     /// lead point (None for a loop: the tangent lead). Set by an operation
     /// that has proven the horizontal lead from it to the loop start clear.
@@ -730,6 +737,37 @@ pub(crate) fn lead_curves(
     }
     moves
 }
+/// A lead's move the other way: a line or an XY arc.
+fn reversed(curve: &crate::motion::Curve) -> crate::motion::Curve {
+    use crate::motion::Curve;
+    match *curve {
+        Curve::Line { start, end } => Curve::Line {
+            start: end,
+            end: start,
+        },
+        Curve::Arc {
+            start,
+            end,
+            center,
+            plane,
+            sweep_rad,
+        } => Curve::Arc {
+            start: end,
+            end: start,
+            center,
+            plane,
+            sweep_rad: -sweep_rad,
+        },
+        Curve::Helix { .. } => unreachable!("a lead is flat"),
+    }
+}
+/// The depths of `passes` levels a `step` apart from `top` down to `target`,
+/// as `ProfileDepths::Linear` cuts them.
+pub(crate) fn levels(top: f64, target: f64, step: f64, passes: usize) -> Vec<f64> {
+    (0..passes)
+        .map(|pass| (top - (pass + 1) as f64 * step).max(target))
+        .collect()
+}
 impl ProfileMotion {
     pub fn new(
         settings: ProfileSettings,
@@ -766,6 +804,7 @@ impl ProfileMotion {
             ramp_from: None,
             entry_ramp: None,
             ramp_feed: 0.,
+            ramp_levels: vec![],
             entry_points: vec![],
             lift_split: None,
             arc_leads: [None, None],
@@ -1134,30 +1173,56 @@ impl ProfileMotion {
                             }
                             let ring = &self.loops[self.ring];
                             let length: f64 = ring.iter().map(stroke_length).sum();
-                            let depth = entry_z - z;
                             let mut moves = vec![];
-                            if depth > 0. {
-                                let laps = ramp.laps(length, depth, ramp_step).map_err(|e| {
-                                    format!(
-                                        "operation {}, loop {}, level Z{z}: {e}",
-                                        s.id, self.ring
-                                    )
-                                })?;
-                                for lap in 0..laps {
-                                    let from = entry_z - depth * lap as f64 / laps as f64;
-                                    let to = if lap + 1 == laps {
-                                        z
-                                    } else {
-                                        entry_z - depth * (lap + 1) as f64 / laps as f64
-                                    };
-                                    moves.extend(
-                                        tabbed_loop(ring, to, from, None, &[])?
-                                            .into_iter()
-                                            .map(|(curve, _)| (curve, MoveKind::Plunge)),
-                                    );
+                            let mut above = entry_z;
+                            let levels = if self.ramp_levels.is_empty() {
+                                std::slice::from_ref(&z)
+                            } else {
+                                &self.ramp_levels[..]
+                            };
+                            for (level, &z) in levels.iter().enumerate() {
+                                let depth = above - z;
+                                if depth > 0. {
+                                    let laps =
+                                        ramp.laps(length, depth, ramp_step).map_err(|e| {
+                                            format!(
+                                                "operation {}, loop {}, level Z{z}: {e}",
+                                                s.id, self.ring
+                                            )
+                                        })?;
+                                    for lap in 0..laps {
+                                        let from = above - depth * lap as f64 / laps as f64;
+                                        let to = if lap + 1 == laps {
+                                            z
+                                        } else {
+                                            above - depth * (lap + 1) as f64 / laps as f64
+                                        };
+                                        moves.extend(
+                                            tabbed_loop(ring, to, from, None, &[])?
+                                                .into_iter()
+                                                .map(|(curve, _)| (curve, MoveKind::Plunge)),
+                                        );
+                                    }
+                                }
+                                moves.extend(tabbed_loop(ring, z, z, None, &[])?);
+                                above = z;
+                                if level + 1 < levels.len() {
+                                    let out = self.lead_moves(z, true);
+                                    for curve in &out {
+                                        if let Some(limits) = &self.limits
+                                            && !limits.allows_curve(curve, true)?
+                                        {
+                                            return Err(format!(
+                                                "operation {}: the lead-out of loop {} enters an avoid area or leaves the containment: change the leads or limits",
+                                                s.id, self.ring
+                                            ));
+                                        }
+                                    }
+                                    let back: Vec<_> = out.iter().rev().map(reversed).collect();
+                                    moves.extend(out.into_iter().map(|c| (c, MoveKind::Lead)));
+                                    moves.extend(back.into_iter().map(|c| (c, MoveKind::Link)));
                                 }
                             }
-                            moves.extend(tabbed_loop(ring, z, z, None, &[])?);
                             moves
                         } else {
                             tabbed_loop(&self.loops[self.ring], z, entry_z, tabs, &lifts)?

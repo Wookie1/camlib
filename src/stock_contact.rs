@@ -748,13 +748,25 @@ impl<C: CancelSignal> Search<'_, C> {
                 let radius = part.radius.at(part.min).max(part.radius.at(part.max));
                 let mut work = self.options.max_nodes.saturating_sub(self.stats.nodes);
                 let before = work;
-                let clear = self.stock.history_clearance(
-                    self.motion,
-                    radius,
-                    part.min,
-                    &mut work,
-                    self.cancel,
-                )?;
+                let cutter = &self.tool.definition().cutter;
+                let clear =
+                    if part.min == cutter.cutting_length_mm && radius <= cutter.diameter_mm / 2. {
+                        self.stock.flutes_end_clearance(
+                            self.motion,
+                            radius,
+                            part.min,
+                            &mut work,
+                            self.cancel,
+                        )?
+                    } else {
+                        self.stock.history_clearance(
+                            self.motion,
+                            radius,
+                            part.min,
+                            &mut work,
+                            self.cancel,
+                        )?
+                    };
                 self.stats.nodes += before - work;
                 if clear {
                     self.stats.removal_certificates += 1;

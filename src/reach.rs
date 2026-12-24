@@ -64,6 +64,23 @@ impl ReachRefusal {
             z_mm,
         }
     }
+    /// The error text of a `stepdown` that is refused, saying `message`: of
+    /// levels deeper than the `flutes`, where the depth is too, it is a
+    /// refusal of the tool's reach (`depths`: the top and the target).
+    pub(crate) fn of_stepdown(
+        operation: &str,
+        tool: &str,
+        [top, target]: [f64; 2],
+        stepdown: f64,
+        flutes: f64,
+        message: impl std::fmt::Display,
+    ) -> String {
+        if stepdown > flutes && top - target > flutes {
+            Self::cutting_length(operation, tool, top, target, flutes).error(message)
+        } else {
+            message.to_string()
+        }
+    }
     /// The error text: `message`, then the marker line with this refusal.
     /// A refusal that cannot be encoded (a non-finite value) keeps the
     /// message alone rather than inventing values.
@@ -150,7 +167,8 @@ pub(crate) fn segment_rectangle_distance(
     .fold(f64::INFINITY, f64::min)
 }
 
-/// A tool part above the flutes (neck, shank or a holder section).
+/// A tool part above the flutes (neck, shank or a holder section), or the
+/// flutes' own end (`MoveDepth::for_levels`).
 #[derive(Clone, Copy)]
 struct Section {
     limit: ReachLimit,
@@ -171,10 +189,14 @@ impl Section {
     fn name(&self) -> String {
         match self.holder {
             Some(h) => format!("holder section {h}"),
+            None if self.limit == ReachLimit::CuttingLength => "flutes".into(),
             None => format!("{:?}", self.limit).to_lowercase(),
         }
     }
 }
+
+/// How an operation deeper than the flutes is admitted (a plan's report).
+pub(crate) const REACH_PROOF: &str = "every feed move cuts within the flutes, with the neck, shank and holder above the committed stock under them, at the move's lowest tip";
 
 /// The depth a feed move actually cuts (issue #161, as #88 for parallel
 /// finishing): where the remaining stock stands higher above an operation's
@@ -190,14 +212,52 @@ impl Section {
 /// from the cell centre to the path, exact for lines and XY arcs and helices,
 /// less the cell's half diagonal). The flutes' own reach stays with the stock
 /// sweep, which refuses stock above the cutting length within the cutter.
+///
+/// An operation that cuts its own way down in levels (`for_levels`, #727:
+/// `Pocket`, `Contour`, `TrochoidalSlot`, `Bore`, `Facing`, `Trace`, `Flat`)
+/// asks it of the flutes too, before the move is handed out. Under a slimmer
+/// neck or shank the flutes could pass below standing material without
+/// anything over them touching it, and would leave it hanging there: such an
+/// operation is asked to cut it.
+#[derive(Clone)]
 pub(crate) struct MoveDepth {
     operation: String,
     tool: String,
     cutting_length: f64,
+    cutter_radius: f64,
     sections: Vec<Section>,
     tolerance: f64,
+    /// Whether the operation cuts down in levels of its own (`for_levels`).
+    levels: bool,
 }
 impl MoveDepth {
+    /// The check of an operation that cuts down in levels: every part over
+    /// the flutes, and the flutes' own end as wide as the cutter where no
+    /// part as wide starts there.
+    pub(crate) fn for_levels(
+        operation: &str,
+        tool: &crate::tool::ToolAssembly,
+        tolerance: f64,
+    ) -> Result<Self, String> {
+        let mut depth = Self::new(operation, tool, tolerance)?;
+        let radius = tool.cutter.diameter_mm / 2.;
+        let end = depth.cutting_length;
+        if !depth
+            .sections
+            .iter()
+            .any(|s| s.bottom <= end && s.radius.at(s.bottom) >= radius)
+        {
+            depth.sections.push(Section {
+                limit: ReachLimit::CuttingLength,
+                holder: None,
+                bottom: end,
+                top: end,
+                radius: crate::verification::Radius::Constant(radius),
+            });
+        }
+        depth.levels = true;
+        Ok(depth)
+    }
     pub(crate) fn new(
         operation: &str,
         tool: &crate::tool::ToolAssembly,
@@ -227,8 +287,10 @@ impl MoveDepth {
             operation: operation.into(),
             tool: tool.id.clone(),
             cutting_length: tool.cutter.cutting_length_mm,
+            cutter_radius: tool.cutter.diameter_mm / 2.,
             sections,
             tolerance,
+            levels: false,
         })
     }
     /// Refuse `motion` if a section above the flutes would meet the stock
@@ -361,16 +423,16 @@ impl MoveDepth {
         };
         let mut work = u64::MAX;
         for (s, b) in self.sections.iter().zip(blocked.iter_mut()) {
-            if b.is_some()
-                && provable
-                && stock.history_clearance(
-                    motion,
-                    s.radius.at(s.bottom).max(s.radius.at(s.top)),
-                    s.bottom,
-                    &mut work,
-                    cancel,
-                )?
-            {
+            if b.is_none() || !provable {
+                continue;
+            }
+            let radius = s.radius.at(s.bottom).max(s.radius.at(s.top));
+            let clear = if s.bottom == self.cutting_length && radius <= self.cutter_radius {
+                stock.flutes_end_clearance(motion, radius, s.bottom, &mut work, cancel)?
+            } else {
+                stock.history_clearance(motion, radius, s.bottom, &mut work, cancel)?
+            };
+            if clear {
                 *b = None;
             }
         }
@@ -395,8 +457,28 @@ impl MoveDepth {
         let (from, to) = (motion.curve.start(), motion.curve.end());
         let cell = |i: usize, k: usize, w: f64| spec.min_mm[k] + i as f64 * w;
         let part = s.name();
+        let meets = if s.limit == ReachLimit::CuttingLength {
+            "would pass under"
+        } else {
+            "would meet"
+        };
+        let help = match (self.levels, s.limit) {
+            (false, ReachLimit::CuttingLength) => {
+                "remove that stock first (roughing), or use a tool whose flutes reach deeper".into()
+            }
+            (false, _) => format!(
+                "remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} stands higher or is slimmer"
+            ),
+            (true, ReachLimit::CuttingLength) => "a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: cut it down in levels no deeper than the flutes (a smaller stepdown_mm), remove that stock first (roughing), or use a tool whose flutes reach deeper".into(),
+            (true, ReachLimit::Holder) => format!(
+                "remove that stock first (roughing), or use an assembly whose {part} stands higher (a longer stickout) or is slimmer"
+            ),
+            (true, _) => format!(
+                "a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: cut it down in levels within the flutes (a smaller stepdown_mm), remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} is slimmer than the cutter"
+            ),
+        };
         Err(refusal.error(format_args!(
-            "{}: the pass from X{:.3} Y{:.3} Z{:.3} to X{:.3} Y{:.3} Z{:.3} cuts deeper than the cutting length {}: the tool {} {part} (from {} mm above the tip) would meet remaining stock up to Z{top:.3}, {:.3} mm above the tip, within X{:.3}..{:.3} Y{:.3}..{:.3} (the stock cell holding it; that material may be the part itself); remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} stands higher or is slimmer",
+            "{}: the pass from X{:.3} Y{:.3} Z{:.3} to X{:.3} Y{:.3} Z{:.3} cuts deeper than the cutting length {}: the tool {} {part} (from {} mm above the tip) {meets} remaining stock up to Z{top:.3}, {:.3} mm above the tip, within X{:.3}..{:.3} Y{:.3}..{:.3} (the stock cell holding it; that material may be the part itself); {help}",
             self.operation,
             from[0],
             from[1],
@@ -413,6 +495,84 @@ impl MoveDepth {
             cell(y, 1, dy),
             cell(y + 1, 1, dy),
         )))
+    }
+}
+
+/// The per-move depth check of a plan that hands out one move at a time
+/// (#727). A move it refuses, or that a cancelled check did not judge, is not
+/// lost: it stays the next one, so nothing after it can be handed out in its
+/// place.
+#[derive(Clone)]
+pub(crate) struct DepthGate {
+    depth: MoveDepth,
+    /// The move not admitted, and the stock it was planned against.
+    held: Option<(crate::motion::Motion, u64)>,
+}
+impl DepthGate {
+    /// A gate for an operation cutting from `top` to `target` where that is
+    /// deeper than its flutes (less `guard`), else none: its plan then hands
+    /// out its moves unchecked, as every part over the flutes stays above
+    /// the stock.
+    pub(crate) fn deeper_than_the_flutes(
+        operation: &str,
+        tool: &crate::tool::ToolAssembly,
+        [top, target]: [f64; 2],
+        guard: f64,
+        tolerance: f64,
+    ) -> Result<Option<Self>, String> {
+        if top - target <= tool.cutter.cutting_length_mm - guard {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            depth: MoveDepth::for_levels(operation, tool, tolerance)?,
+            held: None,
+        }))
+    }
+    /// The same gate for an operation that finishes what others roughed, in
+    /// no levels of its own (`Flat`): a refusal then says to rough first.
+    pub(crate) fn after_roughing(mut self) -> Self {
+        self.depth.levels = false;
+        self
+    }
+    /// The move held back before, if any: to be admitted before another one
+    /// is planned.
+    pub(crate) fn held(
+        gate: &mut Option<Self>,
+        stock: &crate::stock::Stock,
+    ) -> Result<Option<crate::motion::Motion>, String> {
+        let Some(gate) = gate else {
+            return Ok(None);
+        };
+        match gate.held.take() {
+            Some((motion, identity)) if identity == stock.identity() => Ok(Some(motion)),
+            Some(held) => {
+                gate.held = Some(held);
+                Err(format!(
+                    "{}: the stock changed while a move waited to be admitted; plan the operation again against this stock",
+                    gate.depth.operation
+                ))
+            }
+            None => Ok(None),
+        }
+    }
+    /// Hands out `motion` if nothing over the flutes would meet the stock
+    /// (without a gate: as it is).
+    pub(crate) fn admit(
+        gate: &mut Option<Self>,
+        motion: Option<crate::motion::Motion>,
+        stock: &crate::stock::Stock,
+        cancel: &impl crate::stock::CancelSignal,
+    ) -> Result<Option<crate::motion::Motion>, String> {
+        let (Some(gate), Some(motion)) = (gate, &motion) else {
+            return Ok(motion);
+        };
+        match gate.depth.check(motion, stock, cancel) {
+            Ok(()) => Ok(Some(motion.clone())),
+            Err(why) => {
+                gate.held = Some((motion.clone(), stock.identity()));
+                Err(why)
+            }
+        }
     }
 }
 
@@ -515,8 +675,13 @@ mod tests {
             )
         };
         sweep(&pass).unwrap();
-        // 0.01 mm into the block's outline: refused, naming the corner cell.
-        let into = cut("ball6s", [80.405, -4.495, 18.], [80.195, -2.990, 18.]);
+        // 0.01 mm into the block's outline and as deep as the flutes are
+        // long: they cut it, the shank ends at its top (#727).
+        let level = cut("ball6s", [80.405, -4.495, 18.], [80.195, -2.990, 18.]);
+        depth.check(&level, &block, &crate::stock::NEVER).unwrap();
+        sweep(&level).unwrap();
+        // A hundredth deeper: refused, naming the corner cell.
+        let into = cut("ball6s", [80.405, -4.495, 17.99], [80.195, -2.990, 17.99]);
         let reach = sweep(&into).unwrap_err();
         assert!(reach.contains("cutting length cannot span"), "{reach}");
         let error = depth
@@ -638,6 +803,110 @@ mod tests {
         assert!(
             error.contains("within X33.000..34.000") || error.contains("within X32.000..33.000"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pass_taking_the_allowance_at_full_depth_is_refused_though_nothing_rubs() {
+        // #727: flat passes cut the stock to a wall at X33, Z5 to Z40. A
+        // finishing pass 0.3 mm into it, its flutes 6 mm long under a shank
+        // 0.5 mm slimmer a side: the shank clears the wall by 0.2 mm, and
+        // the flutes would cut a groove at its foot and leave the rest of
+        // the allowance hanging over it. An operation that cuts down in
+        // levels is refused, naming the flutes and the place.
+        let mut block = Stock::new(StockSpec {
+            version: 1,
+            units: "mm".into(),
+            min_mm: [0.; 3],
+            max_mm: [60., 40., 40.],
+            cell_size_mm: 1.,
+            max_cells: 1 << 22,
+        })
+        .unwrap();
+        let rougher = tool("rougher", 3., 50., 60., 17.5).prepare().unwrap();
+        for i in 0..15 {
+            let x = -5. + 2.5 * i as f64;
+            let mut m = cut("rougher", [x, -5., 5.], [x, 45., 5.]);
+            m.id = i + 1;
+            m.operation = "rough".into();
+            let delta = block
+                .preview_sweep(
+                    &rougher,
+                    &m,
+                    1.,
+                    SweepOptions::default(),
+                    &crate::stock::NEVER,
+                )
+                .unwrap();
+            block.apply_delta(&delta).unwrap();
+        }
+        let mut slim = tool("em6", 3., 6., 12., 2.5);
+        slim.cutter.shank_diameter_mm = 5.;
+        let into = cut("em6", [30.3, 2., 5.], [30.3, 38., 5.]);
+        MoveDepth::new("finish", &slim, 1e-5)
+            .unwrap()
+            .check(&into, &block, &crate::stock::NEVER)
+            .unwrap();
+        let levels = MoveDepth::for_levels("finish", &slim, 1e-5).unwrap();
+        let error = levels
+            .check(&into, &block, &crate::stock::NEVER)
+            .unwrap_err();
+        let refusal = ReachRefusal::parse(&error).unwrap();
+        assert_eq!(refusal.limit, ReachLimit::CuttingLength);
+        assert_eq!((refusal.top_z_mm, refusal.z_mm), (40., 5.));
+        assert_eq!(refusal.depth_available_mm, 6.);
+        assert!(
+            error.contains("flutes") && error.contains("a smaller stepdown_mm"),
+            "{error}"
+        );
+        assert!(
+            error.contains("within X33.000..34.000") || error.contains("within X32.000..33.000"),
+            "{error}"
+        );
+        // Along the wall as it is, they clear it.
+        let beside = cut("em6", [29.9, 2., 5.], [29.9, 38., 5.]);
+        levels.check(&beside, &block, &crate::stock::NEVER).unwrap();
+        // A shank as wide as the cutter starts where the flutes end: it is
+        // the one named.
+        let full = tool("em6", 3., 6., 12., 3.);
+        let error = MoveDepth::for_levels("finish", &full, 1e-5)
+            .unwrap()
+            .check(&into, &block, &crate::stock::NEVER)
+            .unwrap_err();
+        assert_eq!(
+            ReachRefusal::parse(&error).unwrap().limit,
+            ReachLimit::Shank
+        );
+    }
+
+    #[test]
+    fn a_move_not_admitted_stays_the_next_one() {
+        let block = stock([80., 80., 30.], 0.5, |_| 30.);
+        let t = tool("ball6s", 3., 12., 40., 17.5);
+        let gate =
+            |top: f64| DepthGate::deeper_than_the_flutes("wl", &t, [top, 18.], 0., 1e-5).unwrap();
+        // Within the flutes there is nothing to ask.
+        assert!(gate(30.).is_none());
+        let mut gate = gate(30.5);
+        let never = &crate::stock::NEVER;
+        assert!(DepthGate::held(&mut gate, &block).unwrap().is_none());
+        let into = cut("ball6s", [80.405, -4.495, 17.99], [80.195, -2.990, 17.99]);
+        DepthGate::admit(&mut gate, Some(into.clone()), &block, never).unwrap_err();
+        // It is held for the same stock alone, and refused again.
+        let other = stock([80., 80., 30.], 0.5, |_| 30.);
+        assert!(
+            DepthGate::held(&mut gate, &other)
+                .unwrap_err()
+                .contains("the stock changed")
+        );
+        let held = DepthGate::held(&mut gate, &block).unwrap().unwrap();
+        assert_eq!(held.curve.end(), into.curve.end());
+        DepthGate::admit(&mut gate, Some(held), &block, never).unwrap_err();
+        // Without a gate a move is handed out as it is.
+        assert!(
+            DepthGate::admit(&mut None, Some(into), &block, never)
+                .unwrap()
+                .is_some()
         );
     }
 

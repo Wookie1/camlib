@@ -207,6 +207,10 @@ pub struct FlatReport {
     #[serde(skip_serializing_if = "is_zero")]
     pub arc_ramps: usize,
     pub clearance_proof: &'static str,
+    /// How a level deeper below the stock top than the flutes is admitted
+    /// (#727); absent where they reach every level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_proof: Option<&'static str>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -1985,6 +1989,10 @@ pub struct FlatPlan {
     report: FlatReport,
     /// How the run splits the straight-up lift after each run (#441).
     lift_split: Option<crate::lift::Lifts>,
+    /// Levels deeper below the stock top than the flutes (#727): what each
+    /// feed move really cuts is checked against the committed stock, before
+    /// it is handed out.
+    move_depth: Option<crate::reach::DepthGate>,
 }
 
 impl FlatPlan {
@@ -2170,14 +2178,25 @@ impl FlatPlan {
             }
             selected.sort_by(|a, b| b.0.total_cmp(&a.0));
         }
-        if let Some((z, _)) = selected.iter().find(|(z, _)| {
-            *z > spec.max_mm[2] || spec.max_mm[2] - *z > cutter.cutting_length_mm - guard
-        }) {
+        if let Some((z, _)) = selected.iter().find(|(z, _)| *z > spec.max_mm[2]) {
             return Err(format!(
-                "invalid flat-area finishing parameters: flat level Z {} is above the stock top or deeper below it than the cutting length {}",
-                z, cutter.cutting_length_mm
+                "invalid flat-area finishing parameters: flat level Z {z} is above the stock top {}",
+                spec.max_mm[2]
             ));
         }
+        // A level deeper below the stock top than the flutes takes only what
+        // roughing left on it: each move is checked against the stock (#727).
+        let move_depth = crate::reach::DepthGate::deeper_than_the_flutes(
+            &op.id,
+            tool,
+            [
+                spec.max_mm[2],
+                selected.iter().map(|l| l.0).fold(spec.max_mm[2], f64::min),
+            ],
+            guard,
+            op.tolerance_mm,
+        )?
+        .map(crate::reach::DepthGate::after_roughing);
         let region_limits = op
             .limits
             .as_ref()
@@ -2444,6 +2463,7 @@ impl FlatPlan {
             rounded_plunges: 0,
             arc_ramps: 0,
             clearance_proof: "exact maximum part height under each horizontal cut's swept disk (triangle-capsule extreme points) at most the cut height plus tolerance; contour-parallel offset passes outside in, side entry in air on open edges and every vertical plunge beside the level's face (a radius outside it, the face region a superset of the flat within the shadows' stated errors), links at depth and when chains break",
+            reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
         };
         Ok(Self {
             op,
@@ -2472,6 +2492,7 @@ impl FlatPlan {
             drained: false,
             report,
             lift_split: None,
+            move_depth,
         })
     }
     pub fn report(&self) -> &FlatReport {
@@ -2941,7 +2962,8 @@ impl FlatPlan {
     /// the upper arc ends above it), the disk over the span is clear of the
     /// part at `z` (every point of the path is at or above `z`), the span lies
     /// inside the limits and the plunge's bottom is below the feed height;
-    /// `None` otherwise (the zigzag ramp along the pass, `plunge_or_ramp`).
+    /// `None` otherwise (the zigzag ramp along the pass, `plunge_or_ramp`),
+    /// and on levels deeper than the flutes.
     /// At most `ARC_RAMP_REACH_RADII` radii long (about half a millimetre of
     /// stock at 3 degrees); deeper stock is ramped along the pass. Returns
     /// the plunge's bottom, the descent's moves, and how many of them (the
@@ -2956,6 +2978,12 @@ impl FlatPlan {
     ) -> Result<Option<(f64, Vec<Curve>, usize)>, String> {
         let tol = self.op.tolerance_mm;
         let rho = self.radius;
+        // Deeper than the flutes, what is over them comes down between walls:
+        // the committed passes prove its way along straight lines and level
+        // arcs, not along an arc in a vertical plane (#727).
+        if self.move_depth.is_some() {
+            return Ok(None);
+        }
         let Some(ramp) = self.op.entry.as_ref().and_then(|e| e.ramp()) else {
             return Ok(None);
         };
@@ -3327,6 +3355,17 @@ impl FlatPlan {
         Ok(())
     }
     pub fn next_motion_with_stock(
+        &mut self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Motion>, String> {
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None => self.next_planned(stock, cancel)?,
+        };
+        crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)
+    }
+    fn next_planned(
         &mut self,
         stock: &Stock,
         cancel: &impl CancelSignal,

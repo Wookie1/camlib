@@ -2975,6 +2975,7 @@ impl EngagementFrontPlan {
             .with_link_feed(options.link_feed_mm_min, options.link_chip_thinning)
             .with_path_acceleration(options.path_acceleration_mm_s2)
     }
+    #[cfg(test)]
     pub(crate) fn prepare(
         op: PocketOperation,
         tool: &ToolAssembly,
@@ -2982,6 +2983,22 @@ impl EngagementFrontPlan {
         initial: Vec3,
         width: f64,
         climb: bool,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        Self::prepare_layer(op, tool, spec, initial, width, climb, 0., cancel)
+    }
+    /// `depth_reserve_mm`: the part of the layer's depth that is the caller's
+    /// numerical reserve over the layer before, not depth of cut (#611,
+    /// `PocketPlan::prepare_layer`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_layer(
+        op: PocketOperation,
+        tool: &ToolAssembly,
+        spec: &StockSpec,
+        initial: Vec3,
+        width: f64,
+        climb: bool,
+        depth_reserve_mm: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         let entry = op
@@ -3006,7 +3023,15 @@ impl EngagementFrontPlan {
             spec.max_mm[2].max(op.top_z_mm),
             guard,
         )?;
-        let guides = PocketPlan::prepare_region_guides(op.clone(), tool, spec, initial, 1, cancel)?;
+        let guides = PocketPlan::prepare_region_guides(
+            op.clone(),
+            tool,
+            spec,
+            initial,
+            1,
+            depth_reserve_mm,
+            cancel,
+        )?;
         // Region guides, not a full pocket plan: engagement_front cuts none
         // of the pocket's raster passes, and it admits entries itself, per
         // layer (#310). An area no entry reaches is listed in the report

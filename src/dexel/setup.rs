@@ -82,7 +82,7 @@ impl DexelStock {
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
         match self.setup_in(frame).and_then(|s| s.passes.as_ref()) {
-            Some(passes) => passes.history_clearance(local, size[0], size[1], &mut work, cancel),
+            Some(passes) => passes.flutes_end_clearance(local, size[0], size[1], &mut work, cancel),
             None => Ok(false),
         }
     }

@@ -16,7 +16,10 @@
 //! U = the union of the C_i with f_i + e_i <= z
 //! ```
 //!
-//! that is, if `Q` lies in the erosion of that set by `D(R)`. With `R`
+//! (For what starts where the flutes end and is no wider than the cutter,
+//! those with `f_i <= z`, to the last digits: `Floor::FlutesEnd`.)
+//!
+//! That is, if `Q` lies in the erosion of that set by `D(R)`. With `R`
 //! equal to the cutter radius, `W` touches the boundary of `U` wherever `Q`
 //! runs on the path of an outermost pass: the containment holds with no
 //! margin at all, which no test with a positive numeric margin can show.
@@ -504,44 +507,36 @@ fn holds_beside(s: &ClearedSweep, side: Side, polygon: &[Point], guard: f64, las
     }
 }
 
+/// Where the section may start over the floor of the sweeps that hold it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Floor {
+    /// Clear of it, by the sweep's path error: a holder, a shoulder, or any
+    /// part with a face that would come down on the floor.
+    Clear,
+    /// On it, to the last digits of the heights: the tool where its flutes
+    /// end, no wider than the cutter. A level as deep as the flutes are long
+    /// leaves its floor exactly there in the next one, and the tool has no
+    /// face there to meet it with: what is over that floor is what the sweep
+    /// removed, what is under it the flutes cut (#727).
+    FlutesEnd,
+    /// On it: no *new removal* by a flat cutter at a constant declared Z.
+    /// Horizontal lines and XY arcs have exact constant Z; their
+    /// endpoint/radius error is in XY only.
+    FlatCut,
+}
+
 /// Whether the sweeps in `supports` prove the section clear of stock inside
 /// the XY rectangle `stock` (module documentation: the claim and its proof).
 /// `supports` must hold every committed sweep whose reach meets the
-/// section's; others only cost time.
+/// section's; others only cost time. Whatever the `floor`, the XY sweep is
+/// expanded/shrunk by both curves' full errors.
 pub(crate) fn contains(
     supports: &[&ClearedSweep],
     section: Section<'_>,
     stock: [Point; 2],
     work: &mut u64,
     cancel: &impl CancelSignal,
-) -> Result<bool, String> {
-    contains_impl(supports, section, stock, work, cancel, false)
-}
-
-/// No *new removal* by a flat cutter at a constant declared Z. Unlike assembly
-/// clearance, touching the previously cut floor is allowed: horizontal lines
-/// and XY arcs have exact constant Z; their endpoint/radius error is in XY only.
-/// The XY sweep is still expanded/shrunk by both curves' full errors.
-pub(crate) fn contains_flat_cut(
-    supports: &[&ClearedSweep],
-    section: Section<'_>,
-    stock: [Point; 2],
-    work: &mut u64,
-    cancel: &impl CancelSignal,
-) -> Result<bool, String> {
-    if !super::flat(section.curve) {
-        return Ok(false);
-    }
-    contains_impl(supports, section, stock, work, cancel, true)
-}
-
-fn contains_impl(
-    supports: &[&ClearedSweep],
-    section: Section<'_>,
-    stock: [Point; 2],
-    work: &mut u64,
-    cancel: &impl CancelSignal,
-    flat_cut: bool,
+    floor: Floor,
 ) -> Result<bool, String> {
     let Section {
         curve,
@@ -552,18 +547,26 @@ fn contains_impl(
     if cancel.is_cancelled() {
         return Err("swept clearance proof cancelled".into());
     }
+    if floor == Floor::FlatCut && !super::flat(curve) {
+        return Ok(false);
+    }
     if *work == 0 || !radius_ok(radius) || !bottom.is_finite() || !error.is_finite() || error < 0. {
         return Ok(false);
     }
     *work -= 1;
-    // As `ClearedSweep::repeats`: a sweep's column is empty from its floor
-    // plus its error.
     let eligible: Vec<&ClearedSweep> = supports
         .iter()
         .copied()
-        .filter(|s| bottom >= if flat_cut { s.floor } else { s.floor + s.error })
+        .filter(|s| match floor {
+            Floor::Clear => bottom >= s.clear_from(),
+            Floor::FlutesEnd => s.starts_on_floor(bottom),
+            Floor::FlatCut => bottom >= s.floor,
+        })
         .collect();
-    if eligible.iter().any(|s| s.repeats(curve, radius, bottom)) {
+    if eligible
+        .iter()
+        .any(|s| (floor != Floor::FlatCut || bottom >= s.clear_from()) && s.repeats(curve, radius))
+    {
         return Ok(true);
     }
     let (a3, b3) = (curve.start(), curve.end());
@@ -854,12 +857,60 @@ mod tests {
             STOCK,
             &mut work,
             &crate::stock::NEVER,
+            Floor::Clear,
         )
         .unwrap();
         (proven, (1 << 40) - work)
     }
     fn proven(cuts: &[ClearedSweep], m: &Motion, radius: f64, bottom: f64) -> bool {
         proof(cuts, m, radius, bottom).0
+    }
+
+    /// Where the flutes end, what is over them may start on the floor of the
+    /// level above, to the last digits and no further; a face may not.
+    #[test]
+    fn the_end_of_the_flutes_may_stand_on_the_floor() {
+        // Heights as a planner works them out: 26 - 3 x 1.3 and what is
+        // 1.3 over the next level.
+        let floor = 26. - 3. * 1.3;
+        let on = (26. - 4. * 1.3) + 1.3;
+        let quarter = arc([60., 50.], [70., 60.], [60., 60.], PI / 2., floor);
+        let s = sweeps(&[
+            (line([20., 50.], [60., 50.], floor), 5.),
+            (quarter.clone(), 5.),
+        ]);
+        let all: Vec<_> = s.iter().collect();
+        let stands = |m: &Motion, radius: f64, bottom: f64, floor: Floor| {
+            contains(
+                &all,
+                Section {
+                    curve: &m.curve,
+                    radius,
+                    bottom,
+                    error: crate::verification::path_error(m, 1e-5),
+                },
+                STOCK,
+                &mut 100_000,
+                &crate::stock::NEVER,
+                floor,
+            )
+            .unwrap()
+        };
+        // On the path of the line, on the arc's, and beside them both.
+        let beside = line([30., 51.], [50., 49.5], floor);
+        for (m, radius) in [
+            (&line([25., 50.], [55., 50.], floor), 5.),
+            (&quarter, 5.),
+            (&beside, 3.),
+        ] {
+            assert!(stands(m, radius, on, Floor::FlutesEnd), "{m:?}");
+            assert!(!stands(m, radius, on, Floor::Clear), "{m:?}");
+            // A nanometre into the floor is into it.
+            assert!(!stands(m, radius, on - 1e-6, Floor::FlutesEnd), "{m:?}");
+            assert!(stands(m, radius, on + 1e-3, Floor::Clear), "{m:?}");
+        }
+        // It is still held to the way the passes cleared.
+        assert!(!stands(&beside, 5., on, Floor::FlutesEnd));
     }
 
     /// A proof needs the work it takes: with any smaller budget it is not
@@ -884,6 +935,7 @@ mod tests {
                 STOCK,
                 &mut work,
                 &crate::stock::NEVER,
+                Floor::Clear,
             )
             .unwrap();
             assert!(
@@ -1048,7 +1100,17 @@ mod tests {
             bottom: B,
             error: 2e-5,
         };
-        assert!(!contains(&all, section, STOCK, &mut 0, &crate::stock::NEVER).unwrap());
+        assert!(
+            !contains(
+                &all,
+                section,
+                STOCK,
+                &mut 0,
+                &crate::stock::NEVER,
+                Floor::Clear
+            )
+            .unwrap()
+        );
     }
 
     /// No margin at all: the section runs on the passes' own paths, across
@@ -1211,10 +1273,40 @@ mod tests {
             bottom: B,
             error: 2e-5,
         };
-        assert!(contains(&all, section(), STOCK, &mut 1_000, &crate::stock::NEVER).unwrap());
-        assert!(!contains(&all, section(), STOCK, &mut 1, &crate::stock::NEVER).unwrap());
-        assert!(contains(&all, section(), STOCK, &mut 1_000, &|| true).is_err());
-        assert!(!contains(&[], section(), STOCK, &mut 1_000, &crate::stock::NEVER).unwrap());
+        assert!(
+            contains(
+                &all,
+                section(),
+                STOCK,
+                &mut 1_000,
+                &crate::stock::NEVER,
+                Floor::Clear
+            )
+            .unwrap()
+        );
+        assert!(
+            !contains(
+                &all,
+                section(),
+                STOCK,
+                &mut 1,
+                &crate::stock::NEVER,
+                Floor::Clear
+            )
+            .unwrap()
+        );
+        assert!(contains(&all, section(), STOCK, &mut 1_000, &|| true, Floor::Clear).is_err());
+        assert!(
+            !contains(
+                &[],
+                section(),
+                STOCK,
+                &mut 1_000,
+                &crate::stock::NEVER,
+                Floor::Clear
+            )
+            .unwrap()
+        );
     }
 
     /// A pass that rolls onto a wall ends tangent to the path cut along it,

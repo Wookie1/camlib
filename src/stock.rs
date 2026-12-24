@@ -3,7 +3,7 @@
 //! Engineering bounds, not interval-certified collision verification.
 use crate::{
     Point,
-    engagement::ClearedSweep,
+    engagement::{ClearedSweep, cover::Floor},
     motion::{Curve, Motion, MoveKind, Plane, Vec3},
     tool::{CutterShape, PreparedAssembly, valid_id},
 };
@@ -1176,7 +1176,31 @@ impl Stock {
         work: &mut u64,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
-        self.history_clearance_impl(motion, radius, height, work, cancel, false)
+        self.history_clearance_impl(motion, radius, height, work, cancel, Floor::Clear)
+    }
+
+    /// `history_clearance` for the tool where its flutes end, `cutting` above
+    /// the tip, `radius` no more than the cutter's: what starts there may
+    /// start exactly on a floor cut before, or on the stock's top, as a level
+    /// as deep as the flutes are long has it (`cover::Floor::FlutesEnd`,
+    /// #727). A holder, or a shank wider than the cutter, has a face there
+    /// that would rub: `history_clearance`.
+    pub(crate) fn flutes_end_clearance(
+        &self,
+        motion: &Motion,
+        radius: f64,
+        cutting: f64,
+        work: &mut u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let bottom = motion.curve.start()[2].min(motion.curve.end()[2]) + cutting;
+        let top = self.spec.max_mm[2];
+        // Nothing of the stock stands over its top.
+        if bottom >= top - 64. * f64::EPSILON * (1. + top.abs().max(bottom.abs())) {
+            cancelled(cancel)?;
+            return Ok(true);
+        }
+        self.history_clearance_impl(motion, radius, cutting, work, cancel, Floor::FlutesEnd)
     }
 
     /// `history_clearance` for a flat cutter on a horizontal line or XY arc
@@ -1190,7 +1214,7 @@ impl Stock {
         work: &mut u64,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
-        self.history_clearance_impl(motion, radius, 0., work, cancel, true)
+        self.history_clearance_impl(motion, radius, 0., work, cancel, Floor::FlatCut)
     }
 
     fn history_clearance_impl(
@@ -1200,7 +1224,7 @@ impl Stock {
         height: f64,
         work: &mut u64,
         cancel: &impl CancelSignal,
-        flat_cut: bool,
+        on: Floor,
     ) -> Result<bool, String> {
         cancelled(cancel)?;
         if self.heightfield_unproven || self.committed_columns.count == 0 {
@@ -1244,12 +1268,17 @@ impl Stock {
             *work -= 1;
             let ColumnReach {
                 bounds,
+                min_floor,
                 min_clear_from,
                 ..
             } = node.reach();
-            if (!flat_cut && min_clear_from > bottom)
-                || (0..2).any(|k| bounds[0][k] > hi[k] + pad || bounds[1][k] < lo[k] - pad)
-            {
+            let over = match on {
+                Floor::Clear => min_clear_from > bottom,
+                // (More than the last digits it is compared to.)
+                Floor::FlutesEnd => min_floor > bottom + error,
+                Floor::FlatCut => false,
+            };
+            if over || (0..2).any(|k| bounds[0][k] > hi[k] + pad || bounds[1][k] < lo[k] - pad) {
                 continue;
             }
             match node {
@@ -1260,12 +1289,7 @@ impl Stock {
                 }
             }
         }
-        let contains = if flat_cut {
-            crate::engagement::cover::contains_flat_cut
-        } else {
-            crate::engagement::cover::contains
-        };
-        contains(
+        crate::engagement::cover::contains(
             &sweeps,
             crate::engagement::cover::Section {
                 curve: &motion.curve,
@@ -1279,6 +1303,7 @@ impl Stock {
             ],
             work,
             cancel,
+            on,
         )
     }
     /// Sweeps committed since `cursor`, and whether the consumer must rebuild
@@ -2002,7 +2027,7 @@ impl Stock {
                                             .max_cell_visits
                                             .saturating_sub(stats.reach_cell_visits);
                                         let before = work;
-                                        let clear = self.history_clearance(
+                                        let clear = self.flutes_end_clearance(
                                             motion,
                                             radius,
                                             tool.cutter().definition().cutting_length_mm,
@@ -2268,11 +2293,11 @@ impl Stock {
                                 let mut work =
                                     options.max_cell_visits.saturating_sub(reach_cell_visits);
                                 let before = work;
-                                let all = self.history_clearance(
+                                let all = self.flutes_end_clearance(
                                     motion, radius, cutting, &mut work, cancel,
                                 )?;
                                 if !all {
-                                    u.neck_clear = self.history_clearance(
+                                    u.neck_clear = self.flutes_end_clearance(
                                         motion, u.neck, cutting, &mut work, cancel,
                                     )?;
                                 }
@@ -2286,7 +2311,7 @@ impl Stock {
                                 let mut work =
                                     options.max_cell_visits.saturating_sub(reach_cell_visits);
                                 let before = work;
-                                let clear = self.history_clearance(
+                                let clear = self.flutes_end_clearance(
                                     motion,
                                     radius,
                                     tool.cutter().definition().cutting_length_mm,
@@ -2556,7 +2581,7 @@ impl Stock {
                 0.,
                 &mut work,
                 cancel,
-                true,
+                Floor::FlatCut,
             )?
         {
             return Err(format!(

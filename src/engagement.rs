@@ -75,8 +75,9 @@ impl ClearedSweep {
     /// Identical XY geometry shares the same path uncertainty, so no sampled
     /// or tolerance-based containment is inferred. Like an axial certificate,
     /// this includes an equal-radius body following the same cleared path.
-    pub(crate) fn repeats(&self, curve: &Curve, radius: f64, bottom: f64) -> bool {
-        if radius > self.radius || bottom < self.floor + self.error {
+    /// The caller has compared the heights (`cover::contains`).
+    pub(crate) fn repeats(&self, curve: &Curve, radius: f64) -> bool {
+        if radius > self.radius {
             return false;
         }
         let a = curve.start();
@@ -130,6 +131,14 @@ impl ClearedSweep {
         (robust::orient2d(coord(p), coord(q), coord(a)) == 0.
             && robust::orient2d(coord(p), coord(q), coord(b)) == 0.)
             .then(|| [p[k].min(q[k]), p[k].max(q[k])])
+    }
+    /// Whether a section whose bottom is at `bottom` starts at this sweep's
+    /// floor or above it, to the last digits of the heights (as
+    /// `engagement::cover` compares places, about 1e-12 mm). The sweep is
+    /// level (`from_motion`): its declared floor is its height everywhere,
+    /// and its path error is one of place, not of height.
+    pub(crate) fn starts_on_floor(&self, bottom: f64) -> bool {
+        bottom >= self.floor - 64. * f64::EPSILON * (1. + self.floor.abs().max(bottom.abs()))
     }
     /// The height from which this sweep's column is proven empty.
     pub(crate) fn clear_from(&self) -> f64 {

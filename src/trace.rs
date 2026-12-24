@@ -124,11 +124,19 @@ pub struct TraceReport {
     pub side: Option<TraceSide>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side_offset_mm: Option<f64>,
+    /// How a trace deeper below the stock top than the flutes is admitted
+    /// (#727); absent where they reach its whole depth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_proof: Option<&'static str>,
 }
 
 pub struct TracePlan {
     motion: ProfileMotion,
     report: TraceReport,
+    /// A trace deeper below the stock top than the flutes (#727): what each
+    /// feed move really cuts is checked against the committed stock, before
+    /// it is handed out.
+    move_depth: Option<crate::reach::DepthGate>,
 }
 
 pub(crate) fn strokes(path: &TracePath, guard: f64) -> Result<(Vec<Stroke>, bool), String> {
@@ -280,21 +288,6 @@ impl TracePlan {
                     ),
                 ),
                 (
-                    spec.max_mm[2] - op.depth_z_mm <= cutter.cutting_length_mm - guard,
-                    crate::reach::ReachRefusal::cutting_length(
-                        &op.id,
-                        &op.tool,
-                        spec.max_mm[2],
-                        op.depth_z_mm,
-                        cutter.cutting_length_mm,
-                    )
-                    .error(format_args!(
-                        "depth {} below the stock top exceeds the cutting length {}",
-                        spec.max_mm[2] - op.depth_z_mm,
-                        cutter.cutting_length_mm
-                    )),
-                ),
-                (
                     op.stepdown_mm > guard,
                     format!("stepdown_mm {} must be positive", op.stepdown_mm),
                 ),
@@ -402,7 +395,23 @@ impl TracePlan {
             closed_paths += usize::from(closed);
             loops.push(path_strokes);
         }
+        // A trace deeper below the stock top than the flutes: cut in levels
+        // within them, or on a floor cleared before it, each move checked
+        // against the stock (#727).
+        let move_depth = crate::reach::DepthGate::deeper_than_the_flutes(
+            &op.id,
+            assembly,
+            [spec.max_mm[2], op.depth_z_mm],
+            guard,
+            op.tolerance_mm,
+        )?;
         let passes = ((op.top_z_mm - op.depth_z_mm) / op.stepdown_mm).ceil() as usize;
+        // There a ramp is cut flat at each level (`ProfileMotion::ramp_levels`).
+        let ramp_levels = if ramp.is_some() && move_depth.is_some() {
+            crate::profiles::levels(op.top_z_mm, op.depth_z_mm, op.stepdown_mm, passes)
+        } else {
+            vec![]
+        };
         // A ramp entry is one descent from the top to the depth.
         let passes = if ramp.is_some() {
             passes.min(1)
@@ -425,6 +434,7 @@ impl TracePlan {
             },
             side: side_offset.map(|s| s.0),
             side_offset_mm: side_offset.map(|s| s.1),
+            reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
         };
         let settings = ProfileSettings {
             id: op.id,
@@ -451,6 +461,7 @@ impl TracePlan {
         if let Some(ramp) = ramp {
             motion.ramp_feed = ramp.feed_mm_min.unwrap_or(op.plunge_mm_min);
             motion.entry_ramp = Some(ramp);
+            motion.ramp_levels = ramp_levels;
         }
         if let Some(limits) = trace_limits {
             motion.limits = Some(crate::limits::PreparedLimits::new(
@@ -459,7 +470,11 @@ impl TracePlan {
                 trace_tolerance,
             )?);
         }
-        Ok(Self { motion, report })
+        Ok(Self {
+            motion,
+            report,
+            move_depth,
+        })
     }
     pub fn report(&self) -> &TraceReport {
         &self.report
@@ -490,7 +505,11 @@ impl TracePlan {
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
-        let motion = self.motion.next(stock, cancel)?;
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None => self.motion.next(stock, cancel)?,
+        };
+        let motion = crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)?;
         self.report.cut_segments_emitted = self.motion.cuts;
         Ok(motion)
     }

@@ -1826,8 +1826,9 @@ class Bore:
 
     # How the hole is opened (#30). "rings" (the default): at each layer a helical turn, a full circle, then for
     # each wider ring a straight radial step into the wall and a full circle. "spiral": one continuous helix down
-    # (a full circle at the seed radius only at the floor), each layer widened on tangent semicircles, one
-    # stepover a turn with no straight step into the wall, then one full circle at the wall.
+    # (a full circle at the seed radius only at the floor, or at every layer of a bore deeper than the flutes), each
+    # layer widened on tangent semicircles, one stepover a turn with no straight step into the wall, then one full
+    # circle at the wall.
     path_strategy: str = field(default="rings", kw_only=True)
     # With "spiral": radial stock the widening leaves for one finishing circle, entered and left on tangent arcs;
     # cut once at the floor when the cutting length covers the whole depth, else at every layer. None: none.

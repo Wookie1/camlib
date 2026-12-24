@@ -490,6 +490,47 @@ fn t_slot_neck_touching_the_slot_is_refused() {
         .unwrap();
 }
 
+/// Passes cleared before hold what is no wider than the cutter alone: a
+/// holder over them, wider, is still looked for in the stock, along +Z too.
+#[test]
+fn a_holder_over_cleared_passes_is_not_taken_as_clear() {
+    let tool = |stickout: f64| {
+        ToolAssembly {
+            id: "t".into(),
+            cutter: cutter(CutterShape::Flat, 4., 4.),
+            stickout_mm: stickout,
+            gauge_length_mm: 60.,
+            holders: vec![HolderSection {
+                z_min_mm: stickout,
+                z_max_mm: 60.,
+                radius_min_mm: 8.,
+                radius_max_mm: 8.,
+            }],
+        }
+        .prepare()
+        .unwrap()
+    };
+    // A slot in a block 10 mm high, in levels of 3 mm down to Z1.
+    let block = || DexelStock::new(spec([0., 0., 0.], [30., 20., 10.], 0.5)).unwrap();
+    let level = |k: u64| {
+        let z = 10. - 3. * k as f64;
+        line(k, [-10., 10., z], [40., 10., z])
+    };
+    let mut stock = block();
+    for k in 1..=3 {
+        sweep(&mut stock, &tool(20.), &level(k));
+    }
+    // 8 mm out of the holder: 1 mm into the block at the third level.
+    let (mut stock, short) = (block(), tool(8.));
+    for k in 1..=2 {
+        sweep(&mut stock, &short, &level(k));
+    }
+    let error = stock
+        .preview_sweep(&short, &level(3), 1., SweepOptions::default(), &NEVER)
+        .unwrap_err();
+    assert!(error.contains("neck, shank or holder"), "{error}");
+}
+
 /// The same cut with the tool along +X on a block turned onto its side
 /// removes the same material (axis permutation).
 #[test]

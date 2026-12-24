@@ -251,6 +251,10 @@ pub struct BoreReport {
     pub finish_allowance_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_circles: Option<usize>,
+    /// How a bore deeper than the flutes is admitted (#727); absent where
+    /// the flutes reach its whole depth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_proof: Option<&'static str>,
 }
 // Common immutable input points plus a scalar streaming cursor; no motion history.
 struct Core {
@@ -1220,11 +1224,13 @@ pub struct BorePlan {
     outer: f64,
     report: BoreReport,
     /// Spiral path: the radius the widening reaches (the wall less the
-    /// finish allowance), whether the finishing circle is cut at every
-    /// layer, and the moves of the current layer still to emit.
+    /// finish allowance), and the moves of the current layer still to emit.
     rough: f64,
-    finish_each_layer: bool,
     queue: std::collections::VecDeque<(Curve, MoveKind, f64)>,
+    /// A bore deeper than the flutes (#727): what each feed move really cuts
+    /// is checked against the committed stock, before it is handed out. The
+    /// spiral path then finishes every layer: its core flat, and the wall.
+    move_depth: Option<crate::reach::DepthGate>,
 }
 impl BorePlan {
     /// The spiral path's moves at depth `z` after the layer's helical turn,
@@ -1258,9 +1264,24 @@ impl BorePlan {
         let rings = self.report.rings_per_layer;
         let radius = |k: usize| ((k + 1) as f64 * step).min(self.rough);
         let mut moves = vec![];
-        if last {
-            // The helix leaves a ramp: the floor is cut flat here only.
+        let deep = self.move_depth.is_some();
+        if last || deep {
+            // The helix leaves a ramp: the floor is cut flat here only, or,
+            // in a bore deeper than the flutes, at every layer, since what
+            // is over them comes down there in the next one's turn (#727).
             moves.push(circle(self.inner));
+        }
+        if deep && !last {
+            // On the circle the cutter reaches past the centre by its own
+            // radius less the circle's: with none to spare a thread of the
+            // core would stand there. (At the floor the tool leaves through
+            // the centre.)
+            let straight = |from: f64, to: f64| Curve::Line {
+                start: at(from),
+                end: at(to),
+            };
+            moves.push(straight(self.inner, 0.));
+            moves.push(straight(0., self.inner));
         }
         let mut x = self.inner;
         for k in 1..rings {
@@ -1268,7 +1289,7 @@ impl BorePlan {
             moves.push(circle(radius(k)));
             x = radius(k);
         }
-        if self.op.finish_allowance_mm.is_some() && (last || self.finish_each_layer) {
+        if self.op.finish_allowance_mm.is_some() && (last || deep) {
             // Out to the wall on a tangent arc, round it once, and off it
             // on the other half of that arc.
             moves.push(half(x, self.outer));
@@ -1369,25 +1390,17 @@ impl BorePlan {
                     ),
                 ),
                 (
-                    spec.max_mm[2] - target <= def.cutting_length_mm - guard,
-                    crate::reach::ReachRefusal::cutting_length(
+                    op.stepdown_mm > guard && op.stepdown_mm <= def.cutting_length_mm,
+                    crate::reach::ReachRefusal::of_stepdown(
                         &op.id,
                         &op.tool,
-                        spec.max_mm[2],
-                        target,
+                        [spec.max_mm[2], target],
+                        op.stepdown_mm,
                         def.cutting_length_mm,
-                    )
-                    .error(format_args!(
-                        "bore depth {} below the stock top exceeds the cutting length {}",
-                        spec.max_mm[2] - target,
-                        def.cutting_length_mm
-                    )),
-                ),
-                (
-                    op.stepdown_mm > guard && op.stepdown_mm <= def.cutting_length_mm,
-                    format!(
-                        "stepdown_mm {} must be positive and at most the cutting length {}",
-                        op.stepdown_mm, def.cutting_length_mm
+                        format_args!(
+                            "stepdown_mm {} must be positive and at most the cutting length {}",
+                            op.stepdown_mm, def.cutting_length_mm
+                        ),
                     ),
                 ),
                 (
@@ -1418,6 +1431,16 @@ impl BorePlan {
         let rough = outer - op.finish_allowance_mm.unwrap_or(0.);
         let core = core!(op, spec, initial, first_id);
         core.validate(assembly, op.diameter_mm / 2., cancel)?;
+        // A bore deeper than the flutes is cut in layers within them, each
+        // move checked against the stock the layers above left (#727).
+        let depths = [spec.max_mm[2], target];
+        let move_depth = crate::reach::DepthGate::deeper_than_the_flutes(
+            &op.id,
+            assembly,
+            depths,
+            guard,
+            op.tolerance_mm,
+        )?;
         let layers = ((spec.max_mm[2] - target) / op.stepdown_mm).ceil() as usize;
         let rings = (rough / step).ceil() as usize;
         if layers == 0 || rings == 0 {
@@ -1438,7 +1461,9 @@ impl BorePlan {
             completed_holes: 0,
             helical_turns: 0,
             level_circles: 0,
-            coverage_policy: if spiral {
+            coverage_policy: if spiral && move_depth.is_some() {
+                "seed orbit <= cutter radius; one helix down, a full circle at the seed radius and a pass through the centre at every layer; overlapping radial bands, each ring a full circle entered on a tangent half circle; no pre-drilled core assumed"
+            } else if spiral {
                 "seed orbit <= cutter radius; one helix down, a full circle at the seed radius at the floor; overlapping radial bands, each ring a full circle entered on a tangent half circle; no pre-drilled core assumed"
             } else {
                 "seed orbit <= cutter radius; overlapping radial bands and full floor circles; no pre-drilled core assumed"
@@ -1446,8 +1471,8 @@ impl BorePlan {
             path_strategy: op.path_strategy,
             finish_allowance_mm: op.finish_allowance_mm,
             finish_circles: op.finish_allowance_mm.map(|_| 0),
+            reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
         };
-        let finish_each_layer = spec.max_mm[2] - target > def.cutting_length_mm - guard;
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,
             op.retract_z_mm,
@@ -1467,8 +1492,8 @@ impl BorePlan {
             outer,
             report,
             rough,
-            finish_each_layer,
             queue: Default::default(),
+            move_depth,
         })
     }
     pub fn report(&self) -> &BoreReport {
@@ -1491,6 +1516,17 @@ impl BorePlan {
         Ok(())
     }
     pub fn next_motion_with_stock(
+        &mut self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Motion>, String> {
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None => self.next_planned(stock, cancel)?,
+        };
+        crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)
+    }
+    fn next_planned(
         &mut self,
         stock: &Stock,
         cancel: &impl CancelSignal,

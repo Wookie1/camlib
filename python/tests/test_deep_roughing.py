@@ -3,7 +3,7 @@
 import unittest
 
 import camlib
-from camlib.simulation import Simulation, Update
+from camlib.simulation import Simulation, SimulationError, Update
 from camlib.tools import Neck
 
 HALF = (30.0, 15.0)
@@ -48,15 +48,15 @@ def two_pockets():
     )
 
 
-def tool(slimmer_mm):
+def tool(slimmer_mm, flutes_mm=10):
     """An 8 mm end mill with 10 mm flutes; above them its shank, or a neck this much slimmer on each side."""
     neck = Neck(8 - 2 * slimmer_mm, 22) if slimmer_mm else None
-    cutter = camlib.EndMill("e8", diameter=8, flute_length=10, overall_length=80, shank_diameter=8, neck=neck)
+    cutter = camlib.EndMill("e8", diameter=8, flute_length=flutes_mm, overall_length=80, shank_diameter=8, neck=neck)
     return camlib.ToolAssembly("d8", cutter, 34, 74, (camlib.HolderSection(34, 74, 12, 12),))
 
 
-def run(clearing, slimmer_mm, cell_mm, part=pocket, **options):
-    mill = tool(slimmer_mm)
+def run(clearing, slimmer_mm, cell_mm, part=pocket, flutes_mm=10, **options):
+    mill = tool(slimmer_mm, flutes_mm)
     operation = camlib.Roughing(
         "rough",
         mill,
@@ -100,6 +100,22 @@ class DeepRoughing(unittest.TestCase):
                 neck, same = run(clearing, 0.1, 1)
                 self.assertEqual(neck, shank)
                 self.assertEqual(same, left)
+
+    def test_layers_as_deep_as_the_flutes_are_long_are_taken(self):
+        # The guard camlib keeps over the layer above is not depth of cut, and a shank may start on that layer's floor.
+        for name, clearing in (
+            ("adaptive", camlib.AdaptiveClearing(2)),
+            ("offset", camlib.OffsetClearing(3)),
+            ("raster", camlib.RasterClearing(3)),
+        ):
+            for slimmer in (0, 0.25):
+                with self.subTest(name, slimmer=slimmer):
+                    longer, left = run(clearing, slimmer, 1)
+                    even, same = run(clearing, slimmer, 1, flutes_mm=8)
+                    self.assertEqual(even, longer)
+                    self.assertEqual(same, left)
+        with self.assertRaisesRegex(SimulationError, "cutting length"):
+            run(camlib.OffsetClearing(3), 0, 1, flutes_mm=7.99)
 
     def test_passes_roll_onto_walls_the_layers_above_cut(self):
         # Pockets of two depths and step-up layers 2 mm apart: no layer's passes are another's, and they still come up

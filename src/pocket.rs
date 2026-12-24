@@ -666,6 +666,10 @@ pub struct PocketReport {
     /// by stepover links).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_runs: Option<usize>,
+    /// How a pocket deeper than the flutes is admitted (#727); absent where
+    /// the flutes reach its whole depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach_proof: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1659,8 +1663,12 @@ pub struct PocketPlan {
     entry_helix_end: Option<crate::motion::Vec3>,
     stock_top: Option<StockTop>,
     /// How much further from the walls than the cutter and helix need a
-    /// helical entry is fitted (`prepare_layer`, #562); 0 otherwise.
+    /// helical entry is fitted (`prepare_layer`, #562; `prepare`, for a
+    /// pocket deeper than the flutes, #727); 0 otherwise.
     entry_margin_mm: f64,
+    /// A pocket deeper than the flutes (#727): what each feed move really
+    /// cuts is checked against the committed stock, before it is handed out.
+    move_depth: Option<crate::reach::DepthGate>,
     /// Whether the cutter comes from the retract height of the area before,
     /// and goes to that of the area after (`join_areas`).
     joined: [bool; 2],
@@ -1745,40 +1753,61 @@ impl PocketPlan {
         first_motion_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
-        Self::prepare_guides(op, assembly, stock, initial, first_motion_id, None, cancel)
-    }
-    pub(crate) fn prepare_guides(
-        op: PocketOperation,
-        assembly: &ToolAssembly,
-        stock: &StockSpec,
-        initial: Vec3,
-        first_motion_id: u64,
-        guide_radius: Option<f64>,
-        cancel: &impl CancelSignal,
-    ) -> Result<Self, String> {
-        Self::prepare_core(
+        // A pocket deeper than the flutes is cut in levels within them, each
+        // move checked against the stock the levels above left (#727). Every
+        // level is entered at one place, its helix fitted inside the
+        // outermost pass, as roughing's deep layers are (`prepare_layer`,
+        // #562, #725): the way down to a level is then proven through what
+        // the level above cut, not cut again from the pocket's top.
+        // (An indexable cutter's reach is judged by its own rules.)
+        let target = op.floor_z_mm + op.bottom_allowance_mm;
+        let gate = if assembly.cutter.shape.indexable().is_some() {
+            None
+        } else {
+            crate::reach::DepthGate::deeper_than_the_flutes(
+                &op.id,
+                assembly,
+                [op.top_z_mm, target],
+                0.,
+                op.tolerance_mm,
+            )?
+        };
+        let entry_margin_mm = if gate.is_some() {
+            64. * op.tolerance_mm
+        } else {
+            0.
+        };
+        let mut plan = Self::prepare_core(
             op,
             assembly,
             stock,
             initial,
             first_motion_id,
-            GuideMode::Raster(guide_radius),
+            GuideMode::Raster(None),
+            entry_margin_mm,
             0.,
-            0.,
+            gate.is_some(),
             cancel,
-        )
+        )?;
+        // What a rest pocket's levels leave over the flutes is the larger
+        // tool's to have cleared: only its moves can tell.
+        plan.report.reach_proof = gate.as_ref().map(|_| crate::reach::REACH_PROOF);
+        plan.move_depth = gate;
+        Ok(plan)
     }
     /// The plan of `prepare`, for a planner that uses it only to certify
     /// strokes against the region and to prove entries (engagement_front):
     /// its raster passes are never cut, so a `RampEntry` is not checked
     /// against them, and it admits its own entries and lists the areas no
     /// entry reaches (#310) instead of refusing them here.
+    /// `depth_reserve_mm`: as `prepare_layer`'s.
     pub(crate) fn prepare_region_guides(
         op: PocketOperation,
         assembly: &ToolAssembly,
         stock: &StockSpec,
         initial: Vec3,
         first_motion_id: u64,
+        depth_reserve_mm: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         Self::prepare_core(
@@ -1789,7 +1818,8 @@ impl PocketPlan {
             first_motion_id,
             GuideMode::Region,
             0.,
-            0.,
+            depth_reserve_mm,
+            false,
             cancel,
         )
     }
@@ -1824,9 +1854,12 @@ impl PocketPlan {
             },
             entry_margin_mm,
             depth_reserve_mm,
+            false,
             cancel,
         )
     }
+    /// `per_move_depth`: a depth over the cutting length is checked on every
+    /// feed move against the committed stock (`move_depth`), not here.
     #[allow(clippy::too_many_arguments)]
     fn prepare_core(
         op: PocketOperation,
@@ -1837,6 +1870,7 @@ impl PocketPlan {
         mode: GuideMode,
         entry_margin_mm: f64,
         depth_reserve_mm: f64,
+        per_move_depth: bool,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
         if cancel.is_cancelled() {
@@ -1872,9 +1906,16 @@ impl PocketPlan {
             (
                 op.stepdown_mm - depth_reserve_mm
                     <= cutter.cutting_length_mm + reserve_slack(depth_reserve_mm),
-                format!(
-                    "stepdown_mm {} exceeds the cutting length {}",
-                    op.stepdown_mm, cutter.cutting_length_mm
+                crate::reach::ReachRefusal::of_stepdown(
+                    &op.id,
+                    &op.tool,
+                    [op.top_z_mm, target],
+                    op.stepdown_mm,
+                    cutter.cutting_length_mm,
+                    format_args!(
+                        "stepdown_mm {} exceeds the cutting length {}",
+                        op.stepdown_mm, cutter.cutting_length_mm
+                    ),
                 ),
             ),
             (
@@ -1899,8 +1940,10 @@ impl PocketPlan {
                 ),
             ),
             (
-                cutter.shape.indexable().is_some()
-                    || op.top_z_mm - target <= cutter.cutting_length_mm,
+                per_move_depth
+                    || cutter.shape.indexable().is_some()
+                    || op.top_z_mm - target - depth_reserve_mm
+                        <= cutter.cutting_length_mm + reserve_slack(depth_reserve_mm),
                 crate::reach::ReachRefusal::cutting_length(
                     &op.id,
                     &op.tool,
@@ -2200,6 +2243,7 @@ impl PocketPlan {
             rest_long_links: 0,
             wall_passes: op.wall_passes.map(|w| w.count).filter(|c| *c > 1),
             row_runs: None,
+            reach_proof: None,
             depth_passes: passes,
             target_z_mm: target,
             xy_strokes: strokes.len(),
@@ -2276,6 +2320,7 @@ impl PocketPlan {
             expected_stock_generation: None,
             stock_top: None,
             entry_margin_mm: 0.,
+            move_depth: None,
             joined: [false; 2],
         };
         // Independent proof of the constructed path: every planned cutter-centre
@@ -3258,6 +3303,7 @@ impl PocketPlan {
             || self.report.empty_cuts.is_some()
             || self.stock_top.is_some()
             || self.cleared_link.is_some()
+            || self.move_depth.is_some()
             || self
                 .operation
                 .entry
@@ -3281,6 +3327,7 @@ impl PocketPlan {
             || self.report.empty_cuts.is_some()
             || self.stock_top.is_some()
             || self.cleared_link.is_some()
+            || self.move_depth.is_some()
         {
             if stock.spec() != &self.stock_spec
                 || stock.generation() == u64::MAX
@@ -3324,7 +3371,11 @@ impl PocketPlan {
             stock.request_sweep_receipts();
             self.rest_stock_identity.get_or_insert(stock.identity());
         }
-        let result = self.next_with_stock(Some(stock), cancel)?;
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None => self.next_with_stock(Some(stock), cancel)?,
+        };
+        let result = crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)?;
         if let (Some(bound), Some(motion)) = (&mut self.stock_top, &result) {
             bound.admit(motion)?;
             bound.expect_commit(motion);
@@ -3338,7 +3389,8 @@ impl PocketPlan {
         if (self.operation.rest_tolerance_mm.is_some()
             || self.operation.entry.is_some()
             || self.report.empty_cuts.is_some()
-            || self.stock_top.is_some())
+            || self.stock_top.is_some()
+            || self.move_depth.is_some())
             && result.is_some()
         {
             self.expected_stock_generation = Some(stock.generation() + 1);

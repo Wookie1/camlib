@@ -268,6 +268,7 @@ mod tests {
             &stock,
             manifest.initial_position_mm,
             1,
+            0.,
             &crate::stock::NEVER,
         )
         .unwrap();

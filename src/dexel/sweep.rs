@@ -862,6 +862,23 @@ impl DexelStock {
         }
         stats.changed_rays = changes.len();
         let (view_changes, _) = self.validate(&changes)?;
+        // Between walls the levels above cut, columns partly in a wall count as
+        // material over the flutes; the passes themselves tell that nothing
+        // stands there (as off +Z below, #727).
+        let undercut = if undercut > 0
+            && axis == Axis::PosZ
+            && !tool.cutter().definition().undercuts()
+            && self.view.flutes_end_clearance(
+                motion,
+                profile.radius,
+                profile.cutting,
+                &mut { options.max_cell_visits },
+                cancel,
+            )? {
+            0
+        } else {
+            undercut
+        };
         // A cutter that narrows toward the spindle leaves material above its
         // widest section in its footprint: never a height-field move.
         let buried = undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().undercuts();
@@ -955,35 +972,24 @@ impl DexelStock {
         if clear {
             return Ok(());
         }
-        if let Some((local, frame)) = setup {
-            // The cleared passes hold what is no wider than the cutter; a
-            // wider part (a holder) still needs the rays.
+        // The cleared passes hold what is no wider than the cutter; a wider
+        // part (a holder) still needs the rays, along +Z as off it.
+        let mut work = kernel.max_visits.saturating_sub(kernel.visits);
+        let size = [profile.radius, profile.cutting];
+        let held = match setup {
+            Some((local, frame)) => self.cleared_above(local, frame, size, work, cancel)?,
+            None => self
+                .view
+                .flutes_end_clearance(motion, size[0], size[1], &mut work, cancel)?,
+        };
+        if held {
             let wide: Vec<Piece> = profile
                 .pieces
                 .iter()
                 .filter(|p| p.r[0].max(p.r[1]) > profile.radius)
                 .copied()
                 .collect();
-            let work = kernel.max_visits.saturating_sub(kernel.visits);
-            if self.cleared_above(
-                local,
-                frame,
-                [profile.radius, profile.cutting],
-                work,
-                cancel,
-            )? && (wide.is_empty() || Self::grid_clear(kernel, &wide, chords, cancel)?)
-            {
-                return Ok(());
-            }
-        } else {
-            let mut work = kernel.max_visits.saturating_sub(kernel.visits);
-            if self.view.history_clearance(
-                motion,
-                profile.radius,
-                profile.cutting,
-                &mut work,
-                cancel,
-            )? {
+            if wide.is_empty() || Self::grid_clear(kernel, &wide, chords, cancel)? {
                 return Ok(());
             }
         }

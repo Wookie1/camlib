@@ -235,7 +235,10 @@ impl PocketFrontPlan {
          -> Result<EngagementFrontPlan, String> {
             let Level { level, z, spec } = at;
             let cut_depth = spec.max_mm[2] - z;
-            if cut_depth > tool.cutter.cutting_length_mm {
+            // (The guard over the level above is not depth of cut, #611.)
+            if cut_depth - guard
+                > tool.cutter.cutting_length_mm + crate::pocket::reserve_slack(guard)
+            {
                 return Err(crate::reach::ReachRefusal::cutting_length(
                     &pocket.id,
                     &tool.id,
@@ -255,22 +258,22 @@ impl PocketFrontPlan {
             layer.stepdown_mm = spec.max_mm[2] - z;
             layer.bottom_allowance_mm = 0.;
             layer.entry = entry.clone();
-            Ok(
-                EngagementFrontPlan::prepare(layer, tool, spec, initial, width, climb, cancel)
-                    .map_err(|e| format!("adaptive pocket level {level} at Z{z}: {e}"))?
-                    // A pocket's walls are finished surfaces.
-                    .with_wall_pass(true)
-                    .with_corner_engagement_limit(op.max_corner_engagement_deg)
-                    // A pocket is asked to clear its whole region: an area of it
-                    // no entry reaches refuses the level, as `Pocket` refuses one
-                    // (#250, `crate::entry::UnenteredArea`).
-                    .with_unentered_refused(true)
-                    // Each level proves its own rapid descents and fast links from
-                    // the stock committed when it plans them, as a roughing layer
-                    // does: the level's operation is built the same way (its top the
-                    // stock top, or just above the level before it).
-                    .with_motion_options(motion),
+            Ok(EngagementFrontPlan::prepare_layer(
+                layer, tool, spec, initial, width, climb, guard, cancel,
             )
+            .map_err(|e| format!("adaptive pocket level {level} at Z{z}: {e}"))?
+            // A pocket's walls are finished surfaces.
+            .with_wall_pass(true)
+            .with_corner_engagement_limit(op.max_corner_engagement_deg)
+            // A pocket is asked to clear its whole region: an area of it
+            // no entry reaches refuses the level, as `Pocket` refuses one
+            // (#250, `crate::entry::UnenteredArea`).
+            .with_unentered_refused(true)
+            // Each level proves its own rapid descents and fast links from
+            // the stock committed when it plans them, as a roughing layer
+            // does: the level's operation is built the same way (its top the
+            // stock top, or just above the level before it).
+            .with_motion_options(motion))
         };
         // The cutter fits nowhere in the region: the pocket can do nothing it
         // was asked to (#250).

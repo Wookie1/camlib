@@ -132,6 +132,10 @@ pub struct FacingReport {
     pub row_engagement_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row_engagement_fraction: Option<f64>,
+    /// How facing deeper than the flutes is admitted (#727); absent where
+    /// the flutes reach its whole depth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_proof: Option<&'static str>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -178,6 +182,9 @@ pub struct FacingPlan {
     report: FacingReport,
     /// How the run splits a straight-up retract out of the cut (#441).
     lift_split: Option<crate::lift::Lifts>,
+    /// Facing deeper than the flutes (#727): what each feed move really cuts
+    /// is checked against the committed stock, before it is handed out.
+    move_depth: Option<crate::reach::DepthGate>,
 }
 const PLANNING_CANCELLED: &str = "facing planning cancelled";
 
@@ -462,26 +469,17 @@ impl FacingPlan {
                     ),
                 ),
                 (
-                    cutter.shape.indexable().is_some()
-                        || spec.max_mm[2] - op.floor_z_mm <= cutter.cutting_length_mm - guard,
-                    crate::reach::ReachRefusal::cutting_length(
+                    op.stepdown_mm > guard && op.stepdown_mm <= cutter.cutting_length_mm,
+                    crate::reach::ReachRefusal::of_stepdown(
                         &op.id,
                         &op.tool,
-                        spec.max_mm[2],
-                        op.floor_z_mm,
+                        [spec.max_mm[2], op.floor_z_mm],
+                        op.stepdown_mm,
                         cutter.cutting_length_mm,
-                    )
-                    .error(format_args!(
-                        "facing depth {} below the stock top exceeds the cutting length {}",
-                        spec.max_mm[2] - op.floor_z_mm,
-                        cutter.cutting_length_mm
-                    )),
-                ),
-                (
-                    op.stepdown_mm > guard && op.stepdown_mm <= cutter.cutting_length_mm,
-                    format!(
-                        "stepdown_mm {} must be positive and at most the cutting length {}",
-                        op.stepdown_mm, cutter.cutting_length_mm
+                        format_args!(
+                            "stepdown_mm {} must be positive and at most the cutting length {}",
+                            op.stepdown_mm, cutter.cutting_length_mm
+                        ),
                     ),
                 ),
                 (
@@ -537,6 +535,21 @@ impl FacingPlan {
                 ),
             ],
         )?;
+        // Facing deeper than the flutes is cut in levels within them, each
+        // move checked against the stock the levels above left (#727). (An
+        // indexable cutter's reach is judged by its own rules.)
+        let depths = [spec.max_mm[2], op.floor_z_mm];
+        let move_depth = if cutter.shape.indexable().is_some() {
+            None
+        } else {
+            crate::reach::DepthGate::deeper_than_the_flutes(
+                &op.id,
+                assembly,
+                depths,
+                guard,
+                op.tolerance_mm,
+            )?
+        };
         let axis = if op.axis == TraverseAxis::X { 0 } else { 1 };
         let cross = 1 - axis;
         let low = spec.min_mm[axis] - r - op.entry_air_gap_mm - guard;
@@ -686,6 +699,7 @@ impl FacingPlan {
             around_limits: None,
             row_engagement_mm: engagement,
             row_engagement_fraction: engagement.map(|w| w / (2. * floor_r)),
+            reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
         };
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,
@@ -717,6 +731,7 @@ impl FacingPlan {
             expected_generation: None,
             report,
             lift_split: None,
+            move_depth,
         })
     }
     /// Facing with limits (#411, #422). Limits that cannot touch anything the
@@ -892,7 +907,11 @@ impl FacingPlan {
         {
             return Err("commit preceding facing motion to matching stock before planning".into());
         }
-        let motion = self.next_motion(Some(stock), cancel)?;
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None => self.next_motion(Some(stock), cancel)?,
+        };
+        let motion = crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)?;
         if motion.is_some() {
             self.expected_generation = Some(stock.generation() + 1);
         }

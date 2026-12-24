@@ -34,6 +34,7 @@ modules! {
     curved_surfaces,
     cutter_profiles,
     deburr,
+    deep_levels,
     dexel,
     dexel_pose,
     dexel_stream,

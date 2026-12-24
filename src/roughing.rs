@@ -1375,7 +1375,9 @@ impl LayerPlan {
     }
 }
 pub struct RoughingPlan {
-    depth_parts: Vec<(crate::verification::ToolPart, f64, f64)>,
+    /// The sections above the flutes: bottom, largest radius, and whether it
+    /// starts where the flutes end, no wider than the cutter.
+    depth_parts: Vec<(f64, f64, bool)>,
     /// The per-move reach check for the sections above the flutes, when the
     /// stock stands higher above the floor than the cutting length.
     move_depth: Option<crate::reach::MoveDepth>,
@@ -2057,13 +2059,14 @@ impl RoughingPlan {
                     cutting_sense,
                     ..
                 } => LayerPlan::Engagement(Box::new(
-                    EngagementFrontPlan::prepare(
+                    EngagementFrontPlan::prepare_layer(
                         pocket,
                         tool,
                         &shape.spec,
                         initial,
                         max_radial_engagement_mm,
                         cutting_sense.unwrap_or(CuttingSense::Climb) == CuttingSense::Climb,
+                        depth_reserve,
                         &cancel,
                     )?
                     .with_motion_options(front)
@@ -2451,7 +2454,12 @@ impl RoughingPlan {
                 crate::verification::parts(&prepared_tool)?
                     .into_iter()
                     .filter(|p| p.kind != crate::verification::ToolPart::Cutter)
-                    .map(|p| (p.kind, p.min, p.radius.at(p.min).max(p.radius.at(p.max))))
+                    .map(|p| {
+                        let radius = p.radius.at(p.min).max(p.radius.at(p.max));
+                        let c = &tool.cutter;
+                        let end = p.min == c.cutting_length_mm && radius <= c.diameter_mm / 2.;
+                        (p.min, radius, end)
+                    })
                     .collect()
             } else {
                 vec![]
@@ -2601,7 +2609,7 @@ impl RoughingPlan {
                 let bounds = m.curve.prepare(self.height_guard_mm / 16.)?.bounds();
                 let mut clearance_work = u64::MAX;
                 let mut unproven = false;
-                for &(_, height, radius) in &self.depth_parts {
+                for &(height, radius, flutes_end) in &self.depth_parts {
                     let pad = radius + self.height_guard_mm;
                     let rect = [
                         [bounds.min[0] - pad, bounds.min[1] - pad],
@@ -2616,7 +2624,11 @@ impl RoughingPlan {
                         // it repeats, or the union of those it runs between
                         // (#200). The stock sweep's cutting-length check and
                         // stock-contact verification ask the same question.
-                        || stock.history_clearance(&m, radius, height, &mut clearance_work, cancel)?
+                        || if flutes_end {
+                            stock.flutes_end_clearance(&m, radius, height, &mut clearance_work, cancel)?
+                        } else {
+                            stock.history_clearance(&m, radius, height, &mut clearance_work, cancel)?
+                        }
                     {
                         continue;
                     }

@@ -197,6 +197,10 @@ pub struct ContourReport {
     /// Passes along the wall at each depth, when more than one (#618).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wall_passes: Option<u32>,
+    /// How a contour deeper than the flutes is admitted (#727); absent
+    /// where the flutes reach its whole depth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_proof: Option<&'static str>,
 }
 /// One stretch of a loop the cutter cannot follow, and the material it
 /// leaves standing there (#545).
@@ -346,6 +350,9 @@ fn unreached_material(
 pub struct ContourPlan {
     motion: crate::profiles::ProfileMotion,
     report: ContourReport,
+    /// A contour deeper than the flutes (#727): what each feed move really
+    /// cuts is checked against the committed stock, before it is handed out.
+    move_depth: Option<crate::reach::DepthGate>,
 }
 use crate::profiles::{ProfileDepths, ProfileMotion, ProfileSettings};
 impl ContourPlan {
@@ -353,6 +360,32 @@ impl ContourPlan {
         op: ContourOperation,
         assembly: &ToolAssembly,
         spec: &StockSpec,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        Self::prepare_over(op, assembly, spec, None, initial, first_id, cancel)
+    }
+    /// Plans against the stock the earlier operations left (#727), which
+    /// matters to a contour deeper than the flutes alone: the kept material
+    /// is taken to stand as high as that stock does, not to the top of the
+    /// original one.
+    pub fn prepare_with_stock(
+        op: ContourOperation,
+        assembly: &ToolAssembly,
+        stock: &Stock,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let spec = stock.spec();
+        Self::prepare_over(op, assembly, spec, Some(stock), initial, first_id, cancel)
+    }
+    fn prepare_over(
+        op: ContourOperation,
+        assembly: &ToolAssembly,
+        spec: &StockSpec,
+        stock: Option<&Stock>,
         initial: Vec3,
         first_id: u64,
         cancel: &impl CancelSignal,
@@ -473,19 +506,11 @@ impl ContourPlan {
                     ),
                 ),
                 (
-                    cutter.shape.indexable().is_some() || spec.max_mm[2] - target <= cutter.cutting_length_mm - guard,
-                    crate::reach::ReachRefusal::cutting_length(&op.id, &op.tool, spec.max_mm[2], target, cutter.cutting_length_mm).error(format_args!(
-                        "contour depth {} below the stock top exceeds the cutting length {}",
-                        spec.max_mm[2] - target,
-                        cutter.cutting_length_mm
-                    )),
-                ),
-                (
                     op.stepdown_mm > guard && op.stepdown_mm <= cutter.cutting_length_mm,
-                    format!(
-                        "stepdown_mm {} must be positive and at most the cutting length {}",
+                    crate::reach::ReachRefusal::of_stepdown(&op.id, &op.tool, [spec.max_mm[2], target], op.stepdown_mm, cutter.cutting_length_mm, format_args!(
+                        "stepdown_mm {} must be positive and at most the cutting length {} (a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: a deeper wall is cut in levels, or with longer flutes)",
                         op.stepdown_mm, cutter.cutting_length_mm
-                    ),
+                    )),
                 ),
                 (
                     op.clearance_z_mm > spec.max_mm[2] + guard && op.clearance_z_mm.abs() <= 1e6,
@@ -542,6 +567,20 @@ impl ContourPlan {
                 ),
             ],
         )?;
+        // A contour deeper than the flutes is cut in levels within them, each
+        // move checked against the stock the levels above left (#727). (An
+        // indexable cutter's reach is judged by its own rules.)
+        let move_depth = if cutter.shape.indexable().is_some() {
+            None
+        } else {
+            crate::reach::DepthGate::deeper_than_the_flutes(
+                &op.id,
+                assembly,
+                [spec.max_mm[2], target],
+                guard,
+                op.tolerance_mm,
+            )?
+        };
         if let Some(wear) = op.clearance_wear_mm
             && (op.compensation != Compensation::Wear
                 || !wear.is_finite()
@@ -571,6 +610,12 @@ impl ContourPlan {
                     return Err(format!(
                         "contour {}: a ramp entry cannot be combined with holding tabs: the tool comes back down from a tab steeper than the ramp angle. Remove the entry or the tabs",
                         op.id
+                    ));
+                }
+                if move_depth.is_some() && op.compensation == Compensation::Wear {
+                    return Err(format!(
+                        "contour {}: a ramp entry deeper than the cutting length {} cannot be combined with wear compensation: at each level the tool goes out over the lead-out and comes back the same way, and a control does not turn back on a compensated path. Remove the entry (each level is then entered by its own plunge and lead-in), or use a tool with longer flutes",
+                        op.id, cutter.cutting_length_mm
                     ));
                 }
                 Some(ramp.clone())
@@ -682,15 +727,28 @@ impl ContourPlan {
             [target, spec.max_mm[2]],
             cancel,
         )?;
+        let passes = ((spec.max_mm[2] - target) / op.stepdown_mm).ceil() as usize;
+        // Deeper than the flutes, a ramp is cut flat at each level (#727).
+        let ramp_levels = if ramp.is_some() && move_depth.is_some() {
+            crate::profiles::levels(spec.max_mm[2], target, op.stepdown_mm, passes)
+        } else {
+            vec![]
+        };
         if let Some(ramp) = &ramp {
             // Refused before any motion.
             for (index, ring) in loops.iter().enumerate() {
                 let length: f64 = ring.iter().map(crate::profiles::stroke_length).sum();
-                ramp.laps(length, spec.max_mm[2] - target, op.stepdown_mm)
-                    .map_err(|e| format!("contour {}, loop {index}: {e}", op.id))?;
+                let mut above = spec.max_mm[2];
+                for &level in ramp_levels
+                    .iter()
+                    .chain(ramp_levels.is_empty().then_some(&target))
+                {
+                    ramp.laps(length, above - level, op.stepdown_mm)
+                        .map_err(|e| format!("contour {}, loop {index}: {e}", op.id))?;
+                    above = level;
+                }
             }
         }
-        let passes = ((spec.max_mm[2] - target) / op.stepdown_mm).ceil() as usize;
         // A ramp is one continuous descent per loop, not a pass per level.
         let passes = if ramp.is_some() {
             passes.min(1)
@@ -703,13 +761,30 @@ impl ContourPlan {
                     .into(),
             );
         }
+        // How high material kept in place is taken to stand: over the stock's
+        // whole height; for a contour deeper than the flutes, whose shank and
+        // holder come down beside it, no higher than the committed stock's
+        // bounds about it. (Never below the flutes, whose way is held off it
+        // whatever stands there.)
+        let standing = |region: &PlanarRegion| -> Result<f64, String> {
+            let (Some(stock), true) = (stock, move_depth.is_some()) else {
+                return Ok(spec.max_mm[2]);
+            };
+            let mut top = target + cutter.cutting_length_mm - 2. * guard;
+            for c in &region.components {
+                let [lo, hi] = verification::boundary_bounds(&c.outer);
+                top = top.max(stock.highest_within_box(lo, hi, 0., cancel)?);
+            }
+            Ok(top.min(spec.max_mm[2]))
+        };
+        let part_top = standing(source.definition())?;
         // Checked part by part (only the parts the tool can reach).
         let scene = verification::ComponentScenes::new(
             "contour-source",
             &op.id,
             "retained-part",
             source.definition(),
-            [spec.min_mm[2], spec.max_mm[2]],
+            [spec.min_mm[2], part_top],
             verification::Options {
                 tolerance_mm: op.tolerance_mm,
                 spatial_resolution_mm: (op.boundary_tolerance_mm / 16.).max(op.tolerance_mm),
@@ -733,12 +808,13 @@ impl ContourPlan {
                     .collect::<Result<Vec<_>, String>>()
                     .map_err(|e| format!("contour {}: protect: {e}", op.id))?
                     .concat();
+                let top = standing(prepared.definition())?;
                 let scenes = verification::ComponentScenes::new(
                     "contour-protect",
                     &op.id,
                     "protected-material",
                     prepared.definition(),
-                    [spec.min_mm[2], spec.max_mm[2]],
+                    [spec.min_mm[2], top],
                     verification::Options {
                         tolerance_mm: op.tolerance_mm,
                         spatial_resolution_mm: (op.boundary_tolerance_mm / 16.)
@@ -750,6 +826,7 @@ impl ContourPlan {
                     scenes.with_register_wear(op.clearance_wear_mm.unwrap_or(0.)),
                     prepared,
                     edges,
+                    top,
                 ))
             }
         };
@@ -772,7 +849,7 @@ impl ContourPlan {
             if let Some(report) = checked.unclear {
                 return Ok::<_, String>(Some((report, false)));
             }
-            if let Some((scenes, _, _)) = &protect {
+            if let Some((scenes, ..)) = &protect {
                 let checked = scenes.verify_motion(&tool, &motion, cancel)?;
                 nodes += checked.nodes;
                 tests += checked.boundary_tests;
@@ -891,7 +968,7 @@ impl ContourPlan {
                     let regions = std::iter::once(("the part", &source)).chain(
                         protect
                             .as_ref()
-                            .map(|(_, region, _)| ("the protected material (protect)", region)),
+                            .map(|(_, region, ..)| ("the protected material (protect)", region)),
                     );
                     for (name, region) in regions {
                         let q = region.query([p[0], p[1]])?;
@@ -935,6 +1012,29 @@ impl ContourPlan {
                             w.tip_mm[0], w.tip_mm[1], w.tip_mm[2]
                         )
                     });
+                // Deeper than the flutes, what is over them comes down beside
+                // the kept material too (#727): a holder wider than the way
+                // the cutter cuts is the tool's reach, not the path's fit.
+                if let Some(f) = check.findings.first()
+                    && let Some(part) = f.part.filter(|p| *p != verification::ToolPart::Cutter)
+                {
+                    let (what, top) = match &protect {
+                        Some((.., top)) if protected => ("the protected material (protect)", *top),
+                        _ => ("the part it keeps", part_top),
+                    };
+                    return Err(reach_refusal(
+                        &op,
+                        assembly,
+                        &tool,
+                        index,
+                        part,
+                        f.holder_section,
+                        what,
+                        [top, target],
+                        check.status == verification::Status::Violation,
+                        &at,
+                    )?);
+                }
                 let verdict = if check.status == verification::Status::Violation {
                     "would cut into the part"
                 } else {
@@ -949,7 +1049,7 @@ impl ContourPlan {
                             op.id
                         ));
                     }
-                    let (_, region, edges) = protect.as_ref().unwrap();
+                    let (_, region, edges, _) = protect.as_ref().unwrap();
                     return Err(protect_refusal(
                         &op.id,
                         index,
@@ -1097,7 +1197,14 @@ impl ContourPlan {
             diagnostics: diagnostics.into_iter().chain(moved).collect(),
             unreached_material: unreached,
             wall_passes: op.wall_passes.map(|w| w.count).filter(|c| *c > 1),
+            reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
         };
+        if !ramp_levels.is_empty() {
+            report.diagnostics.push(format!(
+                "ramp entry deeper than the flutes: the descent is cut flat round each loop at {} levels, and the way of the lead-out with it",
+                ramp_levels.len()
+            ));
+        }
         let heights = crate::heights::Heights::resolve(
             op.clearance_z_mm,
             op.retract_z_mm,
@@ -1252,6 +1359,7 @@ impl ContourPlan {
         if let Some(ramp) = ramp {
             motion.ramp_feed = ramp.feed_mm_min.unwrap_or(op.plunge_mm_min);
             motion.entry_ramp = Some(ramp);
+            motion.ramp_levels = ramp_levels;
         }
         if let Some(limits) = limits {
             motion.limits = Some(crate::limits::PreparedLimits::new(
@@ -1273,7 +1381,11 @@ impl ContourPlan {
                 }
             }
         }
-        Ok(Self { motion, report })
+        Ok(Self {
+            motion,
+            report,
+            move_depth,
+        })
     }
 
     pub fn report(&self) -> &ContourReport {
@@ -1312,11 +1424,68 @@ impl ContourPlan {
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
-        let motion = self.motion.next(stock, cancel)?;
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None => self.motion.next(stock, cancel)?,
+        };
+        let motion = crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)?;
         self.report.cut_edges_emitted = self.motion.cuts;
         self.report.loops_completed = self.motion.closed_loops;
         Ok(motion)
     }
+}
+
+/// The refusal of a contour whose neck, shank or holder would come down into
+/// material it keeps (`what`, taken to stand up to `top`), as the tool's
+/// reach: which part, and the depths (#727).
+#[allow(clippy::too_many_arguments)]
+fn reach_refusal(
+    op: &ContourOperation,
+    assembly: &ToolAssembly,
+    tool: &crate::tool::PreparedAssembly,
+    index: usize,
+    part: verification::ToolPart,
+    holder: Option<usize>,
+    what: &str,
+    [top, target]: [f64; 2],
+    certain: bool,
+    at: &str,
+) -> Result<String, String> {
+    use crate::reach::{ReachLimit, ReachRefusal};
+    let bottom = verification::parts(tool)?
+        .iter()
+        .filter(|p| p.kind == part && p.holder == holder)
+        .map(|p| p.min)
+        .fold(f64::INFINITY, f64::min);
+    let (limit, name) = match part {
+        verification::ToolPart::Neck => (ReachLimit::Neck, "neck".to_string()),
+        verification::ToolPart::Holder => (
+            ReachLimit::Holder,
+            holder.map_or("holder".into(), |h| format!("holder section {h}")),
+        ),
+        _ => (ReachLimit::Shank, "shank".to_string()),
+    };
+    Ok(ReachRefusal {
+        operation: op.id.clone(),
+        tool: assembly.id.clone(),
+        limit,
+        holder_section: holder,
+        depth_needed_mm: top - target,
+        depth_available_mm: bottom,
+        top_z_mm: top,
+        z_mm: target,
+    }
+    .error(format_args!(
+        "contour {}, loop {index}: the tool {} {name} (from {bottom} mm above the tip) {} {what}{at}, which is taken to stand up to Z{top}: the tip must reach {} mm below that, to Z{target}; use an assembly whose {name} stands higher (longer flutes or stickout) or is slimmer, or clear that stock first",
+        op.id,
+        assembly.id,
+        if certain {
+            "would meet"
+        } else {
+            "is not shown clear of"
+        },
+        top - target
+    )))
 }
 
 /// A move's path in plan, as exact lines and arcs (arcs in pieces of at

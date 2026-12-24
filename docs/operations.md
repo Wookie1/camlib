@@ -138,6 +138,9 @@ must respect the assembly's maximum depth of cut. See
 `bottom_allowance_mm` (#618) leaves floor stock for a finish pass afterwards,
 the same name and meaning as on Pocket, Contour and Roughing. The passes face
 down to `floor_z_mm` plus the allowance, which must stay below the stock top.
+
+More than the flutes' length can be faced off in levels within them (see
+[Deeper than the flutes](#deeper-than-the-flutes)).
 Stepdowns, the cutting-length check and the limits all use that raised floor.
 The report's `target_z_mm` is the raised floor, and `bottom_allowance_mm`
 repeats the allowance. None or 0 leaves no floor stock.
@@ -408,7 +411,7 @@ without a word:
 
 **A top below the remaining stock** (`Pocket` and `AdaptivePocket`, issue
 #129). `top_z_mm` may be below the stock's original top when earlier
-operations removed the material: the depth (and the cutting-length check) is
+operations removed the material: the depth (and whether the flutes reach it) is
 then measured from `top_z_mm`, and an `AdaptivePocket` plans its first level
 from it (#344), so no level is deeper than `stepdown_mm`. Every stock cell
 meeting the `region` must be at or below it, within the stock model's band
@@ -446,6 +449,48 @@ This is conservative (every pose at the lowest tip anywhere in the region);
 configure stock-contact checking (`StreamChecks(stock_contact=...)`) to check
 every move's assembly against the actual stock independently.
 
+### Deeper than the flutes
+
+`Pocket`, `RestPocket`, `Contour`, `TrochoidalSlot`, `Bore`, `Facing`, `Trace`
+and `Flat` go deeper than the cutter's cutting length (#727) where every level
+cuts within it and what is over the flutes is clear: 24 mm in levels of 8 under
+flutes of 10, with a shank as wide as the cutter or a slimmer neck. (Roughing's
+layers, `AdaptivePocket`, `Parallel` and `Waterline` have their own words on it.)
+
+- Every feed move is checked against the stock as it is then, before it is
+  handed out: at the move's lowest tip, no stock may stand higher than the
+  flutes reach within the cutter's radius, nor under the neck, the shank or a
+  holder section. It is the check [Parallel](#parallel-finishing-parallel)
+  makes, whole stock cells first and then the proof by the committed passes
+  described under [3D roughing](#3d-roughing-roughing-restroughing): a part over
+  the flutes may pass exactly where the cutter has been, and nowhere else. The
+  report's `reach_proof` says it is in force.
+- `stepdown_mm` is at most the cutting length; more is refused before any
+  motion. At levels as deep as the flutes are long, the shank or neck starts
+  exactly on the floor the level above left, or at the stock's top, and is
+  proven there. Only what is no wider than the cutter and starts where the
+  flutes end may: a holder, or a shank wider than the cutter, has a face that
+  would rub, and must stay clear. (The same in `Roughing` and
+  `AdaptivePocket`.)
+- A pass cuts what stands beside the whole tool, also where it takes only the
+  allowance other passes left: one finishing pass at full depth along a wall
+  higher than the flutes would leave the allowance above them, or rub it off
+  with the shank. Finish such a wall in levels.
+- The first move that would meet stock is refused with a typed reach refusal
+  naming the operation, the part (the flutes, the neck, the shank or the
+  holder section), the move, the stock cell in the way and how high it stands.
+  The moves before it have run; the run stops there and no program is written.
+  Use a longer stickout or a slimmer holder for a holder that would meet the
+  stock's top, and a smaller `stepdown_mm`, longer flutes or a neck otherwise.
+- The proof reads the flat passes flat cutters made in this run. Of what a ball
+  or bull nose cut (a `Trace` with one too), what was cut before the run began,
+  and in a setup tilted off tri-dexel stock's +Z, only whole stock cells tell: a
+  wall in a cell that is partly cut counts at its full height.
+- Indexable cutters keep the limits their maker declares
+  ([indexable geometry](indexable-geometry.md)).
+
+A depth the flutes reach is planned without any of this, as before.
+
 **Reach refusals are typed.** When a tool cannot reach the depth an operation
 needs, the run raises `camlib.simulation.ReachRefused` (a `SimulationError`)
 whose `refusal` is a `ReachRefusal`: `operation`, `tool`, `limit`
@@ -453,10 +498,12 @@ whose `refusal` is a `ReachRefusal`: `operation`, `tool`, `limit`
 `holder_section`), `depth_needed_mm`, `depth_available_mm`, `top_z_mm` (the
 material top the depth is measured from: the operation's top, or the
 obstruction's) and `z_mm` (the lowest tip Z needed); `depth_needed_mm =
-top_z_mm - z_mm`. Pocket, adaptive pocket, slot, contour, drilling, bore,
-facing, chamfer, waterline, trace, parallel finishing and roughing layers
-refuse their cutting-length depth this way, and pockets their neck, shank and
-holder sections. Parallel finishing and waterline, when the remaining stock
+top_z_mm - z_mm`. Drilling, chamfer, adaptive pocket and roughing layers
+refuse their cutting-length depth this way, and pockets the neck, shank and
+holder sections that stock beside a low region would meet. The operations under
+[Deeper than the flutes](#deeper-than-the-flutes) refuse levels as deep as the
+flutes, and then the move whose flutes, neck, shank or holder would meet stock.
+Parallel finishing and waterline, when the remaining stock
 stands taller than the flutes, refuse a feed move whose neck, shank or holder
 section would meet that stock the same way (`z_mm` is the tip height the
 obstruction was judged at: the move's lowest tip, or for a straight move the
@@ -1283,6 +1330,18 @@ inside of holes (`"holes"`) or both (`"all"`). Optional tangent leads
 (`lead_in_mm`, `lead_out_mm`) and allowances. It cuts a band one tool wide
 next to the wall, not all the stock outside it.
 
+A wall higher than the flutes is cut in levels within them (see
+[Deeper than the flutes](#deeper-than-the-flutes)). Leads, tabs, wall passes and
+lifts over avoid areas are checked like the cut. Two things are its own:
+- The part to keep and `protect` are known before any motion. A neck, shank or
+  holder that would come down on them (the holder over a part it stands beside)
+  is refused then, with a typed reach refusal. They are taken to stand as high
+  as the committed stock does about them.
+- A level that rises onto a tab needs a level cut flat round the whole loop,
+  over the tabs' top, no more than the cutting length above it. Tabs higher than
+  a stepdown can leave none, and the move up to the tab (or down from it) is
+  then refused: use lower tabs or a smaller `stepdown_mm`.
+
 `wall_passes=WallPasses(count, stepover_mm)` (#618) cuts `count` passes along
 the wall `stepover_mm` apart (at most the cutter diameter), as established
 CAM's "multiple passes". At every depth the outermost pass runs first and the
@@ -1443,7 +1502,11 @@ one continuous ramp around each loop, from the stock top to the floor (see
 [Ramp entry](#ramp-entry-rampentry)), at no more than the angle and no more
 than `stepdown_mm` per lap, followed by one lap at the floor. Not combined with
 tabs or with limits that block part of a loop (both refused before any
-motion).
+motion). Deeper than the flutes, the descent is cut flat round the loop at every
+level (each `stepdown_mm`), since what is over the flutes may come down only
+where the way was cut flat, and there the tool goes out over the lead-out and
+back, which clears it for the levels below. With wear compensation that is
+refused: a control does not turn back on a compensated path.
 
 ### A mesh part's outline: `Engine.silhouette_region`
 
@@ -1703,6 +1766,11 @@ Required: `centers_mm`, `diameter_mm`, `floor_z_mm`, `stepdown_mm`,
   covers the whole depth, and at every layer otherwise. The circle is a
   single arc, so its roundness is the arc's own accuracy (`tolerance_mm`);
   the report gives `finish_circles`.
+- A bore deeper than the flutes is cut in layers within them (see
+  [Deeper than the flutes](#deeper-than-the-flutes)). The spiral then cuts the
+  full circle at the seed radius at every layer, with a pass through the hole's
+  centre: what is over the flutes comes down there in the next turn, and the
+  ramp a turn leaves would stand under it.
 - Measured on the benchmark's 12 mm bores with a 4 mm end mill, two rings in
   three layers (`thread-milling`'s bore against `bore-spiral`): feed path 185
   to 158 mm, cycle 19.564 to 16.780 s, and 18.829 s with a 0.2 mm finishing
@@ -1920,6 +1988,12 @@ TrochoidalSlot("s", tool, None, None, 6, 10, 8, 1, 12,
 
 - `path_mm` vertices are `(x, y, bulge_to_next)`, bulge = tan(sweep / 4) in
   [-1, 1] (at most a half turn per arc, as in `Boundary`); the last bulge is 0.
+- A slot deeper than the flutes is cut in passes within them (see
+  [Deeper than the flutes](#deeper-than-the-flutes)). Between its orbits a pass
+  leaves cusps on the walls, up to `boundary_tolerance_mm`; the shank clears
+  them in the next pass because its orbits are the same ones. So every pass
+  keeps the closed-form step: advances are not measured against earlier cuts
+  there (below).
 - The engagement limit holds on curves too: after each orbit, everything left
   lies outside its disk, and the next link and orbit stay within the chord to
   the next station plus the orbit radius, so `max_engagement_deg` bounds the
@@ -2082,6 +2156,11 @@ sloped floor away. This is the ramp `Contour` uses on its loops (FreeCAD
 CAM's helix ramp on a closed path: whole laps, bound by the angle and by a
 pitch per turn). The angle has no default: declare what the tool and material
 take.
+
+More than the flutes' length below the stock's top (a deep groove in levels, or
+an engraving on a floor cleared before it), every move is checked as under
+[Deeper than the flutes](#deeper-than-the-flutes), and a ramp is cut flat round
+the path at every level.
 
 Every path must be closed. An open path is refused by name (it has no lap to
 descend around): trace open paths in their own `Trace` without the entry. A
@@ -3022,6 +3101,12 @@ part, limit and live-stock checks. An explicit request with no reachable
 wall or with an unproven wall contour refuses. See Autodesk's
 [2D Offset Roughing reference](https://help.autodesk.com/view/fusion360/ENU/?contextId=MFG-REF-2D-POCKET-CMD)
 for floor selection, wall passes and radial stock to leave.
+
+A flat deeper below the stock's top than the flutes is finished where roughing
+left the tool room (see [Deeper than the flutes](#deeper-than-the-flutes)): keep
+`radial_stock_to_leave_mm` at least the radial stock roughing left. Its ramps
+then run along the pass, not on an arc in a vertical plane, which the committed
+passes do not prove.
 
 Required: `surface`, `floor_z_mm`, `stepover_mm`, `clearance_z_mm`. Finds the
 horizontal faces above `floor_z_mm` (faces within `level_tolerance_mm`, 0.001,

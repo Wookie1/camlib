@@ -815,7 +815,9 @@ fn invalid_reach_parameters_unsupported_tools_budgets_and_cancellation_reject() 
         .is_err()
     );
     t = tool();
-    t.cutter.cutting_length_mm = 4.;
+    // Less than a stepdown (3 mm): what the depth alone, over the flutes, no
+    // longer refuses (#727, `deep_levels.rs`).
+    t.cutter.cutting_length_mm = 2.5;
     assert!(
         PocketPlan::prepare(
             base.clone(),
