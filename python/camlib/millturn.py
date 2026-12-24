@@ -802,12 +802,11 @@ class MillTurnPost:
         if motion["feed_mm_min"] is not None and self.per_rev is None:
             blocks += self.set_feed_mode(self.feed_per_minute)
         if curve["kind"] == "line":
-            feed = self._turning_feed(motion)
             words = self.axis_words((end[0], 0, end[2]))
             if not words and not self.pending:
                 return blocks
             code = "G0" if motion["feed_mm_min"] is None else "G1"
-            return [*blocks, " ".join([code, *self._carried(), *words, *feed])]
+            return [*blocks, " ".join([code, *self._carried(), *words, *self._turning_feed(motion)])]
         return blocks + self.arc(curve, self._turning_feed(motion), self.tolerance(self.plan.job.turning.tolerance_mm))
 
     def tolerance(self, asked):
@@ -871,6 +870,9 @@ class MillTurnPost:
             if words:
                 blocks.append(" ".join(["G1", *words, *feed]))
                 feed = []
+        if feed:
+            # Nothing was long enough to be written: the feed is still to be said.
+            self.feed = None
         return blocks
 
     # Mill-turn events.
@@ -926,19 +928,23 @@ class MillTurnPost:
             return ["G0 " + " ".join(words)] if words else []
         if abs(c1 - c0) <= 1e-9:
             blocks = self.set_feed_mode(self.feed_per_minute)
-            feed = self.feed_word(block["feed_mm_min"])
             if curve["kind"] != "line":
-                return blocks + self.arc(curve, feed, self.machine.tolerance_mm)
+                return blocks + self.arc(curve, self.feed_word(block["feed_mm_min"]), self.machine.tolerance_mm)
+            # The feed is said with the words: a move too short to have any leaves it to the next (#746).
             words = self.axis_words(end)
-            return [*blocks, " ".join(["G1", *words, *feed])] if words else blocks
+            return [*blocks, " ".join(["G1", *words, *self.feed_word(block["feed_mm_min"])])] if words else blocks
         return self.turning_block(block)
 
     def turning_block(self, block):
         """X, Y, Z and C together, or C alone, in the time the block has: inverse time says exactly that."""
         if self.inverse_time is None:
+            if _only_c(block):
+                return ["G0 " + " ".join(self.axis_words(block["curve"]["end"], block["c_rad"][1]))]
             raise ValueError(
                 f"{block['operation']}: C and another axis move together at a feed, and this control has no word for "
-                "the time of such a block: run the operation in the control's polar or cylindrical mode, or indexed"
+                "the time of such a block: run the operation in the control's polar or cylindrical mode, or indexed. "
+                "(Holes, and straight cuts to, from or through the spindle's centre, move C by itself and run with "
+                "the joints path: give them an operation of their own.)"
             )
         blocks = self.set_feed_mode(self.inverse_time)
         words = self.axis_words(block["curve"]["end"], block["c_rad"][1])
@@ -961,6 +967,12 @@ class MillTurnPost:
 
     def tap_pitch(self, block):
         return block["feed_mm_min"] / self.live["rpm"]
+
+
+def _only_c(block):
+    """Whether C turns by itself at its full speed: the work under a tool that stands on the spindle's axis (#746)."""
+    curve = block["curve"]
+    return block["feed_mm_min"] is None and tuple(curve["start"]) == tuple(curve["end"])
 
 
 def _degrees_apart(a, b):
@@ -1489,6 +1501,9 @@ class _Match:
                         f"{what}: C ends at {math.degrees(c[1]):.4f}°, not {math.degrees(block['c_rad'][1]):.4f}°"
                     )
             role = "rapid" if block["feed_mm_min"] is None and block["kind"] in ("rapid", "shift") else "feed"
+            if move["role"] == "rapid" and len(actions) == 1 and _only_c(block):
+                # C alone at its full speed is a rapid too, whatever the plan calls it.
+                role = "rapid"
             if block["kind"] == "tap":
                 role = "tap"
             if move["role"] != role:
@@ -1501,7 +1516,7 @@ class _Match:
             elif role == "feed":
                 decoded = sum(a["seconds"] for a in actions)
                 slack = 5e-3 * block["seconds"] + 1e-3
-                if abs(block["c_rad"][1] - block["c_rad"][0]) <= 1e-9 and block["feed_mm_min"]:
+                if (polar or abs(block["c_rad"][1] - block["c_rad"][0]) <= 1e-9) and block["feed_mm_min"]:
                     # Timed by its length, which the rounding of both ends changes.
                     slack += 2 * self.machine.tolerance_mm / block["feed_mm_min"] * 60
                 if len(actions) == 1 and abs(decoded - block["seconds"]) > slack:

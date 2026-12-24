@@ -436,6 +436,26 @@ class DeepLevelsInEverySetup(unittest.TestCase):
                     a, b = exact.volume(), longer.volume()
                     self.assertLess(abs(a["removed_lower_mm3"] - b["removed_lower_mm3"]), 2)
 
+    def test_a_descent_is_rapid_as_far_as_with_long_flutes(self):
+        # The stock proves the hole under the cutter open; the level's own top, just above the level before it, was
+        # taken for nothing known yet, and the whole way down was fed (#747).
+        def program(operation):
+            moves, _, _, statuses = run(operation.tool, operation)
+            self.assertEqual(statuses, {"clear"})
+            return [(m["kind"], m["curve"]["start"], m["curve"]["end"]) for m in moves]
+
+        def clear(flutes, slimmer):
+            tool = mill(slimmer, flutes=flutes)
+            deep = dict(top_z_mm=TOP, floor_z_mm=FLOOR, stepdown_mm=8, stepover_mm=2, clearance_z_mm=36)
+            return camlib.AdaptivePocket("deep", tool, region(BLOCK), **deep, **FED)
+
+        wanted = program(clear(30, 0))
+        self.assertIn("plunge", {kind for kind, _, _ in wanted})
+        for slimmer in (0, 0.25):
+            for flutes in (8, 10):
+                with self.subTest(slimmer=slimmer, flutes=flutes):
+                    self.assertEqual(program(clear(flutes, slimmer)), wanted)
+
     def test_what_was_opened_from_a_raw_top_is_not_cleared_again(self):
         # Straight into the block, 14 deep in levels of 10, on solid stock and on a height field (#743).
         def rectangle(more):

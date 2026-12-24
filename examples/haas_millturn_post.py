@@ -27,7 +27,8 @@ What the manual rules out, and the post or the planner refuses:
   must cross spindle center can be accomplished with two parallel passes" (p. 223);
 - C words in G112: "C cannot be used. All X values are in radius" (p. 224);
 - C and X (or Z) together at a feed outside those modes: the feed of such a block follows Setting 102 and its rule for
-  two axes is not stated, and the lathe has no G93 (G-code list, p. 298-303). Run it in G112 or G107.
+  two axes is not stated, and the lathe has no G93 (G-code list, p. 298-303). Run it in G112 or G107. C alone, under a
+  tool on the spindle's centre, turns by G0, as between the cuts on p. 227.
 
 Premises (declared, not checked on the machine):
 - ``c_axis_codes``: ("M154", "M155") for software that has them, None for software that engages the C axis by itself.
@@ -165,11 +166,10 @@ class HaasMillTurnPost(MillTurnPost):
         if block["feed_mm_min"] is None:
             words = self.axis_words(curve["end"])
             return ["G0 " + " ".join(words)] if words else []
-        feed = self.feed_word(block["feed_mm_min"])
         if curve["kind"] != "line":
-            return self.arc(curve, feed, self.machine.tolerance_mm)
+            return self.arc(curve, self.feed_word(block["feed_mm_min"]), self.machine.tolerance_mm)
         words = self.axis_words(curve["end"])
-        return [" ".join(["G1", *words, *feed])] if words else []
+        return [" ".join(["G1", *words, *self.feed_word(block["feed_mm_min"])])] if words else []
 
     def cylindrical_block(self, block):
         radius, zero = self.cylinder

@@ -117,6 +117,27 @@ centre (`x_travel_mm` below zero far enough) it is one block with C still.
 Where it may not, the tool stops on the axis, C turns the work half round
 under it, which cuts nothing new, and the cut goes on.
 
+## Round the centre in the polar mode
+
+A polar mode turns C to follow the tool round the axis, so a path must not run
+over the axis itself (Haas lathe manual 96-8910 rev. T, p. 223). camlib takes
+such a move round it, on a circle as wide as C needs to keep up with the feed,
+at most a quarter of the cutter's diameter (#746):
+
+- a move through the air goes half round;
+- a row of a `Pocket` or of `Facing` goes once and a half round, which cuts all
+  that the straight row would have. It does so where the pocket's walls, its
+  allowances and the operation's limits leave room for it.
+
+Any other cut over the centre is refused: a trace, a contour, an adaptive pass,
+a row in a pocket no wider than its cutter, or a hole on the centre itself. Run
+it by C and X (`path="joints"`), which takes every one of them, or with C held
+(`path="indexed"`) on a lathe with a Y axis.
+
+A control without inverse time (Haas) writes by C and X only what turns C by
+itself: holes, and straight cuts to, from or through the centre. Give those an
+operation of their own there, and leave the rest to the polar mode.
+
 ## One stock
 
 Turning keeps its body of revolution, with its own bounds. At the first
@@ -151,7 +172,7 @@ back from a posted program:
   as a tailstock with its centre. These are solids of revolution, so they hold
   at every angle of C; give the chuck's jaws as wide as they sweep;
 - a rapid is proven to touch no stock; a cut's shank and holder too;
-- a polar path does not cross the spindle's centre line.
+- a polar path does not cross the spindle's centre line (below).
 
 ## Where tools are changed
 

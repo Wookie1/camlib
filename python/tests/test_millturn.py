@@ -5,6 +5,7 @@ of the test's own."""
 
 import importlib.util
 import json
+import itertools
 import math
 from pathlib import Path
 import tempfile
@@ -589,6 +590,159 @@ class MillTurnTest(unittest.TestCase):
         # Across the spindle's centre in G112.
         with self.assertRaisesRegex(ValueError, "never cross the spindle centerline"):
             job(*turned(), trace("line", "face", [[(-9, 0), (9, 0)]], 0, -1, 3, Face(path="polar")), on=on).plan()
+
+    def test_the_polar_mode_goes_round_the_centre(self):
+        # A pocket whose rows run over the spindle's centre: the tool goes round it where it has room, cuts all that
+        # the straight row cuts and nothing beyond the pocket, and the Haas post reads its program back (#746).
+        def shape(*points):
+            return PlanarRegion("r", (Component(Boundary.polygon(points)),))
+
+        def hexagon(radius):
+            return shape(*((radius * math.cos(k * math.pi / 3), radius * math.sin(k * math.pi / 3)) for k in range(6)))
+
+        cut = dict(feed_mm_min=300, plunge_mm_min=100, spindle_rpm=3000, coolant="flood")
+        cut.update(tool_number=8, length_register=8)
+
+        def pocket(region, stepover, **more):
+            return camlib.Pocket("wide", "face", region, 0, -3, 1.5, stepover, 5, **cut, **more)
+
+        class Beside:
+            """An operation that keeps out of an area, as the engine reads it."""
+
+            def __init__(self, op, area, top):
+                self.op, self.id, self.tool = op, op.id, op.tool
+                self.limits = camlib.Limits(avoid=(camlib.AvoidArea(area, top),))
+
+            def to_dict(self):
+                return dict(self.op.to_dict(), limits=self.limits.to_dict())
+
+        helix = camlib.HelicalEntry(1)
+        slot = shape((-12, -3), (12, -3), (12, 3), (-12, 3))
+        clamp = shape((-14, -6), (-3.5, -6), (-3.5, 6), (-14, 6))
+        for name, operation in (
+            ("hexagon", pocket(hexagon(10), 1.5)),
+            ("hexagon, wider rows", pocket(hexagon(10), 2)),
+            ("slot", pocket(slot, 2)),
+            ("conventional", pocket(slot, 2, boundary_clockwise=True)),
+            ("beside a clamp", Beside(pocket(slot, 2), clamp, 2)),
+            ("allowance", pocket(shape((-6, -4), (12, -4), (12, 4), (-6, 4)), 1.5, radial_allowance_mm=0.2)),
+            # Little wider than the cutter: the helix starts on the centre, and rows turn there.
+            ("tight", pocket(shape((-2.5, -2.5), (2.5, -2.5), (2.5, 2.5), (-2.5, 2.5)), 1.5, entry=helix)),
+            ("facing", camlib.Facing("wide", "face", -0.5, 0.5, 2.5, 5, edge_overlap_mm=0.4, **cut)),
+        ):
+            with self.subTest(name):
+
+                def plan(path, on):
+                    return job(*turned(), Mill(operation, Face((0,), path)), on=on).plan()
+
+                polar = plan("polar", axes(**HAAS_AXES))
+                straight = plan("indexed", axes(y_travel_mm=(-30, 30)))
+                blocks = [e["block"] for e in polar.events if e["kind"] == "block"]
+                blocks = [b for b in blocks if b["operation"] == "wide"]
+                self.assertTrue(any(self.about_the_centre(b["curve"]) for b in blocks if b["kind"] == "cut"))
+                # 300 mm/min and a C axis of 100 turns a minute: from half a millimetre on C keeps up. The helix of the
+                # tight pocket is a quarter of a millimetre in radius: half of that is left of it.
+                self.assertGreater(min(self.nearest(b["curve"]) for b in blocks), 0.12 if name == "tight" else 0.47)
+                for x in range(-24, 25):
+                    for y in range(-24, 25):
+                        at = (x / 2 + 0.25, y / 2 + 0.25)
+                        (_, one), (_, other) = polar.ray("z", at)[0][-1], straight.ray("z", at)[0][-1]
+                        self.assertAlmostEqual(one, other, delta=1e-6, msg=f"{at}")
+                polar.post(haas())
+
+    @staticmethod
+    def points(curve, count=60):
+        """Places along a line, or a circle square to Z."""
+        a, b = curve["start"], curve["end"]
+        for k in range(count + 1):
+            s = k / count
+            if curve["kind"] == "line":
+                yield tuple(p + s * (q - p) for p, q in zip(a, b))
+            else:
+                c = curve["center"]
+                angle = math.atan2(a[1] - c[1], a[0] - c[0]) + s * curve["sweep_rad"]
+                radius = math.hypot(a[0] - c[0], a[1] - c[1])
+                yield (c[0] + radius * math.cos(angle), c[1] + radius * math.sin(angle), a[2] + s * (b[2] - a[2]))
+
+    def nearest(self, curve):
+        """How near a path on the face comes to the spindle's centre."""
+        return min(math.hypot(x, y) for x, y, _ in self.points(curve))
+
+    @staticmethod
+    def about_the_centre(curve):
+        return curve["kind"] != "line" and math.hypot(*curve["center"][:2]) < 1e-9
+
+    def test_a_move_too_short_to_write_leaves_its_feed_to_the_next(self):
+        # Its feed counted as said, and the program ran on at the one before (#746).
+        def block(start, end, feed, **circle):
+            curve = dict(kind="arc" if circle else "line", start=start, end=end, **circle)
+            return dict(kind="link", operation="o", curve=curve, c_rad=(0, 0), feed_mm_min=feed, seconds=1)
+
+        moves = [
+            block((10, 0, 0), (8, 0, 0), 2500),
+            block((8, 0, 0), (8.0001, 0, 0), 200),
+            block((8.0001, 0, 0), (6, 2, 0), 200, center=(6, 0, 0), plane="xy", sweep_rad=math.pi / 2),
+            block((6, 2, 0), (6, 2.0001, 0), 300),
+            block((6, 2.0001, 0), (4, 2, 0), 300),
+        ]
+        for machine in (linuxcnc(), haas()):
+            for mode in ("joints", "polar") if machine.name == "ST" else ("joints",):
+                with self.subTest(machine.name, mode=mode):
+                    post = machine.post(machine, None)
+                    post.interpolation = dict(mode=mode)
+                    feeds = [words(line)["F"] for move in moves for line in post.block(move) if "F" in words(line)]
+                    self.assertEqual(feeds, [2500, 200, 300])
+
+    def test_the_polar_mode_moves_through_the_air_round_the_centre(self):
+        # Work on the far side only: the way there and back passes over the centre, in the air (#746).
+        on = axes(**HAAS_AXES)
+        line = trace("line", "face", [[(-14, 0), (-6, 0)]], 0, -1, 3, Face(path="polar"))
+        plan = job(*turned(), line, on=on).plan()
+        blocks = [e["block"] for e in plan.events if e["kind"] == "block" and e["block"]["operation"] == "line"]
+        self.assertGreater(min(self.nearest(b["curve"]) for b in blocks), 0.4)
+        round_it = [b for b in blocks if self.about_the_centre(b["curve"])]
+        self.assertTrue(round_it)
+        self.assertTrue(all(b["kind"] == "rapid" for b in round_it))
+        plan.post(haas())
+
+    def test_what_the_polar_mode_refuses_on_the_centre_runs_by_c_and_x(self):
+        # The refusal's advice, followed on a lathe without a Y axis: where C held is refused, it names this path too.
+        works = {
+            "across": lambda at: trace("p", "face", [[(-9, -9), (9, 9)]], 0, -1, 3, at),
+            "bent": lambda at: trace("p", "face", [[(-9, 0), (0, 0), (0, 9)]], 0, -1, 3, at),
+            "holes": lambda at: hole("p", "face", [(0, 0), (9, 0), (0, 9)], -1, at, clearance=5),
+        }
+        # X passes the centre far enough, or hardly: there the tool stops on the axis and C turns the work under it.
+        for (name, work), x in itertools.product(works.items(), (-30, -1)):
+            with self.subTest(name, x=x):
+                on = axes(**HAAS_AXES, x_travel_mm=(x, 60))
+                says = "a hole lies on" if name == "holes" else "a cut passes"
+                with self.assertRaisesRegex(ValueError, f'{says} the spindle.*path="joints"'):
+                    job(*turned(), work(Face(path="polar")), on=on).plan()
+                with self.assertRaisesRegex(
+                    ValueError, "needs a Y axis.*the joints path" if x < -9 else "outside its travel|needs a Y axis"
+                ):
+                    job(*turned(), work(Face(path="indexed")), on=on).plan()
+                plan = job(*turned(), work(Face(path="joints")), on=on).plan()
+                self.assertAlmostEqual(plan.ray("z", (0.25, 0.25))[0][-1][1], -1, delta=1e-4)
+                text = plan.post(haas(on)).text
+                # The work turned under the tool on the axis, on a control without inverse time: C alone, by rapid.
+                turned_there = [
+                    e["block"] for e in plan.events if e["kind"] == "block" and e["block"]["kind"] == "link"
+                ]
+                self.assertEqual(len(turned_there), int(name == "bent" or name == "across" and x == -1))
+                for block in turned_there:
+                    self.assertEqual((block["curve"]["start"], block["feed_mm_min"]), (block["curve"]["end"], None))
+                    self.assertRegex(text, r"(?m)^G0 C-?\d+\.\d*$")
+
+    def test_a_cut_through_the_centre_runs_with_c_held(self):
+        # Straight through along X, on a lathe without a Y axis.
+        line = [[(-9, 0), (9, 0)]]
+        for on, machine in ((axes(**HAAS_AXES), haas), (axes(), linuxcnc)):
+            plan = job(*turned(), trace("line", "face", line, 0, -1, 3, Face(path="indexed")), on=on).plan()
+            plan.post(machine())
+            for x in (-8, 0, 8):
+                self.assertAlmostEqual(plan.ray("z", (x + 0.25, 0.25))[0][-1][1], -1, delta=1e-4)
 
     def test_a_machine_says_what_it_leaves_open(self):
         with self.assertRaisesRegex(ValueError, "WRAPPED_ROTARY"):

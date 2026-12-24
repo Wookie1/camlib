@@ -46,7 +46,6 @@ use crate::{
     dexel::DexelStock,
     holes::ReamingOperation,
     kinematics::{Joints, Kinematics, PreparedKinematics, RotaryJoint, Side},
-    limits::LinkGuard,
     machine::Model,
     motion::{
         AxisLaw, Coolant, Curve, Event, Motion, MoveKind, Plane, PreparedCurve, SpindleDirection,
@@ -65,6 +64,7 @@ use std::{
     f64::consts::{FRAC_PI_2, PI, TAU},
 };
 
+mod centre;
 mod check;
 mod clear;
 mod follow;
@@ -814,6 +814,7 @@ fn run<'a, C: CancelSignal>(
         live: (0., SpindleDirection::Cw, false),
         run: None,
         way: None,
+        beside: centre::Beside::default(),
     };
     planner.push(MillTurnEvent::Program {
         event: Event::WorkOffset { number: 1 },
@@ -893,6 +894,8 @@ struct Planner<'a, C: CancelSignal> {
     live: (f64, SpindleDirection, bool),
     run: Option<Run>,
     way: Option<FaceWay>,
+    /// Where the operation being planned may go round the spindle's centre.
+    beside: centre::Beside,
 }
 
 /// Moves round the diameter that are one straight move of the joints so far.
@@ -1723,7 +1726,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 "{id}: a tap runs with the spindle held: tap on the diameter with a radial place, or on the face with the joints or indexed path"
             ));
         }
-        let guard = LinkGuard::new(op.limits(), &seat.tool.tool, self.job.sweep.tolerance_mm)?;
+        self.beside = centre::Beside::of(op, &seat.tool.tool, self.job.sweep.tolerance_mm)?;
         for event in plan.prefix_events() {
             self.side_event(&id, event, tapping)?;
         }
@@ -1756,7 +1759,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         } else {
             while let Some(motion) = plan.next_motion_with_stock(&view, self.cancel)? {
                 motion.validate_feed(None)?;
-                if let Some(guard) = &guard {
+                if let Some(guard) = &self.beside.guard {
                     guard.check(&motion)?;
                 }
                 self.lower(&motion, seat)?;
@@ -1767,6 +1770,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 let events = plan.take_events();
                 if !events.is_empty() {
                     self.end_way(seat)?;
+                    self.off_the_centre(seat)?;
                 }
                 for event in events {
                     self.side_event(&id, event, tapping)?;
@@ -1774,6 +1778,8 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             }
             self.end_way(seat)?;
         }
+        // The way home is not the plan's.
+        self.beside.guard = None;
         plan.finish_report(self.cancel)?;
         self.reports.push(json!({
             "id": id,
@@ -1858,10 +1864,14 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 path: FacePath::Polar,
             } => {
                 if angle == 0. || flat_circle(curve) {
-                    self.polar(motion, seat, turned_curve(curve, angle))
+                    self.toward_the_centre(motion, seat, turned_curve(curve, angle))
                 } else {
                     for (a, b) in self.as_lines(curve)? {
-                        self.polar(motion, seat, straight(turned(a, angle), turned(b, angle)))?;
+                        self.toward_the_centre(
+                            motion,
+                            seat,
+                            straight(turned(a, angle), turned(b, angle)),
+                        )?;
                     }
                     Ok(())
                 }
@@ -1920,7 +1930,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                     }
                 ),
                 Station::Axial => format!(
-                    "{}: with C held this cut needs a Y axis, which the lathe does not have; run the face by C and X (the joints or polar path)",
+                    "{}: with C held this cut needs a Y axis, which the lathe does not have; run the face by C and X (the joints path, or the polar path for work that keeps off the spindle's centre)",
                     seat.operation
                 ),
             });
@@ -2262,9 +2272,10 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         )
     }
 
-    /// A move in the control's polar mode. `curve` is on the face as it lies
-    /// with C at zero.
-    fn polar(&mut self, motion: &Motion, seat: &Seat, curve: Curve) -> Result<(), String> {
+    /// One block in the control's polar mode, which keeps off the spindle's
+    /// centre: a move that passes it was taken round it (`centre`, #746), or
+    /// is refused here. `curve` is on the face as it lies with C at zero.
+    fn polar_block(&mut self, motion: &Motion, seat: &Seat, curve: Curve) -> Result<(), String> {
         let mode = self.job.machine.polar.ok_or("no polar mode is declared")?;
         // C follows the point round the axis: by its angle, over pieces that
         // the axis lies outside of.
@@ -2273,9 +2284,17 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         let from = c;
         for (a, b) in &lines {
             let near = nearest_to_axis(*a, *b);
-            if near <= 2. * self.job.tolerance_mm {
+            if near <= centre::NEAR * self.job.tolerance_mm {
+                let (what, why) = if seat.holes {
+                    ("a hole lies on", "")
+                } else {
+                    (
+                        "a cut passes",
+                        ", and nothing says that the tool may go round it here, as a row of a pocket does with room to its walls",
+                    )
+                };
                 return Err(format!(
-                    "{}: this move passes the spindle's centre line (within {near:.4} mm), which a polar mode must not cross (Haas lathe manual 96-8910 rev. T, p. 223: \"Tool paths should never cross the spindle centerline\"); cut it in two passes beside the centre, or use the joints path",
+                    "{}: {what} the spindle's centre line (within {near:.4} mm), which a polar mode must not cross (Haas lathe manual 96-8910 rev. T, p. 223: \"Tool paths should never cross the spindle centerline\"){why}; run the operation by C and X (path=\"joints\"), or with C held (path=\"indexed\") on a lathe with a Y axis",
                     seat.operation
                 ));
             }

@@ -4858,19 +4858,25 @@ impl EngagementFrontPlan {
         self.line(safe, up, MoveKind::Rapid);
         up
     }
-    /// Rapid to above `to`, descending to the feed height, or to the
-    /// rapid-descent clearance above `proven` when that is lower: a height
-    /// down to which the committed sweeps prove the whole tool's descent at
-    /// `to` clear, raised to the whole-cell stock bounds under the tool so
-    /// the stream's stock-contact check certifies the rapid too. Returns the
-    /// pose.
-    /// A height `cleared_entry_start` returned, when it is a proof: it
-    /// returns the operation top unexamined when nothing is committed yet.
-    fn proven(&self, height: f64) -> Option<f64> {
-        (height < self.op.top_z_mm - crate::entry::skin(self.op.tolerance_mm)).then_some(height)
+    /// Down to where the whole tool's descent at `at` is proven clear, when
+    /// that is known: `height` as `cleared_entry_start` returned it, raised to
+    /// the whole-cell stock bounds under the tool, so that the stream's
+    /// stock-contact check certifies the rapid too.
+    ///
+    /// The level's own top is no proof where it is the stock's: it is what is
+    /// returned unexamined while nothing is committed. A level deeper than
+    /// the flutes has its top just above the level before it instead, inside
+    /// the stock (#747). There the cells say what stands under the tool, and
+    /// they bound the stock by themselves.
+    fn proven(&self, stock: &Stock, height: f64, at: Point) -> Option<f64> {
+        let skin = crate::entry::skin(self.op.tolerance_mm);
+        let inside = self.op.top_z_mm < stock.spec().max_mm[2] - skin;
+        (inside || height < self.op.top_z_mm - skin)
+            .then(|| height.max(self.guides.cell_entry_height(stock, at)))
     }
     /// Rapid from `from` up to the retract height, across to `to`, and down
-    /// to the feed height (or the proven rapid-descent stop below it), never
+    /// to the feed height, or to the rapid-descent clearance above `proven`
+    /// (`Self::proven`) when that is lower, never
     /// below `at_least`: the caller's next motion starts there, so the rapid
     /// ends at or above it and every endpoint connects. With
     /// `travel_clearance_mm`, the rapid across runs lower when the
@@ -5028,10 +5034,7 @@ impl EngagementFrontPlan {
             if height - z > guard {
                 continue;
             }
-            let Some(at) = self
-                .proven(height)
-                .map(|h| h.max(self.guides.cell_entry_height(stock, p)))
-            else {
+            let Some(at) = self.proven(stock, height, p) else {
                 continue;
             };
             if self.heights.feed.min(at + d) > stop - 1. {
@@ -5112,9 +5115,7 @@ impl EngagementFrontPlan {
         if height - z > crate::entry::skin(self.op.tolerance_mm) {
             return Ok(None);
         }
-        let proven = self
-            .proven(height)
-            .map(|h| h.max(self.guides.cell_entry_height(stock, q)));
+        let proven = self.proven(stock, height, q);
         let descent = self.offset_descent(stock, q, toward, proven, cancel)?;
         Ok(Some(ApproachChoice::Vertical { proven, descent }))
     }
@@ -7116,9 +7117,7 @@ impl EngagementFrontPlan {
                     if height - z > crate::entry::skin(self.op.tolerance_mm) {
                         continue;
                     }
-                    let proven = self
-                        .proven(height)
-                        .map(|h| h.max(self.guides.cell_entry_height(stock, q)));
+                    let proven = self.proven(stock, height, q);
                     let above = self.travel(stock, here, q, proven, z);
                     self.line(above, [q[0], q[1], z], MoveKind::Plunge);
                     self.report.lifts += 1;
@@ -7423,9 +7422,7 @@ impl EngagementFrontPlan {
         // The flat pass is a premise for the cuts that follow it.
         let from = self.pending.len();
         self.layer.as_mut().unwrap().journal.clear();
-        let proven = self
-            .proven(top)
-            .map(|h| h.max(self.guides.cell_entry_height(stock, [start[0], start[1]])));
+        let proven = self.proven(stock, top, [start[0], start[1]]);
         let above = self.travel(stock, here, [start[0], start[1]], proven, start[2]);
         if above[2] > start[2] {
             self.line(above, start, MoveKind::Plunge);
@@ -7537,9 +7534,7 @@ impl EngagementFrontPlan {
             let from = self.pending.len();
             self.layer.as_mut().unwrap().journal.clear();
             let mark = self.checkpoint();
-            let proven = self
-                .proven(height)
-                .map(|h| h.max(self.guides.cell_entry_height(stock, p)));
+            let proven = self.proven(stock, height, p);
             let above = self.travel(stock, here, p, proven, z);
             self.line(above, [p[0], p[1], z], MoveKind::Plunge);
             self.certify(Stroke::line(p, q))
@@ -7980,9 +7975,7 @@ impl EngagementFrontPlan {
             // follow it.
             let from = self.pending.len();
             self.layer.as_mut().unwrap().journal.clear();
-            let proven = self
-                .proven(top)
-                .map(|h| h.max(self.guides.cell_entry_height(stock, [start[0], start[1]])));
+            let proven = self.proven(stock, top, [start[0], start[1]]);
             // A rapid-descent stop below the helix start (rapid clearance
             // under the ramp clearance) ends at the start instead: higher
             // than the proven stop, so no less safe, and continuous.
