@@ -247,6 +247,9 @@ pub(super) struct Profile<'a> {
     pub(super) cutting: f64,
     pub(super) pieces: Vec<Piece>,
     reach: f64,
+    /// How far over the cutting part a cut leaves its footprint empty,
+    /// nothing standing there: 0 where that is not proven.
+    open: f64,
 }
 impl<'a> Profile<'a> {
     pub(super) fn new(tool: &'a PreparedAssembly) -> Result<Self, String> {
@@ -281,6 +284,7 @@ impl<'a> Profile<'a> {
                 cutting: c.cutting_length_mm,
                 pieces,
                 reach,
+                open: 0.,
             });
         }
         let mut h = c.cutting_length_mm;
@@ -308,6 +312,7 @@ impl<'a> Profile<'a> {
             cutting: c.cutting_length_mm,
             pieces,
             reach,
+            open: 0.,
         })
     }
     /// For a straight feed down the tool's own axis: the parts that follow
@@ -357,10 +362,17 @@ impl<'a> Profile<'a> {
         let (lo, hi) = (h0.max(0.), h1.min(self.cutting));
         (lo <= hi).then(|| self.cut_radius(self.tool.cutter().widest_height().clamp(lo, hi)))
     }
-    /// Smallest cutting radius over [h0, h1], when that window lies inside
-    /// the cutting part: at one of its ends (unimodal).
+    /// Smallest radius emptied over [h0, h1], when that window lies inside
+    /// the cutting part, or in the open over it: at one of its ends
+    /// (unimodal).
     fn cut_min(&self, h0: f64, h1: f64) -> Option<f64> {
-        (h0 >= 0. && h1 <= self.cutting).then(|| self.cut_radius(h0).min(self.cut_radius(h1)))
+        (h0 >= 0. && h1 <= self.cutting + self.open)
+            .then(|| self.cut_radius(h0).min(self.cut_radius(h1)))
+    }
+    /// Heights over which a cut leaves the radius `rho` empty: those of the
+    /// cutting part, and the open over it.
+    fn emptied(&self, rho: f64) -> Option<[f64; 2]> {
+        self.covered(rho).map(|h| [h[0], h[1] + self.open])
     }
 }
 
@@ -694,7 +706,7 @@ impl DexelStock {
                 self, tool, motion, &pose, fraction, options, cancel,
             );
         }
-        let profile = Profile::new(tool)?;
+        let mut profile = Profile::new(tool)?;
         let mut stats = DexelSweepStats::default();
         let empty = |stats: DexelSweepStats, setup: SetupDelta| DexelDelta {
             base_generation: self.generation,
@@ -806,6 +818,45 @@ impl DexelStock {
                 cancel,
             )?;
         }
+        // Between walls the levels above cut, columns partly in a wall count as
+        // material over the flutes; the passes themselves tell that nothing
+        // stands there (#727). Nor does anything beyond the stock's own
+        // limits, which its cells may round up (`beyond_stock`).
+        let whole = tool.cutter().full_radius_from().is_some();
+        if undercut > 0 {
+            let size = [profile.radius, profile.cutting];
+            let pose = self.pose_along(motion, setup.as_ref(), options)?;
+            let work = options.max_cell_visits;
+            let clear = self.beyond_stock(&pose, profile.cutting, options.tolerance_mm)?
+                || match &setup {
+                    Some((local, frame)) => {
+                        whole && self.cleared_above(local, frame, size, work, cancel)?
+                    }
+                    None => {
+                        !tool.cutter().definition().undercuts()
+                            && self.view.cut_clearance(
+                                motion,
+                                size[0],
+                                size[1],
+                                Floor::FlutesEnd,
+                                &mut { work },
+                                cancel,
+                            )?
+                    }
+                }
+                || whole && self.cleared_round(&pose, size, work, cancel)?;
+            if clear {
+                undercut = 0;
+            }
+        }
+        // So such a pass leaves its footprint empty to the top. Cut off at the
+        // end of the flutes, less the tolerance, the rays would keep a layer
+        // as thin as that under the stock's top or the floor of the level
+        // above, and every column under it would read as uncut (#743).
+        if undercut == 0 && whole {
+            let (low, high) = (self.spec.min_mm, self.spec.max_mm);
+            profile.open = high[parallel] - low[parallel] + 2. * guard;
+        }
         // Cutting removal.
         let mut hits: [BTreeMap<usize, Hits>; 3] = Default::default();
         let analytic = axis == Axis::PosZ && level_flat(tool, motion);
@@ -865,36 +916,6 @@ impl DexelStock {
         }
         stats.changed_rays = changes.len();
         let (view_changes, _) = self.validate(&changes)?;
-        // Between walls the levels above cut, columns partly in a wall count as
-        // material over the flutes; the passes themselves tell that nothing
-        // stands there (as off +Z below, #727).
-        // Nor does anything beyond the stock's own limits, which its cells may
-        // round up (`beyond_stock`).
-        let undercut = if undercut > 0
-            && self.beyond_stock(
-                &self.pose_along(motion, setup.as_ref(), options)?,
-                profile.cutting,
-                options.tolerance_mm,
-            )? {
-            0
-        } else {
-            undercut
-        };
-        let undercut = if undercut > 0
-            && axis == Axis::PosZ
-            && !tool.cutter().definition().undercuts()
-            && self.view.cut_clearance(
-                motion,
-                profile.radius,
-                profile.cutting,
-                Floor::FlutesEnd,
-                &mut { options.max_cell_visits },
-                cancel,
-            )? {
-            0
-        } else {
-            undercut
-        };
         // A cutter that narrows toward the spindle leaves material above its
         // widest section in its footprint: never a height-field move.
         let buried = undercut > 0 || axis != Axis::PosZ || tool.cutter().definition().undercuts();
@@ -910,15 +931,8 @@ impl DexelStock {
         );
         if let Some((local, frame)) = &setup
             && fraction == 1.
-            && tool.cutter().full_radius_from().is_some()
-            && (undercut == 0
-                || self.cleared_above(
-                    local,
-                    frame,
-                    [profile.radius, profile.cutting],
-                    options.max_cell_visits,
-                    cancel,
-                )?)
+            && whole
+            && undercut == 0
         {
             // Nothing stands above this pass in its footprint.
             self.record_clearance(&mut proven, tool, local, frame, options);
@@ -1207,7 +1221,8 @@ impl DexelStock {
             let h = hits.entry(ray.index).or_default();
             h.outer.push(outer);
             if d + r + error <= profile.radius {
-                h.inner.push([z + guard, z + profile.cutting - guard]);
+                h.inner
+                    .push([z + guard, z + profile.cutting + profile.open - guard]);
             }
             Ok(())
         })
@@ -1262,7 +1277,7 @@ impl DexelStock {
             }
             let mut inner = vec![];
             if vertical {
-                if let Some(h) = profile.covered(d + r + c.e) {
+                if let Some(h) = profile.emptied(d + r + c.e) {
                     inner.push([z_lo + h[0] + c.e, z_hi + h[1] - c.e]);
                 }
             } else {
@@ -1273,7 +1288,7 @@ impl DexelStock {
                     ];
                     let z = c.a[2] + s * (c.b[2] - c.a[2]);
                     let d = (centre[0] - p[0]).hypot(centre[1] - p[1]);
-                    if let Some(h) = profile.covered(d + r + c.e) {
+                    if let Some(h) = profile.emptied(d + r + c.e) {
                         inner.push([z + h[0] + c.e, z + h[1] - c.e]);
                     }
                 }

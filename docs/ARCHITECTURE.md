@@ -354,6 +354,9 @@ none (its columns reach its box's faces).
   run's one check against the finished part is its last verification record
   (`Check::Solid`), made before the end frame; a run that asks for it does not
   finish without it.
+  Where nothing stands over the flutes, a pass empties its footprint to the
+  top, not only to the end of the flutes less the tolerance: a layer that thin
+  would make every column under it read as uncut.
 - **Tri-dexel material** (`src/dexel/material.rs`,
   `DexelStock::compare_solid`, Python `DexelStockState.compare_solid`):
   dexel stock against a closed triangle mesh of the part with a stated

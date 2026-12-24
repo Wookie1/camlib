@@ -2,7 +2,7 @@
   "name": "rotary-square-bar",
   "operations": {
     "finish": {
-      "air_cut_mm": 57.362,
+      "air_cut_mm": 56.992,
       "cut_mm": 1402.552,
       "cycle_seconds_exact_stop": 210.96,
       "cycle_seconds_tangent": 210.96,
@@ -14,7 +14,7 @@
       "retracts": 2
     },
     "rough": {
-      "air_cut_mm": 1364.049,
+      "air_cut_mm": 1278.799,
       "cut_mm": 4872.172,
       "cycle_seconds_exact_stop": 659.217,
       "cycle_seconds_tangent": 641.325,

@@ -1063,8 +1063,9 @@ fn tip_ball(outline: &[Stretch], ends: [f64; 2]) -> Option<(f64, [f64; 2])> {
     (inside >= radius - NO_HEIGHT_MM * (1. + radius)).then_some((height, [inside, radius]))
 }
 
-/// The cutting part, curved stretches within `error`.
-fn cutting_bodies(tool: &PreparedAssembly, error: f64) -> Result<Vec<Body>, String> {
+/// The cutting part, curved stretches within `error`. `open`: how far over
+/// it nothing stands, so that a cut leaves its footprint empty there too.
+fn cutting_bodies(tool: &PreparedAssembly, error: f64, open: f64) -> Result<Vec<Body>, String> {
     let cutter = tool.cutter();
     if let Some(geometry) = cutter.indexable() {
         return geometry
@@ -1075,7 +1076,7 @@ fn cutting_bodies(tool: &PreparedAssembly, error: f64) -> Result<Vec<Body>, Stri
             .map(|region| ring_body(region, error))
             .collect();
     }
-    let outline: Vec<Stretch> = cutter
+    let mut outline: Vec<Stretch> = cutter
         .profile_pieces()
         .into_iter()
         .filter_map(|piece| match piece {
@@ -1112,8 +1113,12 @@ fn cutting_bodies(tool: &PreparedAssembly, error: f64) -> Result<Vec<Body>, Stri
             "cutter {id}: the stock sweep takes convex cutting profiles only"
         ));
     }
+    if open > 0. {
+        let radius = cutter.radius_at(top).map_or(0., |s| s.radius_mm);
+        outline.extend(Stretch::straight([radius, top], [radius, top + open]));
+    }
     let inner = solid(&outline, error, false);
-    let Some((height, radius)) = tip_ball(&outline, [0., top]) else {
+    let Some((height, radius)) = tip_ball(&outline, [0., top + open]) else {
         let outer = solid(&outline, error, true).ok_or("a cutter without height")?;
         return Ok(vec![Body::turned(outer, inner, [true; 2])]);
     };
@@ -1809,7 +1814,7 @@ impl DexelStock {
         let c = &def.cutter;
         if !matches!(c.shape, CutterShape::Beam) {
             return Ok([
-                cutting_bodies(tool, options.chord_error_mm)?,
+                cutting_bodies(tool, options.chord_error_mm, 0.)?,
                 assembly_bodies(&Profile::new(tool)?.pieces),
             ]);
         }
@@ -1939,7 +1944,7 @@ impl DexelStock {
             {
                 proven = self.admit_indexable(tool, local, frame, fraction, options, cancel)?;
             }
-            let [cutting, still] = self.tool_bodies(tool, pose, fraction, options)?;
+            let [mut cutting, still] = self.tool_bodies(tool, pose, fraction, options)?;
             let mut budget = Budget {
                 visits: 0,
                 most: options.max_cell_visits,
@@ -1964,6 +1969,43 @@ impl DexelStock {
             }
             stats.clearance_rays = budget.visits;
             if motion.kind.cuts() {
+                // What stands over the flutes is asked before the cut: where
+                // nothing does, the pass leaves its footprint empty to the
+                // top, and no layer as thin as the tolerance at the end of
+                // the flutes, under which a column would read as uncut (#743).
+                let mut open = false;
+                if fraction == 1. && tool.cutter().full_radius_from().is_some() {
+                    if let Some((local, frame)) = setup
+                        && self.nothing_above(
+                            tool,
+                            local,
+                            frame,
+                            pose,
+                            options,
+                            &mut budget,
+                            cancel,
+                        )?
+                    {
+                        open = true;
+                        self.record_clearance(&mut proven, tool, local, frame, options);
+                    }
+                    let wide = self.record_round(
+                        &mut proven,
+                        tool,
+                        motion,
+                        pose,
+                        options,
+                        &mut budget,
+                        cancel,
+                    )?;
+                    emptied = wide.is_some();
+                    open |= wide.is_some_and(|r| r >= tool.cutter().definition().diameter_mm / 2.);
+                }
+                if open {
+                    // (Two cells: the layer is in the one the flutes end in.)
+                    let cell = self.grid.step_mm.into_iter().fold(0., f64::max);
+                    cutting = cutting_bodies(tool, options.chord_error_mm, 2. * cell)?;
+                }
                 let contact = self.cut_rays(
                     &cutting,
                     pose,
@@ -1985,24 +2027,6 @@ impl DexelStock {
                         cutting,
                         pose,
                         fraction,
-                        options,
-                        &mut budget,
-                        cancel,
-                    )?;
-                }
-                if let Some((local, frame)) = setup
-                    && fraction == 1.
-                    && tool.cutter().full_radius_from().is_some()
-                    && self.nothing_above(tool, local, frame, pose, options, &mut budget, cancel)?
-                {
-                    self.record_clearance(&mut proven, tool, local, frame, options);
-                }
-                if fraction == 1. {
-                    emptied = self.record_round(
-                        &mut proven,
-                        tool,
-                        motion,
-                        pose,
                         options,
                         &mut budget,
                         cancel,
@@ -2279,7 +2303,7 @@ impl DexelStock {
 
     /// Add what a pass emptied to what is known round the line its tool turns
     /// about (`dexel::round`), as wide as nothing stands over its flutes. Told
-    /// whether there is anything to tell.
+    /// how wide that is; None: there is nothing to tell.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_round(
         &self,
@@ -2290,16 +2314,16 @@ impl DexelStock {
         options: SweepOptions,
         budget: &mut Budget,
         cancel: &impl CancelSignal,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<f64>, String> {
         let c = tool.cutter().definition();
         let (radius, cutting) = (c.diameter_mm / 2., c.cutting_length_mm);
         let Some(full_from) = tool.cutter().full_radius_from() else {
-            return Ok(false);
+            return Ok(None);
         };
         let straight = self.straightened(motion, pose);
         let pass = |radius: f64| self.round_pass(pose, radius, full_from);
         if self.round.is_none() || pass(radius).is_none() && straight.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let work = budget.most.saturating_sub(budget.visits);
         // No place of the stock is farther along the tool than from its tip.
@@ -2334,7 +2358,7 @@ impl DexelStock {
             }
         }
         proven.round = wide.and_then(pass);
-        Ok(wide.is_some())
+        Ok(wide)
     }
 
     /// A move of a tool that stays along the stock's +Z while the part turns
@@ -2511,7 +2535,7 @@ impl DexelStock {
                     [true; 2],
                 ));
             } else {
-                bodies.extend(cutting_bodies(tool, options.chord_error_mm)?);
+                bodies.extend(cutting_bodies(tool, options.chord_error_mm, 0.)?);
             }
             bodies
         };

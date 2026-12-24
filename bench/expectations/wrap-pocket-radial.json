@@ -2,7 +2,7 @@
   "name": "wrap-pocket-radial",
   "operations": {
     "slot": {
-      "air_cut_mm": 1.512,
+      "air_cut_mm": 1.0,
       "cut_mm": 122.125,
       "cycle_seconds_exact_stop": 28.828,
       "cycle_seconds_tangent": 28.828,

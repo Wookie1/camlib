@@ -331,7 +331,7 @@ fn bodies_hold_the_profile_from_both_sides() {
             ),
         ),
     ] {
-        let bodies = cutting_bodies(&tool, error).unwrap();
+        let bodies = cutting_bodies(&tool, error, 0.).unwrap();
         let ball = matches!(bodies[0].form, Form::Ball { .. });
         assert_eq!(ball, name == "ball", "{name}");
         let top = tool.cutter().definition().cutting_length_mm;
@@ -429,7 +429,7 @@ fn a_sweep_in_parts_is_the_sweep() {
             angle_rad: -0.2,
         };
         let pose = PoseMove::of(&cut, &WorkFrame::identity(), 1e-5, None).unwrap();
-        let bodies = cutting_bodies(&tool, options.chord_error_mm).unwrap();
+        let bodies = cutting_bodies(&tool, options.chord_error_mm, 0.).unwrap();
         let mut kernel = base.pose_kernel(&pose, 1., &bodies, options).unwrap();
         let mut changed = 0;
         for a in 0..3 {

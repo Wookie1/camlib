@@ -876,6 +876,68 @@ class MillTurnTest(unittest.TestCase):
             with self.subTest("joints", slimmer=slimmer):
                 self.assertEqual(len(program("axial", deep_mill(slimmer), "joints")), moves)
 
+    def test_adaptive_clearing_takes_only_what_a_pocket_left(self):
+        # A pocket, then 0.3 mm more all round: to that wall, and not through the open middle again, also with flutes
+        # exactly as long as a level is deep (#739, #743).
+        radius = 45
+
+        def program(station, path, flutes):
+            tool = deep_mill(flutes=flutes)
+            # On the face beside the spindle's centre, which the polar mode must not cross.
+            top, y = (0, 15) if station == "axial" else (radius, -28)
+            cut = dict(feed_mm_min=800, plunge_mm_min=200, spindle_rpm=3000, coolant="flood")
+            cut.update(tool_number=20, length_register=20)
+
+            def region(more):
+                x0, x1, y0, y1 = -22 - more, 22 + more, y - 8.5 - more, y + 8.5 + more
+                return PlanarRegion("r", (Component(Boundary.polygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])),))
+
+            first = camlib.Pocket("pocket", tool, region(0), top, top - 14, 10, 3, top + 10, **cut)
+            wider = camlib.AdaptivePocket(
+                "wider",
+                tool,
+                region(0.3),
+                top_z_mm=top,
+                floor_z_mm=top - 14,
+                stepdown_mm=10,
+                stepover_mm=2,
+                clearance_z_mm=top + 10,
+                **cut,
+            )
+            at = Face((0,), path) if station == "axial" else Radial((0,))
+            events = (
+                job(
+                    camlib.TurnFace("facing", "cnmg", z_mm=0, feed_mm_rev=0.15, rpm=1200),
+                    Mill(first, at),
+                    Mill(wider, at),
+                    stock=camlib.TurnStockSpec(-90, 2, radius),
+                    turning=camlib.TurningSetup(profile=SHAFT, chuck_z_mm=-80, clearance_mm=2, tolerance_mm=1e-3),
+                    live_tools=(LiveTool(tool, 20, 20, station),),
+                    initial_position_mm=(90, 60),
+                    on=axes(
+                        x_travel_mm=(-60, 150),
+                        z_travel_mm=(-100, 150),
+                        y_travel_mm=(-60, 60),
+                        polar_traverse_mm_min=3000,
+                    ),
+                    cell_size_mm=1,
+                )
+                .plan()
+                .events
+            )
+            return [e["block"] for e in events if e["kind"] == "block" and e["block"]["operation"] == "wider"]
+
+        for station, path in (("axial", "indexed"), ("axial", "polar"), ("radial", None)):
+            with self.subTest(station, path=path):
+                blocks = program(station, path, 30)
+                # The cutter's centre runs 4 mm inside the walls asked for.
+                far = max(abs(p[k]) for b in blocks if b["kind"] == "cut" for p in b["tip_mm"] for k in range(3))
+                self.assertGreater(len(blocks), 0)
+                if station == "axial":
+                    self.assertAlmostEqual(far, 19.8, delta=0.01)
+                for flutes in (10, 10.5):
+                    self.assertEqual(len(program(station, path, flutes)), len(blocks), flutes)
+
     def test_the_job_is_plain_json(self):
         data = job(*turned(), shaft_flat()).to_dict()
         read = json.loads(json.dumps(data, allow_nan=False))

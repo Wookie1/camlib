@@ -4,6 +4,7 @@ The stock-contact check judges every move of the run, the shank, neck and holder
 then; the simulated stock is compared with the shape asked for. (`tests/deep_levels.rs` follows the moves without the
 stock model.) A tool that cannot reach is refused by name."""
 
+from collections import Counter
 from dataclasses import replace
 import math
 import struct
@@ -322,6 +323,11 @@ def turned_blank(frame, top):
 
 def turned_job(deg, tool, op, *before):
     """Face the block to TOP, then the operation, in a setup turned ``deg``; ``before`` are setups made first."""
+    return turned_run(deg, tool, (op,), *before)[0]
+
+
+def turned_run(deg, tool, ops, *before):
+    """`turned_job` with several operations: the stock, and how many moves each made."""
     frame = tilted(deg)
     # Over the highest corner of the stock's box, wherever that is in the setup.
     high = 30 if deg in (0, 90) else 60
@@ -334,15 +340,19 @@ def turned_job(deg, tool, op, *before):
         stock=None,
         frame=frame,
         tools=(big, tool),
-        operations=tuple(camlib.OperationNode(o, sources=()) for o in (face, replace(op, clearance_z_mm=high + 20))),
+        operations=tuple(
+            camlib.OperationNode(o, sources=()) for o in (face, *(replace(op, clearance_z_mm=high + 20) for op in ops))
+        ),
         initial_position_mm=(-60, -40, high + 30),
         verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
     )
     job = camlib.Job("j", "1", (*before, setup), stock=turned_blank(frame, TOP + 1))
+    moves = Counter()
     with job.regenerate(None) as done:
-        for _ in done:
-            pass
-    return done.results["deep"].state
+        for event in done:
+            if isinstance(event.update, Update):
+                moves[event.update.motion["operation"]] += 1
+    return done.results["deep"].state, [moves[op.id] for op in ops]
 
 
 def rays(state):
@@ -394,6 +404,80 @@ class DeepLevelsInEverySetup(unittest.TestCase):
                     a, b = short.volume(), long.volume()
                     self.assertLess(abs(a["removed_lower_mm3"] - b["removed_lower_mm3"]), 2)
                     self.assertLess(abs(a["removed_upper_mm3"] / b["removed_upper_mm3"] - 1), 0.002)
+
+    def test_a_level_as_deep_as_the_flutes_leaves_nothing_over_it(self):
+        # What a pocket opened stays open to what comes next. Under a layer as thin as the sweep's tolerance at the
+        # end of the flutes it read as uncut, and adaptive clearing went through all of it again (#743).
+        x0, y0, x1, y1 = BLOCK
+        for deg in (*TILTED, 50):
+            for slimmer in (0, 0.25):
+                with self.subTest(deg=deg, slimmer=slimmer):
+                    jobs = []
+                    for flutes in (8, 8.5):
+                        tool = mill(slimmer, flutes=flutes)
+                        wider = tuple(
+                            camlib.AdaptivePocket(
+                                f"wider-{g}",
+                                tool,
+                                region((x0 - g, y0 - g, x1 + g, y1 + g)),
+                                top_z_mm=TOP,
+                                floor_z_mm=FLOOR,
+                                stepdown_mm=8,
+                                stepover_mm=2,
+                                clearance_z_mm=36,
+                                **FED,
+                            )
+                            for g in (0.3, 0.8)
+                        )
+                        jobs.append(turned_run(deg, tool, (pocket(tool), *wider)))
+                    (exact, moves), (longer, same) = jobs
+                    self.assertEqual(moves, same)
+                    self.assertGreater(moves[2], 0)
+                    a, b = exact.volume(), longer.volume()
+                    self.assertLess(abs(a["removed_lower_mm3"] - b["removed_lower_mm3"]), 2)
+
+    def test_what_was_opened_from_a_raw_top_is_not_cleared_again(self):
+        # Straight into the block, 14 deep in levels of 10, on solid stock and on a height field (#743).
+        def rectangle(more):
+            return region((-18 - more, -10 - more, 18 + more, 10 + more))
+
+        def moves(stock, flutes, grow):
+            tool = mill(flutes=flutes)
+            wider = tuple(
+                camlib.AdaptivePocket(
+                    f"wider-{k}",
+                    tool,
+                    rectangle(k * grow),
+                    top_z_mm=20,
+                    floor_z_mm=6,
+                    stepdown_mm=10,
+                    stepover_mm=2,
+                    clearance_z_mm=30,
+                    **FED,
+                )
+                for k in (1, 2)
+            )
+            first = camlib.Pocket("deep", tool, rectangle(0), 20, 6, 10, 3, 30, **FED)
+            made = Counter()
+            with Simulation(
+                stock=stock,
+                tools=(tool,),
+                operations=(first, *wider),
+                revision="1",
+                initial_position_mm=(-60, -40, 45),
+            ) as sim:
+                for update in sim.run_operations():
+                    if isinstance(update, Update):
+                        made[update.motion["operation"]] += 1
+            return made
+
+        block = (-45, -30, 0), (45, 30, 20)
+        for grow in (0.3, 0.5):
+            wanted = moves(camlib.StockSpec(*block, 1), 10, grow)
+            self.assertEqual(len(wanted), 3)
+            for flutes in (10, 10.5):
+                with self.subTest(flutes=flutes, grow=grow):
+                    self.assertEqual(moves(camlib.DexelStockSpec(*block, cell_size_mm=1), flutes, grow), wanted)
 
     def test_ramps_and_a_neck_reach_the_depth(self):
         ramp = camlib.RampEntry(5, min_length_mm=5)
