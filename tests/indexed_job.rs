@@ -696,6 +696,57 @@ fn a_later_setup_plans_on_what_the_first_one_cut() {
     assert!(run(&second).is_err());
 }
 
+/// What a setup emptied goes with its stock to the ones after it (#736): the
+/// setup that looks the same way knows it, one that looks from another side
+/// hands it on, and it is held to the stock it came with.
+#[test]
+fn a_later_setup_knows_what_the_same_view_emptied() {
+    for turn in [0, 1] {
+        let m = face(turn, None, None);
+        let ran = run(&m).unwrap();
+        let carried = ran.receiver.carried().unwrap();
+        let seen_as = &faces()[turn];
+        assert!(carried.emptied.iter().any(|e| e.frame == *seen_as));
+        assert_eq!(carried.rays, ran.carried().rays);
+        let wire = serde_json::to_string(&carried).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CarriedStock>(&wire).unwrap(),
+            carried
+        );
+
+        // Through a setup from another side that cuts nothing there.
+        let mut next = face(turn + 1, None, None);
+        next.indexed.as_mut().unwrap().stock_before = Some(carried.clone());
+        let after = run(&next).unwrap().receiver.carried().unwrap();
+        let kept = |c: &CarriedStock| {
+            let own = c.emptied.iter().find(|e| e.frame == *seen_as);
+            own.unwrap().passes.clone()
+        };
+        assert_eq!(kept(&after), kept(&carried));
+        assert!(after.emptied.len() > carried.emptied.len());
+
+        // Damaged, or put beside another stock: refused.
+        let spec = ran.stock().spec();
+        assert!(carried.restore(spec).is_ok() && after.restore(spec).is_ok());
+        let mut other = carried.clone();
+        other.rays = after.rays.clone();
+        assert!(other.restore(spec).is_err());
+        let mut fewer = carried.clone();
+        fewer.emptied.pop();
+        assert!(fewer.restore(spec).is_err());
+        let mut bare = carried.clone();
+        bare.digest = None;
+        assert!(bare.restore(spec).is_err());
+        let mut cut = carried.clone();
+        let short = &kept(&carried)[..40];
+        cut.emptied[0].passes = short.into();
+        assert!(cut.restore(spec).is_err());
+        // Without the record the cells alone speak, as ever.
+        bare.emptied.clear();
+        assert!(bare.restore(spec).is_ok());
+    }
+}
+
 #[test]
 fn a_carried_stock_is_the_same_to_the_last_bit() {
     let m = face(0, None, None);
@@ -715,7 +766,13 @@ fn a_carried_stock_is_the_same_to_the_last_bit() {
     assert!(carried.restore(&coarse).is_err());
     let text = carried.rays.to_string();
     for bad in [text[..text.len() - 2].to_string(), text.replacen('0', "g", 1), format!("{text}00")] {
-        assert!(CarriedStock { rays: bad.into() }.restore(spec).is_err());
+        assert!(CarriedStock {
+                rays: bad.into(),
+                emptied: vec![],
+                digest: None,
+            }
+            .restore(spec)
+            .is_err());
     }
 }
 

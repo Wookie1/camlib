@@ -406,3 +406,27 @@ class FlatBlocksTest(unittest.TestCase):
         floors = self.trims(*shape, 4) + self.trims(*shape, 8)
         (place,) = self.run_flat(*shape, diameter=6, stepover=2, floors=floors)["unreached"]
         self.assertAlmostEqual(place["area_mm2"], 16, delta=0.1)
+
+    def test_edges_twice_the_overhang_apart_are_planned(self):
+        # Grown by the 3 mm the centres hang out, the edges of a gap, a hole
+        # and a notch of 6 mm meet in a line or a point (#737).
+        grid = (-20, -3, 3, 20)
+        jobs = {
+            "gap": ((8, 8, 8), (2, 2, 2), (8, 8, 8)),
+            "hole": ((8, 8, 8), (8, 2, 8), (8, 8, 8)),
+            "notch": ((8, 8, 8), (8, 2, 2), (8, 8, 8)),
+        }
+        for name, heights in jobs.items():
+            for floors in ((), self.trims(grid, grid, heights, 8)):
+                with self.subTest(name, floors=bool(floors)):
+                    moves = []
+                    report = self.run_flat(grid, grid, heights, diameter=8, stepover=1, moves=moves, floors=floors)
+                    self.assertEqual(report["runs_completed"], report["runs"])
+                    # (A cutter of 8 fits in none of them, down at 2.)
+                    self.assertFalse([place for place in report.get("unreached", ()) if place["z_mm"] == 8])
+                    lines = [m["curve"] for m in moves if m["kind"] == "cut" and m["curve"]["kind"] == "line"]
+                    ends = [c[end] for c in lines for end in ("start", "end") if c[end][2] == 8]
+                    # Out past every side by the overhang, not further.
+                    for axis in (0, 1):
+                        self.assertAlmostEqual(max(e[axis] for e in ends), 23, delta=1e-3)
+                        self.assertAlmostEqual(min(e[axis] for e in ends), -23, delta=1e-3)

@@ -495,10 +495,13 @@ layers, `AdaptivePocket`, `Parallel` and `Waterline` have their own words on it.
   deeper one meets that corner with the shank or neck, or leaves it hanging, and
   is refused; the message says how deep a level may be.
 - The proof reads the passes made in this run, along the tool's axis; in a job
-  on one solid stock those of the setup, whichever way it is tilted (#735). Of
-  what was cut before that only whole stock cells tell: a wall in a cell that is
-  partly cut counts at its full height, and so does what another setup left
-  hanging over an empty place. Of sloped passes and those of rounded cutters it reads only the
+  on one solid stock those of the setup, whichever way it is tilted (#735), and
+  of earlier setups that looked along the same axis (#736), whatever their
+  origin or their turn about it, so every side may be roughed first and
+  finished after. Of what was cut otherwise (before the job began, or from
+  another side) only whole stock cells tell: a wall
+  in a cell that is partly cut counts at its full height, and so does what
+  another setup left hanging over an empty place. Of sloped passes and those of rounded cutters it reads only the
   path itself: a move that crosses from one to another beside them is judged by
   the whole cells there.
 - Indexable cutters keep the limits their maker declares

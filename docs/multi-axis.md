@@ -46,6 +46,10 @@ angle `t` about the unit vector `u` by the right-hand rule:
 
 ## 1. What exists
 
+*This section is the engine as the plan found it, at commit `00210db`. What it
+lists as missing or refused has been built since (#2, #3, #4, #5, #6, #15,
+#19); what a job can do now is in [operations](operations.md).*
+
 The engine is a three-axis engine whose tool axis is the setup's +Z. That
 is a sound base for indexed work, because an indexed setup is a three-axis
 job in a turned frame, but four things an indexed job needs are missing or

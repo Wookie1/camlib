@@ -3950,14 +3950,13 @@ fn level_region(
     }
     // The shadow's numerical reserve, from its own report.
     let numerical = (z - level_tolerance) - below.report.protected_from_z_mm - source_error;
-    let resting = below
+    let guard = 16. * tolerance;
+    let level = below
         .region
         .prepare(options)
-        .map_err(|e| format!("flat-area region at Z{z}: {e}"))?
-        .offset_prepared(-(r - stepover).max(0.))
-        .map_err(|e| format!("flat-area region at Z{z}: {e}"))?
-        .into_parts()
-        .1;
+        .map_err(|e| format!("flat-area region at Z{z}: {e}"))?;
+    let resting = overhung(&level, (r - stepover).max(0.), guard)
+        .map_err(|e| format!("flat-area region at Z{z}: {e}"))?;
     let above_tip = z + level_tolerance + source_error + numerical + 16. * tolerance;
     let above = target
         .shadow_for_cutter(above_tip, 0., r, &mut work, cancel)
@@ -3979,7 +3978,6 @@ fn level_region(
     }
     // A radius plus the radial stock left on the walls off everything
     // standing above the level.
-    let guard = 16. * tolerance;
     let shadow_wall_reserve_mm = above.report.boundary_error_mm;
     let reserve = radial + (shadow_wall_reserve_mm - source_error).max(0.);
     let above_region = above
@@ -4070,6 +4068,27 @@ fn level_region(
             filled,
         }),
     }))
+}
+
+/// `face` grown by `hang`: the centres that hang out past its open edges. Two
+/// edges exactly twice that apart grow into each other in a point or a line,
+/// which is no region's boundary (#737): the centres then hang out up to
+/// three guards further. Nothing that stands is there: what does is taken off
+/// after, by a radius.
+fn overhung(
+    face: &crate::planar::PreparedRegion,
+    hang: f64,
+    guard: f64,
+) -> Result<crate::planar::PreparedRegion, String> {
+    let grown = |face: &crate::planar::PreparedRegion| {
+        first_built(guard, |more| {
+            Ok(face.offset_prepared(-(hang + more))?.into_parts().1)
+        })
+    };
+    grown(face).or_else(|refusal| {
+        let joined = face.joined_at_corners().ok_or_else(|| refusal.clone())?;
+        grown(&joined).map_err(|_| refusal)
+    })
 }
 
 /// `build(0.)`, or the first of `build(guard)`, `build(2 guard)` and
@@ -4530,7 +4549,19 @@ fn cad_level_region(
     for c in &cad.definition().components {
         let outer = cad.inside_loop(&c.outer).map_err(named)?;
         let closed_in = walled(&c.outer)?;
-        let mut part = grown(&outer, if closed_in { -(r + wall) } else { hang }).map_err(named)?;
+        // (Edges that meet exactly once moved are moved a hair more: a walled
+        // one further from its wall, an open one further out, #737.)
+        let bounded = first_built(guard, |more| {
+            grown(
+                &outer,
+                if closed_in {
+                    -(r + wall + more)
+                } else {
+                    hang + more
+                },
+            )
+        });
+        let mut part = bounded.map_err(named)?;
         if closed_in && let Some(left) = rest.take() {
             rest = left
                 .boolean_without_strips(&outer, Boolean::Intersection, 2. * (chord + guard))
@@ -4547,22 +4578,31 @@ fn cad_level_region(
             if part.definition().components.is_empty() {
                 continue;
             }
-            let hole = grown(&hole_region, if stands { r + wall } else { -hang }).map_err(named)?;
-            if !hole.definition().components.is_empty() {
-                part = part
-                    .boolean_prepared(&hole, Boolean::Difference)
-                    .map_err(named)?
-                    .into_parts()
-                    .1;
+            let without = first_built(guard, |more| {
+                let by = if stands {
+                    r + wall + more
+                } else {
+                    -(hang + more)
+                };
+                let hole = grown(&hole_region, by)?;
+                if hole.definition().components.is_empty() {
+                    return Ok(None);
+                }
+                let left = part.boolean_prepared(&hole, Boolean::Difference)?;
+                Ok(Some(left.into_parts().1))
+            });
+            if let Some(without) = without.map_err(named)? {
+                part = without;
             }
         }
         centres = Some(match centres {
-            Some(all) => {
-                all.boolean_prepared(&part, Boolean::Union)
-                    .map_err(named)?
+            Some(all) => first_built(guard, |more| {
+                Ok(all
+                    .boolean_prepared(&grown(&part, -more)?, Boolean::Union)?
                     .into_parts()
-                    .1
-            }
+                    .1)
+            })
+            .map_err(named)?,
             None => part,
         });
     }
@@ -6350,6 +6390,36 @@ mod tests {
         let z2 = |p: [f64; 2]| h2[at(&x2, p[0])][at(&y2, p[1])];
         floor_is_finished("five by five", &x, &y, z, 4., [2.5, 1.5]);
         floor_is_finished("five by four", &x2, &y2, z2, 4., [3., 2.4]);
+    }
+
+    #[test]
+    fn edges_twice_the_overhang_apart_are_planned() {
+        // Found among random plates (#737): grown by the 3 mm the centres
+        // hang out, the tops at Z8 meet themselves across gaps of 6 mm.
+        let x = [-40., -31., -12., -6., 8., 40.];
+        let y = [-30., -21., -12., 13., 21., 30.];
+        let h = [
+            [4., 4., 2., 4., 4.],
+            [8., 2., 2., 8., 2.],
+            [8., 8., 2., 4., 2.],
+            [2., 2., 8., 2., 8.],
+            [2., 8., 2., 4., 8.],
+        ];
+        let at = |v: &[f64], p: f64| v.iter().filter(|v| **v < p).count() - 1;
+        let z = |p: [f64; 2]| h[at(&x, p[0])][at(&y, p[1])];
+        floor_is_finished("found", &x, &y, z, 8., [4., 1.]);
+        // A gap, a hole and a notch from one side, a hair either way too.
+        for more in [-1e-4, 0., 1e-4] {
+            let (a, b) = (-3. - more, 3.);
+            let v = [-20., a, b, 20.];
+            let within = |p: f64| p > a && p < b;
+            let gap = |p: [f64; 2]| if within(p[0]) { 2. } else { 8. };
+            let hole = |p: [f64; 2]| if within(p[0]) && within(p[1]) { 2. } else { 8. };
+            let notch = |p: [f64; 2]| if within(p[0]) && p[1] > a { 2. } else { 8. };
+            floor_is_finished("gap", &v, &v, gap, 8., [4., 1.]);
+            floor_is_finished("hole", &v, &v, hole, 8., [4., 1.]);
+            floor_is_finished("notch", &v, &v, notch, 8., [4., 1.]);
+        }
     }
 
     #[test]

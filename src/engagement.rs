@@ -15,6 +15,7 @@ use std::{
 
 mod angular;
 pub(crate) mod cover;
+pub(crate) mod moved;
 
 #[derive(Clone, Debug)]
 enum Shape {

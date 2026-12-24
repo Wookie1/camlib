@@ -82,6 +82,9 @@ impl ClearedPasses {
         }
         Ok(Some(out))
     }
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
     /// Every pass, oldest first.
     pub(super) fn all(&self) -> Vec<&ClearedPass> {
         let mut out = Vec::with_capacity(self.count);

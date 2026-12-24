@@ -890,7 +890,7 @@ pub(crate) struct ClearedPass {
 }
 
 /// The last digits of coordinates up to `scale`, about 1e-12 mm.
-fn last_digits(scale: f64) -> f64 {
+pub(super) fn last_digits(scale: f64) -> f64 {
     64. * f64::EPSILON * (1. + scale)
 }
 
@@ -902,7 +902,7 @@ struct Stretch {
 }
 
 impl ClearedPass {
-    fn new(
+    pub(super) fn new(
         a: Point,
         b: Point,
         arc: Option<(Point, f64)>,
@@ -1021,6 +1021,18 @@ impl ClearedPass {
             error: sweep.error,
             bounds: sweep.bounds,
         }
+    }
+    pub(super) fn shape(&self) -> &Shape {
+        &self.shape
+    }
+    pub(super) fn heights(&self) -> [f64; 2] {
+        self.heights
+    }
+    pub(super) fn radius(&self) -> f64 {
+        self.radius
+    }
+    pub(super) fn error(&self) -> f64 {
+        self.error
     }
     /// Outer XY box of what it emptied.
     pub(crate) fn bounds(&self) -> [Point; 2] {

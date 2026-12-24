@@ -1174,6 +1174,9 @@ pub struct StreamReceiver {
     restored_proofs: Option<Vec<Vec<u8>>>,
     /// The tool axis at `position`, in the program's coordinates.
     axis: Vec3,
+    /// What the finished setup's passes emptied, for the setups to come that
+    /// look at the part as it did (#736).
+    emptied: Vec<crate::indexed::Emptied>,
 }
 impl StreamProducer {
     pub fn new(manifest: StreamManifest) -> Result<Self, String> {
@@ -1439,9 +1442,44 @@ impl StreamProducer {
         put_u64(&mut body, self.state.sequence);
         put_vec3(&mut body, self.state.position);
         put_control_cursor(&mut body, self.state.control_cursor());
+        let emptied = self.emptied();
+        for e in &emptied {
+            e.put(&mut body)?;
+        }
         let bytes = frame(END, body, limit)?;
+        self.state.emptied = emptied;
         self.state.finished = true;
         Ok(bytes)
+    }
+    /// What the passes of a setup on a shared stock emptied: in the setup's
+    /// coordinates, and in those the solid kernel made its proofs in.
+    fn emptied(&self) -> Vec<crate::indexed::Emptied> {
+        let (Some(setup), Ok(stock)) = (&self.state.manifest.indexed, self.state.stock.dexel())
+        else {
+            return vec![];
+        };
+        if setup.mill_turn.is_some() {
+            return vec![];
+        }
+        let view = self.setup_view.as_deref().unwrap_or_else(|| stock.view());
+        let mut out = vec![];
+        for (frame, passes) in std::iter::once((&setup.frame, view)).chain(stock.setup_passes()) {
+            if out
+                .iter()
+                .any(|e: &crate::indexed::Emptied| e.frame == *frame)
+            {
+                continue;
+            }
+            // (What it was told goes on as it was told.)
+            let own = passes.emptied_since(stock.known_in(frame).map(AsRef::as_ref));
+            if !own.is_empty() {
+                out.push(crate::indexed::Emptied {
+                    frame: frame.clone(),
+                    passes: clearance_record(&own).into(),
+                });
+            }
+        }
+        out
     }
     pub fn push_motion(
         &mut self,
@@ -2441,7 +2479,11 @@ impl StreamReceiver {
                 RunStock::Height(Box::new(Stock::from_initial(spec.clone(), initial)?))
             }
             (RunStockSpec::Dexel(spec), _, Some(before)) => {
-                RunStock::Dexel(Box::new(before.restore(spec)?))
+                let mut stock = before.restore(spec)?;
+                if let Some(setup) = &manifest.indexed {
+                    stock.begin_in(&setup.frame)?;
+                }
+                RunStock::Dexel(Box::new(stock))
             }
             _ => match manifest.mill_turn() {
                 Some(job) => RunStock::Dexel(Box::new(job.starting_stock(&crate::stock::NEVER)?)),
@@ -2469,6 +2511,7 @@ impl StreamReceiver {
             restored_from_checkpoint: false,
             restored_proofs: None,
             axis,
+            emptied: vec![],
         })
     }
     /// The committed height-field stock (milling and thermal runs).
@@ -2617,6 +2660,10 @@ impl StreamReceiver {
         let sequence = body.u64()?;
         let position = body.vec3()?;
         let control_cursor = body.control_cursor(&self.manifest)?;
+        let mut emptied = vec![];
+        while self.manifest.indexed.is_some() && body.left() > 0 {
+            emptied.push(crate::indexed::Emptied::take(&mut body)?);
+        }
         if self.finished
             || sequence != self.sequence
             || position != self.position
@@ -2627,8 +2674,31 @@ impl StreamReceiver {
                 "end-of-stream cursor mismatch, incomplete prefix or repeated finish".into(),
             );
         }
+        self.emptied = emptied;
         self.finished = true;
         Ok(())
+    }
+    /// The solid stock as the job's next setup starts with it, and what this
+    /// setup and those before it emptied (known once it is finished).
+    pub fn carried(&self) -> Result<crate::indexed::CarriedStock, String> {
+        let before = self
+            .manifest
+            .indexed
+            .as_ref()
+            .and_then(|s| s.stock_before.as_ref())
+            .map_or(&[][..], |s| &s.emptied);
+        let mut emptied = before.to_vec();
+        for own in &self.emptied {
+            match emptied.iter_mut().find(|e| e.frame == own.frame) {
+                Some(e) => {
+                    let all =
+                        read_clearance_record(&e.passes)?.and(read_clearance_record(&own.passes)?);
+                    e.passes = clearance_record(&all).into();
+                }
+                None => emptied.push(own.clone()),
+            }
+        }
+        crate::indexed::CarriedStock::with_emptied(self.stock.dexel()?, emptied)
     }
     fn check_motion(&self, motion: &Motion) -> Result<(), String> {
         if motion.kind == MoveKind::Air && matches!(self.stock, RunStock::Turn(_)) {
@@ -2923,6 +2993,7 @@ impl StreamReceiver {
             restored_from_checkpoint: true,
             restored_proofs: None,
             axis: UP,
+            emptied: vec![],
         })
     }
     fn from_checkpoint_dexel(
@@ -2964,6 +3035,7 @@ impl StreamReceiver {
             restored_from_checkpoint: true,
             restored_proofs: None,
             axis: fields.axis,
+            emptied: vec![],
         })
     }
     /// A single retained file, parsed into final cell storage in bounded blocks.
@@ -3103,6 +3175,7 @@ impl StreamReceiver {
             restored_from_checkpoint: true,
             restored_proofs,
             axis: UP,
+            emptied: vec![],
         })
     }
     /// A lathe move's first `fraction` from the stock at its start (the
@@ -4124,7 +4197,9 @@ const MAX_COLUMN_SECTION: usize = PASS_SECTION.len()
     + 4
     + crate::stock::MAX_COMMITTED_COLUMNS * COLUMN_BYTES;
 fn column_section(stock: &Stock, cells: &[u8; 32]) -> Vec<u8> {
-    let state = stock.clearance_state();
+    column_words(&stock.clearance_state(), cells)
+}
+fn column_words(state: &crate::stock::ClearanceState, cells: &[u8; 32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(320 + state.columns.len() * COLUMN_BYTES);
     out.extend_from_slice(COLUMN_SECTION);
     out.extend_from_slice(cells);
@@ -4200,6 +4275,19 @@ fn read_trailing_sections(
     if rest.is_empty() {
         return Ok((proofs, None));
     }
+    Ok((proofs, Some(read_column_section(rest)?)))
+}
+/// What passes emptied, on its own: a column section of no cells.
+fn clearance_record(state: &crate::stock::ClearanceState) -> Vec<u8> {
+    column_words(state, &[0; 32])
+}
+pub(crate) fn read_clearance_record(bytes: &[u8]) -> Result<crate::stock::ClearanceState, String> {
+    match read_column_section(bytes)? {
+        (digest, state) if digest == [0; 32] => Ok(state),
+        _ => Err("this column section belongs to a stock's cells".into()),
+    }
+}
+fn read_column_section(rest: &[u8]) -> Result<KeptColumns, String> {
     let bad = || "invalid checkpoint column section".to_string();
     let mut body = Decoder {
         bytes: rest,
@@ -4238,7 +4326,7 @@ fn read_trailing_sections(
         union_from,
         columns,
     };
-    Ok((proofs, Some((digest, state))))
+    Ok((digest, state))
 }
 /// Where the column section starts: after the proof section, whose length
 /// its own headers give (the whole input when it is malformed, so the proof
@@ -4372,7 +4460,7 @@ fn put_motion(out: &mut Vec<u8>, m: &Motion) -> Result<(), String> {
 }
 /// Where the axis law stands in a motion's curve byte.
 const AXIS_LAW_SHIFT: u8 = 4;
-struct Decoder<'a> {
+pub(crate) struct Decoder<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
@@ -4380,7 +4468,7 @@ impl<'a> Decoder<'a> {
     fn left(&self) -> usize {
         self.bytes.len() - self.offset
     }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         if n > self.left() {
             return Err("truncated binary field".into());
         }
@@ -4391,7 +4479,7 @@ impl<'a> Decoder<'a> {
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
-    fn u32(&mut self) -> Result<u32, String> {
+    pub(crate) fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
     fn u64(&mut self) -> Result<u64, String> {
@@ -4400,7 +4488,7 @@ impl<'a> Decoder<'a> {
     fn f64(&mut self) -> Result<f64, String> {
         Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    fn vec3(&mut self) -> Result<Vec3, String> {
+    pub(crate) fn vec3(&mut self) -> Result<Vec3, String> {
         Ok([self.f64()?, self.f64()?, self.f64()?])
     }
     fn control_cursor(

@@ -85,21 +85,98 @@ fn stock_axis(v: Vec3) -> Option<(usize, f64)> {
 /// written once. The text is the hexadecimal form of, per run: the count, the
 /// numbers of possible and of certain intervals (u32), then the intervals'
 /// ends (f64), all little-endian.
+///
+/// `emptied` is what the passes of the setups so far emptied, each in the
+/// coordinates they were made in. A setup that looks at the part the same way
+/// knows it from the start (#736): stock is only ever lost, so it is still
+/// empty there. `digest` binds it to these rays.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CarriedStock {
     pub rays: Arc<str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emptied: Vec<Emptied>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
-impl CarriedStock {
-    pub fn of(stock: &DexelStock) -> Result<Self, String> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut text = String::new();
-        let mut put = |bytes: &[u8]| {
-            for b in bytes {
-                text.push(char::from(HEX[usize::from(b >> 4)]));
-                text.push(char::from(HEX[usize::from(b & 15)]));
-            }
+
+/// What passes made in one frame emptied, in that frame's coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Emptied {
+    pub frame: WorkFrame,
+    /// A checkpoint's column section (`crate::stream`), in hexadecimal.
+    #[serde(with = "hexadecimal")]
+    pub passes: Arc<[u8]>,
+}
+impl Emptied {
+    pub(crate) fn put(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        let f = &self.frame;
+        for v in [f.origin_mm, f.x, f.y, f.z].iter().flatten() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let n = u32::try_from(self.passes.len()).map_err(|_| "a setup's passes exceed u32")?;
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&self.passes);
+        Ok(())
+    }
+    pub(crate) fn take(body: &mut crate::stream::Decoder<'_>) -> Result<Self, String> {
+        let frame = WorkFrame {
+            origin_mm: body.vec3()?,
+            x: body.vec3()?,
+            y: body.vec3()?,
+            z: body.vec3()?,
         };
+        frame.validate()?;
+        let n = body.u32()? as usize;
+        let passes: Arc<[u8]> = body.take(n)?.into();
+        crate::stream::read_clearance_record(&passes)?;
+        Ok(Self { frame, passes })
+    }
+}
+
+fn hex_of(bytes: &[u8], text: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in bytes {
+        text.push(char::from(HEX[usize::from(b >> 4)]));
+        text.push(char::from(HEX[usize::from(b & 15)]));
+    }
+}
+fn bytes_of(text: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|[a, b]| Some((digit(*a)? << 4) | digit(*b)?))
+        .collect()
+}
+mod hexadecimal {
+    use super::Arc;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(bytes: &Arc<[u8]>, s: S) -> Result<S::Ok, S::Error> {
+        let mut text = String::with_capacity(2 * bytes.len());
+        super::hex_of(bytes, &mut text);
+        s.serialize_str(&text)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<[u8]>, D::Error> {
+        let text = std::borrow::Cow::<str>::deserialize(d)?;
+        super::bytes_of(&text)
+            .map(Into::into)
+            .ok_or_else(|| D::Error::custom("not hexadecimal"))
+    }
+}
+
+impl CarriedStock {
+    /// The stock alone: what its cells do not show is not known.
+    pub fn of(stock: &DexelStock) -> Result<Self, String> {
+        Self::with_emptied(stock, vec![])
+    }
+    pub(crate) fn with_emptied(stock: &DexelStock, emptied: Vec<Emptied>) -> Result<Self, String> {
+        let mut text = String::new();
+        let mut put = |bytes: &[u8]| hex_of(bytes, &mut text);
         for axis in 0..3 {
             for run in stock.rays(axis).chunk_by(|a, b| a == b) {
                 let ray = &run[0];
@@ -118,7 +195,30 @@ impl CarriedStock {
                 }
             }
         }
-        Ok(Self { rays: text.into() })
+        let mut carried = Self {
+            rays: text.into(),
+            emptied,
+            digest: None,
+        };
+        if !carried.emptied.is_empty() {
+            carried.digest = Some(carried.digest_of()?);
+        }
+        Ok(carried)
+    }
+    fn digest_of(&self) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"camlib-carried-stock-v1");
+        hash.update(self.rays.as_bytes());
+        let mut bytes = vec![];
+        for e in &self.emptied {
+            bytes.clear();
+            e.put(&mut bytes)?;
+            hash.update(&bytes);
+        }
+        let mut text = String::new();
+        hex_of(&hash.finalize(), &mut text);
+        Ok(text)
     }
     /// The stock this holds, on the grid of `spec`, as a run starts with it.
     pub fn restore(&self, spec: &DexelStockSpec) -> Result<DexelStock, String> {
@@ -126,15 +226,12 @@ impl CarriedStock {
             "the stock carried from the setup before is damaged, or is not on this job's stock grid"
                 .to_string()
         };
-        let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8).ok_or_else(bad);
-        let (pairs, rest) = self.rays.as_bytes().as_chunks::<2>();
-        if !rest.is_empty() {
+        if (!self.emptied.is_empty() || self.digest.is_some())
+            && self.digest != Some(self.digest_of()?)
+        {
             return Err(bad());
         }
-        let bytes = pairs
-            .iter()
-            .map(|[a, b]| Ok((digit(*a)? << 4) | digit(*b)?))
-            .collect::<Result<Vec<u8>, String>>()?;
+        let bytes = bytes_of(&self.rays).ok_or_else(bad)?;
         let mut left = bytes.as_slice();
         let mut take = |n: usize| -> Result<&[u8], String> {
             let (part, rest) = left.split_at_checked(n).ok_or_else(bad)?;
@@ -179,7 +276,15 @@ impl CarriedStock {
         if !left.is_empty() {
             return Err(bad());
         }
-        DexelStock::from_parts(spec.clone(), 0, rays)
+        let mut stock = DexelStock::from_parts(spec.clone(), 0, rays)?;
+        for e in &self.emptied {
+            e.frame.validate()?;
+            stock.know_emptied(
+                &e.frame,
+                &crate::stream::read_clearance_record(&e.passes).map_err(|_| bad())?,
+            )?;
+        }
+        Ok(stock)
     }
 }
 
@@ -605,7 +710,13 @@ impl IndexedSetup {
             cells: seen.cells().to_vec(),
         };
         let mut view = if self.sees_all(stock) {
-            Stock::holding(snapshot)?
+            let mut view = Stock::holding(snapshot)?;
+            // Nor does it claim what is not told: earlier setups' passes that
+            // were made looking the same way are carried with the stock.
+            if let Some(passes) = stock.known_in(&self.frame) {
+                view.know_emptied(&passes.clearance_state());
+            }
+            view
         } else {
             Stock::from_snapshot(snapshot)?
         };
