@@ -367,7 +367,7 @@ fn normal(t: &[Vec3; 3]) -> Vec3 {
 }
 
 /// Horizontal distance from `p` to a stroke (line or arc).
-fn stroke_distance(p: [f64; 2], s: &Stroke) -> f64 {
+pub(crate) fn stroke_distance(p: [f64; 2], s: &Stroke) -> f64 {
     let segment = |a: [f64; 2], b: [f64; 2]| {
         let d = [b[0] - a[0], b[1] - a[1]];
         let l2 = d[0] * d[0] + d[1] * d[1];

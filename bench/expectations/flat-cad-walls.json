@@ -2,33 +2,33 @@
   "name": "flat-cad-walls",
   "operations": {
     "flats": {
-      "air_cut_mm": 42.875,
-      "cut_mm": 272.834,
-      "cycle_seconds_exact_stop": 37.33,
-      "cycle_seconds_tangent": 37.153,
-      "link_mm": 0.0,
-      "moves": 102,
-      "plunges": 9,
-      "rapid_mm": 105.076,
-      "removed_mm3": 34.872,
-      "retracts": 7
+      "air_cut_mm": 48.407,
+      "cut_mm": 344.259,
+      "cycle_seconds_exact_stop": 44.079,
+      "cycle_seconds_tangent": 42.985,
+      "link_mm": 5.727,
+      "moves": 190,
+      "plunges": 6,
+      "rapid_mm": 81.574,
+      "removed_mm3": 37.571,
+      "retracts": 4
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 37.33,
-    "cycle_seconds_tangent": 37.153,
+    "cycle_seconds_exact_stop": 44.079,
+    "cycle_seconds_tangent": 42.985,
     "material": {
       "leftover_mm3": [
-        1.275,
-        105.779
+        0.0,
+        103.079
       ],
       "overcut_mm3": [
         0.0,
-        37.271
+        48.02
       ]
     },
-    "moves": 102,
+    "moves": 190,
     "post_error": null,
-    "posted_blocks": 134
+    "posted_blocks": 221
   }
 }

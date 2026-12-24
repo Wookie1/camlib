@@ -177,6 +177,16 @@ pub struct FlatReport {
     pub runs: usize,
     /// Closed offset loops planned, before any chord was dropped.
     pub loops: usize,
+    /// Of them, those along what stands above their level, cut only over the
+    /// floor beside it that the offset loops leave: a ledge narrower than
+    /// they reach (#730).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ledge_loops: usize,
+    /// Floor no centre of this cutter reaches: a channel, a notch or a pocket
+    /// narrower than it. (The rounding it leaves in a corner of 90 degrees or
+    /// more is not listed, nor less than 0.01 mm2.)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreached: Vec<UnreachedFlat>,
     #[serde(skip_serializing_if = "is_zero")]
     pub wall_passes: usize,
     /// Links cut at depth between the passes of one chain.
@@ -1983,6 +1993,8 @@ pub struct FlatPlan {
     after_turn: Phase,
     initial: Vec3,
     position: Vec3,
+    /// Where the running approach comes down (x, y).
+    over: [f64; 2],
     next_id: u64,
     expected_generation: Option<u64>,
     drained: bool,
@@ -2216,6 +2228,8 @@ impl FlatPlan {
         let mut chains: Vec<Chain> = vec![];
         let (mut rows, mut loops, mut links, mut dropped) = (0usize, 0usize, 0usize, 0f64);
         let mut wall_passes = 0;
+        let mut ledge_loops = 0usize;
+        let mut unreached = vec![];
         let mut tool_xy = [initial[0], initial[1]];
         for &(level, cad) in &selected {
             if cancel.is_cancelled() {
@@ -2225,7 +2239,16 @@ impl FlatPlan {
             // The tool centres resting on this level, as a planar region, and
             // the level's face (for keeping entries off it).
             let level_region = if let Some(cad) = cad {
-                Some(cad_level_region(&target, &op, level, r, cad, cancel)?)
+                // The other trims of the level: floor to finish as well.
+                let others: Vec<_> = selected
+                    .iter()
+                    .filter(|(z, _)| (z - level).abs() <= op.level_tolerance_mm)
+                    .filter_map(|(_, other)| *other)
+                    .filter(|other| !std::ptr::eq(*other, cad))
+                    .collect();
+                Some(cad_level_region(
+                    &target, &op, level, r, cad, &others, cancel,
+                )?)
             } else {
                 level_region(
                     &target,
@@ -2238,12 +2261,7 @@ impl FlatPlan {
                     cancel,
                 )?
             };
-            let Some(LevelRegion {
-                centres: region,
-                face,
-                shadow_wall_reserve_mm,
-            }) = level_region
-            else {
+            let Some(level_region) = level_region else {
                 continue;
             };
             // Offset loops per connected component, outside in.
@@ -2253,7 +2271,62 @@ impl FlatPlan {
             // up to two stepovers, as a link at depth would).
             let bridge = (2. * op.stepover_mm)
                 .max((heights.feed - z).max(0.) * op.feed_mm_min / op.plunge_mm_min);
-            let groups = level_loops(&region, r, op.stepover_mm, op.tolerance_mm, bridge, cancel)?;
+            let mut groups = level_loops(
+                &level_region.centres,
+                r,
+                op.stepover_mm,
+                op.tolerance_mm,
+                bridge,
+                cancel,
+            )?;
+            // The floor those leave beside what stands above the level, and
+            // what no pass finishes (#730).
+            let at_level: Vec<&Tri> = index
+                .tris
+                .iter()
+                .filter(|t| {
+                    t.p.iter()
+                        .all(|v| (v[2] - level).abs() <= op.level_tolerance_mm)
+                })
+                .collect();
+            let (along_walls, beyond) = wall_loops(
+                &level_region,
+                &at_level,
+                level,
+                r,
+                [
+                    bridge,
+                    op.entry
+                        .as_ref()
+                        .and_then(|e| e.ramp())
+                        .and_then(|ramp| ramp.min_length_mm)
+                        .unwrap_or(0.),
+                ],
+                op.tolerance_mm,
+                cancel,
+            )?;
+            ledge_loops += along_walls
+                .iter()
+                .map(|g| g.outers.len() + g.holes.len())
+                .sum::<usize>();
+            groups.extend(along_walls);
+            let named_unreached = !beyond.is_empty();
+            unreached.extend(beyond);
+            if let Some(filled) = level_region
+                .standing
+                .as_ref()
+                .and_then(|s| s.filled.as_ref())
+                && let Some(floor) = floor_within(&at_level, filled, op.tolerance_mm)?
+            {
+                let places = &floor.definition().components;
+                unreached.extend(places.iter().filter_map(|c| UnreachedFlat::of(c, level)));
+            }
+            let LevelRegion {
+                centres: region,
+                face,
+                shadow_wall_reserve_mm,
+                ..
+            } = level_region;
             let level_chains = chains.len();
             let mut walls = Vec::new();
             // Mesh-derived contours include the reserve added around the
@@ -2347,6 +2420,16 @@ impl FlatPlan {
                         };
                         if linked {
                             let last = chains.len() - 1;
+                            let mut piece = piece;
+                            // A pass that begins where the last one ended,
+                            // to the last digits (a wall's stretch at a
+                            // loop's corner), begins there: no move is that
+                            // short.
+                            let at = chains[last].pieces.last().unwrap().end();
+                            let start = &mut piece.segs[0].a;
+                            if (start[0] - at[0]).hypot(start[1] - at[1]) < 1e-9 {
+                                *start = [at[0], at[1]];
+                            }
                             chains[last].pieces.push(piece);
                             links += 1;
                         } else {
@@ -2362,41 +2445,14 @@ impl FlatPlan {
                     }
                 }
             }
-            if let Some(cad) = cad {
-                // The nominal outline is reachable at an open edge even at
-                // a sharp corner. Use an enlarged disk for this proof so
-                // an overhanging pass cannot take the declared wall stock.
-                let reserve = op.radial_stock_to_leave_mm + cad.boundary_error_mm + op.tolerance_mm;
-                for component in &cad.components {
-                    let outline = boundary_strokes(&component.outer, false, op.tolerance_mm)?;
-                    let mut omitted = 0.;
-                    let pieces = prove_ring(
-                        &outline,
-                        z,
-                        r + reserve,
-                        &index,
-                        &mut seen,
-                        &mut stamp,
-                        h,
-                        op.tolerance_mm,
-                        region_limits.as_ref(),
-                        &mut omitted,
-                        cancel,
-                    )?;
-                    for piece in pieces {
-                        let side = side_candidates(&piece);
-                        tool_xy = [piece.end()[0], piece.end()[1]];
-                        chains.push(Chain {
-                            pieces: vec![piece],
-                            side,
-                            face: face.clone(),
-                        });
-                        rows += 1;
-                    }
-                }
-            }
             for ring in walls {
-                let ring = rotate_to_nearest(ring, tool_xy);
+                // (The stretches along a ledge are open.)
+                let closed = ring.first().map(|s| s.a) == ring.last().map(|s| s.b);
+                let ring = if closed {
+                    rotate_to_nearest(ring, tool_xy)
+                } else {
+                    ring
+                };
                 let mut omitted = 0.;
                 let pieces = prove_ring(
                     &ring,
@@ -2428,7 +2484,9 @@ impl FlatPlan {
                     rows += 1;
                 }
             }
-            if cad.is_some() && chains.len() == level_chains {
+            // A trim no centre reaches is named in the report, as a floor of
+            // the mesh is.
+            if cad.is_some() && chains.len() == level_chains && !named_unreached {
                 return Err(format!(
                     "flat-area CAD floor Z{level} has no proven pass for this cutter"
                 ));
@@ -2448,6 +2506,8 @@ impl FlatPlan {
             rows,
             runs: chains.len(),
             loops,
+            ledge_loops,
+            unreached,
             wall_passes,
             links_at_depth: links,
             cut_length_mm: chains
@@ -2487,6 +2547,7 @@ impl FlatPlan {
             after_turn: Phase::Cut,
             initial,
             position: initial,
+            over: [initial[0], initial[1]],
             next_id: first_id,
             expected_generation: None,
             drained: false,
@@ -3480,6 +3541,7 @@ impl FlatPlan {
                         None => over,
                     };
                     self.entry = Some(entry);
+                    self.over = over;
                     (
                         [over[0], over[1], p[2]],
                         MoveKind::Rapid,
@@ -3488,23 +3550,24 @@ impl FlatPlan {
                     )
                 }
                 Phase::Descend => (
-                    [p[0], p[1], self.heights.feed],
+                    [self.over[0], self.over[1], self.heights.feed],
                     MoveKind::Rapid,
                     Phase::Enter,
                     None,
                 ),
                 Phase::Enter => {
+                    let q = self.over;
                     let a = self.chains[self.chain].pieces[self.piece].start();
                     let planned = match self.entry.take().expect("entry plan") {
                         Entry::Side { .. } => {
-                            ([p[0], p[1], a[2]], MoveKind::Plunge, Phase::Lead, None)
+                            ([q[0], q[1], a[2]], MoveKind::Plunge, Phase::Lead, None)
                         }
-                        Entry::Plunge => ([p[0], p[1], a[2]], MoveKind::Plunge, Phase::Cut, None),
+                        Entry::Plunge => ([q[0], q[1], a[2]], MoveKind::Plunge, Phase::Cut, None),
                         Entry::Arc { lead, helical } => {
                             // Straight down in air to the lead's start.
                             let f = lead.start();
                             self.lead = Some((lead, helical));
-                            ([p[0], p[1], f[2]], MoveKind::Plunge, Phase::ArcIn, None)
+                            ([q[0], q[1], f[2]], MoveKind::Plunge, Phase::ArcIn, None)
                         }
                         Entry::Ramp {
                             top,
@@ -3518,7 +3581,7 @@ impl FlatPlan {
                             // Down through air to the stock's top over the
                             // pass, where the ramp's first curve begins.
                             (
-                                [p[0], p[1], top.min(p[2]).max(a[2])],
+                                [q[0], q[1], top.min(p[2]).max(a[2])],
                                 MoveKind::Plunge,
                                 if self.ramp.is_empty() {
                                     Phase::Cut
@@ -3534,7 +3597,7 @@ impl FlatPlan {
                     match self.turn.front() {
                         Some(first) => {
                             let f = first.start();
-                            ([p[0], p[1], f[2]], MoveKind::Plunge, Phase::Turn, None)
+                            ([q[0], q[1], f[2]], MoveKind::Plunge, Phase::Turn, None)
                         }
                         None => planned,
                     }
@@ -3676,10 +3739,18 @@ impl FlatPlan {
                 }
             }
             self.phase = next;
-            if end == p {
-                continue;
-            }
-            let curve = carried.unwrap_or(Curve::Line { start: p, end });
+            // One point computed twice (a pass that begins where the last one
+            // left, a rounding apart) is no move; the next one, from where the
+            // tool is, ends where it should.
+            let same = |a: [f64; 3], b: [f64; 3]| {
+                (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2]) < crate::motion::MIN_LINE_MM
+            };
+            let curve = match carried {
+                None if same(p, end) => continue,
+                None => Curve::Line { start: p, end },
+                Some(Curve::Line { start, end }) if same(p, start) => Curve::Line { start: p, end },
+                Some(curve) => curve,
+            };
             curve.prepare(self.op.tolerance_mm)?;
             let motion = Motion {
                 id: self.next_id,
@@ -3777,8 +3848,24 @@ pub(crate) fn segment_stock_top(
 
 struct LevelRegion {
     centres: crate::planar::PreparedRegion,
+    /// The floor to finish, where that is not the whole face.
+    selected: Option<crate::planar::PreparedRegion>,
     face: std::sync::Arc<crate::planar::PreparedRegion>,
     shadow_wall_reserve_mm: f64,
+    /// What stands above the level, if anything does.
+    standing: Option<Standing>,
+}
+
+/// The part standing above a level.
+struct Standing {
+    /// What the cutter leaves of it: itself, grown by the radial stock and
+    /// the shadows' errors.
+    kept: crate::planar::PreparedRegion,
+    /// The tool centres it blocks: `kept` grown by the radius.
+    blocked: crate::planar::PreparedRegion,
+    /// The holes in it that no cutter fits in, which it takes as filled
+    /// (`PreparedRoughingTarget::shadow_for_cutter`).
+    filled: Option<crate::planar::PreparedRegion>,
 }
 
 /// The region of tool centres the passes on the flat level `z` run in: the
@@ -3839,85 +3926,457 @@ fn level_region(
     let above = target
         .shadow_for_cutter(above_tip, 0., r, &mut work, cancel)
         .map_err(|e| format!("flat-area shadow at Z{z}: {e}"))?;
-    let (region, face, shadow_wall_reserve_mm) = if above.region.components.is_empty() {
+    if above.region.components.is_empty() {
         let face = below
             .region
             .prepare(options)
             .map_err(|e| format!("flat-area face at Z{z}: {e}"))?;
-        (resting, face, 0.)
-    } else {
-        // A radius plus the radial stock left on the walls off everything
-        // standing above the level.
-        let shadow_wall_reserve_mm = above.report.boundary_error_mm;
-        let reach = r + radial + (shadow_wall_reserve_mm - source_error).max(0.);
-        let above_region = above
-            .region
-            .prepare(options)
-            .map_err(|e| format!("flat-area region at Z{z}: {e}"))?;
-        let envelope = above_region.protective_outer_envelope();
-        let blocked = envelope
-            .as_ref()
-            .unwrap_or(&above_region)
-            .offset_prepared(-reach)
-            .map_err(|e| format!("flat-area region at Z{z}: {e}"))?
-            .into_parts()
-            .1;
-        let region = resting
-            .boolean_prepared(&blocked, Boolean::Difference)
-            .map_err(|e| format!("flat-area region at Z{z}: {e}"))?
-            .into_parts()
-            .1;
-        // The level's face: the flat the pass finishes. The shadow standing
-        // above is eroded by its stated boundary error plus the tolerance
-        // before it is subtracted, so what is removed stays inside the part
-        // that really stands above and the face kept is a superset of the
-        // true flat: a point a radius outside this region is a radius
-        // outside the true face too.
-        let core = above_region
-            .offset_prepared(above.report.boundary_error_mm + tolerance)
-            .map_err(|e| format!("flat-area face at Z{z}: {e}"))?
-            .into_parts()
-            .1;
-        let face = below
-            .region
-            .prepare(options)
-            .map_err(|e| format!("flat-area face at Z{z}: {e}"))?
-            .boolean_prepared(&core, Boolean::Difference)
-            .map_err(|e| format!("flat-area face at Z{z}: {e}"))?
-            .into_parts()
-            .1;
-        (region, face, shadow_wall_reserve_mm)
+        return Ok(
+            (!resting.definition().components.is_empty()).then(|| LevelRegion {
+                centres: resting,
+                selected: None,
+                face: std::sync::Arc::new(face),
+                shadow_wall_reserve_mm: 0.,
+                standing: None,
+            }),
+        );
+    }
+    // A radius plus the radial stock left on the walls off everything
+    // standing above the level.
+    let guard = 16. * tolerance;
+    let shadow_wall_reserve_mm = above.report.boundary_error_mm;
+    let reserve = radial + (shadow_wall_reserve_mm - source_error).max(0.);
+    let above_region = above
+        .region
+        .prepare(options)
+        .map_err(|e| format!("flat-area region at Z{z}: {e}"))?;
+    let envelope = above_region.protective_outer_envelope();
+    let above_outline = envelope.as_ref().unwrap_or(&above_region);
+    // Two parts standing corner to corner, or a way between them exactly as
+    // wide as the cutter, leave regions that touch in a point or a line,
+    // which are no region's boundary (#729): the centres then keep up to
+    // three guards more off them, and the face reaches as much further. Where
+    // that is not enough (a sharp notch between the two), the parts are
+    // joined at their corners.
+    let around = |outline: &crate::planar::PreparedRegion| {
+        let (region, blocked) = first_built(guard, |more| {
+            let blocked = outline.offset_prepared(-(r + reserve + more))?;
+            let blocked = blocked.into_parts().1;
+            let region = resting.boolean_prepared(&blocked, Boolean::Difference)?;
+            Ok((region.into_parts().1, blocked))
+        })?;
+        let kept = first_built(guard, |more| {
+            Ok(outline.offset_prepared(-(reserve + more))?.into_parts().1)
+        })?;
+        Ok::<_, String>((region, blocked, kept))
     };
-    if region.definition().components.is_empty() {
-        return Ok(None);
+    let (region, blocked, kept) = around(above_outline)
+        .or_else(|refusal| {
+            let joined = above_outline
+                .joined_at_corners()
+                .ok_or_else(|| refusal.clone())?;
+            around(&joined).map_err(|_| refusal)
+        })
+        .map_err(|e| format!("flat-area region at Z{z}: {e}"))?;
+    // The level's face: the flat the pass finishes. The shadow standing
+    // above is eroded by its stated boundary error plus the tolerance
+    // before it is subtracted, so what is removed stays inside the part
+    // that really stands above and the face kept is a superset of the
+    // true flat: a point a radius outside this region is a radius
+    // outside the true face too.
+    let whole = below
+        .region
+        .prepare(options)
+        .map_err(|e| format!("flat-area face at Z{z}: {e}"))?;
+    let face = first_built(guard, |more| {
+        let core = above_region
+            .offset_prepared(above.report.boundary_error_mm + tolerance + more)?
+            .into_parts()
+            .1;
+        // (Corner to corner on its own outline too.)
+        let wider = (more > 0.)
+            .then(|| whole.offset_prepared(-more))
+            .transpose()?
+            .map(|w| w.into_parts().1);
+        Ok(wider
+            .as_ref()
+            .unwrap_or(&whole)
+            .boolean_prepared(&core, Boolean::Difference)?
+            .into_parts()
+            .1)
+    })
+    // (All that stands as high as the level holds its face, too: then more
+    // of the plunges are ramps.)
+    .unwrap_or(whole);
+    // (Slivers between facets are filled as well: with those left open the
+    // shadow may not be a region, and larger ones are filled again.)
+    let mut filled = None;
+    if above.report.filled_holes > 0 {
+        for part in [0., 0.125, 0.25, 0.5] {
+            let Ok(open) = target.shadow_for_cutter(above_tip, 0., part * r, &mut work, cancel)
+            else {
+                continue;
+            };
+            filled = open.region.prepare(options).and_then(|open| {
+                above_region.boolean_without_strips(&open, Boolean::Difference, guard)
+            })?;
+            break;
+        }
     }
     Ok(Some(LevelRegion {
         centres: region,
+        selected: None,
         face: std::sync::Arc::new(face),
         shadow_wall_reserve_mm,
+        standing: Some(Standing {
+            kept,
+            blocked,
+            filled,
+        }),
     }))
 }
 
+/// `build(0.)`, or the first of `build(guard)`, `build(2 guard)` and
+/// `build(3 guard)` that is a region where that is not; else the first
+/// refusal.
+fn first_built<T>(
+    guard: f64,
+    mut build: impl FnMut(f64) -> Result<T, String>,
+) -> Result<T, String> {
+    let refusal = match build(0.) {
+        Ok(built) => return Ok(built),
+        Err(refusal) => refusal,
+    };
+    (1..=3)
+        .find_map(|k| build(k as f64 * guard).ok())
+        .ok_or(refusal)
+}
+
+/// Floor of a level no centre of the cutter reaches (a report entry): a
+/// channel narrower than it, or the end of one.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct UnreachedFlat {
+    pub z_mm: f64,
+    pub min_mm: [f64; 2],
+    pub max_mm: [f64; 2],
+    pub area_mm2: f64,
+}
+impl UnreachedFlat {
+    /// Straight-sided floor left at `z`; `None` for a crumb.
+    fn of(c: &crate::planar::Component, z: f64) -> Option<Self> {
+        let area = component_area(c);
+        let [min, max] = crate::verification::boundary_bounds(&c.outer);
+        (area >= UNREACHED_CRUMB_MM2).then_some(Self {
+            z_mm: z,
+            min_mm: min,
+            max_mm: max,
+            area_mm2: area,
+        })
+    }
+}
+/// Less floor than this is not worth a line in the report.
+const UNREACHED_CRUMB_MM2: f64 = 0.01;
+
+/// Of a component with straight edges (a result of the integer booleans).
+fn component_area(c: &crate::planar::Component) -> f64 {
+    let area_of = |b: &crate::planar::Boundary| {
+        let v = &b.vertices;
+        (0..v.len())
+            .map(|i| (v[i], v[(i + 1) % v.len()]))
+            .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+            .sum::<f64>()
+            .abs()
+            / 2.
+    };
+    area_of(&c.outer) - c.holes.iter().map(area_of).sum::<f64>()
+}
+
+/// Whether a piece of floor left beside `passes` of a cutter of radius `r` is
+/// what it always leaves in a corner of 90 degrees or more: no larger than
+/// the piece between two walls and the arc along which it touches the
+/// cutter's way. A notch or a channel narrower than the cutter touches that
+/// along a shorter arc for its area, floor the cutter never comes near along
+/// none.
+fn corner_rounding(
+    c: &crate::planar::Component,
+    passes: &[crate::pocket::Stroke],
+    r: f64,
+    guard: f64,
+) -> bool {
+    let along: f64 = std::iter::once(&c.outer)
+        .chain(&c.holes)
+        .flat_map(|b| {
+            let v = &b.vertices;
+            (0..v.len()).map(move |i| (v[i], v[(i + 1) % v.len()]))
+        })
+        .filter(|(a, b)| {
+            let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+            passes
+                .iter()
+                .any(|s| crate::deburr::stroke_distance(middle, s) < r + 4. * guard)
+        })
+        .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+        .sum();
+    if along == 0. {
+        return false;
+    }
+    // At either end the piece is thinner than the strips left out: the arc
+    // goes on until it meets the wall.
+    let turn = (along + 2. * (4. * guard * r).sqrt()) / r;
+    let turn = turn.min(1.02 * std::f64::consts::FRAC_PI_2);
+    component_area(c) <= 1.02 * r * r * ((turn / 2.).tan() - turn / 2.)
+}
+
+/// The floor of `flats` inside `region`, without strips thinner than the
+/// construction can vouch for; `None` where there is none.
+fn floor_within(
+    flats: &[&Tri],
+    region: &crate::planar::PreparedRegion,
+    tolerance: f64,
+) -> Result<Option<crate::planar::PreparedRegion>, String> {
+    use crate::planar::{Boolean, PreparedRegion};
+    let guard = 16. * tolerance;
+    let options = crate::planar::ConstructionOptions {
+        tolerance_mm: tolerance,
+    };
+    let [x0, y0, x1, y1] = region.bounds().ok_or("flat-area floor bounds missing")?;
+    let mut floor = vec![];
+    for t in flats {
+        if t.max[0] < x0 || t.min[0] > x1 || t.max[1] < y0 || t.min[1] > y1 {
+            continue;
+        }
+        let mut corners = t.p.map(|p| [p[0], p[1], 0.]);
+        let [a, b, c] = corners;
+        if (b[0] - a[0]) * (c[1] - a[1]) < (b[1] - a[1]) * (c[0] - a[0]) {
+            corners.swap(1, 2);
+        }
+        floor.push(
+            crate::planar::PlanarRegion {
+                version: 1,
+                units: "mm".into(),
+                name: "flat-floor".into(),
+                boundary_error_mm: 0.,
+                components: vec![crate::planar::Component {
+                    outer: crate::planar::Boundary {
+                        vertices: corners.to_vec(),
+                    },
+                    holes: vec![],
+                }],
+                source: serde_json::Value::Null,
+            }
+            .prepare(options),
+        );
+    }
+    // (A triangle too thin to be a region is no floor to finish.)
+    let floor: Vec<PreparedRegion> = floor.into_iter().filter_map(Result::ok).collect();
+    if floor.is_empty() {
+        return Ok(None);
+    }
+    let floor = PreparedRegion::union_linear_filling(&floor, 0., guard)?
+        .0
+        .region
+        .prepare(options)?;
+    region.boolean_without_strips(&floor, Boolean::Intersection, guard)
+}
+
+/// The passes along what stands above the level that finish the floor its
+/// loops do not, and the floor nothing finishes (#730).
+///
+/// Let `B` be the blocked centres (what stands above, grown by the radius and
+/// the wall's stock). The loops cover every centre of the level's region, and
+/// that region holds every point of the face outside `B`. So a point `p` of
+/// the face they leave is in `B`. If it is no more than a radius inside `B`,
+/// a centre on the outline of `B` reaches it; if it is more, every centre
+/// within a radius of it is blocked, and no pass finishes it. The outline of
+/// `B` is therefore all that is missing: the pass along the wall, over a
+/// ledge narrower than the loops' first pass hangs out past an open edge.
+///
+/// `bridge` as `level_loops`'; `least` is the shortest pass the entry declared
+/// can go down along. `flats`: the level's horizontal triangles. The face takes in a little of
+/// the slopes that cross the level; only floor in one of these is wanted.
+#[allow(clippy::too_many_arguments)]
+fn wall_loops(
+    level: &LevelRegion,
+    flats: &[&Tri],
+    z: f64,
+    r: f64,
+    [bridge, least]: [f64; 2],
+    tolerance: f64,
+    cancel: &impl CancelSignal,
+) -> Result<(Vec<LoopGroup>, Vec<UnreachedFlat>), String> {
+    use crate::planar::{Boolean, PreparedRegion};
+    let guard = 16. * tolerance;
+    let named = |e: String| format!("flat-area floor beside walls at Z{z}: {e}");
+    let Some(Standing { kept, blocked, .. }) = &level.standing else {
+        return Ok((vec![], vec![]));
+    };
+    let options = crate::planar::ConstructionOptions {
+        tolerance_mm: tolerance,
+    };
+    // The outlines of a region, and what is left of `a` past the disk's way
+    // along them. (Not `a` less the region grown by the radius: that closes a
+    // chorded rounding of the radius onto its centre.)
+    let outlines = |region: &PreparedRegion| -> Result<Vec<Vec<crate::pocket::Stroke>>, String> {
+        region
+            .definition()
+            .components
+            .iter()
+            .flat_map(|c| {
+                std::iter::once((&c.outer, false)).chain(c.holes.iter().map(|h| (h, true)))
+            })
+            .map(|(boundary, hole)| boundary_strokes(boundary, hole, tolerance))
+            .collect()
+    };
+    let past = |a: &PreparedRegion,
+                covered: Option<&PreparedRegion>,
+                along: &[Vec<crate::pocket::Stroke>]| {
+        let a = a.definition().clone().prepare(options)?;
+        // (Its long arcs within the strips' width: a hair beside a round
+        // wall is no ledge.)
+        match subtract_covered(a, covered, along, [r, guard], tolerance, cancel)? {
+            // (With itself: only the strips go.)
+            Some(left) => left
+                .boolean_without_strips(&left, Boolean::Intersection, guard)
+                .map_err(named),
+            None => Ok(None),
+        }
+    };
+    let without = |a: &PreparedRegion, b: &PreparedRegion| {
+        a.boolean_without_strips(b, Boolean::Difference, guard)
+            .map_err(named)
+    };
+    // What the loops leave: they cover the region of centres, and the disk
+    // along its outline all within a radius of it.
+    // (In one step: the face and the centres are large, what is left is not.)
+    let Some(left) = past(
+        level.selected.as_ref().unwrap_or(&level.face),
+        Some(&level.centres),
+        &outlines(&level.centres)?,
+    )?
+    else {
+        return Ok((vec![], vec![]));
+    };
+    let Some(left) = without(&left, kept)? else {
+        return Ok((vec![], vec![]));
+    };
+    let Some(left) = floor_within(flats, &left, tolerance).map_err(named)? else {
+        return Ok((vec![], vec![]));
+    };
+    // What no pass along the blocked centres' outline reaches is further than
+    // a radius inside them.
+    let beyond = past(&left, None, &outlines(blocked)?)?;
+    let mut near = match &beyond {
+        None => Some(left),
+        Some(beyond) => without(&left, beyond)?,
+    };
+    let mut groups = vec![];
+    for c in &blocked.definition().components {
+        let mut group = LoopGroup {
+            outers: vec![],
+            holes: vec![],
+        };
+        for (boundary, hole) in
+            std::iter::once((&c.outer, false)).chain(c.holes.iter().map(|h| (h, true)))
+        {
+            let Some(need) = near.take() else {
+                break;
+            };
+            if cancel.is_cancelled() {
+                return Err("flat-area planning cancelled".into());
+            }
+            // Clockwise round what stands (counter-clockwise in a hole of
+            // it): the ledge, the stock to cut, is on the right, as inward
+            // of the other loops.
+            let strokes = boundary_strokes(boundary, hole, tolerance)?;
+            let mut runs = trim_ring(&strokes, &need, r, bridge, guard, cancel)?;
+            // A stretch over a small spot may be shorter than the ramp that
+            // enters it can turn on. A step along the outline takes the
+            // centre no more than its length away: kept as much further, a
+            // stretch is that much longer on either side.
+            let short = |run: &Vec<crate::pocket::Stroke>| {
+                run.iter().map(crate::profiles::stroke_length).sum::<f64>() < least
+            };
+            if runs.as_ref().is_some_and(|runs| runs.iter().any(short)) {
+                let further = r + 0.5 * least + TRIM_STEP_MM;
+                runs = trim_ring(&strokes, &need, further, bridge, guard, cancel)?;
+            }
+            if runs.as_ref().is_some_and(|runs| runs.is_empty()) {
+                near = Some(need);
+                continue;
+            }
+            let swept = runs.clone().unwrap_or_else(|| vec![strokes.clone()]);
+            near = past(&need, None, &swept)?;
+            if hole {
+                group.holes.push((0., strokes, runs));
+            } else {
+                group.outers.push((0., strokes, runs));
+            }
+        }
+        if !(group.outers.is_empty() && group.holes.is_empty()) {
+            groups.push(group);
+        }
+    }
+    let mut passes = outlines(&level.centres)?;
+    for (_, ring, runs) in groups.iter().flat_map(|g| g.outers.iter().chain(&g.holes)) {
+        passes.extend(runs.clone().unwrap_or_else(|| vec![ring.clone()]));
+    }
+    let passes: Vec<crate::pocket::Stroke> = passes.into_iter().flatten().collect();
+    let unreached = [beyond, near]
+        .into_iter()
+        .flatten()
+        .flat_map(|region| region.definition().components.clone())
+        .filter(|c| !corner_rounding(c, &passes, r, guard))
+        .filter_map(|c| UnreachedFlat::of(&c, z))
+        .collect();
+    Ok((groups, unreached))
+}
+
+/// The region of tool centres that finish the CAD trim `cad` of the flat
+/// level `z` (#734), and what stands round it.
+///
+/// Outside the trim, what is as high as the level or higher is kept: walls,
+/// and floor of the level that was not asked for (`others` were). Where
+/// nothing is, the trim's edge is open, and the centres hang out past it as
+/// they do from a mesh's own face (`level_region`). A loop of the trim that
+/// runs along something kept all the way is a wall from end to end: the
+/// centres stay a radius inside the loop itself, with its arcs. The rest of
+/// what is kept is taken with the trim's arcs as chords.
 fn cad_level_region(
     target: &crate::roughing::PreparedRoughingTarget,
     op: &FlatOperation,
     z: f64,
     r: f64,
     cad: &crate::planar::PlanarRegion,
+    others: &[&crate::planar::PlanarRegion],
     cancel: &impl CancelSignal,
 ) -> Result<LevelRegion, String> {
+    use crate::planar::{Boolean, Boundary, PreparedRegion};
+    let tolerance = op.tolerance_mm;
     let options = crate::planar::ConstructionOptions {
-        tolerance_mm: op.tolerance_mm,
+        tolerance_mm: tolerance,
     };
-    let cad = cad
-        .prepare(options)
-        .map_err(|e| format!("flat-area CAD floor at Z{z}: {e}"))?;
+    let named = |e: String| format!("flat-area CAD floor at Z{z}: {e}");
+    // Straight trims are cut against the mesh as they are.
+    let arcs = std::iter::once(&cad)
+        .chain(others)
+        .flat_map(|trim| &trim.components)
+        .flat_map(|c| std::iter::once(&c.outer).chain(&c.holes))
+        .any(|b| b.vertices.iter().any(|v| v[2] != 0.));
+    let chord = if arcs {
+        CAD_TRIM_CHORD_MM.max(tolerance)
+    } else {
+        0.
+    };
+    let cad = cad.prepare_parted(options, chord).map_err(named)?;
     let bounds = cad
         .bounds()
         .ok_or_else(|| format!("flat-area CAD floor at Z{z} is empty"))?;
     // Entries continue to use a conservative shadow of the actual mesh.
     // The caller's trim must never authorize a plunge onto the part.
     let shadow = target.shadow_for_cutter(z - op.level_tolerance_mm, 0., r, &mut 0, cancel)?;
+    let numerical = (z - op.level_tolerance_mm)
+        - shadow.report.protected_from_z_mm
+        - target.mesh().surface_error_mm;
     let face = shadow.region.prepare(options)?;
     let mesh = face
         .bounds()
@@ -3932,19 +4391,183 @@ fn cad_level_region(
             "flat-area CAD floor at Z{z} extends beyond the mesh shadow"
         ));
     }
-    let reach =
-        r + op.radial_stock_to_leave_mm + cad.definition().boundary_error_mm + op.tolerance_mm;
-    let region = cad
-        .offset_prepared(reach)
-        .map_err(|e| format!("flat-area CAD floor offset at Z{z}: {e}"))?
-        .into_parts()
-        .1;
+    let guard = 16. * tolerance;
+    let wall = op.radial_stock_to_leave_mm + cad.definition().boundary_error_mm + tolerance;
+    let hang = (r - op.stepover_mm).max(0.);
+    // What stands at a height or higher, with its holes: a screw hole in the
+    // floor is an open edge like any other. (Slivers between facets may have
+    // to be filled for it to be a region.)
+    let standing_at = |tip: f64| -> Result<Option<PreparedRegion>, String> {
+        let mut refusal = String::new();
+        for part in [0., 0.125, 0.25, 0.5, 1.] {
+            match target.shadow_for_cutter(tip, 0., part * r, &mut 0, cancel) {
+                Ok(shadow) if shadow.region.components.is_empty() => return Ok(None),
+                Ok(shadow) => return shadow.region.prepare(options).map(Some),
+                Err(why) => refusal = why,
+            }
+        }
+        Err(refusal)
+    };
+    // The trims as straight edges, and what is kept outside them.
+    let mut asked = vec![cad.chorded(chord).map_err(named)?];
+    for other in others {
+        let other = other.prepare_parted(options, chord).map_err(named)?;
+        asked.push(other.chorded(chord).map_err(named)?);
+    }
+    let outside = |from: PreparedRegion, half: f64| -> Result<Option<PreparedRegion>, String> {
+        asked.iter().try_fold(Some(from), |left, trim| match left {
+            Some(left) => left.boolean_without_strips(trim, Boolean::Difference, half),
+            None => Ok(None),
+        })
+    };
+    let union = |a: Option<PreparedRegion>, b: Option<PreparedRegion>| match (a, b) {
+        (Some(a), Some(b)) => a
+            .boolean_without_strips(&b, Boolean::Union, guard)
+            .map(|u| u.map(|u| u.joined_at_corners().unwrap_or(u))),
+        (a, b) => Ok(a.or(b)),
+    };
+    // Along an open edge the mesh and the trim differ by their errors.
+    let apart = error + chord + guard;
+    let level_tip = z - op.level_tolerance_mm;
+    let beside = match standing_at(level_tip).map_err(named)? {
+        Some(from) => outside(from, apart).map_err(named)?,
+        None => None,
+    };
+    let above_tip = z + op.level_tolerance_mm + target.mesh().surface_error_mm + numerical + guard;
+    // (Walls thinner than that are seen from above the level.)
+    let above = match standing_at(above_tip).map_err(named)? {
+        Some(from) => {
+            let thick = from
+                .boolean_without_strips(&from, Boolean::Intersection, apart)
+                .map_err(named)?;
+            let thin = match thick {
+                Some(thick) => {
+                    let round = thick
+                        .inflate_square(2. * apart, 0.)
+                        .map_err(named)?
+                        .0
+                        .region;
+                    from.boolean_without_strips(
+                        &round.prepare(options)?,
+                        Boolean::Difference,
+                        guard,
+                    )
+                    .map_err(named)?
+                }
+                None => Some(from),
+            };
+            match thin {
+                Some(thin) => outside(thin, guard).map_err(named)?,
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let kept = union(beside, above).map_err(named)?;
+    let reaching = match &kept {
+        Some(kept) => Some(
+            kept.inflate_square(2. * (chord + guard), 0.)
+                .map_err(named)?
+                .0
+                .region
+                .prepare(options)?,
+        ),
+        None => None,
+    };
+    let walled = |along: &Boundary| match &reaching {
+        Some(reaching) => reaching.holds_curve(along, chord).map_err(named),
+        None => Ok(false),
+    };
+    let grown = |region: &PreparedRegion, by: f64| -> Result<PreparedRegion, String> {
+        if by == 0. {
+            return region.definition().clone().prepare(options);
+        }
+        Ok(region.offset_prepared(-by)?.into_parts().1)
+    };
+    // The centres, loop by loop, and what is kept besides what stands along
+    // the walled ones.
+    let mut centres: Option<PreparedRegion> = None;
+    let mut rest = kept
+        .as_ref()
+        .map(|k| k.definition().clone().prepare(options))
+        .transpose()?;
+    for c in &cad.definition().components {
+        let outer = cad.inside_loop(&c.outer).map_err(named)?;
+        let closed_in = walled(&c.outer)?;
+        let mut part = grown(&outer, if closed_in { -(r + wall) } else { hang }).map_err(named)?;
+        if closed_in && let Some(left) = rest.take() {
+            rest = left
+                .boolean_without_strips(&outer, Boolean::Intersection, 2. * (chord + guard))
+                .map_err(named)?;
+        }
+        for hole in &c.holes {
+            let hole_region = cad.inside_loop(hole).map_err(named)?;
+            let stands = walled(hole)?;
+            if stands && let Some(left) = rest.take() {
+                rest = left
+                    .boolean_without_strips(&hole_region, Boolean::Difference, 2. * (chord + guard))
+                    .map_err(named)?;
+            }
+            if part.definition().components.is_empty() {
+                continue;
+            }
+            let hole = grown(&hole_region, if stands { r + wall } else { -hang }).map_err(named)?;
+            if !hole.definition().components.is_empty() {
+                part = part
+                    .boolean_prepared(&hole, Boolean::Difference)
+                    .map_err(named)?
+                    .into_parts()
+                    .1;
+            }
+        }
+        centres = Some(match centres {
+            Some(all) => {
+                all.boolean_prepared(&part, Boolean::Union)
+                    .map_err(named)?
+                    .into_parts()
+                    .1
+            }
+            None => part,
+        });
+    }
+    let mut centres = centres.ok_or_else(|| format!("flat-area CAD floor at Z{z} is empty"))?;
+    if let Some(rest) = &rest
+        && !centres.definition().components.is_empty()
+    {
+        centres = first_built(guard, |more| {
+            let blocked = grown(rest, r + wall + chord + more)?;
+            Ok(centres
+                .boolean_prepared(&blocked, Boolean::Difference)?
+                .into_parts()
+                .1)
+        })
+        .map_err(named)?;
+    }
+    let standing = match &kept {
+        Some(kept) => Some(
+            first_built(guard, |more| {
+                Ok(Standing {
+                    // (Its chords and the trim's are each off their arcs.)
+                    kept: grown(kept, wall + 3. * chord + more)?,
+                    blocked: grown(kept, r + wall + chord + more)?,
+                    filled: None,
+                })
+            })
+            .map_err(named)?,
+        ),
+        None => None,
+    };
     Ok(LevelRegion {
-        centres: region,
+        centres,
+        selected: asked.into_iter().next(),
         face: std::sync::Arc::new(face),
         shadow_wall_reserve_mm: 0.,
+        standing,
     })
 }
+/// How far the chords of a CAD trim's arcs may be from them where the trim is
+/// cut against the mesh.
+const CAD_TRIM_CHORD_MM: f64 = 1e-3;
 
 /// The offset loops of one connected component of a level's region: the
 /// outer-boundary loops and the hole loops, each with its inward offset.
@@ -4257,11 +4880,7 @@ fn level_loops(
             Ok(())
         };
         let mut d = 0.;
-        let mut eroded = prepared
-            .offset_prepared(d)
-            .map_err(|e| format!("flat-area loop offset: {e}"))?
-            .into_parts()
-            .1;
+        let mut eroded = offset_clear_of_lines(&prepared, d, guard)?;
         while !eroded.definition().components.is_empty() {
             if cancel.is_cancelled() {
                 return Err("flat-area planning cancelled".into());
@@ -4295,11 +4914,7 @@ fn level_loops(
             if next_depth <= d {
                 return Err("flat-area offset depth cannot advance by the stepover".into());
             }
-            let next = prepared
-                .offset_prepared(next_depth)
-                .map_err(|e| format!("flat-area loop offset: {e}"))?
-                .into_parts()
-                .1;
+            let next = offset_clear_of_lines(&prepared, next_depth, guard)?;
             if stepover > r && !next.definition().components.is_empty() {
                 // With the stepover above the radius, points deeper than
                 // d + r but shallower than the next ring at d + stepover are
@@ -4316,22 +4931,14 @@ fn level_loops(
                 // their ray to the boundary. At a stepover at or below the
                 // radius no interval is deeper than d + r before the next
                 // ring, so this never fires.
-                let shallow = prepared
-                    .offset_prepared(d + r - guard)
-                    .map_err(|e| format!("flat-area loop offset: {e}"))?
-                    .into_parts()
-                    .1;
+                let shallow = offset_clear_of_lines(&prepared, d + r - guard, guard)?;
                 let band = shallow
                     .boolean_prepared(&next, Boolean::Difference)
                     .map_err(|e| format!("flat-area loop offset: {e}"))?
                     .into_parts()
                     .1;
                 if !band.definition().components.is_empty() {
-                    let reach = next
-                        .offset_prepared(-r)
-                        .map_err(|e| format!("flat-area loop offset: {e}"))?
-                        .into_parts()
-                        .1;
+                    let reach = offset_clear_of_lines(&next, -r, guard)?;
                     let gap = band
                         .boolean_prepared(&reach, Boolean::Difference)
                         .map_err(|e| format!("flat-area loop offset: {e}"))?
@@ -4339,11 +4946,7 @@ fn level_loops(
                         .1;
                     if !gap.definition().components.is_empty() {
                         let half = d + stepover / 2.;
-                        let mid = prepared
-                            .offset_prepared(half)
-                            .map_err(|e| format!("flat-area loop offset: {e}"))?
-                            .into_parts()
-                            .1;
+                        let mid = offset_clear_of_lines(&prepared, half, guard)?;
                         if !mid.definition().components.is_empty() {
                             collect(&mid, half, None)?;
                         }
@@ -4367,11 +4970,7 @@ fn level_loops(
                     "flat-area remaining floor cannot be resolved within the erosion limit".into(),
                 );
             }
-            let eroded = prepared
-                .offset_prepared(step)
-                .map_err(|e| format!("flat-area loop offset: {e}"))?
-                .into_parts()
-                .1;
+            let eroded = offset_clear_of_lines(&prepared, step, guard)?;
             collect(&eroded, step, Some(core + r))?;
             core = step;
         }
@@ -4432,6 +5031,29 @@ fn level_loops(
     Ok(groups)
 }
 
+/// `region` offset by `depth` (positive: eroded). Where the loops from two
+/// sides meet exactly at that depth, the offset is a line there, which the
+/// kernel returns as a boundary that touches itself and refuses (#729): the
+/// offset is then taken up to three guards (16 tolerances each) deeper, where
+/// the line is gone. A ring that much further in leaves nothing between it and
+/// the ring before that the disk does not reach, up to those guards, and what
+/// it does not hold (the line) is a strip `uncovered` leaves out or a ring at
+/// half a stepover takes, as for any offset that pinched off.
+fn offset_clear_of_lines(
+    region: &crate::planar::PreparedRegion,
+    depth: f64,
+    guard: f64,
+) -> Result<crate::planar::PreparedRegion, String> {
+    let refusal = match region.offset_prepared(depth) {
+        Ok(offset) => return Ok(offset.into_parts().1),
+        Err(refusal) => refusal,
+    };
+    (1..=3)
+        .find_map(|k| region.offset_prepared(depth + k as f64 * guard).ok())
+        .map(|offset| offset.into_parts().1)
+        .ok_or_else(|| format!("flat-area loop offset: {refusal}"))
+}
+
 /// The points of `prepared` deeper than `depth` (the reach of the rings cut
 /// so far), or `None` when there are none: the offset by `depth` plus the
 /// tolerance, without what is only the kernel's picture of a line
@@ -4445,11 +5067,7 @@ fn uncovered(
     tolerance: f64,
     guard: f64,
 ) -> Result<Option<crate::planar::PreparedRegion>, String> {
-    let deeper = prepared
-        .offset_prepared(depth + tolerance)
-        .map_err(|e| format!("flat-area loop offset: {e}"))?
-        .into_parts()
-        .1;
+    let deeper = offset_clear_of_lines(prepared, depth + tolerance, guard)?;
     without_slivers(deeper, guard)
 }
 
@@ -4469,19 +5087,11 @@ fn without_slivers(
         return Ok(None);
     }
     let e = region.definition().boundary_error_mm + guard;
-    let core = region
-        .offset_prepared(e)
-        .map_err(|e| format!("flat-area loop offset: {e}"))?
-        .into_parts()
-        .1;
+    let core = offset_clear_of_lines(&region, e, guard)?;
     if core.definition().components.is_empty() {
         return Ok(None);
     }
-    let opened = core
-        .offset_prepared(-e)
-        .map_err(|e| format!("flat-area loop offset: {e}"))?
-        .into_parts()
-        .1;
+    let opened = offset_clear_of_lines(&core, -e, guard)?;
     Ok((!opened.definition().components.is_empty()).then_some(opened))
 }
 
@@ -4532,6 +5142,26 @@ fn subtract_swept(
     tolerance: f64,
     cancel: &impl CancelSignal,
 ) -> Result<Option<crate::planar::PreparedRegion>, String> {
+    subtract_covered(
+        need,
+        None,
+        runs,
+        [r, SWEPT_ARC_SAGITTA_MM],
+        tolerance,
+        cancel,
+    )
+}
+
+/// `subtract_swept`, and `covered` with it, the arcs swept on their own by
+/// chords of sagitta at most `sagitta`.
+fn subtract_covered(
+    need: crate::planar::PreparedRegion,
+    covered: Option<&crate::planar::PreparedRegion>,
+    runs: &[Vec<crate::pocket::Stroke>],
+    [r, sagitta]: [f64; 2],
+    tolerance: f64,
+    cancel: &impl CancelSignal,
+) -> Result<Option<crate::planar::PreparedRegion>, String> {
     let fine = tolerance / 8.;
     let mut chains: Vec<(Vec<[f64; 2]>, f64)> = vec![];
     for run in runs {
@@ -4554,7 +5184,7 @@ fn subtract_swept(
                 chains.push((points, r - sag));
             }
             if long {
-                let (mut points, sag) = arc_chords(seg, SWEPT_ARC_SAGITTA_MM);
+                let (mut points, sag) = arc_chords(seg, sagitta);
                 points.insert(0, seg.a);
                 chains.push((points, r - sag));
                 continue;
@@ -4568,11 +5198,11 @@ fn subtract_swept(
             chains.push((points, r - sag));
         }
     }
-    if chains.is_empty() {
+    if chains.is_empty() && covered.is_none() {
         return Ok(Some(need));
     }
     let need = need
-        .subtract_chain_sweeps(&chains, cancel)
+        .subtract_chain_sweeps(covered, &chains, cancel)
         .map_err(|e| format!("flat-area swept region: {e}"))?
         .into_parts()
         .1;
@@ -5462,6 +6092,301 @@ mod tests {
         assert!(kept > 4000 && removed > 1500, "{kept} {removed}");
     }
 
+    /// A part of upright blocks: the height of each rectangle of the grid
+    /// `x` by `y` (mm, a 0.5 mm lattice), as two triangles.
+    fn blocks(x: &[f64], y: &[f64], z: impl Fn([f64; 2]) -> f64) -> crate::surface::SurfaceMesh {
+        let mut triangles = vec![];
+        for (x, y) in x.windows(2).flat_map(|x| y.windows(2).map(move |y| (x, y))) {
+            let h = z([(x[0] + x[1]) / 2., (y[0] + y[1]) / 2.]);
+            let p = [
+                [x[0], y[0], h],
+                [x[1], y[0], h],
+                [x[1], y[1], h],
+                [x[0], y[1], h],
+            ];
+            triangles.extend([[p[0], p[1], p[2]], [p[0], p[2], p[3]]]);
+        }
+        serde_json::from_value(serde_json::json!({
+            "version": 1, "units": "mm", "surface_error_mm": 0., "source": null,
+            "triangles": triangles,
+        }))
+        .unwrap()
+    }
+
+    /// The loops of the level at `h`, and what is reported unreached. Every
+    /// point of the level's floor a free centre reaches is under a loop, and
+    /// none is above the level there: by points 0.5 mm apart against the
+    /// loops, and centres 0.25 mm apart against the blocks.
+    fn floor_is_finished(
+        name: &str,
+        x: &[f64],
+        y: &[f64],
+        z: impl Fn([f64; 2]) -> f64 + Copy,
+        h: f64,
+        [r, stepover]: [f64; 2],
+    ) -> (usize, Vec<UnreachedFlat>) {
+        let mesh = blocks(x, y, z);
+        let tolerance = 1e-5;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let target =
+            crate::roughing::PreparedRoughingTarget::prepare(mesh.clone(), tolerance, &cancel)
+                .unwrap();
+        let level = level_region(&target, h, 1e-3, r, 0., stepover, tolerance, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .unwrap();
+        let bridge = 2. * stepover;
+        let mut groups = level_loops(&level.centres, r, stepover, tolerance, bridge, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let index = Index::new(&mesh, 0., r, &cancel).unwrap();
+        let flats: Vec<&Tri> = index
+            .tris
+            .iter()
+            .filter(|t| t.p.iter().all(|v| v[2] == h))
+            .collect();
+        let (walls, unreached) = wall_loops(&level, &flats, h, r, [bridge, 0.], tolerance, &cancel)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let along: usize = walls.iter().map(|g| g.outers.len() + g.holes.len()).sum();
+        groups.extend(walls);
+        let strokes: Vec<crate::pocket::Stroke> = groups
+            .iter()
+            .flat_map(|g| g.outers.iter().chain(&g.holes))
+            .flat_map(|(_, ring, runs)| runs.clone().unwrap_or_else(|| vec![ring.clone()]))
+            .flatten()
+            .collect();
+        let points = |step: f64| {
+            let n = [(x, 0), (y, 1)].map(|(v, _)| ((v[v.len() - 1] - v[0]) / step) as usize);
+            let (x0, y0) = (x[0], y[0]);
+            (0..n[0] * n[1]).map(move |i| {
+                [
+                    x0 + ((i % n[0]) as f64 + 0.5) * step,
+                    y0 + ((i / n[0]) as f64 + 0.5) * step,
+                ]
+            })
+        };
+        let near = |p: [f64; 2]| {
+            strokes
+                .iter()
+                .map(|s| stroke_distance(p, s))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let higher: Vec<[f64; 2]> = points(0.25).filter(|&p| z(p) > h).collect();
+        for &p in &higher {
+            assert!(near(p) > r - 1e-3, "{name}: cut into at {p:?}");
+        }
+        for p in points(0.5).filter(|&p| z(p) == h) {
+            if near(p) <= r + 1e-3 {
+                continue;
+            }
+            // Left: no centre a cutter fits at reaches it (their points and
+            // the blocks' are 0.25 mm apart).
+            let free = points(0.25)
+                .filter(|c| (c[0] - p[0]).hypot(c[1] - p[1]) < r - 0.05)
+                .find(|c| {
+                    higher
+                        .iter()
+                        .all(|q| (c[0] - q[0]).hypot(c[1] - q[1]) > r + 0.2)
+                });
+            assert!(free.is_none(), "{name}: {p:?} left, reached from {free:?}");
+        }
+        (along, unreached)
+    }
+
+    #[test]
+    fn a_floor_as_wide_as_a_whole_number_of_passes_is_finished() {
+        // A pocket round an island in the middle of it: the loops from its
+        // two sides meet in lines (#729).
+        for (way, stepover) in [(10., 1.), (12., 2.), (12., 4.), (14., 3.), (16., 4.)] {
+            let (outer, inner) = ([20., 18.], [20. - way, 18. - way]);
+            let z = |p: [f64; 2]| {
+                let within = |h: [f64; 2]| p[0].abs() < h[0] && p[1].abs() < h[1];
+                if within(outer) && !within(inner) {
+                    2.
+                } else {
+                    8.
+                }
+            };
+            let axis = |k: usize| [-25., -outer[k], -inner[k], inner[k], outer[k], 25.];
+            let name = format!("way {way}, stepover {stepover}");
+            let (_, unreached) =
+                floor_is_finished(&name, &axis(0), &axis(1), z, 2., [4., stepover]);
+            assert!(unreached.is_empty(), "{name}: {unreached:?}");
+        }
+    }
+
+    #[test]
+    fn a_ledge_of_any_width_beside_a_wall_is_finished() {
+        // A step at Z4 between a wall and a drop, for a cutter of radius 4:
+        // narrower than its first pass hangs out over the drop, it was left,
+        // and nothing said so (#730).
+        for (width, stepover, along) in [
+            (2., 2., 1),
+            (3., 4., 1),
+            (4., 6., 1),
+            (4., 3., 0),
+            (9., 4., 0),
+        ] {
+            let z = |p: [f64; 2]| match p[0] {
+                x if x < 0. => 8.,
+                x if x < width => 4.,
+                _ => 2.,
+            };
+            let name = format!("ledge {width}, stepover {stepover}");
+            let x = [-15., 0., width, 20.];
+            let (loops, unreached) =
+                floor_is_finished(&name, &x, &[-12., 12.], z, 4., [4., stepover]);
+            assert_eq!(loops, along, "{name}");
+            assert!(unreached.is_empty(), "{name}: {unreached:?}");
+        }
+    }
+
+    #[test]
+    fn a_channel_narrower_than_the_cutter_is_reported() {
+        // 6 mm wide and 20 long between two blocks, open at both ends, for a
+        // cutter of 8 mm: its ends are reached from outside, the rest not.
+        let z = |p: [f64; 2]| {
+            if p[0].abs() > 10. {
+                2.
+            } else if p[1].abs() < 3. {
+                4.
+            } else {
+                8.
+            }
+        };
+        let (_, unreached) = floor_is_finished(
+            "channel",
+            &[-20., -10., 10., 20.],
+            &[-12., -3., 3., 12.],
+            z,
+            4.,
+            [4., 2.],
+        );
+        let [place] = unreached[..] else {
+            panic!("{unreached:?}")
+        };
+        assert_eq!(place.z_mm, 4.);
+        // A cutter against the two corners at an end stands sqrt(4^2 - 3^2)
+        // off their line and reaches 4 less that into the channel, half way
+        // between them; at the corners nothing.
+        let reach = 4. - 7f64.sqrt();
+        assert!((place.max_mm[0] - 10.).abs() < 0.02, "{place:?}");
+        assert!((place.min_mm[0] + 10.).abs() < 0.02, "{place:?}");
+        assert!(
+            place.area_mm2 < 6. * 20. && place.area_mm2 > 6. * (20. - 2. * reach),
+            "{place:?}"
+        );
+    }
+
+    #[test]
+    fn floors_and_parts_that_touch_in_a_corner_are_planned() {
+        // Two blocks corner to corner, and the two floors between them.
+        let z = |p: [f64; 2]| if (p[0] > 0.) == (p[1] > 0.) { 8. } else { 4. };
+        let v = [-15., 0., 15.];
+        for stepover in [2., 3., 4.] {
+            floor_is_finished("corner", &v, &v, z, 4., [4., stepover]);
+            floor_is_finished("corner, top", &v, &v, z, 8., [4., stepover]);
+        }
+    }
+
+    #[test]
+    fn plates_with_corner_contacts_are_planned() {
+        // Found among random plates: at Z4 floors, blocks and outlines meet
+        // in corners on all sides (#729).
+        let x = [-40., -26.25, -15., -1., 30.5, 40.];
+        let y = [-30., -20.75, -8., 9.5, 18.5, 30.];
+        let h = [
+            [2., 8., 4., 8., 8.],
+            [4., 2., 4., 2., 8.],
+            [8., 8., 2., 2., 2.],
+            [2., 8., 8., 4., 4.],
+            [2., 4., 8., 2., 2.],
+        ];
+        let x2 = [-40., -32., -12., 0., 28., 40.];
+        let y2 = [-30., 2., 9., 19., 30.];
+        let h2 = [
+            [8., 2., 8., 8., 0.],
+            [4., 8., 8., 2., 0.],
+            [2., 8., 4., 2., 0.],
+            [4., 2., 4., 2., 0.],
+            [4., 8., 2., 8., 0.],
+        ];
+        let at = |v: &[f64], p: f64| v.iter().filter(|v| **v < p).count() - 1;
+        let z = |p: [f64; 2]| h[at(&x, p[0])][at(&y, p[1])];
+        let z2 = |p: [f64; 2]| h2[at(&x2, p[0])][at(&y2, p[1])];
+        floor_is_finished("five by five", &x, &y, z, 4., [2.5, 1.5]);
+        floor_is_finished("five by four", &x2, &y2, z2, 4., [3., 2.4]);
+    }
+
+    #[test]
+    fn floor_left_corner_to_corner_is_planned() {
+        // Found among random plates: what the loops leave at Z4 touches
+        // itself in a corner (#729). Lines in x, in y, heights, cutter
+        // radius and stepover.
+        type Plate<'a> = (&'a [f64], &'a [f64], &'a [&'a [f64]], [f64; 2]);
+        let plates: [Plate; 5] = [
+            (
+                &[-40., -29., -23., -2., 33., 40.],
+                &[-30., -18., -7., 16., 23., 30.],
+                &[
+                    &[2., 2., 2., 8., 2.],
+                    &[8., 8., 8., 2., 4.],
+                    &[8., 2., 8., 2., 2.],
+                    &[8., 8., 2., 4., 4.],
+                    &[2., 8., 2., 2., 8.],
+                ],
+                [2.0, 1.0],
+            ),
+            (
+                &[-40., -4., 17.5, 40.],
+                &[-30., -14.75, -1.25, 12.5, 22.5, 30.],
+                &[
+                    &[8., 8., 2., 8., 2.],
+                    &[8., 2., 8., 4., 8.],
+                    &[4., 8., 8., 4., 4.],
+                ],
+                [2.0, 1.0],
+            ),
+            (
+                &[-40., -19.5, 16., 31., 40.],
+                &[-30., -20.5, -11., 14., 20., 30.],
+                &[
+                    &[8., 8., 4., 4., 2.],
+                    &[8., 2., 8., 8., 2.],
+                    &[2., 8., 8., 2., 2.],
+                    &[4., 4., 2., 2., 4.],
+                ],
+                [3.0, 1.5],
+            ),
+            (
+                &[-40., -29.5, -10.5, -3.75, 32.5, 40.],
+                &[-30., -9.25, 6.5, 30.],
+                &[
+                    &[4., 8., 8.],
+                    &[8., 2., 8.],
+                    &[2., 8., 4.],
+                    &[8., 4., 2.],
+                    &[2., 4., 4.],
+                ],
+                [2.5, 2.5],
+            ),
+            (
+                &[-40., -23., -3., 3., 40.],
+                &[-30., -24., 0., 8., 21., 30.],
+                &[
+                    &[2., 2., 4., 4., 2.],
+                    &[4., 8., 2., 4., 2.],
+                    &[8., 2., 8., 4., 2.],
+                    &[4., 8., 8., 8., 4.],
+                ],
+                [3.0, 1.5],
+            ),
+        ];
+        for (k, (x, y, h, cut)) in plates.into_iter().enumerate() {
+            let at = |v: &[f64], p: f64| v.iter().filter(|v| **v < p).count() - 1;
+            let z = |p: [f64; 2]| h[at(x, p[0])][at(y, p[1])];
+            floor_is_finished(&format!("plate {k}"), x, y, z, 4., cut);
+        }
+    }
+
     #[test]
     fn cad_floor_retains_the_radial_reserve_and_rejects_an_outside_trim() {
         let op: FlatOperation = serde_json::from_value(serde_json::json!({
@@ -5481,14 +6406,14 @@ mod tests {
         )
         .unwrap();
         let circle = crate::planar::PlanarRegion::circle("floor", [5., 5.], 2.).unwrap();
-        let centres = cad_level_region(&target, &op, 4., 1., &circle, &cancel)
+        let centres = cad_level_region(&target, &op, 4., 1., &circle, &[], &cancel)
             .unwrap()
             .centres;
         let reach = 2. - 1. - op.radial_stock_to_leave_mm - op.tolerance_mm;
         assert!((centres.summary().area_mm2 - std::f64::consts::PI * reach.powi(2)).abs() < 1e-8);
         let outside = crate::planar::PlanarRegion::circle("outside", [25., 5.], 2.).unwrap();
         assert!(
-            cad_level_region(&target, &op, 4., 1., &outside, &cancel)
+            cad_level_region(&target, &op, 4., 1., &outside, &[], &cancel)
                 .err()
                 .unwrap()
                 .contains("beyond the mesh shadow")

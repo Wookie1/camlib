@@ -971,6 +971,9 @@ seam wider than twice the declared error, and any seam of a mesh declaring an
 error of 0 (an exact mesh), still makes the layer's topology ambiguous and is
 refused with its location: export the mesh with shared edge vertices
 (`camlib.cadquery.export_surface_mesh` does), or declare its real error.
+Two parts that stand corner to corner touch in one point, at any error: they
+are joined there by a square of four `tolerance_mm`, or of up to 0.02 mm where
+the notch between them is sharp, reported as a `seam_closing` of half that.
 `clearing` is one of:
 
 - `RasterClearing(stepover_mm, routing=None)`: parallel passes;
@@ -3090,7 +3093,11 @@ Optional `floors` selects horizontal CAD trims in work coordinates as
 holes and boundary error. `camlib.cadquery.flat_floors(shape)` exports
 upward horizontal faces using the analytic CAD floor exporter. Each
 selected height must match a horizontal level on the supplied mesh.
-The trims shape the insets and the engine proves overhang at open outlines.
+Only the trims are finished: outside them whatever stands as high as the level,
+a wall or floor that was not asked for, is kept. Past an open edge the passes
+hang out as they do without trims. A loop of a trim that runs along a wall all
+the way is followed with its own arcs. Ledges and floor no centre reaches are
+treated and reported as without trims.
 The mesh remains the clearance authority and supplies a conservative
 entry shadow. Omitting `floors` uses the mesh-derived levels.
 
@@ -3098,9 +3105,7 @@ entry shadow. Omitting `floors` uses the mesh-derived levels.
 after the floor passes at each level. They keep `radial_stock_to_leave_mm`
 and the floor's axial allowance. Every contour uses the ordinary tool,
 part, limit and live-stock checks. An explicit request with no reachable
-wall or with an unproven wall contour refuses. See Autodesk's
-[2D Offset Roughing reference](https://help.autodesk.com/view/fusion360/ENU/?contextId=MFG-REF-2D-POCKET-CMD)
-for floor selection, wall passes and radial stock to leave.
+wall or with an unproven wall contour refuses.
 
 A flat deeper below the stock's top than the flutes is finished where roughing
 left the tool room (see [Deeper than the flutes](#deeper-than-the-flutes)): keep
@@ -3145,7 +3150,23 @@ planar kernel's chord error, longer arcs on their own by chords of at most
 the disk covers; along a finely faceted wall a stretch has thousands of
 strokes.
 Floor remaining between those cutter sweeps stays eligible for
-subsequent passes, even where the remaining strip is narrow. A gap between two kept stretches is cut through when that
+subsequent passes, even where the remaining strip is narrow. Where the loops of two sides meet exactly, as in
+a channel as wide as a whole number of passes, their offset is a line, which is
+no region: the loop is taken up to 48 `tolerance_mm` deeper, where the line is
+gone, and strips thinner than the construction can vouch for are left out.
+
+Beside what stands above the level the loops do not always reach the whole
+flat: a ledge narrower than the outermost pass hangs out past its open edge has
+no centre in the region at all. The floor they leave there is finished by a
+pass along the wall (a radius plus the radial stock from it), cut only over
+that floor; `ledge_loops` counts them. Any point of the flat that some allowed
+centre reaches is thus under a pass. Floor that none reaches, a channel, a
+notch or a pocket narrower than the cutter, is listed in the report as
+`unreached`: each place's `z_mm`, `min_mm`, `max_mm` and `area_mm2`. (The
+rounding a cutter leaves in a corner of 90 degrees or more is not, nor a place
+under 0.01 mm².) Use a smaller cutter there.
+
+A gap between two kept stretches is cut through when that
 takes no longer than a new entry's descent from the feed height at the plunge
 feed, or is at most two stepovers. Offset loops are cut as arcs (the offsets'
 cavalier bulges), an arc proven by its chords, each chord held to the same
