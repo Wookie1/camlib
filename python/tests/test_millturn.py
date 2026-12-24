@@ -938,6 +938,48 @@ class MillTurnTest(unittest.TestCase):
                 for flutes in (10, 10.5):
                     self.assertEqual(len(program(station, path, flutes)), len(blocks), flutes)
 
+    def test_a_wall_split_elsewhere_on_every_level_is_cut_in_the_same_blocks(self):
+        # A groove across the pocket first: then each level's pass along a wall is told in other parts, a cut where
+        # stock is left and a lead where none is. By C and X the shank, as wide as the cutter, must follow (#744).
+        tool, tolerance = deep_mill(flutes=8), 0.005
+        cut = dict(feed_mm_min=800, plunge_mm_min=200, spindle_rpm=3000, coolant="flood")
+        cut.update(tool_number=20, length_register=20)
+        deep = dict(top_z_mm=0, stepdown_mm=8, clearance_z_mm=10)
+        path = camlib.TracePath((9, -3), (camlib.TraceLine((-7, 3)), camlib.TraceLine((3, 5))))
+        region = PlanarRegion("r", (Component(Boundary.polygon([(-12, -8), (12, -8), (12, 8), (-12, 8)])),))
+        made = job(
+            camlib.TurnFace("facing", "cnmg", z_mm=0, feed_mm_rev=0.15, rpm=1200),
+            Mill(camlib.Trace("groove", tool, (path,), depth_z_mm=-16, **deep, **cut), Face((0,), "joints")),
+            Mill(
+                camlib.AdaptivePocket("clear", tool, region, floor_z_mm=-16, stepover_mm=2, **deep, **cut),
+                Face((0,), "joints"),
+            ),
+            stock=camlib.TurnStockSpec(-90, 2, 45),
+            turning=camlib.TurningSetup(profile=SHAFT, chuck_z_mm=-80, clearance_mm=2, tolerance_mm=1e-3),
+            live_tools=(LiveTool(tool, 20, 20, "axial"),),
+            initial_position_mm=(90, 60),
+            on=axes(x_travel_mm=(-60, 150), z_travel_mm=(-100, 150), y_travel_mm=(-60, 60)),
+            cell_size_mm=1,
+            tolerance_mm=tolerance,
+        )
+        blocks = [e["block"] for e in made.plan().events if e["kind"] == "block"]
+        walls = []
+        for b in blocks:
+            (x0, y0, z0), (x1, y1, z1) = b["tip_mm"]
+            if b["operation"] != "clear" or b["kind"] not in ("cut", "lead") or z0 != z1:
+                continue
+            for near, other, wall in ((abs(x0), abs(x1), 8), (abs(y0), abs(y1), 4)):
+                if min(near, other) > wall - 0.01:
+                    walls.append(b)
+                    # Half way in X and C the tool is no farther off the wall's line than stated.
+                    middle = (b["curve"]["start"][0] + b["curve"]["end"][0]) / 2
+                    turn = math.remainder(math.atan2(y1, x1) - math.atan2(y0, x0), math.tau) / 2
+                    angle = math.atan2(y0, x0) + turn
+                    off = abs(abs(middle * (math.cos(angle) if wall == 8 else math.sin(angle))) - wall)
+                    self.assertLess(off, tolerance + 1e-6, b)
+        self.assertGreater(len(walls), 20)
+        self.assertEqual({round(b["tip_mm"][0][2]) for b in walls}, {-8, -16})
+
     def test_the_job_is_plain_json(self):
         data = job(*turned(), shaft_flat()).to_dict()
         read = json.loads(json.dumps(data, allow_nan=False))

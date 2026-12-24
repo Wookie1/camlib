@@ -61,7 +61,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     f64::consts::{FRAC_PI_2, PI, TAU},
 };
 
@@ -813,6 +813,7 @@ fn run<'a, C: CancelSignal>(
         coolant: Coolant::Off,
         live: (0., SpindleDirection::Cw, false),
         run: None,
+        way: None,
     };
     planner.push(MillTurnEvent::Program {
         event: Event::WorkOffset { number: 1 },
@@ -891,6 +892,7 @@ struct Planner<'a, C: CancelSignal> {
     coolant: Coolant,
     live: (f64, SpindleDirection, bool),
     run: Option<Run>,
+    way: Option<FaceWay>,
 }
 
 /// Moves round the diameter that are one straight move of the joints so far.
@@ -900,6 +902,53 @@ struct Run {
     /// X, Y, Z and C where the last of them ends.
     to: [f64; 4],
     length: f64,
+}
+
+/// Level cuts on the face by C and X that go on along one line, so far as they
+/// are planned. They are cut in the blocks of that line (`face_places`),
+/// wherever one ends and the next begins: a wall is told in other parts on
+/// every level, by what is left to cut along it (#744).
+struct FaceWay {
+    start: Vec3,
+    end: Vec3,
+    /// The side of the spindle the tool is on: 1 or -1.
+    side: f64,
+    /// How far from `start` the tool is.
+    done: f64,
+    /// The cuts not yet made to their ends, in order.
+    parts: VecDeque<WayPart>,
+}
+struct WayPart {
+    kind: MoveKind,
+    feed_mm_min: f64,
+    /// Where it ends, from the start of the way.
+    to: f64,
+}
+impl FaceWay {
+    fn length(&self) -> f64 {
+        distance(self.start, self.end)
+    }
+    fn at(&self, along: f64) -> Vec3 {
+        let length = self.length();
+        if along >= length {
+            return self.end;
+        }
+        let share = along / length;
+        std::array::from_fn(|k| self.start[k] + share * (self.end[k] - self.start[k]))
+    }
+    /// Whether the cut from `a` to `b` goes on along it.
+    fn goes_on(&self, a: Vec3, b: Vec3) -> bool {
+        let (whole, last) = (distance(self.start, b), self.end);
+        let (u, v) = (
+            [b[0] - self.start[0], b[1] - self.start[1]],
+            [last[0] - self.start[0], last[1] - self.start[1]],
+        );
+        distance(last, a) < SAME
+            && (b[2] - self.start[2]).abs() <= SAME
+            && whole > self.length()
+            && (u[0] * v[1] - u[1] * v[0]).abs() <= SAME * whole
+            && u[0] * v[0] + u[1] * v[1] > 0.
+    }
 }
 
 /// A fine bored hole as an operation of its own, where C turns each hole under
@@ -1715,10 +1764,15 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 let delta =
                     view.preview_sweep(&prepared, &motion, 1., self.job.sweep, self.cancel)?;
                 view.apply_delta(&delta)?;
-                for event in plan.take_events() {
+                let events = plan.take_events();
+                if !events.is_empty() {
+                    self.end_way(seat)?;
+                }
+                for event in events {
                     self.side_event(&id, event, tapping)?;
                 }
             }
+            self.end_way(seat)?;
         }
         plan.finish_report(self.cancel)?;
         self.reports.push(json!({
@@ -1780,6 +1834,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 path: FacePath::Joints,
             } => match feed {
                 None => {
+                    self.end_way(seat)?;
                     let to = turned(curve.end(), angle);
                     let (x, c) = self.face_joints(seat, to, self.check.c(), 1.)?;
                     self.rapid(seat, MoveKind::Rapid, [x, 0., to[2]], c)
@@ -1919,6 +1974,155 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         self.block(seat, MoveKind::Link, straight(at, at), [from, c], None)
     }
 
+    /// The side of the spindle the tool stands on: 1 or -1.
+    fn side(&self) -> f64 {
+        if self.check.tip()[0] < -SAME { -1. } else { 1. }
+    }
+
+    /// A level cut along a line of the face: the next of the ones before it
+    /// where it goes on along theirs. What is certain of its blocks is cut.
+    fn along_the_way(
+        &mut self,
+        kind: MoveKind,
+        seat: &Seat,
+        a: Vec3,
+        b: Vec3,
+        feed_mm_min: f64,
+    ) -> Result<(), String> {
+        if !self.way.as_ref().is_some_and(|way| way.goes_on(a, b)) {
+            self.end_way(seat)?;
+        }
+        let side = self.side();
+        let way = self.way.get_or_insert_with(|| FaceWay {
+            start: a,
+            end: a,
+            side,
+            done: 0.,
+            parts: VecDeque::new(),
+        });
+        way.end = b;
+        way.parts.push_back(WayPart {
+            kind,
+            feed_mm_min,
+            to: way.length(),
+        });
+        self.cut_way(seat, false)
+    }
+
+    /// Cuts what is left of the line the last cuts ran along: no other goes on
+    /// along it.
+    fn end_way(&mut self, seat: &Seat) -> Result<(), String> {
+        self.cut_way(seat, true)?;
+        self.way = None;
+        Ok(())
+    }
+
+    /// The blocks of the line the tool is on up to the last of its places that
+    /// the planned cuts pass, or (`whole`) to their end.
+    fn cut_way(&mut self, seat: &Seat, whole: bool) -> Result<(), String> {
+        let Some(way) = &self.way else {
+            return Ok(());
+        };
+        let (length, done) = (way.length(), way.done);
+        let kinematics = self.check.kinematics(Station::Axial).clone();
+        let places = face_places(&kinematics, way.start, way.end, self.job.tolerance_mm)?;
+        let ends = places
+            .into_iter()
+            .map(|share| share * length)
+            .chain(whole.then_some(length));
+        for end in ends.filter(|end| *end > done + SHORT_BLOCK_MM) {
+            while let Some(way) = &self.way
+                && way.done < end
+            {
+                self.way_block(seat, &kinematics, end)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One straight move of X and C along the line the tool is on, to `end` or
+    /// as near to it as the tolerance lets one: a block for each cut it is a
+    /// part of. Where one of them ends inside it, the tool is where that move
+    /// has it and not on the line itself, so the move is the same wherever,
+    /// and whether, it is split.
+    fn way_block(
+        &mut self,
+        seat: &Seat,
+        kinematics: &PreparedKinematics,
+        end: f64,
+    ) -> Result<(), String> {
+        let Some(mut way) = self.way.take() else {
+            return Ok(());
+        };
+        let from = Joints {
+            linear_mm: self.check.tip(),
+            rotary_rad: [self.check.c(), 0.],
+        };
+        let (mut most, mut halved) = (end, 0);
+        let to = loop {
+            let p = way.at(most);
+            let (x, c) = self.face_joints(seat, p, from.rotary_rad[0], way.side)?;
+            let to = Joints {
+                linear_mm: [x, 0., p[2]],
+                rotary_rad: [c, 0.],
+            };
+            if kinematics.block_bounds(&from, &to, 0.).tip_mm <= self.job.tolerance_mm {
+                break to;
+            }
+            halved += 1;
+            if halved > HALVINGS {
+                return Err(self.no_block(seat, p));
+            }
+            most = (way.done + most) / 2.;
+        };
+        let turn = to.rotary_rad[0] - from.rotary_rad[0];
+        while let Some(part) = way.parts.front() {
+            let last = part.to >= most - SHORT_BLOCK_MM;
+            let stop = if last { most } else { part.to };
+            if stop - way.done > SHORT_BLOCK_MM || last {
+                let joints = if last {
+                    to
+                } else {
+                    let (_, c) =
+                        self.face_joints(seat, way.at(stop), from.rotary_rad[0], way.side)?;
+                    let share = ((c - from.rotary_rad[0]) / turn).clamp(0., 1.);
+                    Joints {
+                        linear_mm: std::array::from_fn(|k| {
+                            from.linear_mm[k] + share * (to.linear_mm[k] - from.linear_mm[k])
+                        }),
+                        rotary_rad: [c, 0.],
+                    }
+                };
+                let (tip, c) = (self.check.tip(), self.check.c());
+                self.block(
+                    seat,
+                    part.kind,
+                    straight(tip, joints.linear_mm),
+                    [c, joints.rotary_rad[0]],
+                    Some((stop - way.done, part.feed_mm_min)),
+                )
+                .map_err(|e| self.beside_a_block(seat, e))?;
+                way.done = stop;
+            }
+            if part.to <= most + SHORT_BLOCK_MM {
+                way.parts.pop_front();
+            }
+            if last {
+                break;
+            }
+        }
+        self.way = Some(way);
+        Ok(())
+    }
+
+    /// Why a cut on the face cannot be made of blocks.
+    fn no_block(&self, seat: &Seat, p: Vec3) -> String {
+        format!(
+            "{}: no block of C and X stays within {} mm of the cut at ({:.3}, {:.3}); a larger tolerance_mm or another path is needed",
+            seat.operation, self.job.tolerance_mm, p[0], p[1]
+        )
+    }
+
     /// A cut on the face by C and X (9.1). `curve` is in the part.
     fn face_cut(
         &mut self,
@@ -1928,12 +2132,18 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
         feed: f64,
     ) -> Result<(), String> {
         let (a, b) = (curve.start(), curve.end());
+        if let Curve::Line { .. } = curve
+            && (b[2] - a[2]).abs() <= SAME
+            && !along_a_radius(a, b)
+        {
+            return self.along_the_way(motion.kind, seat, a, b, feed);
+        }
+        self.end_way(seat)?;
         let (ra, rb) = (metallic::hypot(a[0], a[1]), metallic::hypot(b[0], b[1]));
-        let side = if self.check.tip()[0] < -SAME { -1. } else { 1. };
+        let side = self.side();
         if let Curve::Line { .. } = curve {
             let across = metallic::hypot(b[0] - a[0], b[1] - a[1]);
-            let area = (a[0] * b[1] - a[1] * b[0]).abs();
-            if across < SAME || area <= SAME * across {
+            if along_a_radius(a, b) {
                 // Along the tool, or straight in or out: C stays, but on the
                 // axis it first brings the line under the tool.
                 if ra < SAME && rb >= SAME {
@@ -2012,10 +2222,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 }
                 share /= 2.;
                 if share < 2f64.powi(-HALVINGS) {
-                    return Err(format!(
-                        "{}: no block of C and X stays within {} mm of the cut at ({:.3}, {:.3}); a larger tolerance_mm or another path is needed",
-                        seat.operation, self.job.tolerance_mm, p[0], p[1]
-                    ));
+                    return Err(self.no_block(seat, p));
                 }
             };
             let length = prepared.length_mm() * (end - s);
@@ -2385,6 +2592,13 @@ fn fine_bored(op: &MillTurnOperation) -> Option<&ReamingOperation> {
         },
         _ => None,
     }
+}
+
+/// Whether the line from `a` to `b` runs along the tool, or straight to or
+/// from the spindle's axis: C stays.
+fn along_a_radius(a: Vec3, b: Vec3) -> bool {
+    let across = metallic::hypot(b[0] - a[0], b[1] - a[1]);
+    across < SAME || (a[0] * b[1] - a[1] * b[0]).abs() <= SAME * across
 }
 
 /// Where along the line from `a` to `b` on the face the blocks of C and X that

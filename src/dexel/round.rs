@@ -40,7 +40,8 @@
 //!
 //! Angles are compared as arc lengths at the stock's farthest place from the
 //! line, so that no place in the stock is off by more than the digits allow,
-//! and passes a whole turn apart are at one place.
+//! and passes a whole turn apart are at one place. The digits are those of the
+//! angles as the joints hold them, however often they have turned.
 //!
 //! # Moves told by a straight tip
 //!
@@ -75,6 +76,11 @@ use std::{f64::consts::TAU, sync::Arc};
 /// Numeric safety: a tool this near to square to the line, or along it
 /// (sine), is.
 pub(super) const SQUARE: f64 = 1e-14;
+/// Numeric safety: two angles nearer than this (rad) are one. A joint that
+/// has turned some hundred times holds its angle to no more than this, and a
+/// level cut a number of turns after the one above differs from it by that
+/// (#744). At a metre from the line it is a millionth of a micrometre.
+const SAME_ANGLE: f64 = 1e-12;
 /// As many passes are kept as of any setup.
 const MOST: usize = crate::stock::MAX_COMMITTED_COLUMNS;
 
@@ -326,12 +332,13 @@ impl Round {
             .flatten()
             .chain(&bottom)
             .fold(self.reach, |a, v| a.max(v.abs()));
-        let last = last_digits(scale);
+        let digits = last_digits(scale);
+        let last = digits + SAME_ANGLE * self.reach;
         let whole = TAU * self.reach;
         let highest = bottom[0].max(bottom[1]) + last;
         let mut proven: Vec<[f64; 2]> = vec![];
         if way.square {
-            let over = bottom.map(|b| b - self.outer + last);
+            let over = bottom.map(|b| b - self.outer + digits);
             proven.extend(positive([0., 1.], over));
         }
         // Passes begin in the first turn: this way's turns that may meet one.
@@ -435,11 +442,14 @@ fn over(pass: &RoundPass, ends: [Vec3; 2], bottom: [f64; 2], last: f64) -> Optio
     if apart {
         return None;
     }
+    // On a ramp a place is as high as the last digits of where it is let one
+    // tell.
+    let rise = (pass.from[1] - pass.from[0]).abs() / length * last;
     let clear = t.map(|t| {
         let k = ((at[0] + t * run) / length).clamp(0., 1.);
         let emptied = pass.from[0] + k * (pass.from[1] - pass.from[0]);
         let b = bottom[0] + t * (bottom[1] - bottom[0]);
-        b - emptied + last_digits(b.abs().max(emptied.abs()))
+        b - emptied + rise + last_digits(b.abs().max(emptied.abs()))
     });
     positive(t, clear)
 }
@@ -640,7 +650,7 @@ mod tests {
             poses.iter().all(|p| holds(&round, p, radius, height))
         };
         // 8 deeper with flutes of 10, at a whole turn on or back, too.
-        for turns in [-2., 0., 1.] {
+        for turns in [-2., 0., 1., 41., -300.] {
             assert!(all(&below(8., 0., turns), 4., 10.));
         }
         // As deep as the flutes, and no deeper.
@@ -915,6 +925,17 @@ mod tests {
         cut(&mut face, &block(-8., [0.2, 0.9]), 4., 0.);
         assert!(holds(&face, &block(-16., [0.2, 0.9]), 4., 10.));
         assert!(holds(&face, &block(-16., [0.2 - TAU, 0.9 - TAU]), 4., 10.));
+        // However often C has turned since: its last digits are coarser then.
+        for turns in [-1000, -42, -21, 5, 19, 40, 333] {
+            for k in 0..200 {
+                let c = [0.2, 0.9].map(|c| c + 1e-3 * f64::from(k));
+                let mut face = empty.clone();
+                cut(&mut face, &block(-8., c), 4., 0.);
+                let on = c.map(|c| c + f64::from(turns) * TAU);
+                assert!(holds(&face, &block(-16., on), 4., 10.), "{turns} {k}");
+            }
+        }
+        assert!(!holds(&face, &block(-16., [0.2, 0.9 + 1e-9]), 4., 10.));
         assert!(!holds(&face, &block(-16., [0.2, 0.8]), 4., 10.));
         assert!(!holds(&face, &block(-19., [0.2, 0.9]), 4., 10.));
         // The other side of the spindle with C half round is the same place.

@@ -101,13 +101,16 @@ straight move of X and C. camlib cuts it into blocks, each as long as its own
 path, X and C linear, is proven within `tolerance_mm` of the line (equation
 3.4 of the plan). Where the blocks end depends on the line alone, counted from
 its point nearest the centre, so every cut along one line is made of the same
-blocks, but for its first and last: a wall cut in levels has no steps.
+blocks, but where the line itself begins or ends inside one. Cuts that go on
+along one line are one line: a wall that every level tells in other parts, a
+cut here and a lead there, is cut in the same blocks on all of them, and has no
+steps (#744).
 
-Between two cuts that do not repeat each other a block may still be off by
-twice `tolerance_mm`. A shank as wide as its cutter would rub by that much on
-a level deeper than the flutes, and is refused where it is not proven clear:
-use a cutter whose neck is slimmer by four times `tolerance_mm`, or the polar
-or the indexed path, which have no such error.
+Between two cuts that do not repeat each other, such as two operations round
+one corner, a block may still be off by twice `tolerance_mm`. Where a shank as
+wide as its cutter runs there deeper than the flutes and is not proven clear,
+it is refused: use a cutter whose neck is slimmer by four times `tolerance_mm`,
+or the polar or the indexed path, which have no such error.
 
 A line through the centre asks C for half a turn there. Where X may pass the
 centre (`x_travel_mm` below zero far enough) it is one block with C still.
