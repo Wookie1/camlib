@@ -8,13 +8,14 @@ use super::{
     off_diameter, quarter_exact, straight, turned_curve,
 };
 use crate::{
-    dexel::{DexelStock, RayChange},
+    dexel::{DexelStock, Extent, RayChange},
     indexed::Bored,
     kinematics::{Joints, PoseMove, PreparedKinematics},
     machine::{Lathe, LathePath, LatheStock, LatheTool, WorkSpindle},
     motion::{
         AxisLaw, Curve, Event, MIN_LINE_MM, Motion, MoveKind, PreparedCurve, Vec3, WorkFrame,
     },
+    rotary::RotaryAxis,
     stock::CancelSignal,
     surface::oblique::{ObliqueSurface, PoseClearance},
     tool::PreparedAssembly,
@@ -279,14 +280,43 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
     /// The stock milling works on, made from the turned body the first time.
     pub(super) fn milled_stock(&mut self) -> Result<(), String> {
         if self.milled.is_none() {
-            self.milled = Some(self.turned.to_dexel(
+            let mut stock = self.turned.to_dexel(
                 self.job.cell_size_mm,
                 self.job.max_rays,
                 self.job.max_intervals,
                 self.cancel,
-            )?);
+            )?;
+            // Every turn of the work is about the spindle.
+            let spindle = RotaryAxis {
+                point_mm: [0.; 3],
+                direction: [0., 0., 1.],
+                zero: [1., 0., 0.],
+            };
+            let mut body = Extent {
+                outer_mm: 0.,
+                along_mm: [f64::INFINITY, f64::NEG_INFINITY],
+            };
+            for [z0, z1, r] in self.turned.outer_top() {
+                if r > 0. {
+                    body.outer_mm = body.outer_mm.max(r);
+                    let [low, high] = body.along_mm;
+                    body.along_mm = [low.min(z0), high.max(z1)];
+                }
+            }
+            stock.turns_about(spindle.prepare()?, self.job.tolerance_mm, Some(body));
+            self.milled = Some(stock);
         }
         Ok(())
+    }
+
+    /// An operation begins with its live tool at `station` and C where it is:
+    /// what earlier ones emptied that stood the same way is known to it (#739).
+    pub(super) fn look_along(&mut self, station: Station) -> Result<(), String> {
+        let frame = self.held_frame(station);
+        match &mut self.milled {
+            Some(stock) => stock.begin_in(&frame),
+            None => Ok(()),
+        }
     }
 
     /// A run of turning begins, on the body it was given.
@@ -1138,7 +1168,7 @@ impl<'a, C: CancelSignal> Checker<'a, C> {
                         let pose = PoseMove::of(m, &s.frame, sweep.tolerance_mm, None)?;
                         stock.proves_clear_pose(&tool.tool, &pose, sweep, self.cancel)
                     },
-                )?
+                )? || stock.over_cut_floor(&tool.tool, &s.motion, &s.frame, sweep, self.cancel)?
             } else {
                 stock.proves_clear_pose(&tool.tool, &s.pose, sweep, self.cancel)?
             };

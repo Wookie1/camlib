@@ -114,7 +114,7 @@ impl Station {
 /// outward) is right-handed: seen from outside, a plane drawn with x along
 /// the axis and y round it reads as drawn, and a cutter climbs where it would
 /// climb in the plane.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RoundAxis {
     point: Vec3,
     along: Vec3,
@@ -162,6 +162,14 @@ impl RoundAxis {
         unit(std::array::from_fn(|i| {
             cos * self.zero[i] + sin * self.round[i]
         }))
+    }
+    /// A point of the axis.
+    pub fn point(&self) -> Vec3 {
+        self.point
+    }
+    /// The angle of a direction away from the axis.
+    pub(crate) fn angle(&self, out: Vec3) -> f64 {
+        metallic::atan2(dot(out, self.round), dot(out, self.zero))
     }
     /// The unit direction of the axis.
     pub fn direction(&self) -> Vec3 {
@@ -271,6 +279,11 @@ impl Writer {
             at,
             out: VecDeque::new(),
         })
+    }
+    /// The line it writes round, and how far a move's straight tip may be
+    /// from the straight joint move it is a piece of.
+    pub(crate) fn about(&self) -> (&RoundAxis, f64) {
+        (&self.axis, self.chord_mm)
     }
     fn law(&self, from: f64, to: f64) -> AxisLaw {
         let start = self.axis.outward(from);
@@ -1610,6 +1623,9 @@ impl RotaryFinishPlan {
         self.report.geometric_residual_status = ResidualStatus::Unknown;
         Ok(())
     }
+    pub(crate) fn about(&self) -> (&RoundAxis, f64) {
+        self.writer.about()
+    }
     /// The run made two moves of the retract handed out last.
     pub(crate) fn retract_split(&mut self) -> Result<(), String> {
         self.report.moves += 1;
@@ -2006,6 +2022,9 @@ impl RotaryRoughPlan {
         }
         self.report.geometric_residual_status = ResidualStatus::Unknown;
         Ok(())
+    }
+    pub(crate) fn about(&self) -> (&RoundAxis, f64) {
+        self.writer.about()
     }
     /// The run made two moves of the retract handed out last.
     pub(crate) fn retract_split(&mut self) -> Result<(), String> {

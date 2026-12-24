@@ -36,6 +36,7 @@ from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.playback import Cursor, Player, RecordedRun
 from camlib.simulation import SimulationError
 from camlib.tools import BoringBar, Cutter, HolderSection, ToolAssembly
+from test_deep_levels import mill as deep_mill, pocket_part
 from test_turning import SHAFT, cnmg
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -817,6 +818,63 @@ class MillTurnTest(unittest.TestCase):
                 self.assertTrue(run.wait_stopped(5))
                 with self.assertRaisesRegex(SimulationError, "cancelled"):
                     run.wait()
+
+    def test_a_deep_floor_is_finished_with_short_flutes_wherever_c_stood_between(self):
+        # Two pockets 24 deep on the face, or on the diameter, both roughed and then both finished: what the roughing
+        # emptied is known when C comes back (#739), so flutes of 10 make the moves that flutes of 30 do.
+        radius = 45
+
+        def program(station, tool, path="indexed"):
+            top, y = (0, 0) if station == "axial" else (radius, -28)
+            pocket = pocket_part()
+            shift = top - max(z for t in pocket.triangles for _, _, z in t)
+            part = camlib.SurfaceMesh(
+                [[(px, py + y, pz + shift) for px, py, pz in t] for t in pocket.triangles], pocket.surface_error_mm
+            )
+            corners = [(x, y + dy) for x, dy in ((-29.7, -14.7), (29.7, -14.7), (29.7, 14.7), (-29.7, 14.7))]
+            cut = dict(feed_mm_min=800, plunge_mm_min=200, spindle_rpm=3000, coolant="flood")
+            cut.update(tool_number=20, length_register=20)
+            operations = []
+            for finish in (False, True):
+                for angle in (0, 180) if station == "axial" else (0, 90):
+                    at = Face((angle,), path) if station == "axial" else Radial((angle,))
+                    if finish:
+                        op = camlib.Flat(
+                            f"floor{angle}",
+                            tool,
+                            part,
+                            top - 26,
+                            3,
+                            top + 10,
+                            radial_stock_to_leave_mm=0.35,
+                            entry=camlib.RampEntry(3, min_length_mm=2),
+                            **cut,
+                        )
+                    else:
+                        region = PlanarRegion("r", (Component(Boundary.polygon(corners)),))
+                        op = camlib.Pocket(f"rough{angle}", tool, region, top, top - 23.7, 8, 3, top + 10, **cut)
+                    operations.append(Mill(op, at))
+            made = job(
+                camlib.TurnFace("facing", "cnmg", z_mm=0, feed_mm_rev=0.15, rpm=1200),
+                *operations,
+                stock=camlib.TurnStockSpec(-90, 2, radius),
+                turning=camlib.TurningSetup(profile=SHAFT, chuck_z_mm=-80, clearance_mm=2, tolerance_mm=1e-3),
+                live_tools=(LiveTool(tool, 20, 20, station),),
+                initial_position_mm=(90, 60),
+                on=axes(x_travel_mm=(-60, 150), z_travel_mm=(-100, 150), y_travel_mm=(-60, 60)),
+            )
+            return made.plan().events
+
+        for station in ("axial", "radial"):
+            moves = len(program(station, deep_mill(flutes=30)))
+            for slimmer in (0, 0.25):
+                with self.subTest(station, slimmer=slimmer):
+                    self.assertEqual(len(program(station, deep_mill(slimmer))), moves)
+        # The face by C and X, the part turning under the cutter.
+        moves = len(program("axial", deep_mill(flutes=30), "joints"))
+        for slimmer in (0, 0.25):
+            with self.subTest("joints", slimmer=slimmer):
+                self.assertEqual(len(program("axial", deep_mill(slimmer), "joints")), moves)
 
     def test_the_job_is_plain_json(self):
         data = job(*turned(), shaft_flat()).to_dict()

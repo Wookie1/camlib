@@ -45,7 +45,7 @@ use super::{
 use crate::{
     dexel::DexelStock,
     holes::ReamingOperation,
-    kinematics::{Joints, Kinematics, RotaryJoint, Side},
+    kinematics::{Joints, Kinematics, PreparedKinematics, RotaryJoint, Side},
     limits::LinkGuard,
     machine::Model,
     motion::{
@@ -74,6 +74,9 @@ pub(crate) use follow::Follower;
 /// Numeric safety: two places nearer than this (mm) are one place, and two
 /// angles nearer than this (rad) one angle.
 const SAME: f64 = 1e-9;
+/// A block of C and X this short (mm) is part of the one beside it: far under
+/// what any of them is off by.
+const SHORT_BLOCK_MM: f64 = 1e-5;
 /// Numeric safety: a line is halved at most this often before it is refused.
 const HALVINGS: i32 = 24;
 
@@ -1618,7 +1621,11 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 }
             })
             .collect();
-        Stock::from_initial_cells(spec, cells)
+        let mut view = Stock::from_initial_cells(spec, cells)?;
+        // The cells do not tell a wall that stands partly in one: what the
+        // operations before emptied, looking the same way, does (#739).
+        view.know_emptied(&solid.emptied_along(&frame));
+        Ok(view)
     }
 
     /// Plans one of the engine's planar operations here and lowers its moves,
@@ -1633,6 +1640,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
     ) -> Result<Vec3, String> {
         let id = op.id().to_string();
         self.check.milled_stock()?;
+        self.check.look_along(seat.tool.station)?;
         let prepared = seat.tool.tool.prepare()?;
         let mut view = self.view(seat, place, &id)?;
         let start = self.plan_home(seat);
@@ -1971,10 +1979,17 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 );
             }
         }
-        // Halved until the lathe's own path, X and C linear, keeps to the
-        // curve: (3.4) and the curve's distance from its chord.
+        // The lathe's own path, X and C linear, keeps to the curve: (3.4) and
+        // the curve's distance from its chord. A line is cut where every line
+        // along it is (`face_places`); what still strays is halved.
         let prepared = curve.prepare(self.job.sweep.tolerance_mm)?;
         let kinematics = self.check.kinematics(Station::Axial).clone();
+        let mut places = match curve {
+            Curve::Line { .. } => face_places(&kinematics, a, b, self.job.tolerance_mm)?,
+            _ => vec![],
+        }
+        .into_iter()
+        .peekable();
         let (mut s, mut share) = (0., 1.);
         while s < 1. {
             let from = Joints {
@@ -1982,7 +1997,8 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 rotary_rad: [self.check.c(), 0.],
             };
             let (end, to) = loop {
-                let end = if s + share >= 1. { 1. } else { s + share };
+                let most = places.peek().copied().unwrap_or(1.);
+                let end = if s + share >= most { most } else { s + share };
                 let p = prepared.position(end)?;
                 let (x, c) = self.face_joints(seat, p, from.rotary_rad[0], side)?;
                 let to = Joints {
@@ -2009,11 +2025,34 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
                 straight(from.linear_mm, to.linear_mm),
                 [from.rotary_rad[0], to.rotary_rad[0]],
                 Some((length, feed)),
-            )?;
+            )
+            .map_err(|e| self.beside_a_block(seat, e))?;
             s = end;
-            share *= 2.;
+            if places.next_if(|p| *p <= s).is_some() {
+                share = 1.;
+            } else {
+                share *= 2.;
+            }
         }
         Ok(())
+    }
+
+    /// Why a shank as wide as its cutter may be refused in a block of C and X.
+    fn beside_a_block(&self, seat: &Seat, why: String) -> String {
+        let cutter = &seat.tool.tool.cutter;
+        let shank = cutter
+            .neck
+            .as_ref()
+            .map_or(cutter.shank_diameter_mm, |n| n.diameter_mm);
+        let room = 2. * self.job.tolerance_mm;
+        if shank <= cutter.diameter_mm - 2. * room || !why.contains("neck, shank or holder") {
+            return why;
+        }
+        format!(
+            "{why}. A block of C and X runs up to tolerance_mm {} beside the cut it is a part of, so above its flutes this tool may rub by twice that on what another cut left: use a cutter whose neck is {} mm slimmer, or the polar or the indexed path, which have no such error",
+            self.job.tolerance_mm,
+            2. * room
+        )
     }
 
     /// A move in the control's polar mode. `curve` is on the face as it lies
@@ -2219,6 +2258,7 @@ impl<'a, C: CancelSignal> Planner<'a, C> {
             }
         }
         self.check.milled_stock()?;
+        self.check.look_along(seat.tool.station)?;
         self.side_event(
             id,
             Event::Spindle {
@@ -2347,6 +2387,130 @@ fn fine_bored(op: &MillTurnOperation) -> Option<&ReamingOperation> {
     }
 }
 
+/// Where along the line from `a` to `b` on the face the blocks of C and X that
+/// keep within `tolerance` of it end: shares of it, in order, without its own
+/// ends. They are places of the line itself, counted from its point nearest
+/// the spindle, each as far from the last as the tolerance lets it. So every
+/// cut along one line, whichever part of it and whichever way, is made of the
+/// same blocks, but for the first and the last: a level runs where the one
+/// above ran, and a wall cut in levels has no steps.
+fn face_places(
+    kinematics: &PreparedKinematics,
+    a: Vec3,
+    b: Vec3,
+    tolerance: f64,
+) -> Result<Vec<f64>, String> {
+    let length = metallic::hypot(b[0] - a[0], b[1] - a[1]);
+    let way = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+    let apart = (a[0] * b[1] - a[1] * b[0]).abs() / length;
+    // Places of `a` and `b` from the nearest point.
+    let [from, to] = [a, b].map(|p| p[0] * way[0] + p[1] * way[1]);
+    let at = |t: f64| Joints {
+        linear_mm: [metallic::hypot(apart, t), 0., 0.],
+        rotary_rad: [metallic::atan2(t, apart), 0.],
+    };
+    // (A hair less, so that no rounding makes one of them stray.)
+    let tolerance = tolerance * (1. - 1e-6);
+    let strays = |t: f64, u: f64| kinematics.block_bounds(&at(t), &at(u), 0.).tip_mm > tolerance;
+    let farthest = from.abs().max(to.abs());
+    let (mut places, mut t) = (vec![0.], 0f64);
+    while t < farthest {
+        // The first step is one the tolerance allows wherever the line is.
+        let mut step = 1e-3 * apart.max(t);
+        let mut halved = 0;
+        while strays(t, t + step) {
+            step /= 2.;
+            halved += 1;
+            if halved > HALVINGS {
+                return Ok(vec![]);
+            }
+        }
+        while t + step < 2. * farthest + apart && !strays(t, t + 2. * step) {
+            step *= 2.;
+        }
+        let (mut low, mut high) = (step, 2. * step);
+        for _ in 0..40 {
+            let middle = (low + high) / 2.;
+            if strays(t, t + middle) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        t += low;
+        places.push(t);
+    }
+    // The same both ways from the middle, in the order the cut meets them.
+    let mut shares: Vec<f64> = places
+        .iter()
+        .flat_map(|t| [*t, -*t])
+        .filter(|t| t - from > SHORT_BLOCK_MM && to - t > SHORT_BLOCK_MM)
+        .map(|t| (t - from) / (to - from))
+        .collect();
+    shares.sort_by(f64::total_cmp);
+    shares.dedup();
+    Ok(shares)
+}
+
 fn straight(start: Vec3, end: Vec3) -> Curve {
     Curve::Line { start, end }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_cut_along_one_line_of_the_face_has_the_same_blocks() {
+        let lathe: LatheAxes = serde_json::from_value(json!({
+            "c": {"positive_about_z": true, "max_rate_rad_s": 10.}, "x_travel_mm": [-50., 200.],
+            "z_travel_mm": [-100., 100.], "rapid_mm_min": [1e4, 1e4, 1e4], "max_feed_mm_min": 5e3,
+        }))
+        .unwrap();
+        let machine = lathe.kinematics(Station::Axial).prepare().unwrap();
+        let tolerance = 0.005;
+        for (apart, angle) in [(12., 0.), (0.3, 1.1), (45., -2.), (1e-3, 0.4)] {
+            let (s, c) = f64::sin_cos(angle);
+            let at = |t: f64| [t * c - apart * s, t * s + apart * c, -5.];
+            // Where the blocks end, as places of the line.
+            let ends = |from: f64, to: f64| -> Vec<f64> {
+                face_places(&machine, at(from), at(to), tolerance)
+                    .unwrap()
+                    .iter()
+                    .map(|share| from + share * (to - from))
+                    .collect()
+            };
+            let whole = ends(-30., 40.);
+            assert!(whole.iter().any(|t| t.abs() < 1e-9), "{whole:?}");
+            assert!(whole.windows(2).all(|w| w[0] < w[1]));
+            for (from, to) in [(-30., 3.), (-7.3, 21.), (40., -30.), (12., 5.), (2., 40.)] {
+                let (lo, hi) = (f64::min(from, to), f64::max(from, to));
+                let mut part = ends(from, to);
+                part.sort_by(f64::total_cmp);
+                let of_whole: Vec<f64> = whole
+                    .iter()
+                    .copied()
+                    .filter(|t| *t > lo && *t < hi)
+                    .collect();
+                assert_eq!(part.len(), of_whole.len(), "{from} {to}");
+                assert!(
+                    part.iter()
+                        .zip(&of_whole)
+                        .all(|(a, b)| (a - b).abs() < 1e-9)
+                );
+            }
+            // Each within the tolerance, and none shorter than it need be.
+            let strays = |a: f64, b: f64| {
+                let joints = |t: f64| Joints {
+                    linear_mm: [metallic::hypot(apart, t), 0., 0.],
+                    rotary_rad: [metallic::atan2(t, apart), 0.],
+                };
+                machine.block_bounds(&joints(a), &joints(b), 0.).tip_mm
+            };
+            for w in whole.windows(2) {
+                let off = strays(w[0], w[1]);
+                assert!(off <= tolerance && off > 0.99 * tolerance, "{w:?} {off}");
+            }
+        }
+    }
 }

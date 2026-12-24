@@ -39,6 +39,7 @@ use super::{
 };
 use crate::{
     engagement::cover::Floor,
+    kinematics::PoseMove,
     motion::{Curve, Motion, Plane, PreparedCurve, Vec3, WorkFrame},
     stock::{CancelSignal, SweepOptions, cancelled, segments},
     tool::{CutterShape, PreparedAssembly, valid_id},
@@ -800,6 +801,7 @@ impl DexelStock {
                 &chords,
                 motion,
                 setup.as_ref(),
+                options,
                 &mut stats,
                 cancel,
             )?;
@@ -866,6 +868,18 @@ impl DexelStock {
         // Between walls the levels above cut, columns partly in a wall count as
         // material over the flutes; the passes themselves tell that nothing
         // stands there (as off +Z below, #727).
+        // Nor does anything beyond the stock's own limits, which its cells may
+        // round up (`beyond_stock`).
+        let undercut = if undercut > 0
+            && self.beyond_stock(
+                &self.pose_along(motion, setup.as_ref(), options)?,
+                profile.cutting,
+                options.tolerance_mm,
+            )? {
+            0
+        } else {
+            undercut
+        };
         let undercut = if undercut > 0
             && axis == Axis::PosZ
             && !tool.cutter().definition().undercuts()
@@ -909,6 +923,22 @@ impl DexelStock {
             // Nothing stands above this pass in its footprint.
             self.record_clearance(&mut proven, tool, local, frame, options);
         }
+        if fraction == 1. && self.round.is_some() {
+            let pose = self.pose_along(motion, setup.as_ref(), options)?;
+            let mut budget = super::pose::Budget {
+                visits: stats.visited_rays,
+                most: options.max_cell_visits,
+            };
+            self.record_round(
+                &mut proven,
+                tool,
+                motion,
+                &pose,
+                options,
+                &mut budget,
+                cancel,
+            )?;
+        }
         cancelled(cancel)?;
         Ok(DexelDelta {
             base_generation: self.generation,
@@ -920,6 +950,18 @@ impl DexelStock {
             stats,
             setup: proven,
         })
+    }
+
+    /// The move as a pose in the stock's coordinates.
+    fn pose_along(
+        &self,
+        motion: &Motion,
+        setup: Option<&(Motion, WorkFrame)>,
+        options: SweepOptions,
+    ) -> Result<PoseMove, String> {
+        let up = WorkFrame::identity();
+        let (local, frame) = setup.map_or((motion, &up), |(local, frame)| (local, frame));
+        PoseMove::of(local, frame, options.tolerance_mm, None)
     }
 
     /// Whether a straight feed down the tool's own axis takes its neck only
@@ -964,6 +1006,7 @@ impl DexelStock {
         chords: &[Chord],
         motion: &Motion,
         setup: Option<&(Motion, WorkFrame)>,
+        options: SweepOptions,
         stats: &mut DexelSweepStats,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
@@ -974,33 +1017,37 @@ impl DexelStock {
         if clear {
             return Ok(());
         }
-        // The cleared passes hold what is no wider than the cutter; a wider
-        // part (a holder) still needs the rays, along +Z as off it.
-        let mut work = kernel.max_visits.saturating_sub(kernel.visits);
-        let size = [profile.radius, profile.cutting];
-        let held = match setup {
-            Some((local, frame)) => self.cleared_above(local, frame, size, work, cancel)?,
-            None => self.view.cut_clearance(
-                motion,
-                size[0],
-                size[1],
-                Floor::FlutesEnd,
-                &mut work,
-                cancel,
-            )?,
-        };
-        if held {
-            let wide: Vec<Piece> = profile
-                .pieces
-                .iter()
-                .filter(|p| p.r[0].max(p.r[1]) > profile.radius)
-                .copied()
-                .collect();
-            if wide.is_empty() || Self::grid_clear(kernel, &wide, chords, cancel)? {
-                return Ok(());
+        let pose = self.pose_along(motion, setup, options)?;
+        if self.beyond_stock(&pose, profile.cutting, options.tolerance_mm)? {
+            return Ok(());
+        }
+        // The cleared passes hold what is no wider than the cutter, each part
+        // as wide as it is and from where it starts; a wider part (a holder)
+        // still needs the rays, along +Z as off it.
+        for piece in &profile.pieces {
+            let mut work = kernel.max_visits.saturating_sub(kernel.visits);
+            let size = [piece.r[0].max(piece.r[1]), piece.h[0]];
+            let held = size[0] <= profile.radius
+                && size[1] >= profile.cutting
+                && (match setup {
+                    Some((local, frame)) => self.cleared_above(local, frame, size, work, cancel)?,
+                    None => self.view.cut_clearance(
+                        motion,
+                        size[0],
+                        size[1],
+                        Floor::FlutesEnd,
+                        &mut work,
+                        cancel,
+                    )?,
+                } || self.cleared_round(&pose, size, work, cancel)?);
+            if !held
+                && !self.beyond_stock(&pose, size[1], options.tolerance_mm)?
+                && !Self::grid_clear(kernel, &[*piece], chords, cancel)?
+            {
+                return Err(assembly_contact(motion));
             }
         }
-        Err(assembly_contact(motion))
+        Ok(())
     }
 
     /// Whether one grid proves the sweep of the envelope `pieces` (tip

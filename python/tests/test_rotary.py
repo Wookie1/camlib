@@ -6,8 +6,9 @@ import unittest
 
 import camlib
 from camlib.planar import Boundary, Component, PlanarRegion
-from camlib.simulation import Simulation, SimulationError
+from camlib.simulation import Simulation, SimulationError, Update
 from camlib.surface import SurfaceMesh
+from test_deep_levels import mill as deep_mill, outside, rays
 
 CUT = dict(feed_mm_min=500, plunge_mm_min=100, spindle_rpm=6000, tool_number=1, length_register=1, coolant="flood")
 AXIS = camlib.RotaryAxis((0, 0, 0), (1, 0, 0), (0, 0, 1))
@@ -201,6 +202,63 @@ class RoundTheBar(unittest.TestCase):
         # 0.4 rad its end stands 10 / cos(0.4) + 4 tan(0.4) = 12.55 out, and the face 8 mm from its middle is 12.33 out
         # there. So the 2 mm all round are gone to within the comparison's millimetre.
         self.assertNotEqual(check["residual"]["assessment"], "definite_excess")
+
+
+class DeeperThanTheFlutes(unittest.TestCase):
+    """Wrapped work 24 mm deep in a 90 mm bar, in levels of 8 (#739)."""
+
+    def cut(self, tool, name):
+        fed = dict(CUT, clearance_z_mm=5)
+        region = PlanarRegion("r", (Component(Boundary.polygon([(12, -13), (48, -13), (48, 13), (12, 13)])),))
+        walls = camlib.RadialWalls(lead_mm=1) if name == "radial walls" else camlib.ParallelWalls()
+        if name == "trace":
+            path = camlib.TracePath((12, -20), (camlib.TraceLine((48, 20)),))
+            work = camlib.Trace("deep", tool, (path,), top_z_mm=0, depth_z_mm=-24, stepdown_mm=8, **fed)
+        else:
+            entry = camlib.RampEntry(5, min_length_mm=5) if name == "ramp" else None
+            work = camlib.Pocket("deep", tool, region, 0, -24, 8, 3, entry=entry, **fed)
+        kinds = []
+        with Simulation(
+            stock=camlib.DexelStockSpec.round_bar(45, 0, 60, 1.5),
+            tools=(tool,),
+            operations=(camlib.Wrap(work, AXIS, 45, walls=walls),),
+            revision="1",
+            initial_position_mm=(0, 0, 90),
+        ) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, Update):
+                    kinds.append(update.motion["kind"])
+            return kinds, rays(sim.state), sim.state.volume()["removed_lower_mm3"]
+
+    def same_stock(self, one, other):
+        # What is certain on a ray is possible on the other's; the margin between them is each tool's own.
+        self.assertEqual(len(one), len(other))
+        for (possible, certain), (else_possible, else_certain) in zip(one, other):
+            self.assertLess(max(outside(certain, else_possible), outside(else_certain, possible)), 1e-9)
+
+    def test_short_flutes_take_what_long_ones_do(self):
+        for name in ("pocket", "ramp", "trace"):
+            kinds, stock, removed = self.cut(deep_mill(flutes=30), name)
+            for slimmer in (0, 0.25):
+                with self.subTest(name, slimmer=slimmer):
+                    moves, left, surely = self.cut(deep_mill(slimmer), name)
+                    self.assertEqual(moves, kinds)
+                    self.same_stock(left, stock)
+                    self.assertAlmostEqual(surely, removed, delta=1)
+
+    def test_a_radial_wall_higher_than_the_flutes_is_cut_in_levels(self):
+        kinds, stock, removed = self.cut(deep_mill(flutes=30), "radial walls")
+        for slimmer in (0, 0.25):
+            with self.subTest(slimmer=slimmer):
+                moves, left, surely = self.cut(deep_mill(slimmer), "radial walls")
+                # Three passes round the wall for one, and the stock of one.
+                self.assertEqual(moves.count("lead") - kinds.count("lead"), 4)
+                self.same_stock(left, stock)
+                self.assertAlmostEqual(surely, removed, delta=1)
+
+    def test_a_holder_that_would_meet_the_bar_is_still_refused(self):
+        with self.assertRaisesRegex(SimulationError, "holder section 0"):
+            self.cut(deep_mill(stickout=20), "trace")
 
 
 if __name__ == "__main__":

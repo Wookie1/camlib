@@ -498,7 +498,12 @@ layers, `AdaptivePocket`, `Parallel` and `Waterline` have their own words on it.
   on one solid stock those of the setup, whichever way it is tilted (#735), and
   of earlier setups that looked along the same axis (#736), whatever their
   origin or their turn about it, so every side may be roughed first and
-  finished after. Of what was cut otherwise (before the job began, or from
+  finished after. Where the tool turns
+  with the part (wrapped work, `RotaryRoughing`, and on a lathe the face by C
+  and X, the diameter by C and Z), the passes made about the same line are read
+  the same way: a level follows the one above in the joints' own coordinates
+  (#739). In a mill-turn job every operation knows what the ones before it
+  emptied from the same side. Of what was cut otherwise (before the job began, or from
   another side) only whole stock cells tell: a wall
   in a cell that is partly cut counts at its full height, and so does what
   another setup left hanging over an empty place. Of sloped passes and those of rounded cutters it reads only the
@@ -2412,8 +2417,9 @@ barrel cutters and undercut cutters are refused.
 on all of the wall. `fit="middle"` sets the cutter square to the middle of
 the wall: nothing is left and the foot and head are cut into. `"balanced"`
 moves it out by half of that. `"best"` (the default) also turns the axis on
-every ruling so that the largest deviation is least. No placement is worse
-than the one before it.
+every ruling so that the largest deviation is least. Each is taken over the
+one before it only where it gains more than the deviation is measured to, so an
+upright wall is cut with the tool upright, at every depth (#741).
 
 The report's `deviation_mm` holds the least and the greatest distance of the
 cut from the wall, negative into the part. It is a bound proven between the
@@ -4245,7 +4251,8 @@ whole turn; there is no seam.
   `RadialWalls(lead_mm, tolerance_mm)` cuts the floor held clear of the walls
   and then finishes them in one pass at full depth with the cutter beside the
   axis, its side on each wall's own radius (a flat end mill; `Pocket`,
-  `AdaptivePocket` and `Contour`). Walls along and round the part are then
+  `AdaptivePocket` and `Contour`). Walls higher than the flutes are finished
+  in equal levels no deeper than the work's `stepdown_mm` (#739). Walls along and round the part are then
   exact. A slanted wall twists, and the pass is off it by up to
   `wall_deviation_mm`, half too much and half too little; so is one along an
   inside arc hardly wider than the cutter, which stands a little off it. Beyond

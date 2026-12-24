@@ -363,6 +363,28 @@ pub struct StockDelta {
     #[serde(skip)]
     pub(crate) shift: bool,
 }
+impl StockDelta {
+    /// This move emptied everything within `radius` of `line`, from
+    /// `full_from` over its tip up: told so by a kernel that knows it.
+    pub(crate) fn empties(
+        &mut self,
+        line: &Motion,
+        radius: f64,
+        full_from: f64,
+        tolerance_mm: f64,
+    ) {
+        if full_from == 0. && line.curve.start()[2] == line.curve.end()[2] {
+            self.cleared_column = ClearedSweep::from_motion(line, radius, tolerance_mm)
+                .ok()
+                .map(|sweep| CommittedColumn {
+                    sweep,
+                    tolerance_mm,
+                });
+        } else {
+            self.cleared_pass = ClearedPass::from_motion(line, radius, full_from, tolerance_mm);
+        }
+    }
+}
 /// A committed straight-down feed plunge of a tool without a neck (or of
 /// any tool whose plunge starts with its tip above the stock, so its cutting
 /// part swept the whole column down from outside the stock): every
@@ -625,7 +647,7 @@ pub struct StockVolume {
 pub(crate) const MAX_COMMITTED_COLUMNS: usize = 262_144;
 /// What the union rule and the clearance proofs read besides the cells, as a
 /// producer checkpoint keeps it (`Stock::clearance_state`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ClearanceState {
     pub unproven: bool,
     pub operation: Option<String>,
@@ -651,12 +673,10 @@ impl ClearanceState {
             passes: self.passes.iter().filter_map(|p| p.moved(by)).collect(),
         }
     }
-    /// What is said here beyond the first `before` columns and passes.
-    fn since(mut self, before: [usize; 2]) -> Self {
-        self.columns.drain(..before[0].min(self.columns.len()));
-        self.passes.drain(..before[1].min(self.passes.len()));
-        self.operation = None;
-        self.union_from = self.columns.len();
+    /// What is said here after the first `told` columns and passes.
+    pub(crate) fn beyond(mut self, told: [usize; 2]) -> Self {
+        self.columns.drain(..told[0].min(self.columns.len()));
+        self.passes.drain(..told[1].min(self.passes.len()));
         self
     }
     /// This and what `later` says, no more than a stock keeps.
@@ -989,6 +1009,9 @@ pub struct Stock {
     committed_columns: CommittedColumns,
     /// What the passes that are no columns emptied.
     passes: passes::ClearedPasses,
+    /// Which of its columns and passes this stock was told (`know_emptied`)
+    /// and did not see cut: from and to, in the order they came.
+    told: Vec<[[usize; 2]; 2]>,
     /// Lowest certified plunge tip per (tool, axis position).
     axial_columns: std::collections::HashMap<(String, [u64; 2]), f64>,
     /// An undercut or a foreign transaction may have left material above
@@ -1092,6 +1115,7 @@ impl Stock {
             last_receipt: None,
             committed_columns: CommittedColumns::default(),
             passes: Default::default(),
+            told: vec![],
             axial_columns: Default::default(),
             heightfield_unproven: false,
             holds_all: false,
@@ -1968,6 +1992,7 @@ impl Stock {
             last_receipt: None,
             committed_columns: CommittedColumns::default(),
             passes: Default::default(),
+            told: vec![],
             axial_columns: Default::default(),
             // A snapshot does not carry its history: no height-field proof.
             heightfield_unproven: true,
@@ -2009,6 +2034,7 @@ impl Stock {
     /// only ever lost. They are nobody's passes in what comes (the union rule
     /// joins one operation's own).
     pub(crate) fn know_emptied(&mut self, state: &ClearanceState) {
+        let before = [self.committed_columns.count, self.passes.len()];
         for (tolerance_mm, sweep) in &state.columns {
             self.committed_columns.append(CommittedColumn {
                 sweep: sweep.clone(),
@@ -2020,12 +2046,30 @@ impl Stock {
         for pass in &state.passes {
             self.passes.append(pass.clone());
         }
+        let now = [self.committed_columns.count, self.passes.len()];
+        if now != before {
+            self.told.push(std::array::from_fn(|k| [before[k], now[k]]));
+        }
     }
-    /// What this stock's passes emptied besides what `known` says, which it
-    /// was told first (`know_emptied`).
-    pub(crate) fn emptied_since(&self, known: Option<&Stock>) -> ClearanceState {
-        self.clearance_state()
-            .since(known.map_or([0; 2], |k| [k.committed_columns.count, k.passes.len()]))
+    /// What this stock's own passes emptied, without what it was told.
+    pub(crate) fn emptied_own(&self) -> ClearanceState {
+        let mut state = self.clearance_state();
+        let own = |k: usize| {
+            let mut at = 0;
+            move || {
+                at += 1;
+                !self
+                    .told
+                    .iter()
+                    .any(|t| (t[k][0]..t[k][1]).contains(&(at - 1)))
+            }
+        };
+        let (mut column, mut pass) = (own(0), own(1));
+        state.columns.retain(|_| column());
+        state.passes.retain(|_| pass());
+        state.operation = None;
+        state.union_from = state.columns.len();
+        state
     }
     /// See `holding`: for the view of a solid stock that starts as its box.
     pub(crate) fn into_view(mut self) -> Self {
@@ -3152,6 +3196,7 @@ impl Stock {
             // preserve the native prefix binding, even if their heights agree.
             self.committed_columns = CommittedColumns::default();
             self.passes = Default::default();
+            self.told.clear();
             self.axial_columns.clear();
             self.departure = None;
             self.bore = None;

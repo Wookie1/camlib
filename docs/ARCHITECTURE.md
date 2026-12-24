@@ -347,7 +347,10 @@ none (its columns reach its box's faces).
   (`DexelStock::setup_view`), taken again before each operation and an upper
   bound in between; a receiver holds the stock only. The index move is the end
   of the run it leaves, its beginning marked by an "index" operation control.
-  A checkpoint written while the tool leans holds its direction (flag 4). The
+  A checkpoint written while the tool leans holds its direction (flag 4), and
+  a producer's holds what its passes emptied beside the rays, bound to them by
+  a digest (`EMPTIED_SECTION`), as one on a height field keeps its columns. What
+  a finished setup emptied goes with the stock to the next (`Emptied`). The
   run's one check against the finished part is its last verification record
   (`Check::Solid`), made before the end frame; a run that asks for it does not
   finish without it.

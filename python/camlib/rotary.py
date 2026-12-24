@@ -91,10 +91,10 @@ class ParallelWalls:
 @dataclass(frozen=True)
 class RadialWalls:
     """Walls along the part's radii, for ``Pocket``, ``AdaptivePocket`` and ``Contour`` with a flat end mill: the floor
-    is cut on centre, held clear of the walls, then one pass at full depth stands the cutter beside the axis with its
-    side on each wall's own radius. ``lead_mm`` is how far from the wall the pass is entered and left; ``tolerance_mm``
-    the most the pass may be off a wall that runs slantwise round the part and so twists (the report states how much it
-    is)."""
+    is cut on centre, held clear of the walls, then one pass at full depth (levels, where the wall is higher than the
+    flutes) stands the cutter beside the axis with its side on each wall's own radius. ``lead_mm`` is how far from the
+    wall the pass is entered and left; ``tolerance_mm`` the most the pass may be off a wall that runs slantwise round
+    the part and so twists (the report states how much it is)."""
 
     lead_mm: float
     tolerance_mm: float = 0.01

@@ -32,11 +32,13 @@ use serde::{Deserialize, Serialize};
 mod blank;
 mod material;
 mod pose;
+mod round;
 mod setup;
 mod sweep;
 mod view;
 pub use blank::{BarAxis, DexelBlank};
 pub use material::{SolidAssessment, SolidExcess, SolidReport};
+pub(crate) use round::Extent;
 pub use sweep::{Axis, DexelSweepStats};
 
 /// Ray indices are u32 in every delta and checkpoint frame.
@@ -387,9 +389,13 @@ pub struct DexelStock {
     setup: Option<setup::Setup>,
     /// What earlier setups of a job emptied, each in its frame.
     known: std::sync::Arc<Vec<(crate::motion::WorkFrame, std::sync::Arc<Stock>)>>,
+    /// How many columns and passes of each of `known` the view was told.
+    view_told: Vec<[usize; 2]>,
     /// All of that seen from the frame of the setup to come, where one of them
     /// looked the same way from another place or turned (`dexel::setup`).
     begun: Option<(crate::motion::WorkFrame, std::sync::Arc<Stock>)>,
+    /// What was emptied by a tool that turns with the part (`dexel::round`).
+    round: Option<round::Round>,
     /// The blank's volume, [certain, possible]: what removal is counted from.
     start_mm3: [f64; 2],
 }
@@ -442,7 +448,9 @@ impl DexelStock {
             view,
             setup: None,
             known: Default::default(),
+            view_told: vec![],
             begun: None,
+            round: None,
             start_mm3: [total; 2],
         })
     }
@@ -564,6 +572,7 @@ impl DexelStock {
             self.commit_setup(&delta.setup, !delta.changes.is_empty());
         } else {
             self.setup = None;
+            self.round = None;
         }
         Ok(())
     }
@@ -576,6 +585,9 @@ impl DexelStock {
         changes: &[RayChange],
     ) -> Result<(), String> {
         let (view, intervals) = self.validate(changes)?;
+        // Material only goes: what this run's own moves proved stays true,
+        // but the view starts its history anew.
+        self.keep_emptied()?;
         let delta = self.view.wire_delta(motion, fraction, view);
         self.view.apply_delta(&delta)?;
         self.setup = None;
@@ -656,7 +668,9 @@ impl DexelStock {
             view,
             setup: None,
             known: Default::default(),
+            view_told: vec![],
             begun: None,
+            round: None,
             start_mm3,
         })
     }

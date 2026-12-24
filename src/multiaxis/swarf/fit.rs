@@ -409,7 +409,9 @@ pub(super) fn place(
             cancel,
         )?;
         let worst = bounds[0].abs().max(bounds[1].abs());
-        if chosen.is_none_or(|(had, _)| worst < had) {
+        // The simpler hold stays where another gains less than the deviation
+        // is measured to: an upright wall keeps the tool upright.
+        if chosen.is_none_or(|(had, _)| worst < had - resolution_mm) {
             chosen = Some((worst, i));
         }
     }

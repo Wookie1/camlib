@@ -1298,6 +1298,13 @@ fn prove(
             } => {
                 let certified = if name == WALL { into } else { 0. };
                 let allowed = certified + op.gouge_tolerance_mm;
+                if depth_mm <= allowed {
+                    // Its flutes might: it is a part above them.
+                    return Err(format!(
+                        "swarf {}: near ({:.3}, {:.3}, {:.3}) a part of the tool above its flutes comes to the {name}, from which holder_clearance_mm {} keeps it: where the wall is higher than the flutes, use a cutter with a neck slimmer than its flutes, longer flutes, or a longer stickout if it is the holder",
+                        op.id, point[0], point[1], point[2], op.holder_clearance_mm
+                    ));
+                }
                 return Err(format!(
                     "swarf {}: near ({:.3}, {:.3}, {:.3}) the tool comes {depth_mm:.4} mm into the {name}, where {allowed:.4} mm is allowed: raise the cutter's end or hold it on the floor, use a smaller cutter or lead radius, or a longer stickout if it is the shank or holder",
                     op.id, point[0], point[1], point[2]

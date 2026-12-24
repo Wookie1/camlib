@@ -202,6 +202,13 @@ impl WrapWork {
             Self::Chamfer(_) | Self::VCarve(_) => None,
         }
     }
+    /// The most the work cuts down at once, for work that states it.
+    fn stepdown(&self) -> Option<f64> {
+        match self {
+            Self::Contour(p) => Some(p.stepdown_mm),
+            _ => self.pocket().map(|p| p.stepdown_mm),
+        }
+    }
     /// The z the work starts from; a contour starts from the stock's top.
     fn top(&self, stock: f64) -> f64 {
         match self {
@@ -803,6 +810,9 @@ impl WrapPlan {
         }
         self.report.geometric_residual_status = ResidualStatus::Unknown;
         Ok(())
+    }
+    pub(crate) fn about(&self) -> (&RoundAxis, f64) {
+        self.writer.about()
     }
     /// The run made two moves of the retract handed out last.
     pub(crate) fn retract_split(&mut self) -> Result<(), String> {

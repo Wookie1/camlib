@@ -3,6 +3,11 @@
 //! on that radius. The machine stands off centre by what the wall's direction
 //! asks for.
 //!
+//! A wall higher than the flutes is cut in levels (`lifts`): the same pass
+//! with the cutter drawn out along itself, from the wall's head down. It then
+//! takes a part of what the pass at full depth takes with longer flutes, so it
+//! comes no nearer to any wall, and all levels together take the same.
+//!
 //! The outline is taken as straight edges in the plane at the middle radius
 //! of the wall (its arcs as chords). Along one edge the wall is a screw
 //! surface: every ruling is the first one carried along and round by equal
@@ -77,16 +82,6 @@ fn wall(op: &WrapOperation, cutter: &PreparedCutter) -> Result<Wall, String> {
     let definition = cutter.definition();
     if !matches!(definition.shape, CutterShape::Flat) {
         return refuse(&op.id, "radial walls need a flat end mill".into());
-    }
-    if head - floor > definition.cutting_length_mm {
-        return refuse(
-            &op.id,
-            format!(
-                "the wall is {:.4} mm high and the cutter's flutes are {} mm long: a radial wall is finished in one pass over its whole height; use a longer cutter",
-                head - floor,
-                definition.cutting_length_mm
-            ),
-        );
     }
     let middle = (floor + head) / 2.;
     let chord = super::WrapPlan::share(op);
@@ -201,11 +196,23 @@ pub(super) fn deviation(op: &WrapOperation, cutter: &PreparedCutter) -> Result<f
             -along[1] * e[i] + along[0] * round[i]
         }));
     }
+    // Cut in levels, a wall is what a cutter as long as it is high makes.
+    let mut whole = cutter.definition().clone();
+    let more = w.r[1] - w.r[0] - whole.cutting_length_mm;
+    let whole = if more > 0. {
+        whole.cutting_length_mm += more;
+        whole.overall_length_mm += more;
+        &whole
+            .prepare()
+            .map_err(|e| format!("wrap {}: radial walls: {e}", op.id))?
+    } else {
+        cutter
+    };
     // The chords between the rulings are off the wall by the chord error.
     let placed = place_on_rulings(
         &rulings,
         &outward,
-        cutter,
+        whole,
         &SwarfOptions {
             fit: SwarfFit::Middle,
             tolerance_mm: 2. * tolerance_mm + 2. * w.chord,
@@ -322,6 +329,7 @@ pub(super) fn cut(
             .chain(corners.bends.filter(|b| b.stock_mm > stated))
             .max_by(|a, b| a.stock_mm.total_cmp(&b.stock_mm)),
     };
+    let lifts = lifts(op, &w, cutter);
     for pass in passes {
         if writer.at.r < clear {
             writer.radial(clear, MoveKind::Rapid, None)?;
@@ -330,15 +338,34 @@ pub(super) fn cut(
             r: clear,
             ..pass.lead
         })?;
-        writer.go(pass.lead, MoveKind::Plunge, plunge)?;
-        writer.go(pass.start, MoveKind::Lead, feed)?;
-        for place in pass.round {
-            writer.go(place, MoveKind::Cut, feed)?;
+        for lift in &lifts {
+            let up = |s: Station| Station { r: s.r + lift, ..s };
+            writer.go(up(pass.lead), MoveKind::Plunge, plunge)?;
+            writer.go(up(pass.start), MoveKind::Lead, feed)?;
+            for place in &pass.round {
+                writer.go(up(*place), MoveKind::Cut, feed)?;
+            }
+            writer.go(up(pass.lead), MoveKind::Lead, feed)?;
         }
-        writer.go(pass.lead, MoveKind::Lead, feed)?;
         writer.radial(clear, MoveKind::Retract, feed)?;
     }
     Ok(left)
+}
+/// How far over the wall's foot each pass round it runs, from the first to the
+/// last, which is at the foot: one alone where the flutes are as long as the
+/// wall is high, otherwise equal levels no deeper than the work's own.
+fn lifts(op: &WrapOperation, w: &Wall, cutter: &PreparedCutter) -> Vec<f64> {
+    let height = w.r[1] - w.r[0];
+    let flutes = cutter.definition().cutting_length_mm;
+    if height <= flutes {
+        return vec![0.];
+    }
+    let most = op.work.stepdown().map_or(flutes, |s| s.min(flutes));
+    let levels = (height / most).ceil().max(1.) as u32;
+    (0..levels)
+        .rev()
+        .map(|k| height * f64::from(k) / f64::from(levels))
+        .collect()
 }
 /// The passes round every ring of the work's walls; none for parallel ones.
 pub(super) fn passes(

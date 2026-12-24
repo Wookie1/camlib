@@ -387,6 +387,21 @@ impl PreparedKinematics {
         }
         p
     }
+    /// The line the work side joint `k` turns about, in part coordinates: a
+    /// point of it and its direction. The joints between it and the part
+    /// carry it; `rotary` are their values.
+    fn work_line(&self, k: usize, rotary: &[f64; 2]) -> (Vec3, Vec3) {
+        let joint = &self.joints[k];
+        let (mut at, mut axis) = (joint.point, joint.axis);
+        for j in k + 1..self.work {
+            at = self.joints[j].turn(-rotary[j], at);
+            axis = rotate(self.joints[j].axis, -rotary[j], axis);
+        }
+        (
+            self.direction_to_part(sub(at, self.declared.part_to_machine.origin_mm)),
+            self.direction_to_part(axis),
+        )
+    }
     /// The tool axis in part coordinates at these rotary values (2.3).
     pub fn axis(&self, rotary: &[f64; 2]) -> Vec3 {
         let mut v = self.tool_axis;
@@ -780,6 +795,20 @@ fn finish(phi: &mut [f64; 2], free: [bool; 2], e1: Vec3, e2: Vec3, k0: Vec3, t: 
     }
 }
 
+/// Numeric safety: two lines nearer than this (sine, and per mm of the
+/// coordinates in play) are one.
+const SAME_LINE: f64 = 1e-14;
+
+/// How a move turns the tool about a line (`PoseMove::turns_round`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TurnRound {
+    /// The angle, growing as a `rotary::RoundAxis` counts it (rad).
+    pub turn: f64,
+    /// Every joint moves in proportion; false where the tip runs a straight
+    /// line while the tool turns.
+    pub joints: bool,
+}
+
 /// The tool's rigid motion over one move, in one of the laws of section 3.1,
 /// in the coordinates of a caller's choice.
 #[derive(Clone, Debug)]
@@ -960,6 +989,64 @@ impl PoseMove {
             Law::Turn { angle, .. } => *angle == 0.,
             Law::TipLine { rotary, .. } => rotary[0] == rotary[1],
             Law::Joints { joints, .. } => joints[0].rotary_rad == joints[1].rotary_rad,
+        }
+    }
+
+    /// How the move turns the tool about the line through `point` along the
+    /// unit vector `along` (in the coordinates poses are given in), if that is
+    /// all its rotary joints do: None when they do anything else, or the tip
+    /// runs a curve that no straight joint move gives.
+    pub(crate) fn turns_round(&self, point: Vec3, along: Vec3) -> Option<TurnRound> {
+        let turned = |v: Vec3| sub(self.frame.to_design(v), self.frame.origin_mm);
+        let one_way =
+            |v: Vec3| (norm(cross(v, along)) <= SAME_LINE).then(|| dot(v, along).signum());
+        let still = TurnRound {
+            turn: 0.,
+            joints: true,
+        };
+        // Angles grow against the right-hand rule about the line
+        // (`rotary::RoundAxis`); a joint that turns the work by `d` about its
+        // own axis takes the tool the other way round it.
+        let by_joint = |a: &[f64; 2], b: &[f64; 2], machine: &PreparedKinematics| {
+            let moved: Vec<usize> = (0..2).filter(|&k| a[k] != b[k]).collect();
+            let k = match moved[..] {
+                [] => return Some(0.),
+                [k] if k < machine.work => k,
+                _ => return None,
+            };
+            let (at, axis) = machine.work_line(k, a);
+            let away = sub(self.frame.to_design(at), point);
+            let off = norm(cross(away, along));
+            let scale = away.iter().fold(1., |m: f64, v| m.max(v.abs()));
+            if off > SAME_LINE * scale {
+                return None;
+            }
+            Some((b[k] - a[k]) * one_way(turned(axis))?)
+        };
+        match &self.law {
+            Law::Fixed { curve, .. } => {
+                matches!(curve.curve(), Curve::Line { .. }).then_some(still)
+            }
+            Law::Turn { angle, .. } if *angle == 0. => Some(still),
+            Law::Turn { about, angle, .. } => Some(TurnRound {
+                turn: -angle * one_way(turned(*about))?,
+                joints: false,
+            }),
+            Law::TipLine {
+                rotary, machine, ..
+            } => {
+                let turn = by_joint(&rotary[0], &rotary[1], machine)?;
+                Some(TurnRound {
+                    turn,
+                    joints: turn == 0.,
+                })
+            }
+            Law::Joints {
+                joints, machine, ..
+            } => Some(TurnRound {
+                turn: by_joint(&joints[0].rotary_rad, &joints[1].rotary_rad, machine)?,
+                joints: true,
+            }),
         }
     }
 

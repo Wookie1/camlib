@@ -26,15 +26,15 @@
       "retracts": 1
     },
     "hexagon": {
-      "air_cut_mm": 75.754,
+      "air_cut_mm": 70.558,
       "cut_mm": 222.591,
       "cycle_seconds_exact_stop": 52.001,
       "cycle_seconds_tangent": 52.001,
       "link_mm": 0.0,
-      "moves": 476,
+      "moves": 392,
       "plunges": 2,
       "rapid_mm": 90.098,
-      "removed_mm3": 158.274,
+      "removed_mm3": 158.162,
       "retracts": 3
     },
     "rough": {
@@ -54,8 +54,8 @@
     "cycle_seconds_exact_stop": 140.015,
     "cycle_seconds_tangent": 140.015,
     "material": null,
-    "moves": 528,
+    "moves": 444,
     "post_error": null,
-    "posted_blocks": 564
+    "posted_blocks": 480
   }
 }

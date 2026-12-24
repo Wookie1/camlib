@@ -776,6 +776,51 @@ fn a_carried_stock_is_the_same_to_the_last_bit() {
     }
 }
 
+/// Deeper than the flutes, resumed between the levels: what the first emptied
+/// is in the checkpoint of a run on solid stock too (#739).
+#[test]
+fn a_resumed_run_still_knows_what_it_emptied() {
+    let bar = stock(BAR[0], BAR[1], 0.5);
+    let mut short = tool("mill6", 6., true);
+    short["cutter"]["cutting_length_mm"] = json!(10.);
+    let up = AxisLaw::Fixed;
+    // The slot's walls stand in the middle of cells.
+    let at = |x: f64, z: f64| [x, 0.2, z];
+    let moves = [
+        motion(1, MoveKind::Plunge, at(10., 25.), at(10., 12.), up),
+        motion(2, MoveKind::Cut, at(10., 12.), at(30., 12.), up),
+        motion(3, MoveKind::Plunge, at(30., 12.), at(30., 4.), up),
+        motion(4, MoveKind::Cut, at(30., 4.), at(10., 4.), up),
+        motion(5, MoveKind::Retract, at(10., 4.), at(10., 25.), up),
+    ];
+    let mut plain = manifest(&bar, &faces()[0], at(10., 25.), json!([short.clone()]));
+    plain.indexed = None;
+    let setups = [0, 1].map(|k| manifest(&bar, &faces()[k], at(10., 25.), json!([short.clone()])));
+    for m in std::iter::once(plain).chain(setups) {
+        let push = |p: &mut StreamProducer, m: &Motion| p.push_motion(m.clone(), DEFAULT_FRAME_LIMIT, &NONE);
+        let mut whole = StreamProducer::new(m.clone()).unwrap();
+        let mut seen = StreamReceiver::new(m.clone()).unwrap();
+        for m in &moves[..2] {
+            let frame = push(&mut whole, m).unwrap();
+            seen.accept(&frame, DEFAULT_FRAME_LIMIT).unwrap();
+        }
+        let kept = whole.checkpoint(CHECKPOINT_FRAME_LIMIT).unwrap();
+        let mut resumed = StreamProducer::from_checkpoint(m.clone(), &kept, CHECKPOINT_FRAME_LIMIT).unwrap();
+        // Kept again before anything else is cut, it is the same.
+        assert_eq!(resumed.checkpoint(CHECKPOINT_FRAME_LIMIT).unwrap(), kept);
+        for m in &moves[2..] {
+            assert_eq!(push(&mut whole, m).unwrap(), push(&mut resumed, m).unwrap());
+        }
+        assert_eq!(whole.finish(DEFAULT_FRAME_LIMIT).unwrap(), resumed.finish(DEFAULT_FRAME_LIMIT).unwrap());
+        // One who only watched keeps the stock: its cells alone do not show
+        // the shank clear between the walls.
+        let bare = seen.checkpoint(CHECKPOINT_FRAME_LIMIT).unwrap();
+        assert!(bare.len() < kept.len());
+        let mut resumed = StreamProducer::from_checkpoint(m.clone(), &bare, CHECKPOINT_FRAME_LIMIT).unwrap();
+        assert!(moves[2..].iter().any(|m| push(&mut resumed, m).is_err()));
+    }
+}
+
 /// The same cut, an arc included, on each of a cube's four sides: the stock
 /// is symmetric, so each removes the same bounds.
 #[test]

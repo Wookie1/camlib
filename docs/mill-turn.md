@@ -97,9 +97,17 @@ not count as stock above the work.
 
 Without Y the tool reaches a point of the face at its distance from the
 centre, with C turned to bring the point there. A straight line is then no
-straight move of X and C. camlib cuts it into blocks until each block's own
+straight move of X and C. camlib cuts it into blocks, each as long as its own
 path, X and C linear, is proven within `tolerance_mm` of the line (equation
-3.4 of the plan).
+3.4 of the plan). Where the blocks end depends on the line alone, counted from
+its point nearest the centre, so every cut along one line is made of the same
+blocks, but for its first and last: a wall cut in levels has no steps.
+
+Between two cuts that do not repeat each other a block may still be off by
+twice `tolerance_mm`. A shank as wide as its cutter would rub by that much on
+a level deeper than the flutes, and is refused where it is not proven clear:
+use a cutter whose neck is slimmer by four times `tolerance_mm`, or the polar
+or the indexed path, which have no such error.
 
 A line through the centre asks C for half a turn there. Where X may pass the
 centre (`x_travel_mm` below zero far enough) it is one block with C still.
@@ -115,6 +123,11 @@ span where every such body is. Milling cuts those rays. Turning afterwards
 takes from every ray what the newly turned body no longer allows. The turning
 planner itself counts what was milled as still there, which keeps each of its
 checks on the safe side.
+
+Every milling operation knows what the ones before it emptied with the tool
+standing the same way, whatever was cut in between (#739). So a floor deeper
+than the flutes is roughed at every place first and finished after, as in
+[one setup](operations.md).
 
 `plan.ray(axis, at)` shows the material along a ray, `plan.report()` the
 volumes and every operation's report. With `part` (a `SurfaceMesh`) and

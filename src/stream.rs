@@ -1311,6 +1311,13 @@ impl StreamProducer {
     pub(crate) fn solid_stock(&self) -> Option<&DexelStock> {
         self.state.stock.dexel().ok()
     }
+    /// The moves to come turn about a line of the solid stock
+    /// (`DexelStock::turns_about`).
+    pub(crate) fn turns_about(&mut self, axis: crate::rotary::RoundAxis, apart_mm: f64) {
+        if let RunStock::Dexel(stock) = &mut self.state.stock {
+            stock.turns_about(axis, apart_mm, None);
+        }
+    }
     /// Prepare the native evolving-stock hierarchy for an independent
     /// decoded-program machine check, without configuring a second tracker.
     pub fn enable_contact_queries(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
@@ -1378,7 +1385,7 @@ impl StreamProducer {
             .as_deref()
             .or(self.state.last_tool.as_deref());
         self.state
-            .checkpoint_with(limit, proofs.as_deref(), spindle, true)
+            .checkpoint_with(limit, proofs.as_deref(), spindle, true, &self.emptied())
     }
     /// Synchronize a disposable query cache from an already committed source
     /// chunk. This reuses receiver CRC/identity/sequence/old-value checks and does
@@ -1442,7 +1449,11 @@ impl StreamProducer {
         put_u64(&mut body, self.state.sequence);
         put_vec3(&mut body, self.state.position);
         put_control_cursor(&mut body, self.state.control_cursor());
-        let emptied = self.emptied();
+        // For the setups to come: a run with no setup has none.
+        let emptied = match self.state.manifest.indexed {
+            Some(_) => self.emptied(),
+            None => vec![],
+        };
         for e in &emptied {
             e.put(&mut body)?;
         }
@@ -1451,19 +1462,23 @@ impl StreamProducer {
         self.state.finished = true;
         Ok(bytes)
     }
-    /// What the passes of a setup on a shared stock emptied: in the setup's
-    /// coordinates, and in those the solid kernel made its proofs in.
+    /// What the passes of a run on solid stock emptied so far, those before a
+    /// checkpoint it was resumed from included: in the coordinates it runs in,
+    /// and in those the solid kernel made its proofs in.
     fn emptied(&self) -> Vec<crate::indexed::Emptied> {
-        let (Some(setup), Ok(stock)) = (&self.state.manifest.indexed, self.state.stock.dexel())
-        else {
+        let manifest = &self.state.manifest;
+        let Ok(stock) = self.state.stock.dexel() else {
             return vec![];
         };
-        if setup.mill_turn.is_some() {
+        // (A mill-turn job is one run, planned from its start.)
+        if manifest.mill_turn().is_some() {
             return vec![];
         }
+        let up = crate::motion::WorkFrame::identity();
+        let frame = manifest.indexed.as_ref().map_or(&up, |s| &s.frame);
         let view = self.setup_view.as_deref().unwrap_or_else(|| stock.view());
         let mut out = vec![];
-        for (frame, passes) in std::iter::once((&setup.frame, view)).chain(stock.setup_passes()) {
+        for (frame, passes) in std::iter::once((frame, view)).chain(stock.setup_passes()) {
             if out
                 .iter()
                 .any(|e: &crate::indexed::Emptied| e.frame == *frame)
@@ -1471,7 +1486,7 @@ impl StreamProducer {
                 continue;
             }
             // (What it was told goes on as it was told.)
-            let own = passes.emptied_since(stock.known_in(frame).map(AsRef::as_ref));
+            let own = passes.emptied_own();
             if !own.is_empty() {
                 out.push(crate::indexed::Emptied {
                     frame: frame.clone(),
@@ -1479,7 +1494,7 @@ impl StreamProducer {
                 });
             }
         }
-        out
+        joined(&self.state.emptied, &out).unwrap_or(out)
     }
     pub fn push_motion(
         &mut self,
@@ -2687,17 +2702,7 @@ impl StreamReceiver {
             .as_ref()
             .and_then(|s| s.stock_before.as_ref())
             .map_or(&[][..], |s| &s.emptied);
-        let mut emptied = before.to_vec();
-        for own in &self.emptied {
-            match emptied.iter_mut().find(|e| e.frame == own.frame) {
-                Some(e) => {
-                    let all =
-                        read_clearance_record(&e.passes)?.and(read_clearance_record(&own.passes)?);
-                    e.passes = clearance_record(&all).into();
-                }
-                None => emptied.push(own.clone()),
-            }
-        }
+        let emptied = joined(before, &self.emptied)?;
         crate::indexed::CarriedStock::with_emptied(self.stock.dexel()?, emptied)
     }
     fn check_motion(&self, motion: &Motion) -> Result<(), String> {
@@ -2822,7 +2827,7 @@ impl StreamReceiver {
         Ok(chunk.motion)
     }
     pub fn checkpoint(&self, limit: usize) -> Result<Vec<u8>, String> {
-        self.checkpoint_with(limit, None, self.last_tool.as_deref(), false)
+        self.checkpoint_with(limit, None, self.last_tool.as_deref(), false, &[])
     }
     /// The tool in the spindle at the current position.
     pub fn last_tool(&self) -> Option<&str> {
@@ -2831,13 +2836,15 @@ impl StreamReceiver {
     /// `spindle`: the tool in the spindle at the checkpointed position (a
     /// producer's last tool change, else the last motion's tool).
     /// `columns`: a producer's checkpoint also keeps the stock's committed
-    /// cleared columns (`column_section`).
+    /// cleared columns (`column_section`); `emptied`: what its passes on a
+    /// solid one emptied.
     fn checkpoint_with(
         &self,
         limit: usize,
         proofs: Option<&[Vec<u8>]>,
         spindle: Option<&str>,
         columns: bool,
+        emptied: &[crate::indexed::Emptied],
     ) -> Result<Vec<u8>, String> {
         let mut body = self.identity.clone();
         put_u64(&mut body, self.sequence);
@@ -2923,11 +2930,15 @@ impl StreamReceiver {
                 let bytes = stock.grid().total_rays() * 8 + stock.intervals() * 16;
                 check_size(body.len() + bytes, limit)?;
                 body.reserve(bytes);
+                let start = body.len();
                 for a in 0..3 {
                     for r in stock.rays(a) {
                         put_ray(&mut body, r);
                     }
                 }
+                let section = emptied_section(emptied, &body[start..])?;
+                check_size(body.len() + section.len(), limit)?;
+                body.extend_from_slice(&section);
             }
         }
         frame(CHECKPOINT, body, limit)
@@ -3007,16 +3018,26 @@ impl StreamReceiver {
             .ok_or("tri-dexel checkpoint needs tri-dexel stock")?;
         let grid = spec.grid()?;
         let mut rays: [Vec<Ray>; 3] = Default::default();
+        let start = body.offset;
         for (a, list) in rays.iter_mut().enumerate() {
             list.reserve(grid.rays(a));
             for _ in 0..grid.rays(a) {
                 list.push(body.ray(spec.max_intervals)?);
             }
         }
-        if body.left() != 0 {
-            return Err("trailing tri-dexel checkpoint data".into());
+        let bytes = body.bytes;
+        let emptied = read_emptied_section(body, &bytes[start..body.offset])?;
+        let mut stock = DexelStock::from_parts(spec.clone(), fields.generation, rays)?;
+        // What this run emptied before, and the setups before it.
+        let setup = manifest.indexed.as_ref();
+        let before = setup
+            .and_then(|s| s.stock_before.as_ref())
+            .map_or(&[][..], |s| &s.emptied);
+        for e in before.iter().chain(&emptied) {
+            stock.know_emptied(&e.frame, &read_clearance_record(&e.passes)?)?;
         }
-        let stock = DexelStock::from_parts(spec.clone(), fields.generation, rays)?;
+        let up = crate::motion::WorkFrame::identity();
+        stock.begin_in(setup.map_or(&up, |s| &s.frame))?;
         let (last_tool, last_tool_known) = fields.spindle_tool(&manifest);
         Ok(Self {
             identity: identity_bytes(&manifest)?,
@@ -3035,7 +3056,7 @@ impl StreamReceiver {
             restored_from_checkpoint: true,
             restored_proofs: None,
             axis: fields.axis,
-            emptied: vec![],
+            emptied,
         })
     }
     /// A single retained file, parsed into final cell storage in bounded blocks.
@@ -4276,6 +4297,65 @@ fn read_trailing_sections(
         return Ok((proofs, None));
     }
     Ok((proofs, Some(read_column_section(rest)?)))
+}
+/// Two lists of what passes emptied as one: those made in one frame together.
+fn joined(
+    before: &[crate::indexed::Emptied],
+    later: &[crate::indexed::Emptied],
+) -> Result<Vec<crate::indexed::Emptied>, String> {
+    let mut all = before.to_vec();
+    for own in later {
+        match all.iter_mut().find(|e| e.frame == own.frame) {
+            Some(e) => {
+                let both =
+                    read_clearance_record(&e.passes)?.and(read_clearance_record(&own.passes)?);
+                e.passes = clearance_record(&both).into();
+            }
+            None => all.push(own.clone()),
+        }
+    }
+    Ok(all)
+}
+/// After a tri-dexel checkpoint's rays, what the run emptied: this, the
+/// digest of the rays it is of, how many records, and each of them; zeros to
+/// a whole number of eight bytes. (A checkpoint written before has none.)
+const EMPTIED_SECTION: &[u8; 8] = b"CAMEMP01";
+fn emptied_section(emptied: &[crate::indexed::Emptied], rays: &[u8]) -> Result<Vec<u8>, String> {
+    if emptied.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out = EMPTIED_SECTION.to_vec();
+    out.extend_from_slice(&Sha256::digest(rays));
+    put_u32(&mut out, emptied.len() as u32);
+    for e in emptied {
+        e.put(&mut out)?;
+    }
+    out.resize(out.len().next_multiple_of(8), 0);
+    Ok(out)
+}
+fn read_emptied_section(
+    body: &mut Decoder<'_>,
+    rays: &[u8],
+) -> Result<Vec<crate::indexed::Emptied>, String> {
+    if body.left() == 0 {
+        return Ok(vec![]);
+    }
+    let bad = "trailing tri-dexel checkpoint data";
+    if body.left() < 48 || body.take(8)? != EMPTIED_SECTION {
+        return Err(bad.into());
+    }
+    if body.take(32)? != &Sha256::digest(rays)[..] {
+        return Err("a checkpoint's record of what was emptied is not of its stock".into());
+    }
+    let count = body.u32()?;
+    let out = (0..count)
+        .map(|_| crate::indexed::Emptied::take(body))
+        .collect::<Result<Vec<_>, String>>()?;
+    let rest = body.left();
+    if rest >= 8 || body.take(rest)?.iter().any(|b| *b != 0) {
+        return Err(bad.into());
+    }
+    Ok(out)
 }
 /// What passes emptied, on its own: a column section of no cells.
 fn clearance_record(state: &crate::stock::ClearanceState) -> Vec<u8> {

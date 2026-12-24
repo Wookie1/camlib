@@ -685,6 +685,16 @@ impl OperationPlan {
             _ => Ok(()),
         }
     }
+    /// The line the operation's tool turns about, in the operation's
+    /// coordinates, and how far its moves may be from straight joint moves.
+    pub(crate) fn about(&self) -> Option<(&crate::rotary::RoundAxis, f64)> {
+        match self {
+            Self::Wrap(p) => Some(p.about()),
+            Self::RotaryRough(p) => Some(p.about()),
+            Self::RotaryFinish(p) => Some(p.about()),
+            _ => None,
+        }
+    }
     /// Events due after the motion just handed out (e.g. a dwell at the
     /// bottom of a hole). Streams send them before the next motion.
     pub fn take_events(&mut self) -> Vec<Event> {

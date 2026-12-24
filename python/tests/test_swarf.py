@@ -1,5 +1,6 @@
 """Swarf milling (#6): the manifest, and a twisted wall cut on tri-dexel stock and compared with the part."""
 
+from dataclasses import replace
 import json
 import math
 import unittest
@@ -96,6 +97,28 @@ class SwarfTest(unittest.TestCase):
         removed = 26 * 26 * 10 - math.pi * 100 * 10
         volume = state.volume()
         self.assertAlmostEqual(volume["removed_lower_mm3"], removed, delta=0.08 * removed)
+
+    def test_an_upright_wall_cut_in_depths_does_too(self):
+        # Three depths, the flutes shorter than the wall: a neck, whose way the depth above cut.
+        cutter = camlib.EndMill(
+            "c", diameter=8, flute_length=8, overall_length=70, shank_diameter=8, neck=camlib.tools.Neck(7.5, 20)
+        )
+        tool = camlib.ToolAssembly("em", cutter, 40, 80, (camlib.HolderSection(40, 80, 12, 12),))
+        setup = swarf.upright_setup()
+        setup["tools"] = (tool,)
+        setup["operations"] = (replace(setup["operations"][0], tool=tool, depth_mm=4),)
+        setup["stock"] = camlib.DexelStockSpec((-13, -13, 0), (13, 13, 10), cell_size_mm=0.4)
+        moves, _, _ = run(setup)
+        self.assertEqual({axis_at(m, 1) for m in moves}, {(0.0, 0.0, 1.0)})
+        self.assertEqual(len({round(m["curve"]["end"][2], 6) for m in moves if m["kind"] == "cut"}), 3)
+
+    def test_a_shank_that_would_rub_on_the_wall_is_named(self):
+        tool = swarf.mill(flute_length=8)
+        setup = swarf.twisted_setup(depth_mm=4)
+        setup["tools"] = (tool,)
+        setup["operations"] = (swarf.twisted_operation(tool, depth_mm=4),)
+        with self.assertRaisesRegex(SimulationError, "above its flutes comes to the wall.*slimmer than its flutes"):
+            run(setup)
 
     def test_an_avoid_area_is_no_use_to_a_leaning_tool(self):
         options = swarf.twisted_setup()
