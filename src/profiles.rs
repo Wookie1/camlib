@@ -116,6 +116,14 @@ pub(crate) struct ProfileMotion {
     /// each but the last the tool also goes out over the lead-out and back,
     /// which clears the way for the lead-out below it.
     pub ramp_levels: Vec<f64>,
+    /// Each of `ramp_levels` a pass of its own (cutter compensation, #732): a
+    /// control does not turn back on a compensated path, so the tool does not
+    /// go out over the lead-out and back. It leads in, comes down to the level
+    /// round the loop, cuts it flat and leads out, which clears that way for
+    /// the level below, then lifts and travels back to the lead-in. That is
+    /// always at the ramp's top, where nothing stands: the way in is cut at no
+    /// level, and a plunge there to the one before would be into solid stock.
+    pub ramp_by_level: bool,
     /// Per loop, an XY point the tool plunges at instead of the tangent
     /// lead point (None for a loop: the tangent lead). Set by an operation
     /// that has proven the horizontal lead from it to the loop start clear.
@@ -805,6 +813,7 @@ impl ProfileMotion {
             entry_ramp: None,
             ramp_feed: 0.,
             ramp_levels: vec![],
+            ramp_by_level: false,
             entry_points: vec![],
             lift_split: None,
             arc_leads: [None, None],
@@ -1027,8 +1036,12 @@ impl ProfileMotion {
                 Some(from) if self.pass == 0 => from.max(z),
                 _ => z,
             };
-            // A ramp entry is one descent from the top to the final depth.
+            // A ramp entry is one descent from the top to the final depth, or
+            // to each level.
             let (z, entry_z, ramp_step) = match (&self.entry_ramp, &self.depths) {
+                (Some(_), ProfileDepths::Linear { top, step, .. }) if self.ramp_by_level => {
+                    (z, *top, *step)
+                }
                 (Some(_), ProfileDepths::Linear { top, target, step }) if self.passes == 1 => {
                     (*target, *top, *step)
                 }
@@ -1175,11 +1188,34 @@ impl ProfileMotion {
                             let length: f64 = ring.iter().map(stroke_length).sum();
                             let mut moves = vec![];
                             let mut above = entry_z;
-                            let levels = if self.ramp_levels.is_empty() {
+                            let levels = if self.ramp_by_level || self.ramp_levels.is_empty() {
                                 std::slice::from_ref(&z)
                             } else {
                                 &self.ramp_levels[..]
                             };
+                            if self.ramp_by_level && self.pass > 0 {
+                                // Down to the level before through the way it
+                                // was cut flat: nothing is cut, so neither the
+                                // angle nor the step binds, and it runs at the
+                                // cutting feed, no steeper than a tab's side.
+                                let cut = self.ramp_levels[self.pass - 1];
+                                let laps = ((above - cut) / length).ceil().max(1.) as usize;
+                                for lap in 0..laps {
+                                    let at = |lap: usize| {
+                                        if lap == laps {
+                                            cut
+                                        } else {
+                                            above - (above - cut) * lap as f64 / laps as f64
+                                        }
+                                    };
+                                    moves.extend(
+                                        tabbed_loop(ring, at(lap + 1), at(lap), None, &[])?
+                                            .into_iter()
+                                            .map(|(curve, _)| (curve, MoveKind::Link)),
+                                    );
+                                }
+                                above = cut;
+                            }
                             for (level, &z) in levels.iter().enumerate() {
                                 let depth = above - z;
                                 if depth > 0. {

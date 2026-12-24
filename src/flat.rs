@@ -2852,6 +2852,9 @@ impl FlatPlan {
             {
                 continue;
             }
+            if !self.clear_over_flutes(std::iter::once(&lead), stock, cancel)? {
+                continue;
+            }
             // Along the arc's tangent at its start first (one smooth path);
             // where the part is in the way, along the pass's direction either
             // way (the descent then meets the arc at a corner, at depth, as
@@ -2923,8 +2926,9 @@ impl FlatPlan {
     /// otherwise its chords at `ARC_MOVE_SAGITTA`, inside the circle).
     /// Taken where the disk over the whole turn's span at `z0` is clear of
     /// live stock above `z0` and of the part, the span lies inside the
-    /// limits, and the plunge's new bottom is below the feed height; `None`
-    /// otherwise (the plunge then comes straight down onto `p`).
+    /// limits, the plunge's new bottom is below the feed height and, on a level
+    /// deeper than the flutes, what is over them is clear along the turn;
+    /// `None` otherwise (the plunge then comes straight down onto `p`).
     fn plunge_turn(
         &mut self,
         stock: &Stock,
@@ -2973,13 +2977,16 @@ impl FlatPlan {
             } else if sweep < -std::f64::consts::PI {
                 sweep += 2. * std::f64::consts::PI;
             }
-            return Ok(Some(vec![Curve::Arc {
+            let turn = vec![Curve::Arc {
                 start,
                 end,
                 center,
                 plane,
                 sweep_rad: sweep,
-            }]));
+            }];
+            return Ok(self
+                .clear_over_flutes(turn.iter(), stock, cancel)?
+                .then_some(turn));
         }
         let half = (1. - ARC_MOVE_SAGITTA / rho)
             .clamp(-1., 1.)
@@ -3000,14 +3007,15 @@ impl FlatPlan {
                 z0 + rho - rho * theta.sin(),
             ]
         };
-        Ok(Some(
-            (0..count)
-                .map(|k| Curve::Line {
-                    start: at(k),
-                    end: at(k + 1),
-                })
-                .collect(),
-        ))
+        let turn: Vec<Curve> = (0..count)
+            .map(|k| Curve::Line {
+                start: at(k),
+                end: at(k + 1),
+            })
+            .collect();
+        Ok(self
+            .clear_over_flutes(turn.iter(), stock, cancel)?
+            .then_some(turn))
     }
 
     /// A ramp into stock as one smooth descent onto the pass start `p`
@@ -3023,8 +3031,11 @@ impl FlatPlan {
     /// the upper arc ends above it), the disk over the span is clear of the
     /// part at `z` (every point of the path is at or above `z`), the span lies
     /// inside the limits and the plunge's bottom is below the feed height;
-    /// `None` otherwise (the zigzag ramp along the pass, `plunge_or_ramp`),
-    /// and on levels deeper than the flutes.
+    /// `None` otherwise (the zigzag ramp along the pass, `plunge_or_ramp`).
+    /// On levels deeper than the flutes what is over them comes down between
+    /// walls: there the plunge and every move of the descent are asked of the
+    /// stock as it stands (`clear_over_flutes`), and one that is not clear
+    /// leaves the ramp along the pass.
     /// At most `ARC_RAMP_REACH_RADII` radii long (about half a millimetre of
     /// stock at 3 degrees); deeper stock is ramped along the pass. Returns
     /// the plunge's bottom, the descent's moves, and how many of them (the
@@ -3039,12 +3050,6 @@ impl FlatPlan {
     ) -> Result<Option<(f64, Vec<Curve>, usize)>, String> {
         let tol = self.op.tolerance_mm;
         let rho = self.radius;
-        // Deeper than the flutes, what is over them comes down between walls:
-        // the committed passes prove its way along straight lines and level
-        // arcs, not along an arc in a vertical plane (#727).
-        if self.move_depth.is_some() {
-            return Ok(None);
-        }
         let Some(ramp) = self.op.entry.as_ref().and_then(|e| e.ramp()) else {
             return Ok(None);
         };
@@ -3174,7 +3179,38 @@ impl FlatPlan {
             });
         }
         curves.extend(arc(at(u_b, bottom), at(0., 0.), at(0., rho)));
+        // (The plunge comes from the feed height, `Phase::Enter`.)
+        let from = at(u_t, h_t);
+        let plunge = (self.heights.feed - from[2] >= crate::motion::MIN_LINE_MM).then(|| {
+            let mut above = from;
+            above[2] = self.heights.feed;
+            Curve::Line {
+                start: above,
+                end: from,
+            }
+        });
+        if !self.clear_over_flutes(plunge.iter().chain(&curves), stock, cancel)? {
+            return Ok(None);
+        }
         Ok(Some((z + h_t, curves, air)))
+    }
+
+    /// Whether nothing over the flutes would meet the stock along any of
+    /// `curves` (#732): asked where an entry could go another way, before it
+    /// is chosen, by the check every move has to pass when it is handed out.
+    /// What is clear now stays so while the entry cuts: stock only goes.
+    /// Always, where the flutes reach every level.
+    fn clear_over_flutes<'a>(
+        &self,
+        curves: impl Iterator<Item = &'a Curve>,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let Some(gate) = &self.move_depth else {
+            return Ok(true);
+        };
+        let curves: Vec<Curve> = curves.cloned().collect();
+        gate.clears(&curves, stock, cancel)
     }
 
     /// Whether the disk at `p` comes down beside this chain's level's face: a

@@ -244,6 +244,9 @@ impl OperationPlan {
                 plan.refuse_no_cutter_position()?;
                 Ok(Self::Pocket(Box::new(plan)))
             }
+            Operation::TrochoidalSlot(p) => Ok(Self::Slot(Box::new(SlotPlan::prepare_with_stock(
+                p, tool, stock, initial, first_id, cancel,
+            )?))),
             Operation::AdaptivePocket(p) => Ok(Self::AdaptiveFront(Box::new(
                 crate::pocket_front::PocketFrontPlan::prepare_with_stock(
                     p, tool, stock, initial, first_id, cancel,

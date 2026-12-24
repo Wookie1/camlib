@@ -140,6 +140,15 @@ impl ClearedSweep {
     pub(crate) fn starts_on_floor(&self, bottom: f64) -> bool {
         bottom >= self.floor - 64. * f64::EPSILON * (1. + self.floor.abs().max(bottom.abs()))
     }
+    /// The same sweep as if it had cut to `floor` (`slot::DeepScene`): a
+    /// premise for asking of one pass what every pass over that floor will
+    /// find, never one about the stock.
+    pub(crate) fn lowered(&self, floor: f64) -> Self {
+        Self {
+            floor,
+            ..self.clone()
+        }
+    }
     /// The height from which this sweep's column is proven empty.
     pub(crate) fn clear_from(&self) -> f64 {
         self.floor + self.error

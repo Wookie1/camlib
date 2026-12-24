@@ -9,7 +9,7 @@
 //! cutter, nor under any part over them, and what is left at the end is
 //! compared with the shape asked for.
 use camlib::{
-    motion::{Curve, Motion, MoveKind, Vec3},
+    motion::{CompensationSide, Curve, Event, Motion, MoveKind, Plane, Vec3},
     operation::OperationPlan,
     planar::{Boundary, Component, PlanarRegion},
     pocket::Operation,
@@ -71,6 +71,13 @@ fn mills() -> [(&'static str, ToolAssembly); 2] {
         ("shank", mill(FLUTES, None, 34.)),
         ("neck", mill(FLUTES, Some(0.25), 34.)),
     ]
+}
+/// The same two with another cutting end.
+fn ended(shape: CutterShape) -> [(&'static str, ToolAssembly); 2] {
+    mills().map(|(part, mut tool)| {
+        tool.cutter.shape = shape.clone();
+        (part, tool)
+    })
 }
 fn spec() -> StockSpec {
     StockSpec {
@@ -148,21 +155,33 @@ fn poses(curve: &Curve) -> Vec<Vec3> {
             Box::new(move |t| std::array::from_fn(|k| a[k] + t * (b[k] - a[k]))),
         ),
         Curve::Arc {
-            center, sweep_rad, ..
+            center,
+            sweep_rad,
+            plane,
+            ..
         }
         | Curve::Helix {
-            center, sweep_rad, ..
+            center,
+            sweep_rad,
+            plane,
+            ..
         } => {
-            let u = [a[0] - center[0], a[1] - center[1]];
+            // About +Z, +Y or +X, from the first axis named to the second.
+            let [i, j, k] = match plane {
+                Plane::Xy => [0, 1, 2],
+                Plane::Xz => [2, 0, 1],
+                Plane::Yz => [1, 2, 0],
+            };
+            let u = [a[i] - center[i], a[j] - center[j]];
             (
                 (u[0].hypot(u[1]) * sweep_rad).abs(),
                 Box::new(move |t| {
                     let (s, c) = (sweep_rad * t).sin_cos();
-                    [
-                        center[0] + c * u[0] - s * u[1],
-                        center[1] + s * u[0] + c * u[1],
-                        a[2] + t * (b[2] - a[2]),
-                    ]
+                    let mut p = [0.; 3];
+                    p[i] = center[i] + c * u[0] - s * u[1];
+                    p[j] = center[j] + s * u[0] + c * u[1];
+                    p[k] = a[k] + t * (b[k] - a[k]);
+                    p
                 }),
             )
         }
@@ -171,8 +190,28 @@ fn poses(curve: &Curve) -> Vec<Vec3> {
     (0..=n).map(|i| at(i as f64 / n as f64)).collect()
 }
 
+/// How high over its tip the cutter's end is `d` from its axis, written out
+/// from its drawing.
+fn end_height(shape: &CutterShape, d: f64) -> f64 {
+    let round = |c: f64| {
+        let out = (d - (R - c)).max(0.);
+        c - (c * c - out * out).max(0.).sqrt()
+    };
+    match *shape {
+        CutterShape::Flat => 0.,
+        CutterShape::Ball => round(R),
+        CutterShape::Bull { corner_radius_mm } => round(corner_radius_mm),
+        CutterShape::Chamfer {
+            included_angle_rad,
+            tip_diameter_mm,
+        } => (d - tip_diameter_mm / 2.).max(0.) / (included_angle_rad / 2.).tan(),
+        _ => unreachable!(),
+    }
+}
+
 struct Columns {
     parts: Vec<(f64, f64)>,
+    shape: CutterShape,
     n: [usize; 2],
     heights: Vec<f64>,
 }
@@ -185,6 +224,7 @@ impl Columns {
         let n = [0, 1].map(|k| ((HIGH[k] - LOW[k]) / Self::STEP).round() as usize + 1);
         Self {
             parts: over_the_flutes(tool),
+            shape: tool.cutter.shape.clone(),
             n,
             heights: vec![TOP; n[0] * n[1]],
         }
@@ -219,7 +259,8 @@ impl Columns {
                     let p = self.point(i);
                     let d = (p[0] - tip[0]).hypot(p[1] - tip[1]);
                     let over = self.heights[i] - tip[2];
-                    if m.kind == MoveKind::Rapid && d < R - Self::EDGE && over > 1e-6 {
+                    let end = if d <= R { end_height(&self.shape, d) } else { 0. };
+                    if m.kind == MoveKind::Rapid && d < R - Self::EDGE && over > end + 1e-6 {
                         return Err(format!("a rapid cuts at {p:?}, tip {tip:?}: {m:?}"));
                     }
                     for &(bottom, radius) in &self.parts {
@@ -230,7 +271,7 @@ impl Columns {
                         }
                     }
                     if m.kind != MoveKind::Rapid && d <= R {
-                        self.heights[i] = self.heights[i].min(tip[2]);
+                        self.heights[i] = self.heights[i].min(tip[2] + end);
                     }
                 }
             }
@@ -258,6 +299,8 @@ impl Columns {
 
 struct Run {
     moves: Vec<Motion>,
+    /// What the control is told between moves, and before which one.
+    events: Vec<(usize, Event)>,
     columns: Columns,
     report: Value,
 }
@@ -275,6 +318,7 @@ fn follow(
     let op: Operation = serde_json::from_value(op).unwrap();
     let prepared = tool.prepare().unwrap();
     let mut moves: Vec<Motion> = vec![];
+    let mut events = vec![];
     let mut plan = OperationPlan::prepare_with_stock(op, tool, stock, START, 1, &NEVER)
         .map_err(|e| (e, vec![]))?;
     loop {
@@ -296,11 +340,13 @@ fn follow(
             .unwrap_or_else(|e| panic!("{e}: {m:?}"));
         stock.apply_delta(&delta).unwrap();
         moves.push(m);
+        events.extend(plan.take_events().into_iter().map(|e| (moves.len(), e)));
     }
     plan.finish_report(&NEVER).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
     Ok(Run {
         moves,
+        events,
         columns,
         report,
     })
@@ -586,7 +632,15 @@ fn contours_deeper_than_the_flutes_are_cut_in_levels() {
         ("wear", with(arcs.clone(), json!({"compensation": "wear"}))),
         ("ramp", ramp.clone()),
         ("ramp, arc leads", with(arcs.clone(), ramp.clone())),
-        ("ramp, straight leads", with(straight, ramp)),
+        ("ramp, straight leads", with(straight.clone(), ramp.clone())),
+        (
+            "ramp, arc leads, wear",
+            with(with(arcs.clone(), ramp.clone()), json!({"compensation": "wear"})),
+        ),
+        (
+            "ramp, straight leads, wear",
+            with(with(straight, ramp), json!({"compensation": "wear"})),
+        ),
     ] {
         for (part, tool) in mills() {
             let tabbed = option.contains("tabs");
@@ -597,10 +651,13 @@ fn contours_deeper_than_the_flutes_are_cut_in_levels() {
             run.columns
                 .is(&name, |p| band(p) && !tabbed, |p| outside(PART, p) < -NEAR, 0);
             if tabbed {
-                holds_tabs(&name, &run.columns, band);
+                holds_tabs(&name, &run.columns, band, 3.);
             }
             if option.starts_with("ramp") {
                 comes_down_on_the_slope(&name, &run.moves);
+            }
+            if option.contains("wear") {
+                turns_compensation_on_for_each_level(&name, &run);
             }
             // Straight leads leave a rectangular hole's wall into the next.
             if option.contains("straight") {
@@ -615,23 +672,28 @@ fn contours_deeper_than_the_flutes_are_cut_in_levels() {
             run.columns
                 .is(&name, |p| band(p) && !tabbed, |p| outside(BLOCK, p) > NEAR, 0);
             if tabbed {
-                holds_tabs(&name, &run.columns, band);
+                holds_tabs(&name, &run.columns, band, 3.);
             }
         }
     }
 }
-/// The band is cut to the floor but for the tabs, 3 mm over it.
-fn holds_tabs(name: &str, columns: &Columns, band: impl Fn([f64; 2]) -> bool) {
-    let (mut floor, mut tab) = (0, 0);
+/// The band is cut to the floor but for the tabs, `high` over it, and those
+/// stand to their whole height.
+fn holds_tabs(name: &str, columns: &Columns, band: impl Fn([f64; 2]) -> bool, high: f64) {
+    let (mut floor, mut tab, mut top) = (0, 0, 0f64);
     for (i, &h) in columns.heights.iter().enumerate() {
         let p = columns.point(i);
         if band(p) {
-            assert!(h <= FLOOR + 3. + 1e-6, "{name}: left standing at {p:?}: {h}");
+            assert!(h <= FLOOR + high + 1e-6, "{name}: left standing at {p:?}: {h}");
             floor += usize::from(h <= FLOOR + 1e-6);
             tab += usize::from(h > FLOOR + 1.);
+            top = top.max(h);
         }
     }
-    assert!(floor > 1500 && tab > 50, "{name}: {floor} at the floor, {tab} on tabs");
+    assert!((top - FLOOR - high).abs() < 1e-6, "{name}: the tabs reach {top}");
+    assert!(tab > 50, "{name}: {tab} on tabs");
+    // (The flanks of four tabs 9 mm high and more run into each other.)
+    assert!(floor > 1500 || high > 3., "{name}: {floor} at the floor");
 }
 /// No feed move straight down below the stock's top.
 fn comes_down_on_the_slope(name: &str, moves: &[Motion]) {
@@ -642,6 +704,123 @@ fn comes_down_on_the_slope(name: &str, moves: &[Motion]) {
             "{name}: {m:?}"
         );
     }
+}
+
+/// The direction a move leaves in, and the one it arrives in.
+fn headings(m: &Motion) -> [Vec3; 2] {
+    let at = poses(&m.curve);
+    let to = |a: Vec3, b: Vec3| -> Vec3 {
+        let d: Vec3 = std::array::from_fn(|k| b[k] - a[k]);
+        let l = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+        d.map(|v| v / l)
+    };
+    [to(at[0], at[1]), to(at[at.len() - 2], at[at.len() - 1])]
+}
+/// Compensation goes on and off once at each of the three levels, over a level
+/// straight move of its own; between, every move travels in the plane and none
+/// turns back the way the one before it came.
+fn turns_compensation_on_for_each_level(name: &str, run: &Run) {
+    let switches: Vec<(usize, bool)> = run
+        .events
+        .iter()
+        .filter_map(|(at, e)| match e {
+            Event::CutterCompensation { side, .. } => Some((*at, *side != CompensationSide::Off)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switches.len(), 6, "{name}: {switches:?}");
+    for pair in switches.chunks(2) {
+        let [(on, true), (off, false)] = *pair else {
+            panic!("{name}: {switches:?}")
+        };
+        for switch in [on, off] {
+            let m = &run.moves[switch];
+            assert!(
+                matches!(m.curve, Curve::Line { start, end } if start[2] == end[2]),
+                "{name}: {m:?}"
+            );
+        }
+        for pair in run.moves[on..=off].windows(2) {
+            for m in pair {
+                let (a, b) = (m.curve.start(), m.curve.end());
+                assert!(
+                    (a[0] - b[0]).hypot(a[1] - b[1]) > 0. || !matches!(m.curve, Curve::Line { .. }),
+                    "{name}: {m:?}"
+                );
+            }
+            let (a, b) = (headings(&pair[0])[1], headings(&pair[1])[0]);
+            let cos: f64 = (0..3).map(|k| a[k] * b[k]).sum();
+            assert!(cos > -0.9, "{name}: back from {:?} to {:?}", pair[0], pair[1]);
+        }
+    }
+}
+
+#[test]
+fn tabs_of_any_height_are_cut_round_in_levels_up_to_the_flutes() {
+    // The flanks of tall tabs run from one to the next, over straights and
+    // round corners, and a level's piece of a corner's arc is none the level
+    // above cut whole.
+    let arc = json!({"radius_mm": 3., "sweep_deg": 90.});
+    let arcs = json!({"lead_in_mm": 1., "lead_out_mm": 1., "lead_in_arc": arc, "lead_out_arc": arc});
+    let outer = region(corners(PART), &[]);
+    let outside_band = |p: [f64; 2]| (NEAR..2. * R - NEAR).contains(&outside(PART, p));
+    let inside_band = |p: [f64; 2]| opened(BLOCK, p) && outside(BLOCK, p) > -(2. * R - NEAR);
+    for (part, tool) in mills() {
+        for high in [3., 6., 9., 12.] {
+            for step in [5., 8., 10.] {
+                for shape in ["triangle", "rectangle"] {
+                    let name = format!("{shape} {high} high, levels of {step}, {part}");
+                    let changes = with(
+                        arcs.clone(),
+                        json!({"stepdown_mm": step,
+                            "tabs": {"width_mm": 4., "height_mm": high, "count": 4, "shape": shape}}),
+                    );
+                    let op = with(contour(&outer, "outer"), changes.clone());
+                    let round = whole(&format!("outside, {name}"), op, &tool);
+                    holds_tabs(&name, &round.columns, outside_band, high);
+                    round
+                        .columns
+                        .is(&name, |_| false, |p| outside(PART, p) < -NEAR, 0);
+                    let op = with(contour(&plate(), "holes"), changes);
+                    let hole = whole(&format!("inside, {name}"), op, &tool);
+                    holds_tabs(&name, &hole.columns, inside_band, high);
+                }
+            }
+        }
+        // One in the middle of a corner's arc. (Not of the one the loop starts
+        // beside: there the tool goes in and out.)
+        for shape in ["triangle", "rectangle"] {
+            for (high, step) in [(9., 5.), (12., 10.)] {
+                let mut cut = 0;
+                for at in &corners(PART) {
+                    let name = format!("{shape} {high} high at {at:?}, levels of {step}, {part}");
+                    let changes = with(
+                        arcs.clone(),
+                        json!({"stepdown_mm": step, "tabs": {"width_mm": 4., "height_mm": high,
+                            "positions_mm": [[at[0], at[1]]], "position_tolerance_mm": 0.01,
+                            "shape": shape}}),
+                    );
+                    match run(with(contour(&outer, "outer"), changes), &tool) {
+                        Ok(run) => {
+                            holds_tabs(&name, &run.columns, outside_band, high);
+                            cut += 1;
+                        }
+                        Err((why, _)) => {
+                            assert!(why.contains("from the loop start"), "{name}: {why}")
+                        }
+                    }
+                }
+                assert!(cut >= 3, "{part}, {shape}: tabs on {cut} corners");
+            }
+        }
+    }
+}
+/// Run to its end, judged move by move, whatever its levels.
+fn whole(name: &str, op: Value, tool: &ToolAssembly) -> Run {
+    let run = run(op, tool)
+        .unwrap_or_else(|(why, moves)| panic!("{name}: refused after {}: {why}", moves.len()));
+    assert!(run.report["reach_proof"].is_string(), "{name}");
+    run
 }
 
 #[test]
@@ -742,22 +921,85 @@ fn a_slot_deeper_than_the_flutes_is_cut_in_passes() {
     }
 }
 
+/// Where a slot's orbits stand along x, pass by pass (at 18, 10 and `FLOOR`).
+fn orbits(moves: &[Motion]) -> [Vec<f64>; 3] {
+    [18., 10., FLOOR].map(|z| {
+        let mut at: Vec<f64> = moves
+            .iter()
+            .filter(|m| m.kind == MoveKind::Cut)
+            .filter_map(|m| match m.curve {
+                // (The rounded returns turn about other places.)
+                Curve::Arc { center, .. } if center[2] == z && center[1] == 0. => Some(center[0]),
+                _ => None,
+            })
+            .collect();
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+        at
+    })
+}
+
 #[test]
 fn a_deep_slot_after_another_cut_keeps_its_orbits_from_pass_to_pass() {
     // A shallow pocket across the slot's middle: there the first pass finds
     // less to cut than the second, and an advance measured on it would leave
-    // cusps where the shank comes down in the next.
-    for (part, tool) in mills() {
+    // cusps where the shank comes down in the next. (So would one cut two
+    // passes deep, for the third.) So the pocket counts for nothing.
+    for ((part, tool), floor) in mills().into_iter().zip([21., 8.]) {
         let mut stock = Stock::new(spec()).unwrap();
         let first = with(
             pocket(&region(corners([-10., -15., 10., 15.]), &[])),
-            json!({"floor_z_mm": 21., "id": "across"}),
+            json!({"floor_z_mm": floor, "id": "across"}),
         );
         let first = run_on(&mut stock, first, &tool).unwrap_or_else(|(why, _)| panic!("{why}"));
         let second = follow(&mut stock, slot(straight()), &tool, first.columns)
             .unwrap_or_else(|(why, _)| panic!("{part}: {why}"));
-        assert_eq!(second.report.get("measured_steps"), None);
+        let [top, middle, floor] = orbits(&second.moves);
+        assert!(top.len() > 20, "{part}: {top:?}");
+        assert_eq!(top, middle, "{part}");
+        assert_eq!(top, floor, "{part}");
+        // No step is longer in the pocket than in the solid before it (the
+        // last ends with the slot).
+        let steps: Vec<f64> = top.windows(2).map(|w| w[1] - w[0]).collect();
+        for step in &steps[..steps.len() - 1] {
+            assert!((step - steps[0]).abs() < 1e-9, "{part}: {steps:?}");
+        }
+        assert!(second.report["max_bounded_engagement_deg"].as_f64().unwrap() <= 90.);
         second.columns.is(
+            part,
+            |p| p[1].abs() < 6. - 0.05 - NEAR && p[0].abs() < 25.,
+            |p| p[1].abs() > 6. + NEAR && p[0].abs() > 10. + NEAR,
+            1000,
+        );
+    }
+}
+
+#[test]
+fn a_deep_slot_across_a_deep_pocket_steps_as_far_in_every_pass() {
+    // Where the pocket is as deep as the slot nothing is left to cut but the
+    // slot's own trail: the advance there is measured, up to what covers the
+    // walls, and every pass has its orbits in the same places.
+    for (part, tool) in mills() {
+        let mut stock = Stock::new(spec()).unwrap();
+        let first = with(
+            pocket(&region(corners([-10., -15., 10., 15.]), &[])),
+            json!({"id": "across"}),
+        );
+        let first = run_on(&mut stock, first, &tool).unwrap_or_else(|(why, _)| panic!("{why}"));
+        let run = follow(&mut stock, slot(straight()), &tool, first.columns)
+            .unwrap_or_else(|(why, _)| panic!("{part}: {why}"));
+        let measured = run.report["measured_steps"].as_u64().unwrap();
+        assert!(measured >= 3 && measured.is_multiple_of(3), "{part}: {measured}");
+        assert!(run.report["max_bounded_engagement_deg"].as_f64().unwrap() <= 90.);
+        let stations = orbits(&run.moves);
+        assert!(stations[0].len() > 20, "{part}: {:?}", stations[0]);
+        assert_eq!(stations[0], stations[1], "{part}");
+        assert_eq!(stations[0], stations[2], "{part}");
+        let steps: Vec<f64> = stations[0].windows(2).map(|w| w[1] - w[0]).collect();
+        let widest = steps.iter().copied().fold(0., f64::max);
+        // In the pocket at least half as far again as in the solid before it.
+        assert!(widest > 1.5 * steps[0], "{part}: {steps:?}");
+        run.columns.is(
             part,
             |p| p[1].abs() < 6. - 0.05 - NEAR && p[0].abs() < 25.,
             |p| p[1].abs() > 6. + NEAR && p[0].abs() > 10. + NEAR,
@@ -865,6 +1107,220 @@ fn facing_and_tracing_deeper_than_the_flutes_go_in_levels() {
             |p| p[0].abs() < 15. && p[1].abs() < R - NEAR,
             |p| outside(BLOCK, p) > NEAR,
             800,
+        );
+    }
+}
+
+/// The cutting ends that are not flat, and how high over the tip each has its
+/// full width.
+fn rounded() -> [(&'static str, CutterShape, f64); 3] {
+    [
+        ("ball", CutterShape::Ball, R),
+        ("bull", CutterShape::Bull { corner_radius_mm: 1. }, 1.),
+        (
+            "chamfer",
+            CutterShape::Chamfer {
+                included_angle_rad: FRAC_PI_2,
+                tip_diameter_mm: 2.,
+            },
+            3.,
+        ),
+    ]
+}
+/// A line, a line into an arc, a closed ring: how far a point is from each.
+type Path = (&'static str, Value, fn([f64; 2]) -> f64);
+fn paths() -> [Path; 3] {
+    fn to_line(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+        let v = [b[0] - a[0], b[1] - a[1]];
+        let t = ((p[0] - a[0]) * v[0] + (p[1] - a[1]) * v[1]) / (v[0] * v[0] + v[1] * v[1]);
+        let t = t.clamp(0., 1.);
+        (p[0] - a[0] - t * v[0]).hypot(p[1] - a[1] - t * v[1])
+    }
+    [
+        (
+            "groove",
+            json!({"start_mm": [-25., -3.], "segments": [{"kind": "line", "end_mm": [20., 9.]}]}),
+            |p| to_line([-25., -3.], [20., 9.], p),
+        ),
+        (
+            "hook",
+            json!({"start_mm": [-25., -10.], "segments": [
+                {"kind": "line", "end_mm": [5., -10.]},
+                {"kind": "arc", "center_mm": [5., 0.], "sweep_rad": FRAC_PI_2},
+            ]}),
+            |p| {
+                let turn = if p[0] >= 5. && p[1] <= 0. {
+                    ((p[0] - 5.).hypot(p[1]) - 10.).abs()
+                } else {
+                    (p[0] - 15.).hypot(p[1])
+                };
+                turn.min(to_line([-25., -10.], [5., -10.], p))
+            },
+        ),
+        (
+            "ring",
+            json!({"start_mm": [-20., -10.], "segments": [
+                {"kind": "line", "end_mm": [20., -10.]}, {"kind": "line", "end_mm": [20., 10.]},
+                {"kind": "line", "end_mm": [-20., 10.]}, {"kind": "line", "end_mm": [-20., -10.]},
+            ]}),
+            |p| outside([-20., -10., 20., 10.], p).abs(),
+        ),
+    ]
+}
+fn trace(path: &Value, step: f64) -> Value {
+    with(
+        common("trace"),
+        json!({
+            "paths": [path], "top_z_mm": TOP, "depth_z_mm": FLOOR, "stepdown_mm": step,
+            "plunge_mm_min": 200.,
+        }),
+    )
+}
+
+#[test]
+fn a_rounded_cutter_traces_deeper_than_its_flutes() {
+    let ramp = json!({"entry": {"kind": "ramp", "angle_rad": 5f64.to_radians()}});
+    for (end, shape, full) in rounded() {
+        for (part, tool) in ended(shape.clone()) {
+            for (path, segments, off) in &paths() {
+                // Levels that leave the corner under the end of the flutes, the
+                // deepest just so.
+                for step in [6., FLUTES - full] {
+                    let mut ways = vec![("plunged", json!({}))];
+                    if *path == "ring" {
+                        ways.push(("ramped", ramp.clone()));
+                    }
+                    for (way, changes) in ways {
+                        let name = format!("{end}, {path}, levels of {step}, {way}, {part}");
+                        let run = whole(&name, with(trace(segments, step), changes), &tool);
+                        if way == "ramped" {
+                            comes_down_on_the_slope(&name, &run.moves);
+                        }
+                        // The cutter's own section along the path, and no more.
+                        let mut seen = 0;
+                        for (i, &h) in run.columns.heights.iter().enumerate() {
+                            let p = run.columns.point(i);
+                            let d = off(p);
+                            if d > R + NEAR {
+                                assert_eq!(h, TOP, "{name}: cut into at {p:?}");
+                                continue;
+                            }
+                            let least = FLOOR + end_height(&shape, d.min(R));
+                            assert!(h >= least - 1e-6, "{name}: {h} at {p:?}, not {least}");
+                            // (Between two poses the end is a little higher.)
+                            let most = d.hypot(0.13) + 0.002;
+                            if most < R {
+                                seen += 1;
+                                let most = FLOOR + end_height(&shape, most);
+                                assert!(h <= most + 1e-6, "{name}: {h} at {p:?}, not {most}");
+                            }
+                        }
+                        assert!(seen > 1000, "{name}: {seen}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rounded_cutter_whose_corner_stands_beside_the_shank_is_refused() {
+    for (end, shape, full) in rounded() {
+        for (part, tool) in ended(shape) {
+            for step in [FLUTES - full + 0.1, FLUTES] {
+                let name = format!("{end}, levels of {step}, {part}");
+                let (_, groove, _) = &paths()[0];
+                let (why, moves) = run(trace(groove, step), &tool).err().unwrap_or_else(|| panic!("{name}"));
+                let r = ReachRefusal::parse(&why).unwrap_or_else(|| panic!("{name}: {why}"));
+                assert_ne!(r.limit, ReachLimit::Holder, "{why}");
+                // It says how deep a level may be, and the first one was cut.
+                let deepest = format!("no deeper than {} mm", FLUTES - full);
+                assert!(why.contains(&deepest), "{name}: {why}");
+                assert!(moves.iter().any(|m| m.kind == MoveKind::Cut), "{name}");
+            }
+        }
+        // A shank wider than the cutter, and a holder over the stock's top.
+        let mut wide = mill(FLUTES, None, 34.);
+        wide.cutter.shank_diameter_mm = 10.;
+        for (limit, mut tool) in [
+            (ReachLimit::Shank, wide),
+            (ReachLimit::Holder, mill(FLUTES, None, 14.)),
+        ] {
+            tool.cutter.shape = rounded().into_iter().find(|r| r.0 == end).unwrap().1;
+            let (_, ring, _) = &paths()[2];
+            let (why, _) = run(trace(ring, 6.), &tool).err().unwrap_or_else(|| panic!("{end}, {limit:?}"));
+            assert_eq!(ReachRefusal::parse(&why).unwrap().limit, limit, "{end}: {why}");
+        }
+    }
+}
+
+#[test]
+fn a_deep_flat_comes_down_on_the_arcs_long_flutes_take() {
+    // The pocket roughed out, half a millimetre left on its walls and 0.3 on
+    // its floor; the floor's passes keep 1.2 off the walls.
+    let quad = |[x0, y0, x1, y1]: Box2, z: f64| {
+        [
+            [[x0, y0, z], [x1, y0, z], [x1, y1, z]],
+            [[x0, y0, z], [x1, y1, z], [x0, y1, z]],
+        ]
+    };
+    let [x0, y0, x1, y1] = BLOCK;
+    let triangles: Vec<_> = [
+        ([LOW[0], LOW[1], HIGH[0], y0], TOP),
+        ([LOW[0], y1, HIGH[0], HIGH[1]], TOP),
+        ([LOW[0], y0, x0, y1], TOP),
+        ([x1, y0, HIGH[0], y1], TOP),
+        (BLOCK, FLOOR),
+    ]
+    .into_iter()
+    .flat_map(|(area, z)| quad(area, z))
+    .collect();
+    let floor = json!({
+        "kind": "flat", "id": "deep", "tool": "d8", "floor_z_mm": 0., "stepover_mm": 2.7,
+        "surface": {"version": 1, "units": "mm", "triangles": triangles, "surface_error_mm": 0.,
+            "source": null},
+        "radial_stock_to_leave_mm": 1.2, "clearance_z_mm": 36., "feed_mm_min": 800.,
+        "plunge_mm_min": 200., "tolerance_mm": 1e-5, "spindle_rpm": 3000., "work_offset": 1,
+        "tool_number": 1, "length_register": 1, "coolant": "flood",
+        "entry": {"kind": "ramp", "angle_rad": 3f64.to_radians(), "min_length_mm": 5.},
+    });
+    for (part, tool) in mills() {
+        let mut stock = Stock::new(spec()).unwrap();
+        let rough = with(
+            pocket(&region(corners([x0 + 0.5, y0 + 0.5, x1 - 0.5, y1 - 0.5]), &[])),
+            json!({"id": "rough", "floor_z_mm": 2.3}),
+        );
+        let rough = run_on(&mut stock, rough, &tool).unwrap_or_else(|(why, _)| panic!("{why}"));
+        // The same passes with flutes that reach, on the same stock.
+        let slimmer = tool.cutter.neck.as_ref().map(|_| 0.25);
+        let long = follow(
+            &mut stock.clone(),
+            floor.clone(),
+            &mill(30., slimmer, 60.),
+            Columns {
+                parts: vec![],
+                shape: CutterShape::Flat,
+                n: rough.columns.n,
+                heights: rough.columns.heights.clone(),
+            },
+        )
+        .unwrap_or_else(|(why, _)| panic!("{why}"));
+        let deep = follow(&mut stock, floor.clone(), &tool, rough.columns)
+            .unwrap_or_else(|(why, _)| panic!("{part}: {why}"));
+        assert!(deep.report["reach_proof"].is_string(), "{part}");
+        assert_eq!(long.report.get("reach_proof"), None);
+        assert!(deep.report["arc_ramps"].as_u64().unwrap() > 0, "{part}: {}", deep.report);
+        assert_eq!(deep.report["arc_ramps"], long.report["arc_ramps"], "{part}");
+        assert_eq!(
+            serde_json::to_value(&deep.moves).unwrap(),
+            serde_json::to_value(&long.moves).unwrap(),
+            "{part}"
+        );
+        deep.columns.is(
+            part,
+            |p| opened([x0 + 1.2, y0 + 1.2, x1 - 1.2, y1 - 1.2], p),
+            |p| outside(BLOCK, p) > NEAR,
+            5000,
         );
     }
 }

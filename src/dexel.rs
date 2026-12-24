@@ -427,7 +427,7 @@ impl DexelStock {
         }
         let rays =
             std::array::from_fn(|a| vec![Ray::full(spec.min_mm[a], spec.max_mm[a]); grid.rays(a)]);
-        let view = Stock::new(spec.view_spec()?)?;
+        let view = Stock::new(spec.view_spec()?)?.into_view();
         Ok(Self {
             intervals: 2 * grid.total_rays(),
             spec,
@@ -635,7 +635,7 @@ impl DexelStock {
         }
         let view_spec = spec.view_spec()?;
         let bottom = spec.min_mm[2];
-        let view = Stock::from_snapshot(StockSnapshot {
+        let view = Stock::holding(StockSnapshot {
             spec: view_spec,
             generation,
             cells: rays[2].iter().map(|r| r.height(bottom)).collect(),

@@ -595,10 +595,40 @@ impl IndexedSetup {
         cancel: &impl CancelSignal,
     ) -> Result<Stock, String> {
         let seen = stock.setup_view(&self.view, &self.frame, cancel)?;
-        self.view_from(seen.cells().to_vec(), generation, contact, cancel)
+        // The view claims no history: material may hang over an empty place
+        // that an earlier setup cut from another side. Its cells hold that
+        // material too, so what the setup's own passes empty is known, unless
+        // the setup's box leaves some of the stock out of sight.
+        let snapshot = StockSnapshot {
+            spec: self.view.clone(),
+            generation,
+            cells: seen.cells().to_vec(),
+        };
+        let mut view = if self.sees_all(stock) {
+            Stock::holding(snapshot)?
+        } else {
+            Stock::from_snapshot(snapshot)?
+        };
+        if contact {
+            view.enable_contact_queries(cancel)?;
+        }
+        Ok(view)
+    }
+    /// Whether the setup's box holds the whole stock's in plan (what stands
+    /// over its top is refused when the view is made).
+    fn sees_all(&self, stock: &DexelStock) -> bool {
+        const SLACK_MM: f64 = 1e-9;
+        let spec = stock.spec();
+        corners(spec.min_mm, spec.max_mm).into_iter().all(|c| {
+            let p = into_setup(&self.frame, c);
+            (0..2).all(|k| {
+                p[k] >= self.view.min_mm[k] - SLACK_MM && p[k] <= self.view.max_mm[k] + SLACK_MM
+            })
+        })
     }
     /// A second view of the same material beside the one the run holds: each
-    /// is an upper bound, so the lower of the two is.
+    /// is an upper bound, so the lower of the two is. What the setup's own
+    /// passes emptied stays known.
     pub(crate) fn view_refreshed(
         &self,
         held: &Stock,
@@ -621,28 +651,8 @@ impl IndexedSetup {
                 }
             })
             .collect();
-        self.view_from(
-            cells,
-            held.generation(),
-            held.contact_index().is_some(),
-            cancel,
-        )
-    }
-    fn view_from(
-        &self,
-        cells: Vec<crate::stock::HeightBounds>,
-        generation: u64,
-        contact: bool,
-        cancel: &impl CancelSignal,
-    ) -> Result<Stock, String> {
-        // A snapshot claims no history: material may hang over an empty
-        // place that an earlier setup cut from another side.
-        let mut view = Stock::from_snapshot(StockSnapshot {
-            spec: self.view.clone(),
-            generation,
-            cells,
-        })?;
-        if contact {
+        let mut view = held.known_better(cells)?;
+        if held.contact_index().is_some() {
             view.enable_contact_queries(cancel)?;
         }
         Ok(view)

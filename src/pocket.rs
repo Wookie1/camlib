@@ -693,13 +693,114 @@ pub struct StockTopReport {
     pub reachable_upper_z_mm: Option<f64>,
 }
 
+/// What an operation cuts, in plan.
+pub(crate) enum ReachArea<'a> {
+    /// The authored region.
+    Region(&'a PlanarRegion),
+    /// Everything within `half_width` of a path (a slot).
+    Path {
+        strokes: Vec<Stroke>,
+        half_width: f64,
+    },
+}
+
+/// A `ReachArea` that answers how far inside it a point is.
+enum Footprint {
+    Region(Box<PreparedRegion>),
+    Path {
+        strokes: Vec<Stroke>,
+        half_width: f64,
+    },
+}
+impl Footprint {
+    fn of(area: &ReachArea, tolerance: f64) -> Result<Self, String> {
+        Ok(match area {
+            ReachArea::Region(region) => {
+                Self::Region(Box::new(region.prepare(ConstructionOptions {
+                    tolerance_mm: tolerance,
+                })?))
+            }
+            ReachArea::Path {
+                strokes,
+                half_width,
+            } => Self::Path {
+                strokes: strokes.clone(),
+                half_width: *half_width,
+            },
+        })
+    }
+    fn bounds(&self) -> Option<[f64; 4]> {
+        match self {
+            Self::Region(region) => region.bounds(),
+            Self::Path {
+                strokes,
+                half_width,
+            } => strokes
+                .iter()
+                .map(|s| {
+                    // (An arc's whole circle: a box to leave cells out by.)
+                    let (lo, hi) = match s.arc {
+                        None => (
+                            [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
+                            [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
+                        ),
+                        Some((c, _)) => {
+                            let r = (s.a[0] - c[0]).hypot(s.a[1] - c[1]);
+                            ([c[0] - r, c[1] - r], [c[0] + r, c[1] + r])
+                        }
+                    };
+                    [
+                        lo[0] - half_width,
+                        lo[1] - half_width,
+                        hi[0] + half_width,
+                        hi[1] + half_width,
+                    ]
+                })
+                .reduce(|a, b| {
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                }),
+        }
+    }
+    /// The signed distance of `p` from the edge, positive inside, and how far
+    /// off it may be. (Inside a path's width it is the least the distance can
+    /// be, outside it is exact; like the distance itself it changes no faster
+    /// than `p` moves, which is all its readers take from it.)
+    fn clearance(&self, p: Point) -> Result<[f64; 2], String> {
+        match self {
+            Self::Region(region) => {
+                let q = region.query(p)?;
+                Ok([
+                    q.signed_clearance_mm.unwrap_or(f64::NEG_INFINITY),
+                    q.uncertainty_mm,
+                ])
+            }
+            Self::Path {
+                strokes,
+                half_width,
+            } => {
+                let away = strokes
+                    .iter()
+                    .map(|s| crate::deburr::stroke_distance(p, s))
+                    .fold(f64::INFINITY, f64::min);
+                let scale = p[0].abs().max(p[1].abs()).max(away.min(1e6)).max(1.);
+                Ok([half_width - away, 64. * f64::EPSILON * scale])
+            }
+        }
+    }
+}
+
 /// What a lower top needs to know about the operation, to judge stock left
 /// above the top outside the region by the tool assembly (issue #129).
 pub(crate) struct ReachScope<'a> {
     pub(crate) operation: &'a str,
     pub(crate) tool: &'a ToolAssembly,
-    /// The authored region (before limits, which only restrict it).
-    pub(crate) region: &'a PlanarRegion,
+    /// What the operation cuts (before limits, which only restrict it).
+    pub(crate) area: ReachArea<'a>,
     /// The lowest tip Z of the operation (floor plus bottom allowance).
     pub(crate) lowest_tip_z: f64,
     pub(crate) clearance_z: f64,
@@ -737,7 +838,7 @@ impl Section {
 struct Outside {
     operation: String,
     tool: String,
-    region: PreparedRegion,
+    region: Footprint,
     region_bounds: [f64; 4],
     cutter_radius: f64,
     slack: f64,
@@ -771,9 +872,7 @@ impl Outside {
                 })
             })
             .collect();
-        let region = scope.region.prepare(ConstructionOptions {
-            tolerance_mm: tolerance,
-        })?;
+        let region = Footprint::of(&scope.area, tolerance)?;
         // Empty regions have no tool centres: any box prunes nothing wrongly
         // (the query then reports every point outside).
         let bounds = region.bounds().unwrap_or([0.; 4]);
@@ -796,12 +895,12 @@ impl Outside {
     /// Signed clearance of `p` from the region boundary (positive inside),
     /// lowered by its uncertainty.
     fn clearance_at(&self, p: Point) -> Result<f64, String> {
-        let q = self.region.query(p)?;
-        Ok(q.signed_clearance_mm.unwrap_or(f64::NEG_INFINITY) - q.uncertainty_mm)
+        let [clearance, uncertainty] = self.region.clearance(p)?;
+        Ok(clearance - uncertainty)
     }
     fn upper_clearance_at(&self, p: Point) -> Result<f64, String> {
-        let q = self.region.query(p)?;
-        Ok(q.signed_clearance_mm.unwrap_or(f64::NEG_INFINITY) + q.uncertainty_mm)
+        let [clearance, uncertainty] = self.region.clearance(p)?;
+        Ok(clearance + uncertainty)
     }
 }
 
@@ -841,7 +940,7 @@ impl StockTop {
             return Ok((spec, None));
         }
         if !tolerance.is_finite() || !(1e-7..=0.01).contains(&tolerance) {
-            return Err("pocket tolerance_mm must be finite in [1e-7, 0.01]".into());
+            return Err("tolerance_mm must be finite in [1e-7, 0.01]".into());
         }
         // Checked here, against the authored top, because the depths may be
         // planned from a higher one (below) that would hide it (#344).
@@ -926,7 +1025,7 @@ impl StockTop {
         let mut reachable = None;
         for (i, cell) in stock.cells().iter().enumerate() {
             if i.is_multiple_of(1024) && cancel.is_cancelled() {
-                return Err("pocket stock-top inspection cancelled".into());
+                return Err("stock-top inspection cancelled".into());
             }
             maximum = maximum.max(cell.upper_mm);
             if cell.upper_mm <= top {
@@ -953,8 +1052,8 @@ impl StockTop {
             }
             let refuse = || {
                 format!(
-                    "pocket top_z_mm {top} is below remaining stock at cell {i} (upper {} mm) where the cutter can reach it; face or clear that stock first, or raise the operation top",
-                    cell.upper_mm
+                    "operation {}: top_z_mm {top} is below remaining stock at cell {i} (upper {} mm) where the cutter can reach it; face or clear that stock first, or raise the operation top",
+                    o.operation, cell.upper_mm
                 )
             };
             examined += 1;
@@ -982,7 +1081,7 @@ impl StockTop {
             }
         }
         if cancel.is_cancelled() {
-            return Err("pocket stock-top inspection cancelled".into());
+            return Err("stock-top inspection cancelled".into());
         }
         if let Some((k, height)) = blocked
             .iter()
@@ -1686,7 +1785,7 @@ impl PocketPlan {
         let scope = ReachScope {
             operation: &op.id,
             tool: assembly,
-            region: &op.region,
+            area: ReachArea::Region(&op.region),
             lowest_tip_z: op.floor_z_mm + op.bottom_allowance_mm,
             clearance_z: op.clearance_z_mm,
             boundary_slack_mm: 0.,
@@ -4065,7 +4164,7 @@ mod stock_top_tests {
         let scope = ReachScope {
             operation: "low",
             tool: &t,
-            region: &region,
+            area: ReachArea::Region(&region),
             lowest_tip_z: 4.,
             clearance_z: 65.,
             boundary_slack_mm: 0.,

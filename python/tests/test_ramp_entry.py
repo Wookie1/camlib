@@ -410,6 +410,33 @@ class RampEntryTest(unittest.TestCase):
         plain = wear_job(floor_z_mm=4)
         self.assertEqual(sum(line == 'G41 D7' for line in posted_text(plain, machine(plain))), 3)
 
+    def test_a_contour_ramp_deeper_than_the_flutes_posts_wear_compensation_level_by_level(self):
+        # 6 mm deep under flutes of 3 (#732): G41 goes on at the stock top and
+        # G40 comes after the lap at the level, for each of the three; down
+        # to the level before the tool runs one lap through what was cut.
+        from test_cutter_compensation import job as wear_job, machine
+        from test_tapping import posted_text
+
+        j = wear_job(entry=RampEntry(3), floor_z_mm=4, flute_length=3)
+        nc = posted_text(j, machine(j))
+        marks = [i for i, line in enumerate(nc) if line.split(' ')[0] in ('G41', 'G42', 'G40')][1:]
+        self.assertEqual([nc[i] for i in marks], ['G41 D7', 'G40'] * 3)
+        for on, off, level in zip(marks[::2], marks[1::2], (8, 6, 4)):
+            heights = []
+            for line in nc[on + 1 : off]:
+                words = line.split()
+                z = [float(w[1:]) for w in words if w.startswith('Z')]
+                if z:
+                    self.assertTrue(any(w[0] in 'XY' for w in words), line)
+                    heights.append(z[0])
+            self.assertEqual(heights, sorted(heights, reverse=True))
+            # The lead-in runs level at the stock's top.
+            self.assertEqual(heights[0], 10)
+            self.assertLess(heights[1], 10)
+            self.assertEqual(heights[-1], level)
+            if level < 8:
+                self.assertIn(level + 2, heights)
+
     def test_contour_ramps_around_each_loop_then_cuts_it_flat(self):
         job = contour_job(RampEntry(3))
         events, motions, report, volume = run(job)

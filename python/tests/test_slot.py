@@ -1,3 +1,4 @@
+from dataclasses import replace
 import importlib.util
 import math
 from pathlib import Path
@@ -150,6 +151,63 @@ class TrochoidalSlotTest(unittest.TestCase):
                 list(sim.run_operations())
             self.assertFalse(sim.state.finished)
             self.assertEqual(sim.state.completed, 0)
+
+
+class SlotBelowTheStockTopTest(unittest.TestCase):
+    """``top_z_mm`` under the stock's top (#735): what stood over the slot is gone, proven before any motion."""
+
+    def run_job(self, *operations, clearance=14):
+        reports = []
+        with Simulation(
+            stock=StockSpec((0, 0, 0), (24, 24, 12), 0.25),
+            tools=(tool(),),
+            operations=operations,
+            revision="1",
+            initial_position_mm=(0, 0, clearance),
+        ) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, OperationUpdate) and update.stage == "end":
+                    reports.append(update.report)
+            return reports, sim.state.volume()
+
+    def pocket(self, box):
+        x0, y0, x1, y1 = box
+        area = PlanarRegion("r", (Component(Boundary.polygon(((x0, y0), (x1, y0), (x1, y1), (x0, y1)))),))
+        return Pocket(
+            "open",
+            tool(),
+            area,
+            12,
+            10,
+            2,
+            1.5,
+            14,
+            feed_mm_min=600,
+            plunge_mm_min=150,
+            spindle_rpm=12000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+        )
+
+    def test_a_slot_starts_on_the_floor_an_earlier_cut_left(self):
+        low = replace(slot(), clearance_z_mm=14)
+        curved = replace(low, start_mm=None, end_mm=None, path_mm=((8, 12, 0.3), (14, 12, 0)))
+        for op in (low, curved):
+            # The walls beside the opened floor stand 2 mm over the slot's top.
+            (_, report), volume = self.run_job(self.pocket((4, 7, 18, 17)), op)
+            self.assertEqual(report["depth_passes"], 2)
+            self.assertEqual(report["stock_top"]["outside_upper_z_mm"], 12)
+            self.assertLess(report["stock_top"]["authored_top_z_mm"], 10.001)
+        self.assertGreater(volume["removed_lower_mm3"], 14 * 10 * 2 * 0.8)
+
+    def test_stock_left_over_the_slot_is_refused_before_any_motion(self):
+        low = replace(slot(), clearance_z_mm=14)
+        with self.assertRaisesRegex(SimulationError, "slot: top_z_mm 10 is below remaining stock"):
+            self.run_job(low)
+        # Opened over half its length only.
+        with self.assertRaisesRegex(SimulationError, "slot: top_z_mm 10 is below remaining stock"):
+            self.run_job(self.pocket((4, 7, 12, 17)), low)
 
 
 class SlotHelixEntryTest(unittest.TestCase):

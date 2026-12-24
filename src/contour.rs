@@ -612,12 +612,6 @@ impl ContourPlan {
                         op.id
                     ));
                 }
-                if move_depth.is_some() && op.compensation == Compensation::Wear {
-                    return Err(format!(
-                        "contour {}: a ramp entry deeper than the cutting length {} cannot be combined with wear compensation: at each level the tool goes out over the lead-out and comes back the same way, and a control does not turn back on a compensated path. Remove the entry (each level is then entered by its own plunge and lead-in), or use a tool with longer flutes",
-                        op.id, cutter.cutting_length_mm
-                    ));
-                }
                 Some(ramp.clone())
             }
             Some(_) => {
@@ -749,8 +743,11 @@ impl ContourPlan {
                 }
             }
         }
-        // A ramp is one continuous descent per loop, not a pass per level.
-        let passes = if ramp.is_some() {
+        // A ramp is one continuous descent per loop, not a pass per level;
+        // but one, where a control offsets the path, that is entered and left
+        // at every level (#732, `ProfileMotion::ramp_by_level`).
+        let ramp_by_level = !ramp_levels.is_empty() && op.compensation == Compensation::Wear;
+        let passes = if ramp.is_some() && !ramp_by_level {
             passes.min(1)
         } else {
             passes
@@ -1199,7 +1196,12 @@ impl ContourPlan {
             wall_passes: op.wall_passes.map(|w| w.count).filter(|c| *c > 1),
             reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
         };
-        if !ramp_levels.is_empty() {
+        if ramp_by_level {
+            report.diagnostics.push(format!(
+                "ramp entry deeper than the flutes, with wear compensation: each of the {} levels is entered and left on its own, coming down round the loop through what the levels above cut",
+                ramp_levels.len()
+            ));
+        } else if !ramp_levels.is_empty() {
             report.diagnostics.push(format!(
                 "ramp entry deeper than the flutes: the descent is cut flat round each loop at {} levels, and the way of the lead-out with it",
                 ramp_levels.len()
@@ -1360,6 +1362,7 @@ impl ContourPlan {
             motion.ramp_feed = ramp.feed_mm_min.unwrap_or(op.plunge_mm_min);
             motion.entry_ramp = Some(ramp);
             motion.ramp_levels = ramp_levels;
+            motion.ramp_by_level = ramp_by_level;
         }
         if let Some(limits) = limits {
             motion.limits = Some(crate::limits::PreparedLimits::new(

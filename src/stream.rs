@@ -3,7 +3,10 @@
 //! Disk retention, playback clock and Python/viewer adapters build on this layer.
 use crate::{
     dexel::{DexelDelta, DexelStock, DexelStockSpec, Ray, RayChange, Spans},
-    engagement::ClearedSweep,
+    engagement::{
+        ClearedSweep,
+        cover::{ClearedPass, PASS_WORDS},
+    },
     indexed::{Bored, IndexStep, IndexedSetup},
     motion::{AxisLaw, Curve, Event, Motion, MoveKind, Plane, Vec3},
     operation::OperationReport,
@@ -3659,6 +3662,7 @@ fn decode_chunk_prepared(
         native_identity: None,
         invalidates_heightfield: false,
         cleared_column: None,
+        cleared_pass: None,
         axial_column: None,
         departure: None,
         shift: false,
@@ -4103,7 +4107,15 @@ type KeptColumns = ([u8; 32], crate::stock::ClearanceState);
 /// cursor and checksum cover it, as they cover the cells.
 const COLUMN_SECTION: &[u8; 8] = b"CAMCOL01";
 const COLUMN_BYTES: usize = 8 + 1 + 8 * crate::engagement::SWEEP_WORDS;
-const MAX_COLUMN_SECTION: usize = COLUMN_SECTION.len()
+/// Follows the columns where the run also has passes that are none
+/// (`stock::passes`): their count, then each one's tag and words. The digest
+/// before the columns binds both to their cells.
+const PASS_SECTION: &[u8; 8] = b"CAMPAS01";
+const PASS_BYTES: usize = 1 + 8 * PASS_WORDS;
+const MAX_COLUMN_SECTION: usize = PASS_SECTION.len()
+    + 4
+    + crate::stock::MAX_COMMITTED_COLUMNS * PASS_BYTES
+    + COLUMN_SECTION.len()
     + 32
     + 1
     + 2
@@ -4128,7 +4140,45 @@ fn column_section(stock: &Stock, cells: &[u8; 32]) -> Vec<u8> {
             put_f64(&mut out, w);
         }
     }
+    if !state.passes.is_empty() {
+        out.extend_from_slice(PASS_SECTION);
+        put_u32(&mut out, state.passes.len() as u32);
+        for pass in &state.passes {
+            let (tag, words) = pass.encode();
+            put_u8(&mut out, tag);
+            for w in words {
+                put_f64(&mut out, w);
+            }
+        }
+    }
     out
+}
+/// The passes after a checkpoint's columns (none: a run that had none, or a
+/// checkpoint written before they were kept).
+fn read_passes(body: &mut Decoder<'_>) -> Result<Vec<ClearedPass>, String> {
+    if body.left() == 0 {
+        return Ok(vec![]);
+    }
+    if body.take(PASS_SECTION.len())? != PASS_SECTION {
+        return Err("not a section of passes".into());
+    }
+    let count = body.u32()? as usize;
+    if count == 0
+        || count > crate::stock::MAX_COMMITTED_COLUMNS
+        || body.left() != count * PASS_BYTES
+    {
+        return Err("not that many passes".into());
+    }
+    (0..count)
+        .map(|_| {
+            let tag = body.u8()?;
+            let mut words = [0.; PASS_WORDS];
+            for w in &mut words {
+                *w = body.f64()?;
+            }
+            ClearedPass::decode(tag, words)
+        })
+        .collect()
 }
 /// What a checkpoint kept beside its cells, if it was kept for exactly these
 /// cells (by their digest): anything kept for other cells is dropped.
@@ -4137,7 +4187,8 @@ fn kept_for<T>(kept: Option<([u8; 32], T)>, cells: &[HeightBounds]) -> Option<T>
         .map(|(_, value)| value)
 }
 /// A checkpoint's trailing sections, each optional, in order: proof states
-/// (`CAMPRF01`), then cleared columns (`CAMCOL01`).
+/// (`CAMPRF01`), then cleared columns (`CAMCOL01`) and with them the other
+/// passes (`CAMPAS01`).
 fn read_trailing_sections(
     bytes: &[u8],
     manifest: &StreamManifest,
@@ -4166,7 +4217,7 @@ fn read_trailing_sections(
     let operation = body.string(256).map_err(|_| bad())?;
     let union_from = body.u32().map_err(|_| bad())? as usize;
     let count = body.u32().map_err(|_| bad())? as usize;
-    if count > crate::stock::MAX_COMMITTED_COLUMNS || body.left() != count * COLUMN_BYTES {
+    if count > crate::stock::MAX_COMMITTED_COLUMNS || body.left() < count * COLUMN_BYTES {
         return Err(bad());
     }
     let mut columns = Vec::with_capacity(count);
@@ -4179,7 +4230,9 @@ fn read_trailing_sections(
         }
         columns.push((tolerance, ClearedSweep::decode(tag, words, tolerance)?));
     }
+    let passes = read_passes(&mut body).map_err(|_| bad())?;
     let state = crate::stock::ClearanceState {
+        passes,
         unproven,
         operation: (!operation.is_empty()).then_some(operation),
         union_from,
@@ -4600,6 +4653,85 @@ mod tests {
         let last = bad.len() - 8 * crate::engagement::SWEEP_WORDS + 8 * 13;
         bad[last..last + 8].copy_from_slice(&1e6f64.to_le_bytes());
         assert!(read_trailing_sections(&bad, &manifest, cells).is_err());
+    }
+
+    /// Passes that are no columns are kept after them (#732); a run without
+    /// any writes what it always wrote, and what was written before loads.
+    #[test]
+    fn a_checkpoints_other_passes_round_trip_and_a_damaged_section_is_refused() {
+        let manifest: StreamManifest =
+            serde_json::from_str(include_str!("../fixtures/operations/adaptive-pocket.json"))
+                .unwrap();
+        let (stock, _) =
+            crate::stock::front_coverage_tests::passes(&[(4., 22., 13., 5.), (4., 22., 16.8, 5.)]);
+        let cells = stock.cells().len();
+        let digest = [7u8; 32];
+        let before = column_section(&stock, &digest);
+        assert!(!before.windows(8).any(|w| w == PASS_SECTION));
+        let motion = |curve: Curve| Motion {
+            id: 1,
+            operation: "op".into(),
+            tool: "t".into(),
+            kind: MoveKind::Cut,
+            curve,
+            feed_mm_min: Some(600.),
+            axis: Default::default(),
+        };
+        let sloped = ClearedPass::from_motion(
+            &motion(Curve::Line {
+                start: [4., 13., 5.],
+                end: [22., 13.5, 3.],
+            }),
+            2.,
+            0.,
+            1e-5,
+        )
+        .unwrap();
+        let helix = ClearedPass::from_motion(
+            &motion(Curve::Helix {
+                start: [14., 13., 5.],
+                end: [14., 13., 3.],
+                center: [12., 13., 5.],
+                plane: Plane::Xy,
+                sweep_rad: -std::f64::consts::TAU,
+            }),
+            2.,
+            1.,
+            1e-5,
+        )
+        .unwrap();
+        let mut state = stock.clearance_state();
+        state.passes = vec![sloped.clone(), helix.clone()];
+        let mut stock = stock;
+        stock.restore_clearance(state).unwrap();
+        let bytes = column_section(&stock, &digest);
+        assert_eq!(bytes[..before.len()], before[..]);
+        let read = |bytes: &[u8]| read_trailing_sections(bytes, &manifest, cells);
+        let (_, kept) = read(&bytes).unwrap();
+        let passes = kept.unwrap().1.passes;
+        assert_eq!(passes.len(), 2);
+        for (kept, was) in passes.iter().zip([&sloped, &helix]) {
+            assert_eq!(kept.encode(), was.encode());
+        }
+        // The old section alone has no passes; anything between is damage.
+        assert!(read(&before).unwrap().1.unwrap().1.passes.is_empty());
+        for n in before.len() + 1..bytes.len() {
+            assert!(read(&bytes[..n]).is_err(), "{n}");
+        }
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert!(read(&bad).is_err());
+        // Another magic, tag, count, and a radius no cutter has.
+        for (at, value) in [
+            (before.len() + 7, b'2'),
+            (before.len() + 12, 2),
+            (before.len() + 8, 3),
+            (before.len() + 13 + 9 * 8 + 7, 0xff),
+        ] {
+            let mut bad = bytes.clone();
+            bad[at] = value;
+            assert!(read(&bad).is_err(), "{at}");
+        }
     }
 
     #[test]

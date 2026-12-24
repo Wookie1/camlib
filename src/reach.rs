@@ -218,17 +218,26 @@ pub(crate) const REACH_PROOF: &str = "every feed move cuts within the flutes, wi
 /// asks it of the flutes too, before the move is handed out. Under a slimmer
 /// neck or shank the flutes could pass below standing material without
 /// anything over them touching it, and would leave it hanging there: such an
-/// operation is asked to cut it.
+/// operation is asked to cut it. Its moves are judged by all the passes
+/// emptied (`Stock::cut_clearance`, #732): it cuts one path level after level,
+/// over tabs, down ramps, with a rounded cutter. The other operations, some of
+/// which take one order or another by this answer, read the level passes of
+/// flat cutters alone, as they always have.
 #[derive(Clone)]
 pub(crate) struct MoveDepth {
     operation: String,
     tool: String,
     cutting_length: f64,
     cutter_radius: f64,
+    /// The height over the tip from which the cutter has its full radius: how
+    /// much stands beside a pass over its floor (`for_levels`; else 0).
+    end: f64,
     sections: Vec<Section>,
     tolerance: f64,
     /// Whether the operation cuts down in levels of its own (`for_levels`).
     levels: bool,
+    /// Whether sloped passes and those of rounded cutters count too.
+    every_pass: bool,
 }
 impl MoveDepth {
     /// The check of an operation that cuts down in levels: every part over
@@ -256,6 +265,8 @@ impl MoveDepth {
             });
         }
         depth.levels = true;
+        depth.every_pass = true;
+        depth.end = tool.cutter.prepare()?.full_radius_from().unwrap_or(0.);
         Ok(depth)
     }
     pub(crate) fn new(
@@ -291,6 +302,8 @@ impl MoveDepth {
             sections,
             tolerance,
             levels: false,
+            every_pass: false,
+            end: 0.,
         })
     }
     /// Refuse `motion` if a section above the flutes would meet the stock
@@ -413,13 +426,15 @@ impl MoveDepth {
         // check and the stock-contact verification use (#160, #200, #554;
         // `engagement::cover`). It is exact geometry with only the paths'
         // own errors, never a tolerance added to admit the move. Lines and
-        // XY arcs and helices only: their lowest tip is at an end, which
-        // the proof takes as the section's bottom.
+        // XY arcs and helices: their lowest tip is at an end, which the proof
+        // takes as the section's bottom. Of the others, arcs in a vertical
+        // plane, at their lowest tip (`cut_clearance`).
+        use crate::engagement::cover::Floor;
+        use crate::motion::{Curve, Plane};
         let provable = match motion.curve {
-            crate::motion::Curve::Line { .. } => true,
-            crate::motion::Curve::Arc { plane, .. } | crate::motion::Curve::Helix { plane, .. } => {
-                plane == crate::motion::Plane::Xy
-            }
+            Curve::Line { .. } => true,
+            Curve::Arc { plane, .. } => plane == Plane::Xy || self.every_pass,
+            Curve::Helix { plane, .. } => plane == Plane::Xy,
         };
         let mut work = u64::MAX;
         for (s, b) in self.sections.iter().zip(blocked.iter_mut()) {
@@ -427,10 +442,22 @@ impl MoveDepth {
                 continue;
             }
             let radius = s.radius.at(s.bottom).max(s.radius.at(s.top));
-            let clear = if s.bottom == self.cutting_length && radius <= self.cutter_radius {
-                stock.flutes_end_clearance(motion, radius, s.bottom, &mut work, cancel)?
-            } else {
-                stock.history_clearance(motion, radius, s.bottom, &mut work, cancel)?
+            let at_flutes_end = s.bottom == self.cutting_length && radius <= self.cutter_radius;
+            let clear = match (self.every_pass, at_flutes_end) {
+                (true, true) => {
+                    let on = Floor::FlutesEnd;
+                    stock.cut_clearance(motion, radius, s.bottom, on, &mut work, cancel)?
+                }
+                (true, false) => {
+                    let on = Floor::Clear;
+                    stock.cut_clearance(motion, radius, s.bottom, on, &mut work, cancel)?
+                }
+                (false, true) => {
+                    stock.flutes_end_clearance(motion, radius, s.bottom, &mut work, cancel)?
+                }
+                (false, false) => {
+                    stock.history_clearance(motion, radius, s.bottom, &mut work, cancel)?
+                }
             };
             if clear {
                 *b = None;
@@ -462,6 +489,24 @@ impl MoveDepth {
         } else {
             "would meet"
         };
+        // What stands beside a pass of a rounded or pointed cutter, over its
+        // floor, is stock the level below it finds beside the whole tool.
+        // (As a number to read: a cone's length is worked out from its angle.)
+        let shown = |v: f64| (v * 1e6).round() / 1e6;
+        let deepest = shown(self.cutting_length - self.end);
+        let within = if self.end == 0. {
+            "no deeper than the flutes".to_string()
+        } else if deepest > 0. {
+            format!(
+                "no deeper than {deepest} mm (the flutes less the {} mm over the tip where this cutter first has its full width: a pass leaves its corner standing that high beside the next)",
+                shown(self.end)
+            )
+        } else {
+            format!(
+                "within the flutes with a cutter that has its full width lower than {} mm over the tip (a pass leaves its corner standing that high beside the next)",
+                shown(self.end)
+            )
+        };
         let help = match (self.levels, s.limit) {
             (false, ReachLimit::CuttingLength) => {
                 "remove that stock first (roughing), or use a tool whose flutes reach deeper".into()
@@ -469,12 +514,14 @@ impl MoveDepth {
             (false, _) => format!(
                 "remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} stands higher or is slimmer"
             ),
-            (true, ReachLimit::CuttingLength) => "a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: cut it down in levels no deeper than the flutes (a smaller stepdown_mm), remove that stock first (roughing), or use a tool whose flutes reach deeper".into(),
+            (true, ReachLimit::CuttingLength) => format!(
+                "a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: cut it down in levels {within} (a smaller stepdown_mm), remove that stock first (roughing), or use a tool whose flutes reach deeper"
+            ),
             (true, ReachLimit::Holder) => format!(
                 "remove that stock first (roughing), or use an assembly whose {part} stands higher (a longer stickout) or is slimmer"
             ),
             (true, _) => format!(
-                "a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: cut it down in levels within the flutes (a smaller stepdown_mm), remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} is slimmer than the cutter"
+                "a pass cuts what stands beside the whole tool, also where it takes only the allowance other passes left: cut it down in levels {within} (a smaller stepdown_mm), remove that stock first (roughing), or use a tool whose flutes reach deeper or whose {part} is slimmer than the cutter"
             ),
         };
         Err(refusal.error(format_args!(
@@ -554,6 +601,34 @@ impl DepthGate {
             }
             None => Ok(None),
         }
+    }
+    /// Whether moves along `curves` would all be handed out against this
+    /// stock, one that only cutting could change since: for a plan with more
+    /// than one way to choose from. A cancelled check is an error, a refusal
+    /// is `false`.
+    pub(crate) fn clears(
+        &self,
+        curves: &[crate::motion::Curve],
+        stock: &crate::stock::Stock,
+        cancel: &impl crate::stock::CancelSignal,
+    ) -> Result<bool, String> {
+        for curve in curves {
+            let motion = crate::motion::Motion {
+                id: 1,
+                operation: self.depth.operation.clone(),
+                tool: self.depth.tool.clone(),
+                kind: crate::motion::MoveKind::Plunge,
+                curve: curve.clone(),
+                feed_mm_min: Some(1.),
+                axis: Default::default(),
+            };
+            match self.depth.check(&motion, stock, cancel) {
+                Ok(()) => {}
+                Err(why) if ReachRefusal::parse(&why).is_some() => return Ok(false),
+                Err(why) => return Err(why),
+            }
+        }
+        Ok(true)
     }
     /// Hands out `motion` if nothing over the flutes would meet the stock
     /// (without a gate: as it is).

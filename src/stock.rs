@@ -3,7 +3,10 @@
 //! Engineering bounds, not interval-certified collision verification.
 use crate::{
     Point,
-    engagement::{ClearedSweep, cover::Floor},
+    engagement::{
+        ClearedSweep,
+        cover::{ClearedPass, Floor},
+    },
     motion::{Curve, Motion, MoveKind, Plane, Vec3},
     tool::{CutterShape, PreparedAssembly, valid_id},
 };
@@ -14,6 +17,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 mod indexable;
+mod passes;
 mod piece;
 
 /// Plan-view distance from a point to the closed rectangle `lo`..`hi` (zero inside).
@@ -347,6 +351,9 @@ pub struct StockDelta {
     pub(crate) invalidates_heightfield: bool,
     #[serde(skip)]
     pub(crate) cleared_column: Option<CommittedColumn>,
+    /// What this motion emptied that is no column (`stock::passes`).
+    #[serde(skip)]
+    pub(crate) cleared_pass: Option<ClearedPass>,
     #[serde(skip)]
     pub(crate) axial_column: Option<AxialColumn>,
     /// The tool and end pose of this (fully swept) motion: native authority.
@@ -616,8 +623,8 @@ pub struct StockVolume {
 }
 
 pub(crate) const MAX_COMMITTED_COLUMNS: usize = 262_144;
-/// What the union rule reads besides the cells, as a producer checkpoint
-/// keeps it (`Stock::clearance_state`).
+/// What the union rule and the clearance proofs read besides the cells, as a
+/// producer checkpoint keeps it (`Stock::clearance_state`).
 #[derive(Clone, Debug)]
 pub(crate) struct ClearanceState {
     pub unproven: bool,
@@ -625,6 +632,8 @@ pub(crate) struct ClearanceState {
     pub union_from: usize,
     /// Each column's tolerance and sweep, oldest first.
     pub columns: Vec<(f64, ClearedSweep)>,
+    /// What else was emptied (`stock::passes`), oldest first.
+    pub passes: Vec<ClearedPass>,
 }
 /// Quadtree depth for a partly covered cell (`Stock::union_covered`):
 /// 0.5 mm cells split down to 1/32, about 0.016 mm sub-squares.
@@ -940,11 +949,18 @@ pub struct Stock {
     receipt_requested: Arc<AtomicBool>,
     last_receipt: Option<Arc<SweepReceipt>>,
     committed_columns: CommittedColumns,
+    /// What the passes that are no columns emptied.
+    passes: passes::ClearedPasses,
     /// Lowest certified plunge tip per (tool, axis position).
     axial_columns: std::collections::HashMap<(String, [u64; 2]), f64>,
     /// An undercut or a foreign transaction may have left material above
     /// empty space: no axial certificate applies any more.
     heightfield_unproven: bool,
+    /// Every cell's upper bound holds all the material of its column, what
+    /// hangs over an empty place too (`holding`): a pass this stock committed
+    /// found nothing over the cutter, whatever the cells began from, and
+    /// proves what it emptied.
+    holds_all: bool,
     /// Where the last committed motion left its tool (that pose is empty).
     departure: Option<(String, Vec3)>,
     /// During oriented-spindle shifts: the tool and the bottom pose of the
@@ -1037,8 +1053,10 @@ impl Stock {
             receipt_requested: Arc::new(AtomicBool::new(false)),
             last_receipt: None,
             committed_columns: CommittedColumns::default(),
+            passes: Default::default(),
             axial_columns: Default::default(),
             heightfield_unproven: false,
+            holds_all: false,
             departure: None,
             bore: None,
         })
@@ -1123,6 +1141,7 @@ impl Stock {
             operation: self.committed_columns.operation.clone(),
             union_from: self.committed_columns.union_from,
             columns: out,
+            passes: self.passes.all().into_iter().cloned().collect(),
         }
     }
     /// Restore `clearance_state` from a producer checkpoint bound to exactly
@@ -1133,8 +1152,10 @@ impl Stock {
             operation,
             union_from,
             columns,
+            passes,
         } = state;
         if columns.len() > MAX_COMMITTED_COLUMNS
+            || passes.len() > MAX_COMMITTED_COLUMNS
             || union_from > columns.len()
             || operation.as_deref().is_some_and(|o| !valid_id(o))
             || columns
@@ -1152,6 +1173,10 @@ impl Stock {
         }
         self.committed_columns.operation = operation;
         self.committed_columns.union_from = union_from;
+        self.passes = Default::default();
+        for pass in passes {
+            self.passes.append(pass);
+        }
         self.heightfield_unproven = unproven;
         Ok(())
     }
@@ -1193,7 +1218,20 @@ impl Stock {
         work: &mut u64,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
-        let bottom = motion.curve.start()[2].min(motion.curve.end()[2]) + cutting;
+        // An arc in a vertical plane may dip under both its ends. (The widest
+        // tolerance a motion may have: it only admits the declared end.)
+        let lowest = match motion.curve {
+            Curve::Arc {
+                plane: Plane::Xz | Plane::Yz,
+                ..
+            }
+            | Curve::Helix {
+                plane: Plane::Xz | Plane::Yz,
+                ..
+            } => motion.curve.prepare(0.1)?.bounds().min[2],
+            _ => motion.curve.start()[2].min(motion.curve.end()[2]),
+        };
+        let bottom = lowest + cutting;
         let top = self.spec.max_mm[2];
         // Nothing of the stock stands over its top.
         if bottom >= top - 64. * f64::EPSILON * (1. + top.abs().max(bottom.abs())) {
@@ -1226,21 +1264,37 @@ impl Stock {
         cancel: &impl CancelSignal,
         on: Floor,
     ) -> Result<bool, String> {
-        cancelled(cancel)?;
-        if self.heightfield_unproven || self.committed_columns.count == 0 {
-            return Ok(false);
-        }
-        let (a, b) = (motion.curve.start(), motion.curve.end());
-        let bottom = a[2].min(b[2]) + height;
+        let bottom = motion.curve.start()[2].min(motion.curve.end()[2]) + height;
         // The move's own path error, at the tolerance the history was
         // committed with (and this move will be).
         let error = crate::verification::path_error(motion, self.committed_columns.tolerance_mm);
+        self.columns_hold(&motion.curve, radius, bottom, error, work, cancel, on)
+    }
+
+    /// The proof of `history_clearance` for everything within `radius` of the
+    /// XY path of `curve` (whose path error is `error`), from `bottom` up.
+    #[allow(clippy::too_many_arguments)]
+    fn columns_hold(
+        &self,
+        curve: &Curve,
+        radius: f64,
+        bottom: f64,
+        error: f64,
+        work: &mut u64,
+        cancel: &impl CancelSignal,
+        on: Floor,
+    ) -> Result<bool, String> {
+        cancelled(cancel)?;
+        if self.passes_unproven() || self.committed_columns.count == 0 {
+            return Ok(false);
+        }
+        let (a, b) = (curve.start(), curve.end());
         // A box holding the section's sweep: an arc within its circle.
         let (mut lo, mut hi) = (
             [a[0].min(b[0]), a[1].min(b[1])],
             [a[0].max(b[0]), a[1].max(b[1])],
         );
-        if let Curve::Arc { center, .. } | Curve::Helix { center, .. } = motion.curve {
+        if let Curve::Arc { center, .. } | Curve::Helix { center, .. } = *curve {
             let r = (a[0] - center[0]).hypot(a[1] - center[1]);
             for k in 0..2 {
                 lo[k] = lo[k].min(center[k] - r);
@@ -1292,7 +1346,7 @@ impl Stock {
         crate::engagement::cover::contains(
             &sweeps,
             crate::engagement::cover::Section {
-                curve: &motion.curve,
+                curve,
                 radius,
                 bottom,
                 error,
@@ -1344,10 +1398,12 @@ impl Stock {
     /// motion left it: that pose is empty space (the swept cutter removed what
     /// it occupied), and in a height field everything above empty space is
     /// empty, so a vertical move up keeps the cutting part clear.
-    /// Whether the stock may no longer be a height field (an undercut, a
-    /// restored snapshot or a foreign transaction): no history-based proof.
-    pub(crate) fn heightfield_unproven(&self) -> bool {
-        self.heightfield_unproven
+    /// Whether the passes this stock committed prove nothing about what is
+    /// over them: it may no longer be a height field (an undercut, a restored
+    /// snapshot or a foreign transaction), and its cells are not said to hold
+    /// all there is (`holding`).
+    pub(crate) fn passes_unproven(&self) -> bool {
+        self.heightfield_unproven && !self.holds_all
     }
     pub fn departs_clear(&self, tool: &str, start: Vec3) -> bool {
         !self.heightfield_unproven
@@ -1873,12 +1929,47 @@ impl Stock {
             receipt_requested: Arc::new(AtomicBool::new(false)),
             last_receipt: None,
             committed_columns: CommittedColumns::default(),
+            passes: Default::default(),
             axial_columns: Default::default(),
             // A snapshot does not carry its history: no height-field proof.
             heightfield_unproven: true,
+            holds_all: false,
             departure: None,
             bore: None,
         })
+    }
+    /// The height view of a solid stock (tri-dexel): `cells` whose upper
+    /// bounds hold all the material of their columns, what hangs over an empty
+    /// place too. Nothing says what is empty under them, so no lift or plunge
+    /// is proven from where the tool stands; but the passes made on this stock
+    /// are recorded only where nothing stood over the cutter by these bounds,
+    /// and material is only ever lost, so they prove what they emptied.
+    pub(crate) fn holding(snapshot: StockSnapshot) -> Result<Self, String> {
+        Ok(Self {
+            holds_all: true,
+            ..Self::from_snapshot(snapshot)?
+        })
+    }
+    /// This view with cells known better (each bound of `cells` is as true of
+    /// the same material): the passes it holds stay.
+    pub(crate) fn known_better(&self, cells: Vec<HeightBounds>) -> Result<Self, String> {
+        if cells.len() != self.cells.len() || cells.iter().any(|&h| !height_valid(h, &self.spec)) {
+            return Err("the view's cells do not match its grid".into());
+        }
+        Ok(Self {
+            cells,
+            contact_index: None,
+            initial_full_stock: false,
+            identity: new_identity(),
+            receipt_requested: Arc::new(AtomicBool::new(false)),
+            last_receipt: None,
+            ..self.clone()
+        })
+    }
+    /// See `holding`: for the view of a solid stock that starts as its box.
+    pub(crate) fn into_view(mut self) -> Self {
+        self.holds_all = true;
+        self
     }
     pub fn volume(&self) -> StockVolume {
         let area = self.step[0] * self.step[1];
@@ -2027,10 +2118,11 @@ impl Stock {
                                             .max_cell_visits
                                             .saturating_sub(stats.reach_cell_visits);
                                         let before = work;
-                                        let clear = self.flutes_end_clearance(
+                                        let clear = self.cut_clearance(
                                             motion,
                                             radius,
                                             tool.cutter().definition().cutting_length_mm,
+                                            Floor::FlutesEnd,
                                             &mut work,
                                             cancel,
                                         )?;
@@ -2067,12 +2159,233 @@ impl Stock {
             delta.invalidates_heightfield = true;
         }
         delta.cleared_column = column;
+        delta.cleared_pass = self.replayed_pass(tool, motion, options, cancel)?;
         delta.axial_column = AxialColumn::from_motion(tool, motion, self.spec.max_mm[2]);
         delta.departure = (motion.kind.cuts() && !undercut && tool.cutter().indexable().is_none())
             .then(|| (motion.tool.clone(), motion.curve.end()));
         delta.shift = motion.kind == MoveKind::Shift;
         delta.receipt = None;
         Ok(stats)
+    }
+
+    /// The pass a verified replay of `motion` emptied (`pass_cleared_by`),
+    /// where the native sweep's own reach admission, made again against the
+    /// same cells, finds nothing over the flutes. What it cannot tell is a
+    /// proof less, not a refusal: the move itself was admitted when it was
+    /// first swept.
+    fn replayed_pass(
+        &self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        options: SweepOptions,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<ClearedPass>, String> {
+        let Some(pass) = self.pass_cleared_by(tool, motion, options.tolerance_mm) else {
+            return Ok(None);
+        };
+        let cutter = tool.cutter().definition();
+        let prepared = motion.curve.prepare(options.tolerance_mm)?;
+        let bounds = prepared.bounds();
+        let magnitude = self
+            .spec
+            .min_mm
+            .iter()
+            .chain(&self.spec.max_mm)
+            .chain(&bounds.min)
+            .chain(&bounds.max)
+            .map(|v| v.abs())
+            .fold(1., f64::max);
+        let guard = options.tolerance_mm.max(512. * f64::EPSILON * magnitude);
+        // (Rounded up as the native sweep rounds it.)
+        let raw_error = crate::verification::path_error(motion, options.tolerance_mm) + guard;
+        let mut error = (raw_error / guard).ceil() * guard;
+        if error < raw_error {
+            error += guard;
+        }
+        let mut undercut = Undercut::new(cutter, guard);
+        let touch = (cutter.diameter_mm / 2.).max(undercut.as_ref().map_or(0., |u| u.neck));
+        let pad = touch
+            + self.step[0].hypot(self.step[1]) / 2.
+            + error.max(options.chord_error_mm + 2. * guard);
+        let Some(rect) = self.rect(
+            [bounds.min[0] - pad, bounds.min[1] - pad],
+            [bounds.max[0] + pad, bounds.max[1] + pad],
+        ) else {
+            // Beside the stock: there was nothing to empty.
+            return Ok(Some(pass));
+        };
+        let whole = crate::verification::AxisSpan::new(motion, &prepared, [0., 1.]);
+        let admitted = self.admit_reach(
+            tool,
+            motion,
+            &rect,
+            bounds.min[2],
+            whole.as_ref(),
+            [guard, error, touch],
+            false,
+            &mut undercut,
+            options,
+            &mut 0,
+            cancel,
+        );
+        cancelled(cancel)?;
+        Ok((admitted == Ok(false)).then_some(pass))
+    }
+
+    /// The reach of the flutes over a whole move, before anything is cut:
+    /// refused where committed stock would stand over them within the cutter,
+    /// or over the shoulder of a neck (`undercut`). Whether it passes beside
+    /// material standing over the flutes next to the neck. `lowest` is the
+    /// move's lowest tip, `rect` the cells its cutter may reach.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_reach(
+        &self,
+        tool: &PreparedAssembly,
+        motion: &Motion,
+        rect: &Rect,
+        lowest: f64,
+        whole: Option<&crate::verification::AxisSpan>,
+        [guard, error, touch]: [f64; 3],
+        from_above: bool,
+        undercut: &mut Option<Undercut>,
+        options: SweepOptions,
+        visits: &mut u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let radius = tool.cutter().definition().diameter_mm / 2.;
+        let cell_radius = metallic::hypot(self.step[0], self.step[1]) / 2.;
+        let mut buried = false;
+        if lowest + tool.cutter().definition().cutting_length_mm < self.spec.max_mm[2] + guard
+            && lowest < self.spec.max_mm[2]
+        {
+            // Whole-cell upper bounds enclose committed material everywhere in
+            // the affected rectangle. A previous operation may have removed
+            // the original stock top; never infer that from tip samples/history.
+            let cutting = tool.cutter().definition().cutting_length_mm;
+            let reachable = lowest + cutting - guard;
+            // A straight move is judged against each cell's rectangle, at
+            // the lowest tip along the stretch of it that comes within the
+            // cutter's reach of the cell (#554; as `reach::MoveDepth`):
+            // both exact bounds, so a cell partly beside a pass along the
+            // stock's outline, or beside the high end of a rising pass, is
+            // not taken as met at the move's lowest tip.
+            let line = match motion.curve {
+                Curve::Line { start, end } => Some((start, end)),
+                _ => None,
+            };
+            'reach: for j in rect.y0..=rect.y1 {
+                cancelled(cancel)?;
+                for i in rect.x0..=rect.x1 {
+                    if visits.is_multiple_of(1024) {
+                        cancelled(cancel)?;
+                    }
+                    *visits += 1;
+                    if *visits > options.max_cell_visits {
+                        return Err(
+                            "sweep cell-visit budget exceeded during reach admission".into()
+                        );
+                    }
+                    let upper = self.cells[j * self.nx + i].upper_mm;
+                    let met = upper > reachable
+                        && match line {
+                            Some((a, b)) => {
+                                let lo = [
+                                    self.spec.min_mm[0] + i as f64 * self.step[0],
+                                    self.spec.min_mm[1] + j as f64 * self.step[1],
+                                ];
+                                let hi = [lo[0] + self.step[0], lo[1] + self.step[1]];
+                                let grow = touch + 2. * error;
+                                crate::reach::clip_segment(
+                                    [a[0], a[1]],
+                                    [b[0], b[1]],
+                                    [lo[0] - grow, lo[1] - grow],
+                                    [hi[0] + grow, hi[1] + grow],
+                                )
+                                .is_some_and(|[t0, t1]| {
+                                    let z = |t: f64| a[2] + t * (b[2] - a[2]);
+                                    let low = z(t0).min(z(t1)).max(lowest);
+                                    upper > low + cutting - guard
+                                        && crate::reach::segment_rectangle_distance(
+                                            [a[0], a[1]],
+                                            [b[0], b[1]],
+                                            lo,
+                                            hi,
+                                        ) - error
+                                            <= touch
+                                })
+                            }
+                            None => !whole.is_some_and(|a| {
+                                beyond(
+                                    a,
+                                    self.cell_center(j * self.nx + i),
+                                    cell_radius,
+                                    error,
+                                    touch,
+                                )
+                            }),
+                        };
+                    if met {
+                        // A neck may pass beside material between the cutting
+                        // length and the shoulder; decided per cell below.
+                        match undercut {
+                            Some(u) if upper <= lowest + u.shoulder - guard => {
+                                if from_above || buried {
+                                    continue;
+                                }
+                                // A layer under others: the passes over this
+                                // one may have cleared all there is above the
+                                // flutes, or at least the neck's way. That is
+                                // asked of the passes themselves, as for a
+                                // shank, and once: of the whole move.
+                                let mut work = options.max_cell_visits.saturating_sub(*visits);
+                                let before = work;
+                                let all = self.cut_clearance(
+                                    motion,
+                                    radius,
+                                    cutting,
+                                    Floor::FlutesEnd,
+                                    &mut work,
+                                    cancel,
+                                )?;
+                                if !all {
+                                    u.neck_clear = self.cut_clearance(
+                                        motion,
+                                        u.neck,
+                                        cutting,
+                                        Floor::FlutesEnd,
+                                        &mut work,
+                                        cancel,
+                                    )?;
+                                }
+                                *visits += before - work;
+                                if all {
+                                    break 'reach;
+                                }
+                                buried = true;
+                            }
+                            _ => {
+                                let mut work = options.max_cell_visits.saturating_sub(*visits);
+                                let before = work;
+                                let clear = self.cut_clearance(
+                                    motion,
+                                    radius,
+                                    cutting,
+                                    Floor::FlutesEnd,
+                                    &mut work,
+                                    cancel,
+                                )?;
+                                *visits += before - work;
+                                if clear {
+                                    break 'reach;
+                                }
+                                return Err(REACH.into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(buried)
     }
 
     pub fn preview_sweep(
@@ -2113,6 +2426,7 @@ impl Stock {
             native_identity: Some(self.identity),
             invalidates_heightfield: false,
             cleared_column: None,
+            cleared_pass: None,
             axial_column: None,
             departure: None,
             shift: motion.kind == MoveKind::Shift,
@@ -2206,129 +2520,19 @@ impl Stock {
         let from_above = undercut.is_some()
             && AxialColumn::from_motion(tool, motion, self.spec.max_mm[2]).is_some()
             && motion.curve.start()[2] >= self.spec.max_mm[2];
-        let mut buried = false;
-        if bounds.min[2] + tool.cutter().definition().cutting_length_mm
-            < self.spec.max_mm[2] + guard
-            && bounds.min[2] < self.spec.max_mm[2]
-        {
-            // Whole-cell upper bounds enclose committed material everywhere in
-            // the affected rectangle. A previous operation may have removed
-            // the original stock top; never infer that from tip samples/history.
-            let cutting = tool.cutter().definition().cutting_length_mm;
-            let reachable = bounds.min[2] + cutting - guard;
-            // A straight move is judged against each cell's rectangle, at
-            // the lowest tip along the stretch of it that comes within the
-            // cutter's reach of the cell (#554; as `reach::MoveDepth`):
-            // both exact bounds, so a cell partly beside a pass along the
-            // stock's outline, or beside the high end of a rising pass, is
-            // not taken as met at the move's lowest tip.
-            let line = match motion.curve {
-                Curve::Line { start, end } => Some((start, end)),
-                _ => None,
-            };
-            'reach: for j in rect.y0..=rect.y1 {
-                cancelled(cancel)?;
-                for i in rect.x0..=rect.x1 {
-                    if reach_cell_visits.is_multiple_of(1024) {
-                        cancelled(cancel)?;
-                    }
-                    reach_cell_visits += 1;
-                    if reach_cell_visits > options.max_cell_visits {
-                        return Err(
-                            "sweep cell-visit budget exceeded during reach admission".into()
-                        );
-                    }
-                    let upper = self.cells[j * self.nx + i].upper_mm;
-                    let met = upper > reachable
-                        && match line {
-                            Some((a, b)) => {
-                                let lo = [
-                                    self.spec.min_mm[0] + i as f64 * self.step[0],
-                                    self.spec.min_mm[1] + j as f64 * self.step[1],
-                                ];
-                                let hi = [lo[0] + self.step[0], lo[1] + self.step[1]];
-                                let grow = touch + 2. * analytic_error;
-                                crate::reach::clip_segment(
-                                    [a[0], a[1]],
-                                    [b[0], b[1]],
-                                    [lo[0] - grow, lo[1] - grow],
-                                    [hi[0] + grow, hi[1] + grow],
-                                )
-                                .is_some_and(|[t0, t1]| {
-                                    let z = |t: f64| a[2] + t * (b[2] - a[2]);
-                                    let low = z(t0).min(z(t1)).max(bounds.min[2]);
-                                    upper > low + cutting - guard
-                                        && crate::reach::segment_rectangle_distance(
-                                            [a[0], a[1]],
-                                            [b[0], b[1]],
-                                            lo,
-                                            hi,
-                                        ) - analytic_error
-                                            <= touch
-                                })
-                            }
-                            None => !whole.as_ref().is_some_and(|a| {
-                                beyond(
-                                    a,
-                                    self.cell_center(j * self.nx + i),
-                                    cell_radius,
-                                    analytic_error,
-                                    touch,
-                                )
-                            }),
-                        };
-                    if met {
-                        // A neck may pass beside material between the cutting
-                        // length and the shoulder; decided per cell below.
-                        match &mut undercut {
-                            Some(u) if upper <= bounds.min[2] + u.shoulder - guard => {
-                                if from_above || buried {
-                                    continue;
-                                }
-                                // A layer under others: the passes over this
-                                // one may have cleared all there is above the
-                                // flutes, or at least the neck's way. That is
-                                // asked of the passes themselves, as for a
-                                // shank, and once: of the whole move.
-                                let mut work =
-                                    options.max_cell_visits.saturating_sub(reach_cell_visits);
-                                let before = work;
-                                let all = self.flutes_end_clearance(
-                                    motion, radius, cutting, &mut work, cancel,
-                                )?;
-                                if !all {
-                                    u.neck_clear = self.flutes_end_clearance(
-                                        motion, u.neck, cutting, &mut work, cancel,
-                                    )?;
-                                }
-                                reach_cell_visits += before - work;
-                                if all {
-                                    break 'reach;
-                                }
-                                buried = true;
-                            }
-                            _ => {
-                                let mut work =
-                                    options.max_cell_visits.saturating_sub(reach_cell_visits);
-                                let before = work;
-                                let clear = self.flutes_end_clearance(
-                                    motion,
-                                    radius,
-                                    tool.cutter().definition().cutting_length_mm,
-                                    &mut work,
-                                    cancel,
-                                )?;
-                                reach_cell_visits += before - work;
-                                if clear {
-                                    break 'reach;
-                                }
-                                return Err(REACH.into());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let buried = self.admit_reach(
+            tool,
+            motion,
+            &rect,
+            bounds.min[2],
+            whole.as_ref(),
+            [guard, analytic_error, touch],
+            from_above,
+            &mut undercut,
+            options,
+            &mut reach_cell_visits,
+            cancel,
+        )?;
         let mut stats = SweepStats {
             reach_cell_visits,
             numerical_guard_mm: guard,
@@ -2558,6 +2762,9 @@ impl Stock {
                     tolerance_mm: options.tolerance_mm,
                 });
         }
+        if fraction == 1. && !buried {
+            delta.cleared_pass = self.pass_cleared_by(tool, motion, options.tolerance_mm);
+        }
         Ok(delta)
     }
 
@@ -2618,7 +2825,7 @@ impl Stock {
         tolerance_mm: f64,
     ) -> bool {
         let first = self.committed_columns.own_from(operation);
-        if self.heightfield_unproven || first == self.committed_columns.count {
+        if self.passes_unproven() || first == self.committed_columns.count {
             return false;
         }
         let Some(c) = self.cell_center(index) else {
@@ -2728,6 +2935,7 @@ impl Stock {
             native_identity: Some(self.identity),
             invalidates_heightfield: tool.cutter().indexable().is_some() && motion.kind.cuts(),
             cleared_column: None,
+            cleared_pass: None,
             axial_column: None,
             departure: None,
             shift: motion.kind == MoveKind::Shift,
@@ -2759,6 +2967,7 @@ impl Stock {
                         tolerance_mm,
                     });
             }
+            delta.cleared_pass = self.pass_cleared_by(tool, motion, tolerance_mm);
         }
         delta
     }
@@ -2785,6 +2994,7 @@ impl Stock {
             native_identity: None,
             invalidates_heightfield: false,
             cleared_column: None,
+            cleared_pass: None,
             axial_column: None,
             departure: None,
             shift: false,
@@ -2793,9 +3003,9 @@ impl Stock {
     }
 
     /// For a setup's view of a shared stock: `motion` was made whole on the
-    /// stock itself and lowers nothing here. It claims no more than any wire
-    /// change does, and says to the planner that asked (`SweepReceipt`) which
-    /// move that was.
+    /// stock itself and lowers nothing here. It records nothing, takes nothing
+    /// from what the setup's own passes emptied (stock is only ever lost), and
+    /// says to the planner that asked (`SweepReceipt`) which move that was.
     pub(crate) fn followed_delta(&self, tool: &PreparedAssembly, motion: &Motion) -> StockDelta {
         let receipt = self.receipt_requested.load(Ordering::Relaxed).then(|| {
             Arc::new(SweepReceipt {
@@ -2807,6 +3017,7 @@ impl Stock {
         });
         StockDelta {
             receipt,
+            native_identity: Some(self.identity),
             ..self.wire_delta(motion, 1., vec![])
         }
     }
@@ -2851,6 +3062,9 @@ impl Stock {
             if let Some(column) = &delta.cleared_column {
                 self.committed_columns.append(column.clone());
             }
+            if let Some(pass) = &delta.cleared_pass {
+                self.passes.append(pass.clone());
+            }
             if delta.stats.undercut_cells > 0 || delta.invalidates_heightfield {
                 self.heightfield_unproven = true;
             }
@@ -2876,6 +3090,7 @@ impl Stock {
             // Undo can restore material. Wire/foreign transactions cannot
             // preserve the native prefix binding, even if their heights agree.
             self.committed_columns = CommittedColumns::default();
+            self.passes = Default::default();
             self.axial_columns.clear();
             self.departure = None;
             self.bore = None;

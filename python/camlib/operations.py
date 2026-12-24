@@ -3624,7 +3624,8 @@ class TrochoidalSlot:
     feed_mm_min defaults to entry_feed_mm_min). With no entry declared, a
     plunge into stock is refused, naming the pass. The entry and the first
     orbit at each depth are explicitly outside the engagement limit. Width
-    must be in (D, 2D].
+    must be in (D, 2D]. ``top_z_mm`` may lie below the stock's top where nothing
+    stands over the slot any more: proven before any motion, as for ``Pocket``.
     boundary_tolerance_mm bounds side underclearance, not stock-grid resolution.
     """
 

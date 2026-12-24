@@ -113,6 +113,26 @@ impl Curve {
             Self::Line { end, .. } | Self::Arc { end, .. } | Self::Helix { end, .. } => end,
         }
     }
+    /// The same way in plan, level at `z`: a line, or an arc about the tool's
+    /// axis.
+    pub(crate) fn set_level(&mut self, z: f64) {
+        match self {
+            Self::Line { start, end } => {
+                start[2] = z;
+                end[2] = z;
+            }
+            Self::Arc {
+                start, end, center, ..
+            }
+            | Self::Helix {
+                start, end, center, ..
+            } => {
+                start[2] = z;
+                end[2] = z;
+                center[2] = z;
+            }
+        }
+    }
     pub fn prepare(&self, tolerance_mm: f64) -> Result<PreparedCurve, String> {
         // The lower end is numeric safety (the resolution `point_ok` keeps);
         // the upper end is not a machine fact but the coarsest tolerance

@@ -86,7 +86,7 @@ CRC-32), then the payload. Kinds (`src/stream.rs`):
 | Kind | Name | Holds |
 |---|---|---|
 | 1 | Chunk | One milling or thermal move and its height-field cell changes |
-| 2 | Checkpoint | The full committed stock and cursor, with the tool in the spindle at that position (#168: a tool change in place is measured from exactly it; a checkpoint written before it was recorded still restores, and such a change is then refused); a producer's also ends with its material checks' per-move proof states (`CAMPRF01` section, #108) and the stock's committed cleared columns (`CAMCOL01` section; decoded sweeps are validated, and a section bound to other cells is dropped). A checkpoint without that section (a consumer's, or one written before it existed) still restores, but the resumed stock cannot use the union rule for passes before the checkpoint: those cells keep their looser upper bound until another pass clears them. Lower bounds are unchanged and no cell is ever lower than the uninterrupted run's, so the difference is only on the safe side |
+| 2 | Checkpoint | The full committed stock and cursor, with the tool in the spindle at that position (#168: a tool change in place is measured from exactly it; a checkpoint written before it was recorded still restores, and such a change is then refused); a producer's also ends with its material checks' per-move proof states (`CAMPRF01` section, #108) and the stock's committed cleared columns (`CAMCOL01` section; decoded sweeps are validated, and a section bound to other cells is dropped), followed, where the run has any, by its sloped passes and those of cutters that are not flat (`CAMPAS01`, #732; a checkpoint without them restores, and the resumed stock proves less by them). A checkpoint without that section (a consumer's, or one written before it existed) still restores, but the resumed stock cannot use the union rule for passes before the checkpoint: those cells keep their looser upper bound until another pass clears them. Lower bounds are unchanged and no cell is ever lower than the uninterrupted run's, so the difference is only on the safe side |
 | 3 | Manifest | The canonical manifest (its SHA-256 binds every later frame) |
 | 4 | End | The run finished; final cursor and position |
 | 5 | Preview | A partial move's stock (not committed) |
@@ -183,6 +183,16 @@ can say clear, violation or uncertain honestly.
   move runs on earlier paths, otherwise with the sweeps' own path error and
   no other allowance). The roughing planner's shank check, the sweep's
   cutting-length check and stock contact all use this one proof (#200).
+  A pass that was not level, or not a flat cutter's, leaves another record
+  (`src/stock/passes.rs`, #732): along its path, the height from which it left
+  the cutter's disk empty, with a ball or bull nose from where it first has its
+  full width. These are kept apart, since a column says what floor was cut and
+  the engagement scenes, air moves and the union rule read it so. Only
+  `Stock::cut_clearance` reads them, by one more certificate: at every point of
+  a move, a pass through that point that was no higher than the body is there.
+  It is what admits a move (an operation deeper than its flutes, the sweep's
+  cutting-length check, stock contact); planners that choose a path by the
+  answer still ask `history_clearance`.
 - **Turning** (`src/turning/stock.rs`, `TurnStock`): per z bin, bounds of the
   outer radius and of the bore radius, plus rings certainly removed (face
   grooves inside the material, and the part of a bin a cutting move cleared

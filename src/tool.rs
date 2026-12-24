@@ -465,6 +465,17 @@ impl PreparedCutter {
     pub fn widest_height(&self) -> f64 {
         self.tip_height
     }
+    /// The height from which the cutting part has its full radius up to the
+    /// end of its flutes: 0 for a flat cutter, the corner radius of a bull
+    /// nose, the radius of a ball, the length of a chamfer cutter's cone. None
+    /// for one that narrows again above its widest section, for mounted
+    /// inserts (which cut a ring) and for a beam.
+    pub(crate) fn full_radius_from(&self) -> Option<f64> {
+        let whole = !self.definition.undercuts()
+            && self.indexable.is_none()
+            && !matches!(self.definition.shape, CutterShape::Beam);
+        whole.then_some(self.tip_height)
+    }
     pub fn radius_at(&self, z_mm: f64) -> Option<ProfileSlice> {
         // A single radius cannot state which annular regions cut. Refuse this
         // query instead of silently filling the center of an indexable cutter.

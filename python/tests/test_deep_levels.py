@@ -4,11 +4,22 @@ The stock-contact check judges every move of the run, the shank, neck and holder
 then; the simulated stock is compared with the shape asked for. (`tests/deep_levels.rs` follows the moves without the
 stock model.) A tool that cannot reach is refused by name."""
 
+from dataclasses import replace
+import math
+import struct
 import unittest
 
 import camlib
+from camlib.motion import Line
 from camlib.planar import Boundary, Component, PlanarRegion
-from camlib.simulation import OperationUpdate, ReachRefused, Simulation, Update, VerificationUpdate
+from camlib.simulation import (
+    OperationUpdate,
+    ReachRefused,
+    Simulation,
+    SimulationError,
+    Update,
+    VerificationUpdate,
+)
 from camlib.tools import Neck
 
 from test_deep_roughing import pocket as pocket_part
@@ -20,10 +31,10 @@ CUTTING = dict(feed_mm_min=800, spindle_rpm=3000, tool_number=1, length_register
 FED = dict(plunge_mm_min=200, **CUTTING)
 
 
-def mill(slimmer_mm=0, stickout=34, flutes=10):
+def mill(slimmer_mm=0, stickout=34, flutes=10, make=camlib.EndMill, **end):
     """An 8 mm end mill; above its flutes its shank, or a neck this much slimmer on each side."""
     neck = Neck(8 - 2 * slimmer_mm, 22) if slimmer_mm else None
-    cutter = camlib.EndMill("e8", diameter=8, flute_length=flutes, overall_length=80, shank_diameter=8, neck=neck)
+    cutter = make("e8", diameter=8, flute_length=flutes, overall_length=80, shank_diameter=8, neck=neck, **end)
     holder = (camlib.HolderSection(stickout, stickout + 40, 12, 12),)
     return camlib.ToolAssembly("d8", cutter, stickout, stickout + 40, holder)
 
@@ -53,6 +64,16 @@ def bore(tool, step=8, **options):
     options = dict(dict(entry_feed_mm_min=200, retract_feed_mm_min=800), **options)
     return camlib.Bore("deep", tool, ((0, 0),), 20, FLOOR, step, 36, **CUTTING, **options)
 
+
+def trace(tool, step, path, **options):
+    return camlib.Trace("deep", tool, (path,), TOP, FLOOR, step, 36, **FED, **options)
+
+
+GROOVE = camlib.TracePath((-25, -10), (camlib.TraceLine((25, -10)),))
+RING = camlib.TracePath(
+    (-20, -10),
+    tuple(camlib.TraceLine(p) for p in ((20, -10), (20, 10), (-20, 10), (-20, -10))),
+)
 
 FOUR = (pocket, contour, slot, bore)
 
@@ -153,11 +174,92 @@ class DeepLevels(unittest.TestCase):
                 self.assertEqual(statuses, {"clear"})
                 self.assertIn("reach_proof", reports[1])
                 self.assertIn(2, [round(z, 6) for z in reports[1]["levels_z_mm"]])
+                # It comes down on arcs, as with flutes that reach (#732).
+                self.assertGreater(reports[1]["arc_ramps"], 0)
                 self.cut(cells, lambda p: within(BLOCK, p, 4), 4000)
         # Without the roughing the same passes stand in solid stock.
         with self.assertRaises(ReachRefused) as caught:
             run(tool, floor)
         self.assertIn("remove that stock first (roughing)", str(caught.exception))
+
+    def test_tabs_as_high_as_they_are_asked_for(self):
+        def band(p):
+            return within((-27, -17, 27, 17), p, 0) and not within((-21, -11, 21, 11), p, 0)
+
+        leads = dict(lead_in_mm=1, lead_out_mm=1, lead_in_arc=camlib.ArcLead(3), lead_out_arc=camlib.ArcLead(3))
+        for slimmer in (0, 0.25):
+            tool = mill(slimmer)
+            for height, step, shape in (
+                (3, 10, "triangle"),
+                (6, 10, "rectangle"),
+                (9, 5, "triangle"),
+                (9, 8, "rectangle"),
+                (12, 8, "triangle"),
+                (12, 10, "rectangle"),
+            ):
+                with self.subTest(slimmer=slimmer, height=height, step=step, shape=shape):
+                    tabs = camlib.Tabs(4, height, 4, shape=shape)
+                    _, (report,), cells, statuses = run(tool, contour(tool, step, tabs=tabs, **leads))
+                    self.assertEqual(statuses, {"clear"})
+                    self.assertIn("reach_proof", report)
+                    beside = [upper for p, upper in cells if band(p) and (abs(p[0]) < 20 or abs(p[1]) < 10)]
+                    self.assertLess(max(beside), FLOOR + height + 0.01)
+                    self.assertGreater(max(beside), FLOOR + height - 0.01)
+                    self.assertEqual(min(upper for p, upper in cells if within(PART, p, 1)), TOP)
+
+    def test_a_ramp_under_wear_compensation_is_entered_at_every_level(self):
+        def band(p):
+            return within((-27, -17, 27, 17), p, 0) and not within((-21, -11, 21, 11), p, 0)
+
+        for slimmer in (0, 0.25):
+            with self.subTest(slimmer=slimmer):
+                tool = mill(slimmer)
+                operation = contour(tool, compensation="wear", entry=camlib.RampEntry(5), lead_in_mm=5, lead_out_mm=5)
+                moves, (report,), cells, statuses = run(tool, operation)
+                self.assertEqual(statuses, {"clear"})
+                self.assertEqual(report["depth_passes"], 3)
+                self.cut(cells, lambda p: band(p) and (abs(p[0]) < 20 or abs(p[1]) < 10), 1500)
+                # Never fed straight down into the stock.
+                for m in moves:
+                    a, b = m["curve"]["start"], m["curve"]["end"]
+                    if m["kind"] != "rapid" and a[:2] == b[:2]:
+                        self.assertTrue(b[2] >= a[2] or b[2] >= TOP, m)
+
+    def test_a_rounded_cutter_traces_in_levels_and_says_how_deep_one_may_be(self):
+        ends = ((dict(make=camlib.BallEndMill), 6), (dict(make=camlib.BullEndMill, corner_radius=1), 9))
+        for end, step in ends:
+            for slimmer in (0, 0.25):
+                tool = mill(slimmer, **end)
+                for name, path, options in (
+                    ("groove", GROOVE, {}),
+                    ("ring", RING, {}),
+                    ("ramped ring", RING, dict(entry=camlib.RampEntry(5))),
+                ):
+                    with self.subTest(name, end=end, slimmer=slimmer):
+                        _, (report,), cells, statuses = run(tool, trace(tool, step, path, **options))
+                        self.assertEqual(statuses, {"clear"})
+                        self.assertIn("reach_proof", report)
+                        # Along the first side, where the cells beside the path's middle lie, and beyond its edge.
+                        along = [upper for p, upper in cells if abs(p[0]) < 15 and abs(p[1] + 10) < 0.5]
+                        self.assertGreater(len(along), 100)
+                        self.assertLess(max(along), FLOOR + 0.1)
+                        self.assertEqual(min(u for p, u in cells if abs(p[0]) < 15 and p[1] < -14.5), TOP)
+                with self.subTest("too deep", end=end, slimmer=slimmer):
+                    with self.assertRaisesRegex(ReachRefused, f"no deeper than {step} mm") as caught:
+                        run(tool, trace(tool, step + 0.5, GROOVE))
+                    self.assertEqual(caught.exception.refusal.operation, "deep")
+
+    def test_a_deep_slot_steps_as_far_in_every_pass_over_a_deep_pocket(self):
+        for slimmer in (0, 0.25):
+            with self.subTest(slimmer=slimmer):
+                tool = mill(slimmer)
+                across = camlib.Pocket("across", tool, region((-10, -15, 10, 15)), TOP, FLOOR, 8, 3, 36, **FED)
+                _, (_, report), cells, statuses = run(tool, across, slot(tool))
+                self.assertEqual(statuses, {"clear"})
+                self.assertGreater(report["measured_steps"], 0)
+                self.assertEqual(report["measured_steps"] % report["depth_passes"], 0)
+                self.assertLessEqual(report["max_bounded_engagement_deg"], 90)
+                self.cut(cells, lambda p: abs(p[0]) < 25 and abs(p[1]) < 5, 900)
 
     def test_a_holder_that_would_meet_the_stock_is_refused_naming_it(self):
         for make in FOUR:
@@ -192,6 +294,167 @@ class DeepLevels(unittest.TestCase):
                 far, *_ = run(mill(flutes=30), make(mill(flutes=30)))
                 self.assertEqual(near, far)
                 self.assertNotIn("reach_proof", report)
+
+
+TILTED = (0, 90, 30)
+
+
+def tilted(deg):
+    """The setup that looks at the part turned ``deg`` about its X axis."""
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    if deg == 90:
+        c, s = 0, 1
+    return camlib.WorkFrame((0, 0, 0), (1, 0, 0), (0, c, s), (0, -s, c))
+
+
+def turned_blank(frame, top):
+    """The 80 x 50 mm block, ``top`` high in the setup's coordinates, as solid stock in the part's."""
+    corners = [
+        tuple(x * frame.x[k] + y * frame.y[k] + z * frame.z[k] for k in range(3))
+        for z in (0, top)
+        for x, y in ((-40, -25), (40, -25), (40, 25), (-40, 25))
+    ]
+    sides = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+    mesh = camlib.StockMesh(corners, [t for a, b, c, d in sides for t in ((a, b, c), (a, c, d))])
+    low, high = ([pick(p[k] for p in corners) for k in range(3)] for pick in (min, max))
+    return camlib.DexelStockSpec(low, high, cell_size_mm=CELL, blank=mesh)
+
+
+def turned_job(deg, tool, op, *before):
+    """Face the block to TOP, then the operation, in a setup turned ``deg``; ``before`` are setups made first."""
+    frame = tilted(deg)
+    # Over the highest corner of the stock's box, wherever that is in the setup.
+    high = 30 if deg in (0, 90) else 60
+    cutter = camlib.EndMill("f16", diameter=16, flute_length=40, overall_length=120, shank_diameter=16)
+    big = camlib.ToolAssembly("d16", cutter, 60, 100, (camlib.HolderSection(60, 100, 20, 20),))
+    cutting = dict(CUTTING, tool_number=2, length_register=2)
+    face = camlib.Facing("face", big, TOP, 8, 8, high + 20, plunge_mm_min=300, **cutting)
+    setup = camlib.Setup(
+        "deep",
+        stock=None,
+        frame=frame,
+        tools=(big, tool),
+        operations=tuple(camlib.OperationNode(o, sources=()) for o in (face, replace(op, clearance_z_mm=high + 20))),
+        initial_position_mm=(-60, -40, high + 30),
+        verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+    )
+    job = camlib.Job("j", "1", (*before, setup), stock=turned_blank(frame, TOP + 1))
+    with job.regenerate(None) as done:
+        for _ in done:
+            pass
+    return done.results["deep"].state
+
+
+def rays(state):
+    """Every ray's possible and certain intervals, from the text a setup hands the next."""
+    data, at, out = bytes.fromhex(state.carried()["rays"]), 0, []
+    while at < len(data):
+        count, *numbers = struct.unpack_from("<3I", data, at)
+        at += 12
+        ray = []
+        for n in numbers:
+            ends = struct.unpack_from(f"<{2 * n}d", data, at)
+            at += 16 * n
+            ray.append(tuple(zip(ends[::2], ends[1::2])))
+        out += [tuple(ray)] * count
+    return out
+
+
+def outside(these, those):
+    """How much of the intervals ``these`` lies outside ``those``."""
+    held = sum(max(0, min(b, d) - max(a, c)) for a, b in these for c, d in those)
+    return sum(b - a for a, b in these) - held
+
+
+class DeepLevelsInEverySetup(unittest.TestCase):
+    """A job on one solid stock, in setups that look at it from any side (#735)."""
+
+    def test_short_flutes_leave_what_long_ones_do(self):
+        ball = dict(make=camlib.BallEndMill)
+        makes = [(make, make.__name__, {}) for make in FOUR]
+        makes += [
+            (lambda tool: trace(tool, 8, RING), "trace", {}),
+            (lambda tool: trace(tool, 6, RING), "ball trace", ball),
+        ]
+        for deg in TILTED:
+            for make, name, end in makes:
+                with self.subTest(name, deg=deg):
+                    short, long = (
+                        turned_job(deg, tool, make(tool)) for tool in (mill(flutes=f, **end) for f in (10, 30))
+                    )
+                    if deg != 30 and not end:
+                        # (Compared outside the message: it is a megabyte.)
+                        self.assertTrue(short.carried() == long.carried())
+                        continue
+                    # Across the rays each level is bounded on its own: what is certain agrees, the margin may not.
+                    one, other = rays(short), rays(long)
+                    self.assertEqual(len(one), len(other))
+                    for (p, c), (q, d) in zip(one, other):
+                        self.assertLess(max(outside(c, q), outside(d, p)), 1e-9)
+                    a, b = short.volume(), long.volume()
+                    self.assertLess(abs(a["removed_lower_mm3"] - b["removed_lower_mm3"]), 2)
+                    self.assertLess(abs(a["removed_upper_mm3"] / b["removed_upper_mm3"] - 1), 0.002)
+
+    def test_ramps_and_a_neck_reach_the_depth(self):
+        ramp = camlib.RampEntry(5, min_length_mm=5)
+        for deg in TILTED:
+            for slimmer in (0, 0.25):
+                with self.subTest(deg=deg, slimmer=slimmer):
+                    tool = mill(slimmer)
+                    v = turned_job(deg, tool, contour(tool, entry=ramp)).volume()
+                    # The face, and a ring 8 mm wide and 24 deep round the 40 x 20 part.
+                    ring = 24 * (120 * 8 + math.pi * 64)
+                    self.assertLess(v["removed_lower_mm3"], 4000 + ring)
+                    self.assertGreater(v["removed_upper_mm3"], 4000 + ring)
+
+    def test_a_roof_left_by_another_setup_is_not_passed_under(self):
+        # A tunnel through from the side, 10 mm high; its roof stands 12 mm over a pass along its floor.
+        digger = mill(stickout=60, flutes=52)
+        side = camlib.Setup(
+            "side",
+            stock=None,
+            frame=camlib.WorkFrame((0, 0, 0), (1, 0, 0), (0, 0, 1), (0, -1, 0)),
+            tools=(digger,),
+            operations=(
+                camlib.OperationNode(
+                    camlib.Pocket("tunnel", digger, region((-30, 4, 30, 14)), 25, -25, 50, 3, 40, **FED), sources=()
+                ),
+            ),
+            initial_position_mm=(-60, -40, 45),
+        )
+
+        def cut(tool, levels):
+            moves, at = [], (-60, 0, 60)
+            for z in levels:
+                path = [(-60, 0, z), (60, 0, z), (60, 0, 60), (-60, 0, 60)]
+                for kind, end in zip(("rapid", "cut", "rapid", "rapid"), path):
+                    feed = dict(feed_mm_min=600) if kind == "cut" else {}
+                    moves.append(camlib.ToolpathMove(kind, Line(at, end), **feed))
+                    at = end
+            cutting = {k: v for k, v in CUTTING.items() if k != "feed_mm_min"}
+            return camlib.SuppliedToolpath("deep", tool, tuple(moves), clearance_z_mm=60, **cutting)
+
+        def go(tool, levels):
+            setup = camlib.Setup(
+                "top",
+                stock=None,
+                frame=tilted(0),
+                tools=(tool,),
+                operations=(camlib.OperationNode(cut(tool, levels), sources=()),),
+                initial_position_mm=(-60, 0, 60),
+                verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+            )
+            stock = camlib.DexelStockSpec((-40, -25, 0), (40, 25, TOP), cell_size_mm=CELL)
+            with camlib.Job("j", "1", (side, setup), stock=stock).regenerate(None) as done:
+                for _ in done:
+                    pass
+            return done.results["top"].state.carried()
+
+        long, short = mill(stickout=40, flutes=30), mill(stickout=40)
+        go(long, (4,))
+        with self.assertRaisesRegex(SimulationError, "neck, shank or holder may touch"):
+            go(short, (4,))
+        self.assertEqual(go(short, (18, 10, 4)), go(long, (18, 10, 4)))
 
 
 if __name__ == "__main__":

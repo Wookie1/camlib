@@ -12,10 +12,10 @@ from camlib.post import Machine, ToolSetting
 from test_tapping import posted_text
 
 
-def job(**contour):
+def job(flute_length=20, **contour):
     holder = (camlib.HolderSection(35, 60, 8, 8),)
     tool = camlib.ToolAssembly(
-        "em6", camlib.EndMill("e6", diameter=6, flute_length=20, overall_length=60), 35, 60, holder
+        "em6", camlib.EndMill("e6", diameter=6, flute_length=flute_length, overall_length=60), 35, 60, holder
     )
     part = PlanarRegion(
         "part",

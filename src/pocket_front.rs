@@ -495,7 +495,7 @@ impl PocketFrontPlan {
         let scope = crate::pocket::ReachScope {
             operation: &pocket.id,
             tool,
-            region: &pocket.region,
+            area: crate::pocket::ReachArea::Region(&pocket.region),
             lowest_tip_z: pocket.floor_z_mm + pocket.bottom_allowance_mm,
             clearance_z: pocket.clearance_z_mm,
             boundary_slack_mm: 0.,

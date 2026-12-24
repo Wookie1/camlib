@@ -36,7 +36,7 @@ use super::{
     DexelDelta, DexelGrid, DexelStock, DexelSweepStats, Ray, RayChange, Spans, intersect,
     setup::SetupDelta,
     subtract,
-    sweep::{Axis, Piece, Profile, assembly_contact, level_flat, placed_curve},
+    sweep::{Axis, Piece, Profile, assembly_contact, placed_curve},
 };
 use crate::{
     kinematics::{PoseMove, PosePiece},
@@ -1990,7 +1990,7 @@ impl DexelStock {
                 }
                 if let Some((local, frame)) = setup
                     && fraction == 1.
-                    && level_flat(tool, local)
+                    && tool.cutter().full_radius_from().is_some()
                     && self.nothing_above(tool, local, frame, pose, options, &mut budget, cancel)?
                 {
                     self.record_clearance(&mut proven, tool, local, frame, options);
@@ -2243,7 +2243,7 @@ impl DexelStock {
     }
 
     /// Whether nothing stands above the cutting part in the footprint of a
-    /// level pass, along the tool.
+    /// pass, along the tool.
     #[allow(clippy::too_many_arguments)]
     fn nothing_above(
         &self,
@@ -2257,7 +2257,8 @@ impl DexelStock {
     ) -> Result<bool, String> {
         let c = tool.cutter().definition();
         let (radius, cutting) = (c.diameter_mm / 2., c.cutting_length_mm);
-        let top = self.setup_box(frame, None).max_mm[2] - local.curve.start()[2];
+        let lowest = local.curve.prepare(options.tolerance_mm)?.bounds().min[2];
+        let top = self.setup_box(frame, None).max_mm[2] - lowest;
         if top <= cutting {
             return Ok(true);
         }

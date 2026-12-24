@@ -465,6 +465,11 @@ layers, `AdaptivePocket`, `Parallel` and `Waterline` have their own words on it.
   described under [3D roughing](#3d-roughing-roughing-restroughing): a part over
   the flutes may pass exactly where the cutter has been, and nowhere else. The
   report's `reach_proof` says it is in force.
+- Where a move runs along a path cut before, it is judged point by point (#732):
+  at each point against the height that pass had there, whether it was level,
+  went up over a tab or came down a ramp, and whichever part of a corner's arc
+  it was. So tabs of any height are cut round in levels up to the flutes'
+  length.
 - `stepdown_mm` is at most the cutting length; more is refused before any
   motion. At levels as deep as the flutes are long, the shank or neck starts
   exactly on the floor the level above left, or at the stock's top, and is
@@ -482,10 +487,20 @@ layers, `AdaptivePocket`, `Parallel` and `Waterline` have their own words on it.
   The moves before it have run; the run stops there and no program is written.
   Use a longer stickout or a slimmer holder for a holder that would meet the
   stock's top, and a smaller `stepdown_mm`, longer flutes or a neck otherwise.
-- The proof reads the flat passes flat cutters made in this run. Of what a ball
-  or bull nose cut (a `Trace` with one too), what was cut before the run began,
-  and in a setup tilted off tri-dexel stock's +Z, only whole stock cells tell: a
-  wall in a cell that is partly cut counts at its full height.
+- A ball, a bull nose or a chamfer cutter (`Trace`) has its full width only from
+  some height over its tip: the ball's radius, the corner radius, the length of
+  the cone. Beside each of its passes stock stands that high over the floor it
+  cut, and the next level finds it beside the whole tool. So a level may be as
+  deep as the flutes less that height: 6 mm for an 8 mm ball with flutes of 10. A
+  deeper one meets that corner with the shank or neck, or leaves it hanging, and
+  is refused; the message says how deep a level may be.
+- The proof reads the passes made in this run, along the tool's axis; in a job
+  on one solid stock those of the setup, whichever way it is tilted (#735). Of
+  what was cut before that only whole stock cells tell: a wall in a cell that is
+  partly cut counts at its full height, and so does what another setup left
+  hanging over an empty place. Of sloped passes and those of rounded cutters it reads only the
+  path itself: a move that crosses from one to another beside them is judged by
+  the whole cells there.
 - Indexable cutters keep the limits their maker declares
   ([indexable geometry](indexable-geometry.md)).
 
@@ -1335,15 +1350,11 @@ next to the wall, not all the stock outside it.
 
 A wall higher than the flutes is cut in levels within them (see
 [Deeper than the flutes](#deeper-than-the-flutes)). Leads, tabs, wall passes and
-lifts over avoid areas are checked like the cut. Two things are its own:
+lifts over avoid areas are checked like the cut. One thing is its own:
 - The part to keep and `protect` are known before any motion. A neck, shank or
   holder that would come down on them (the holder over a part it stands beside)
   is refused then, with a typed reach refusal. They are taken to stand as high
   as the committed stock does about them.
-- A level that rises onto a tab needs a level cut flat round the whole loop,
-  over the tabs' top, no more than the cutting length above it. Tabs higher than
-  a stepdown can leave none, and the move up to the tab (or down from it) is
-  then refused: use lower tabs or a smaller `stepdown_mm`.
 
 `wall_passes=WallPasses(count, stepover_mm)` (#618) cuts `count` passes along
 the wall `stepover_mm` apart (at most the cutter diameter), as established
@@ -1508,8 +1519,14 @@ tabs or with limits that block part of a loop (both refused before any
 motion). Deeper than the flutes, the descent is cut flat round the loop at every
 level (each `stepdown_mm`), since what is over the flutes may come down only
 where the way was cut flat, and there the tool goes out over the lead-out and
-back, which clears it for the levels below. With wear compensation that is
-refused: a control does not turn back on a compensated path.
+back, which clears it for the levels below. A control does not turn back on a
+compensated path: with `compensation="wear"` each level is entered and left on
+its own instead (#732). The tool leads in at the stock top, where G41/G42 goes
+on, comes down round the loop, cuts the level flat and leads out, where it goes
+off, then lifts and travels back. Down to the level before, the loop runs
+through what was cut there: one lap at the cutting feed (more only where one
+would be steeper than 45 degrees), whatever the entry's angle, which holds from
+there down.
 
 ### A mesh part's outline: `Engine.silhouette_region`
 
@@ -1953,7 +1970,11 @@ inside a hole (by diameter / (diameter − tool diameter)).
 
 Required: `start_mm` and `end_mm` (straight), or `path_mm` (along a
 centreline; pass `None` for both points), and `width_mm`, `top_z_mm`,
-`floor_z_mm`, `stepdown_mm`, `clearance_z_mm`. Slots whose width is more than
+`floor_z_mm`, `stepdown_mm`, `clearance_z_mm`. `top_z_mm` may lie below the
+stock's top where earlier cuts took what stood over the slot, or where a tilted
+setup's stock is highest elsewhere: as for `Pocket`, that and the tool's way
+past what stands beside the slot are proven before any motion, and the report's
+`stock_top` says what was found (#735). Slots whose width is more than
 the tool diameter and at most twice it, cut with looping low-engagement passes:
 orbits at stations along the centreline, joined by links on the centreline's
 offset. The first orbit at each depth is a full circle; each later orbit is
@@ -1994,9 +2015,10 @@ TrochoidalSlot("s", tool, None, None, 6, 10, 8, 1, 12,
 - A slot deeper than the flutes is cut in passes within them (see
   [Deeper than the flutes](#deeper-than-the-flutes)). Between its orbits a pass
   leaves cusps on the walls, up to `boundary_tolerance_mm`; the shank clears
-  them in the next pass because its orbits are the same ones. So every pass
-  keeps the closed-form step: advances are not measured against earlier cuts
-  there (below).
+  them in the next pass because its orbits are in the same places. So where
+  advances are measured against earlier cuts (below), they are measured once,
+  for all passes: against what was cut as deep as the slot's floor, which every
+  pass over it finds clear too. A shallower cut lengthens none.
 - The engagement limit holds on curves too: after each orbit, everything left
   lies outside its disk, and the next link and orbit stay within the chord to
   the next station plus the orbit radius, so `max_engagement_deg` bounds the
@@ -3230,7 +3252,8 @@ declared ramp angle above the stock, a straight leg at that angle goes through
 the stock, and an arc of its radius turns it level onto the pass. The stock is
 never met steeper than the declared angle, and the whole descent starts at most
 four tool radii behind the pass start (about half a millimetre of stock at 3
-degrees). Where the stock beside a wall is too tall to ramp along the pass, the
+degrees). On a level deeper than the flutes it is taken where what is over them
+is proven clear along the whole of it, and so is the turn of a rounded plunge. Where the stock beside a wall is too tall to ramp along the pass, the
 arc ramp comes down beside the pass start on its open side instead and the tool
 turns into the pass on a level arc lead-in. A closed lap with no such room at
 its start is entered the same way at the middle of one of its straight sides,

@@ -1,6 +1,7 @@
 //! Independent continuous contact against validated whole-cell height stock.
 //! A stock-owned hierarchy supplies enclosures, never sampled-sweep clearance.
 use crate::{
+    engagement::cover::Floor,
     motion::{Bounds3, Curve, Motion, MoveKind, PreparedCurve, Vec3},
     stock::{CancelSignal, CellChange, HeightBounds, Stock, StockSpec},
     tool::{CutterShape, PreparedAssembly, valid_id},
@@ -749,24 +750,20 @@ impl<C: CancelSignal> Search<'_, C> {
                 let mut work = self.options.max_nodes.saturating_sub(self.stats.nodes);
                 let before = work;
                 let cutter = &self.tool.definition().cutter;
-                let clear =
-                    if part.min == cutter.cutting_length_mm && radius <= cutter.diameter_mm / 2. {
-                        self.stock.flutes_end_clearance(
-                            self.motion,
-                            radius,
-                            part.min,
-                            &mut work,
-                            self.cancel,
-                        )?
+                let at_flutes_end =
+                    part.min == cutter.cutting_length_mm && radius <= cutter.diameter_mm / 2.;
+                let clear = self.stock.cut_clearance(
+                    self.motion,
+                    radius,
+                    part.min,
+                    if at_flutes_end {
+                        Floor::FlutesEnd
                     } else {
-                        self.stock.history_clearance(
-                            self.motion,
-                            radius,
-                            part.min,
-                            &mut work,
-                            self.cancel,
-                        )?
-                    };
+                        Floor::Clear
+                    },
+                    &mut work,
+                    self.cancel,
+                )?;
                 self.stats.nodes += before - work;
                 if clear {
                     self.stats.removal_certificates += 1;

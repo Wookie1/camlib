@@ -142,6 +142,11 @@ fn clearance_dependency(stock: &crate::stock::Stock, operation: &Operation) -> O
     let sensitive = match operation {
         Operation::AdaptivePocket(_) => true,
         Operation::Roughing(op) => matches!(op.clearing, RoughingClearing::Adaptive { .. }),
+        // Deeper than their flutes these two choose by the passes themselves:
+        // a flat its entries (`Stock::cut_clearance`), a slot its advances.
+        Operation::Flat(_) | Operation::TrochoidalSlot(_) => {
+            return Some(stock.cut_clearance_fingerprint());
+        }
         _ => false,
     };
     sensitive.then(|| stock.committed_clearance_fingerprint())
@@ -251,7 +256,7 @@ impl Store {
         }
         // Without a height-field premise an operation lowers no cell from its
         // own passes together (`Stock::union_covered`): its deltas differ.
-        if producer.stock()?.heightfield_unproven() {
+        if producer.stock()?.passes_unproven() {
             inputs["heightfield_unproven"] = true.into();
         }
         Ok(inputs)
@@ -1607,6 +1612,15 @@ mod clearance_key_tests {
         };
         let raster = Operation::Pocket(adaptive.pocket.clone());
         assert_eq!(clearance_dependency(&a, &raster), None);
+        // A slot measures its advances by the sweeps (#732: at every depth).
+        let slot: StreamManifest =
+            serde_json::from_str(include_str!("../fixtures/operations/trochoidal-slot.json"))
+                .unwrap();
+        assert!(matches!(slot.operations[0], Operation::TrochoidalSlot(_)));
+        assert_ne!(
+            clearance_dependency(&a, &slot.operations[0]),
+            clearance_dependency(&b, &slot.operations[0])
+        );
         let rough: StreamManifest = serde_json::from_str(include_str!(
             "../fixtures/operations/roughing-open-block.json"
         ))

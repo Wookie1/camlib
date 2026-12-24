@@ -29,7 +29,7 @@
 //! non-cutting sweep may meet possible material (before the move) is
 //! refused, unless one grid proves that sweep empty (or the height view's
 //! native proof that committed cutter sweeps hold it,
-//! `Stock::history_clearance`; off +Z the same proof in the setup's own
+//! `Stock::cut_clearance`; off +Z the same proof in the setup's own
 //! frame, `super::setup`).
 //!
 //! A tool along no stock axis, or turning, is `super::pose`.
@@ -38,6 +38,7 @@ use super::{
     subtract,
 };
 use crate::{
+    engagement::cover::Floor,
     motion::{Curve, Motion, Plane, PreparedCurve, Vec3, WorkFrame},
     stock::{CancelSignal, SweepOptions, cancelled, segments},
     tool::{CutterShape, PreparedAssembly, valid_id},
@@ -868,10 +869,11 @@ impl DexelStock {
         let undercut = if undercut > 0
             && axis == Axis::PosZ
             && !tool.cutter().definition().undercuts()
-            && self.view.flutes_end_clearance(
+            && self.view.cut_clearance(
                 motion,
                 profile.radius,
                 profile.cutting,
+                Floor::FlutesEnd,
                 &mut { options.max_cell_visits },
                 cancel,
             )? {
@@ -894,7 +896,7 @@ impl DexelStock {
         );
         if let Some((local, frame)) = &setup
             && fraction == 1.
-            && level_flat(tool, local)
+            && tool.cutter().full_radius_from().is_some()
             && (undercut == 0
                 || self.cleared_above(
                     local,
@@ -978,9 +980,14 @@ impl DexelStock {
         let size = [profile.radius, profile.cutting];
         let held = match setup {
             Some((local, frame)) => self.cleared_above(local, frame, size, work, cancel)?,
-            None => self
-                .view
-                .flutes_end_clearance(motion, size[0], size[1], &mut work, cancel)?,
+            None => self.view.cut_clearance(
+                motion,
+                size[0],
+                size[1],
+                Floor::FlutesEnd,
+                &mut work,
+                cancel,
+            )?,
         };
         if held {
             let wide: Vec<Piece> = profile

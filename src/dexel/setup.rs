@@ -7,8 +7,9 @@
 //! +Z they are made in the frame of the setup the tool is upright in, for the
 //! last setup that cut. Stock only loses material, so a proof once made
 //! stays true whatever cuts come after it.
-use super::DexelStock;
+use super::{DexelStock, sweep::level_flat};
 use crate::{
+    engagement::cover::Floor,
     motion::{Motion, MoveKind, Vec3, WorkFrame},
     stock::{CancelSignal, Stock, StockDelta, StockSpec, SweepOptions},
     tool::{CutterShape, PreparedAssembly},
@@ -18,8 +19,9 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct Setup {
     frame: WorkFrame,
-    /// Committed passes with nothing above them, on a grid of one cell: only
-    /// the passes are read, never its heights.
+    /// Committed passes with nothing above them, level or sloped and of any
+    /// cutter, on a grid of one cell: only the passes are read, never its
+    /// heights.
     passes: Option<Stock>,
     /// The stock's heights in the setup, and the stock generation they are of.
     heights: Option<(u64, Stock)>,
@@ -82,7 +84,9 @@ impl DexelStock {
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
         match self.setup_in(frame).and_then(|s| s.passes.as_ref()) {
-            Some(passes) => passes.flutes_end_clearance(local, size[0], size[1], &mut work, cancel),
+            Some(passes) => {
+                passes.cut_clearance(local, size[0], size[1], Floor::FlutesEnd, &mut work, cancel)
+            }
             None => Ok(false),
         }
     }
@@ -169,9 +173,10 @@ impl DexelStock {
         })
     }
 
-    /// Add a level pass of a flat end mill, with nothing standing above it, to
-    /// what the setup has cleared. A pass that cannot be recorded is a proof
-    /// less later on, never a wrong one.
+    /// Add a pass with nothing standing above it to what the setup has
+    /// cleared: a level one of a flat end mill, or what a sloped one or
+    /// another cutter emptied (`stock::passes`, #732). A pass that cannot be
+    /// recorded is a proof less later on, never a wrong one.
     pub(super) fn record_clearance(
         &self,
         proven: &mut SetupDelta,
@@ -188,8 +193,17 @@ impl DexelStock {
         let Some(passes) = held.or(fresh.as_deref()) else {
             return;
         };
-        let delta =
-            passes.derived_delta(tool, local, 1., vec![], true, true, 0, options.tolerance_mm);
+        let level = level_flat(tool, local);
+        let delta = passes.derived_delta(
+            tool,
+            local,
+            1.,
+            vec![],
+            true,
+            level,
+            0,
+            options.tolerance_mm,
+        );
         proven.frame = Some(frame.clone());
         proven.passes = Some((fresh, delta));
     }
