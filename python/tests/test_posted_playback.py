@@ -495,6 +495,115 @@ class PostedPlaybackTest(unittest.TestCase):
             self.assertTrue(source.closed)
             self.assertEqual(run.status()['posting']['checked_motions'], 0)
 
+    def test_iter_motion_lines_matches_posted_motion(self):
+        p, options = config()
+        with PostedRun(p, **options) as run:
+            run.wait()
+            total = run.status()['available']
+            expected = [(nc[0]['number'] if (nc := run.posted_motion(i)['nc']) else None) for i in range(total)]
+            self.assertEqual(list(run.iter_motion_lines()), expected)
+            self.assertEqual(list(run.iter_motion_lines(1)), expected[:1])
+            posted_chunks = list(run.iter_posted_chunks(total))
+            self.assertEqual(len(posted_chunks), total)
+            for i, (frame, start, end, line) in enumerate(posted_chunks):
+                self.assertEqual(frame.raw, run.read_chunk(i).raw)
+                self.assertEqual((start, end), run.motion_time(i))
+                self.assertEqual(line, expected[i])
+
+    def test_sequential_posted_reader_enforces_same_journal_integrity_as_posted_motion(self):
+        from camlib.posted import _MOVE
+
+        # 1. Truncated post-motions.idx must fail identically to posted_motion(0).
+        p, options = config()
+        with PostedRun(p, **options) as run:
+            run.wait()
+            (run.directory / 'post-motions.idx').write_bytes(b'')
+            with self.assertRaisesRegex(ProtocolError, 'missing posted motion index'):
+                run.posted_motion(0)
+            with self.assertRaisesRegex(ProtocolError, 'missing posted motion index'):
+                list(run.iter_motion_lines())
+            with self.assertRaisesRegex(ProtocolError, 'missing posted motion index'):
+                list(run.iter_posted_chunks())
+
+        # 2. Corrupted motion digest in post-motions.idx must fail identically.
+        p, options = config()
+        with PostedRun(p, **options) as run:
+            run.wait()
+            idx_path = run.directory / 'post-motions.idx'
+            raw = bytearray(idx_path.read_bytes())
+            raw[_MOVE.size - 1] ^= 0xFF
+            idx_path.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ProtocolError, 'posted motion identity/digest mismatch'):
+                run.posted_motion(0)
+            with self.assertRaisesRegex(ProtocolError, 'posted motion identity/digest mismatch'):
+                list(run.iter_posted_chunks())
+
+        # 3. Corrupted move_id in post-motions.idx must fail identically.
+        p, options = config()
+        with PostedRun(p, **options) as run:
+            run.wait()
+            idx_path = run.directory / 'post-motions.idx'
+            raw = idx_path.read_bytes()
+            chunk, n, m, move_id, digest = _MOVE.unpack_from(raw, 0)
+            idx_path.write_bytes(_MOVE.pack(chunk, n, m, move_id + 999, digest) + raw[_MOVE.size :])
+            with self.assertRaisesRegex(ProtocolError, 'posted motion identity/digest mismatch'):
+                run.posted_motion(0)
+            with self.assertRaisesRegex(ProtocolError, 'posted motion identity/digest mismatch'):
+                list(run.iter_motion_lines())
+
+        # 4. Swapped committed stock frame in motions.idx must fail stock cross-binding.
+        p, options = config()
+        extra = Motion(99, 'pocket', 't1', Line((10, 0, 3), (12, 0, 3)), 600)
+        p = replace(p, events=(*p.events[:5], extra, *p.events[5:]))
+        with PostedRun(p, **options) as run:
+            run.wait()
+            self.assertGreaterEqual(run.status()['available'], 2)
+            m_idx = run.directory / 'motions.idx'
+            raw = m_idx.read_bytes()
+            # Point motion 0 at motion 1's frame entry.
+            m_idx.write_bytes(raw[32:64] + raw[32:])
+            with self.assertRaisesRegex(ProtocolError, 'posted proof differs from committed stock motion'):
+                run.posted_motion(0)
+            with self.assertRaisesRegex(ProtocolError, 'posted proof differs from committed stock motion'):
+                list(run.iter_posted_chunks())
+
+    def test_sequential_posted_reader_closes_handles_on_close_or_exhaustion(self):
+        import contextlib
+        from camlib.playback import _JournalFiles
+
+        opened = []
+        orig_get = _JournalFiles._get
+
+        def tracking_get(self_jf, name):
+            entry = orig_get(self_jf, name)
+            opened.append(entry[0])
+            return entry
+
+        p, options = config()
+        with PostedRun(p, **options) as run:
+            run.wait()
+            total = run.status()['available']
+            _JournalFiles._get = tracking_get
+            try:
+                # Normal full consumption closes all handles.
+                list(run.iter_posted_chunks(total))
+                self.assertTrue(opened)
+                self.assertTrue(all(h.closed for h in opened))
+                opened.clear()
+                # Early exit wrapped in closing() closes all handles immediately.
+                with contextlib.closing(run.iter_posted_chunks(total)) as it:
+                    next(it)
+                self.assertTrue(opened)
+                self.assertTrue(all(h.closed for h in opened))
+                opened.clear()
+                # iter_motion_lines early exit wrapped in closing() also closes handles.
+                with contextlib.closing(run.iter_motion_lines(total)) as it:
+                    next(it)
+                self.assertTrue(opened)
+                self.assertTrue(all(h.closed for h in opened))
+            finally:
+                _JournalFiles._get = orig_get
+
 
 if __name__ == '__main__':
     unittest.main()
