@@ -255,6 +255,7 @@ impl DeburrReport {
 }
 
 const ONE_SIZE: &str = "deburr with a ball-end or bull-nose mill needs exactly one of width_mm (equal legs) and break_radius_mm (the fillet the break stays inside)";
+const SIDE_SIZE: &str = "deburr of vertical edges with a cutter's side needs exactly one of width_mm (equal legs) and break_radius_mm (the fillet the break stays inside)";
 const CONCAVE: &str = "concave edge: the part rises above the face there (nothing to break)";
 const UNPROVEN: &str = "not proven clear of the rest of the part (whole tool assembly)";
 const NO_ENTRY: &str = "no proven straight entry or exit from the feed height";
@@ -655,15 +656,15 @@ impl BreakGeometry {
                 })
             }
             // Vertical edges alone: the cutter's side leaves a flat, given here
-            // for a 90 degree corner, and its round end cuts nothing.
-            CutterShape::Ball | CutterShape::Bull { .. }
+            // for a 90 degree corner, and its end cuts nothing.
+            CutterShape::Flat | CutterShape::Ball | CutterShape::Bull { .. }
                 if op.levels.is_empty() && op.edges.iter().all(|e| e.kind == "vertical") =>
             {
                 let to_fillet = 2. - std::f64::consts::SQRT_2;
                 let (leg, fillet) = match (width, radius) {
                     (Some(leg), None) => (leg, leg / to_fillet),
                     (None, Some(rho)) => (rho * to_fillet, rho),
-                    _ => return Err(ONE_SIZE.into()),
+                    _ => return Err(SIDE_SIZE.into()),
                 };
                 Ok(Self {
                     offset: cutter.diameter_mm / 2.,
@@ -734,7 +735,7 @@ impl BreakGeometry {
                 })
             }
             _ => Err(
-                "deburr needs a chamfer mill (camlib.tools.ChamferMill), a ball-end mill (BallEndMill) or a bull-nose mill (BullEndMill)"
+                "deburr needs a chamfer mill (camlib.tools.ChamferMill), a ball-end mill (BallEndMill) or a bull-nose mill (BullEndMill); a flat end mill (EndMill) breaks vertical edges only, in an operation of its own"
                     .into(),
             ),
         }
@@ -761,6 +762,7 @@ impl DeburrPlan {
                 tip_diameter_mm, ..
             } => tip_diameter_mm / 2.,
             CutterShape::Bull { corner_radius_mm } => cutter.diameter_mm / 2. - corner_radius_mm,
+            CutterShape::Flat => cutter.diameter_mm / 2.,
             _ => 0.,
         };
         let geometry = BreakGeometry::of(&op, &actual)?;
@@ -1296,6 +1298,7 @@ impl DeburrPlan {
                 edges::account_level(edge, total, li, &record)
             } else if edge.kind == "vertical" {
                 let round = match cutter.shape {
+                    CutterShape::Flat => Some(0.),
                     CutterShape::Ball => Some(cutter.diameter_mm / 2.),
                     CutterShape::Bull { corner_radius_mm } => Some(corner_radius_mm),
                     _ => None,
@@ -1739,9 +1742,13 @@ impl DeburrPlan {
             }
             Ok(())
         };
-        // Broken with the side down to here: what is left, and why.
+        // Broken with the side down to here: what is left, and why. (A square
+        // end held just off a floor by the proof's margins leaves nothing.)
         let told = |down_to: f64, reason: &'static str| {
-            let down_to = down_to.clamp(path.bottom, path.top);
+            let mut down_to = down_to.clamp(path.bottom, path.top);
+            if down_to - path.bottom <= over * (1. + 1e-6) {
+                down_to = path.bottom;
+            }
             let left = down_to - path.bottom;
             let whole = left <= 1e-9;
             let at = |z: f64| [edge.points[0][0], edge.points[0][1], z];
@@ -1989,7 +1996,7 @@ impl DeburrPlan {
                             + 16. * self.op.tolerance_mm;
                         if !self.open_at(stock, start, tip, 0., cancel)? {
                             return Err(format!(
-                                "deburr entry at ({:.4}, {:.4}): the chamfer mill does not cut at its center and the stock below its tip is not proven clear",
+                                "deburr entry at ({:.4}, {:.4}): the cutter does not cut at its center and the stock below its tip is not proven clear",
                                 start[0], start[1]
                             ));
                         }

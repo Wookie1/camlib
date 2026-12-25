@@ -1384,7 +1384,8 @@ class Deburr:
     mill or a bull-nose mill: the horizontal edges of the ``levels``, and,
     with ``edges`` (``camlib.cadquery.deburr_edges``), every listed convex
     edge accounted for in the report, straight sloped edges broken with a
-    ball-end mill.
+    ball-end mill and vertical ones with the side of a flat, ball-end or
+    bull-nose mill (a flat one: vertical edges alone, down to a floor).
 
     Each level's face boundaries are broken ``width_mm`` wide on the face. A
     chamfer mill's cone leaves a chamfer (the chamfer depth down a vertical

@@ -1229,6 +1229,57 @@ fn vertical_corners_are_broken_flat_with_the_cutters_side_and_nothing_else() {
 }
 
 #[test]
+fn a_flat_end_mills_side_breaks_a_corner_down_to_the_floor() {
+    let mut tool = round_end(None);
+    tool.cutter.shape = CutterShape::Flat;
+    tool.cutter.cutting_length_mm = 12.;
+    let block = || operation(mesh(prism(&BLOCK, 0., 10.)), vec![]);
+    // Cut free only to the block's bottom, by a cutter that plunges and by one
+    // that does not: the side takes the whole corner.
+    for centre in [true, false] {
+        tool.cutter.center_cutting = centre;
+        let (spec, mut stock) = ring(if centre { 0. } else { -0.5 });
+        let edges = check_corners(&BLOCK, 10., &tool, block(), &spec, &mut stock, legs, 0., 4);
+        for e in &edges {
+            assert_eq!((e.status, e.cut_length_mm, e.reasons.len()), ("cut", 10., 0));
+        }
+    }
+    // Where stock stands over the block's bottom, the second may not go in.
+    let (spec, mut stock) = ring(0.4);
+    let cancel = AtomicBool::new(false);
+    let mut op = block();
+    op.tool = tool.id.clone();
+    op.edges = corners(&BLOCK, 0., 10.).into_iter().map(|e| e.0).collect();
+    let mut plan = DeburrPlan::prepare(op, &tool, &spec, [0., 0., 70.], 1, &cancel).unwrap();
+    let refused = loop {
+        match plan.next_motion_with_stock(&stock, &cancel) {
+            Ok(Some(m)) => commit(&mut stock, &tool, &m),
+            Ok(None) => panic!("it went into standing stock"),
+            Err(e) => break e,
+        }
+    };
+    assert!(refused.contains("not proven clear"), "{refused}");
+    // A step of the part itself below the corners: it is not touched.
+    tool.cutter.center_cutting = true;
+    let mut part = prism(&BLOCK, 0., 10.);
+    part.extend(cuboid([1., 1., -2.], [39., 29., 0.]));
+    let (spec, mut stock) = ring(0.);
+    let op = operation(mesh(part), vec![]);
+    let edges = check_corners(&BLOCK, 10., &tool, op, &spec, &mut stock, legs, 0., 4);
+    assert!(edges.iter().all(|e| e.status == "cut"), "{edges:?}");
+    // It breaks vertical edges alone.
+    let level = DeburrLevel {
+        regions: vec![rect([5., 5.], [35., 25.])],
+        z_mm: 10.,
+        broken_edges: vec![],
+    };
+    let mut op = operation(mesh(prism(&BLOCK, 0., 10.)), vec![level]);
+    op.tool = tool.id.clone();
+    let refused = DeburrPlan::prepare(op, &tool, &spec, [0., 0., 70.], 1, &cancel);
+    assert!(refused.err().unwrap().contains("breaks vertical edges only"));
+}
+
+#[test]
 fn a_vertical_edge_taller_than_the_flutes_takes_passes_over_a_slim_neck_only() {
     let mut tool = round_end(Some(0.5));
     tool.cutter.cutting_length_mm = 4.;
@@ -1278,7 +1329,7 @@ fn a_vertical_edge_is_left_where_its_break_would_cut_more_than_the_corner() {
     // A cone has no side to cut with.
     let cone = plan(&BLOCK, vec![], &chamfer_mill());
     let report = cone.report();
-    assert!(report.edges[0].reasons[0].contains("ball-end or bull-nose"));
+    assert!(report.edges[0].reasons[0].contains("flat, ball-end or bull-nose"));
 }
 
 #[test]

@@ -66,10 +66,9 @@ pub struct DeburrEdgeReport {
     pub reasons: Vec<&'static str>,
 }
 
-pub(super) const VERTICAL: &str =
-    "a vertical edge is broken with the side of a ball-end or bull-nose mill (a cone has none)";
+pub(super) const VERTICAL: &str = "a vertical edge is broken with the side of a flat, ball-end or bull-nose mill (a cone has none)";
 pub(super) const TALL: &str = "the edge is taller than the flutes, and what is over them is not slimmer than the cutter by the proof's margins: use longer flutes or a slimmer neck";
-pub(super) const ABOVE_FLOOR: &str = "the cutter's side starts above its round end, and the end cannot go lower there (a floor, or the bottom of the stock): use a smaller corner radius for less";
+pub(super) const ABOVE_FLOOR: &str = "the cutter's side starts above its round end, and the end cannot go lower there (a floor, or the bottom of the stock): a flat end mill's side reaches it, and a smaller corner radius leaves less";
 pub(super) const CURVED: &str = "curved edge not on an upward-facing planar face, or a face next to it is not planar: not supported yet (straight edges between planar faces only)";
 pub(super) const DOWN: &str = "a face next to the edge faces down (or the edge's outward bisector does): a vertical tool cannot break it: break it in a setup that turns the part so that the edge faces up";
 pub(super) const TOOL: &str = "an edge not on an upward-facing planar face is broken with a ball-end mill only (a chamfer or bull-nose end swept along it leaves no fixed break)";

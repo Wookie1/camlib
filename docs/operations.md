@@ -2541,7 +2541,8 @@ from 11.197 to 10.217 s with the same material removed.
 
 Required: `surface` (the finished part as a `SurfaceMesh`), `levels`, the
 break size, `clearance_z_mm`, and a chamfer mill (`ChamferMill`), ball-end
-mill (`BallEndMill`) or bull-nose mill (`BullEndMill`). Breaks the horizontal
+mill (`BallEndMill`) or bull-nose mill (`BullEndMill`; vertical edges alone
+also a flat end mill, `EndMill`). Breaks the horizontal
 edges of a finished part (every boundary of every upward-facing planar face)
 and, given the part's convex `edges`, sloped edges with a ball-end mill,
 accounting for every convex edge.
@@ -2640,8 +2641,8 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   the proof's margins), so the whole assembly may touch nothing else. That
   matters for the shank on a steep edge. Near the edge's ends, where the
   ball would reach the next face, the path stays unproven and is reported.
-- **Vertical edges** are broken with the side of a ball-end or bull-nose mill
-  (#750): one straight pass past the corner, square to the bisector of its two
+- **Vertical edges** are broken with the side of a flat, ball-end or bull-nose
+  mill (#750): one straight pass past the corner, square to the bisector of its two
   faces, which leaves a flat with equal legs. `width_mm` L gives the legs;
   `break_radius_mm` rho the largest flat inside that fillet, h = rho / cos g -
   rho deep. The tool comes down beside the corner and goes up beyond it, clear
@@ -2650,7 +2651,11 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   margins, else as far down as the flutes reach. The cutter's side starts above
   its round end: over a floor, or at the bottom of the stock, the last
   `corner_radius` (a ball's radius) of the edge is left. Such an edge is
-  reported `partly cut`, with the length and the reason. The proof is the one
+  reported `partly cut`, with the length and the reason. A flat end mill
+  (`EndMill`) has no round end: its side breaks the edge down to the floor, to
+  within the proof's margin (the surface's error and 16 `tolerance_mm`). It
+  breaks nothing else, so its operation lists vertical edges alone and no
+  levels. The proof is the one
   above, with only the corner the flat takes off removed from the part; what
   ends the edge at its top (a chamfer, a round) is passed at the same depth.
 - Skipped with a reason: edges with a face facing down (break them in a setup
