@@ -21,6 +21,13 @@
 //! clear of that, so the tool removes only material inside the cove. A
 //! straight sweep of the ball removes the cove exactly; the shank above it
 //! is what the proof is for (on a steep edge it can reach the faces uphill).
+//!
+//! A vertical edge (#750) is broken with the cutter's side: one straight pass
+//! past the corner, square to the bisector b, its axis R - h out from the edge
+//! along b. It leaves a flat h deep, with equal legs L = h / sin g along both
+//! faces. `width_mm` gives L; `break_radius_mm` the fillet rho to stay inside,
+//! which the flat touches: h = rho / cos g - rho. Proof as above, with the
+//! corner the flat takes off removed from the part's mesh.
 use super::{UNPROVEN, clip_half, stroke_distance};
 use crate::{
     motion::{Curve, Vec3},
@@ -59,10 +66,11 @@ pub struct DeburrEdgeReport {
     pub reasons: Vec<&'static str>,
 }
 
-pub(super) const VERTICAL: &str =
-    "vertical edge: breaking it needs the tool's side run along the edge (not supported yet)";
+pub(super) const VERTICAL: &str = "a vertical edge is broken with the side of a flat, ball-end or bull-nose mill (a cone has none)";
+pub(super) const TALL: &str = "the edge is taller than the flutes, and what is over them is not slimmer than the cutter by the proof's margins: use longer flutes or a slimmer neck";
+pub(super) const ABOVE_FLOOR: &str = "the cutter's side starts above its round end, and the end cannot go lower there (a floor, or the bottom of the stock): a flat end mill's side reaches it, and a smaller corner radius leaves less";
 pub(super) const CURVED: &str = "curved edge not on an upward-facing planar face, or a face next to it is not planar: not supported yet (straight edges between planar faces only)";
-pub(super) const DOWN: &str = "a face next to the edge faces down (or the edge's outward bisector does): a vertical tool cannot break it (needs a tilted tool, #5/#6)";
+pub(super) const DOWN: &str = "a face next to the edge faces down (or the edge's outward bisector does): a vertical tool cannot break it: break it in a setup that turns the part so that the edge faces up";
 pub(super) const TOOL: &str = "an edge not on an upward-facing planar face is broken with a ball-end mill only (a chamfer or bull-nose end swept along it leaves no fixed break)";
 pub(super) const SIZE: &str =
     "the requested break does not fit the ball on this edge (its faces' angle)";
@@ -271,6 +279,133 @@ pub(super) fn straight_break(
     Ok(StraightBreak {
         start: tip(e0),
         end: tip(e1),
+        obstacles,
+    })
+}
+
+/// A vertical edge's break with the cutter's side: where its axis starts and
+/// ends, and the part without the corner the flat takes off.
+pub(super) struct SideBreak {
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    pub bottom: f64,
+    pub top: f64,
+    pub obstacles: Vec<[Vec3; 3]>,
+}
+
+/// The flat break of a vertical edge with a cutter of radius `r` (Err: the
+/// reason it is skipped). `margin` is what the proof grows the tool by, and
+/// `band` its slack.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn side_break(
+    edge: &DeburrEdge,
+    r: f64,
+    width: Option<f64>,
+    radius: Option<f64>,
+    climb: bool,
+    triangles: &[[Vec3; 3]],
+    surface_error: f64,
+    margin: f64,
+    band: f64,
+) -> Result<SideBreak, &'static str> {
+    let (e0, e1) = (edge.points[0], *edge.points.last().unwrap());
+    let (bottom, top) = (e0[2].min(e1[2]), e0[2].max(e1[2]));
+    let [n1, n2] = edge.normals;
+    let sum = add(n1, n2);
+    if !edge.straight || top <= bottom || norm(sum) < 1e-9 {
+        return Err(CURVED);
+    }
+    if n1[2].abs() > 1e-6 || n2[2].abs() > 1e-6 {
+        return Err(DOWN);
+    }
+    let b = unit([sum[0], sum[1], 0.]);
+    let cos_g = dot(b, n1).clamp(-1., 1.);
+    let sin_g = (1. - cos_g * cos_g).sqrt();
+    if sin_g < 1e-6 || cos_g < 1e-6 {
+        return Err(SIZE);
+    }
+    let h = match (width, radius) {
+        (Some(leg), None) => leg * sin_g,
+        (None, Some(rho)) => rho / cos_g - rho,
+        _ => return Err(SIZE),
+    };
+    if !(h > 0. && h < r) {
+        return Err(SIZE);
+    }
+    // Climb with M3: the part on the right of the travel.
+    let along = if climb { [b[1], -b[0]] } else { [-b[1], b[0]] };
+    // Beside the corner the axis is as far from the face there as the cutter
+    // and the proof's margins ask: it comes down, and goes up, clear of it.
+    let clear = r + margin + 2. * band;
+    let t = (clear - (r - h) * cos_g) / sin_g;
+    let at =
+        |t: f64| -> [f64; 2] { std::array::from_fn(|k| e0[k] + (r - h) * b[k] + t * along[k]) };
+    // What the flat takes off, set back by the margins: the wedge between the
+    // two faces and a plane `deep` behind the edge. Only the faces themselves
+    // are taken out of the proof there, with what ends the edge above and
+    // below it; any other wall inside the wedge (the back of a thin one) stays.
+    let deep = h + margin + band;
+    let gap = surface_error + 1e-9;
+    // A face that curves away from its plane at the edge does so by less.
+    let near = |k: usize| {
+        if edge.planar[k] {
+            gap
+        } else {
+            gap + 0.1 * deep / sin_g
+        }
+    };
+    let mut obstacles = Vec::with_capacity(triangles.len() + 2);
+    for t in triangles {
+        let mut inside = vec![*t];
+        for (n, c) in [
+            (n1, dot(n1, e0) + gap),
+            (n2, dot(n2, e0) + gap),
+            (scale(b, -1.), deep - dot(b, e0)),
+            ([0., 0., -1.], gap - bottom),
+        ] {
+            let mut rest = vec![];
+            for p in inside {
+                obstacles.extend(clip_half(p, n, c));
+                rest.extend(clip_half(p, scale(n, -1.), -c));
+            }
+            inside = rest;
+        }
+        // What ends the edge, level or sloping: a face through its end.
+        let across = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let ends = norm(across) > 0.
+            && [top, bottom].iter().any(|z| {
+                let to = sub([e0[0], e0[1], *z], t[0]);
+                across[2].abs() > 1e-6 * norm(across) && dot(unit(across), to).abs() <= gap
+            });
+        for p in inside {
+            if ends || p.iter().all(|q| q[2] >= top - gap) {
+                continue;
+            }
+            for q in clip_half(p, scale(n1, -1.), near(0) - dot(n1, e0)) {
+                obstacles.extend(clip_half(q, scale(n2, -1.), near(1) - dot(n2, e0)));
+            }
+        }
+    }
+    let side = |s: f64, z: f64| -> Vec3 {
+        [
+            e0[0] - deep * b[0] + s * deep * cos_g / sin_g * along[0],
+            e0[1] - deep * b[1] + s * deep * cos_g / sin_g * along[1],
+            z,
+        ]
+    };
+    let flat = [
+        side(-1., bottom),
+        side(1., bottom),
+        side(1., top),
+        side(-1., top),
+    ];
+    obstacles.push([flat[0], flat[1], flat[2]]);
+    obstacles.push([flat[0], flat[2], flat[3]]);
+    Ok(SideBreak {
+        start: at(-t),
+        end: at(t),
+        bottom,
+        top,
         obstacles,
     })
 }
