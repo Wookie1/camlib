@@ -208,6 +208,68 @@ class CutterCompensationTest(unittest.TestCase):
         self.assertEqual(set(nominal), {"clear"})
         self.assertIn("uncertain", checks(0.02))
 
+    def test_posted_program_is_held_clear_of_fixtures_by_the_wear_register(self):
+        from camlib.verification import Prism, Scene, StreamChecks
+        from test_lnc_mill_post import LNCMillDecoder, LNCMillPost, lnc
+
+        # A clamp beside the straight lower wall, away from the leads: the cutter's side runs at Y3.95 as programmed.
+        # The control may move it 0.02 mm nearer, and at a corner sqrt(2) times that.
+        def met(edge_y, wear):
+            footprint = PlanarRegion(
+                "clamp",
+                (Component(Boundary.polygon(((19.8, 3.7), (20.2, 3.7), (20.2, edge_y), (19.8, edge_y)))),),
+                1e-4,
+            )
+            scene = Scene("set", "1", (Prism("clamp", footprint, 6.5, 9.9),))
+            j = job(clearance_wear_mm=wear, floor_z_mm=6, retract_z_mm=13, feed_z_mm=12, radial_allowance_mm=0.05)
+            j = replace(j, setups=(replace(j.setups[0], verification=StreamChecks(scene=scene)),))
+            register = {} if wear is None else dict(max_register_wear_mm=wear)
+            m = lnc((replace(machine(j).tools[0], **register),), max_sweep_rad=1.5707963267948966)
+            options = dict(
+                post=LNCMillPost,
+                decoder=LNCMillDecoder,
+                lowering=camlib.LoweringOptions(native_arcs=True),
+            )
+            with j.post("top", machine=m, **options) as run:
+                run.wait()
+                seen = run.verification_status()['progress']
+                self.assertGreater(seen['clear'], 5)
+                return seen['violation'] + seen['uncertain']
+
+        self.assertEqual(met(3.8, 0.02), 0)
+        self.assertEqual(met(3.937, None), 0)
+        self.assertGreater(met(3.937, 0.02), 0)
+
+    def test_rust_post_holds_fixtures_clear_of_the_wear_register(self):
+        from camlib.post import post_job, post_job_input
+        from camlib.verification import Prism, Scene, StreamChecks
+
+        def posted(wear):
+            footprint = PlanarRegion(
+                "clamp",
+                (Component(Boundary.polygon(((19.8, 3.7), (20.2, 3.7), (20.2, 3.937), (19.8, 3.937)))),),
+                1e-4,
+            )
+            scene = Scene("set", "1", (Prism("clamp", footprint, 6.5, 9.9),))
+            j = job(clearance_wear_mm=wear, floor_z_mm=6, retract_z_mm=13, feed_z_mm=12, radial_allowance_mm=0.05)
+            j = replace(j, setups=(replace(j.setups[0], verification=StreamChecks(scene=scene)),))
+            m = machine(j)
+            register = {} if wear is None else dict(max_register_wear_mm=wear)
+            m = replace(
+                m,
+                tools=(replace(m.tools[0], **register),),
+                dialect=replace(m.dialect, compensated_axial_blocks=8),
+            )
+            source = post_job_input(j, "top", machine=m, accept=("unchecked_machine",))
+            # (As one who posts from Rust gives it: the operations alone say it.)
+            source["manifest"]["verification"].pop("register_wear", None)
+            return post_job(source)
+
+        self.assertTrue(posted(None)["released"])
+        held = posted(0.02)
+        self.assertFalse(held["released"])
+        self.assertTrue(held["findings"])
+
     def test_conventional_milling_is_right(self):
         j = job(cutting_sense="conventional")
         self.assertEqual(self.sides(posted_text(j, machine(j))), ["G42 D7", "G40"])

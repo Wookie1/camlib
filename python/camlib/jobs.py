@@ -1076,6 +1076,15 @@ class Job:
                     # operation: the program read back has none, and the last
                     # setup compares what all of them left.
                     config['verification'] = dict(config['verification'], swarf=[*swarfed, *own])
+                wear = [
+                    dict(operation=definition['id'], register_mm=definition['clearance_wear_mm'])
+                    for definition in definitions
+                    if definition.get('kind') == 'contour' and definition.get('clearance_wear_mm') is not None
+                ]
+                if config['verification'] is not None and wear:
+                    # The program read back has no operations to say how far
+                    # the control may shift their moves.
+                    config['verification'] = dict(config['verification'], register_wear=wear)
                 if shared is not None:
                     swarfed += [dict(walls, earlier=True) for walls in own]
             # Snapshot all authored values before spawning a native process. Native

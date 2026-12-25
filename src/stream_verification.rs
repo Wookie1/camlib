@@ -296,6 +296,29 @@ pub struct Config<G = crate::surface::SurfaceMesh> {
     /// no naming here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub swarf: Vec<SwarfWalls<G>>,
+    /// How far the controller may shift the moves of operations this run does
+    /// not plan, by their tool's wear register: those of a program read back.
+    /// The scene is held clear of that too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub register_wear: Vec<RegisterWear>,
+}
+/// An operation's bound on its tool's wear register
+/// (`ContourOperation::clearance_wear_mm`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterWear {
+    pub operation: String,
+    pub register_mm: f64,
+}
+/// The bounds that planned operations state.
+fn stated_wear(operations: &[Operation]) -> impl Iterator<Item = RegisterWear> + '_ {
+    operations.iter().filter_map(|op| match op {
+        Operation::Contour(c) => c.clearance_wear_mm.map(|register_mm| RegisterWear {
+            operation: c.id.clone(),
+            register_mm,
+        }),
+        _ => None,
+    })
 }
 impl<G> Config<G> {
     pub(crate) fn map_geometry<H, E>(
@@ -337,10 +360,21 @@ impl<G> Config<G> {
                 .into_iter()
                 .map(|w| w.map_geometry(f))
                 .collect::<Result<_, E>>()?,
+            register_wear: self.register_wear,
         })
     }
 }
 impl Config {
+    /// The checks of the program that `operations` were posted as: read back it
+    /// has no operations, so their wear registers are named.
+    pub(crate) fn of_posted(mut self, operations: &[Operation]) -> Self {
+        for wear in stated_wear(operations) {
+            if !(self.register_wear.iter()).any(|w| w.operation == wear.operation) {
+                self.register_wear.push(wear);
+            }
+        }
+        self
+    }
     pub fn validate(&self, operations: &[Operation]) -> Result<(), String> {
         if !self.motion_checks() && self.material.is_empty() && self.solid.is_none() {
             return Err("verification needs configured checks".into());
@@ -386,6 +420,18 @@ impl Config {
             {
                 return Err(format!(
                     "the swarf walls the checks allow a certified cut into must be named once each: {id:?}"
+                ));
+            }
+        }
+        for (i, wear) in self.register_wear.iter().enumerate() {
+            if !crate::tool::valid_id(&wear.operation)
+                || !(wear.register_mm.is_finite() && wear.register_mm > 0.)
+                || self.register_wear[..i]
+                    .iter()
+                    .any(|w| w.operation == wear.operation)
+            {
+                return Err(format!(
+                    "the wear register of an operation must be named once and be a positive length: {wear:?}"
                 ));
             }
         }
@@ -1620,15 +1666,9 @@ impl Runtime {
             })
             .collect::<Result<_, String>>()?;
         let mut runtime = Self {
-            wear_by_operation: manifest
-                .operations
-                .iter()
-                .filter_map(|op| match op {
-                    Operation::Contour(c) => c
-                        .clearance_wear_mm
-                        .map(|w| (c.id.clone(), crate::motion::wear_corner_reach(w))),
-                    _ => None,
-                })
+            wear_by_operation: stated_wear(&manifest.operations)
+                .chain(binding.config.register_wear.iter().cloned())
+                .map(|w| (w.operation, crate::motion::wear_corner_reach(w.register_mm)))
                 .collect(),
             scene: binding
                 .config

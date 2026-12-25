@@ -254,7 +254,8 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         initial_position_mm: decoded_initial,
         sweep: manifest.sweep,
         operations: vec![],
-        verification: manifest.verification.clone(),
+        verification: (manifest.verification.clone())
+            .map(|checks| checks.of_posted(&manifest.operations)),
         tool_change: replay_tool_change(&machine, &header)?,
         rapid_retracts: true,
         turning: None,
