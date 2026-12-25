@@ -295,31 +295,86 @@ impl Near {
             rows_of_width[(cells2 - dy * dy).isqrt()].push(dy);
         }
         let mut grown = vec![0u64; words * rows];
+        let mask_first = u64::MAX << (i[0] % 64);
+        let mask_last = u64::MAX >> (63 - i[1] % 64);
+        // Copy S into grown first; any interior bit (all 4 orthogonal
+        // neighbours also in S) has its disk covered by S U D_R(boundary),
+        // so only 4-connected boundary bits need dilation.
+        for s in 0..rows {
+            let src = (j[0] + s) * stride + w0;
+            let dst = s * words;
+            grown[dst..dst + words].copy_from_slice(&bits[src..src + words]);
+            grown[dst] &= mask_first;
+            grown[dst + words - 1] &= mask_last;
+        }
         let mut cur = vec![0u64; words];
         for s in 0..rows {
             if s.is_multiple_of(64) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
             }
-            let from = (j[0] + s) * stride + w0;
-            cur.copy_from_slice(&bits[from..from + words]);
-            cur[0] &= u64::MAX << (i[0] % 64);
-            cur[words - 1] &= u64::MAX >> (63 - i[1] % 64);
-            if cur.iter().all(|&w| w == 0) {
+            let src = (j[0] + s) * stride + w0;
+            let up = (s > 0).then(|| (j[0] + s - 1) * stride + w0);
+            let down = (s + 1 < rows).then(|| (j[0] + s + 1) * stride + w0);
+            let mut lo_w = words;
+            let mut hi_w = 0usize;
+            let mut prev_w = 0u64;
+            for w in 0..words {
+                let mut v = bits[src + w];
+                if w == 0 {
+                    v &= mask_first;
+                }
+                if w + 1 == words {
+                    v &= mask_last;
+                }
+                let mut next_w = if w + 1 < words { bits[src + w + 1] } else { 0 };
+                if w + 2 == words {
+                    next_w &= mask_last;
+                }
+                let left = (v << 1) | (prev_w >> 63);
+                let right = (v >> 1) | (next_w << 63);
+                let mut u = up.map_or(0, |o| bits[o + w]);
+                let mut d = down.map_or(0, |o| bits[o + w]);
+                if w == 0 {
+                    u &= mask_first;
+                    d &= mask_first;
+                }
+                if w + 1 == words {
+                    u &= mask_last;
+                    d &= mask_last;
+                }
+                let boundary = v & !(left & right & u & d);
+                cur[w] = boundary;
+                if boundary != 0 {
+                    if lo_w == words {
+                        lo_w = w;
+                    }
+                    hi_w = w;
+                }
+                prev_w = v;
+            }
+            if lo_w == words {
                 continue;
             }
+            let word_pad = radius.div_ceil(64);
+            let span_lo = lo_w.saturating_sub(word_pad);
+            let span_hi = (hi_w + word_pad).min(words - 1);
             for (width, dys) in rows_of_width.iter().enumerate() {
-                // `cur` is this row's set cells grown `width` cells each way.
+                // `cur` is this row's boundary bits grown `width` cells each way.
                 for &dy in dys {
                     let targets = [Some(s + dy), (dy > 0).then(|| s.checked_sub(dy)).flatten()];
                     for t in targets.into_iter().flatten().filter(|&t| t < rows) {
-                        for (o, c) in grown[t * words..(t + 1) * words].iter_mut().zip(&cur) {
+                        let base = t * words;
+                        for (o, &c) in grown[base + span_lo..=base + span_hi]
+                            .iter_mut()
+                            .zip(&cur[span_lo..=span_hi])
+                        {
                             *o |= c;
                         }
                     }
                 }
                 if width < radius {
-                    let mut below = 0u64;
-                    for w in 0..words {
+                    let mut below = if span_lo > 0 { cur[span_lo - 1] } else { 0 };
+                    for w in span_lo..=span_hi {
                         let old = cur[w];
                         let above = if w + 1 < words { cur[w + 1] } else { 0 };
                         cur[w] = old | old << 1 | below >> 63 | old >> 1 | above << 63;
@@ -375,7 +430,10 @@ struct LinkBuckets {
 }
 impl LinkQueue for LinkBuckets {
     fn push(&mut self, key: u64, cell: usize) {
-        let band = (key >> 10) as usize;
+        // 1/16-cell bands (64 ticks of 1/1024): every pushed step adds at
+        // least 1024 ticks (16 bands), so band >= next still holds while
+        // keeping per-band sorts ~16x smaller.
+        let band = (key >> 6) as usize;
         debug_assert!(band >= self.next || self.next == 0);
         if band >= self.bands.len() {
             self.bands.resize_with(band + 1, Vec::new);
@@ -496,6 +554,12 @@ fn link_search(
     let mut dist = vec![f64::INFINITY; n];
     let mut prev = vec![usize::MAX; n];
     let mut at_goal = None;
+    let (goal_i, goal_j) = (goal % size[0], goal / size[0]);
+    let limit_ticks = if limit.is_finite() {
+        Some((limit * 1024.).ceil() as u64 + 1)
+    } else {
+        None
+    };
     dist[start] = 0.;
     queue.push(0, start);
     let mut taken = 0usize;
@@ -533,12 +597,21 @@ fn link_search(
             // first, since most neighbours are (the answer is the same in
             // either order).
             let nd = d + step;
-            if nd >= dist[nk] || nd.is_nan() || !enter(ni, nj, d) {
+            if nd >= dist[nk] || nd.is_nan() {
+                continue;
+            }
+            let key = (nd * 1024.) as u64;
+            if let Some(cap) = limit_ticks
+                && key + link_distance(ni.abs_diff(goal_i), nj.abs_diff(goal_j)) > cap
+            {
+                continue;
+            }
+            if !enter(ni, nj, d) {
                 continue;
             }
             dist[nk] = nd;
             prev[nk] = k;
-            queue.push((nd * 1024.) as u64, nk);
+            queue.push(key, nk);
         }
     }
     Ok((dist, prev, at_goal))
@@ -1486,25 +1559,41 @@ impl Layer {
         let row = |j: usize| &bits[j * stride..(j + 1) * stride];
         let cx = |i: usize| g.x0 + (i as f64 + 0.5) * g.c;
         let cy = |j: usize| g.y0 + (j as f64 + 0.5) * g.c;
+        let (w0, w1) = (lo[0] / 64, hi[0] / 64);
+        let mask0 = u64::MAX << (lo[0] % 64);
+        let mask1 = u64::MAX >> (63 - hi[0] % 64);
+        let row_nonempty = |rj: &[u64]| -> bool {
+            if w0 == w1 {
+                (rj[w0] & mask0 & mask1) != 0
+            } else {
+                if (rj[w0] & mask0) != 0 || (rj[w1] & mask1) != 0 {
+                    return true;
+                }
+                rj[w0 + 1..w1].iter().any(|&w| w != 0)
+            }
+        };
         let mut bound = rad * rad * (1. + DISTANCE_SLACK);
         let column = ((p[0] - g.x0) / g.c - 0.5).round();
+        let ic_full = column.clamp(lo[0] as f64, hi[0] as f64) as usize;
         let look = |j: usize, bound: &mut f64| {
-            let dy = cy(j) - p[1];
-            let h2 = *bound - dy * dy;
-            if h2 < 0. {
+            let rj = row(j);
+            if !row_nonempty(rj) {
                 return;
             }
-            let Some((i0, i1)) = g.span(g.x0, p[0], h2.sqrt(), lo[0], hi[0]) else {
+            let dy = cy(j) - p[1];
+            let dy2 = dy * dy;
+            if dy2 > *bound {
                 return;
-            };
-            let ic = column.clamp(i0 as f64, i1 as f64) as usize;
-            let sides = [
-                bit_at_or_below(row(j), ic, i0),
-                bit_at_or_above(row(j), ic, i1),
-            ];
-            for i in sides.into_iter().flatten() {
+            }
+            // The nearest set bit on row j to column `ic_full` in [lo[0], hi[0]]
+            // minimizes dx^2 on this row without needing sqrt or g.span.
+            if let Some(i) = bit_at_or_below(rj, ic_full, lo[0]) {
                 let dx = cx(i) - p[0];
-                *bound = bound.min(dx * dx + dy * dy);
+                *bound = bound.min(dx * dx + dy2);
+            }
+            if let Some(i) = bit_at_or_above(rj, ic_full, hi[0]) {
+                let dx = cx(i) - p[0];
+                *bound = bound.min(dx * dx + dy2);
             }
         };
         let middle = ((p[1] - g.y0) / g.c - 0.5)
@@ -1540,23 +1629,52 @@ impl Layer {
         let within = bound * (1. + DISTANCE_SLACK);
         let (j0, j1) = g.span(g.y0, p[1], within.sqrt(), lo[1], hi[1])?;
         let mut best: Option<(usize, Point, f64)> = None;
+        let mut consider = |i: usize, j: usize, x: f64, y: f64| {
+            let d = metallic::hypot(x - p[0], y - p[1]);
+            if d <= rad {
+                let idx = g.idx(i, j);
+                if best.is_none_or(|(bi, _, b)| d < b || (d == b && idx < bi)) {
+                    best = Some((idx, [x, y], d));
+                }
+            }
+        };
         for j in j0..=j1 {
+            let rj = row(j);
+            if !row_nonempty(rj) {
+                continue;
+            }
             let y = cy(j);
             let h2 = within - (y - p[1]) * (y - p[1]);
             if h2 < 0. {
                 continue;
             }
-            let Some((i0, i1)) = g.span(g.x0, p[0], h2.sqrt(), lo[0], hi[0]) else {
-                continue;
-            };
-            let mut from = i0;
-            while let Some(i) = bit_at_or_above(row(j), from, i1) {
+            // Scan outward from the column nearest p[0] and stop as soon as
+            // dx^2 exceeds h2; tie-breaking by grid index matches row-major scan.
+            let mut down = Some(ic_full);
+            while let Some(at) = down {
+                let Some(i) = bit_at_or_below(rj, at, lo[0]) else {
+                    break;
+                };
                 let x = cx(i);
-                let d = metallic::hypot(x - p[0], y - p[1]);
-                if d <= rad && best.is_none_or(|(_, _, b)| d < b) {
-                    best = Some((g.idx(i, j), [x, y], d));
+                let dx = x - p[0];
+                if dx * dx > h2 {
+                    break;
                 }
-                from = i + 1;
+                consider(i, j, x, y);
+                down = i.checked_sub(1).filter(|&next| next >= lo[0]);
+            }
+            let mut up = ic_full + 1;
+            while up <= hi[0] {
+                let Some(i) = bit_at_or_above(rj, up, hi[0]) else {
+                    break;
+                };
+                let x = cx(i);
+                let dx = x - p[0];
+                if dx * dx > h2 {
+                    break;
+                }
+                consider(i, j, x, y);
+                up = i + 1;
             }
         }
         best
@@ -1577,24 +1695,46 @@ impl Layer {
         let Some((j0, j1)) = g.span(g.y0, p[1], within.sqrt(), lo[1], hi[1]) else {
             return false;
         };
+        let (w0, w1) = (lo[0] / 64, hi[0] / 64);
+        let mask0 = u64::MAX << (lo[0] % 64);
+        let mask1 = u64::MAX >> (63 - hi[0] % 64);
+        let ic = ((p[0] - g.x0) / g.c - 0.5)
+            .round()
+            .clamp(lo[0] as f64, hi[0] as f64) as usize;
         for j in j0..=j1 {
+            let row = &bits[j * stride..(j + 1) * stride];
+            let nonempty = if w0 == w1 {
+                (row[w0] & mask0 & mask1) != 0
+            } else {
+                (row[w0] & mask0) != 0
+                    || (row[w1] & mask1) != 0
+                    || row[w0 + 1..w1].iter().any(|&w| w != 0)
+            };
+            if !nonempty {
+                continue;
+            }
             let y = g.y0 + (j as f64 + 0.5) * g.c;
             let h2 = within - (y - p[1]) * (y - p[1]);
             if h2 < 0. {
                 continue;
             }
-            let Some((i0, i1)) = g.span(g.x0, p[0], h2.sqrt(), lo[0], hi[0]) else {
-                continue;
-            };
-            let row = &bits[j * stride..(j + 1) * stride];
-            let mut from = i0;
-            while let Some(i) = bit_at_or_above(row, from, i1) {
+            // If the set bits closest to p[0] on either side of ic are farther
+            // than limit, no other set bit on this row can be within limit.
+            for i in [
+                bit_at_or_below(row, ic, lo[0]),
+                bit_at_or_above(row, ic, hi[0]),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 let x = g.x0 + (i as f64 + 0.5) * g.c;
-                let d = metallic::hypot(x - p[0], y - p[1]);
-                if d <= rad && d <= limit {
-                    return true;
+                let dx = x - p[0];
+                if dx * dx <= h2 {
+                    let d = metallic::hypot(dx, y - p[1]);
+                    if d <= rad && d <= limit {
+                        return true;
+                    }
                 }
-                from = i + 1;
             }
         }
         false
@@ -1808,7 +1948,12 @@ fn area(cells: &[Point], p: Point, r: f64, c: f64) -> f64 {
             n += 1.;
             continue;
         }
-        n += ((r - dx.hypot(dy)) / c + 0.5).clamp(0., 1.);
+        let d = if d2.is_normal() {
+            d2.sqrt()
+        } else {
+            dx.hypot(dy)
+        };
+        n += ((r - d) / c + 0.5).clamp(0., 1.);
     }
     #[cfg(test)]
     assert_eq!((n * c * c).to_bits(), area_plain(cells, p, r, c).to_bits());
@@ -1917,7 +2062,12 @@ fn area_of(cells: &[LoadCell], p: Point, r: f64, c: f64) -> f64 {
             n += 1.;
             continue;
         }
-        n += ((r - dx.hypot(dy)) / c + 0.5).clamp(0., 1.);
+        let d = if d2.is_normal() {
+            d2.sqrt()
+        } else {
+            dx.hypot(dy)
+        };
+        n += ((r - d) / c + 0.5).clamp(0., 1.);
     }
     n * c * c
 }
@@ -1950,6 +2100,7 @@ fn rim_contact(near: f64, far: f64, r: f64, c: f64) -> f64 {
 /// `step_load` over a step's cells (`step_cells`).
 fn step_load_of(cells: &[LoadCell], p: Point, u: Point, r: f64, c: f64) -> (f64, f64) {
     let (full, none) = smoothing_band(r, c, 2.5);
+    let (_, area_none) = smoothing_band(r, c, 0.5);
     let (mut inside, mut rings) = (0., [0.; 2]);
     for cell in cells {
         let q = match *cell {
@@ -1968,10 +2119,18 @@ fn step_load_of(cells: &[LoadCell], p: Point, u: Point, r: f64, c: f64) -> (f64,
             inside += 1.;
             continue;
         }
-        let d = v[0].hypot(v[1]);
+        let fwd = v[0] * u[0] + v[1] * u[1] >= 0.;
+        if !fwd && d2 >= area_none {
+            continue;
+        }
+        let d = if d2.is_normal() {
+            d2.sqrt()
+        } else {
+            v[0].hypot(v[1])
+        };
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
-        if v[0] * u[0] + v[1] * u[1] >= 0. {
+        if fwd {
             let [near, far] = ring_counts(d, within, r, c);
             rings[0] += near;
             rings[1] += far;
@@ -2041,7 +2200,13 @@ fn smoothing_band(r: f64, c: f64, outside: f64) -> (f64, f64) {
 fn area_plain(cells: &[Point], p: Point, r: f64, c: f64) -> f64 {
     let mut n = 0.;
     for q in cells {
-        let d = (q[0] - p[0]).hypot(q[1] - p[1]);
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let d2 = dx * dx + dy * dy;
+        let d = if d2.is_normal() {
+            d2.sqrt()
+        } else {
+            dx.hypot(dy)
+        };
         n += ((r - d) / c + 0.5).clamp(0., 1.);
     }
     n * c * c
@@ -2074,7 +2239,11 @@ fn step_load(cells: &[Point], p: Point, u: Point, r: f64, c: f64) -> (f64, f64) 
             inside += 1.;
             continue;
         }
-        let d = v[0].hypot(v[1]);
+        let d = if d2.is_normal() {
+            d2.sqrt()
+        } else {
+            v[0].hypot(v[1])
+        };
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
         if v[0] * u[0] + v[1] * u[1] >= 0. {
@@ -2101,7 +2270,12 @@ fn step_load_plain(cells: &[Point], p: Point, u: Point, r: f64, c: f64) -> (f64,
     let (mut inside, mut rings) = (0., [0.; 2]);
     for q in cells {
         let v = [q[0] - p[0], q[1] - p[1]];
-        let d = v[0].hypot(v[1]);
+        let d2 = v[0] * v[0] + v[1] * v[1];
+        let d = if d2.is_normal() {
+            d2.sqrt()
+        } else {
+            v[0].hypot(v[1])
+        };
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
         if v[0] * u[0] + v[1] * u[1] >= 0. {
@@ -4381,7 +4555,7 @@ impl EngagementFrontPlan {
             size,
             start,
             goal,
-            limit,
+            limit.min(corridor as f64 / 1024.),
             |i, j, d| inside(i, j) && enter(i, j, d),
             cancel,
         )?;
@@ -12726,5 +12900,121 @@ mod tests {
             assert!(taken <= most + 1e-6, "{taken} over {most}: {s:?}");
         }
         assert!(thinned > 0, "no arc was thinned");
+    }
+
+    #[test]
+    fn differential_near_boundary_dilation_matches_full_dilation() {
+        // Exact reference dilation (dilating every set bit in the window
+        // without the boundary-only or word-span optimizations).
+        fn reference_near(
+            bits: &[u64],
+            stride: usize,
+            i: [usize; 2],
+            j: [usize; 2],
+            cells2: usize,
+        ) -> Vec<u64> {
+            let (w0, w1) = (i[0] / 64, i[1] / 64);
+            let (words, rows) = (w1 - w0 + 1, j[1] - j[0] + 1);
+            let radius = cells2.isqrt();
+            let mut rows_of_width = vec![vec![]; radius + 1];
+            for dy in 0..=radius {
+                rows_of_width[(cells2 - dy * dy).isqrt()].push(dy);
+            }
+            let mut grown = vec![0u64; words * rows];
+            let mut cur = vec![0u64; words];
+            for s in 0..rows {
+                let from = (j[0] + s) * stride + w0;
+                cur.copy_from_slice(&bits[from..from + words]);
+                cur[0] &= u64::MAX << (i[0] % 64);
+                cur[words - 1] &= u64::MAX >> (63 - i[1] % 64);
+                if cur.iter().all(|&w| w == 0) {
+                    continue;
+                }
+                for (width, dys) in rows_of_width.iter().enumerate() {
+                    for &dy in dys {
+                        let targets = [Some(s + dy), (dy > 0).then(|| s.checked_sub(dy)).flatten()];
+                        for t in targets.into_iter().flatten().filter(|&t| t < rows) {
+                            for (o, c) in grown[t * words..(t + 1) * words].iter_mut().zip(&cur) {
+                                *o |= c;
+                            }
+                        }
+                    }
+                    if width < radius {
+                        let mut below = 0u64;
+                        for w in 0..words {
+                            let old = cur[w];
+                            let above = if w + 1 < words { cur[w + 1] } else { 0 };
+                            cur[w] = old | old << 1 | below >> 63 | old >> 1 | above << 63;
+                            below = old;
+                        }
+                    }
+                }
+            }
+            grown
+        }
+
+        let stride = 4usize;
+        let nrows = 80usize;
+        let set_bit = |buf: &mut [u64], x: usize, y: usize| {
+            buf[y * stride + x / 64] |= 1u64 << (x % 64);
+        };
+        let mut patterns: Vec<(&str, Vec<u64>)> = Vec::new();
+        // 1. Solid filled block (almost all interior bits) + bits outside window.
+        let mut solid = vec![0u64; stride * nrows];
+        for y in 0..nrows {
+            for x in 0..stride * 64 {
+                if (10..210).contains(&x) && (8..72).contains(&y) {
+                    set_bit(&mut solid, x, y);
+                }
+            }
+        }
+        patterns.push(("solid_block", solid));
+        // 2. Thin 1-cell horizontal & vertical slivers across word boundaries.
+        let mut slivers = vec![0u64; stride * nrows];
+        for x in 55..140 {
+            set_bit(&mut slivers, x, 30);
+        }
+        for y in 5..75 {
+            set_bit(&mut slivers, 63, y);
+            set_bit(&mut slivers, 64, y);
+            set_bit(&mut slivers, 127, y);
+        }
+        patterns.push(("word_boundary_slivers", slivers));
+        // 3. Checkerboard + pseudo-random bits including window borders.
+        let mut mixed = vec![0u64; stride * nrows];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for y in 0..nrows {
+            for w in 0..stride {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                mixed[y * stride + w] = if y < 20 {
+                    0x5555_5555_5555_5555u64 << (y % 2)
+                } else {
+                    state
+                };
+            }
+        }
+        patterns.push(("checker_and_random", mixed));
+
+        let windows: &[([usize; 2], [usize; 2])] = &[
+            ([5, 40], [3, 25]),   // single word, unaligned
+            ([63, 64], [10, 40]), // 2 words, 1 bit on each side of word seam
+            ([61, 130], [0, 79]), // 3 words, full height
+            ([1, 254], [5, 74]),  // 4 words, nearly full width
+        ];
+        for (name, bits) in &patterns {
+            for &(iw, jw) in windows {
+                for cells2 in [0usize, 1, 2, 5, 25, 4096, 4225] {
+                    let got =
+                        Near::new(bits, stride, iw, jw, cells2, &crate::stock::NEVER).unwrap();
+                    let want = reference_near(bits, stride, iw, jw, cells2);
+                    assert_eq!(
+                        got.grown, want,
+                        "Near::new mismatch on {name}, iw={iw:?}, jw={jw:?}, cells2={cells2}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1400,12 +1400,29 @@ impl EngagementScene {
         let mut contact_upper = parent.map_or(TAU, |held| held.contact_upper);
         let mut tested = held.is_some().then(Vec::new);
         let mut side_proved = *whole_side_proved;
-        let x_bounds = span.projection([1., 0.]);
-        let y_bounds = span.projection([0., 1.]);
         let bounds = [
-            [x_bounds[0] - r - numeric, y_bounds[0] - r - numeric],
-            [x_bounds[1] + r + numeric, y_bounds[1] + r + numeric],
+            [x[0] - r - numeric, y[0] - r - numeric],
+            [x[1] + r + numeric, y[1] + r + numeric],
         ];
+        let early_exit = span.a == 0. && span.b == 1. && max_angle_deg < 360.;
+        let mut interval_terms = intervals.len();
+        if early_exit && !intervals.is_empty() {
+            compact_intervals(&mut intervals);
+            let (sp, upper) = interval_metric_bound(
+                &intervals,
+                forbidden,
+                side_proved,
+                metric,
+                contact_upper,
+                interval_terms,
+            );
+            side_proved = sp;
+            if let Some(u) = sufficient_metric_bound(metric, side_proved, upper, max_angle_deg) {
+                return Ok(Some(u));
+            }
+        }
+        let mut prev_len = intervals.len();
+        let mut next_check = prev_len + 4;
         if let Metric::WrongSide { material_on_right } = metric
             && REFUTE
             && !side_proved
@@ -1607,9 +1624,7 @@ impl EngagementScene {
                     }
                     if sweep.abs() >= TAU && radius <= h {
                         disk_intervals(p, r, c, radius + h, pad, &mut intervals);
-                        continue;
-                    }
-                    if let Some(clear) = angular::arc_tube(
+                    } else if let Some(clear) = angular::arc_tube(
                         p,
                         r,
                         angular::ArcTube {
@@ -1626,61 +1641,83 @@ impl EngagementScene {
                         support.sector.as_ref(),
                     ) {
                         clear.append_to(&mut intervals);
-                        continue;
-                    }
-                    let mut events = vec![0., TAU];
-                    circle_events(p, r, c, radius + h, &mut events);
-                    if radius > h {
-                        circle_events(p, r, c, radius - h, &mut events);
-                    }
-                    if sweep.abs() < TAU {
-                        for endpoint in [a, b] {
-                            circle_events(p, r, endpoint, h, &mut events);
+                    } else {
+                        let mut events = vec![0., TAU];
+                        circle_events(p, r, c, radius + h, &mut events);
+                        if radius > h {
+                            circle_events(p, r, c, radius - h, &mut events);
                         }
-                        // Infinite ray lines include all possible angular-sector
-                        // transitions; opposite-ray roots only overpartition.
-                        let shrink = (numeric / radius).min(0.1);
-                        for theta in [
-                            angle + sweep.signum() * shrink,
-                            angle + sweep - sweep.signum() * shrink,
-                        ] {
-                            let normal = [-theta.sin(), theta.cos()];
-                            line_events(
-                                [
-                                    r * normal[0],
-                                    r * normal[1],
-                                    dot([c[0] - p[0], c[1] - p[1]], normal),
-                                ],
-                                &mut events,
-                            );
-                        }
-                    }
-                    partition(
-                        events,
-                        pad,
-                        |theta| {
-                            let q = [p[0] + r * theta.cos(), p[1] + r * theta.sin()];
-                            if sweep.abs() < TAU && (distance(q, a) < h || distance(q, b) < h) {
-                                return true;
+                        if sweep.abs() < TAU {
+                            for endpoint in [a, b] {
+                                circle_events(p, r, endpoint, h, &mut events);
                             }
-                            let d = [q[0] - c[0], q[1] - c[1]];
-                            let travel = if sweep > 0. {
-                                (d[1].atan2(d[0]) - angle).rem_euclid(TAU)
-                            } else {
-                                (angle - d[1].atan2(d[0])).rem_euclid(TAU)
-                            };
+                            // Infinite ray lines include all possible angular-sector
+                            // transitions; opposite-ray roots only overpartition.
                             let shrink = (numeric / radius).min(0.1);
-                            (sweep.abs() >= TAU
-                                || (travel > shrink && travel < sweep.abs() - shrink))
-                                && (d[0].hypot(d[1]) - radius).abs() < h
-                        },
-                        &mut intervals,
-                    );
+                            for theta in [
+                                angle + sweep.signum() * shrink,
+                                angle + sweep - sweep.signum() * shrink,
+                            ] {
+                                let normal = [-theta.sin(), theta.cos()];
+                                line_events(
+                                    [
+                                        r * normal[0],
+                                        r * normal[1],
+                                        dot([c[0] - p[0], c[1] - p[1]], normal),
+                                    ],
+                                    &mut events,
+                                );
+                            }
+                        }
+                        partition(
+                            events,
+                            pad,
+                            |theta| {
+                                let q = [p[0] + r * theta.cos(), p[1] + r * theta.sin()];
+                                if sweep.abs() < TAU && (distance(q, a) < h || distance(q, b) < h) {
+                                    return true;
+                                }
+                                let d = [q[0] - c[0], q[1] - c[1]];
+                                let travel = if sweep > 0. {
+                                    (d[1].atan2(d[0]) - angle).rem_euclid(TAU)
+                                } else {
+                                    (angle - d[1].atan2(d[0])).rem_euclid(TAU)
+                                };
+                                let shrink = (numeric / radius).min(0.1);
+                                (sweep.abs() >= TAU
+                                    || (travel > shrink && travel < sweep.abs() - shrink))
+                                    && (d[0].hypot(d[1]) - radius).abs() < h
+                            },
+                            &mut intervals,
+                        );
+                    }
                 }
+            }
+            let added = intervals.len() - prev_len;
+            if added > 0 {
+                interval_terms += added;
+                if early_exit && intervals.len() >= next_check {
+                    compact_intervals(&mut intervals);
+                    let (sp, upper) = interval_metric_bound(
+                        &intervals,
+                        forbidden,
+                        side_proved,
+                        metric,
+                        contact_upper,
+                        interval_terms,
+                    );
+                    side_proved = sp;
+                    if let Some(u) =
+                        sufficient_metric_bound(metric, side_proved, upper, max_angle_deg)
+                    {
+                        return Ok(Some(u));
+                    }
+                    next_check = intervals.len() + 6;
+                }
+                prev_len = intervals.len();
             }
         }
         intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-        let interval_terms = intervals.len();
         let upper = interval_metric_bound(
             &intervals,
             forbidden,
@@ -1702,6 +1739,22 @@ impl EngagementScene {
         }
         Ok(Some(upper))
     }
+}
+
+/// Sort and merge overlapping intervals in place (exact union).
+fn compact_intervals(intervals: &mut Vec<[f64; 2]>) {
+    intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut write = 0usize;
+    for read in 0..intervals.len() {
+        let cur = intervals[read];
+        if write > 0 && cur[0] <= intervals[write - 1][1] {
+            intervals[write - 1][1] = intervals[write - 1][1].max(cur[1]);
+        } else {
+            intervals[write] = cur;
+            write += 1;
+        }
+    }
+    intervals.truncate(write);
 }
 
 /// Sorted intervals joined where they meet, and what they leave open of the
@@ -4239,6 +4292,212 @@ mod full_column_tests {
                                 .unwrap(),
                             expected,
                             "{p:?}/{extent}/{z}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn differential_early_exit_and_compaction_match_full_scan() {
+        // 1. compact_intervals produces the exact same merged union as merged()
+        //    on unsorted, touching, overlapping, and nested intervals.
+        let cases: &[&[[f64; 2]]] = &[
+            &[],
+            &[[0.5, 1.0]],
+            &[[2.0, 3.0], [0.0, 1.0], [1.0, 2.0]],
+            &[[0.2, 2.5], [0.5, 1.0], [2.4, 3.1], [4.0, 5.0], [4.2, 4.8]],
+            &[[0.0, TAU], [1.0, 2.0]],
+        ];
+        for raw in cases {
+            let mut sorted = raw.to_vec();
+            sorted.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+            let (expected_closed, expected_open) = merged(&sorted);
+            let mut compacted = raw.to_vec();
+            compact_intervals(&mut compacted);
+            let (got_closed, got_open) = merged(&compacted);
+            assert_eq!(got_closed, expected_closed);
+            assert_eq!(got_open, expected_open);
+        }
+
+        // 2. Compare angular_bound with early exit (max_angle_deg < 360) against
+        //    the un-short-circuited full scan (max_angle_deg = 360) on grazing
+        //    contact, narrow passages, arcs, and engagement-limit boundaries.
+        let mk_motion = |curve: Curve| Motion {
+            id: 1,
+            operation: "diff".into(),
+            tool: "t".into(),
+            kind: MoveKind::Cut,
+            feed_mm_min: Some(100.),
+            curve,
+            axis: Default::default(),
+        };
+        let mk_line = |a: [f64; 2], b: [f64; 2]| {
+            mk_motion(Curve::Line {
+                start: [a[0], a[1], 5.],
+                end: [b[0], b[1], 5.],
+            })
+        };
+        let mk_stock = || StockSpec {
+            version: 1,
+            units: "mm".into(),
+            min_mm: [0., 0., 0.],
+            max_mm: [200., 100., 10.],
+            cell_size_mm: 1.,
+            max_cells: 100_000,
+        };
+        let options = EngagementOptions::default();
+        let r = 5.0;
+        let scenarios: Vec<(&str, Vec<Motion>, Motion)> = vec![
+            (
+                "grazing_tiny_step",
+                vec![mk_line([-20., 50.], [220., 50.])],
+                mk_line([20., 50.002], [180., 50.002]),
+            ),
+            (
+                "grazing_medium_step",
+                vec![mk_line([-20., 50.], [220., 50.])],
+                mk_line([20., 51.5], [180., 51.5]),
+            ),
+            (
+                "narrow_passage_between_two_cleared_lanes",
+                vec![
+                    mk_line([-20., 44.0], [220., 44.0]),
+                    mk_line([-20., 56.0], [220., 56.0]),
+                ],
+                mk_line([20., 50.0], [180., 50.0]),
+            ),
+            (
+                "tight_channel_overlapping_clearances",
+                vec![
+                    mk_line([-20., 45.2], [220., 45.2]),
+                    mk_line([-20., 54.8], [220., 54.8]),
+                ],
+                mk_line([20., 50.0], [180., 50.0]),
+            ),
+            (
+                "multi_support_curved_entry",
+                (0..12)
+                    .map(|k| {
+                        let y = 30. + k as f64 * 1.8;
+                        mk_line([10., y], [190., y])
+                    })
+                    .collect(),
+                mk_motion(Curve::Arc {
+                    start: [80., 52., 5.],
+                    end: [100., 52., 5.],
+                    center: [90., 52., 5.],
+                    plane: Plane::Xy,
+                    sweep_rad: -PI,
+                }),
+            ),
+        ];
+
+        for (name, cleared, test_move) in scenarios {
+            let supports: Vec<_> = cleared
+                .iter()
+                .map(|m| ClearedSweep::from_motion(m, r, 1e-5).unwrap())
+                .collect();
+            let scene = EngagementScene::new(mk_stock(), supports).unwrap();
+            let path = test_move.curve.prepare(1e-5).unwrap();
+            let span = Span {
+                motion: &test_move,
+                path: &path,
+                a: 0.,
+                b: 1.,
+                error: 1e-5,
+            };
+            for metric in [Metric::Total, Metric::Leading] {
+                // Full scan (max_angle_deg = 0 disables all early exits for positive engagement).
+                let mut ref_report = EngagementReport {
+                    status: EngagementStatus::Bounded,
+                    upper_angle_deg: 0.,
+                    nodes: 0,
+                    support_tests: 0,
+                    index_visits: 0,
+                    maximum_depth: 0,
+                    reason: None,
+                };
+                let mut side = false;
+                let ref_bound_rad = scene
+                    .angular_bound::<false>(
+                        &span,
+                        r,
+                        &mut ref_report,
+                        100_000,
+                        metric,
+                        0.,
+                        &mut side,
+                        None,
+                        None,
+                        &crate::stock::NEVER,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let ref_deg = ref_bound_rad.to_degrees().min(360.);
+                assert!(
+                    ref_deg > 0.,
+                    "{name} {metric:?} expected positive engagement"
+                );
+                // Check limits straddling the exact root bound (in degrees).
+                for delta in [-5.0, -0.1, -1e-4, 1e-4, 0.1, 5.0] {
+                    let limit_deg = (ref_deg + delta).clamp(0.01, 359.99);
+                    let mut fast_report = EngagementReport {
+                        status: EngagementStatus::Bounded,
+                        upper_angle_deg: 0.,
+                        nodes: 0,
+                        support_tests: 0,
+                        index_visits: 0,
+                        maximum_depth: 0,
+                        reason: None,
+                    };
+                    let mut fast_side = false;
+                    let fast_bound_rad = scene
+                        .angular_bound::<false>(
+                            &span,
+                            r,
+                            &mut fast_report,
+                            100_000,
+                            metric,
+                            limit_deg,
+                            &mut fast_side,
+                            None,
+                            None,
+                            &crate::stock::NEVER,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let fast_deg = fast_bound_rad.to_degrees().min(360.);
+                    // Early exit is sound: it can only stop once the upper bound
+                    // is already <= limit_deg, so the root-level pass/fail
+                    // decision must match the full scan identically and never
+                    // understate the full-scan bound.
+                    assert_eq!(
+                        fast_deg <= limit_deg,
+                        ref_deg <= limit_deg,
+                        "{name} {metric:?} limit={limit_deg} ref={ref_deg} fast={fast_deg}"
+                    );
+                    assert!(
+                        fast_bound_rad + 1e-9 >= ref_bound_rad,
+                        "{name} {metric:?} early exit understated bound: fast={fast_bound_rad} < ref={ref_bound_rad}"
+                    );
+                    // Also check full public check / check_leading decision agrees
+                    // on clear vs exceeded.
+                    let pub_res = match metric {
+                        Metric::Total => scene
+                            .check(&test_move, r, limit_deg, options, &crate::stock::NEVER)
+                            .unwrap(),
+                        Metric::Leading => scene
+                            .check_leading(&test_move, r, limit_deg, options, &crate::stock::NEVER)
+                            .unwrap(),
+                        Metric::WrongSide { .. } => unreachable!(),
+                    };
+                    if ref_deg <= limit_deg {
+                        assert_eq!(
+                            pub_res.status,
+                            EngagementStatus::Bounded,
+                            "{name} {limit_deg}"
                         );
                     }
                 }

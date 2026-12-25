@@ -733,3 +733,42 @@ class FrontStreamTest(unittest.TestCase):
                     prefixes.append(sim.state.heights.tobytes())
             self.assertEqual(prefixes[0], prefixes[1])
             self.assertFalse(list(Path(directory).rglob("*.tmp")))
+
+    def test_multi_layer_adaptive_after_partial_pre_cut_never_plunges_into_stock(self):
+        """A preliminary op clearing to Z9 before a 2-layer adaptive pocket to Z6.5 must never
+        plunge straight into uncut stock on the second layer."""
+        c = dict(example().adaptive_job())
+        op = c["operations"][0]
+        c["operations"] = (
+            replace(op, id="pre", floor_z_mm=9),
+            replace(op, floor_z_mm=6.5, stepdown_mm=2),
+        )
+        second_op_line_plunges = []
+        with Simulation(**c) as sim:
+            prev_vol = sim.state.volume()
+            for update in sim.run_operations():
+                if not hasattr(update, "motion"):
+                    continue
+                cur_vol = sim.state.volume()
+                motion = update.motion
+                if motion["kind"] == "plunge" and motion["curve"]["kind"] == "line":
+                    removed_lower = cur_vol["removed_lower_mm3"] - prev_vol["removed_lower_mm3"]
+                    self.assertEqual(
+                        removed_lower,
+                        0.0,
+                        f"straight plunge removed definite stock ({removed_lower} mm3): {motion}",
+                    )
+                    if motion["operation"] == op.id:
+                        second_op_line_plunges.append((motion["curve"]["end"][2], update.changed_count))
+                        self.assertEqual(
+                            update.changed_count,
+                            0,
+                            f"second-op straight plunge touched stock: {motion}",
+                        )
+                prev_vol = cur_vol
+            self.assertTrue(sim.state.finished)
+        # First layer of second op clears 9->8 (plunge stops above Z9), second layer clears 8->6.5
+        # (plunge stops above Z8, never plunging down to Z7.25).
+        self.assertGreaterEqual(len(second_op_line_plunges), 2)
+        self.assertGreaterEqual(second_op_line_plunges[0][0], 9.0)
+        self.assertGreaterEqual(second_op_line_plunges[1][0], 8.0)
