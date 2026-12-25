@@ -293,8 +293,24 @@ class RecordedRun:
             end, complete = end + next_length, complete + 1
         return self.directory / "motions.bin", offset, end - offset, complete
 
-    def motion_time(self, index):
-        return self._entry(index)[2:]
+    def motion_time(self, index, files=None):
+        return self._entry(index, files)[2:]
+
+    def iter_chunks(self, count=None):
+        """Yield (frame, start_s, end_s) for motions 0..count using kept-open journal files."""
+        if count is not None and type(count) is not int:
+            raise TypeError("count must be an integer or None")
+        with self._condition:
+            available = self._available
+        limit = available if count is None else count
+        if not 0 <= limit <= available:
+            raise NotReady("retained motion has not been published")
+        with _JournalFiles(self.directory) as files:
+            for index in range(limit):
+                offset, length, start, end = self._entry(index, files)
+                if offset + length > files.size("motions.bin"):
+                    raise ProtocolError("retained frame extent is missing")
+                yield Frame.parse(files.read("motions.bin", offset, length)), start, end
 
     def checkpoint_path(self, complete):
         return self.directory / f"{complete:016x}.checkpoint.gz"
