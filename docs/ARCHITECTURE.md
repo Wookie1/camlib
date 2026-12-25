@@ -395,7 +395,16 @@ none (its columns reach its box's faces).
   distance and the triangle's own slope, greatest at a vertex. On a fine
   mesh under a tangent finishing pass the top alone keeps every triangle
   within millimetres of the contact (the triangle's own rise is more than
-  the gap there); the tangent bound keeps the few at the contact. A corner
+  the gap there); the tangent bound keeps the few at the contact. Sections
+  whose lowest height sits above the entire mesh are pruned before selecting
+  the bin-visit radius, and bins whose `bin_max_z` lies below the tool are
+  skipped without scanning their triangles. Each move's mesh proof is bounded
+  by separate per-move budgets (`flat::ProofBudget`, #755): traversal work
+  (visited bins, scanned triangle indices including duplicates, and
+  per-section preliminary rejections, polled for cancellation every 256
+  visits) and expensive contact evaluations, replacing a whole-mesh upfront
+  product so dense local meshes are not stopped prematurely with `WorkLimit`
+  while keeping traversal CPU and cancellation bounded. A corner
   smaller than the erosion
   falls back to the enclosing flat end, which is sound but conservative. For a
   pointed section, the radius shrinks by `a`, the slope stays fixed, and the

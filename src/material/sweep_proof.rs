@@ -55,7 +55,7 @@
 //! proven (the stream started there, or resumed from a producer checkpoint
 //! that kept this proof's state, #108), and never from a definite gouge.
 use super::*;
-use crate::flat::{Index, Section, enclosing_end, enclosing_sections};
+use crate::flat::{Index, ProofBudget, Section, VisitStop, enclosing_end, enclosing_sections};
 use crate::motion::{Curve, Motion, Plane, Vec3};
 use crate::multiaxis::swarf::{CertifiedWalls, WallDeviation};
 use crate::tool::PreparedAssembly;
@@ -848,7 +848,9 @@ impl SweepProof {
         };
         let a = proof.erosion;
         let source_error = self.surface_error;
-        let mut remaining_pairs = 1_000_000u64;
+        // Separate per-move limits for traversal work (bins, triangle indices,
+        // and preliminary section checks) and expensive contact evaluations.
+        let mut budget = ProofBudget::new(4_000_000, 1_000_000);
         let mut chord = |p: Vec3,
                          q: Vec3,
                          grow: f64,
@@ -875,36 +877,58 @@ impl SweepProof {
                     if cancel.is_cancelled() {
                         return Err("material sweep proof cancelled".into());
                     }
-                    let checks = sections.len() as u64 + u64::from(proof.end.is_some());
-                    let pairs = (index.len() as u64).saturating_mul(checks);
-                    if pairs > remaining_pairs {
-                        return Ok(Some(UnprovenReason::WorkLimit));
-                    }
-                    remaining_pairs -= pairs;
                     // The eroded end E ⊕ B_e ⊕ (radial growth): radius
                     // R - a + e + grow, corner rc - a + e, lowered by e.
-                    Ok(contact(
-                        (sections.is_empty()
-                            || index.sections_chord_clear(
-                                p,
-                                q,
-                                &sections,
-                                source_error + lift - a,
-                                seen,
-                                stamp,
-                            ))
-                            && proof.end.is_none_or(|[r, rc]| {
-                                index.bull_chord_bound_clear(
-                                    p,
-                                    q,
-                                    r + source_error + grow,
-                                    rc + source_error,
-                                    source_error + lift - a,
-                                    seen,
-                                    stamp,
-                                )
-                            }),
-                    ))
+                    // Charge traversal work and contact evaluations separately
+                    // against `budget`, polling `cancel` during traversal.
+                    let sections_clear = if sections.is_empty() {
+                        true
+                    } else {
+                        match index.sections_chord_clear_budget(
+                            p,
+                            q,
+                            &sections,
+                            source_error + lift - a,
+                            &mut budget,
+                            seen,
+                            stamp,
+                            cancel,
+                        ) {
+                            Ok(clear) => clear,
+                            Err(VisitStop::WorkLimit) => {
+                                return Ok(Some(UnprovenReason::WorkLimit));
+                            }
+                            Err(VisitStop::Cancelled) => {
+                                return Err("material sweep proof cancelled".into());
+                            }
+                        }
+                    };
+                    if !sections_clear {
+                        return Ok(Some(UnprovenReason::Contact));
+                    }
+                    let end_clear = match proof.end {
+                        None => true,
+                        Some([r, rc]) => match index.bull_chord_bound_clear_budget(
+                            p,
+                            q,
+                            r + source_error + grow,
+                            rc + source_error,
+                            source_error + lift - a,
+                            &mut budget,
+                            seen,
+                            stamp,
+                            cancel,
+                        ) {
+                            Ok(clear) => clear,
+                            Err(VisitStop::WorkLimit) => {
+                                return Ok(Some(UnprovenReason::WorkLimit));
+                            }
+                            Err(VisitStop::Cancelled) => {
+                                return Err("material sweep proof cancelled".into());
+                            }
+                        },
+                    };
+                    Ok(contact(end_clear))
                 }
                 Geometry::Prism {
                     region,
@@ -1040,7 +1064,7 @@ impl SweepProof {
                     else {
                         continue;
                     };
-                    if d <= a / 4. {
+                    if reason == UnprovenReason::WorkLimit || d <= a / 4. {
                         return Ok(Some((reason, p, q)));
                     }
                     let m = (f0 + f1) / 2.;
@@ -2590,6 +2614,168 @@ mod tests {
                 );
                 assert!(to <= section.r1 + 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn fine_mesh_charges_visited_pairs_and_respects_budget() {
+        let (nx, ny) = (200usize, 100usize);
+        let mut tris = Vec::with_capacity(nx * ny * 2);
+        let (dx, dy) = (100. / nx as f64, 50. / ny as f64);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let x0 = ix as f64 * dx;
+                let y0 = iy as f64 * dy;
+                let (x1, y1) = (x0 + dx, y0 + dy);
+                tris.push([[x0, y0, 4.], [x1, y0, 4.], [x1, y1, 4.]]);
+                tris.push([[x0, y0, 4.], [x1, y1, 4.], [x0, y1, 4.]]);
+            }
+        }
+        assert_eq!(tris.len(), 40_000);
+        let mut t = tool(CutterShape::Ball);
+        t.stickout_mm = 30.;
+        t.gauge_length_mm = 90.;
+        t.holders = (0..30)
+            .map(|i| crate::tool::HolderSection {
+                z_min_mm: 30. + i as f64 * 2.,
+                z_max_mm: 32. + i as f64 * 2.,
+                radius_min_mm: 10. + i as f64 * 0.25,
+                radius_max_mm: 10.25 + i as f64 * 0.25,
+            })
+            .collect();
+        let prepared = t.prepare().unwrap();
+        let mut target = target(0.001);
+        target.surface.triangles = std::sync::Arc::new(tris);
+        let options = Options {
+            gouge_tolerance_mm: Some(0.05),
+            ..Options::default()
+        };
+        let mut p =
+            SweepProof::new(&target, options, &spec(), true, &AtomicBool::new(false)).unwrap();
+        // 40,000 tris * 31 sections > 1,000,000, yet a local move visits only
+        // a handful of bins and must prove cleanly without hitting WorkLimit.
+        assert!(proves(
+            &mut p,
+            &prepared,
+            line([10., 10., 6.], [20., 10., 6.])
+        ));
+        let arc = Curve::Arc {
+            start: [20., 10., 6.],
+            end: [20., 14., 6.],
+            center: [20., 12., 6.],
+            plane: Plane::Xy,
+            sweep_rad: std::f64::consts::PI,
+        };
+        assert!(proves(&mut p, &prepared, arc));
+        // A move that enters the surface at Z=4 must still be rejected.
+        assert!(!proves(
+            &mut p,
+            &prepared,
+            line([10., 10., 3.5], [15., 10., 3.5])
+        ));
+        // Exhausting contact budget, traversal budget (even on Z-rejected
+        // bins/triangles/sections), and mid-traversal cancellation must all
+        // stop cleanly with the right VisitStop variant.
+        if let Some(Geometry::Mesh(index)) = &p.geometry {
+            let mut seen = vec![0u32; index.len()];
+            let mut stamp = 0u32;
+            let never = AtomicBool::new(false);
+            let mut tiny_contacts = ProofBudget::new(1_000_000, 2);
+            assert_eq!(
+                index.bull_chord_bound_clear_budget(
+                    [10., -2.6, 3.5],
+                    [20., -2.6, 3.5],
+                    3.,
+                    3.,
+                    0.,
+                    &mut tiny_contacts,
+                    &mut seen,
+                    &mut stamp,
+                    &never,
+                ),
+                Err(VisitStop::WorkLimit)
+            );
+            // Move well above every triangle in the mesh except one tall
+            // spike far away so self.max_z > low, forcing bin/triangle Z
+            // rejection without a single contact evaluation.
+            let mut tall_tris = target.surface.triangles.as_ref().clone();
+            tall_tris.push([[99., 49., 10.], [100., 49., 10.], [100., 50., 10.]]);
+            let tall_mesh = SurfaceMesh {
+                version: 1,
+                units: "mm".into(),
+                triangles: std::sync::Arc::new(tall_tris),
+                surface_error_mm: 0.001,
+                source: serde_json::json!({}),
+            };
+            let tall_index = Index::new(&tall_mesh, 0., 1., &never).unwrap();
+            let mut tall_seen = vec![0u32; tall_index.len()];
+            let mut tall_stamp = 0u32;
+            let mut tiny_visits = ProofBudget::new(50, 1_000_000);
+            assert_eq!(
+                tall_index.bull_chord_bound_clear_budget(
+                    [5., 5., 6.],
+                    [95., 45., 6.],
+                    3.,
+                    3.,
+                    0.,
+                    &mut tiny_visits,
+                    &mut tall_seen,
+                    &mut tall_stamp,
+                    &never,
+                ),
+                Err(VisitStop::WorkLimit)
+            );
+            assert_eq!(tiny_visits.contacts, 1_000_000);
+            // Sections preliminary rejections also spend visit budget.
+            let many_sections = vec![
+                Section {
+                    z0: 0.,
+                    r0: 1.,
+                    r1: 1.,
+                    rise: 0.,
+                    arc: 0.,
+                };
+                20
+            ];
+            let mut tiny_sec_visits = ProofBudget::new(15, 1_000_000);
+            assert_eq!(
+                tall_index.sections_chord_clear_budget(
+                    [5., 5., 6.],
+                    [95., 45., 6.],
+                    &many_sections,
+                    0.,
+                    &mut tiny_sec_visits,
+                    &mut tall_seen,
+                    &mut tall_stamp,
+                    &never,
+                ),
+                Err(VisitStop::WorkLimit)
+            );
+            // Mid-traversal cancellation stops inside visit_z_budget.
+            let polls = std::cell::Cell::new(0u32);
+            let cancel_after_3 = || {
+                let n = polls.get();
+                polls.set(n + 1);
+                n >= 3
+            };
+            let mut ample = ProofBudget::new(1_000_000, 1_000_000);
+            assert_eq!(
+                tall_index.bull_chord_bound_clear_budget(
+                    [5., 5., 6.],
+                    [95., 45., 6.],
+                    3.,
+                    3.,
+                    0.,
+                    &mut ample,
+                    &mut tall_seen,
+                    &mut tall_stamp,
+                    &cancel_after_3,
+                ),
+                Err(VisitStop::Cancelled)
+            );
+            assert!(ample.visits > 900_000);
+        } else {
+            panic!("expected mesh geometry");
         }
     }
 }

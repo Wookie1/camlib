@@ -241,6 +241,8 @@ pub(crate) struct Index {
     cell: f64,
     dims: [usize; 2],
     bins: Vec<Vec<u32>>,
+    bin_max_z: Vec<f64>,
+    max_z: f64,
     entries: u64,
     floor: f64,
     eps: f64,
@@ -375,6 +377,62 @@ fn bull_profile(d: f64, r: f64, rc: f64) -> f64 {
         rc - (rc * rc - s * s).max(0.).sqrt()
     }
 }
+/// Why a budgeted mesh clearance query stopped before proving clearance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisitStop {
+    WorkLimit,
+    Cancelled,
+}
+
+/// Separate work budgets for mesh traversal (bins, triangle indices including
+/// duplicates, and per-section preliminary rejections) and expensive contact
+/// evaluations, with periodic cancellation polling during traversal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProofBudget {
+    pub visits: u64,
+    pub contacts: u64,
+    polled: u64,
+}
+
+impl ProofBudget {
+    pub(crate) fn new(visits: u64, contacts: u64) -> Self {
+        Self {
+            visits,
+            contacts,
+            polled: 0,
+        }
+    }
+
+    pub(crate) fn unlimited() -> Self {
+        Self::new(u64::MAX, u64::MAX)
+    }
+
+    #[inline]
+    fn charge_visit(&mut self, cancel: &impl CancelSignal) -> Result<(), VisitStop> {
+        if self.polled.is_multiple_of(256) && cancel.is_cancelled() {
+            return Err(VisitStop::Cancelled);
+        }
+        self.polled = self.polled.wrapping_add(1);
+        if self.visits == 0 {
+            return Err(VisitStop::WorkLimit);
+        }
+        self.visits -= 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_contact(&mut self, cancel: &impl CancelSignal) -> Result<(), VisitStop> {
+        if cancel.is_cancelled() {
+            return Err(VisitStop::Cancelled);
+        }
+        if self.contacts == 0 {
+            return Err(VisitStop::WorkLimit);
+        }
+        self.contacts -= 1;
+        Ok(())
+    }
+}
+
 /// One rotationally symmetric part of a tool assembly, seen from below: its
 /// lower surface is flat out to `r0` at `z0` above the tool tip, then rises
 /// out to `r1`, either linearly (`rise` mm of height per mm of radius, with
@@ -681,12 +739,55 @@ fn golden_max_bound(f: impl FnMut(f64) -> f64, lo: f64, hi: f64, lipschitz: f64)
     golden_max(f, lo, hi, STEPS) + lipschitz * bracket
 }
 
+#[allow(clippy::too_many_arguments)]
+fn concave_secant_upper(
+    a: f64,
+    fa: f64,
+    x1: f64,
+    f1: f64,
+    x2: f64,
+    f2: f64,
+    b: f64,
+    fb: f64,
+) -> f64 {
+    let best = fa.max(fb).max(f1).max(f2);
+    if !f1.is_finite() || !f2.is_finite() {
+        return if f1 == f64::NEG_INFINITY && f2 == f64::NEG_INFINITY && best == f64::NEG_INFINITY {
+            best
+        } else {
+            f64::INFINITY
+        };
+    }
+    if x1.partial_cmp(&x2) != Some(std::cmp::Ordering::Less) {
+        return best;
+    }
+    let slope = |(xa, ya): (f64, f64), (xb, yb): (f64, f64)| (yb - ya) / (xb - xa);
+    let s12 = slope((x1, f1), (x2, f2));
+    // [a, x1]: below the (x1, x2) secant extended leftward.
+    let left = f1 + (-s12).max(0.) * (x1 - a);
+    // [x2, b]: below the same secant extended rightward.
+    let right = f2 + s12.max(0.) * (b - x2);
+    // [x1, x2]: below the (a, x1) secant extended right and the (x2, b)
+    // secant extended left.
+    let from_a = if fa.is_finite() && x1 > a {
+        f1 + slope((a, fa), (x1, f1)).max(0.) * (x2 - x1)
+    } else {
+        f64::INFINITY
+    };
+    let from_b = if fb.is_finite() && b > x2 {
+        f2 + (-slope((x2, f2), (b, fb))).max(0.) * (x2 - x1)
+    } else {
+        f64::INFINITY
+    };
+    let middle = from_a.min(from_b);
+    // Without a finite end there is no bound: not proven (+infinity).
+    best.max(left).max(right).max(middle)
+}
+
 /// Upper bound of the maximum of a concave function on [lo, hi] (values may
-/// be -infinity outside its domain only at the ends). Golden-section search
-/// keeps a bracket [a, b] with interior points x1 < x2 holding the maximum;
-/// concavity puts the function below every secant's extension, which bounds
-/// it on each of [a, x1], [x1, x2] and [x2, b].
-fn concave_max_upper(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64) -> f64 {
+/// be -infinity outside its domain only at the ends). Stops early once the
+/// secant upper bound is at or below `floor` or converged to binary64 precision.
+fn concave_max_upper_above(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, floor: f64) -> f64 {
     // Not an interval (or NaN): just the ends.
     if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
         return f(lo).max(f(hi));
@@ -698,6 +799,11 @@ fn concave_max_upper(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64) -> f64 {
     let mut x2 = a + phi * (b - a);
     let (mut f1, mut f2) = (f(x1), f(x2));
     for _ in 0..60 {
+        let upper = concave_secant_upper(a, fa, x1, f1, x2, f2, b, fb);
+        let best = fa.max(fb).max(f1).max(f2);
+        if upper <= floor || (upper.is_finite() && upper - best <= 1e-12 * (1. + best.abs())) {
+            return upper;
+        }
         if f1 < f2 {
             (a, fa) = (x1, f1);
             (x1, f1) = (x2, f2);
@@ -713,38 +819,68 @@ fn concave_max_upper(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64) -> f64 {
             break;
         }
     }
-    let slope = |(xa, ya): (f64, f64), (xb, yb): (f64, f64)| (yb - ya) / (xb - xa);
-    let best = fa.max(fb).max(f1).max(f2);
-    if !f1.is_finite() || !f2.is_finite() {
-        return if f1 == f64::NEG_INFINITY && f2 == f64::NEG_INFINITY && best == f64::NEG_INFINITY {
-            best
+    concave_secant_upper(a, fa, x1, f1, x2, f2, b, fb)
+}
+
+/// Upper bound of the maximum of a concave function on [lo, hi].
+fn concave_max_upper(f: impl FnMut(f64) -> f64, lo: f64, hi: f64) -> f64 {
+    concave_max_upper_above(f, lo, hi, f64::NEG_INFINITY)
+}
+
+/// Proven: the concave function `f` stays at or below `limit` on [lo, hi].
+/// Stops immediately on any sample above `limit` or once the exact secant
+/// upper bound drops to or below `limit`.
+fn concave_max_below(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, limit: f64) -> bool {
+    if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
+        return f(lo).max(f(hi)) <= limit;
+    }
+    let phi = (5f64.sqrt() - 1.) / 2.;
+    let (mut a, mut b) = (lo, hi);
+    let fa = f(a);
+    if fa > limit || fa.is_nan() {
+        return false;
+    }
+    let fb = f(b);
+    if fb > limit || fb.is_nan() {
+        return false;
+    }
+    let (mut fa, mut fb) = (fa, fb);
+    let mut x1 = b - phi * (b - a);
+    let mut x2 = a + phi * (b - a);
+    let mut f1 = f(x1);
+    if f1 > limit || f1.is_nan() {
+        return false;
+    }
+    let mut f2 = f(x2);
+    if f2 > limit || f2.is_nan() {
+        return false;
+    }
+    for _ in 0..60 {
+        if concave_secant_upper(a, fa, x1, f1, x2, f2, b, fb) <= limit {
+            return true;
+        }
+        if f1 < f2 {
+            (a, fa) = (x1, f1);
+            (x1, f1) = (x2, f2);
+            x2 = a + phi * (b - a);
+            f2 = f(x2);
+            if f2 > limit || f2.is_nan() {
+                return false;
+            }
         } else {
-            f64::INFINITY
-        };
+            (b, fb) = (x2, f2);
+            (x2, f2) = (x1, f1);
+            x1 = b - phi * (b - a);
+            f1 = f(x1);
+            if f1 > limit || f1.is_nan() {
+                return false;
+            }
+        }
+        if x1.partial_cmp(&x2) != Some(std::cmp::Ordering::Less) {
+            break;
+        }
     }
-    if x1.partial_cmp(&x2) != Some(std::cmp::Ordering::Less) {
-        return best;
-    }
-    let s12 = slope((x1, f1), (x2, f2));
-    // [a, x1]: below the (x1, x2) secant extended leftward.
-    let left = f1 + (-s12).max(0.) * (x1 - a);
-    // [x2, b]: below the same secant extended rightward.
-    let right = f2 + s12.max(0.) * (b - x2);
-    // [x1, x2]: below the (a, x1) secant extended right and the (x2, b)
-    // secant extended left.
-    let from_a = if fa.is_finite() {
-        f1 + slope((a, fa), (x1, f1)).max(0.) * (x2 - x1)
-    } else {
-        f64::INFINITY
-    };
-    let from_b = if fb.is_finite() {
-        f2 + (-slope((x2, f2), (b, fb))).max(0.) * (x2 - x1)
-    } else {
-        f64::INFINITY
-    };
-    let middle = from_a.min(from_b);
-    // Without a finite end there is no bound: not proven (+infinity).
-    best.max(left).max(right).max(middle)
+    concave_secant_upper(a, fa, x1, f1, x2, f2, b, fb) <= limit
 }
 
 impl Tri {
@@ -767,8 +903,34 @@ impl Tri {
                 take(&mut best, v[2] - h);
             }
         }
+        // Facet z = A x + B y + C evaluated before edges so edges that cannot
+        // beat the interior critical point exit early.
+        let [a, b, c] = self.p;
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        if det.abs() > 1e-300 {
+            let gx = ((b[2] - a[2]) * (c[1] - a[1]) - (c[2] - a[2]) * (b[1] - a[1])) / det;
+            let gy = ((c[2] - a[2]) * (b[0] - a[0]) - (b[2] - a[2]) * (c[0] - a[0])) / det;
+            let g = gx.hypot(gy);
+            let (q, h) = if g < 1e-15 {
+                (p, s.z0)
+            } else {
+                let reach = s.reach_for_slope(g);
+                (
+                    [p[0] + gx / g * reach, p[1] + gy / g * reach],
+                    s.profile(reach).unwrap(),
+                )
+            };
+            if let Some(w) = self.bary(q)
+                && w.iter().all(|w| *w >= -1e-12)
+            {
+                take(&mut best, w[0] * a[2] + w[1] * b[2] + w[2] * c[2] - h);
+            }
+        }
         for k in 0..3 {
             let (a, b) = (self.p[k], self.p[(k + 1) % 3]);
+            if a[2].max(b[2]) - s.z0 <= best.unwrap_or(f64::NEG_INFINITY) {
+                continue;
+            }
             let e = [b[0] - a[0], b[1] - a[1]];
             let w = [a[0] - p[0], a[1] - p[1]];
             let (qa, qb, qc) = (
@@ -797,35 +959,11 @@ impl Tri {
                 q[2] - s.profile(d).unwrap_or(f64::INFINITY)
             };
             if s.arc > 0. {
-                take(&mut best, concave_max_upper(at, t0, t1));
+                let floor = best.unwrap_or(f64::NEG_INFINITY);
+                take(&mut best, concave_max_upper_above(at, t0, t1, floor));
             } else {
                 let lipschitz = (b[2] - a[2]).abs() + s.rise * qa.sqrt();
                 take(&mut best, golden_max_bound(at, t0, t1, lipschitz));
-            }
-        }
-        // Facet z = A x + B y + C: along the gradient (slope g) the objective
-        // grows at g until r0, then at g - h'(d): a linear rise peaks at r0
-        // when g <= rise, at r1 otherwise; an arc where its slope reaches g
-        // (any point within r0 when g = 0).
-        let [a, b, c] = self.p;
-        let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
-        if det.abs() > 1e-300 {
-            let gx = ((b[2] - a[2]) * (c[1] - a[1]) - (c[2] - a[2]) * (b[1] - a[1])) / det;
-            let gy = ((c[2] - a[2]) * (b[0] - a[0]) - (b[2] - a[2]) * (c[0] - a[0])) / det;
-            let g = gx.hypot(gy);
-            let (q, h) = if g < 1e-15 {
-                (p, s.z0)
-            } else {
-                let reach = s.reach_for_slope(g);
-                (
-                    [p[0] + gx / g * reach, p[1] + gy / g * reach],
-                    s.profile(reach).unwrap(),
-                )
-            };
-            if let Some(w) = self.bary(q)
-                && w.iter().all(|w| *w >= -1e-12)
-            {
-                take(&mut best, w[0] * a[2] + w[1] * b[2] + w[2] * c[2] - h);
             }
         }
         best
@@ -885,9 +1023,35 @@ impl Tri {
                 take(&mut best, z);
             }
         }
+        // Facet critical point before edges so edges that cannot beat it exit
+        // early in `concave_max_upper_above`.
+        let [a, b, c] = self.p;
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        if det.abs() > 1e-300 {
+            let gx = ((b[2] - a[2]) * (c[1] - a[1]) - (c[2] - a[2]) * (b[1] - a[1])) / det;
+            let gy = ((c[2] - a[2]) * (b[0] - a[0]) - (b[2] - a[2]) * (c[0] - a[0])) / det;
+            let g = gx.hypot(gy);
+            let (q, drop) = if g < 1e-15 {
+                (p, 0.)
+            } else {
+                let root = (1. + g * g).sqrt();
+                let s = rc * g / root;
+                let reach = r - rc + s;
+                (
+                    [p[0] + gx / g * reach, p[1] + gy / g * reach],
+                    rc - rc / root,
+                )
+            };
+            if let Some(w) = self.bary(q)
+                && w.iter().all(|w| *w >= -1e-12)
+            {
+                take(&mut best, w[0] * a[2] + w[1] * b[2] + w[2] * c[2] - drop);
+            }
+        }
         for k in 0..3 {
             let (a, b) = (self.p[k], self.p[(k + 1) % 3]);
-            if a[2].max(b[2]) <= floor.max(best.unwrap_or(f64::NEG_INFINITY)) {
+            let cutoff = floor.max(best.unwrap_or(f64::NEG_INFINITY));
+            if a[2].max(b[2]) <= cutoff {
                 continue;
             }
             let e = [b[0] - a[0], b[1] - a[1]];
@@ -920,36 +1084,11 @@ impl Tri {
             take(
                 &mut best,
                 if bound {
-                    concave_max_upper(at, t0, t1)
+                    concave_max_upper_above(at, t0, t1, cutoff)
                 } else {
                     golden_max(at, t0, t1, 40)
                 },
             );
-        }
-        // Facet: the plane z = A x + B y + C; the critical point lies along
-        // the gradient where the corner's slope equals the plane's.
-        let [a, b, c] = self.p;
-        let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
-        if det.abs() > 1e-300 {
-            let gx = ((b[2] - a[2]) * (c[1] - a[1]) - (c[2] - a[2]) * (b[1] - a[1])) / det;
-            let gy = ((c[2] - a[2]) * (b[0] - a[0]) - (b[2] - a[2]) * (c[0] - a[0])) / det;
-            let g = gx.hypot(gy);
-            let (q, drop) = if g < 1e-15 {
-                (p, 0.)
-            } else {
-                let root = (1. + g * g).sqrt();
-                let s = rc * g / root;
-                let reach = r - rc + s;
-                (
-                    [p[0] + gx / g * reach, p[1] + gy / g * reach],
-                    rc - rc / root,
-                )
-            };
-            if let Some(w) = self.bary(q)
-                && w.iter().all(|w| *w >= -1e-12)
-            {
-                take(&mut best, w[0] * a[2] + w[1] * b[2] + w[2] * c[2] - drop);
-            }
         }
         best
     }
@@ -1358,64 +1497,139 @@ impl Index {
         seen: &mut [u32],
         stamp: &mut u32,
     ) -> bool {
-        if a[2].min(b[2]) < self.floor + lift {
-            return false;
+        let mut unlimited = ProofBudget::unlimited();
+        self.sections_chord_clear_budget(a, b, sections, lift, &mut unlimited, seen, stamp, &|| {
+            false
+        })
+        .unwrap_or(false)
+    }
+    /// As `sections_chord_clear`, charging traversal work (bins, triangle
+    /// indices including duplicates, and per-section preliminary checks)
+    /// against `budget.visits` and expensive contact evaluations against
+    /// `budget.contacts`, polling `cancel` during traversal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sections_chord_clear_budget(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        sections: &[Section],
+        lift: f64,
+        budget: &mut ProofBudget,
+        seen: &mut [u32],
+        stamp: &mut u32,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, VisitStop> {
+        if cancel.is_cancelled() {
+            return Err(VisitStop::Cancelled);
         }
-        let reach = sections.iter().map(|s| s.r1).fold(0., f64::max);
+        if a[2].min(b[2]) < self.floor + lift {
+            return Ok(false);
+        }
         let low = a[2].min(b[2]);
-        let lowest = sections.iter().map(|s| s.z0).fold(f64::INFINITY, f64::min);
+        // Prune sections that sit above the entire mesh before choosing the
+        // bin-visit radius (avoids scanning a 30 mm holder box when the holder
+        // clears the whole part).
+        let mut active = Vec::with_capacity(sections.len());
+        for &s in sections {
+            budget.charge_visit(cancel)?;
+            if self.max_z - s.z0 + lift > low {
+                active.push(s);
+            }
+        }
+        if active.is_empty() {
+            return Ok(true);
+        }
+        let reach = active.iter().map(|s| s.r1).fold(0., f64::max);
+        let lowest = active.iter().map(|s| s.z0).fold(f64::INFINITY, f64::min);
+        let min_z = low - lift + lowest;
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
         let at = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
         let tip = |t: f64| a[2] + t * (b[2] - a[2]);
         let mut clear = true;
-        self.visit([a[0], a[1]], [b[0], b[1]], reach, seen, stamp, |t| {
-            if t.max[2] - lowest + lift <= low {
-                return true;
-            }
-            for s in sections {
-                // The section's contact height is at most the triangle's
-                // top less the section's lowest height above the tip.
-                if t.max[2] - s.z0 + lift <= low {
-                    continue;
+        self.visit_z_budget(
+            [a[0], a[1]],
+            [b[0], b[1]],
+            reach,
+            min_z,
+            budget,
+            seen,
+            stamp,
+            cancel,
+            |t, budget| {
+                if t.max[2] - lowest + lift <= low {
+                    return Ok(true);
                 }
-                // Triangle box farther than the section's reach from the
-                // move's box: no contact.
-                let gap = |k: usize| {
-                    (t.min[k] - a[k].max(b[k]))
-                        .max(a[k].min(b[k]) - t.max[k])
-                        .max(0.)
-                };
-                if gap(0).hypot(gap(1)) > s.r1 {
-                    continue;
-                }
-                let dist = |u: f64| t.distance_xy(at(u));
-                let near = golden_argmin(dist, 0., 1., 60);
-                if dist(near) > s.r1 {
-                    continue;
-                }
-                let edge = |inside: f64, outside: f64| {
-                    if dist(outside) <= s.r1 {
-                        return outside;
+                for s in &active {
+                    budget.charge_visit(cancel)?;
+                    // The section's contact height is at most the triangle's
+                    // top less the section's lowest height above the tip.
+                    if t.max[2] - s.z0 + lift <= low {
+                        continue;
                     }
-                    let (mut i, mut o) = (inside, outside);
-                    for _ in 0..60 {
-                        let m = (i + o) / 2.;
-                        if dist(m) <= s.r1 { i = m } else { o = m }
+                    // Triangle box farther than the section's reach from the
+                    // move's box: no contact.
+                    let gap = |k: usize| {
+                        (t.min[k] - a[k].max(b[k]))
+                            .max(a[k].min(b[k]) - t.max[k])
+                            .max(0.)
+                    };
+                    if gap(0).hypot(gap(1)) > s.r1 {
+                        continue;
                     }
-                    i
-                };
-                let (u0, u1) = (edge(near, 0.), edge(near, 1.));
-                let gap = |u: f64| {
-                    t.section_contact(at(u), s)
-                        .map_or(f64::NEG_INFINITY, |c| c + lift - tip(u))
-                };
-                if concave_max_upper(gap, u0, u1) > 0. {
-                    clear = false;
-                    return false;
+                    budget.charge_contact(cancel)?;
+                    if length == 0. {
+                        if t.distance_xy([a[0], a[1]]) > s.r1 {
+                            continue;
+                        }
+                        if t.section_contact([a[0], a[1]], s)
+                            .is_some_and(|c| c + lift - low > 0.)
+                        {
+                            clear = false;
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    let dist = |u: f64| t.distance_xy(at(u));
+                    let d0 = dist(0.);
+                    let (near, closest) = if d0 == 0. {
+                        (0., 0.)
+                    } else {
+                        let d1 = dist(1.);
+                        if d1 == 0. {
+                            (1., 0.)
+                        } else {
+                            let n = golden_argmin(dist, 0., 1., 60);
+                            (n, dist(n))
+                        }
+                    };
+                    if closest > s.r1 {
+                        continue;
+                    }
+                    let edge = |inside: f64, outside: f64| {
+                        if dist(outside) <= s.r1 {
+                            return outside;
+                        }
+                        let (mut i, mut o) = (inside, outside);
+                        for _ in 0..60 {
+                            let m = (i + o) / 2.;
+                            if dist(m) <= s.r1 { i = m } else { o = m }
+                        }
+                        i
+                    };
+                    let (u0, u1) = (edge(near, 0.), edge(near, 1.));
+                    let gap = |u: f64| {
+                        t.section_contact(at(u), s)
+                            .map_or(f64::NEG_INFINITY, |c| c + lift - tip(u))
+                    };
+                    if !concave_max_below(gap, u0, u1, 0.) {
+                        clear = false;
+                        return Ok(false);
+                    }
                 }
-            }
-            true
-        });
-        clear
+                Ok(true)
+            },
+        )?;
+        Ok(clear)
     }
     /// Proven: a bull-nose end (radius r, corner rc; rc = r a ball, rc = 0
     /// flat) moving straight from tip `a` to tip `b`, lifted by `lift`,
@@ -1423,7 +1637,8 @@ impl Index {
     /// curved profile itself (`Tri::bull_contact_bound`): per triangle the
     /// contact along the chord is concave in the position (the maximum over
     /// the triangle of a jointly concave function) and the tip height is
-    /// linear, so the gap is bounded by `concave_max_upper`.
+    /// linear, so the gap is bounded by `concave_max_below`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bull_chord_bound_clear(
         &self,
@@ -1435,101 +1650,210 @@ impl Index {
         seen: &mut [u32],
         stamp: &mut u32,
     ) -> bool {
+        let mut unlimited = ProofBudget::unlimited();
+        self.bull_chord_bound_clear_budget(a, b, r, rc, lift, &mut unlimited, seen, stamp, &|| {
+            false
+        })
+        .unwrap_or(false)
+    }
+    /// As `bull_chord_bound_clear`, charging traversal work against
+    /// `budget.visits` and contact evaluations against `budget.contacts`,
+    /// polling `cancel` during traversal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bull_chord_bound_clear_budget(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        r: f64,
+        rc: f64,
+        lift: f64,
+        budget: &mut ProofBudget,
+        seen: &mut [u32],
+        stamp: &mut u32,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, VisitStop> {
+        if cancel.is_cancelled() {
+            return Err(VisitStop::Cancelled);
+        }
         if a[2].min(b[2]) < self.floor + lift {
-            return false;
+            return Ok(false);
         }
         let low = a[2].min(b[2]);
+        if self.max_z + lift <= low {
+            return Ok(true);
+        }
         let length = (b[0] - a[0]).hypot(b[1] - a[1]);
         let at = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
         let tip = |t: f64| a[2] + t * (b[2] - a[2]);
         let mut clear = true;
-        self.visit([a[0], a[1]], [b[0], b[1]], r, seen, stamp, |t| {
-            // Contacts never exceed the triangle's top.
-            if t.max[2] + lift <= low {
-                return true;
-            }
-            let gap = |k: usize| {
-                (t.min[k] - a[k].max(b[k]))
-                    .max(a[k].min(b[k]) - t.max[k])
-                    .max(0.)
-            };
-            let apart = gap(0).hypot(gap(1));
-            if apart > r {
-                return true;
-            }
-            // The boxes' distance is no more than the triangle's least
-            // horizontal distance from the chord, and the profile does not
-            // decrease outward: where the triangle's top is under the
-            // profile at that distance already, it is under it at the true
-            // one (the bound below, without the search for it). On a fine
-            // mesh under a tangent pass this dismisses all but the
-            // triangles near the contact (#669).
-            if t.max[2] - bull_profile((apart - 1e-9 * (1. + length)).max(0.), r, rc) + lift <= low
-            {
-                return true;
-            }
-            if t.under_profile([a[0], a[1]], [b[0], b[1]], r, rc) + 1e-9 * (1. + length + r) + lift
-                <= low
-            {
-                return true;
-            }
-            let dist = |u: f64| t.distance_xy(at(u));
-            let near = golden_argmin(dist, 0., 1., 60);
-            let closest = dist(near);
-            if closest > r {
-                return true;
-            }
-            // No contact along the chord is higher than the triangle's top
-            // less the profile at the least horizontal distance (the profile
-            // does not decrease outward). The distance is convex along the
-            // chord, so its minimum lies in the final golden bracket around
-            // `near`; the distance is 1-Lipschitz, so it is at least
-            // `closest` less the chord's length times that bracket (bounded
-            // generously here). Most triangles of a fine mesh that a
-            // tangent pass reaches are dismissed by this alone, without the
-            // contact search.
-            let least = (closest - 1e-9 * (1. + length)).max(0.);
-            if t.max[2] - bull_profile(least, r, rc) + lift <= low {
-                return true;
-            }
-            let edge = |inside: f64, outside: f64| {
-                if dist(outside) <= r {
-                    return outside;
+        self.visit_z_budget(
+            [a[0], a[1]],
+            [b[0], b[1]],
+            r,
+            low - lift,
+            budget,
+            seen,
+            stamp,
+            cancel,
+            |t, budget| {
+                // Contacts never exceed the triangle's top.
+                if t.max[2] + lift <= low {
+                    return Ok(true);
                 }
-                let (mut i, mut o) = (inside, outside);
-                for _ in 0..60 {
-                    let m = (i + o) / 2.;
-                    if dist(m) <= r { i = m } else { o = m }
+                let gap = |k: usize| {
+                    (t.min[k] - a[k].max(b[k]))
+                        .max(a[k].min(b[k]) - t.max[k])
+                        .max(0.)
+                };
+                let apart = gap(0).hypot(gap(1));
+                if apart > r {
+                    return Ok(true);
                 }
-                i
-            };
-            let (u0, u1) = (edge(near, 0.), edge(near, 1.));
-            let gap = |u: f64| {
-                t.bull_contact_bound(at(u), r, rc)
-                    .map_or(f64::NEG_INFINITY, |c| c + lift - tip(u))
-            };
-            if concave_max_upper(gap, u0, u1) > 0. {
-                clear = false;
-                return false;
-            }
-            true
-        });
-        clear
+                budget.charge_contact(cancel)?;
+                // The boxes' distance is no more than the triangle's least
+                // horizontal distance from the chord, and the profile does not
+                // decrease outward: where the triangle's top is under the
+                // profile at that distance already, it is under it at the true
+                // one (the bound below, without the search for it). On a fine
+                // mesh under a tangent pass this dismisses all but the
+                // triangles near the contact (#669).
+                if t.max[2] - bull_profile((apart - 1e-9 * (1. + length)).max(0.), r, rc) + lift
+                    <= low
+                {
+                    return Ok(true);
+                }
+                if t.under_profile([a[0], a[1]], [b[0], b[1]], r, rc)
+                    + 1e-9 * (1. + length + r)
+                    + lift
+                    <= low
+                {
+                    return Ok(true);
+                }
+                if length == 0. {
+                    let closest = t.distance_xy([a[0], a[1]]);
+                    if closest > r || t.max[2] - bull_profile(closest, r, rc) + lift <= low {
+                        return Ok(true);
+                    }
+                    if t.bull_contact_bound([a[0], a[1]], r, rc)
+                        .is_some_and(|c| c + lift - low > 0.)
+                    {
+                        clear = false;
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+                let dist = |u: f64| t.distance_xy(at(u));
+                let d0 = dist(0.);
+                let (near, closest) = if d0 == 0. {
+                    (0., 0.)
+                } else {
+                    let d1 = dist(1.);
+                    if d1 == 0. {
+                        (1., 0.)
+                    } else {
+                        let n = golden_argmin(dist, 0., 1., 60);
+                        (n, dist(n))
+                    }
+                };
+                if closest > r {
+                    return Ok(true);
+                }
+                // No contact along the chord is higher than the triangle's top
+                // less the profile at the least horizontal distance (the profile
+                // does not decrease outward). The distance is convex along the
+                // chord, so its minimum lies in the final golden bracket around
+                // `near`; the distance is 1-Lipschitz, so it is at least
+                // `closest` less the chord's length times that bracket (bounded
+                // generously here). Most triangles of a fine mesh that a
+                // tangent pass reaches are dismissed by this alone, without the
+                // contact search.
+                let least = (closest - 1e-9 * (1. + length)).max(0.);
+                if t.max[2] - bull_profile(least, r, rc) + lift <= low {
+                    return Ok(true);
+                }
+                let edge = |inside: f64, outside: f64| {
+                    if dist(outside) <= r {
+                        return outside;
+                    }
+                    let (mut i, mut o) = (inside, outside);
+                    for _ in 0..60 {
+                        let m = (i + o) / 2.;
+                        if dist(m) <= r { i = m } else { o = m }
+                    }
+                    i
+                };
+                let (u0, u1) = (edge(near, 0.), edge(near, 1.));
+                let gap = |u: f64| {
+                    t.bull_contact_bound(at(u), r, rc)
+                        .map_or(f64::NEG_INFINITY, |c| c + lift - tip(u))
+                };
+                if !concave_max_below(gap, u0, u1, 0.) {
+                    clear = false;
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        Ok(clear)
     }
-    /// Calls `f` once for each triangle binned near the XY capsule of radius
-    /// `r` around p-q, until it returns false.
-    fn visit(
+    /// Calls `f` once for each triangle in bins whose `bin_max_z > min_z` near
+    /// the XY capsule of radius `r` around `p-q`, charging every bin visit and
+    /// every scanned bin entry (including duplicates) against `budget.visits`
+    /// while polling `cancel`.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_z_budget(
         &self,
         p: [f64; 2],
         q: [f64; 2],
         r: f64,
+        min_z: f64,
+        budget: &mut ProofBudget,
         seen: &mut [u32],
         stamp: &mut u32,
-        f: impl FnMut(&Tri) -> bool,
-    ) {
-        self.visit_cancel(p, q, r, seen, stamp, &crate::stock::NEVER, f)
-            .expect("uncancelled triangle query");
+        cancel: &impl CancelSignal,
+        mut f: impl FnMut(&Tri, &mut ProofBudget) -> Result<bool, VisitStop>,
+    ) -> Result<(), VisitStop> {
+        if cancel.is_cancelled() {
+            return Err(VisitStop::Cancelled);
+        }
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            seen.iter_mut().for_each(|s| *s = 0);
+            *stamp = 1;
+        }
+        let range = |k: usize| {
+            let lo = ((p[k].min(q[k]) - r - self.origin[k]) / self.cell).floor();
+            let hi = ((p[k].max(q[k]) + r - self.origin[k]) / self.cell).floor();
+            let n = self.dims[k] as f64;
+            if hi < 0. || lo >= n {
+                return 0..0;
+            }
+            lo.max(0.) as usize..(hi.min(n - 1.) as usize + 1)
+        };
+        for y in range(1) {
+            let row = y * self.dims[0];
+            for x in range(0) {
+                budget.charge_visit(cancel)?;
+                let b = row + x;
+                if self.bin_max_z[b] <= min_z {
+                    continue;
+                }
+                for &i in &self.bins[b] {
+                    budget.charge_visit(cancel)?;
+                    if seen[i as usize] == *stamp {
+                        continue;
+                    }
+                    seen[i as usize] = *stamp;
+                    if !f(&self.tris[i as usize], budget)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
+    /// Calls `f` once for each triangle binned near the XY capsule of radius
+    /// `r` around p-q, until it returns false.
     #[allow(clippy::too_many_arguments)]
     fn visit_cancel(
         &self,
@@ -1717,7 +2041,9 @@ impl Index {
             .checked_mul(dims[1])
             .ok_or("surface index size overflow")?;
         let fixed_bytes = bin_count as u128
-            * (std::mem::size_of::<Vec<u32>>() + std::mem::size_of::<usize>()) as u128
+            * (std::mem::size_of::<Vec<u32>>()
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<f64>()) as u128
             // Include the per-facet query stamp array used alongside the index.
             + count as u128 * (std::mem::size_of::<Tri>() + std::mem::size_of::<u32>()) as u128;
         crate::resources::check_memory(fixed_bytes, "flat-area triangle index")?;
@@ -1785,24 +2111,30 @@ impl Index {
             }
             bins.push(Vec::with_capacity(count));
         }
+        let mut bin_max_z = vec![f64::NEG_INFINITY; bin_count];
+        let mut max_z = f64::NEG_INFINITY;
         let mut tris = Vec::with_capacity(count);
         for (i, t) in mesh.triangles.iter().enumerate() {
+            let tri = Tri {
+                p: *t,
+                min: std::array::from_fn(|k| t.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)),
+                max: std::array::from_fn(|k| {
+                    t.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max)
+                }),
+            };
+            max_z = max_z.max(tri.max[2]);
             let [[x0, x1], [y0, y1]] = range(t);
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     if cancel.is_cancelled() {
                         return Err("flat-area preparation cancelled".into());
                     }
-                    bins[y * dims[0] + x].push(i as u32);
+                    let b = y * dims[0] + x;
+                    bins[b].push(i as u32);
+                    bin_max_z[b] = bin_max_z[b].max(tri.max[2]);
                 }
             }
-            tris.push(Tri {
-                p: *t,
-                min: std::array::from_fn(|k| t.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)),
-                max: std::array::from_fn(|k| {
-                    t.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max)
-                }),
-            });
+            tris.push(tri);
         }
         Ok(Some(Self {
             tris,
@@ -1810,6 +2142,8 @@ impl Index {
             cell,
             dims,
             bins,
+            bin_max_z,
+            max_z,
             entries,
             floor,
             eps: 1e-12 * scale.max(1.),
