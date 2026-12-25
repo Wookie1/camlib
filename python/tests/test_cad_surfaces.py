@@ -107,6 +107,36 @@ class ParametricCadTest(unittest.TestCase):
             self.assertLessEqual(d1.Magnitude(), speed + 1e-12)
             self.assertLessEqual(d2.Magnitude(), accel + 1e-12)
 
+    def test_conic_edge_bounds_and_a_cone_cut_by_planes(self):
+        import cadquery as cq
+        from OCP.BRepAdaptor import BRepAdaptor_Curve
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+        from OCP.gp import gp_Ax2, gp_Dir, gp_Hypr, gp_Parab, gp_Pnt, gp_Vec
+        from camlib._cad_surface import _curve_bounds
+
+        axes = gp_Ax2(gp_Pnt(3, -2, 1), gp_Dir(1, 2, 3))
+        for conic in (gp_Hypr(axes, 4, 2.5), gp_Hypr(axes, 0.3, 6), gp_Parab(axes, 1.7)):
+            for first, last in ((-1.5, 0.4), (0.2, 2.2), (-3, 3)):
+                curve = BRepAdaptor_Curve(BRepBuilderAPI_MakeEdge(conic, first, last).Edge())
+                speed, accel = _curve_bounds(curve, 3)
+                most = [0.0, 0.0]
+                for i in range(65):
+                    p, d1, d2 = gp_Pnt(), gp_Vec(), gp_Vec()
+                    curve.D2(first + (last - first) * i / 64, p, d1, d2)
+                    most = [max(most[0], d1.Magnitude()), max(most[1], d2.Magnitude())]
+                self.assertLessEqual(most[0], speed)
+                self.assertLessEqual(most[1], accel)
+                # At the end farthest out both are reached.
+                self.assertAlmostEqual(most[0] / speed, 1, places=9)
+                self.assertAlmostEqual(most[1] / accel, 1, places=9)
+        # A slot through a cone: its straight walls meet the cone in hyperbolas.
+        cone = cq.Workplane("XY").circle(19).workplane(offset=16).circle(7).loft()
+        part = cone.cut(cq.Workplane("XY").center(5, 0).slot2D(14, 7, 20).extrude(30))
+        kinds = {e.geomType() for e in part.val().Edges()}
+        self.assertIn("HYPERBOLA", kinds)
+        mesh = export_surface_mesh(part, max_error_mm=0.005)
+        self.assertLessEqual(mesh.surface_error_mm, 0.005)
+
     def test_positive_rational_weights_and_c0_join_use_valid_derivative_bounds(self):
         from OCP.gp import gp_Pnt, gp_Vec
         from OCP.Geom import Geom_BezierCurve, Geom_BSplineCurve

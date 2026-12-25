@@ -411,6 +411,16 @@ impl Section {
             None
         }
     }
+    /// The profile, or less, for any point at `d` or farther out: it does not
+    /// decrease outward.
+    fn least_beyond(&self, d: f64) -> f64 {
+        self.z0
+            + if self.arc > 0. {
+                bull_profile(d, self.r0 + self.arc, self.arc)
+            } else {
+                (d.min(self.r1) - self.r0).max(0.) * self.rise
+            }
+    }
     /// Where along the direction of steepest ascent (slope `g`) of a plane
     /// the tip rests highest: the radius at which the profile's slope first
     /// reaches `g` (r0 for a linear rise at least `g`, r1 when the profile
@@ -1352,7 +1362,23 @@ impl Index {
     /// height is linear, so the gap has one maximum; it is bounded from the
     /// final golden-section bracket by concavity (secant extensions), with no
     /// Lipschitz assumption (vertical walls included).
+    ///
+    /// Before that search, a triangle is dismissed where it is under the
+    /// section's profile at its least distance from the chord, by the bounds
+    /// `bull_chord_bound_clear` has for a bull-nose end: the answer is the
+    /// same, only sooner (#752; `quick_bounds_never_change_a_section_answer`).
     pub(crate) fn sections_chord_clear(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        sections: &[Section],
+        lift: f64,
+        seen: &mut [u32],
+        stamp: &mut u32,
+    ) -> bool {
+        self.sections_chord::<true>(a, b, sections, lift, seen, stamp)
+    }
+    fn sections_chord<const QUICK: bool>(
         &self,
         a: Vec3,
         b: Vec3,
@@ -1366,6 +1392,7 @@ impl Index {
         }
         let reach = sections.iter().map(|s| s.r1).fold(0., f64::max);
         let low = a[2].min(b[2]);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
         let lowest = sections.iter().map(|s| s.z0).fold(f64::INFINITY, f64::min);
         let at = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
         let tip = |t: f64| a[2] + t * (b[2] - a[2]);
@@ -1387,12 +1414,31 @@ impl Index {
                         .max(a[k].min(b[k]) - t.max[k])
                         .max(0.)
                 };
-                if gap(0).hypot(gap(1)) > s.r1 {
+                let apart = gap(0).hypot(gap(1));
+                if apart > s.r1 {
                     continue;
+                }
+                let slack = 1e-9 * (1. + length + s.r1);
+                if QUICK {
+                    if t.max[2] - s.least_beyond((apart - slack).max(0.)) + slack + lift <= low {
+                        continue;
+                    }
+                    let (p, q) = ([a[0], a[1]], [b[0], b[1]]);
+                    if s.arc > 0.
+                        && t.under_profile(p, q, s.r0 + s.arc, s.arc) - s.z0 + slack + lift <= low
+                    {
+                        continue;
+                    }
                 }
                 let dist = |u: f64| t.distance_xy(at(u));
                 let near = golden_argmin(dist, 0., 1., 60);
-                if dist(near) > s.r1 {
+                let closest = dist(near);
+                if closest > s.r1 {
+                    continue;
+                }
+                if QUICK
+                    && t.max[2] - s.least_beyond((closest - slack).max(0.)) + slack + lift <= low
+                {
                     continue;
                 }
                 let edge = |inside: f64, outside: f64| {
@@ -7514,6 +7560,90 @@ mod tests {
             assert!(bound >= max - 1e-12, "{bound} < {max}");
             assert!(bound - max < 1e-6, "{bound} far above {max}");
         }
+    }
+
+    /// The dismissals before the search never change what it answers: over
+    /// random facets, small and large, level to nearly upright, at every
+    /// height from well under the chord to touching it.
+    #[test]
+    fn quick_bounds_never_change_a_section_answer() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |lo: f64, hi: f64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            lo + (hi - lo) * (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let section = |z0, r0, r1, rise, arc| Section {
+            z0,
+            r0,
+            r1,
+            rise,
+            arc,
+        };
+        let tools = [
+            // A ball grown as deburr grows it, with a neck and a holder.
+            vec![
+                section(0., 0.001, 2.001, 0., 2.),
+                section(2., 2.001, 2.001, 0., 0.),
+                section(8., 2.3, 5., 1.5, 0.),
+            ],
+            vec![section(0., 1.3, 2., 0., 0.7)],
+            vec![section(0., 0.1, 3., 1., 0.), section(3., 3., 3., 0., 0.)],
+            arc_sections().to_vec(),
+        ];
+        let (mut clear, mut blocked) = (0, 0);
+        for round in 0..6000 {
+            let sections = &tools[round % tools.len()];
+            let size = if round % 3 == 0 { 0.1 } else { random(0.2, 6.) };
+            let at = [random(-4., 4.), random(-4., 4.)];
+            let corner = |random: &mut dyn FnMut(f64, f64) -> f64| -> Vec3 {
+                [
+                    at[0] + random(-size, size),
+                    at[1] + random(-size, size),
+                    random(-size, size),
+                ]
+            };
+            let facet = [
+                corner(&mut random),
+                corner(&mut random),
+                corner(&mut random),
+            ];
+            let mesh = SurfaceMesh {
+                version: 1,
+                units: "mm".into(),
+                triangles: std::sync::Arc::new(vec![facet]),
+                surface_error_mm: 0.,
+                source: serde_json::json!({}),
+            };
+            let index = Index::new(&mesh, -100., 6., &crate::stock::NEVER).unwrap();
+            let (mut seen, mut stamp) = (vec![0; index.len()], 0);
+            let run = [random(-3., 3.), random(-3., 3.), random(-1., 1.)];
+            let a = [-run[0] / 2., -run[1] / 2.];
+            // The height at which it just touches, at a few places along.
+            let touch = (0..=20)
+                .map(|i| {
+                    let t = i as f64 / 20.;
+                    let p = [a[0] + t * run[0], a[1] + t * run[1]];
+                    index.max_sections(p, sections, &mut seen, &mut stamp) - t * run[2]
+                })
+                .fold(-20., f64::max);
+            for off in [-0.5, -1e-3, -1e-6, 1e-6, 1e-3, 0.02, 0.5] {
+                let p = [a[0], a[1], touch + off];
+                let q = [a[0] + run[0], a[1] + run[1], touch + off + run[2]];
+                let quick =
+                    index.sections_chord::<true>(p, q, sections, 1e-3, &mut seen, &mut stamp);
+                let full =
+                    index.sections_chord::<false>(p, q, sections, 1e-3, &mut seen, &mut stamp);
+                assert_eq!(quick, full, "{sections:?} {facet:?} {p:?} {q:?}");
+                if full {
+                    clear += 1;
+                } else {
+                    blocked += 1;
+                }
+            }
+        }
+        assert!(clear > 5000 && blocked > 5000, "{clear} {blocked}");
     }
 
     #[test]

@@ -60,6 +60,8 @@ def _curve_bounds(adaptor, dimension):
         GeomAbs_Line,
         GeomAbs_Circle,
         GeomAbs_Ellipse,
+        GeomAbs_Hyperbola,
+        GeomAbs_Parabola,
         GeomAbs_BezierCurve,
         GeomAbs_BSplineCurve,
         GeomAbs_OffsetCurve,
@@ -74,6 +76,19 @@ def _curve_bounds(adaptor, dimension):
     if kind == GeomAbs_Ellipse:
         r = adaptor.Ellipse().MajorRadius()
         return r, r
+    if kind in (GeomAbs_Hyperbola, GeomAbs_Parabola):
+        # What a plane makes of a cone. Both grow with the parameter's size.
+        far = max(abs(adaptor.FirstParameter()), abs(adaptor.LastParameter()))
+        if kind == GeomAbs_Parabola:  # (t^2 / 4f, t)
+            focal = adaptor.Parabola().Focal()
+            bounds = math.hypot(far / (2 * focal), 1), 1 / (2 * focal)
+        else:  # (a cosh t, b sinh t)
+            a, b = adaptor.Hyperbola().MajorRadius(), adaptor.Hyperbola().MinorRadius()
+            sinh, cosh = (math.sinh(far), math.cosh(far)) if far < 700 else (math.inf, math.inf)
+            bounds = math.hypot(a * sinh, b * cosh), math.hypot(a * cosh, b * sinh)
+        if not all(map(math.isfinite, bounds)):
+            raise ValueError(f'no derivative bound for an endless CAD trimming/basis curve {kind}')
+        return tuple(b * (1 + 1e-12) for b in bounds)
     if kind == GeomAbs_BezierCurve:
         return _bezier_bounds(adaptor.Bezier())
     if kind == GeomAbs_BSplineCurve:

@@ -115,6 +115,86 @@ def _chamfer_top(solid, top_leg, wall_leg):
 
 
 @unittest.skipIf(cq is None, "CadQuery is required")
+def break_against_fillet(solid, edges, motions, ball, radius):
+    """(how far the tool goes past the fillet of ``radius`` on these edges, how far it stays short of touching it), mm:
+    over points of each edge, with the solid's own faces there, along the fillet's arc from face to face. Nothing of
+    camlib's is asked but where it moves the tool: a ball and its shank, upright."""
+    import numpy as np
+
+    places = []
+    for m in motions:
+        if m["kind"] == "rapid":
+            continue
+        a, b = np.array(m["curve"]["start"]), np.array(m["curve"]["end"])
+        n = max(2, int(np.linalg.norm(b - a) / 0.04) + 1)
+        places.append(a + (b - a) * np.linspace(0, 1, n)[:, None])
+    places = np.concatenate(places) + [0, 0, ball]
+
+    def inside(p):
+        """How deep a point is in the tool, at the worst: negative outside it."""
+        d = places - p
+        across = np.hypot(d[:, 0], d[:, 1])
+        return ball - np.min(np.where(p[2] > places[:, 2], across, np.linalg.norm(d, axis=1)))
+
+    beyond = short = -math.inf
+    for edge in edges:
+        shape = solid.val().Edges()[int(edge.id.split("-")[1])]
+        faces = [f for f in solid.val().Faces() if any(shape.isSame(e) for e in f.Edges())]
+        for t in np.linspace(0.03, 0.97, 40):
+            e = shape.positionAt(t)
+            n1, n2 = (np.array(f.normalAt(e).normalized().toTuple()) for f in faces)
+            b = (n1 + n2) / np.linalg.norm(n1 + n2)
+            centre = np.array(e.toTuple()) - b * radius / (b @ n1)
+            depths = []
+            for s in np.linspace(0, 1, 9):
+                w = (1 - s) * n1 + s * n2
+                depths.append(inside(centre + radius * w / np.linalg.norm(w)))
+            beyond, short = max(beyond, *depths), max(short, -max(depths))
+    return beyond, short
+
+
+def deepest_past_fillets(solid, edges, motions, ball, radius):
+    """How deep the tool goes into the part as CadQuery finishes it, mm (0: no deeper than 0.004): over points of the
+    solid with each edge filleted by itself, those no other edge's fillet takes away. Unlike ``break_against_fillet``
+    it holds where the faces bend across the break, and at corners, where one break runs into the next."""
+    import numpy as np
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.gp import gp_Pnt
+    from OCP.TopAbs import TopAbs_OUT
+
+    shape = solid.val()
+    filleted = [shape.fillet(radius, [shape.Edges()[int(e.id.split("-")[1])]]) for e in edges]
+    assert all(f.isValid() and f.Volume() < shape.Volume() for f in filleted)
+    inside = [BRepClass3d_SolidClassifier(f.Solids()[0].wrapped) for f in filleted]
+    places = []
+    for m in motions:
+        if m["kind"] != "rapid":
+            a, b = np.array(m["curve"]["start"]), np.array(m["curve"]["end"])
+            n = max(2, int(np.linalg.norm(b - a) / 0.04) + 1)
+            places.append(a + (b - a) * np.linspace(0, 1, n)[:, None])
+    places = np.concatenate(places) + [0, 0, ball]
+    places = places[places[:, 2] < shape.BoundingBox().zmax + ball]
+    worst = 0.0
+    for f in filleted:
+        vertices, triangles = f.tessellate(0.002, 0.05)
+        vertices = np.array([v.toTuple() for v in vertices])
+        points = np.concatenate([vertices, vertices[np.array(triangles)].mean(1)])
+        for part in np.array_split(points, len(points) // 400 + 1):
+            d = places[None] - part[:, None]
+            across = np.hypot(d[..., 0], d[..., 1])
+            depth = ball - np.where(d[..., 2] < 0, across, np.hypot(across, d[..., 2])).min(1)
+            for i in np.argsort(-depth):
+                if depth[i] <= max(worst, 0.004):
+                    break
+                for c in inside:
+                    c.Perform(gp_Pnt(*map(float, part[i])), 2e-3)
+                    if c.State() == TopAbs_OUT:
+                        break
+                else:
+                    worst = float(depth[i])
+    return worst
+
+
 class DeburrTest(unittest.TestCase):
     def test_pocketed_part_edges_are_broken_and_concave_edges_reported(self):
         from camlib.cadquery import deburr_levels, export_floor_region, export_surface_mesh
@@ -420,8 +500,8 @@ class DeburrTest(unittest.TestCase):
                 self.assertEqual(entry["status"], "skipped")
                 self.assertIn("faces down", entry["reasons"][0])
             else:
-                # The top edges, sloped or horizontal, are broken (their
-                # ends, where they meet other edges, may stay unproven).
+                # The top edges, sloped or horizontal, are broken; the flat
+                # top's stop where the slope rises from it.
                 self.assertIn(entry["status"], ("cut", "partly cut"), entry)
                 self.assertGreater(entry["cut_length_mm"], 0.5 * entry["length_mm"], entry)
         sloped = [by_id[e.id] for e in edges if e.kind == "sloped"]
@@ -533,6 +613,317 @@ class DeburrTest(unittest.TestCase):
             posted.wait()
             status = posted.posting_status()
         self.assertEqual(status.get("error"), None, status)
+
+    def test_curved_sloped_edges_are_broken_and_the_program_reads_back(self):
+        from support.curved_solid import machine_for
+
+        from camlib.cadquery import deburr_edges, export_surface_mesh
+
+        def wedge(width):
+            # Falling 1 in 4 toward +x, from Z14.
+            return cq.Workplane("XZ").polyline([(0, 0), (40, 0), (40, 4), (0, 14)]).close().extrude(-width)
+
+        box = cq.Workplane("XY").box(40, 30, 20, centered=False)
+        hole = wedge(30).cut(cq.Workplane("XY").center(20, 15).circle(7).extrude(20))
+        boss = wedge(30).intersect(cq.Workplane("XY").center(20, 15).circle(9).extrude(20))
+        # Straight edges and round ones that go on into each other: one pass.
+        slot = wedge(30).cut(cq.Workplane("XY").center(20, 15).slot2D(17, 8, 30).extrude(20))
+        round_side = wedge(30).intersect(box.edges("|Z").fillet(6))
+        ball = ToolAssembly(
+            "b3l",
+            BallEndMill("b3l", diameter=3, flute_length=18, overall_length=50),
+            20,
+            60,
+            (HolderSection(20, 60, 8, 16),),
+        )
+        for name, solid in (("hole", hole), ("slot", slot), ("boss", boss), ("round", round_side)):
+            with self.subTest(name):
+                # The top's edges, of a hole or slot only its own.
+                edges = tuple(
+                    e
+                    for e in deburr_edges(solid)
+                    if e.kind != "vertical"
+                    and min(p[2] for p in e.points) > 1
+                    and (name not in ("hole", "slot") or all(6 < p[0] < 34 and 3 < p[1] < 27 for p in e.points))
+                )
+                self.assertTrue(edges)
+                self.assertTrue(any(e.face_normals for e in edges))
+                deburr = Deburr(
+                    "deburr",
+                    ball,
+                    export_surface_mesh(solid, max_error_mm=0.001),
+                    (),
+                    None,
+                    30,
+                    tip_clearance_mm=0.2,
+                    break_radius_mm=0.8,
+                    edges=edges,
+                    feed_mm_min=600,
+                    plunge_mm_min=200,
+                    spindle_rpm=10000,
+                    tool_number=1,
+                    length_register=1,
+                    coolant="flood",
+                )
+                setup = Setup(
+                    "top",
+                    StockSpec((-4, -4, 0), (44, 34, 14), 0.1),
+                    (ball,),
+                    (OperationNode(deburr, sources=()),),
+                    (-4, -4, 40),
+                )
+                work = Job("curved", "1", (setup,))
+                report, motions = None, []
+                with work.regenerate() as run:
+                    for event in run:
+                        update = event.update
+                        if not isinstance(update, OperationUpdate):
+                            motions.append(update.motion)
+                        elif update.stage == "end":
+                            report = update.report
+                for edge, entry in zip(edges, report["edges"], strict=True):
+                    long = solid.val().Edges()[int(edge.id.split("-")[1])].Length()
+                    self.assertAlmostEqual(entry["length_mm"], long, delta=0.02)
+                    self.assertEqual((entry["status"], entry["reasons"]), ("cut", []), entry)
+                self.assertEqual(report["runs"], 1)
+                # The breaks touch the fillet of 0.8 and stay inside it, from the solid's own edges and faces.
+                beyond, short = break_against_fillet(solid, edges, motions, 1.5, 0.8)
+                self.assertLess(beyond, 0.01)
+                self.assertLess(short, 0.02)
+                with work.post("top", machine=machine_for(work)) as posted:
+                    posted.wait()
+                    status = posted.posting_status()
+                self.assertEqual(status.get("error"), None, status)
+
+    def test_breaks_keep_inside_the_fillet_where_faces_bend_and_run_to_the_corners(self):
+        from support.curved_solid import machine_for
+
+        from camlib.cadquery import deburr_edges, export_surface_mesh
+
+        cone = cq.Workplane("XY").center(20, 15).circle(19).workplane(offset=16).circle(7).loft()
+        # The hole's wall bends into the break: sized between flat planes it
+        # would go 0.038 mm past the fillet.
+        hole = cone.cut(cq.Workplane("XY").center(27, 15).circle(4).extrude(30))
+        # Three broken edges meet at each of its corners.
+        boss = cone.intersect(cq.Workplane("XY").center(23, 17).circle(5.5).extrude(30))
+        # Straight edges beside a round top, higher than the ball's centre.
+        bar = cq.Workplane("YZ").center(15, -8).circle(22).extrude(40)
+        bar = bar.intersect(cq.Workplane("XY").box(40, 30, 40, centered=False))
+        # On a steep slope the way down a slot's side runs on into its round end.
+        joint = cq.Workplane("XZ").polyline([(0, 0), (40, 0), (40, 3), (0, 24)]).close().extrude(-30)
+        joint = joint.cut(cq.Workplane("XY").center(17, 13).slot2D(11.4, 5.4, 126).extrude(40))
+        for name, solid, diameter, radius, cell in (
+            ("hole", hole, 2, 0.9, 0.2),
+            ("boss", boss, 3, 0.6, 0.2),
+            ("bar", bar, 4, 0.3, 0.2),
+            ("joint", joint, 4, 0.9, 0.2),
+        ):
+            with self.subTest(name):
+                solid = cq.Workplane(solid.val())
+                edges = tuple(
+                    e for e in deburr_edges(solid) if e.kind != "vertical" and min(p[2] for p in e.points) > 1
+                )
+                ball = ToolAssembly(
+                    "ball",
+                    # Flutes over the whole block, which nothing has cut yet.
+                    BallEndMill("ball", diameter=diameter, flute_length=25, overall_length=60),
+                    30,
+                    70,
+                    (HolderSection(30, 70, 8, 16),),
+                )
+                box = solid.val().BoundingBox()
+                deburr = Deburr(
+                    "deburr",
+                    ball,
+                    export_surface_mesh(solid, max_error_mm=0.002),
+                    (),
+                    None,
+                    box.zmax + 10,
+                    tip_clearance_mm=0.05,
+                    break_radius_mm=radius,
+                    edges=edges,
+                    feed_mm_min=600,
+                    plunge_mm_min=200,
+                    spindle_rpm=10000,
+                    tool_number=1,
+                    length_register=1,
+                    coolant="flood",
+                )
+                setup = Setup(
+                    "top",
+                    StockSpec((box.xmin - 3, box.ymin - 3, 0), (box.xmax + 3, box.ymax + 3, box.zmax), cell),
+                    (ball,),
+                    (OperationNode(deburr, sources=()),),
+                    (box.xmin - 3, box.ymin - 3, box.zmax + 20),
+                )
+                work = Job("bent", "1", (setup,))
+                report, motions = None, []
+                with work.regenerate() as run:
+                    for event in run:
+                        update = event.update
+                        if not isinstance(update, OperationUpdate):
+                            motions.append(update.motion)
+                        elif update.stage == "end":
+                            report = update.report
+                broken = [e for e, k in zip(edges, report["edges"], strict=True) if k["cut_length_mm"] > 0]
+                if name == "hole":
+                    # Steep on its lower side, where a break that wide does not fit.
+                    self.assertEqual(report["edges"][1]["status"], "cut")
+                    self.assertTrue(all(k["cut_length_mm"] > 0.5 for k in report["edges"]), report["edges"])
+                else:
+                    self.assertEqual([k["status"] for k in report["edges"]], ["cut"] * len(edges), report["edges"])
+                self.assertLess(deepest_past_fillets(solid, broken, motions, diameter / 2, radius), 0.012)
+                with work.post("top", machine=machine_for(work)) as posted:
+                    posted.wait()
+                    status = posted.posting_status()
+                self.assertEqual(status.get("error"), None, status)
+
+    def test_wide_breaks_on_sharp_corners_keep_to_the_exact_fillet(self):
+        import numpy as np
+
+        from camlib.cadquery import deburr_edges, export_surface_mesh
+
+        # A slot through a cone: its corners go down to 45 degrees, where a break of 0.9 meets the faces 2.2 mm from
+        # the edge. The fillet's centre lies 0.9 inside both: on the slot's outline that much larger, and on the
+        # cone that much smaller. (CadQuery's own fillet between a cone and a cylinder is up to 0.02 mm off it.)
+        top, turned, radius, ball = 3.0, math.radians(30), 0.9, 2.0
+        cone = cq.Workplane("XY").center(20, 15).circle(19).workplane(offset=16).circle(top).loft()
+        solid = cone.cut(cq.Workplane("XY").center(22.8, 14.9).slot2D(13.5, 7.5, 30).extrude(40))
+        solid = cq.Workplane(solid.val())
+
+        def outline(off):
+            r, n = 3.75 + off, 4000
+            t, x = np.linspace(-math.pi / 2, math.pi / 2, 2 * n), np.linspace(-3, 3, n)
+            a = np.concatenate([3 + r * np.cos(t), x[::-1], -3 - r * np.cos(t), x])
+            b = np.concatenate([r * np.sin(t), 0 * x + r, -r * np.sin(t), 0 * x - r])
+            c, s = math.cos(turned), math.sin(turned)
+            return 22.8 + a * c - b * s, 14.9 + a * s + b * c
+
+        def height(x, y, off):
+            k = (19 - top) / 16
+            return (19 - off * math.hypot(1, k) - np.hypot(x - 20, y - 15)) / k
+
+        rim, x, y = outline(0), *outline(radius)
+        centres = np.stack([x, y, height(x, y, radius)], 1)
+        edges = []
+        for e in deburr_edges(solid, max_error_mm=0.002):
+            p = solid.val().Edges()[int(e.id.split("-")[1])].positionAt(0.5)
+            beside = np.hypot(rim[0] - p.x, rim[1] - p.y).min()
+            if beside < 5e-3 and abs(height(p.x, p.y, 0) - p.z) < 1e-3:
+                edges.append(e)
+        self.assertGreaterEqual(len(edges), 3)
+        tool = ToolAssembly(
+            "ball",
+            BallEndMill("ball", diameter=2 * ball, flute_length=25, overall_length=60),
+            30,
+            70,
+            (HolderSection(30, 70, 8, 16),),
+        )
+        deburr = Deburr(
+            "deburr",
+            tool,
+            export_surface_mesh(solid, max_error_mm=0.002),
+            (),
+            None,
+            30,
+            tip_clearance_mm=0.05,
+            break_radius_mm=radius,
+            edges=tuple(edges),
+            feed_mm_min=600,
+            plunge_mm_min=200,
+            spindle_rpm=10000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+        )
+        setup = Setup(
+            "top",
+            StockSpec((-2, -7, 0), (42, 37, 16), 0.2),
+            (tool,),
+            (OperationNode(deburr, sources=()),),
+            (-2, -7, 40),
+        )
+        report, off = None, []
+        with Job("sharp", "1", (setup,)).regenerate() as run:
+            for event in run:
+                update = event.update
+                if isinstance(update, OperationUpdate):
+                    report = update.report if update.stage == "end" else report
+                elif update.motion["kind"] == "cut":
+                    a, b = (np.array(update.motion["curve"][k]) + (0, 0, ball) for k in ("start", "end"))
+                    for t in (0, 0.5, 1):
+                        away = np.linalg.norm(centres - (a + t * (b - a)), axis=1).min()
+                        off.append(ball + radius - away)
+        self.assertEqual([e["status"] for e in report["edges"]], ["cut"] * len(edges), report["edges"])
+        self.assertGreater(len(off), 200)
+        # Into the fillet, and short of it.
+        self.assertLess(max(off), 0.006)
+        self.assertGreater(min(off), -0.006)
+
+    def test_breaks_beside_a_wall_do_not_depend_on_the_stock_grid(self):
+        from support.curved_solid import machine_for
+
+        from camlib.cadquery import deburr_edges, deburr_levels, export_surface_mesh
+
+        def box(x, y, z, at):
+            return cq.Workplane("XY").box(x, y, z, centered=False).translate(at)
+
+        def tool(cutter):
+            return ToolAssembly(cutter.id, cutter, 30, 70, (HolderSection(30, 70, 8, 16),))
+
+        ball = tool(BallEndMill("ball", diameter=3, flute_length=20, overall_length=60))
+        flat = tool(EndMill("flat", diameter=3, flute_length=20, overall_length=60))
+        # A step's long edges run up to a wall: as far as the ball itself fits.
+        step = box(30, 20, 6, (0, 0, 0)).union(box(10, 20, 12, (30, 0, 0)))
+        # A corner 3.4 from a wall, for a mill of 3.
+        corner = box(10, 20, 10, (0, 0, 0)).union(box(10, 32, 10, (13.4, 0, 0))).union(box(23.4, 40, 2, (0, 0, -2)))
+        cut = {}
+        for name, solid, cutter, levels, wanted in (
+            ("step", step, ball, 1, lambda e: e.kind == "horizontal" and e.points[0][2] == 6),
+            ("corner", corner, flat, 0, lambda e: e.kind == "vertical" and e.points[0][:2] == (10, 20)),
+        ):
+            for cell in (0.05, 0.2):
+                with self.subTest(name, cell=cell):
+                    edges = tuple(e for e in deburr_edges(solid) if wanted(e))
+                    self.assertEqual(len(edges), 3 if name == "step" else 1)
+                    deburr = Deburr(
+                        "deburr",
+                        cutter,
+                        export_surface_mesh(solid, max_error_mm=0.001),
+                        tuple(v for v in deburr_levels(solid) if v.z_mm == 6)[:levels],
+                        0.4,
+                        30,
+                        tip_clearance_mm=0.2,
+                        edges=edges,
+                        feed_mm_min=600,
+                        plunge_mm_min=200,
+                        spindle_rpm=10000,
+                        tool_number=1,
+                        length_register=1,
+                        coolant="flood",
+                    )
+                    size = solid.val().BoundingBox()
+                    setup = Setup(
+                        "top",
+                        StockSpec((-6, -6, size.zmin), (size.xmax + 6, size.ymax + 6, size.zmax), cell),
+                        (cutter,),
+                        (OperationNode(deburr, sources=()),),
+                        (-6, -6, 40),
+                    )
+                    work = Job("wall", "1", (setup,))
+                    with work.regenerate() as run:
+                        for event in run:
+                            if isinstance(event.update, OperationUpdate) and event.update.stage == "end":
+                                report = event.update.report
+                    cut[name, cell] = [e["cut_length_mm"] for e in report["edges"]]
+                    with work.post("top", machine=machine_for(work)) as posted:
+                        posted.wait()
+                        status = posted.posting_status()
+                    self.assertEqual(status.get("error"), None, status)
+        self.assertEqual(cut["corner", 0.05], [10])
+        self.assertEqual(cut["corner", 0.2], [10])
+        self.assertEqual(cut["step", 0.05], cut["step", 0.2])
+        self.assertGreater(sum(cut["step", 0.2]), 77)
 
     def test_needs_a_chamfer_mill(self):
         from camlib.cadquery import deburr_levels, export_surface_mesh
