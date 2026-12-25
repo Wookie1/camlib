@@ -1253,7 +1253,10 @@ impl Index {
                     let bound = concave_max_upper(
                         |u: f64| {
                             let q = at(u);
-                            match t.max_in_capsule(q, q, r, 0.) {
+                            // (With the margin: the point of the rim that the
+                            // facet lifts most lies on the radius itself, and
+                            // rounding must not leave it out.)
+                            match t.max_in_capsule(q, q, r, self.eps) {
                                 Some(z) => {
                                     z - bull_profile(t.distance_xy(q).min(r), r, rc) + lift - tip(u)
                                 }
@@ -6705,6 +6708,62 @@ mod tests {
             clear > 40 && refused > 40,
             "{clear} clear, {refused} refused"
         );
+    }
+
+    #[test]
+    fn a_chord_into_a_large_tilted_facet_is_never_clear() {
+        // On a facet larger than the cutter a flat or bull-nose end rests with
+        // a point of its rim (`p + r g / |g|`), which rounding may put just
+        // outside its radius: left out, the facet counted by its height under
+        // the axis alone, and a chord as deep as r times the slope was clear.
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut clear, mut refused) = (0, 0);
+        for _ in 0..40 {
+            let turn = std::f64::consts::TAU * rnd();
+            let slope = 0.05 + 1.5 * rnd();
+            let z = |x: f64, y: f64| slope * (x * turn.cos() + y * turn.sin());
+            let corner = |x: f64, y: f64| [x, y, z(x, y)];
+            let mesh = SurfaceMesh {
+                version: 1,
+                units: "mm".into(),
+                triangles: std::sync::Arc::new(vec![[
+                    corner(-60., -60.),
+                    corner(120., -60.),
+                    corner(-60., 120.),
+                ]]),
+                surface_error_mm: 0.,
+                source: serde_json::json!({}),
+            };
+            let index = Index::new(&mesh, -1e3, 5., &never).unwrap();
+            let (mut seen, mut stamp) = (vec![0; index.len()], 0);
+            for (r, rc) in [(3., 0.), (3., 0.5), (5., 1.), (4., 4.)] {
+                for _ in 0..25 {
+                    let pa = [10. * rnd(), 10. * rnd()];
+                    let pb = [pa[0] + 2. * rnd() - 1., pa[1] + 2. * rnd() - 1.];
+                    let off = 0.6 * (rnd() - 0.5);
+                    let rest = |p: [f64; 2]| max_bull_unpruned(&index, p, r, rc);
+                    let (a, b) = (
+                        [pa[0], pa[1], rest(pa) + off],
+                        [pb[0], pb[1], rest(pb) + off],
+                    );
+                    let fast = index.bull_chord_clear(a, b, r, rc, 0., &mut seen, &mut stamp);
+                    assert_eq!(
+                        fast,
+                        off > 0.,
+                        "{a:?} {b:?} r {r} rc {rc} slope {slope}: {off} over the facet"
+                    );
+                    if fast { clear += 1 } else { refused += 1 }
+                }
+            }
+        }
+        assert!(clear > 1000 && refused > 1000, "{clear} {refused}");
     }
 
     #[test]
