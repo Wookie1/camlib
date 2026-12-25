@@ -954,7 +954,7 @@ impl DeburrPlan {
             already_broken_length_mm: 0.,
             level_details: vec![],
             edges: vec![],
-            clearance_proof: "exact section contact (cone or corner arc, neck, shank, holder) against the part above the level, below the break and any non-face/non-wall geometry in the break band; sections grown by the surface error, two stock cell diagonals and each arc chord's sagitta",
+            clearance_proof: "exact section contact (cone or corner arc, neck, shank, holder) against the part above the level, below the break and any non-face/non-wall geometry in the break band; the flutes grown by the surface error, what is over them by two stock cell diagonals more, and all by each arc chord's sagitta",
         };
         edges::validate(&op.edges)?;
         let mut runs = vec![];
@@ -962,6 +962,15 @@ impl DeburrPlan {
         // level's height, boundary and tolerance, for the edge accounting.
         let mut record: Vec<(usize, Curve, Option<&'static str>)> = vec![];
         let mut level_boundaries: Vec<(f64, Vec<Stroke>, f64)> = vec![];
+        // What must not touch stock at all, over the flutes, is kept off by the
+        // mesh's surface error and by the stock grid. The simulation keeps an
+        // upper height per cell and certifies a cut only where one sweep covers
+        // a whole cell, so a cell next to a wall may stay at the wall's height;
+        // it checks a rectangle padded by the radius and half a cell diagonal.
+        // Two cell diagonals keep the tool out of that cell. The flutes may cut
+        // what stands there: they are held to the part itself.
+        let beside = e + 2. * spec.cell_size_mm * std::f64::consts::SQRT_2;
+        let flutes = cutter.cutting_length_mm - guard;
         let min_piece = (op.boundary_tolerance_mm).max(guard);
         for (li, level) in op.levels.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -990,13 +999,9 @@ impl DeburrPlan {
                 .collect();
             // Obstacles: above the level, below the break, and anything in
             // the band that is neither the face nor a wall on its boundary.
-            // Radial margin: the mesh's surface error, and the stock grid.
-            // The simulation keeps an upper height per cell and certifies a
-            // cut only where one sweep covers a whole cell, so a cell next
-            // to a wall may stay at the wall's height; it checks a rectangle
-            // padded by the cutter radius and half a cell diagonal. Two cell
-            // diagonals keep the tool out of that cell.
-            let grow = e + 2. * spec.cell_size_mm * std::f64::consts::SQRT_2;
+            // Radial margin: the mesh's surface error (over the flutes more:
+            // `beside`).
+            let grow = e;
             // The wall is cut down to where the grown tool's end reaches
             // the wall's distance d from the axis.
             let vertical_bottom = match geometry.arc {
@@ -1087,28 +1092,48 @@ impl DeburrPlan {
             }
             let mut steep = vec![];
             let (mut drafted, mut draft_slope) = (false, 0f64);
-            for t in op.surface.triangles.iter() {
-                for piece in clip(*t, high, false)
-                    .into_iter()
-                    .flat_map(|p| clip(p, vertical_bottom - band, true))
-                {
-                    if piece.iter().all(|p| (p[2] - z_e).abs() <= band) {
-                        continue;
-                    }
-                    if let Some((k, slope, touches)) = hanging(&piece) {
-                        if k <= max_slope {
-                            drafted = true;
-                            steepest = steepest.max(k);
-                            draft_slope = draft_slope.max(slope);
-                        } else if touches {
-                            steep.extend((0..3).map(|k| {
-                                (
-                                    [piece[k][0], piece[k][1]],
-                                    [piece[(k + 1) % 3][0], piece[(k + 1) % 3][1]],
-                                )
-                            }));
+            // The proof also lowers the tool by the surface error (lift),
+            // which widens the cone by e tan(alpha) at every height.
+            let depth_for =
+                |slope: f64| (width + grow + slack + e * tan_alpha) / (tan_alpha - slope);
+            // Down to where the walls found so far are cut, for a wall leans out
+            // farther there: until that finds none steeper.
+            let mut low = vertical_bottom - band;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err("deburr planning cancelled".into());
+                }
+                let before = steepest;
+                steep.clear();
+                for t in op.surface.triangles.iter() {
+                    for piece in clip(*t, high, false)
+                        .into_iter()
+                        .flat_map(|p| clip(p, low, true))
+                    {
+                        if piece.iter().all(|p| (p[2] - z_e).abs() <= band) {
+                            continue;
+                        }
+                        if let Some((k, slope, touches)) = hanging(&piece) {
+                            if k <= max_slope {
+                                drafted = true;
+                                steepest = steepest.max(k);
+                                draft_slope = draft_slope.max(slope);
+                            } else if touches {
+                                steep.extend((0..3).map(|k| {
+                                    (
+                                        [piece[k][0], piece[k][1]],
+                                        [piece[(k + 1) % 3][0], piece[(k + 1) % 3][1]],
+                                    )
+                                }));
+                            }
                         }
                     }
+                }
+                if drafted {
+                    low = low.min(z_e - depth_for(steepest) - band);
+                }
+                if steepest <= before {
+                    break;
                 }
             }
             let d = d + width * steepest / (tan_alpha - steepest).max(f64::MIN_POSITIVE);
@@ -1124,15 +1149,6 @@ impl DeburrPlan {
                     "deburr level {li} (Z{z_e}): the tool tip {tip:.4} would be below the stock"
                 ));
             }
-            // The proof also lowers the tool by the surface error (lift),
-            // which widens the cone by e tan(alpha) at every height.
-            let depth_for =
-                |slope: f64| (width + grow + slack + e * tan_alpha) / (tan_alpha - slope);
-            let low = if drafted {
-                (vertical_bottom - band).min(z_e - depth_for(steepest) - band)
-            } else {
-                vertical_bottom - band
-            };
             // camlib offsets are positive inward (clearance): grow outward.
             let center = face.offset(-(d + error + margin))?.region;
             let mut obstacles = vec![];
@@ -1232,8 +1248,8 @@ impl DeburrPlan {
                 part: Some(part),
                 part_stamp: 0,
                 sections: sections.clone(),
-                grow,
-                cutting: 0.,
+                grow: beside,
+                cutting: flutes,
                 lift: e,
                 sagitta: band,
                 stamp: 0,
@@ -1280,7 +1296,6 @@ impl DeburrPlan {
             CutterShape::Ball => Some(cutter.diameter_mm / 2.),
             _ => None,
         };
-        let grow = e + 2. * spec.cell_size_mm * std::f64::consts::SQRT_2;
         let mut by_ball: Vec<(usize, &DeburrEdge)> = vec![];
         for edge in &op.edges {
             if cancel.is_cancelled() {
@@ -1327,7 +1342,7 @@ impl DeburrPlan {
                         climb,
                         &op.surface.triangles,
                         e,
-                        grow,
+                        [e, beside],
                         band,
                     )
                     .map(|path| (path, round))
@@ -1350,8 +1365,8 @@ impl DeburrPlan {
                             part_seen: vec![],
                             part_stamp: 0,
                             sections: sections.clone(),
-                            grow,
-                            cutting: 0.,
+                            grow: beside,
+                            cutting: flutes,
                             lift: e,
                             sagitta: band,
                             stamp: 0,
@@ -1363,7 +1378,7 @@ impl DeburrPlan {
                         let slim = sections
                             .iter()
                             .filter(|s| {
-                                s.z0 >= flutes - guard && s.r1 > cutter.diameter_mm / 2. - grow
+                                s.z0 >= flutes - guard && s.r1 > cutter.diameter_mm / 2. - beside
                             })
                             .map(|s| s.z0)
                             .fold(f64::INFINITY, f64::min);
@@ -1431,8 +1446,8 @@ impl DeburrPlan {
                 part_seen: vec![],
                 part_stamp: 0,
                 sections: sections.clone(),
-                grow,
-                cutting: cutter.cutting_length_mm - guard,
+                grow: beside,
+                cutting: flutes,
                 lift: e,
                 sagitta: band,
                 stamp: 0,
@@ -1770,12 +1785,12 @@ impl DeburrPlan {
         report: &mut DeburrReport,
     ) -> DeburrEdgeReport {
         let total = path.top - path.bottom;
-        let line = |tip: f64| Curve::Line {
-            start: [path.start[0], path.start[1], tip],
-            end: [path.end[0], path.end[1], tip],
+        let line = |[a, b]: [[f64; 2]; 2], tip: f64| Curve::Line {
+            start: [a[0], a[1], tip],
+            end: [b[0], b[1], tip],
         };
-        let mut proven = |tip: f64| -> Result<(), &'static str> {
-            let curve = line(tip);
+        let mut proven = |pass: [[f64; 2]; 2], tip: f64| -> Result<(), &'static str> {
+            let curve = line(pass, tip);
             let (a, b) = (curve.start(), curve.end());
             if !prover.line(a, b, 0.)
                 || limits.is_some_and(|l| !l.allows_curve(&curve, true).unwrap_or(false))
@@ -1827,13 +1842,20 @@ impl DeburrPlan {
         }
         // (Higher is clearer, so the lowest pass answers for all of them.)
         let last = tips[tips.len() - 1];
-        if let Err(why) = proven(last) {
+        // It comes down as far off the faces as there is room for.
+        let mut why = UNPROVEN;
+        let pass = path.passes.iter().find(|pass| {
+            let found = proven(**pass, last);
+            why = found.err().unwrap_or(why);
+            found.is_ok()
+        });
+        let Some(&pass) = pass else {
             let (entry, skipped) = told(path.top, why);
             report.skipped.extend(skipped);
             return entry;
-        }
+        };
         runs.extend(tips.iter().map(|tip| Run {
-            curves: vec![line(*tip)],
+            curves: vec![line(pass, *tip)],
             above: None,
         }));
         if last > above {
@@ -1850,13 +1872,13 @@ impl DeburrPlan {
         let below = (path.bottom - round).max(lowest).max(meets);
         if let Some(skipped) = skipped.clone()
             && below < above
-            && proven(below).is_ok()
+            && proven(pass, below).is_ok()
         {
             let (deeper, left) = told(below + round, edges::ABOVE_FLOOR);
             report.skipped.extend(left);
             let run = runs.last_mut().expect("the last pass was just added");
             run.above = Some(Above {
-                curve: std::mem::replace(&mut run.curves[0], line(below)),
+                curve: std::mem::replace(&mut run.curves[0], line(pass, below)),
                 edge: report.edges.len(),
                 report: entry,
                 skipped,

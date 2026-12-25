@@ -546,7 +546,7 @@ def deburr_levels(
     )
 
 
-def _along_edge(edge, faces, parameters, max_turn=0.08):
+def _along_edge(edge, faces, parameters, max_turn=0.05):
     """Points of an edge, its two faces' outward unit normals there and how the
     faces bend there (``DeburrEdge.face_bends``), at the given curve parameters
     and as many between them as keep the edge and both normals from turning more
@@ -578,7 +578,7 @@ def _along_edge(edge, faces, parameters, max_turn=0.08):
     surfaces = [(BRepAdaptor_Surface(f.wrapped), BRepAdaptor_Curve2d(edge.wrapped, f.wrapped)) for f in faces]
 
     def bend(surface, place, normal, other, along):
-        """The surface's second derivative on its normal, for unit steps away from the edge, and away and along."""
+        """The surface's second derivative on its normal, for unit steps away from the edge, away and along, and along."""
         across = normal.cross(along)
         if across.dot(other) > 0:
             across = -across
@@ -598,7 +598,7 @@ def _along_edge(edge, faces, parameters, max_turn=0.08):
         def on(p, q):
             return second[0] * p[0] * q[0] + second[1] * (p[0] * q[1] + p[1] * q[0]) + second[2] * p[1] * q[1]
 
-        return on(steps[0], steps[0]), on(steps[0], steps[1])
+        return on(steps[0], steps[0]), on(steps[0], steps[1]), on(steps[1], steps[1])
 
     bends = []
     for u, _, (_, *normals) in out:

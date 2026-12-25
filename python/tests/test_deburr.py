@@ -709,10 +709,14 @@ class DeburrTest(unittest.TestCase):
         # Straight edges beside a round top, higher than the ball's centre.
         bar = cq.Workplane("YZ").center(15, -8).circle(22).extrude(40)
         bar = bar.intersect(cq.Workplane("XY").box(40, 30, 40, centered=False))
+        # On a steep slope the way down a slot's side runs on into its round end.
+        joint = cq.Workplane("XZ").polyline([(0, 0), (40, 0), (40, 3), (0, 24)]).close().extrude(-30)
+        joint = joint.cut(cq.Workplane("XY").center(17, 13).slot2D(11.4, 5.4, 126).extrude(40))
         for name, solid, diameter, radius, cell in (
             ("hole", hole, 2, 0.9, 0.2),
             ("boss", boss, 3, 0.6, 0.2),
             ("bar", bar, 4, 0.3, 0.2),
+            ("joint", joint, 4, 0.9, 0.2),
         ):
             with self.subTest(name):
                 solid = cq.Workplane(solid.val())
@@ -772,6 +776,71 @@ class DeburrTest(unittest.TestCase):
                     posted.wait()
                     status = posted.posting_status()
                 self.assertEqual(status.get("error"), None, status)
+
+    def test_breaks_beside_a_wall_do_not_depend_on_the_stock_grid(self):
+        from support.curved_solid import machine_for
+
+        from camlib.cadquery import deburr_edges, deburr_levels, export_surface_mesh
+
+        def box(x, y, z, at):
+            return cq.Workplane("XY").box(x, y, z, centered=False).translate(at)
+
+        def tool(cutter):
+            return ToolAssembly(cutter.id, cutter, 30, 70, (HolderSection(30, 70, 8, 16),))
+
+        ball = tool(BallEndMill("ball", diameter=3, flute_length=20, overall_length=60))
+        flat = tool(EndMill("flat", diameter=3, flute_length=20, overall_length=60))
+        # A step's long edges run up to a wall: as far as the ball itself fits.
+        step = box(30, 20, 6, (0, 0, 0)).union(box(10, 20, 12, (30, 0, 0)))
+        # A corner 3.4 from a wall, for a mill of 3.
+        corner = box(10, 20, 10, (0, 0, 0)).union(box(10, 32, 10, (13.4, 0, 0))).union(box(23.4, 40, 2, (0, 0, -2)))
+        cut = {}
+        for name, solid, cutter, levels, wanted in (
+            ("step", step, ball, 1, lambda e: e.kind == "horizontal" and e.points[0][2] == 6),
+            ("corner", corner, flat, 0, lambda e: e.kind == "vertical" and e.points[0][:2] == (10, 20)),
+        ):
+            for cell in (0.05, 0.2):
+                with self.subTest(name, cell=cell):
+                    edges = tuple(e for e in deburr_edges(solid) if wanted(e))
+                    self.assertEqual(len(edges), 3 if name == "step" else 1)
+                    deburr = Deburr(
+                        "deburr",
+                        cutter,
+                        export_surface_mesh(solid, max_error_mm=0.001),
+                        tuple(v for v in deburr_levels(solid) if v.z_mm == 6)[:levels],
+                        0.4,
+                        30,
+                        tip_clearance_mm=0.2,
+                        edges=edges,
+                        feed_mm_min=600,
+                        plunge_mm_min=200,
+                        spindle_rpm=10000,
+                        tool_number=1,
+                        length_register=1,
+                        coolant="flood",
+                    )
+                    size = solid.val().BoundingBox()
+                    setup = Setup(
+                        "top",
+                        StockSpec((-6, -6, size.zmin), (size.xmax + 6, size.ymax + 6, size.zmax), cell),
+                        (cutter,),
+                        (OperationNode(deburr, sources=()),),
+                        (-6, -6, 40),
+                    )
+                    work = Job("wall", "1", (setup,))
+                    with work.regenerate() as run:
+                        for event in run:
+                            if isinstance(event.update, OperationUpdate) and event.update.stage == "end":
+                                report = event.update.report
+                    cut[name, cell] = [e["cut_length_mm"] for e in report["edges"]]
+                    with work.post("top", machine=machine_for(work)) as posted:
+                        posted.wait()
+                        status = posted.posting_status()
+                    self.assertEqual(status.get("error"), None, status)
+        self.assertEqual(cut["corner", 0.05], [10])
+        self.assertEqual(cut["corner", 0.2], [10])
+        self.assertEqual(cut["step", 0.05], cut["step", 0.2])
+        self.assertGreater(sum(cut["step", 0.2]), 77)
 
     def test_needs_a_chamfer_mill(self):
         from camlib.cadquery import deburr_levels, export_surface_mesh

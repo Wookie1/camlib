@@ -2614,8 +2614,9 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   wall hanging off it. The arc's contact is a
   concave maximisation like the cone's. It is bounded without a slope
   bound, because a full quarter arc is vertical at its rim, and tested
-  against dense sampling. The proof allows for the mesh's `surface_error_mm`
-  and two stock cell diagonals.
+  against dense sampling. The proof allows for the mesh's `surface_error_mm`,
+  and for what is over the flutes, which must not touch stock at all, two stock
+  cell diagonals more.
 - A stretch that cannot be proven is not cut. The tool retracts and
   re-enters where cutting can be proven again (entries and exits are proven
   too). Each stretch is reported in `skipped`: concave stretches, where a
@@ -2639,8 +2640,7 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   are the horizontal formulas. The proof is against the part with the two
   faces' strips along the edge replaced by the cove itself (radius R plus
   the proof's margins), so the whole assembly may touch nothing else. That
-  matters for the shank on a steep edge. The flutes are held to the surface's
-  error; what is over them also keeps two diagonals of a stock cell away. At a corner of the
+  matters for the shank on a steep edge.  At a corner of the
   part the break runs out through the next face, so edges that meet there are
   broken up to it. At an end where a wall rises, the last of the path stays
   unproven and is reported. A

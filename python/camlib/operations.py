@@ -1329,10 +1329,11 @@ class DeburrEdge:
     edge); ``normals`` its two faces' outward unit normals at its midpoint,
     and ``planar`` whether each face is planar. ``face_normals`` is a pair of
     normals for every point, where the edge or a face beside it is curved, and
-    ``face_bends`` how each of the two faces bends there: ``(across, twist)`` in
-    1/mm, its curvature square to the edge (positive where the face rises to its
-    normal's side, as a hole's wall does, negative where it falls away from it)
-    and its twist, for a step away from the edge and one along n1 x n2."""
+    ``face_bends`` how each of the two faces bends there: ``(across, twist,
+    along)`` in 1/mm, its curvature square to the edge, its twist (for a step
+    away from the edge and one along n1 x n2) and its curvature along the edge.
+    A curvature is positive where the face rises to its normal's side, as a
+    hole's wall does, and negative where it falls away from it."""
 
     id: str
     kind: str

@@ -451,8 +451,9 @@ fn edge_against_a_rising_wall_is_skipped_and_reported() {
         "{}",
         report.skipped_length_mm
     );
-    // The shank (radius 3) must stay clear of the wall at x = 20, with two
-    // stock cell diagonals (0.28) of margin: nothing nearer x < 16.6 skipped.
+    // The shank over the flutes (radius 3) must stay clear of the wall at x =
+    // 20, with two stock cell diagonals (0.28) of margin: nothing nearer
+    // x < 16.6 skipped.
     for s in &report.skipped {
         assert!(s.from_mm[0] >= 16.6 && s.to_mm[0] >= 16.6, "{s:?}");
     }
@@ -1402,7 +1403,7 @@ fn slanted_boss(count: usize) -> (camlib::deburr::DeburrEdge, Vec<[Vec3; 3]>) {
                 let v = [-top[2] * n[1], top[2] * n[0], top[0] * n[1]];
                 let l = v.iter().map(|x| x * x).sum::<f64>().sqrt();
                 let (level, up) = (top[2] / l, v[2] / l);
-                [[0.; 2], [-up * up / 9., -up * level / 9.]]
+                [[0.; 3], [-up * up, -up * level, -level * level].map(|k| k / 9.)]
             })
             .collect(),
     };
