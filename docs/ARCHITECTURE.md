@@ -384,28 +384,37 @@ none (its columns reach its box's faces).
   also proves every motion against the target (`src/material/sweep_proof.rs`,
   issues #72 and #106). The tool is eroded by the comparison tolerance less the
   target's declared error. Against a `SurfaceTarget` mesh, the exact section
-  contact of `flat::Index::sections_chord_clear` proves it clear. A ball or
-  bull-nose end is proven with its real shape (#107): eroded, it is a smaller
-  bull lifted by the erosion, and `flat::Index::bull_chord_bound_clear` bounds
-  its contact (concave along each edge and chord, so no Lipschitz bound is
-  needed at the corner's vertical rim). Before that exact search a triangle
+  contact of `flat::Index::sections_chord_clear_budget` proves it clear. A
+  ball or bull-nose end is proven with its real shape (#107): eroded, it is a
+  smaller bull lifted by the erosion, and
+  `flat::Index::bull_chord_bound_clear_budget` bounds its contact (concave
+  along each edge and chord, so no Lipschitz bound is needed at the corner's
+  vertical rim). Before that exact search a triangle
   is dismissed where it is certainly under the end anywhere on the chord:
   by its top less the profile at its box's distance from the chord, and by
   `Tri::under_profile` (#669), the profile's tangent at the centroid's
   distance and the triangle's own slope, greatest at a vertex. On a fine
   mesh under a tangent finishing pass the top alone keeps every triangle
   within millimetres of the contact (the triangle's own rise is more than
-  the gap there); the tangent bound keeps the few at the contact. Sections
-  whose lowest height sits above the entire mesh are pruned before selecting
-  the bin-visit radius, and bins whose `bin_max_z` lies below the tool are
-  skipped without scanning their triangles. Each move's mesh proof is bounded
-  by separate per-move budgets (`flat::ProofBudget`, #755): traversal work
-  (visited bins, scanned triangle indices including duplicates, and
-  per-section preliminary rejections, polled for cancellation every 256
-  visits) and expensive contact evaluations, replacing a whole-mesh upfront
-  product so dense local meshes are not stopped prematurely with `WorkLimit`
-  while keeping traversal CPU and cancellation bounded. A corner
-  smaller than the erosion
+  the gap there); the tangent bound keeps the few at the contact. The
+  other sections are dismissed the same way (`Section::least_beyond`, #752).
+  A section above the whole mesh is left out before the search radius is
+  chosen, and a bin of the index whose highest triangle is under the tool is
+  passed over without reading its triangles.
+  What one move's proof may cost is limited (`flat::ProofBudget`, #755), by
+  what the move meets and not by the size of the mesh: 1,000,000 contact
+  searches (one for a triangle near enough to the end, and one for a
+  triangle and another section that no dismissal settled) and 4,000,000 visits (every section, every bin, every entry of a
+  bin with a triangle met again included, every pair of triangle and section
+  looked at). Where 1,000,000 pairs of the whole mesh's triangles and the
+  tool's sections allow the move chords whose worst case on this index is
+  more visits, the visit limit is that worst case instead
+  (`flat::Index::proof_budget`): a coarse mesh of long thin triangles puts
+  each of them in many bins. A move that reaches a limit is unproven
+  (`work_limit`), and an arc is then not divided further; cancellation is
+  asked for at least every 256 visits and before every contact search, and
+  is an error, never an answer. There is no limit for a whole run.
+  A corner smaller than the erosion
   falls back to the enclosing flat end, which is sound but conservative. For a
   pointed section, the radius shrinks by `a`, the slope stays fixed, and the
   apex rises by `h = min(B, (1 + slope) * a)`, with `sqrt(2) * a <= B`, where

@@ -30,20 +30,21 @@
 //!   corner rc - a lifted by a (the corner's tube and the flat both shrink
 //!   by a about the same centres), and every point of the real end is
 //!   within a of it (k = 1: the end's boundary is a union of a-balls). Its
-//!   contact is `Index::bull_chord_bound_clear`. A tapered ball is its ball
-//!   and a section for its flank; a barrel is proven as the bull-nose end of
-//!   its diameter and corner radius, which contains it. A corner smaller than a is
-//!   replaced by the enclosing flat end (a superset: sound, only
-//!   conservative).
+//!   contact is `Index::bull_chord_bound_clear_budget`. A tapered ball is
+//!   its ball and a section for its flank; a barrel is proven as the
+//!   bull-nose end of its diameter and corner radius, which contains it. A
+//!   corner smaller than a is replaced by the enclosing flat end (a superset:
+//!   sound, only conservative).
 //! - Prove (E ⊕ B_e) disjoint from M, where E is the eroded tool: sections
 //!   grow radially by e and lower by e, enclosing the spherical expansion
 //!   (for the eroded bull end exactly: radius and corner grow by e and it
 //!   lowers by e). Then E is disjoint from M ⊕ B_e and hence from P*. If a
 //!   real swept point q were deeper than τ in P*, its eroded-tool point p at
 //!   distance k·a < τ - e < τ would remain inside P*, a contradiction.
-//!   Contact against every triangle uses `Index::sections_chord_clear` (and
-//!   `Index::bull_chord_bound_clear` for a real end), with its continuous
-//!   concavity bound; the source expansion is never replaced by samples.
+//!   Contact against every triangle uses `Index::sections_chord_clear_budget`
+//!   (and `Index::bull_chord_bound_clear_budget` for a real end), with its
+//!   continuous concavity bound; the source expansion is never replaced by
+//!   samples. A move whose `Index::proof_budget` runs out is unproven.
 //! - Arcs and helices are proven chord by chord. A point at fraction f of a
 //!   sub-arc of half angle θ is within R[(1 - cos θ) + (θ - sin θ)] of the
 //!   chord's point at f. Sections grow by that deviation plus the actual
@@ -848,9 +849,12 @@ impl SweepProof {
         };
         let a = proof.erosion;
         let source_error = self.surface_error;
-        // Separate per-move limits for traversal work (bins, triangle indices,
-        // and preliminary section checks) and expensive contact evaluations.
-        let mut budget = ProofBudget::new(4_000_000, 1_000_000);
+        // For all the move's chords together.
+        let mut budget = match geometry {
+            Geometry::Mesh(index) => index.proof_budget(proof.sections.len(), proof.end.is_some()),
+            // `segment_clearance` has its own limit.
+            Geometry::Prism { .. } => ProofBudget::unlimited(),
+        };
         let mut chord = |p: Vec3,
                          q: Vec3,
                          grow: f64,
@@ -879,8 +883,6 @@ impl SweepProof {
                     }
                     // The eroded end E ⊕ B_e ⊕ (radial growth): radius
                     // R - a + e + grow, corner rc - a + e, lowered by e.
-                    // Charge traversal work and contact evaluations separately
-                    // against `budget`, polling `cancel` during traversal.
                     let sections_clear = if sections.is_empty() {
                         true
                     } else {
@@ -1064,6 +1066,7 @@ impl SweepProof {
                     else {
                         continue;
                     };
+                    // (Halves would find the same budget spent.)
                     if reason == UnprovenReason::WorkLimit || d <= a / 4. {
                         return Ok(Some((reason, p, q)));
                     }
@@ -2776,6 +2779,190 @@ mod tests {
             assert!(ample.visits > 900_000);
         } else {
             panic!("expected mesh geometry");
+        }
+    }
+
+    #[test]
+    fn a_plate_of_long_thin_triangles_stays_proven() {
+        // A 200 mm plate with a round pocket of 5,000 segments and a dished
+        // floor, as few triangles as it can be meshed with: they fan out from
+        // the floor's middle and the plate's corners, each over up to
+        // thousands of bins. A diagonal move over the floor reads over five
+        // million bin entries for its 20,000 triangles.
+        let n = 5000;
+        let rim = |i: usize, z: f64| {
+            let angle = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+            [100. + 90. * angle.cos(), 100. + 90. * angle.sin(), z]
+        };
+        let corners = [
+            [200., 200., 12.],
+            [0., 200., 12.],
+            [0., 0., 12.],
+            [200., 0., 12.],
+        ];
+        let mut tris = vec![];
+        for i in 0..n {
+            let (low, high) = ([rim(i, 7.), rim(i + 1, 7.)], [rim(i, 12.), rim(i + 1, 12.)]);
+            tris.push([[100., 100., 2.], low[0], low[1]]);
+            tris.push([low[0], high[0], low[1]]);
+            tris.push([high[0], high[1], low[1]]);
+            let quarter = 4 * i / n;
+            tris.push([corners[quarter], high[1], high[0]]);
+            if i % (n / 4) == 0 {
+                tris.push([corners[quarter], high[0], corners[(quarter + 3) % 4]]);
+            }
+        }
+        assert_eq!(tris.len(), 20_004);
+        let mut target = target(0.001);
+        target.surface.triangles = std::sync::Arc::new(tris);
+        let spec = StockSpec {
+            min_mm: [0., 0., 0.],
+            max_mm: [200., 200., 12.],
+            cell_size_mm: 2.,
+            ..spec()
+        };
+        let options = Options {
+            gouge_tolerance_mm: Some(0.05),
+            ..Options::default()
+        };
+        let mut p =
+            SweepProof::new(&target, options, &spec, true, &AtomicBool::new(false)).unwrap();
+        let ball = tool(CutterShape::Ball).prepare().unwrap();
+        // Level, 0.17 mm over the floor at its ends and lower than its rim.
+        let (a, b) = ([45., 45., 6.5], [155., 155., 6.5]);
+        assert!(proves(&mut p, &ball, line(a, b)));
+        // And not because the check is gone: 0.3 mm lower it cuts the floor.
+        assert!(!proves(
+            &mut p,
+            &ball,
+            line([45., 45., 6.2], [155., 155., 6.2])
+        ));
+
+        // By the whole mesh's triangles and the tool's three parts the move
+        // is far within a million pairs; four million visits do not do for it.
+        let Some(Geometry::Mesh(index)) = &p.geometry else {
+            panic!("expected mesh geometry");
+        };
+        assert!(index.len() * 3 < 1_000_000);
+        let (mut seen, mut stamp) = (vec![0; index.len()], 0);
+        let mut ask = |mut budget: ProofBudget| {
+            index.bull_chord_bound_clear_budget(
+                a,
+                b,
+                3.,
+                3.,
+                0.,
+                &mut budget,
+                &mut seen,
+                &mut stamp,
+                &AtomicBool::new(false),
+            )
+        };
+        assert_eq!(
+            ask(ProofBudget::new(4_000_000, 1_000_000)),
+            Err(VisitStop::WorkLimit)
+        );
+        assert_eq!(ask(index.proof_budget(2, true)), Ok(true));
+    }
+
+    #[test]
+    fn an_arc_stops_at_the_work_limit_undivided() {
+        // Beside a finely meshed block at Z 25, under 240 thin holder rings
+        // of radius 40, every one clear of it; a spike beyond reach keeps
+        // them from being left out at once. The first quarter alone has over
+        // four million pairs of triangle and ring to look at.
+        let mut tris = vec![[[99., 49., 150.], [100., 49., 150.], [100., 50., 150.]]];
+        for iy in 0..100 {
+            for ix in 0..200 {
+                let (x0, y0) = (ix as f64 * 0.5, iy as f64 * 0.5);
+                let (x1, y1) = (x0 + 0.5, y0 + 0.5);
+                tris.push([[x0, y0, 25.], [x1, y0, 25.], [x1, y1, 25.]]);
+                tris.push([[x0, y0, 25.], [x1, y1, 25.], [x0, y1, 25.]]);
+            }
+        }
+        let mut target = target(0.001);
+        target.surface.triangles = std::sync::Arc::new(tris);
+        let options = Options {
+            gouge_tolerance_mm: Some(0.05),
+            ..Options::default()
+        };
+        let mut p =
+            SweepProof::new(&target, options, &spec(), true, &AtomicBool::new(false)).unwrap();
+        let mut t = tool(CutterShape::Ball);
+        t.gauge_length_mm = 90.;
+        t.holders = (0..240)
+            .map(|i| HolderSection {
+                z_min_mm: 30. + i as f64 * 0.25,
+                z_max_mm: 30.25 + i as f64 * 0.25,
+                radius_min_mm: 40.,
+                radius_max_mm: 40.,
+            })
+            .collect();
+        let start = [56., -12., 4.];
+        let arc = Curve::Arc {
+            start,
+            end: [44., -12., 4.],
+            center: [50., -12., 4.],
+            plane: Plane::Xy,
+            sweep_rad: std::f64::consts::PI,
+        };
+        assert!(!proves(&mut p, &t.prepare().unwrap(), arc.clone()));
+        let at = &p.witnesses[0];
+        assert_eq!(at.reason, UnprovenReason::WorkLimit);
+        // The whole first quarter: its halves were not tried.
+        let off = |p: Vec3, q: Vec3| (0..3).map(|k| (p[k] - q[k]).abs()).fold(0., f64::max);
+        assert!(off(at.from_mm, start) < 1e-9, "{at:?}");
+        assert!(off(at.to_mm, [50., -6., 4.]) < 1e-9, "{at:?}");
+        // It is the limit, not the part: with one ring as high as they are
+        // together the same arc is proven.
+        t.id = "one".into();
+        t.holders = vec![HolderSection {
+            z_min_mm: 30.,
+            z_max_mm: 90.,
+            radius_min_mm: 40.,
+            radius_max_mm: 40.,
+        }];
+        assert!(proves(&mut p, &t.prepare().unwrap(), arc));
+    }
+
+    #[test]
+    fn a_cancelled_proof_is_an_error_wherever_it_is_stopped() {
+        let flat = tool(CutterShape::Flat).prepare().unwrap();
+        let ball = tool(CutterShape::Ball).prepare().unwrap();
+        let mut p = proof(0.005, 0.0005, true);
+        let arc = Curve::Arc {
+            start: [-4., 10., 4.],
+            end: [-8., 10., 4.],
+            center: [-6., 10., 4.],
+            plane: Plane::Xy,
+            sweep_rad: std::f64::consts::PI,
+        };
+        for (curve, clear) in [
+            (line([-3., -5., 4.], [-3., 25., 4.]), true),
+            (line([-2., -5., 4.], [-2., 25., 4.]), false),
+            (arc, true),
+        ] {
+            let motion = motion(curve);
+            for tool in [&flat, &ball] {
+                let mut ask = |after: u32| {
+                    let polls = std::cell::Cell::new(0);
+                    let answer = p.proves(tool, &motion, 1e-5, &|| {
+                        polls.set(polls.get() + 1);
+                        polls.get() > after
+                    });
+                    (answer, polls.get())
+                };
+                let (answer, polls) = ask(u32::MAX);
+                assert_eq!(answer, Ok(clear));
+                assert!(polls >= 4, "{polls}");
+                for after in 0..polls {
+                    let stopped = ask(after).0;
+                    assert!(
+                        stopped.as_ref().is_err_and(|e| e.contains("cancelled")),
+                        "{after} of {polls}: {stopped:?}"
+                    );
+                }
+            }
         }
     }
 }

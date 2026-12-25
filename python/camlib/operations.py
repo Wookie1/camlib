@@ -1327,7 +1327,12 @@ class DeburrEdge:
     ``kind`` is ``"horizontal"``, ``"vertical"`` or ``"sloped"``; ``points``
     a polyline along the edge within ``error_mm`` (the ends of a straight
     edge); ``normals`` its two faces' outward unit normals at its midpoint,
-    and ``planar`` whether each face is planar."""
+    and ``planar`` whether each face is planar. ``face_normals`` is a pair of
+    normals for every point, where the edge or a face beside it is curved, and
+    ``face_heights`` where each of the two faces lies there: its heights over
+    the plane square to its normal at the point, on that normal's side, at each
+    of ``height_distances`` (mm) away from the edge in that plane, square to the
+    edge; none for a flat face, fewer where it goes on no farther that way."""
 
     id: str
     kind: str
@@ -1336,14 +1341,21 @@ class DeburrEdge:
     straight: bool
     normals: tuple
     planar: tuple
+    face_normals: tuple = ()
+    face_heights: tuple = ()
+    height_distances: tuple = ()
 
     def __post_init__(self):
         object.__setattr__(self, "points", tuple(tuple(float(v) for v in p) for p in self.points))
         object.__setattr__(self, "normals", tuple(tuple(float(v) for v in n) for n in self.normals))
         object.__setattr__(self, "planar", tuple(bool(p) for p in self.planar))
+        object.__setattr__(self, "height_distances", tuple(float(v) for v in self.height_distances))
+        for name in ("face_normals", "face_heights"):
+            pairs = tuple(tuple(tuple(float(v) for v in n) for n in pair) for pair in getattr(self, name))
+            object.__setattr__(self, name, pairs)
 
     def to_dict(self):
-        return dict(
+        result = dict(
             id=self.id,
             kind=self.kind,
             points=[list(p) for p in self.points],
@@ -1352,6 +1364,12 @@ class DeburrEdge:
             normals=[list(n) for n in self.normals],
             planar=list(self.planar),
         )
+        for name in ("face_normals", "face_heights"):
+            if getattr(self, name):
+                result[name] = [[list(n) for n in pair] for pair in getattr(self, name)]
+        if self.height_distances:
+            result["height_distances"] = list(self.height_distances)
+        return result
 
 
 @dataclass(frozen=True)
@@ -1383,8 +1401,8 @@ class Deburr:
     """Break the edges of a finished part with a chamfer mill, a ball-end
     mill or a bull-nose mill: the horizontal edges of the ``levels``, and,
     with ``edges`` (``camlib.cadquery.deburr_edges``), every listed convex
-    edge accounted for in the report, straight sloped edges broken with a
-    ball-end mill and vertical ones with the side of a flat, ball-end or
+    edge accounted for in the report, sloped edges, straight or curved,
+    broken with a ball-end mill and vertical ones with the side of a flat, ball-end or
     bull-nose mill (a flat one: vertical edges alone, down to a floor).
 
     Each level's face boundaries are broken ``width_mm`` wide on the face. A

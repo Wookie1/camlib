@@ -68,7 +68,7 @@ is:
 | Height-field stock and its sweep | `src/stock.rs:228` (`HeightBounds`), `:1919` (`preview_sweep`) | A height field along the setup's own Z. |
 | Tri-dexel stock, tool along a signed stock axis | `src/dexel/sweep.rs:42-68` (`Axis`: ±X, ±Y, ±Z as signed permutations), `:427-435` (`preview_sweep_axis`) | The kernel already removes a cutter whose axis is any of the six signed axes; `tests/dexel.rs:501` exercises +X. |
 | Material check against a solid, undercuts included | `src/dexel/material.rs:423` (`compare_solid`) | Works on the three ray grids; no tool axis in it. |
-| Per-move gouge proof against a surface target | `src/material/sweep_proof.rs`, `src/flat.rs` (`sections_chord_clear`, `bull_chord_bound_clear`) | In setup coordinates with the tool along +Z: valid per setup. |
+| Per-move gouge proof against a surface target | `src/material/sweep_proof.rs`, `src/flat.rs` (`sections_chord_clear_budget`, `bull_chord_bound_clear_budget`) | In setup coordinates with the tool along +Z: valid per setup. |
 | Travel check in a rotated work frame | `src/travel.rs:226-262` (rows of `work_to_machine` give each machine axis), `src/motion.rs:288-345` (`nominal_axis_feed` with a frame) | Already general in the rotation of the work frame, as long as the frame does not move during the program. |
 | Posting of lines, arcs, helices and cycles; the intent session; the independent decoder | `src/post_intent.rs`, `src/gcode/`, `python/camlib/postprocessor.py` | The words inside one setup are three-axis words. |
 | Stream, frames, checkpoints, playback, export gate | `src/stream.rs`, `python/camlib/export.py` | Per setup. A tri-dexel run already has its own frame kind (11). |
