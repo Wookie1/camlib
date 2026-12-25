@@ -71,3 +71,52 @@ class SurfaceMesh:
                 object.__setattr__(self, "_indexed", indexed)
             result.update(vertices=indexed[0], indices=indexed[1])
         return result
+
+    def transformed(self, frame):
+        """Return a copy rigidly placed by ``frame`` (a right-handed orthonormal ``WorkFrame``).
+
+        Rigid isometries preserve triangle distances and outward winding, so
+        ``surface_error_mm`` carries over without re-tessellating the CAD solid.
+        """
+        from .motion import WorkFrame
+
+        if not isinstance(frame, WorkFrame):
+            raise TypeError("frame must be a camlib.motion.WorkFrame")
+        o = tuple(float(v) for v in frame.origin_mm)
+        x = tuple(float(v) for v in frame.x)
+        y = tuple(float(v) for v in frame.y)
+        z = tuple(float(v) for v in frame.z)
+        if any(not math.isfinite(v) for vec in (o, x, y, z) for v in vec):
+            raise ValueError("work frame must be finite")
+
+        def dot(a, b):
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+        cross = (x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
+        if (
+            any(abs(dot(v, v) - 1.0) > 1e-12 for v in (x, y, z))
+            or abs(dot(x, y)) > 1e-12
+            or math.dist(cross, z) > 1e-12
+        ):
+            raise ValueError("work frame axes must be orthonormal and right-handed")
+        ox, oy, oz = o
+        xx, xy, xz = x
+        yx, yy, yz = y
+        zx, zy, zz = z
+        cache = {}
+        out = []
+        for tri in self.triangles:
+            pts = []
+            for p in tri:
+                q = cache.get(p)
+                if q is None:
+                    px, py, pz = p
+                    q = (
+                        ox + px * xx + py * yx + pz * zx,
+                        oy + px * xy + py * yy + pz * zy,
+                        oz + px * xz + py * yz + pz * zz,
+                    )
+                    cache[p] = q
+                pts.append(q)
+            out.append((pts[0], pts[1], pts[2]))
+        return SurfaceMesh(tuple(out), self.surface_error_mm, self.source)

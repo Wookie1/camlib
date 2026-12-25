@@ -21,7 +21,7 @@ level `Setup` is the job setup (`camlib.jobs.Setup`).
 | `camlib.cutting` | `cutting_data` → `CuttingData`: spindle speed and feed from surface speed and feed per tooth (chip thinning, ball effective diameter, rpm cap); `recommend_drilling` matches caller-declared drilling records to tools and machine limits ([details](drilling-cutting-data.md)) |
 | `camlib.tools` | `EndMill`, `BallEndMill`, `BullEndMill`, `BarrelMill`, `TaperedBallEndMill`, `FaceMill`, `HighFeedMill`, `IndexableGeometry`, `MountedInsertGroup`, `RotationalProfile`, `AnnularFrustum`, `CircularRing`, `Drill`, `ChamferMill`, `ThreadMill`, `TSlotCutter`, `KeyseatCutter`, `LollipopCutter`, `DovetailCutter`, `Tap`, `BoringBar`, `Torch`, `LaserHead`, `BeamLimits`, `Neck`, `ToolAssembly`, `HolderSection`, `holder_sections_from_mesh` |
 | `camlib.planar` | `PlanarRegion` (`components`, reported `boundary_error_mm`), `Component`, `Boundary` (line/arc regions) |
-| `camlib.surface` | `SurfaceMesh` (triangle surfaces with a finite stated `surface_error_mm` in the inclusive range 0–0.1 mm; checked at construction) |
+| `camlib.surface` | `SurfaceMesh` (triangle surfaces with a finite stated `surface_error_mm` in the inclusive range 0–0.1 mm, checked at construction; `transformed(frame)` for rigid placement) |
 | `camlib.simulation` | `StockSpec(min, max, cell_size, max_cells=, mesh=)` and `StockSpec.from_mesh(mesh, cell_size)`, `InitialStock` (declared whole-cell blank bounds, [preparation](preparation.md)), `StockMesh` (closed stock solid: `from_triangles`, `transformed`; `StockState.stock_mesh()` returns the finished stock), `DexelStockSpec(min, max, cell_size, max_rays=, max_intervals=, blank=)` (tri-dexel stock: undercuts), `DexelStockSpec.round_bar(radius, from, to, cell_size, axis=, point_mm=)`, `DexelStockSpec.from_mesh(mesh, cell_size)`, `RoundBar`, `SweepOptions` (chord error, tip step and work budgets of the stock sweep), `Simulation`, `ToolChangePosition`, `ToolChangeTable`, `ToolChangeInPlace`, `EndPosition`, `ProgressUpdate` ([planning progress](#planning-progress)), `SimulationError`, `ReachRefused` and its typed `ReachRefusal` ([reach refusals](operations.md#pocket-pocket-restpocket)), `CamWarning`, low-level streaming |
 | `camlib.verification` | `StreamChecks(scene=, options=, material=, stock_contact=, solid=)`, `SolidCheck` (the finished part, for a run on tri-dexel stock; its report's `deviations` are the [certified deviations of swarf walls](operations.md#swarf-milling-swarf) it allowed), `StockContactOptions` (resolution, work and finding limits), `Scene(id, revision, bodies, machine, work_to_machine)`, `Prism` (fixture or protected part; `z_error_mm`, `representation`), `MachineLimits` (travel of one tip or of the gauge line, feed, acceleration, axis feeds), `MaterialCheck(target, after_operation=)` |
 | `camlib.playback` | `Player`, `Cursor` (operation, motion and `fraction` along it), `RecordedRun` (replay, seek, save) |
@@ -321,3 +321,13 @@ work axes along the machine's it is exact.
 records where CAD input came from (document, reference, geometry SHA-256,
 CadQuery/OCP versions, BREP format), so cached results are reused only for the
 same geometry.
+
+### Rigid placement of `SurfaceMesh`
+
+`SurfaceMesh.transformed(frame)` returns a new `SurfaceMesh` rigidly placed by
+`frame` (`camlib.motion.WorkFrame`), mapping each vertex `(px, py, pz)` to
+`origin_mm + px * x + py * y + pz * z` (#759). `frame` must be finite,
+orthonormal, and right-handed (`1e-12` tolerance on axis norms, orthogonality,
+and `x × y == z`); reflections and scaled or skewed frames are refused with
+`ValueError`. Because a rigid isometry preserves distances and triangle winding,
+`surface_error_mm` and `source` carry over without re-tessellating the CAD solid.
