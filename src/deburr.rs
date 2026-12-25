@@ -1832,7 +1832,9 @@ impl DeburrPlan {
             )
         };
         let above = path.bottom + over;
-        let first = above.max(path.top - flutes);
+        // (What is over the flutes stays over the edge's top by as much.)
+        let reach = path.top - flutes + over;
+        let first = above.max(reach);
         let mut tips = vec![first];
         let step = flutes - round;
         if path.top - above <= slim && step > min_piece {
@@ -1867,7 +1869,7 @@ impl DeburrPlan {
         // No deeper than the pass above it, or the flutes, still meet its side.
         let meets = match tips[..] {
             [.., before, _] => (before - step).max(path.top - slim),
-            _ => path.top - flutes,
+            _ => reach,
         };
         let below = (path.bottom - round).max(lowest).max(meets);
         if let Some(skipped) = skipped.clone()

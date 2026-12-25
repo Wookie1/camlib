@@ -1329,11 +1329,10 @@ class DeburrEdge:
     edge); ``normals`` its two faces' outward unit normals at its midpoint,
     and ``planar`` whether each face is planar. ``face_normals`` is a pair of
     normals for every point, where the edge or a face beside it is curved, and
-    ``face_bends`` how each of the two faces bends there: ``(across, twist,
-    along)`` in 1/mm, its curvature square to the edge, its twist (for a step
-    away from the edge and one along n1 x n2) and its curvature along the edge.
-    A curvature is positive where the face rises to its normal's side, as a
-    hole's wall does, and negative where it falls away from it."""
+    ``face_heights`` where each of the two faces lies there: its heights over
+    the plane square to its normal at the point, on that normal's side, at each
+    of ``height_distances`` (mm) away from the edge in that plane, square to the
+    edge; none for a flat face, fewer where it goes on no farther that way."""
 
     id: str
     kind: str
@@ -1343,13 +1342,15 @@ class DeburrEdge:
     normals: tuple
     planar: tuple
     face_normals: tuple = ()
-    face_bends: tuple = ()
+    face_heights: tuple = ()
+    height_distances: tuple = ()
 
     def __post_init__(self):
         object.__setattr__(self, "points", tuple(tuple(float(v) for v in p) for p in self.points))
         object.__setattr__(self, "normals", tuple(tuple(float(v) for v in n) for n in self.normals))
         object.__setattr__(self, "planar", tuple(bool(p) for p in self.planar))
-        for name in ("face_normals", "face_bends"):
+        object.__setattr__(self, "height_distances", tuple(float(v) for v in self.height_distances))
+        for name in ("face_normals", "face_heights"):
             pairs = tuple(tuple(tuple(float(v) for v in n) for n in pair) for pair in getattr(self, name))
             object.__setattr__(self, name, pairs)
 
@@ -1363,9 +1364,11 @@ class DeburrEdge:
             normals=[list(n) for n in self.normals],
             planar=list(self.planar),
         )
-        for name in ("face_normals", "face_bends"):
+        for name in ("face_normals", "face_heights"):
             if getattr(self, name):
                 result[name] = [[list(n) for n in pair] for pair in getattr(self, name)]
+        if self.height_distances:
+            result["height_distances"] = list(self.height_distances)
         return result
 
 

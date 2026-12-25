@@ -546,79 +546,216 @@ def deburr_levels(
     )
 
 
-def _along_edge(edge, faces, parameters, max_turn=0.05):
-    """Points of an edge, its two faces' outward unit normals there and how the
-    faces bend there (``DeburrEdge.face_bends``), at the given curve parameters
-    and as many between them as keep the edge and both normals from turning more
-    than ``max_turn`` (radians) from one to the next."""
+# Where a face's heights beside an edge are listed (mm from the edge), and how
+# far off what is taken between two points of the edge may be there.
+_BESIDE_MM = tuple(round(0.1 * i, 1) for i in range(1, 21)) + tuple(round(2 + 0.2 * i, 1) for i in range(1, 11))
+_BETWEEN_MM = 5e-4
+
+
+class _Beside:
+    """How a solid's faces lie beside its edges, on over smooth joints from one
+    into the next."""
+
+    def __init__(self, solid, faces_of, smooth, reach_mm):
+        import cadquery as cq
+
+        self.distances = tuple(x for x in _BESIDE_MM if x < reach_mm)
+        while (self.distances or (0,))[-1] + 0.5 < reach_mm:
+            self.distances += (round((self.distances or (0,))[-1] + 0.5, 6),)
+        self.distances += (float(reach_mm),)
+        self.faces, self.at = solid.Faces(), {}
+        for i, face in enumerate(self.faces):
+            self.at.setdefault(face.hashCode(), []).append(i)
+        self.beside, self.kept = {}, {}
+        for edge in smooth:
+            a, b = (self.index(cq.Face(f)) for f in faces_of.FindFromKey(edge.wrapped))
+            if a != b:
+                self.beside.setdefault(a, set()).add(b)
+                self.beside.setdefault(b, set()).add(a)
+
+    def index(self, face):
+        return next(i for i in self.at[face.hashCode()] if self.faces[i].isSame(face))
+
+    def _face(self, i):
+        """What a line is cut with: the face as trimmed, its whole surface, and
+        whether the surface's own normal is the face's."""
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.IntCurvesFace import IntCurvesFace_Intersector
+        from OCP.TopAbs import TopAbs_REVERSED
+
+        if i not in self.kept:
+            face = self.faces[i].wrapped
+            sign = -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0
+            self.kept[i] = IntCurvesFace_Intersector(face, 1e-6), BRepAdaptor_Surface(face, False), sign
+        return self.kept[i]
+
+    def flat(self, i):
+        return self.faces[i].geomType() == "PLANE" and i not in self.beside
+
+    def heights(self, i, place, normal, away):
+        """Face ``i``'s heights over its plane at ``place`` of an edge, at the
+        distances along ``away``: of a face that ends there, as its surface goes
+        on. Fewer where that goes on no farther that way."""
+        from OCP.gp import gp_Dir, gp_Lin, gp_Pnt, gp_Vec
+
+        out, before, seen, last = [], (0.0, 0.0), {i}, None
+        near, slope = [i], 0.0
+        toward = gp_Dir(*normal)
+
+        def lies(surface, sign, u, v):
+            """The surface's point and steps there, and whether it faces the normal's way."""
+            point, du, dv = gp_Pnt(), gp_Vec(), gp_Vec()
+            surface.D1(u, v, point, du, dv)
+            across = du.Crossed(dv)
+            return point, du, dv, sign * across.Dot(gp_Vec(toward)) > 1e-9 * du.Magnitude() * dv.Magnitude()
+
+        for x in self.distances:
+            step = x - before[0]
+            guess, room = before[1] + slope * step, 2 * step
+            q = tuple(p + x * a for p, a in zip(place, away))
+            line, best = gp_Lin(gp_Pnt(*q), toward), None
+            at = 0
+            while at < len(near):
+                cut, surface, sign = self._face(near[at])
+                cut.Perform(line, guess - room, guess + room)
+                for k in range(1, (cut.NbPnt() if cut.IsDone() else 0) + 1):
+                    t, u, v = cut.WParameter(k), cut.UParameter(k), cut.VParameter(k)
+                    if (best is None or abs(t - guess) < abs(best[0] - guess)) and lies(surface, sign, u, v)[3]:
+                        best = t, near[at], u, v
+                # On into the faces beside it only from where it ends.
+                at += 1
+                if best is None and at == len(near):
+                    more = {n for f in near for n in self.beside.get(f, ())} - seen
+                    seen |= more
+                    near += sorted(more)
+            if best is None:
+                # Past where it ends: on its surface.
+                index, u, v = last or (i, *self._start(i, place))
+                surface, sign = self._face(index)[1:]
+                t = guess
+                for _ in range(30):
+                    point, du, dv, ahead = lies(surface, sign, u, v)
+                    if not ahead:
+                        break
+                    # point + a du + b dv = q + t normal
+                    to = gp_Vec(point, gp_Pnt(*q))
+                    n = gp_Vec(toward)
+                    whole = du.Crossed(dv).Dot(n)
+                    a, b = to.Crossed(dv).Dot(n) / whole, du.Crossed(to).Dot(n) / whole
+                    t = -du.Crossed(dv).Dot(to) / whole
+                    u, v = u + a, v + b
+                    if (
+                        gp_Vec(a * du.X() + b * dv.X(), a * du.Y() + b * dv.Y(), a * du.Z() + b * dv.Z()).Magnitude()
+                        < 1e-9
+                    ):
+                        best = t, index, u, v
+                        break
+                if best is None:
+                    break
+            t, *last = best
+            if abs(t - before[1]) > 3 * step:
+                break  # (steeper than 70 degrees: it has turned away)
+            slope, before = (t - before[1]) / step, (x, t)
+            out.append(round(t, 9))
+        return tuple(out)
+
+    def _start(self, i, place):
+        from OCP.BRep import BRep_Tool
+        from OCP.gp import gp_Pnt
+        from OCP.ShapeAnalysis import ShapeAnalysis_Surface
+
+        uv = ShapeAnalysis_Surface(BRep_Tool.Surface_s(self.faces[i].wrapped)).ValueOfUV(gp_Pnt(*place), 1e-6)
+        return uv.X(), uv.Y()
+
+
+def _along_edge(edge, faces, parameters, beside, max_turn=0.05):
+    """Points of an edge, its two faces' outward unit normals there and where the
+    faces lie beside it (``DeburrEdge.face_heights``), at the given curve
+    parameters and as many between them as keep the edge and both normals from
+    turning more than ``max_turn`` (radians) from one to the next, and the
+    heights between two from being off by more than ``_BETWEEN_MM``."""
     import cadquery as cq
-    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.gp import gp_Pnt, gp_Vec
 
     curve = BRepAdaptor_Curve(edge.wrapped)
+    indices = [beside.index(f) for f in faces]
+    plain = [beside.flat(i) for i in indices]
+
+    def frame(normals):
+        along = normals[0].cross(normals[1])
+        if along.Length < 1e-6:
+            raise ValueError("the faces have one tangent plane at the edge")
+        along, out = along.normalized(), []
+        for n, other in zip(normals, normals[::-1]):
+            away = n.cross(along).normalized()
+            out.append(-away if away.dot(other) > 0 else away)
+        return out
 
     def at(u):
         point, tangent = gp_Pnt(), gp_Vec()
         curve.D1(u, point, tangent)
         place = cq.Vector(point)
-        return u, place.toTuple(), [cq.Vector(tangent).normalized()] + [f.normalAt(place).normalized() for f in faces]
+        normals = [f.normalAt(place).normalized() for f in faces]
+        aways = frame(normals)
+        rows = [
+            () if flat else beside.heights(i, place.toTuple(), n.toTuple(), away.toTuple())
+            for i, flat, n, away in zip(indices, plain, normals, aways)
+        ]
+        return u, place.toTuple(), [cq.Vector(tangent).normalized(), *normals], aways, rows
+
+    def between(a, b):
+        """The place halfway from a to b, if what is taken from them is off there."""
+        if all(plain):
+            return None
+        c = at((a[0] + b[0]) / 2)
+        normals = [(a[2][k] + b[2][k]).normalized() for k in (1, 2)]
+        for k, away in enumerate(frame(normals)):
+            n, off = c[2][k + 1], away.dot(c[2][k + 1])
+            over = normals[k].dot(n)
+            for x, p, q, h in zip(beside.distances, a[4][k], b[4][k], c[4][k]):
+                if abs(x * off + (p + q) / 2 * over - h) > _BETWEEN_MM:
+                    return c
+        return None
 
     found = [at(u) for u in parameters]
     out = [found[0]]
     ahead = found[:0:-1]
     while ahead:
         a, b = out[-1], ahead[-1]
-        turned = any((p - q).Length > max_turn for p, q in zip(a[2], b[2]))
-        if turned and math.dist(a[1], b[1]) > 1e-3:
-            if len(out) + len(ahead) > 100_000:
-                raise ValueError("a face turns too fast along the edge")
-            ahead.append(at((a[0] + b[0]) / 2))
-        else:
+        long = math.dist(a[1], b[1])
+        middle = None
+        if long > 1e-3 and any((p - q).Length > max_turn for p, q in zip(a[2], b[2])):
+            middle = at((a[0] + b[0]) / 2)
+        elif long > 0.04:
+            middle = between(a, b)
+        if middle is None:
             out.append(ahead.pop())
-    surfaces = [(BRepAdaptor_Surface(f.wrapped), BRepAdaptor_Curve2d(edge.wrapped, f.wrapped)) for f in faces]
-
-    def bend(surface, place, normal, other, along):
-        """The surface's second derivative on its normal, for unit steps away from the edge, away and along, and along."""
-        across = normal.cross(along)
-        if across.dot(other) > 0:
-            across = -across
-        point, du, dv, duu, dvv, duv = gp_Pnt(), *(gp_Vec() for _ in range(5))
-        where = place.Value(u)
-        surface.D2(where.X(), where.Y(), point, du, dv, duu, dvv, duv)
-        du, dv = cq.Vector(du), cq.Vector(dv)
-        e, f, g = du.dot(du), du.dot(dv), dv.dot(dv)
-        if not e * g - f * f > 1e-12 * e * g:
-            raise ValueError("a face has no tangent plane at the edge")
-        second = [cq.Vector(d).dot(normal) for d in (duu, duv, dvv)]
-        steps = []
-        for d in (across, along):
-            a, b = d.dot(du), d.dot(dv)
-            steps.append(((a * g - b * f) / (e * g - f * f), (b * e - a * f) / (e * g - f * f)))
-
-        def on(p, q):
-            return second[0] * p[0] * q[0] + second[1] * (p[0] * q[1] + p[1] * q[0]) + second[2] * p[1] * q[1]
-
-        return on(steps[0], steps[0]), on(steps[0], steps[1]), on(steps[1], steps[1])
-
-    bends = []
-    for u, _, (_, *normals) in out:
-        along = normals[0].cross(normals[1]).normalized()
-        others = normals[::-1]
-        bends.append(tuple(bend(*s, n, m, along) for s, n, m in zip(surfaces, normals, others)))
+            continue
+        if len(out) + len(ahead) > 100_000:
+            raise ValueError("a face turns too fast along the edge")
+        ahead.append(middle)
+    # A flat face all along the edge needs none.
+    flat = [all(len(d[4][k]) == len(beside.distances) and not any(d[4][k]) for d in out) for k in (0, 1)]
+    flat = [f or p for f, p in zip(flat, plain)]
     return (
-        tuple(p for _, p, _ in out),
-        tuple(tuple(n.toTuple() for n in d[1:]) for _, _, d in out),
-        tuple(bends),
+        tuple(p for _, p, *_ in out),
+        tuple(tuple(n.toTuple() for n in d[2][1:]) for d in out),
+        tuple(tuple(() if f else row for f, row in zip(flat, d[4])) for d in out),
     )
 
 
-def deburr_edges(shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, tolerance_mm=1e-6, cancel=None):
+def deburr_edges(
+    shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, tolerance_mm=1e-6, reach_mm=6.0, cancel=None
+):
     """Every convex edge of a solid, as ``camlib.operations.DeburrEdge``, for
     ``camlib.Deburr(edges=...)``: its type (``"horizontal"``, ``"vertical"`` or
     ``"sloped"``), a polyline within ``max_error_mm`` of it, whether it is
     straight, and its two faces' outward normals at its midpoint; for a curved
-    edge, or one beside a curved face, also at each point, with how the faces
-    bend there.
+    edge, or one beside a curved face, also at each point, with where the faces
+    lie up to ``reach_mm`` from it there. (A break of a fillet rho reaches
+    rho / tan(a / 2) along the faces of a corner of angle a; Deburr says where
+    that is farther.)
 
     Convexity is OpenCascade's (``BRepOffset_Analyse``): an edge whose faces
     meet tangentially (within ``tangent_tolerance_deg``, a fillet) or
@@ -653,6 +790,16 @@ def deburr_edges(shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, toler
     analyse = BRepOffset_Analyse(solid.wrapped, math.radians(tangent_tolerance_deg))
     faces_of = TopTools_IndexedDataMapOfShapeListOfShape()
     TopExp.MapShapesAndAncestors_s(solid.wrapped, TopAbs_EDGE, TopAbs_FACE, faces_of)
+    if not (math.isfinite(reach_mm) and 0.1 <= reach_mm <= 1000):
+        raise ValueError("reach_mm must be finite in [0.1, 1000]")
+
+    def smooth(edge):
+        intervals = analyse.Type(edge.wrapped)
+        tangent = ChFiDS_TypeOfConcavity.ChFiDS_Tangential
+        return intervals.Size() > 0 and all(i.Type() == tangent for i in intervals)
+
+    joints = [e for e in solid.Edges() if faces_of.FindFromKey(e.wrapped).Size() == 2 and smooth(e)]
+    beside = _Beside(solid, faces_of, joints, reach_mm)
     edges = []
     for index, edge in enumerate(solid.Edges()):
         _fixture_cancel(cancel)
@@ -680,16 +827,19 @@ def deburr_edges(shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, toler
         if len(faces) != 2:
             raise ValueError(f"deburr_edges: edge {index} does not bound exactly two faces")
         planar = tuple(face.geomType() == "PLANE" for face in faces)
-        face_normals = face_bends = ()
-        if kind != "vertical" and not (straight and all(planar)):
+        face_normals = face_heights = ()
+        if kind != "vertical" and not (straight and all(beside.flat(beside.index(f)) for f in faces)):
             if straight:
                 curve = BRepAdaptor_Curve(edge.wrapped)
                 a, b = curve.FirstParameter(), curve.LastParameter()
                 parameters = [a + (b - a) * i / 8 for i in range(9)]
             try:
-                points, face_normals, face_bends = _along_edge(edge, faces, parameters)
+                along = _along_edge(edge, faces, parameters, beside)
             except ValueError:
-                pass  # (no normal at a cone's tip, say: Deburr reports the edge as not listed with them)
+                along = None  # (no normal at a cone's tip, say: Deburr reports the edge as not listed with them)
+            # (Flat all along beside flat faces, it is as good as its two ends.)
+            if along and not (straight and all(planar) and not any(row for pair in along[2] for row in pair)):
+                points, face_normals, face_heights = along
         middle = edge.positionAt(0.5)
         edges.append(
             DeburrEdge(
@@ -701,7 +851,8 @@ def deburr_edges(shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, toler
                 tuple(face.normalAt(middle).normalized().toTuple() for face in faces),
                 planar,
                 face_normals,
-                face_bends,
+                face_heights,
+                beside.distances if any(row for pair in face_heights for row in pair) else (),
             )
         )
     return tuple(edges)

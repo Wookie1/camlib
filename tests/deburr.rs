@@ -925,7 +925,8 @@ fn sloped_edges_are_broken_with_a_ball_and_every_listed_edge_is_accounted_for() 
         normals,
         planar: [true, true],
  face_normals: vec![],
- face_bends: vec![],
+ face_heights: vec![],
+height_distances: vec![],
     };
     let edges = vec![
         edge(
@@ -1094,7 +1095,8 @@ fn corners(outline: &[[f64; 2]], z0: f64, z1: f64) -> Vec<(camlib::deburr::Debur
                 normals: [m1, m2],
                 planar: [true, true],
  face_normals: vec![],
- face_bends: vec![],
+ face_heights: vec![],
+height_distances: vec![],
             };
             (
                 edge,
@@ -1289,11 +1291,17 @@ fn a_vertical_edge_taller_than_the_flutes_takes_passes_over_a_slim_neck_only() {
     tool.cutter.cutting_length_mm = 4.;
     let block = || operation(mesh(prism(&BLOCK, 0., 10.)), vec![]);
     // The shank is as wide as the cutter: only as far down as the flutes reach.
-    let (spec, mut stock) = ring(-1.);
-    let edges = check_corners(&BLOCK, 10., &tool, block(), &spec, &mut stock, legs, 6.5, 4);
-    for e in &edges {
-        assert!((e.cut_length_mm - 3.5).abs() < 1e-9, "{e:?}");
-        assert!(e.reasons[0].contains("taller than the flutes"), "{e:?}");
+    // (It stays over the block by the mesh's error and the proof's guard.)
+    for error in [0., 0.001] {
+        let (spec, mut stock) = ring(-1.);
+        let mut op = block();
+        op.surface.surface_error_mm = error;
+        let over = error + 16. * op.tolerance_mm;
+        let edges = check_corners(&BLOCK, 10., &tool, op, &spec, &mut stock, legs, 6.5 + over, 4);
+        for e in &edges {
+            assert!((e.cut_length_mm - 3.5 + over).abs() < 1e-9, "{e:?}");
+            assert!(e.reasons[0].contains("taller than the flutes"), "{e:?}");
+        }
     }
     // Over a slimmer neck the whole edge, in three passes at each corner.
     tool.cutter.neck = Some(camlib::tool::Neck {
@@ -1379,6 +1387,7 @@ fn slanted_boss(count: usize) -> (camlib::deburr::DeburrEdge, Vec<[Vec3; 3]>) {
         let (x, y) = (20. + 9. * a.cos(), 15. + 9. * a.sin());
         [x, y, z.unwrap_or(14. - x / 4.)]
     };
+    let far: Vec<f64> = (1..=12).map(|i| i as f64 / 4.).collect();
     let edge = camlib::deburr::DeburrEdge {
         id: "rim".into(),
         kind: "sloped".into(),
@@ -1393,19 +1402,20 @@ fn slanted_boss(count: usize) -> (camlib::deburr::DeburrEdge, Vec<[Vec3; 3]>) {
                 [top, [(p[0] - 20.) / 9., (p[1] - 15.) / 9., 0.]]
             })
             .collect(),
-        // A cylinder falls away by 1/9 for a step round it: of a step along
-        // the edge as much as is level, and of one square to it, away from the
-        // top, the rest.
-        face_bends: (0..=count)
+        // Under the plane, x off it square to the rim, the cylinder lies in by
+        // 9 - sqrt(81 - a^2), a how far that way goes round it.
+        face_heights: (0..=count)
             .map(|i| {
                 let p = at(i, count, None);
                 let n = [(p[0] - 20.) / 9., (p[1] - 15.) / 9.];
                 let v = [-top[2] * n[1], top[2] * n[0], top[0] * n[1]];
                 let l = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-                let (level, up) = (top[2] / l, v[2] / l);
-                [[0.; 3], [-up * up, -up * level, -level * level].map(|k| k / 9.)]
+                let round = |x: f64| x * v[2] / l;
+                let wall = far.iter().map(|x| (81. - round(*x).powi(2)).sqrt() - 9.);
+                [vec![], wall.collect()]
             })
             .collect(),
+        height_distances: far.clone(),
     };
     let n = 720;
     let mut mesh = vec![];
@@ -1497,17 +1507,53 @@ fn a_curved_edge_is_broken_all_round_to_its_size() {
             }
         }
     }
+    // Listed as two edges, one the other way round and its faces in the other
+    // order, it is the same path.
+    let ends = |mut plan: DeburrPlan| {
+        assert!(plan.report().edges.iter().all(|e| e.status == "cut"));
+        assert_eq!(plan.report().runs, 1);
+        let mut stock = Stock::new(spec.clone()).unwrap();
+        let cuts = run(&mut plan, &tool, &mut stock).into_iter();
+        cuts.filter(|m| m.kind == MoveKind::Cut)
+            .map(|m| m.curve.end())
+            .collect::<Vec<_>>()
+    };
+    let whole = ends(plan(100, &|_| {}));
+    let halves = ends(plan(100, &|op| {
+        let mut first = op.edges[0].clone();
+        let mut second = first.clone();
+        first.points.truncate(41);
+        first.face_normals.truncate(41);
+        first.face_heights.truncate(41);
+        second.id = "rest".into();
+        second.points.drain(..40);
+        second.face_normals.drain(..40);
+        second.face_heights.drain(..40);
+        second.points.reverse();
+        second.face_normals.reverse();
+        second.face_heights.reverse();
+        second.face_normals.iter_mut().for_each(|f| f.reverse());
+        second.face_heights.iter_mut().for_each(|f| f.reverse());
+        second.normals.reverse();
+        second.planar.reverse();
+        op.edges = vec![second, first];
+    }));
+    assert_eq!(whole.len(), halves.len());
+    for p in &halves {
+        let near = |q: &Vec3| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-6);
+        assert!(whole.iter().any(near), "{p:?}");
+    }
     // Sampled too coarsely, or with no normals along it, it is not cut.
     for (count, bare) in [(30, false), (100, true)] {
         let plan = plan(count, &|op| {
             if bare {
                 op.edges[0].face_normals.clear();
-                op.edges[0].face_bends.clear();
+                op.edges[0].face_heights.clear();
             }
         });
         let e = &plan.report().edges[0];
         assert_eq!(e.status, "skipped");
-        assert!(e.reasons[0].contains("normals and bends along it"), "{e:?}");
+        assert!(e.reasons[0].contains("normals and heights along it"), "{e:?}");
     }
     // A post beside it: that stretch is left, and the rest is one run round.
     let post = plan(100, &|op| {

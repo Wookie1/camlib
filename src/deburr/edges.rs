@@ -19,17 +19,22 @@
 //! error + band, so the tool grown by that error may touch nothing there (over
 //! the flutes it is grown by two diagonals of a stock cell more, as what must
 //! not touch stock at all); every other triangle
-//! stays an obstacle, but where the break runs out at an end of the edge, for
-//! what the cove takes of the face that ends it there and faces away. The
-//! whole assembly (ball, shank, holder) is proven
-//! clear of that, so the tool removes only material inside the cove. A
-//! straight sweep of the ball removes the cove exactly; the shank above it
-//! is what the proof is for (on a steep edge it can reach the faces uphill).
+//! stays an obstacle, but where the break runs out at an end of the edge. There
+//! the cove, going on as the edge bends, takes the corner on from it up to where
+//! the part ends, at a face that faces that way: of such faces, and of the two
+//! beside the edge, what lies in it goes. Whatever stands beyond begins with a
+//! face that faces back, and that stays. The whole assembly (ball, shank,
+//! holder) is proven clear of all this, so the tool removes only material inside
+//! the cove. A straight sweep of the ball removes the cove exactly; the shank
+//! above it is what the proof is for (on a steep edge it can reach the faces
+//! uphill).
 //!
 //! A curved edge, or one beside a curved face (#752), is the same section by
-//! section, held to the faces as they bend (`roll`): a leg ends on the bent
+//! section, held to the faces where they are (`roll`): a leg ends on the bent
 //! face, and the fillet's centre is rho deep under both (a hole's wall bends
 //! towards it, and between flat planes the fillet would lie as much too deep).
+//! At a sharp corner that is far from the edge, so the faces' heights beside it
+//! are given, and not their curvature alone.
 //! The centre runs from section to section, and the cove is swept between them,
 //! its circles square to the centre's path (which leans on the edge where the
 //! bisector turns about it). Edges that go on into one another, in direction
@@ -55,6 +60,7 @@ use crate::{
     pocket::Stroke,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// One convex edge of the part (from the CAD model).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,13 +83,16 @@ pub struct DeburrEdge {
     /// edge or one beside a curved face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub face_normals: Vec<[Vec3; 2]>,
-    /// How each face bends there, with `face_normals`: its curvature across the
-    /// edge, its twist and its curvature along the edge (1/mm), which are
-    /// `d2 . n` for unit steps f f, f v and v v, with v = n1 x n2 and f square to
-    /// it in the face, away from the edge. A curvature is positive where the face
-    /// rises to n's side (a hole's wall), negative where it falls away (a boss's).
+    /// Where each face lies there, with `face_normals`: its heights over the
+    /// plane square to its normal at the point, on that normal's side, at each of
+    /// `height_distances` away from the edge in that plane, square to the edge.
+    /// As many as the face goes on that way (over smooth joints into the next),
+    /// or none for a flat one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub face_bends: Vec<[Vec3; 2]>,
+    pub face_heights: Vec<[Vec<f64>; 2]>,
+    /// Growing distances from the edge (mm).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub height_distances: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -101,7 +110,8 @@ pub struct DeburrEdgeReport {
 pub(super) const VERTICAL: &str = "a vertical edge is broken with the side of a flat, ball-end or bull-nose mill (a cone has none)";
 pub(super) const TALL: &str = "the edge is taller than the flutes, and what is over them is not slimmer than the cutter by the proof's margins: use longer flutes or a slimmer neck";
 pub(super) const ABOVE_FLOOR: &str = "the cutter's side starts above its round end, and the end cannot go lower there (a floor, or the bottom of the stock): a flat end mill's side reaches it, and a smaller corner radius leaves less";
-pub(super) const CURVED: &str = "a curved edge, or one beside a curved face, needs both faces' normals and bends along it, the normals a tenth of a radian apart at most (camlib.cadquery.deburr_edges lists them)";
+pub(super) const CURVED: &str = "a curved edge, or one beside a curved face, needs both faces' normals and heights along it, the normals a tenth of a radian apart at most (camlib.cadquery.deburr_edges lists them)";
+pub(super) const FAR: &str = "the break reaches farther along a face than that goes on, or than its heights beside the edge are given (camlib.cadquery.deburr_edges: reach_mm)";
 pub(super) const DOWN: &str = "a face next to the edge faces down (or the edge's outward bisector does): a vertical tool cannot break it: break it in a setup that turns the part so that the edge faces up";
 pub(super) const TOOL: &str = "an edge not on an upward-facing planar face is broken with a ball-end mill only (a chamfer or bull-nose end swept along it leaves no fixed break)";
 pub(super) const SIZE: &str =
@@ -145,9 +155,10 @@ pub(super) fn validate(edges: &[DeburrEdge]) -> Result<(), String> {
                 e.normals
                     .iter()
                     .chain(e.face_normals.iter().flatten())
-                    .chain(e.face_bends.iter().flatten())
                     .flatten(),
             )
+            .chain(e.face_heights.iter().flatten().flatten())
+            .chain(&e.height_distances)
             .all(|v| v.is_finite());
         if !matches!(e.kind.as_str(), "horizontal" | "vertical" | "sloped")
             || e.points.len() < 2
@@ -158,10 +169,13 @@ pub(super) fn validate(edges: &[DeburrEdge]) -> Result<(), String> {
                 .chain(e.face_normals.iter().flatten())
                 .any(|n| (norm(*n) - 1.).abs() > 1e-6)
             || !(e.face_normals.is_empty() || e.face_normals.len() == e.points.len())
-            || e.face_bends.len() != e.face_normals.len()
+            || e.face_heights.len() != e.face_normals.len()
+            || (e.face_heights.iter().flatten()).any(|h| h.len() > e.height_distances.len())
+            || e.height_distances.first().is_some_and(|x| *x <= 0.)
+            || e.height_distances.windows(2).any(|x| x[1] <= x[0])
         {
             return Err(format!(
-                "deburr edge {:?}: needs kind horizontal, vertical or sloped, at least two finite points, error_mm within 0..0.1 and unit face normals (in face_normals and face_bends none, or a pair for every point)",
+                "deburr edge {:?}: needs kind horizontal, vertical or sloped, at least two finite points, error_mm within 0..0.1 and unit face normals (in face_normals and face_heights none, or a pair for every point, with a height at most for each of the growing height_distances)",
                 e.id
             ));
         }
@@ -220,12 +234,11 @@ impl Section {
         ribbon: &Ribbon,
         i: usize,
         e: Vec3,
-        faces: [[Side; 2]; 2],
+        n: [Vec3; 2],
         r: f64,
         hold: Hold,
         tip_clearance: f64,
     ) -> Result<Self, &'static str> {
-        let n = faces[0].map(|f| f.n);
         let (v, sum) = (ribbon.along(i).ok_or(SIZE)?, add(n[0], n[1]));
         if norm(sum) < 1e-6 {
             return Err(SIZE);
@@ -254,12 +267,8 @@ impl Section {
             along: f.map(|f| dot(f, c)),
             n,
             f,
-            // (Of a step square to the ball's way, which leans on the edge.)
-            rise: [0, 1].map(|k| {
-                let most = |f: [Side; 2]| f[k].bend[0].max(0.) + f[k].bend[1].abs();
-                most(faces[0]).max(most(faces[1]))
-            }),
-            bend: [0, 1].map(|k| (faces[0][k].bend[0] + faces[1][k].bend[0]) / 2.),
+            rise: [0.; 2],
+            bend: [0.; 2],
         };
         // The centre outside the corner, and the ball reaching both faces.
         if !(section.out >= 0. && section.over.iter().all(|h| (0. ..r).contains(h)))
@@ -267,6 +276,12 @@ impl Section {
         {
             return Err(SIZE);
         }
+        let bends = [0, 1].map(|k| ribbon.bend(i, k, section.leg(k, r)));
+        let section = Self {
+            rise: bends.map(|b| b[0]),
+            bend: bends.map(|b| b[1]),
+            ..section
+        };
         // Tip clearance: the ball cuts along the great circle normal to its
         // travel; over the arc between the break's two ends (through -b), the
         // contact's distance from the tool axis must stay at least
@@ -332,9 +347,9 @@ impl Section {
 /// where one goes on into the next.
 pub(super) struct Rim {
     points: Vec<Vec3>,
-    /// The faces at each, as they are up to there and from there on (their
-    /// bends jump at a joint).
-    faces: Vec<[[Side; 2]; 2]>,
+    /// The faces at each, their heights at the distances `far`.
+    faces: Vec<[Side; 2]>,
+    far: Arc<Vec<f64>>,
     /// Of each step from a point to the next: the edge it is on, and whether
     /// each face there is planar.
     steps: Vec<(usize, [bool; 2])>,
@@ -344,22 +359,18 @@ pub(super) struct Rim {
 
 impl Rim {
     fn of(at: usize, edge: &DeburrEdge) -> Result<Self, &'static str> {
-        let sides = |n: &[Vec3; 2], bend: &[Vec3; 2]| -> [Side; 2] {
-            std::array::from_fn(|k| Side {
-                n: n[k],
-                bend: bend[k],
-            })
-        };
+        let far = &edge.height_distances;
         let of: Vec<(Vec3, [Side; 2])> = if edge.face_normals.is_empty() {
             if !edge.straight || !edge.planar[0] || !edge.planar[1] {
                 return Err(CURVED);
             }
-            let flat = sides(&edge.normals, &[[0.; 3]; 2]);
-            vec![(edge.points[0], flat), (*edge.points.last().unwrap(), flat)]
+            let flat = edge.normals.map(|n| Side::new(n, far, &[]));
+            let last = *edge.points.last().unwrap();
+            vec![(edge.points[0], flat.clone()), (last, flat)]
         } else {
-            let faces = edge.face_normals.iter().zip(&edge.face_bends);
-            let faces = faces.map(|(n, bend)| sides(n, bend));
-            edge.points.iter().copied().zip(faces).collect()
+            let sides = edge.face_normals.iter().zip(&edge.face_heights);
+            let sides = sides.map(|(n, h)| [0, 1].map(|k| Side::new(n[k], far, &h[k])));
+            edge.points.iter().copied().zip(sides).collect()
         };
         // (Repeated points say nothing.)
         let mut kept: Vec<(Vec3, [Side; 2])> = vec![];
@@ -372,10 +383,11 @@ impl Rim {
             return Err(CURVED);
         }
         let steps = vec![(at, edge.planar); kept.len() - 1];
-        let (points, faces) = kept.into_iter().map(|(p, f)| (p, [f; 2])).unzip();
+        let (points, faces) = kept.into_iter().unzip();
         Ok(Self {
             points,
             faces,
+            far: Arc::new(far.clone()),
             steps,
             straight: edge.straight,
             error: if edge.straight { 0. } else { edge.error_mm },
@@ -396,7 +408,6 @@ impl Rim {
     fn reversed(mut self) -> Self {
         self.points.reverse();
         self.faces.reverse();
-        self.faces.iter_mut().for_each(|f| f.reverse());
         self.steps.reverse();
         self
     }
@@ -405,12 +416,16 @@ impl Rim {
         self.points.len() > 3 && norm(sub(self.points[0], *self.points.last().unwrap())) <= JOINT
     }
 
+    fn normals(&self, i: usize) -> [Vec3; 2] {
+        [0, 1].map(|k| self.faces[i][k].n)
+    }
+
     /// Which way it runs at its end.
     fn heading(&self) -> Vec3 {
         let [.., p, q] = self.points[..] else {
             return [0.; 3];
         };
-        let [n1, n2] = self.faces[self.faces.len() - 1][0].map(|f| f.n);
+        let [n1, n2] = self.normals(self.faces.len() - 1);
         let v = cross(n1, n2);
         let chord = unit(sub(q, p));
         if norm(v) < 1e-6 {
@@ -427,35 +442,31 @@ impl Rim {
         if !near(self.points[end], next.points[0], JOINT) {
             return Err(next);
         }
-        let [m1, m2] = self.faces[end][0].map(|f| f.n);
-        let [n1, n2] = next.faces[0][1].map(|f| f.n);
+        let ([m1, m2], [n1, n2]) = (self.normals(end), next.normals(0));
         let same = near(m1, n1, TURN) && near(m2, n2, TURN);
         let crossed = near(m1, n2, TURN) && near(m2, n1, TURN);
         let back = Self {
             points: next.points[..2].iter().rev().copied().collect(),
-            faces: next.faces[..2].iter().rev().copied().collect(),
+            faces: next.faces[..2].iter().rev().cloned().collect(),
+            far: next.far.clone(),
             steps: vec![],
             straight: true,
             error: 0.,
         };
-        if !(same || crossed) || !near(self.heading(), scale(back.heading(), -1.), TURN) {
+        let flat = |rim: &Self| rim.faces.iter().flatten().all(|f| f.rows.is_empty());
+        let alike = self.far == next.far || flat(self) || flat(&next);
+        if !alike || !(same || crossed) || !near(self.heading(), scale(back.heading(), -1.), TURN) {
             return Err(next);
         }
-        // (The faces the other way round turn n1 x n2, and the twist with it.)
-        let turn = |[a, b]: [Side; 2]| {
-            if same {
-                [a, b]
-            } else {
-                [b, a].map(|s| Side {
-                    bend: [s.bend[0], -s.bend[1], s.bend[2]],
-                    ..s
-                })
-            }
-        };
-        let faces: Vec<_> = next.faces.iter().map(|f| f.map(turn)).collect();
-        self.faces[end][1] = faces[0][1];
+        if flat(self) {
+            self.far = next.far;
+        }
         self.points.extend(&next.points[1..]);
-        self.faces.extend(&faces[1..]);
+        self.faces.extend(next.faces.into_iter().skip(1).map(
+            |[a, b]| {
+                if same { [a, b] } else { [b, a] }
+            },
+        ));
         self.steps.extend(
             next.steps
                 .iter()
@@ -554,6 +565,7 @@ pub(super) fn ball_break(
     let Rim {
         mut points,
         mut faces,
+        far,
         steps: mut on,
         straight,
         error,
@@ -561,29 +573,19 @@ pub(super) fn ball_break(
     let count = points.len();
     if closed {
         points[count - 1] = points[0];
-        // (Up to the seam as its last edge has them, on from it as its first.)
-        faces[0][0] = faces[count - 1][0];
-        faces[count - 1] = faces[0];
+        faces[count - 1] = faces[0].clone();
     }
     let hold = match (width, radius) {
         (Some(leg), None) => Hold::Leg(leg),
         (None, Some(rho)) => Hold::Fillet(rho),
         _ => return Err(SIZE),
     };
-    let mut ribbon = Ribbon::new(&points, &faces, closed);
-    let between = ribbon.between(2. * width.or(radius).unwrap_or(0.));
-    if !between.is_empty() {
-        for (u, e, sides) in between.into_iter().rev() {
-            let i = u.floor() as usize;
-            points.insert(i + 1, e);
-            faces.insert(i + 1, [sides; 2]);
-            on.insert(i, on[i]);
-        }
-        ribbon = Ribbon::new(&points, &faces, closed);
-    }
-    let count = points.len();
+    let ribbon = Ribbon::new(&points, &faces, far, closed);
     let mut sections: Vec<Result<Section, &'static str>> = (0..count)
-        .map(|i| Section::new(&ribbon, i, points[i], faces[i], r, hold, tip_clearance))
+        .map(|i| {
+            let n = [0, 1].map(|k| faces[i][k].n);
+            Section::new(&ribbon, i, points[i], n, r, hold, tip_clearance)
+        })
         .collect();
     if closed {
         // (To the last digit, or the path would break off at the seam.)
@@ -613,7 +615,8 @@ pub(super) fn ball_break(
             _ => None,
         })
         .sum();
-    if (sense < 0.) == climb && sense.abs() > 1e-9 {
+    let turned = (sense < 0.) == climb && sense.abs() > 1e-9;
+    if turned {
         sections.reverse();
         points.reverse();
         on.reverse();
@@ -776,37 +779,67 @@ pub(super) fn ball_break(
     let clip = |of: Vec<[Vec3; 3]>, n: Vec3, c: f64| -> Vec<[Vec3; 3]> {
         of.into_iter().flat_map(|q| clip_half(q, n, c)).collect()
     };
-    // Where the path ends, the break runs out through the face that ends the
-    // edge there, if that faces away from it: of that face, what the cove takes.
+    // Where the path ends, the break runs out of the part. What the cove takes
+    // there, going on straight, is the corner between the two faces, up to where
+    // the part ends: on from the edge that is at a face that faces that way. What
+    // stands beyond begins with one that faces back, and that stays, but for the
+    // two faces themselves, which may bend that way.
     struct End {
-        e: Vec3,
+        /// The edge's point there, by its place in `ribbon`.
+        point: usize,
+        n: [Vec3; 2],
         out: Vec3,
-        sides: [(Vec3, f64); 5],
+        sides: Vec<(Vec3, f64)>,
         near: f64,
-        /// The planes of that face's triangles here.
+        /// How near each of the two what is of it lies.
+        of: [f64; 2],
+        /// The planes of such faces here.
         on: Vec<(Vec3, f64)>,
     }
     let last = count - 1;
     let mut ends: Vec<End> = [(0, 0, -1.), (last, last - 1, 1.)]
         .into_iter()
         .filter(|(_, step, _)| !closed && steps[*step].2.is_none())
-        .filter_map(|(i, _, way)| {
+        .filter_map(|(i, step, way)| {
             let s = sections[i].as_ref().ok()?;
             let u = [s.leg(0, rho_v), s.leg(1, rho_v)];
-            let near = gap + 0.1 * u[0].max(u[1]);
+            let (flat, near) = (gap, gap + 0.1 * u[0].max(u[1]));
+            // Going on, the edge would bend as it does here, and what is beside
+            // it with it.
+            let before = sections[if i == 0 { 1 } else { i - 1 }].as_ref().ok()?;
+            let bend = norm(sub(s.v, before.v)) / norm(sub(s.e, before.e));
+            let stray = 0.5 * bend * rho_v * rho_v;
+            let (gap, wide) = (gap + stray, near + stray);
             let within = |n: Vec3, c: f64| (scale(n, -1.), -(dot(n, s.e) + c));
+            let out = scale(s.v, way);
+            let ahead = dot(out, sub(s.centre, s.e));
+            // Behind the cove, by its chords.
+            let [a1, a2] = around(s, on[step].1, rho_v)?;
+            let half = (a2 - a1) / n as f64 / 2.;
+            let chords = (0..n).map(|i| {
+                let w = s.toward(a1 + (2 * i + 1) as f64 * half);
+                let c = dot(w, sub(s.centre, s.e)) + rho_v * half.cos();
+                within(w, c + wide)
+            });
             Some(End {
-                e: s.e,
-                out: scale(s.v, way),
+                point: if turned { last - i } else { i },
+                n: s.n,
+                out,
                 sides: [
                     within(s.n[0], gap),
                     within(s.n[1], gap),
                     // (A curved edge comes to its end from beside its line.)
-                    within(s.f[0], u[0] + near),
-                    within(s.f[1], u[1] + near),
-                    within(scale(s.b, -1.), rho_v - s.out + near),
-                ],
+                    within(s.f[0], u[0] + wide),
+                    within(s.f[1], u[1] + wide),
+                    // As far on as the ball reaches there, and as far back.
+                    within(out, ahead + rho_v),
+                    within(scale(out, -1.), rho_v - ahead),
+                ]
+                .into_iter()
+                .chain(chords)
+                .collect(),
                 near,
+                of: on[step].1.map(|planar| if planar { flat } else { near }),
                 on: vec![],
             })
         })
@@ -826,8 +859,7 @@ pub(super) fn ball_break(
         for t in triangles {
             let Some((m, false)) = lies(t) else { continue };
             let on = dot(m, t[0]);
-            if dot(m, s.out) >= 0.05
-                && (dot(m, s.e) - on).abs() <= s.near
+            if dot(m, s.out) >= 0.
                 && !s
                     .sides
                     .iter()
@@ -896,20 +928,30 @@ pub(super) fn ball_break(
             left = rest;
         }
         for s in &ends {
-            let of_face = if sliver {
-                let by =
-                    |&(m, on): &(Vec3, f64)| t.iter().all(|p| (dot(m, *p) - on).abs() <= s.near);
-                s.on.iter().any(by)
-            } else {
-                dot(m, s.out) >= 0.05 && dot(m, sub(s.e, t[0])).abs() <= s.near
+            let within =
+                |of: &[Vec3; 3]| s.sides.iter().fold(vec![*of], |of, &(n, c)| clip(of, n, c));
+            let taken: Vec<[Vec3; 3]> = left.iter().flat_map(within).collect();
+            if taken.is_empty() {
+                continue;
+            }
+            // (Which way a sliver faces its own errors may turn; one that lies by
+            // such a face is of it, and any other as narrow as it is.)
+            let by = |&(m, on): &(Vec3, f64)| t.iter().all(|p| (dot(m, *p) - on).abs() <= s.near);
+            let of = |k: usize| {
+                let mut points = taken.iter().flatten();
+                (sliver || dot(m, s.n[k]) > 0.5)
+                    && points.all(|p| {
+                        let deep = ribbon.depth(k, *p, s.point);
+                        deep.is_some_and(|d| d.abs() <= s.of[k])
+                    })
             };
-            if !of_face {
+            if dot(m, s.out) < 0. && !(sliver && s.on.iter().any(by)) && !of(0) && !of(1) {
                 continue;
             }
             let mut rest = vec![];
             for p in left {
                 let mut inside = vec![p];
-                for (n, c) in s.sides {
+                for &(n, c) in &s.sides {
                     let out = clip(inside.clone(), scale(n, -1.), -c);
                     rest.extend(out.into_iter().filter(|q| !flat(q)));
                     inside = clip(inside, n, c);

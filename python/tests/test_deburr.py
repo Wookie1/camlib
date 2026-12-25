@@ -725,7 +725,8 @@ class DeburrTest(unittest.TestCase):
                 )
                 ball = ToolAssembly(
                     "ball",
-                    BallEndMill("ball", diameter=diameter, flute_length=20, overall_length=60),
+                    # Flutes over the whole block, which nothing has cut yet.
+                    BallEndMill("ball", diameter=diameter, flute_length=25, overall_length=60),
                     30,
                     70,
                     (HolderSection(30, 70, 8, 16),),
@@ -776,6 +777,88 @@ class DeburrTest(unittest.TestCase):
                     posted.wait()
                     status = posted.posting_status()
                 self.assertEqual(status.get("error"), None, status)
+
+    def test_wide_breaks_on_sharp_corners_keep_to_the_exact_fillet(self):
+        import numpy as np
+
+        from camlib.cadquery import deburr_edges, export_surface_mesh
+
+        # A slot through a cone: its corners go down to 45 degrees, where a break of 0.9 meets the faces 2.2 mm from
+        # the edge. The fillet's centre lies 0.9 inside both: on the slot's outline that much larger, and on the
+        # cone that much smaller. (CadQuery's own fillet between a cone and a cylinder is up to 0.02 mm off it.)
+        top, turned, radius, ball = 3.0, math.radians(30), 0.9, 2.0
+        cone = cq.Workplane("XY").center(20, 15).circle(19).workplane(offset=16).circle(top).loft()
+        solid = cone.cut(cq.Workplane("XY").center(22.8, 14.9).slot2D(13.5, 7.5, 30).extrude(40))
+        solid = cq.Workplane(solid.val())
+
+        def outline(off):
+            r, n = 3.75 + off, 4000
+            t, x = np.linspace(-math.pi / 2, math.pi / 2, 2 * n), np.linspace(-3, 3, n)
+            a = np.concatenate([3 + r * np.cos(t), x[::-1], -3 - r * np.cos(t), x])
+            b = np.concatenate([r * np.sin(t), 0 * x + r, -r * np.sin(t), 0 * x - r])
+            c, s = math.cos(turned), math.sin(turned)
+            return 22.8 + a * c - b * s, 14.9 + a * s + b * c
+
+        def height(x, y, off):
+            k = (19 - top) / 16
+            return (19 - off * math.hypot(1, k) - np.hypot(x - 20, y - 15)) / k
+
+        rim, x, y = outline(0), *outline(radius)
+        centres = np.stack([x, y, height(x, y, radius)], 1)
+        edges = []
+        for e in deburr_edges(solid, max_error_mm=0.002):
+            p = solid.val().Edges()[int(e.id.split("-")[1])].positionAt(0.5)
+            beside = np.hypot(rim[0] - p.x, rim[1] - p.y).min()
+            if beside < 5e-3 and abs(height(p.x, p.y, 0) - p.z) < 1e-3:
+                edges.append(e)
+        self.assertGreaterEqual(len(edges), 3)
+        tool = ToolAssembly(
+            "ball",
+            BallEndMill("ball", diameter=2 * ball, flute_length=25, overall_length=60),
+            30,
+            70,
+            (HolderSection(30, 70, 8, 16),),
+        )
+        deburr = Deburr(
+            "deburr",
+            tool,
+            export_surface_mesh(solid, max_error_mm=0.002),
+            (),
+            None,
+            30,
+            tip_clearance_mm=0.05,
+            break_radius_mm=radius,
+            edges=tuple(edges),
+            feed_mm_min=600,
+            plunge_mm_min=200,
+            spindle_rpm=10000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+        )
+        setup = Setup(
+            "top",
+            StockSpec((-2, -7, 0), (42, 37, 16), 0.2),
+            (tool,),
+            (OperationNode(deburr, sources=()),),
+            (-2, -7, 40),
+        )
+        report, off = None, []
+        with Job("sharp", "1", (setup,)).regenerate() as run:
+            for event in run:
+                update = event.update
+                if isinstance(update, OperationUpdate):
+                    report = update.report if update.stage == "end" else report
+                elif update.motion["kind"] == "cut":
+                    a, b = (np.array(update.motion["curve"][k]) + (0, 0, ball) for k in ("start", "end"))
+                    for t in (0, 0.5, 1):
+                        away = np.linalg.norm(centres - (a + t * (b - a)), axis=1).min()
+                        off.append(ball + radius - away)
+        self.assertEqual([e["status"] for e in report["edges"]], ["cut"] * len(edges), report["edges"])
+        self.assertGreater(len(off), 200)
+        # Into the fillet, and short of it.
+        self.assertLess(max(off), 0.006)
+        self.assertGreater(min(off), -0.006)
 
     def test_breaks_beside_a_wall_do_not_depend_on_the_stock_grid(self):
         from support.curved_solid import machine_for

@@ -2640,14 +2640,14 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   are the horizontal formulas. The proof is against the part with the two
   faces' strips along the edge replaced by the cove itself (radius R plus
   the proof's margins), so the whole assembly may touch nothing else. That
-  matters for the shank on a steep edge.  At a corner of the
-  part the break runs out through the next face, so edges that meet there are
-  broken up to it. At an end where a wall rises, the last of the path stays
-  unproven and is reported. A
-  curved edge, or one beside a curved face, is broken the same way section by
-  section, by both faces' normals at each of its points and how the faces bend
-  there (`deburr_edges` lists them, close enough that nothing turns by a tenth
-  of a radian between two): a leg ends on the bent face, and the fillet is the
+  matters for the shank on a steep edge. At a corner of the part the break runs
+  out through the next face, so edges that meet there are broken up to it. At an
+  end where a wall rises, the last of the path stays unproven and is reported.
+  A curved edge, or one beside a curved face, is broken the same way section by
+  section, by both faces' normals at each of its points and where the faces lie
+  beside it there, up to `reach_mm` away (`deburr_edges` lists them, close enough
+  that nothing turns by a tenth of a radian between two): a leg ends on the bent
+  face, and the fillet is the
   one between the two bent faces, kept to within 0.01 mm for the chords between
   sections. Edges that run smoothly into one another (a
   slot's straight sides and its round ends) are broken in one pass, whatever
