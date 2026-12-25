@@ -923,6 +923,7 @@ fn sloped_edges_are_broken_with_a_ball_and_every_listed_edge_is_accounted_for() 
         straight: true,
         normals,
         planar: [true, true],
+ face_normals: vec![],
     };
     let edges = vec![
         edge(
@@ -976,9 +977,8 @@ fn sloped_edges_are_broken_with_a_ball_and_every_listed_edge_is_accounted_for() 
     assert_eq!(report.edges.len(), 4);
     for id in ["front", "back"] {
         let e = by_id(id);
-        // Broken but for its ends (where the ball would reach the end walls).
-        assert!(e.cut_length_mm > 0.75 * e.length_mm, "{e:?}");
-        assert_ne!(e.status, "skipped");
+        // Broken whole, out through the end walls.
+        assert_eq!((e.status, e.reasons.len()), ("cut", 0), "{e:?}");
     }
     // The ball's side breaks the corner down to its round end, over the stock's
     // bottom.
@@ -1091,6 +1091,7 @@ fn corners(outline: &[[f64; 2]], z0: f64, z1: f64) -> Vec<(camlib::deburr::Debur
                 straight: true,
                 normals: [m1, m2],
                 planar: [true, true],
+ face_normals: vec![],
             };
             (
                 edge,
@@ -1363,4 +1364,144 @@ fn a_tool_that_does_not_cut_at_its_centre_enters_where_the_stock_is_clear() {
         }
     };
     assert!(error.contains("not proven clear"), "{error}");
+}
+
+/// A round boss about (20, 15), 9 in radius, under a plane that falls 1 in 4
+/// toward +x: its rim's points, with the faces' normals, and its mesh.
+fn slanted_boss(count: usize) -> (camlib::deburr::DeburrEdge, Vec<[Vec3; 3]>) {
+    let l = (1f64 + 0.0625).sqrt();
+    let top = [0.25 / l, 0., 1. / l];
+    let at = |i: usize, n: usize, z: Option<f64>| -> Vec3 {
+        let a = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+        let (x, y) = (20. + 9. * a.cos(), 15. + 9. * a.sin());
+        [x, y, z.unwrap_or(14. - x / 4.)]
+    };
+    let edge = camlib::deburr::DeburrEdge {
+        id: "rim".into(),
+        kind: "sloped".into(),
+        points: (0..=count).map(|i| at(i, count, None)).collect(),
+        error_mm: 0.005,
+        straight: false,
+        normals: [top, [1., 0., 0.]],
+        planar: [true, false],
+        face_normals: (0..=count)
+            .map(|i| {
+                let p = at(i, count, None);
+                [top, [(p[0] - 20.) / 9., (p[1] - 15.) / 9., 0.]]
+            })
+            .collect(),
+    };
+    let n = 720;
+    let mut mesh = vec![];
+    for i in 0..n {
+        let (a, b) = (at(i, n, None), at(i + 1, n, None));
+        let (c, d) = (at(i, n, Some(0.)), at(i + 1, n, Some(0.)));
+        mesh.push([c, d, b]);
+        mesh.push([c, b, a]);
+        mesh.push([[20., 15., 9.], a, b]);
+        mesh.push([[20., 15., 0.], d, c]);
+    }
+    (edge, mesh)
+}
+
+#[test]
+fn a_curved_edge_is_broken_all_round_to_its_size() {
+    let cancel = AtomicBool::new(false);
+    let mut tool = round_end(None);
+    tool.cutter.cutting_length_mm = 18.;
+    let spec = spec(13.);
+    let plan = |count: usize, change: &dyn Fn(&mut DeburrOperation)| {
+        let (edge, part) = slanted_boss(count);
+        let mut op = operation(mesh(part), vec![]);
+        op.tool = tool.id.clone();
+        op.edges = vec![edge];
+        change(&mut op);
+        DeburrPlan::prepare(op, &tool, &spec, [0., 0., 70.], 1, &cancel).unwrap()
+    };
+    let prepared = tool.prepare().unwrap();
+    for sense in ["climb", "conventional"] {
+        let mut plan = plan(100, &|op| op.cutting_sense = sense.into());
+        let e = &plan.report().edges[0];
+        assert_eq!((e.status, e.reasons.len()), ("cut", 0), "{e:?}");
+        assert!((e.cut_length_mm - e.length_mm).abs() < 1e-9);
+        let mut stock = Stock::new(spec.clone()).unwrap();
+        let motions = run(&mut plan, &tool, &mut stock);
+        let cuts: Vec<_> = motions.iter().filter(|m| m.kind == MoveKind::Cut).collect();
+        // One pass, clockwise seen from above to climb round the outside.
+        let turned: f64 = cuts
+            .iter()
+            .map(|m| {
+                let (a, b) = (m.curve.start(), m.curve.end());
+                (a[0] - 20.) * (b[1] - 15.) - (a[1] - 15.) * (b[0] - 20.)
+            })
+            .sum();
+        assert_eq!(turned < 0., sense == "climb");
+        let plunges = motions.iter().filter(|m| m.kind == MoveKind::Plunge);
+        assert_eq!(plunges.count(), 1);
+        // On either face, `d` from the edge along it: reached within the leg
+        // of 0.5 and not beyond it.
+        let l = (1f64 + 0.0625).sqrt();
+        for i in 0..360 {
+            let a = (i as f64 + 0.5) * std::f64::consts::TAU / 360.;
+            let out = [a.cos(), a.sin()];
+            let rim = [20. + 9. * out[0], 15. + 9. * out[1]];
+            let z = 14. - rim[0] / 4.;
+            // Square to the edge along the top and down the wall.
+            let along = [-out[1], out[0], 0.25 * out[1]];
+            let square = |n: Vec3| {
+                let c = [
+                    n[1] * along[2] - n[2] * along[1],
+                    n[2] * along[0] - n[0] * along[2],
+                    n[0] * along[1] - n[1] * along[0],
+                ];
+                let k = c.iter().map(|v| v * v).sum::<f64>().sqrt();
+                c.map(|v| v / k)
+            };
+            let top = square([0.25 / l, 0., 1. / l]);
+            let wall = square([out[0], out[1], 0.]);
+            for d in [0., 0.25, 0.45, 0.55, 0.8, 1.5] {
+                let q1: Vec3 = std::array::from_fn(|k| [rim[0], rim[1], z][k] + d * top[k]);
+                let s = if wall[2] > 0. { -d } else { d };
+                let turn = a + s * (wall[1] * out[0] - wall[0] * out[1]) / 9.;
+                let q2 = [20. + 9. * turn.cos(), 15. + 9. * turn.sin(), z + s * wall[2]];
+                for q in [q1, q2] {
+                    let hit = motions.iter().filter(|m| m.kind != MoveKind::Rapid).any(|m| {
+                        let (a, b) = (m.curve.start(), m.curve.end());
+                        (0..=4).any(|j| {
+                            let p: Vec3 = std::array::from_fn(|k| {
+                                a[k] + (b[k] - a[k]) * j as f64 / 4.
+                            });
+                            let r = (q[0] - p[0]).hypot(q[1] - p[1]);
+                            tool_height(&prepared, tool.gauge_length_mm, r)
+                                .is_some_and(|h| q[2] > p[2] + h)
+                        })
+                    });
+                    assert_eq!(hit, d < 0.5, "{sense} {d} from the edge at {q:?}");
+                }
+            }
+        }
+    }
+    // Sampled too coarsely, or with no normals along it, it is not cut.
+    for (count, bare) in [(30, false), (100, true)] {
+        let plan = plan(count, &|op| {
+            if bare {
+                op.edges[0].face_normals.clear();
+            }
+        });
+        let e = &plan.report().edges[0];
+        assert_eq!(e.status, "skipped");
+        assert!(e.reasons[0].contains("normals along it"), "{e:?}");
+    }
+    // A post beside it: that stretch is left, and the rest is one run round.
+    let post = plan(100, &|op| {
+        let mut part = op.surface.triangles.to_vec();
+        part.extend(cuboid([27.5, 14., 9.], [31., 16., 13.]));
+        op.surface = mesh(part);
+    });
+    let report = post.report();
+    assert_eq!((report.edges[0].status, report.runs), ("partly cut", 1));
+    let left: f64 = report.skipped.iter().map(|s| s.length_mm).sum();
+    let e = &report.edges[0];
+    assert!((e.cut_length_mm + left - e.length_mm).abs() < 1e-9, "{e:?}");
+    assert!((2. ..14.).contains(&left), "{left}");
 }

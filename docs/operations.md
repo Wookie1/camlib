@@ -2629,8 +2629,8 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   `edges` accounts for each one as `cut`, `partly cut` or `skipped`, with
   the reasons for what was not cut. A horizontal edge on a level's boundary
   takes the level's result.
-- **Sloped edges** (and horizontal edges under a sloped face), when straight
-  between planar faces, are broken with a ball-end mill. The ball's centre
+- **Sloped edges** (and horizontal edges under a face that is not level),
+  straight or curved (#752), are broken with a ball-end mill. The ball's centre
   runs on the edge moved s out along the outward bisector b of the faces'
   normals (cos g = b . n), which leaves a cylindrical cove with equal legs
   L = sqrt(R^2 - s^2 cos^2 g) - s sin g along both faces, whatever the
@@ -2639,8 +2639,18 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   are the horizontal formulas. The proof is against the part with the two
   faces' strips along the edge replaced by the cove itself (radius R plus
   the proof's margins), so the whole assembly may touch nothing else. That
-  matters for the shank on a steep edge. Near the edge's ends, where the
-  ball would reach the next face, the path stays unproven and is reported.
+  matters for the shank on a steep edge. At a corner of the
+  part the break runs out through the next face, so edges that meet there are
+  broken up to it. At an end where a wall rises, the last of the path stays
+  unproven and is reported. A
+  curved edge, or one beside a curved face, is broken the same way section by
+  section, by both faces' normals at each of its points (`deburr_edges` lists
+  them, close enough that nothing turns by a tenth of a radian between two):
+  the size is that along the faces' planes at the edge, kept to within 0.01 mm
+  for the chords between sections. Edges that run smoothly into one another (a
+  slot's straight sides and its round ends) are broken in one pass, whatever
+  their order in the list. Where the ball does not fit the edge's curve, that
+  stretch is left and reported.
 - **Vertical edges** are broken with the side of a flat, ball-end or bull-nose
   mill (#750): one straight pass past the corner, square to the bisector of its two
   faces, which leaves a flat with equal legs. `width_mm` L gives the legs;
@@ -2660,9 +2670,8 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   ends the edge at its top (a chamfer, a round) is passed at the same depth.
 - Skipped with a reason: edges with a face facing down (break them in a setup
   that turns the part so that they face up, see
-  [multi-axis-guide.md](multi-axis-guide.md)), curved edges that are not on a
-  level, and edges off the levels with a chamfer mill, or, but for vertical
-  ones, a bull-nose mill.
+  [multi-axis-guide.md](multi-axis-guide.md)), and edges off the levels with a
+  chamfer mill, or, but for vertical ones, a bull-nose mill.
 
 ## Parallel finishing: `Parallel`
 

@@ -1,8 +1,8 @@
 //! Deburr's convex-edge list (#94): every convex edge of the part, as the
 //! CAD adapter lists it (`camlib.cadquery.deburr_edges`), is accounted for in
-//! the report, cut or skipped with a reason. Straight edges between two
-//! planar faces that no level covers (sloped edges, and horizontal edges
-//! under a sloped face) are broken with a ball-end mill.
+//! the report, cut or skipped with a reason. Edges that no level covers
+//! (sloped edges, and horizontal edges under a face that is not level),
+//! straight or curved, are broken with a ball-end mill.
 //!
 //! A ball of radius R whose centre runs on the line E(t) + s b, b the unit
 //! outward bisector of the faces' normals n1, n2 (cos g = b . n1), removes
@@ -17,10 +17,26 @@
 //! Proof: the part's mesh with the two faces' strips along the edge (where
 //! the cove cuts them) replaced by the cove itself, of radius R + grow +
 //! band, so the grown tool may touch nothing there; every other triangle
-//! stays an obstacle. The whole assembly (ball, shank, holder) is proven
+//! stays an obstacle, but where the break runs out at an end of the edge, for
+//! what the cove takes of the face that ends it there and faces away. The
+//! whole assembly (ball, shank, holder) is proven
 //! clear of that, so the tool removes only material inside the cove. A
 //! straight sweep of the ball removes the cove exactly; the shank above it
 //! is what the proof is for (on a steep edge it can reach the faces uphill).
+//!
+//! A curved edge, or one beside a curved face (#752), is the same section by
+//! section: at each listed point the faces' normals there give b, g and s, the
+//! centre runs from section to section, and the cove is swept between them, its
+//! circles square to the centre's path (which leans on the edge where the
+//! bisector turns about it). Edges that go on into one another, in direction
+//! and with the same normals, are one path (`Rim`): cut each for itself, the
+//! ball would stop short of the next one's corner at every joint.
+//! Between two sections the centre runs on a chord, so the cove stands off by
+//! what the sections lose to that, at most `SKEW`; where the ball does not fit
+//! the edge's curve it meets the cove of its neighbours, and that stretch is
+//! not cut. A curved face's strip is its mesh where it leaves the edge as an
+//! arc does: at a distance a, turned by t, it is a tan(t / 2) off the face's
+//! plane at the edge.
 //!
 //! A vertical edge (#750) is broken with the cutter's side: one straight pass
 //! past the corner, square to the bisector b, its axis R - h out from the edge
@@ -52,6 +68,10 @@ pub struct DeburrEdge {
     pub normals: [Vec3; 2],
     /// Whether each face is planar.
     pub planar: [bool; 2],
+    /// The two faces' outward unit normals at each of the points, for a curved
+    /// edge or one beside a curved face.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_normals: Vec<[Vec3; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -69,7 +89,7 @@ pub struct DeburrEdgeReport {
 pub(super) const VERTICAL: &str = "a vertical edge is broken with the side of a flat, ball-end or bull-nose mill (a cone has none)";
 pub(super) const TALL: &str = "the edge is taller than the flutes, and what is over them is not slimmer than the cutter by the proof's margins: use longer flutes or a slimmer neck";
 pub(super) const ABOVE_FLOOR: &str = "the cutter's side starts above its round end, and the end cannot go lower there (a floor, or the bottom of the stock): a flat end mill's side reaches it, and a smaller corner radius leaves less";
-pub(super) const CURVED: &str = "curved edge not on an upward-facing planar face, or a face next to it is not planar: not supported yet (straight edges between planar faces only)";
+pub(super) const CURVED: &str = "a curved edge, or one beside a curved face, needs both faces' normals along it, a tenth of a radian apart at most (camlib.cadquery.deburr_edges lists them)";
 pub(super) const DOWN: &str = "a face next to the edge faces down (or the edge's outward bisector does): a vertical tool cannot break it: break it in a setup that turns the part so that the edge faces up";
 pub(super) const TOOL: &str = "an edge not on an upward-facing planar face is broken with a ball-end mill only (a chamfer or bull-nose end swept along it leaves no fixed break)";
 pub(super) const SIZE: &str =
@@ -109,16 +129,25 @@ pub(super) fn validate(edges: &[DeburrEdge]) -> Result<(), String> {
             .points
             .iter()
             .flatten()
-            .chain(e.normals.iter().flatten())
+            .chain(
+                e.normals
+                    .iter()
+                    .chain(e.face_normals.iter().flatten())
+                    .flatten(),
+            )
             .all(|v| v.is_finite());
         if !matches!(e.kind.as_str(), "horizontal" | "vertical" | "sloped")
             || e.points.len() < 2
             || !finite
             || !(0. ..=0.1).contains(&e.error_mm)
-            || e.normals.iter().any(|n| (norm(*n) - 1.).abs() > 1e-6)
+            || e.normals
+                .iter()
+                .chain(e.face_normals.iter().flatten())
+                .any(|n| (norm(*n) - 1.).abs() > 1e-6)
+            || !(e.face_normals.is_empty() || e.face_normals.len() == e.points.len())
         {
             return Err(format!(
-                "deburr edge {:?}: needs kind horizontal, vertical or sloped, at least two finite points, error_mm within 0..0.1 and unit face normals",
+                "deburr edge {:?}: needs kind horizontal, vertical or sloped, at least two finite points, error_mm within 0..0.1 and unit face normals (none, or a pair for every point, in face_normals)",
                 e.id
             ));
         }
@@ -130,155 +159,703 @@ pub(super) fn polyline_length(points: &[Vec3]) -> f64 {
     points.windows(2).map(|w| norm(sub(w[1], w[0]))).sum()
 }
 
-/// A straight edge's ball break: the tool tip's path along the whole edge,
-/// and the part with the cove in place of the faces' strips.
-pub(super) struct StraightBreak {
-    pub start: Vec3,
-    pub end: Vec3,
+/// The most the cove may stand off for the chords between a curved edge's
+/// sections (mm).
+const SKEW: f64 = 0.008;
+
+/// An edge's ball break: the tool tip's path along the edge, and the part with
+/// the cove in place of the faces' strips.
+pub(super) struct BallBreak {
+    /// The tip at each section.
+    pub tips: Vec<Vec3>,
+    /// From a section to the next: the edge it is on, its length there, and why
+    /// the break is not made.
+    pub steps: Vec<(usize, f64, Option<&'static str>)>,
+    pub closed: bool,
     pub obstacles: Vec<[Vec3; 3]>,
 }
 
-/// The ball break of a straight edge between planar faces (Err: the reason
-/// it is skipped).
+/// The break square to the edge at one of its points.
+struct Section {
+    /// The edge's point and direction, the bisector, and v x b.
+    e: Vec3,
+    v: Vec3,
+    b: Vec3,
+    /// The ball's centre, s out along b.
+    centre: Vec3,
+    /// The plane the ball cuts in, square to its centre's path: b in it, and
+    /// across.
+    plane: [Vec3; 2],
+    s: f64,
+    cos_g: f64,
+    sin_g: f64,
+    /// The faces' normals, and along each away from the edge.
+    n: [Vec3; 2],
+    f: [Vec3; 2],
+}
+
+impl Section {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        e: Vec3,
+        along: Vec3,
+        n: [Vec3; 2],
+        r: f64,
+        width: Option<f64>,
+        radius: Option<f64>,
+        tip_clearance: f64,
+    ) -> Result<Self, &'static str> {
+        let [n1, n2] = n;
+        let (v, sum) = (cross(n1, n2), add(n1, n2));
+        if norm(v) < 1e-6 || norm(sum) < 1e-6 {
+            return Err(SIZE);
+        }
+        let v = scale(unit(v), if dot(v, along) < 0. { -1. } else { 1. });
+        let b = unit(sum);
+        if n1[2] < -1e-9 || n2[2] < -1e-9 || b[2] <= 0. {
+            return Err(DOWN);
+        }
+        let cos_g = dot(b, n1).clamp(-1., 1.);
+        let sin_g = (1. - cos_g * cos_g).sqrt();
+        let s = match (width, radius) {
+            (Some(leg), None) => {
+                let q = r * r - leg * leg * cos_g * cos_g;
+                if q < 0. {
+                    return Err(SIZE);
+                }
+                q.sqrt() - leg * sin_g
+            }
+            (None, Some(rho)) => r + rho - rho / cos_g,
+            _ => return Err(SIZE),
+        };
+        // The centre outside the corner, and the ball reaching both faces.
+        if !(s >= 0. && s * cos_g < r) {
+            return Err(SIZE);
+        }
+        let away = |n: Vec3| {
+            let f = unit(cross(n, v));
+            if dot(f, b) > 0. { scale(f, -1.) } else { f }
+        };
+        let section = Self {
+            e,
+            v,
+            b,
+            centre: add(e, scale(b, s)),
+            plane: [b, cross(v, b)],
+            s,
+            cos_g,
+            sin_g,
+            n,
+            f: [away(n1), away(n2)],
+        };
+        // Tip clearance: the ball cuts along the great circle normal to its
+        // travel; over the arc between the break's two ends (through -b), the
+        // contact's distance from the tool axis must stay at least
+        // tip_clearance.
+        let [a1, a2] = section.arc(r).ok_or(SIZE)?;
+        if !(a1 < std::f64::consts::PI && std::f64::consts::PI < a2) {
+            return Err(SIZE);
+        }
+        for i in 0..=2000 {
+            let w = section.toward(a1 + (a2 - a1) * i as f64 / 2000.);
+            if r * w[0].hypot(w[1]) < tip_clearance {
+                return Err(TIP);
+            }
+        }
+        Ok(section)
+    }
+
+    /// How far along the faces a ball of radius `rho` here reaches.
+    fn leg(&self, rho: f64) -> f64 {
+        (rho * rho - self.s * self.s * self.cos_g * self.cos_g).sqrt() - self.s * self.sin_g
+    }
+
+    /// Its circles square to the centre's path along `d`.
+    fn square_to(&mut self, d: Vec3) {
+        let b = unit(sub(self.b, scale(d, dot(self.b, d))));
+        self.plane = [b, cross(d, b)];
+    }
+
+    /// The two angles, about the centre from b, at which a circle of radius
+    /// `rho` leaves the faces' planes.
+    /// The lower one first, each with its face.
+    fn ends(&self, rho: f64) -> Option<[(f64, usize); 2]> {
+        let mut at = [0.; 2];
+        for ((n, f), at) in self.n.iter().zip(&self.f).zip(&mut at) {
+            // n . (centre + rho (cos a p + sin a q)) = n . e.
+            let [p, q] = self.plane.map(|w| rho * dot(*n, w));
+            let far = (-self.s * self.cos_g / p.hypot(q)).clamp(-1., 1.).acos();
+            let turn = q.atan2(p);
+            *at = [turn - far, turn + far]
+                .into_iter()
+                .map(|a| a.rem_euclid(std::f64::consts::TAU))
+                .max_by(|a, b| {
+                    let along = |a: f64| dot(*f, self.toward(a));
+                    along(*a).total_cmp(&along(*b))
+                })?;
+        }
+        let mut ends = [(at[0], 0), (at[1], 1)];
+        ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+        at.iter().all(|a| a.is_finite()).then_some(ends)
+    }
+
+    fn arc(&self, rho: f64) -> Option<[f64; 2]> {
+        self.ends(rho).map(|ends| ends.map(|e| e.0))
+    }
+
+    fn toward(&self, a: f64) -> Vec3 {
+        add(scale(self.plane[0], a.cos()), scale(self.plane[1], a.sin()))
+    }
+}
+
+/// Edges broken in one path: each one's points and normals, in order, joined
+/// where one goes on into the next.
+pub(super) struct Rim {
+    points: Vec<Vec3>,
+    normals: Vec<[Vec3; 2]>,
+    /// Of each step from a point to the next: the edge it is on, and whether
+    /// each face there is planar.
+    steps: Vec<(usize, [bool; 2])>,
+    straight: bool,
+    error: f64,
+}
+
+impl Rim {
+    fn of(at: usize, edge: &DeburrEdge) -> Result<Self, &'static str> {
+        let (mut points, mut normals) = (edge.points.clone(), edge.face_normals.clone());
+        if normals.is_empty() {
+            if !edge.straight || !edge.planar[0] || !edge.planar[1] {
+                return Err(CURVED);
+            }
+            points = vec![points[0], *points.last().unwrap()];
+            normals = vec![edge.normals; 2];
+        }
+        // (Repeated points say nothing.)
+        let mut kept: Vec<(Vec3, [Vec3; 2])> = vec![];
+        for (p, n) in points.into_iter().zip(normals) {
+            if kept.last().is_none_or(|q| norm(sub(p, q.0)) > 1e-9) {
+                kept.push((p, n));
+            }
+        }
+        if kept.len() < 2 {
+            return Err(CURVED);
+        }
+        let steps = vec![(at, edge.planar); kept.len() - 1];
+        let (points, normals) = kept.into_iter().unzip();
+        Ok(Self {
+            points,
+            normals,
+            steps,
+            straight: edge.straight,
+            error: if edge.straight { 0. } else { edge.error_mm },
+        })
+    }
+
+    /// Its edges' places in the report.
+    pub(super) fn edges(&self) -> Vec<usize> {
+        let mut on: Vec<usize> = vec![];
+        for (edge, _) in &self.steps {
+            if !on.contains(edge) {
+                on.push(*edge);
+            }
+        }
+        on
+    }
+
+    fn reversed(mut self) -> Self {
+        self.points.reverse();
+        self.normals.reverse();
+        self.steps.reverse();
+        self
+    }
+
+    fn closed(&self) -> bool {
+        self.points.len() > 3 && norm(sub(self.points[0], *self.points.last().unwrap())) <= JOINT
+    }
+
+    /// Which way it runs at its end.
+    fn heading(&self) -> Vec3 {
+        let [.., p, q] = self.points[..] else {
+            return [0.; 3];
+        };
+        let [n1, n2] = self.normals[self.normals.len() - 1];
+        let v = cross(n1, n2);
+        let chord = unit(sub(q, p));
+        if norm(v) < 1e-6 {
+            return chord;
+        }
+        scale(unit(v), if dot(v, chord) < 0. { -1. } else { 1. })
+    }
+
+    /// Goes on with `next`, if that starts where this ends, the same way and
+    /// between the same planes. Err: `next` back.
+    fn join(&mut self, next: Self) -> Result<(), Self> {
+        let near = |a: Vec3, b: Vec3, by: f64| norm(sub(a, b)) <= by;
+        let end = self.points.len() - 1;
+        if !near(self.points[end], next.points[0], JOINT) {
+            return Err(next);
+        }
+        let [m1, m2] = self.normals[end];
+        let [n1, n2] = next.normals[0];
+        let same = near(m1, n1, TURN) && near(m2, n2, TURN);
+        let crossed = near(m1, n2, TURN) && near(m2, n1, TURN);
+        let back = Self {
+            points: next.points[..2].iter().rev().copied().collect(),
+            normals: next.normals[..2].iter().rev().copied().collect(),
+            steps: vec![],
+            straight: true,
+            error: 0.,
+        };
+        if !(same || crossed) || !near(self.heading(), scale(back.heading(), -1.), TURN) {
+            return Err(next);
+        }
+        let turn = |[a, b]: [Vec3; 2]| if same { [a, b] } else { [b, a] };
+        self.points.extend(&next.points[1..]);
+        self.normals
+            .extend(next.normals[1..].iter().map(|n| turn(*n)));
+        self.steps.extend(
+            next.steps
+                .iter()
+                .map(|&(e, [a, b])| (e, if same { [a, b] } else { [b, a] })),
+        );
+        self.straight = false;
+        self.error = self.error.max(next.error);
+        Ok(())
+    }
+}
+
+/// How far apart the ends of edges that meet may be (mm), and by how much the
+/// faces and the direction may turn from a section to the next (radians).
+const JOINT: f64 = 1e-4;
+const TURN: f64 = 0.1 + 1e-6;
+
+/// The edges as paths, each edge in one (its place in `edges`), and those that
+/// make none with the reason.
+#[allow(clippy::type_complexity)]
+pub(super) fn rims(edges: &[(usize, &DeburrEdge)]) -> (Vec<Rim>, Vec<(usize, &'static str)>) {
+    let (mut left, mut out, mut not) = (vec![], vec![], vec![]);
+    for (at, edge) in edges {
+        match Rim::of(*at, edge) {
+            Ok(rim) => left.push(rim),
+            Err(why) => not.push((*at, why)),
+        }
+    }
+    left.reverse();
+    while let Some(mut rim) = left.pop() {
+        // On from its end, then from its start.
+        for _ in 0..2 {
+            let mut going = true;
+            while going && !rim.closed() {
+                going = false;
+                for i in (0..left.len()).rev() {
+                    let next: Rim = left.remove(i);
+                    match rim.join(next).or_else(|n| rim.join(n.reversed())) {
+                        Ok(()) => {
+                            going = true;
+                            break;
+                        }
+                        Err(n) => left.insert(i, n),
+                    }
+                }
+            }
+            if !rim.closed() {
+                rim = rim.reversed();
+            }
+        }
+        out.push(rim);
+    }
+    (out, not)
+}
+
+/// A triangle's area (mm2).
+fn area(t: &[Vec3; 3]) -> f64 {
+    norm(cross(sub(t[1], t[0]), sub(t[2], t[0]))) / 2.
+}
+
+/// A piece of a triangle with no width to speak of (1e-5 mm, a sixteenth of the
+/// proof's margin at the default tolerance): what clipping leaves on a plane
+/// through a corner or along a side. Its neighbours hold its points that
+/// nearly.
+fn flat(t: &[Vec3; 3]) -> bool {
+    let long = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| norm(sub(t[i], t[j])));
+    2. * area(t) <= 1e-5 * long[0].max(long[1]).max(long[2])
+}
+
+fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let (d, q) = (sub(b, a), sub(p, a));
+    let l2 = dot(d, d);
+    let t = if l2 > 0. {
+        (dot(q, d) / l2).clamp(0., 1.)
+    } else {
+        0.
+    };
+    norm(sub(q, scale(d, t)))
+}
+
+/// The ball break of edges no level covers (Err: the reason all of them are
+/// skipped).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn straight_break(
-    edge: &DeburrEdge,
-    ball: f64,
+pub(super) fn ball_break(
+    rim: Rim,
+    r: f64,
     width: Option<f64>,
     radius: Option<f64>,
     tip_clearance: f64,
+    climb: bool,
     triangles: &[[Vec3; 3]],
     surface_error: f64,
     cove_margin: f64,
     band: f64,
-) -> Result<StraightBreak, &'static str> {
-    let (e0, e1) = (edge.points[0], *edge.points.last().unwrap());
-    let len = norm(sub(e1, e0));
-    if !edge.straight || !edge.planar[0] || !edge.planar[1] || len <= 0. {
-        return Err(CURVED);
+) -> Result<BallBreak, &'static str> {
+    let closed = rim.closed();
+    let Rim {
+        mut points,
+        mut normals,
+        steps: mut on,
+        straight,
+        error,
+    } = rim;
+    let count = points.len();
+    if closed {
+        points[count - 1] = points[0];
+        normals[count - 1] = normals[0];
     }
-    let v = unit(sub(e1, e0));
-    let [n1, n2] = edge.normals;
-    if dot(n1, v).abs() > 1e-6 || dot(n2, v).abs() > 1e-6 || n1[2] < 0. || n2[2] < 0. {
-        return Err(DOWN);
-    }
-    let sum = add(n1, n2);
-    if norm(sum) < 1e-9 {
-        return Err(CURVED);
-    }
-    let b = unit(sum);
-    if b[2] <= 0. {
-        return Err(DOWN);
-    }
-    let cos_g = dot(b, n1).clamp(-1., 1.);
-    let sin_g = (1. - cos_g * cos_g).sqrt();
-    let r = ball;
-    let s = match (width, radius) {
-        (Some(leg), None) => {
-            let q = r * r - leg * leg * cos_g * cos_g;
-            if q < 0. {
-                return Err(SIZE);
+    let along = |i: usize| match i {
+        0 if closed => sub(points[1], points[count - 2]),
+        0 => sub(points[1], points[0]),
+        i if i == count - 1 && closed => sub(points[1], points[count - 2]),
+        i if i == count - 1 => sub(points[i], points[i - 1]),
+        i => sub(points[i + 1], points[i - 1]),
+    };
+    let mut sections: Vec<Result<Section, &'static str>> = (0..count)
+        .map(|i| {
+            Section::new(
+                points[i],
+                along(i),
+                normals[i],
+                r,
+                width,
+                radius,
+                tip_clearance,
+            )
+        })
+        .collect();
+    // Climb with M3: the part on the right of the travel.
+    let sense: f64 = sections
+        .windows(2)
+        .filter_map(|w| match w {
+            [Ok(p), Ok(q)] => {
+                let d = sub(q.e, p.e);
+                Some(p.b[1] * d[0] - p.b[0] * d[1])
             }
-            q.sqrt() - leg * sin_g
-        }
-        (None, Some(rho)) => r + rho - rho / cos_g,
-        _ => return Err(SIZE),
-    };
-    // The centre outside the corner, and the ball reaching both faces.
-    if !(s >= 0. && s * cos_g < r) {
-        return Err(SIZE);
-    }
-    // In-face directions away from the edge.
-    let away = |n: Vec3| {
-        let f = unit(cross(n, v));
-        if dot(f, b) > 0. { scale(f, -1.) } else { f }
-    };
-    let (f1, f2) = (away(n1), away(n2));
-    let leg_at = |rho: f64| (rho * rho - s * s * cos_g * cos_g).sqrt() - s * sin_g;
-    // Tip clearance: the ball cuts along the great circle normal to its
-    // travel; over the arc between the break's two ends (through -b), the
-    // contact's distance from the tool axis must stay at least
-    // tip_clearance.
-    let k = cross(v, b);
-    let centre = scale(b, s);
-    let angle = |p: Vec3| {
-        let d = sub(p, centre);
-        dot(d, k).atan2(dot(d, b)).rem_euclid(std::f64::consts::TAU)
-    };
-    let leg = leg_at(r);
-    let (mut a1, mut a2) = (angle(scale(f1, leg)), angle(scale(f2, leg)));
-    if a1 > a2 {
-        std::mem::swap(&mut a1, &mut a2);
-    }
-    if !(a1 < std::f64::consts::PI && std::f64::consts::PI < a2) {
-        return Err(SIZE);
-    }
-    for i in 0..=2000 {
-        let a = a1 + (a2 - a1) * i as f64 / 2000.;
-        let w = add(scale(b, a.cos()), scale(k, a.sin()));
-        if r * w[0].hypot(w[1]) < tip_clearance {
-            return Err(TIP);
+            _ => None,
+        })
+        .sum();
+    if (sense < 0.) == climb && sense.abs() > 1e-9 {
+        sections.reverse();
+        points.reverse();
+        on.reverse();
+        for s in sections.iter_mut().flatten() {
+            s.v = scale(s.v, -1.);
         }
     }
+    let steps: Vec<(usize, f64, Option<&'static str>)> = sections
+        .windows(2)
+        .zip(points.windows(2))
+        .zip(&on)
+        .map(|((w, p), &(edge, _))| {
+            let why = match w {
+                [Ok(p), Ok(q)] => {
+                    let turned = |a: Vec3, b: Vec3| norm(sub(a, b)) > TURN;
+                    (turned(p.n[0], q.n[0]) || turned(p.n[1], q.n[1]) || turned(p.v, q.v))
+                        .then_some(CURVED)
+                }
+                [Err(why), _] | [_, Err(why)] => Some(*why),
+                _ => unreachable!(),
+            };
+            (edge, norm(sub(p[1], p[0])), why)
+        })
+        .collect();
+    if steps.iter().all(|s| s.2.is_some()) {
+        return Err(steps[0].2.unwrap());
+    }
+    // The centre's path at each section: from the one before it to the one
+    // after, where the break is made.
+    let headings: Vec<Option<Vec3>> = (0..count)
+        .map(|i| {
+            let last = count - 1;
+            let (before, after) = match i {
+                0 if closed => (Some(last - 1), Some(0)),
+                i if i == last && closed => (Some(last - 1), Some(0)),
+                0 => (None, Some(0)),
+                i if i == last => (Some(i - 1), None),
+                i => (Some(i - 1), Some(i)),
+            };
+            let made = |s: Option<usize>| s.filter(|s| steps[*s].2.is_none());
+            let centre = |k: usize| sections[k].as_ref().ok().map(|s| s.centre);
+            let from = made(before).unwrap_or(i);
+            let to = made(after).map_or(i, |s| s + 1);
+            // (Round the seam of a closed one the two are far apart in order.)
+            let d = sub(centre(to)?, centre(from)?);
+            (norm(d) > 1e-9).then(|| unit(d))
+        })
+        .collect();
+    for (s, d) in sections.iter_mut().zip(headings) {
+        if let (Ok(s), Some(d)) = (s, d) {
+            s.square_to(d);
+        }
+    }
+    let made: Vec<([&Section; 2], [bool; 2])> = sections
+        .windows(2)
+        .zip(&steps)
+        .zip(&on)
+        .filter_map(|((w, step), &(_, planar))| match (w, step.2) {
+            ([Ok(p), Ok(q)], None) => Some(([p, q], planar)),
+            _ => None,
+        })
+        .collect();
     // The cove for the proof: radius rho_c, its chords outside it, its two
-    // ends on the face lines.
-    let rho_c = r + cove_margin;
+    // ends on the face lines, or past them where a face curves away.
+    let rho = r + cove_margin;
+    let mut skew = 0f64;
+    for (i, ([p, q], _)) in made.iter().enumerate() {
+        let (at, bt) = (p.arc(rho).ok_or(SIZE)?, q.arc(rho).ok_or(SIZE)?);
+        for j in 0..=8 {
+            let on = |s: &Section, a: [f64; 2]| {
+                let a = a[0] + (a[1] - a[0]) * j as f64 / 8.;
+                add(s.centre, scale(s.toward(a), rho))
+            };
+            let (x, y) = (on(p, at), on(q, bt));
+            let mut near = |w: Vec3, [p, q]: [&Section; 2]| {
+                skew = skew.max(rho - segment_distance(w, p.centre, q.centre));
+            };
+            near(x, [p, q]);
+            near(y, [p, q]);
+            near(scale(add(x, y), 0.5), [p, q]);
+            for other in [i.wrapping_sub(1), i + 1] {
+                if let Some((o, _)) = made.get(other) {
+                    near(x, *o);
+                    near(y, *o);
+                }
+            }
+        }
+    }
+    let skew = if skew > 1e-9 { skew.min(SKEW) } else { 0. };
+    let rho_c = rho + skew;
+    // (Many sections: fewer, slightly wider chords.)
+    let band = if straight { band } else { band.max(SKEW / 5.) };
+    // Past the plane's end by what a curved face may fall away.
+    let around = |s: &Section, planar: [bool; 2], rho: f64| {
+        let past = 0.4 * s.leg(rho) / rho;
+        s.ends(rho).map(|[(a1, k1), (a2, k2)]| {
+            [
+                if planar[k1] { a1 } else { a1 - past },
+                if planar[k2] { a2 } else { a2 + past },
+            ]
+        })
+    };
+    let mut widest = 0f64;
+    for (pair, planar) in &made {
+        for s in pair {
+            let [a1, a2] = around(s, *planar, rho_c).ok_or(SIZE)?;
+            widest = widest.max(a2 - a1);
+        }
+    }
     let step = 2. * (rho_c / (rho_c + band)).acos();
-    let rho_v = |n: usize| rho_c / ((a2 - a1) / n as f64 / 2.).cos();
-    let mut n = ((a2 - a1) / step).ceil().max(1.) as usize;
+    let rho_v = |n: usize| rho_c / (widest / n as f64 / 2.).cos();
+    let mut n = (widest / step).ceil().max(1.) as usize;
     while rho_v(n) - rho_c > band {
         n += 1;
     }
     let rho_v = rho_v(n);
-    let u = leg_at(rho_v);
-    let (b1, b2) = (angle(scale(f1, u)), angle(scale(f2, u)));
-    let (c1, c2) = (b1.min(b2), b1.max(b2));
-    let arc: Vec<Vec3> = (0..=n)
-        .map(|i| {
-            let a = c1 + (c2 - c1) * i as f64 / n as f64;
-            add(
-                centre,
-                scale(add(scale(b, a.cos()), scale(k, a.sin())), rho_v),
-            )
+    let gap = surface_error + 1e-9 + error;
+    let off = |u: f64, planar: bool| if planar { 0. } else { 0.1 * u };
+    let mut obstacles = Vec::with_capacity(triangles.len() + 2 * n * made.len());
+    // The strips the cove covers: between the sections' planes, from the edge
+    // as far as the cove goes on the face. Else the mesh stays.
+    struct Strip {
+        planes: [(Vec3, f64); 2],
+        e: Vec3,
+        n: Vec3,
+        f: Vec3,
+        u: f64,
+        off: f64,
+        planar: bool,
+        lo: Vec3,
+        hi: Vec3,
+    }
+    // (Past an end of an edge as far as they are wide: a face that leans on the
+    // section there goes on beside it, over another face's strip.)
+    let ended: Vec<Vec3> = (0..count)
+        .filter(|&i| i == 0 || i == count - 1 || on[i - 1].0 != on[i].0)
+        .map(|i| points[i])
+        .collect();
+    let strips: Vec<Strip> = made
+        .iter()
+        .flat_map(|([p, q], planar)| {
+            [0, 1].map(|k| {
+                let u = p.leg(rho_v).max(q.leg(rho_v));
+                let off = off(u, planar[k]);
+                let u = u + 2. * off;
+                let room = u + off + gap + 1e-6;
+                let past = |e: Vec3| if ended.contains(&e) { u } else { 0. };
+                Strip {
+                    planes: [
+                        (p.v, dot(p.v, p.e) - past(p.e)),
+                        (scale(q.v, -1.), -dot(q.v, q.e) - past(q.e)),
+                    ],
+                    e: p.e,
+                    n: unit(add(p.n[k], q.n[k])),
+                    f: unit(add(p.f[k], q.f[k])),
+                    u,
+                    off,
+                    planar: planar[k],
+                    lo: std::array::from_fn(|i| p.e[i].min(q.e[i]) - 2. * room),
+                    hi: std::array::from_fn(|i| p.e[i].max(q.e[i]) + 2. * room),
+                }
+            })
         })
         .collect();
-    let gap = surface_error + 1e-9;
-    let on_face = |t: &[Vec3; 3], n: Vec3| t.iter().all(|p| dot(sub(*p, e0), n).abs() <= gap);
-    // Keep: beyond either end of the edge, beyond the cove's end on the
-    // face, or (on the plane) beyond the edge line itself. The cove covers
-    // the rest: within the error of the edge line the centre line is
-    // s < R away.
-    let strip = |t: [Vec3; 3], f: Vec3, out: &mut Vec<[Vec3; 3]>| {
-        let (t0, t1) = (dot(v, e0), dot(v, e0) + len);
-        out.extend(clip_half(t, scale(v, -1.), -t0));
-        out.extend(clip_half(t, v, t1));
-        for p in clip_half(t, v, t0) {
-            for q in clip_half(p, scale(v, -1.), -t1) {
-                out.extend(clip_half(q, f, dot(f, e0) + u));
-                out.extend(clip_half(q, scale(f, -1.), -(dot(f, e0) - gap)));
-            }
-        }
+    let clip = |of: Vec<[Vec3; 3]>, n: Vec3, c: f64| -> Vec<[Vec3; 3]> {
+        of.into_iter().flat_map(|q| clip_half(q, n, c)).collect()
     };
-    let mut obstacles = Vec::with_capacity(triangles.len() + 2 * n);
+    // Where the path ends, the break runs out through the face that ends the
+    // edge there, if that faces away from it: of that face, what the cove takes.
+    struct End {
+        e: Vec3,
+        out: Vec3,
+        sides: [(Vec3, f64); 5],
+        near: f64,
+    }
+    let last = count - 1;
+    let ends: Vec<End> = [(0, 0, -1.), (last, last - 1, 1.)]
+        .into_iter()
+        .filter(|(_, step, _)| !closed && steps[*step].2.is_none())
+        .filter_map(|(i, _, way)| {
+            let s = sections[i].as_ref().ok()?;
+            let u = s.leg(rho_v);
+            let within = |n: Vec3, c: f64| (scale(n, -1.), -(dot(n, s.e) + c));
+            Some(End {
+                e: s.e,
+                out: scale(s.v, way),
+                sides: [
+                    within(s.n[0], gap),
+                    within(s.n[1], gap),
+                    within(s.f[0], u),
+                    within(s.f[1], u),
+                    within(scale(s.b, -1.), rho_v - s.s),
+                ],
+                near: gap + 0.1 * u,
+            })
+        })
+        .collect();
     for t in triangles {
-        if on_face(t, n1) {
-            strip(*t, f1, &mut obstacles);
-        } else if on_face(t, n2) {
-            strip(*t, f2, &mut obstacles);
-        } else {
+        let low: Vec3 = std::array::from_fn(|i| t.iter().map(|p| p[i]).fold(f64::MAX, f64::min));
+        let high: Vec3 = std::array::from_fn(|i| t.iter().map(|p| p[i]).fold(f64::MIN, f64::max));
+        let across = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        if norm(across) == 0. {
             obstacles.push(*t);
+            continue;
+        }
+        let m = unit(across);
+        // A sliver's own errors tilt it any way: it is held to lie by the face.
+        let long = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| norm(sub(t[i], t[j])));
+        let sliver =
+            norm(across) < (10. * surface_error + 1e-6) * long[0].max(long[1]).max(long[2]);
+        let mut left = vec![*t];
+        for s in &strips {
+            if (0..3).any(|i| low[i] > s.hi[i] || high[i] < s.lo[i])
+                || !sliver && dot(m, s.n).abs() < 0.5
+            {
+                continue;
+            }
+            let m = scale(m, dot(m, s.n).signum());
+            // Where a face that has turned from n to m by here lies.
+            let level = if sliver && !s.planar {
+                s.n
+            } else if s.planar {
+                if t.iter().any(|p| dot(sub(*p, s.e), s.n).abs() > gap) {
+                    continue;
+                }
+                s.n
+            } else {
+                let turned = dot(m, s.f).atan2(dot(m, s.n));
+                add(s.n, scale(s.f, (turned / 2.).tan()))
+            };
+            let near = gap + s.off;
+            let (at, on) = (dot(s.f, s.e), dot(level, s.e));
+            let sides = [
+                s.planes[0],
+                s.planes[1],
+                (scale(s.f, -1.), -(at + s.u)),
+                // (The edge itself lies up to its error off the chord.)
+                (s.f, at - if straight { gap } else { 2. * gap }),
+                (level, on - near),
+                (scale(level, -1.), -(on + near)),
+            ];
+            let mut rest = vec![];
+            for p in left {
+                // Split only where the strip takes some of it, however thin it
+                // is itself: more than a touch along a side.
+                let inside = sides.iter().fold(vec![p], |of, &(n, c)| clip(of, n, c));
+                if inside.iter().map(area).sum::<f64>() <= 1e-12 {
+                    rest.push(p);
+                    continue;
+                }
+                let mut inside = vec![p];
+                for (n, c) in sides {
+                    let out = clip(inside.clone(), scale(n, -1.), -c);
+                    rest.extend(out.into_iter().filter(|q| !flat(q)));
+                    inside = clip(inside, n, c);
+                }
+            }
+            left = rest;
+        }
+        for s in &ends {
+            if dot(m, s.out) < 0.05 || dot(m, sub(s.e, t[0])).abs() > s.near {
+                continue;
+            }
+            let mut rest = vec![];
+            for p in left {
+                let mut inside = vec![p];
+                for (n, c) in s.sides {
+                    let out = clip(inside.clone(), scale(n, -1.), -c);
+                    rest.extend(out.into_iter().filter(|q| !flat(q)));
+                    inside = clip(inside, n, c);
+                }
+            }
+            left = rest;
+        }
+        obstacles.extend(left);
+    }
+    for ([p, q], planar) in &made {
+        let arc = |s: &Section| -> Vec<Vec3> {
+            let [a1, a2] = around(s, *planar, rho_v).unwrap_or([std::f64::consts::PI; 2]);
+            (0..=n)
+                .map(|i| {
+                    let a = a1 + (a2 - a1) * i as f64 / n as f64;
+                    add(s.centre, scale(s.toward(a), rho_v))
+                })
+                .collect()
+        };
+        let (x, y) = (arc(p), arc(q));
+        for i in 0..n {
+            obstacles.push([x[i], x[i + 1], y[i + 1]]);
+            obstacles.push([x[i], y[i + 1], y[i]]);
         }
     }
-    for i in 0..n {
-        let (p, q) = (add(e0, arc[i]), add(e0, arc[i + 1]));
-        let (pp, qq) = (add(p, scale(v, len)), add(q, scale(v, len)));
-        obstacles.push([p, q, qq]);
-        obstacles.push([p, qq, pp]);
-    }
-    let tip = |e: Vec3| sub(add(e, centre), [0., 0., r]);
-    Ok(StraightBreak {
-        start: tip(e0),
-        end: tip(e1),
+    let tips = sections
+        .iter()
+        .zip(&points)
+        .map(|(s, p)| match s {
+            Ok(s) => sub(s.centre, [0., 0., r]),
+            Err(_) => *p,
+        })
+        .collect();
+    Ok(BallBreak {
+        tips,
+        steps,
+        closed,
         obstacles,
     })
 }
@@ -313,7 +890,7 @@ pub(super) fn side_break(
     let [n1, n2] = edge.normals;
     let sum = add(n1, n2);
     if !edge.straight || top <= bottom || norm(sum) < 1e-9 {
-        return Err(CURVED);
+        return Err(DOWN);
     }
     if n1[2].abs() > 1e-6 || n2[2].abs() > 1e-6 {
         return Err(DOWN);

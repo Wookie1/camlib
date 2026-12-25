@@ -1259,14 +1259,15 @@ impl DeburrPlan {
             }
         }
         // Every listed convex edge: a horizontal one on a level's boundary
-        // is accounted from that level's pieces; a straight one no level
-        // covers is broken with a ball-end mill; the rest are skipped with a
-        // reason.
+        // is accounted from that level's pieces; one no level covers is
+        // broken with a ball-end mill, a vertical one with the cutter's side;
+        // the rest are skipped with a reason.
         let ball = match cutter.shape {
             CutterShape::Ball => Some(cutter.diameter_mm / 2.),
             _ => None,
         };
         let grow = e + 2. * spec.cell_size_mm * std::f64::consts::SQRT_2;
+        let mut by_ball: Vec<(usize, &DeburrEdge)> = vec![];
         for edge in &op.edges {
             if cancel.is_cancelled() {
                 return Err("deburr planning cancelled".into());
@@ -1364,91 +1365,89 @@ impl DeburrPlan {
                         )
                     }
                 }
-            } else if let Some(r) = ball {
-                match edges::straight_break(
-                    edge,
-                    r,
-                    op.width_mm,
-                    op.break_radius_mm,
-                    op.tip_clearance_mm,
-                    &op.surface.triangles,
-                    e,
-                    grow + band,
-                    band,
-                ) {
-                    Err(reason) => skipped(reason),
-                    Ok(path) => {
-                        let mesh = SurfaceMesh {
-                            version: 1,
-                            units: "mm".into(),
-                            triangles: std::sync::Arc::new(path.obstacles),
-                            surface_error_mm: e,
-                            source: serde_json::json!({ "deburr_edge": edge.id }),
-                        };
-                        let index = Index::new(&mesh, spec.min_mm[2] - 1e3, reach, cancel)?;
-                        report.obstacle_triangles += index.len();
-                        let mut prover = Prover {
-                            seen: vec![0; index.len()],
-                            index,
-                            part: None,
-                            part_seen: vec![],
-                            part_stamp: 0,
-                            sections: sections.clone(),
-                            grow,
-                            lift: e,
-                            sagitta: band,
-                            stamp: 0,
-                            labels: vec![],
-                        };
-                        let first = runs.len();
-                        let skipped_before = report.skipped.len();
-                        Self::plan_edge(
-                            &edge.id,
-                            path.start,
-                            path.end,
-                            heights.feed,
-                            &mut prover,
-                            limits.as_ref(),
-                            min_piece,
-                            &mut runs,
-                            &mut report,
-                            cancel,
-                        )?;
-                        let path_length = length(&Curve::Line {
-                            start: path.start,
-                            end: path.end,
-                        });
-                        let cut: f64 = runs[first..]
-                            .iter()
-                            .flat_map(|r| r.curves.iter())
-                            .map(length)
-                            .sum();
-                        let mut reasons: Vec<&'static str> = vec![];
-                        for s in &report.skipped[skipped_before..] {
-                            if !reasons.contains(&s.reason) {
-                                reasons.push(s.reason);
-                            }
-                        }
-                        // The path is the edge translated: lengths agree.
-                        let cut = (cut / path_length * total).min(total);
-                        DeburrEdgeReport {
-                            id: edge.id.clone(),
-                            kind: edge.kind.clone(),
-                            length_mm: total,
-                            status: edges::status(cut, total, min_piece),
-                            cut_length_mm: cut,
-                            reasons,
-                        }
-                    }
-                }
+            } else if ball.is_some() {
+                // With the others, below; its place in the report is kept.
+                by_ball.push((report.edges.len(), edge));
+                skipped(UNPROVEN)
             } else {
-                skipped(if edge.straight {
-                    edges::TOOL
-                } else {
-                    edges::CURVED
-                })
+                skipped(edges::TOOL)
             };
             report.edges.push(entry);
+        }
+        let (rims, not) = edges::rims(&by_ball);
+        for (at, why) in not {
+            report.edges[at].reasons = vec![why];
+        }
+        for (rim, r) in rims.into_iter().zip(std::iter::repeat(ball.unwrap_or(0.))) {
+            let on = rim.edges();
+            let path = match edges::ball_break(
+                rim,
+                r,
+                op.width_mm,
+                op.break_radius_mm,
+                op.tip_clearance_mm,
+                climb,
+                &op.surface.triangles,
+                e,
+                grow + band,
+                band,
+            ) {
+                Ok(path) => path,
+                Err(why) => {
+                    for at in on {
+                        report.edges[at].reasons = vec![why];
+                    }
+                    continue;
+                }
+            };
+            let mesh = SurfaceMesh {
+                version: 1,
+                units: "mm".into(),
+                triangles: std::sync::Arc::new(path.obstacles.clone()),
+                surface_error_mm: e,
+                source: serde_json::json!({ "deburr_edge": report.edges[on[0]].id }),
+            };
+            let index = Index::new(&mesh, spec.min_mm[2] - 1e3, reach, cancel)?;
+            report.obstacle_triangles += index.len();
+            let mut prover = Prover {
+                seen: vec![0; index.len()],
+                index,
+                part: None,
+                part_seen: vec![],
+                part_stamp: 0,
+                sections: sections.clone(),
+                grow,
+                lift: e,
+                sagitta: band,
+                stamp: 0,
+                labels: vec![],
+            };
+            let skipped_before = report.skipped.len();
+            let cut = Self::plan_edges(
+                &path,
+                heights.feed,
+                &mut prover,
+                limits.as_ref(),
+                min_piece,
+                &mut runs,
+                &mut report,
+                cancel,
+            )?;
+            for at in on {
+                let mut reasons: Vec<&'static str> = vec![];
+                for s in &report.skipped[skipped_before..] {
+                    if s.edge.as_ref() == Some(&report.edges[at].id) && !reasons.contains(&s.reason)
+                    {
+                        reasons.push(s.reason);
+                    }
+                }
+                let total = report.edges[at].length_mm;
+                let cut: f64 = cut.iter().filter(|c| c.0 == at).map(|c| c.1).sum();
+                let entry = &mut report.edges[at];
+                entry.cut_length_mm = cut.min(total);
+                entry.status = edges::status(cut, total, min_piece);
+                entry.reasons = reasons;
+            }
         }
         report.runs = runs.len();
         report.cut_length_mm = runs
@@ -1610,13 +1609,12 @@ impl DeburrPlan {
         Ok(())
     }
 
-    /// Proven pieces of a listed edge's straight path, as runs, with proven
-    /// straight entries and exits.
+    /// Proven pieces of the path along one or more listed edges, as runs, with
+    /// proven straight entries and exits. Returns the lengths they break, each
+    /// with its edge's place in the report.
     #[allow(clippy::too_many_arguments)]
-    fn plan_edge(
-        edge: &str,
-        start: Vec3,
-        end: Vec3,
+    fn plan_edges(
+        path: &edges::BallBreak,
         feed: f64,
         prover: &mut Prover,
         limits: Option<&crate::limits::PreparedLimits>,
@@ -1624,87 +1622,118 @@ impl DeburrPlan {
         runs: &mut Vec<Run>,
         report: &mut DeburrReport,
         cancel: &impl CancelSignal,
-    ) -> Result<(), String> {
-        let at = |t: f64| -> Vec3 { std::array::from_fn(|k| start[k] + t * (end[k] - start[k])) };
-        let mut pieces: Vec<(Curve, bool)> = vec![];
-        let mut stack = vec![(0., 1.)];
-        while let Some((t0, t1)) = stack.pop() {
-            if cancel.is_cancelled() {
-                return Err("deburr planning cancelled".into());
-            }
-            let curve = Curve::Line {
-                start: at(t0),
-                end: at(t1),
+    ) -> Result<Vec<(usize, f64)>, String> {
+        // The tip's piece, the length it breaks, of which edge, and why not.
+        type Piece = (Curve, (usize, f64), Option<&'static str>);
+        let mut pieces: Vec<Piece> = vec![];
+        // (A curved edge is short pieces already.)
+        let least = if path.steps.len() > 1 {
+            min_piece.max(0.1)
+        } else {
+            min_piece
+        };
+        for (ends, &(edge, long, why)) in path.tips.windows(2).zip(&path.steps) {
+            // (Its end exactly, where the next one starts.)
+            let at = |t: f64| -> Vec3 {
+                if t == 1. {
+                    return ends[1];
+                }
+                std::array::from_fn(|k| ends[0][k] + t * (ends[1][k] - ends[0][k]))
             };
-            let ok = prover.line(at(t0), at(t1), 0.)
-                && limits.is_none_or(|l| l.allows_curve(&curve, true).unwrap_or(false));
-            if ok || length(&curve) <= min_piece {
-                pieces.push((curve, ok));
-            } else {
-                let m = (t0 + t1) / 2.;
-                stack.push((m, t1));
-                stack.push((t0, m));
+            let mut stack = vec![(0., 1.)];
+            while let Some((t0, t1)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err("deburr planning cancelled".into());
+                }
+                let curve = Curve::Line {
+                    start: at(t0),
+                    end: at(t1),
+                };
+                let long = (edge, long * (t1 - t0));
+                if why.is_some() || length(&curve) < 1e-6 {
+                    pieces.push((curve, long, why.or(Some(UNPROVEN))));
+                    continue;
+                }
+                let ok = prover.line(at(t0), at(t1), 0.)
+                    && limits.is_none_or(|l| l.allows_curve(&curve, true).unwrap_or(false));
+                if ok || length(&curve) <= least {
+                    pieces.push((curve, long, (!ok).then_some(UNPROVEN)));
+                } else {
+                    let m = (t0 + t1) / 2.;
+                    stack.push((m, t1));
+                    stack.push((t0, m));
+                }
             }
         }
-        let skip = |curve: &Curve, reason: &'static str, report: &mut DeburrReport| match report
-            .skipped
-            .last_mut()
+        // Round a closed edge from where it is left, so that no run ends at
+        // the seam.
+        if path.closed
+            && let Some(left) = pieces.iter().position(|p| p.2.is_some())
         {
-            Some(last)
-                if last.edge.as_deref() == Some(edge)
-                    && last.to_mm == curve.start()
-                    && last.reason == reason =>
-            {
-                last.to_mm = curve.end();
-                last.length_mm += length(curve);
+            pieces.rotate_left(left);
+        }
+        let skip = |(curve, (edge, long), why): &Piece, report: &mut DeburrReport| {
+            let reason = why.unwrap_or(NO_ENTRY);
+            let edge = report.edges[*edge].id.clone();
+            match report.skipped.last_mut() {
+                Some(last)
+                    if last.edge.as_ref() == Some(&edge)
+                        && last.to_mm == curve.start()
+                        && last.reason == reason =>
+                {
+                    last.to_mm = curve.end();
+                    last.length_mm += long;
+                }
+                _ => report.skipped.push(SkippedSpan {
+                    level: None,
+                    edge: Some(edge),
+                    from_mm: curve.start(),
+                    to_mm: curve.end(),
+                    length_mm: *long,
+                    reason,
+                }),
             }
-            _ => report.skipped.push(SkippedSpan {
-                level: None,
-                edge: Some(edge.to_string()),
-                from_mm: curve.start(),
-                to_mm: curve.end(),
-                length_mm: length(curve),
-                reason,
-            }),
         };
-        let mut groups: Vec<Vec<Curve>> = vec![];
-        let mut current: Vec<Curve> = vec![];
-        for (curve, ok) in pieces {
-            if ok {
-                current.push(curve);
+        let mut groups: Vec<Vec<Piece>> = vec![];
+        let mut current: Vec<Piece> = vec![];
+        for piece in pieces {
+            if piece.2.is_none() {
+                current.push(piece);
             } else {
                 if !current.is_empty() {
                     groups.push(std::mem::take(&mut current));
                 }
-                skip(&curve, UNPROVEN, report);
+                skip(&piece, report);
             }
         }
         if !current.is_empty() {
             groups.push(current);
         }
-        for mut curves in groups {
-            while let Some(first) = curves.first() {
-                let s = first.start();
+        let mut cut = vec![];
+        for mut group in groups {
+            while let Some(first) = group.first() {
+                let s = first.0.start();
                 if prover.line([s[0], s[1], feed], s, 0.) {
                     break;
                 }
-                skip(&curves.remove(0), NO_ENTRY, report);
+                skip(&group.remove(0), report);
             }
-            while let Some(last) = curves.last() {
-                let e = last.end();
+            while let Some(last) = group.last() {
+                let e = last.0.end();
                 if prover.line(e, [e[0], e[1], feed], 0.) {
                     break;
                 }
-                skip(&curves.pop().unwrap(), NO_ENTRY, report);
+                skip(&group.pop().unwrap(), report);
             }
-            if !curves.is_empty() {
+            if !group.is_empty() {
+                cut.extend(group.iter().map(|p| p.1));
                 runs.push(Run {
-                    curves,
+                    curves: group.into_iter().map(|p| p.0).collect(),
                     above: None,
                 });
             }
         }
-        Ok(())
+        Ok(cut)
     }
 
     /// A vertical edge's passes with the cutter's side, each a run of its own,

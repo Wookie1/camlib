@@ -1327,7 +1327,8 @@ class DeburrEdge:
     ``kind`` is ``"horizontal"``, ``"vertical"`` or ``"sloped"``; ``points``
     a polyline along the edge within ``error_mm`` (the ends of a straight
     edge); ``normals`` its two faces' outward unit normals at its midpoint,
-    and ``planar`` whether each face is planar."""
+    and ``planar`` whether each face is planar. ``face_normals`` is a pair of
+    normals for every point, where the edge or a face beside it is curved."""
 
     id: str
     kind: str
@@ -1336,14 +1337,17 @@ class DeburrEdge:
     straight: bool
     normals: tuple
     planar: tuple
+    face_normals: tuple = ()
 
     def __post_init__(self):
         object.__setattr__(self, "points", tuple(tuple(float(v) for v in p) for p in self.points))
         object.__setattr__(self, "normals", tuple(tuple(float(v) for v in n) for n in self.normals))
         object.__setattr__(self, "planar", tuple(bool(p) for p in self.planar))
+        pairs = tuple(tuple(tuple(float(v) for v in n) for n in pair) for pair in self.face_normals)
+        object.__setattr__(self, "face_normals", pairs)
 
     def to_dict(self):
-        return dict(
+        result = dict(
             id=self.id,
             kind=self.kind,
             points=[list(p) for p in self.points],
@@ -1352,6 +1356,9 @@ class DeburrEdge:
             normals=[list(n) for n in self.normals],
             planar=list(self.planar),
         )
+        if self.face_normals:
+            result["face_normals"] = [[list(n) for n in pair] for pair in self.face_normals]
+        return result
 
 
 @dataclass(frozen=True)
@@ -1383,8 +1390,8 @@ class Deburr:
     """Break the edges of a finished part with a chamfer mill, a ball-end
     mill or a bull-nose mill: the horizontal edges of the ``levels``, and,
     with ``edges`` (``camlib.cadquery.deburr_edges``), every listed convex
-    edge accounted for in the report, straight sloped edges broken with a
-    ball-end mill and vertical ones with the side of a flat, ball-end or
+    edge accounted for in the report, sloped edges, straight or curved,
+    broken with a ball-end mill and vertical ones with the side of a flat, ball-end or
     bull-nose mill (a flat one: vertical edges alone, down to a floor).
 
     Each level's face boundaries are broken ``width_mm`` wide on the face. A

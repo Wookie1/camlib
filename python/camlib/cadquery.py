@@ -546,11 +546,43 @@ def deburr_levels(
     )
 
 
+def _along_edge(edge, faces, parameters, max_turn=0.08):
+    """Points of an edge and its two faces' outward unit normals there, at the
+    given curve parameters and as many between them as keep the edge and both
+    normals from turning more than ``max_turn`` (radians) from one to the next."""
+    import cadquery as cq
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    curve = BRepAdaptor_Curve(edge.wrapped)
+
+    def at(u):
+        point, tangent = gp_Pnt(), gp_Vec()
+        curve.D1(u, point, tangent)
+        place = cq.Vector(point)
+        return u, place.toTuple(), [cq.Vector(tangent).normalized()] + [f.normalAt(place).normalized() for f in faces]
+
+    found = [at(u) for u in parameters]
+    out = [found[0]]
+    ahead = found[:0:-1]
+    while ahead:
+        a, b = out[-1], ahead[-1]
+        turned = any((p - q).Length > max_turn for p, q in zip(a[2], b[2]))
+        if turned and math.dist(a[1], b[1]) > 1e-3:
+            if len(out) + len(ahead) > 100_000:
+                raise ValueError("a face turns too fast along the edge")
+            ahead.append(at((a[0] + b[0]) / 2))
+        else:
+            out.append(ahead.pop())
+    return tuple(p for _, p, _ in out), tuple(tuple(n.toTuple() for n in d[1:]) for _, _, d in out)
+
+
 def deburr_edges(shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, tolerance_mm=1e-6, cancel=None):
     """Every convex edge of a solid, as ``camlib.operations.DeburrEdge``, for
     ``camlib.Deburr(edges=...)``: its type (``"horizontal"``, ``"vertical"`` or
     ``"sloped"``), a polyline within ``max_error_mm`` of it, whether it is
-    straight, and its two faces' outward normals at its midpoint.
+    straight, and its two faces' outward normals at its midpoint; for a curved
+    edge, or one beside a curved face, also at each point.
 
     Convexity is OpenCascade's (``BRepOffset_Analyse``): an edge whose faces
     meet tangentially (within ``tangent_tolerance_deg``, a fillet) or
@@ -600,6 +632,7 @@ def deburr_edges(shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, toler
             if not sampler.IsDone() or sampler.NbPoints() < 2:
                 raise ValueError(f"deburr_edges could not sample edge {index}")
             points = tuple((p.X(), p.Y(), p.Z()) for p in (sampler.Value(i) for i in range(1, sampler.NbPoints() + 1)))
+            parameters = [sampler.Parameter(i) for i in range(1, sampler.NbPoints() + 1)]
         heights = [p[2] for p in points]
         if max(heights) - min(heights) <= tolerance_mm:
             kind = "horizontal"
@@ -610,6 +643,17 @@ def deburr_edges(shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, toler
         faces = [cq.Face(f) for f in faces_of.FindFromKey(edge.wrapped)]
         if len(faces) != 2:
             raise ValueError(f"deburr_edges: edge {index} does not bound exactly two faces")
+        planar = tuple(face.geomType() == "PLANE" for face in faces)
+        face_normals = ()
+        if kind != "vertical" and not (straight and all(planar)):
+            if straight:
+                curve = BRepAdaptor_Curve(edge.wrapped)
+                a, b = curve.FirstParameter(), curve.LastParameter()
+                parameters = [a + (b - a) * i / 8 for i in range(9)]
+            try:
+                points, face_normals = _along_edge(edge, faces, parameters)
+            except ValueError:
+                pass  # (no normal at a cone's tip, say: Deburr reports the edge as not listed with them)
         middle = edge.positionAt(0.5)
         edges.append(
             DeburrEdge(
@@ -619,7 +663,8 @@ def deburr_edges(shape, *, max_error_mm=0.005, tangent_tolerance_deg=0.05, toler
                 0.0 if straight else max_error_mm,
                 straight,
                 tuple(face.normalAt(middle).normalized().toTuple() for face in faces),
-                tuple(face.geomType() == "PLANE" for face in faces),
+                planar,
+                face_normals,
             )
         )
     return tuple(edges)
