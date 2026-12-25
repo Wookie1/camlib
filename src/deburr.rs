@@ -236,6 +236,25 @@ pub struct DeburrLevelReport {
     pub max_wall_draft_deg: f64,
 }
 
+impl DeburrReport {
+    /// The lengths not cut, from the stretches listed.
+    fn total_skipped(&mut self) {
+        let of = |why: Option<&str>| -> f64 {
+            self.skipped
+                .iter()
+                .filter(|s| why.is_none_or(|w| s.reason == w))
+                .map(|s| s.length_mm)
+                .sum()
+        };
+        let (all, concave, broken) = (of(None), of(Some(CONCAVE)), of(Some(ALREADY_BROKEN)));
+        self.skipped_length_mm = all;
+        self.concave_length_mm = concave;
+        self.already_broken_length_mm = broken;
+        self.unreachable_length_mm = all - concave - broken;
+    }
+}
+
+const ONE_SIZE: &str = "deburr with a ball-end or bull-nose mill needs exactly one of width_mm (equal legs) and break_radius_mm (the fillet the break stays inside)";
 const CONCAVE: &str = "concave edge: the part rises above the face there (nothing to break)";
 const UNPROVEN: &str = "not proven clear of the rest of the part (whole tool assembly)";
 const NO_ENTRY: &str = "no proven straight entry or exit from the feed height";
@@ -259,6 +278,18 @@ struct Label {
 /// One continuous cut at a level's tip height.
 struct Run {
     curves: Vec<Curve>,
+    /// What is cut instead where the stock at the run's ends is not proven
+    /// clear, for a run that goes below the edge it breaks.
+    above: Option<Above>,
+}
+
+/// A vertical edge's lowest pass, held above what may stand at the edge's end.
+struct Above {
+    curve: Curve,
+    /// The edge's place in the report, and how it is reported then.
+    edge: usize,
+    report: DeburrEdgeReport,
+    skipped: SkippedSpan,
 }
 
 pub struct DeburrPlan {
@@ -276,6 +307,7 @@ pub struct DeburrPlan {
     expected_generation: Option<u64>,
     center_cutting: bool,
     tip_radius: f64,
+    radius: f64,
     report: DeburrReport,
     /// How the run splits the straight-up lift after each run (#441).
     lift_split: Option<crate::lift::Lifts>,
@@ -622,6 +654,26 @@ impl BreakGeometry {
                     fillet: None,
                 })
             }
+            // Vertical edges alone: the cutter's side leaves a flat, given here
+            // for a 90 degree corner, and its round end cuts nothing.
+            CutterShape::Ball | CutterShape::Bull { .. }
+                if op.levels.is_empty() && op.edges.iter().all(|e| e.kind == "vertical") =>
+            {
+                let to_fillet = 2. - std::f64::consts::SQRT_2;
+                let (leg, fillet) = match (width, radius) {
+                    (Some(leg), None) => (leg, leg / to_fillet),
+                    (None, Some(rho)) => (rho * to_fillet, rho),
+                    _ => return Err(ONE_SIZE.into()),
+                };
+                Ok(Self {
+                    offset: cutter.diameter_mm / 2.,
+                    top: 0.,
+                    face: leg,
+                    wall: leg,
+                    arc: None,
+                    fillet: Some(fillet),
+                })
+            }
             CutterShape::Ball | CutterShape::Bull { .. } => {
                 let r = cutter.diameter_mm / 2.;
                 let rc = match cutter.shape {
@@ -650,10 +702,7 @@ impl BreakGeometry {
                         rc * half - rho * (1. - half)
                     }
                     _ => {
-                        return Err(
-                            "deburr with a ball-end or bull-nose mill needs exactly one of width_mm (equal legs) and break_radius_mm (the fillet the break stays inside)"
-                                .into(),
-                        );
+                        return Err(ONE_SIZE.into());
                     }
                 };
                 if c < op.tip_clearance_mm {
@@ -1246,7 +1295,72 @@ impl DeburrPlan {
             let entry = if let Some(li) = level {
                 edges::account_level(edge, total, li, &record)
             } else if edge.kind == "vertical" {
-                skipped(edges::VERTICAL)
+                let round = match cutter.shape {
+                    CutterShape::Ball => Some(cutter.diameter_mm / 2.),
+                    CutterShape::Bull { corner_radius_mm } => Some(corner_radius_mm),
+                    _ => None,
+                };
+                match round.ok_or(edges::VERTICAL).and_then(|round| {
+                    edges::side_break(
+                        edge,
+                        cutter.diameter_mm / 2.,
+                        op.width_mm,
+                        op.break_radius_mm,
+                        climb,
+                        &op.surface.triangles,
+                        e,
+                        grow,
+                        band,
+                    )
+                    .map(|path| (path, round))
+                }) {
+                    Err(reason) => skipped(reason),
+                    Ok((path, round)) => {
+                        let mesh = SurfaceMesh {
+                            version: 1,
+                            units: "mm".into(),
+                            triangles: std::sync::Arc::new(path.obstacles.clone()),
+                            surface_error_mm: e,
+                            source: serde_json::json!({ "deburr_edge": edge.id }),
+                        };
+                        let index = Index::new(&mesh, spec.min_mm[2] - 1e3, reach, cancel)?;
+                        report.obstacle_triangles += index.len();
+                        let mut prover = Prover {
+                            seen: vec![0; index.len()],
+                            index,
+                            part: None,
+                            part_seen: vec![],
+                            part_stamp: 0,
+                            sections: sections.clone(),
+                            grow,
+                            lift: e,
+                            sagitta: band,
+                            stamp: 0,
+                            labels: vec![],
+                        };
+                        // How far up from the tip nothing over the flutes is
+                        // as wide as the cutter, by the proof's margins.
+                        let flutes = cutter.cutting_length_mm;
+                        let slim = sections
+                            .iter()
+                            .filter(|s| {
+                                s.z0 >= flutes - guard && s.r1 > cutter.diameter_mm / 2. - grow
+                            })
+                            .map(|s| s.z0)
+                            .fold(f64::INFINITY, f64::min);
+                        Self::plan_side(
+                            edge,
+                            &path,
+                            [round, flutes, slim],
+                            [spec.min_mm[2], heights.feed, e + guard],
+                            &mut prover,
+                            limits.as_ref(),
+                            min_piece,
+                            &mut runs,
+                            &mut report,
+                        )
+                    }
+                }
             } else if let Some(r) = ball {
                 match edges::straight_break(
                     edge,
@@ -1339,21 +1453,7 @@ impl DeburrPlan {
             .flat_map(|r: &Run| r.curves.iter())
             .map(length)
             .sum();
-        report.skipped_length_mm = report.skipped.iter().map(|s| s.length_mm).sum();
-        report.concave_length_mm = report
-            .skipped
-            .iter()
-            .filter(|s| s.reason == CONCAVE)
-            .map(|s| s.length_mm)
-            .sum();
-        report.already_broken_length_mm = report
-            .skipped
-            .iter()
-            .filter(|s| s.reason == ALREADY_BROKEN)
-            .map(|s| s.length_mm)
-            .sum();
-        report.unreachable_length_mm =
-            report.skipped_length_mm - report.concave_length_mm - report.already_broken_length_mm;
+        report.total_skipped();
         if first_id == 0 {
             return Err("deburr motion ids start at 1".into());
         }
@@ -1370,6 +1470,7 @@ impl DeburrPlan {
             expected_generation: None,
             center_cutting: cutter.center_cutting,
             tip_radius,
+            radius: cutter.diameter_mm / 2.,
             report,
             lift_split: None,
             op,
@@ -1497,7 +1598,10 @@ impl DeburrPlan {
             }
             if !curves.is_empty() {
                 record.extend(curves.iter().map(|c| (level, c.clone(), None)));
-                runs.push(Run { curves });
+                runs.push(Run {
+                    curves,
+                    above: None,
+                });
             }
         }
         Ok(())
@@ -1591,8 +1695,176 @@ impl DeburrPlan {
                 skip(&curves.pop().unwrap(), NO_ENTRY, report);
             }
             if !curves.is_empty() {
-                runs.push(Run { curves });
+                runs.push(Run {
+                    curves,
+                    above: None,
+                });
             }
+        }
+        Ok(())
+    }
+
+    /// A vertical edge's passes with the cutter's side, each a run of its own,
+    /// from the top down. The lowest ends just above what may stand at the
+    /// edge's end, or, where the part leaves room, so far below it that the
+    /// side takes all of the edge: that one is made only where the stock is
+    /// proven clear there when it comes to it (`settle`).
+    #[allow(clippy::too_many_arguments)]
+    fn plan_side(
+        edge: &DeburrEdge,
+        path: &edges::SideBreak,
+        [round, flutes, slim]: [f64; 3],
+        [lowest, feed, over]: [f64; 3],
+        prover: &mut Prover,
+        limits: Option<&crate::limits::PreparedLimits>,
+        min_piece: f64,
+        runs: &mut Vec<Run>,
+        report: &mut DeburrReport,
+    ) -> DeburrEdgeReport {
+        let total = path.top - path.bottom;
+        let line = |tip: f64| Curve::Line {
+            start: [path.start[0], path.start[1], tip],
+            end: [path.end[0], path.end[1], tip],
+        };
+        let mut proven = |tip: f64| -> Result<(), &'static str> {
+            let curve = line(tip);
+            let (a, b) = (curve.start(), curve.end());
+            if !prover.line(a, b, 0.)
+                || limits.is_some_and(|l| !l.allows_curve(&curve, true).unwrap_or(false))
+            {
+                return Err(UNPROVEN);
+            }
+            if !prover.line([a[0], a[1], feed], a, 0.) || !prover.line(b, [b[0], b[1], feed], 0.) {
+                return Err(NO_ENTRY);
+            }
+            Ok(())
+        };
+        // Broken with the side down to here: what is left, and why.
+        let told = |down_to: f64, reason: &'static str| {
+            let down_to = down_to.clamp(path.bottom, path.top);
+            let left = down_to - path.bottom;
+            let whole = left <= 1e-9;
+            let at = |z: f64| [edge.points[0][0], edge.points[0][1], z];
+            (
+                DeburrEdgeReport {
+                    id: edge.id.clone(),
+                    kind: edge.kind.clone(),
+                    length_mm: total,
+                    status: edges::status(total - left, total, 1e-9),
+                    cut_length_mm: total - left,
+                    reasons: if whole { vec![] } else { vec![reason] },
+                },
+                (!whole).then(|| SkippedSpan {
+                    level: None,
+                    edge: Some(edge.id.clone()),
+                    from_mm: at(path.bottom),
+                    to_mm: at(down_to),
+                    length_mm: left,
+                    reason,
+                }),
+            )
+        };
+        let above = path.bottom + over;
+        let first = above.max(path.top - flutes);
+        let mut tips = vec![first];
+        let step = flutes - round;
+        if path.top - above <= slim && step > min_piece {
+            while tips[tips.len() - 1] > above {
+                tips.push((tips[tips.len() - 1] - step).max(above));
+            }
+        }
+        // (Higher is clearer, so the lowest pass answers for all of them.)
+        let last = tips[tips.len() - 1];
+        if let Err(why) = proven(last) {
+            let (entry, skipped) = told(path.top, why);
+            report.skipped.extend(skipped);
+            return entry;
+        }
+        runs.extend(tips.iter().map(|tip| Run {
+            curves: vec![line(*tip)],
+            above: None,
+        }));
+        if last > above {
+            let (entry, skipped) = told(last + round, edges::TALL);
+            report.skipped.extend(skipped);
+            return entry;
+        }
+        let (entry, skipped) = told(above + round, edges::ABOVE_FLOOR);
+        // No deeper than the pass above it, or the flutes, still meet its side.
+        let meets = match tips[..] {
+            [.., before, _] => (before - step).max(path.top - slim),
+            _ => path.top - flutes,
+        };
+        let below = (path.bottom - round).max(lowest).max(meets);
+        if let Some(skipped) = skipped.clone()
+            && below < above
+            && proven(below).is_ok()
+        {
+            let (deeper, left) = told(below + round, edges::ABOVE_FLOOR);
+            report.skipped.extend(left);
+            let run = runs.last_mut().expect("the last pass was just added");
+            run.above = Some(Above {
+                curve: std::mem::replace(&mut run.curves[0], line(below)),
+                edge: report.edges.len(),
+                report: entry,
+                skipped,
+            });
+            return deeper;
+        }
+        report.skipped.extend(skipped);
+        entry
+    }
+
+    /// Whether no stock stands more than `rest` above `p` within `radius` of it.
+    fn open_at(
+        &self,
+        stock: &Stock,
+        p: Vec3,
+        radius: f64,
+        rest: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        // The query is of a level stroke: one too short to count.
+        let short = 16. * self.op.tolerance_mm;
+        let inward = if p[0] >= 0. { -short } else { short };
+        let query = Motion {
+            id: self.next_id,
+            operation: self.op.id.clone(),
+            tool: self.op.tool.clone(),
+            kind: MoveKind::Cut,
+            curve: Curve::Line {
+                start: p,
+                end: [p[0] + inward, p[1], p[2]],
+            },
+            feed_mm_min: Some(self.op.feed_mm_min),
+            axis: Default::default(),
+        };
+        let (tolerance, mut work) = (self.op.tolerance_mm, usize::MAX);
+        stock
+            .may_remove_material(&query, radius, rest, tolerance, &mut work, cancel)
+            .map(|material| !material)
+    }
+
+    /// Whether a run that goes below its edge may: only where the stock beside
+    /// the corner is proven clear down there. Else the pass above is cut, and
+    /// the report says what it leaves.
+    fn settle(&mut self, stock: &Stock, cancel: &impl CancelSignal) -> Result<(), String> {
+        let Some(above) = self.runs[self.run].above.take() else {
+            return Ok(());
+        };
+        let curve = &self.runs[self.run].curves[0];
+        let (start, end) = (curve.start(), curve.end());
+        // (A floor cleared to just this height is known to within rounding.)
+        let skin = 16. * self.op.tolerance_mm;
+        let clear = self.open_at(stock, start, self.radius, skin, cancel)?
+            && self.open_at(stock, end, self.radius, skin, cancel)?;
+        if !clear {
+            self.runs[self.run].curves[0] = above.curve;
+            let edge = above.skipped.edge.clone();
+            self.report.skipped.retain(|s| s.edge != edge);
+            self.report.skipped.push(above.skipped);
+            self.report.edges[above.edge] = above.report;
+            self.report.total_skipped();
         }
         Ok(())
     }
@@ -1704,6 +1976,7 @@ impl DeburrPlan {
                     )
                 }
                 1 => {
+                    self.settle(stock, cancel)?;
                     let start = self.runs[self.run].curves[0].start();
                     (line([start[0], start[1], p[2]]), MoveKind::Rapid, 2)
                 }
@@ -1712,25 +1985,9 @@ impl DeburrPlan {
                     let start = self.runs[self.run].curves[0].start();
                     if !self.center_cutting {
                         // The tip must enter where the stock is already clear.
-                        let query = Motion {
-                            id: self.next_id,
-                            operation: self.op.id.clone(),
-                            tool: self.op.tool.clone(),
-                            kind: MoveKind::Plunge,
-                            curve: line(start),
-                            feed_mm_min: Some(self.op.plunge_mm_min),
-                            axis: Default::default(),
-                        };
-                        let mut work = usize::MAX;
-                        if stock.may_remove_material(
-                            &query,
-                            self.tip_radius.max(16. * self.op.tolerance_mm)
-                                + 16. * self.op.tolerance_mm,
-                            0.,
-                            self.op.tolerance_mm,
-                            &mut work,
-                            cancel,
-                        )? {
+                        let tip = self.tip_radius.max(16. * self.op.tolerance_mm)
+                            + 16. * self.op.tolerance_mm;
+                        if !self.open_at(stock, start, tip, 0., cancel)? {
                             return Err(format!(
                                 "deburr entry at ({:.4}, {:.4}): the chamfer mill does not cut at its center and the stock below its tip is not proven clear",
                                 start[0], start[1]

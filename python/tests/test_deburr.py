@@ -1,6 +1,7 @@
 """Deburr (#11, #92, #93, #94): the top and accessible side edges of a part
 are broken to the requested size with a chamfer, ball-end or bull-nose mill,
-next to vertical or drafted walls, and sloped edges with a ball; every convex
+next to vertical or drafted walls, sloped edges with a ball and vertical ones
+with the side of a ball-end or bull-nose mill (#750); every convex
 edge is accounted for; concave, already broken (filleted) and unreachable
 stretches are reported, never silently dropped."""
 
@@ -410,8 +411,10 @@ class DeburrTest(unittest.TestCase):
             if entry["status"] != "cut":
                 self.assertTrue(entry["reasons"], entry)
             if edge.kind == "vertical":
-                self.assertEqual(entry["status"], "skipped")
-                self.assertIn("vertical edge", entry["reasons"][0])
+                # Broken with the ball's side, down to its round end (#750).
+                self.assertEqual(entry["status"], "partly cut")
+                self.assertAlmostEqual(entry["cut_length_mm"], entry["length_mm"] - 1.5, delta=1e-3)
+                self.assertIn("round end", entry["reasons"][0])
             elif max(p[2] for p in edge.points) < 1e-9:
                 # The bottom edges: a face next to them faces down.
                 self.assertEqual(entry["status"], "skipped")
@@ -442,6 +445,91 @@ class DeburrTest(unittest.TestCase):
             "sharp", "1", export_surface_mesh(solid, max_error_mm=0.001), 0, inner_patches=export_inner_patches(solid)
         )
         self.assertEqual(material_status(Verifier(sharp, Options(max_findings=64)).check(state)), "violation")
+
+    def test_a_blocks_corners_are_broken_and_the_program_reads_back(self):
+        from support.curved_solid import machine_for
+
+        from camlib import Contour
+        from camlib.cadquery import deburr_edges, export_inner_patches, export_surface_mesh
+        from camlib.material import Options, SurfaceTarget, Verifier
+        from camlib.planar import Boundary, Component, PlanarRegion
+
+        # A block with one corner of 60 degrees, cut round to 1 mm below it.
+        outline = [(5, 5), (35, 5), (25, 22.32), (5, 22.32)]
+        solid = cq.Workplane("XY").polyline(outline).close().extrude(8)
+        edges = tuple(e for e in deburr_edges(solid) if e.kind == "vertical")
+        self.assertEqual(len(edges), 4)
+        em = ToolAssembly(
+            "em6",
+            EndMill("em6", diameter=6, flute_length=12, overall_length=60),
+            30,
+            100,
+            (HolderSection(30, 100, 8, 12),),
+        )
+        bull = ToolAssembly(
+            "r4",
+            BullEndMill("r4", corner_radius=0.5, diameter=4, flute_length=10, overall_length=50),
+            20,
+            60,
+            (HolderSection(20, 60, 8, 16),),
+        )
+        common = dict(feed_mm_min=600, plunge_mm_min=200, spindle_rpm=10000, coolant="flood")
+        around = Contour(
+            "around",
+            em,
+            PlanarRegion("block", (Component(Boundary.polygon(outline)),)),
+            -1,
+            3,
+            20,
+            tool_number=1,
+            length_register=1,
+            **common,
+        )
+        deburr = Deburr(
+            "deburr",
+            bull,
+            export_surface_mesh(solid, max_error_mm=0.001),
+            (),
+            0.5,
+            20,
+            tip_clearance_mm=0.3,
+            edges=edges,
+            tool_number=2,
+            length_register=2,
+            **common,
+        )
+        setup = Setup(
+            "top",
+            StockSpec((-3, -3, -3), (43, 31, 8), 0.1),
+            (em, bull),
+            (OperationNode(around, sources=()), OperationNode(deburr, sources=())),
+            (-3, -3, 40),
+        )
+        work = Job("corners", "1", (setup,))
+        report = None
+        with work.regenerate() as run:
+            for event in run:
+                update = event.update
+                if isinstance(update, OperationUpdate) and update.stage == "end" and update.operation == "deburr":
+                    report = update.report
+            state = run.states["top"]
+        self.assertEqual([e["status"] for e in report["edges"]], ["cut"] * 4, report["edges"])
+        # Against the block chamfered by CadQuery: legs of 0.5, no gouge.
+        broken = solid.edges("|Z").chamfer(0.5)
+        target = SurfaceTarget(
+            "broken",
+            "1",
+            export_surface_mesh(broken, max_error_mm=0.001),
+            -1.01,
+            inner_patches=export_inner_patches(broken),
+        )
+        material = Verifier(target, Options(max_findings=4096)).check(state)
+        self.assertEqual(material["gouge"]["definite_cells"], 0, material["gouge"])
+        with work.post("top", machine=machine_for(work)) as posted:
+            # Every block is decoded again and compared with the plan.
+            posted.wait()
+            status = posted.posting_status()
+        self.assertEqual(status.get("error"), None, status)
 
     def test_needs_a_chamfer_mill(self):
         from camlib.cadquery import deburr_levels, export_surface_mesh

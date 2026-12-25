@@ -2640,10 +2640,24 @@ op = Deburr("deburr", c90, export_surface_mesh(part), deburr_levels(part), 0.5, 
   the proof's margins), so the whole assembly may touch nothing else. That
   matters for the shank on a steep edge. Near the edge's ends, where the
   ball would reach the next face, the path stays unproven and is reported.
-- Skipped with a reason: vertical edges (breaking one needs the tool's side
-  run along it), edges with a face facing down (they need a tilted tool,
-  #5/#6), curved edges that are not on a level, and edges off the levels
-  with a chamfer or bull-nose mill.
+- **Vertical edges** are broken with the side of a ball-end or bull-nose mill
+  (#750): one straight pass past the corner, square to the bisector of its two
+  faces, which leaves a flat with equal legs. `width_mm` L gives the legs;
+  `break_radius_mm` rho the largest flat inside that fillet, h = rho / cos g -
+  rho deep. The tool comes down beside the corner and goes up beyond it, clear
+  of both faces. An edge taller than the flutes is cut in passes from the top
+  where what is over the flutes is slimmer than the cutter by the proof's
+  margins, else as far down as the flutes reach. The cutter's side starts above
+  its round end: over a floor, or at the bottom of the stock, the last
+  `corner_radius` (a ball's radius) of the edge is left. Such an edge is
+  reported `partly cut`, with the length and the reason. The proof is the one
+  above, with only the corner the flat takes off removed from the part; what
+  ends the edge at its top (a chamfer, a round) is passed at the same depth.
+- Skipped with a reason: edges with a face facing down (break them in a setup
+  that turns the part so that they face up, see
+  [multi-axis-guide.md](multi-axis-guide.md)), curved edges that are not on a
+  level, and edges off the levels with a chamfer mill, or, but for vertical
+  ones, a bull-nose mill.
 
 ## Parallel finishing: `Parallel`
 

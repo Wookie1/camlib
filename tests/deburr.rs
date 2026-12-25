@@ -980,8 +980,12 @@ fn sloped_edges_are_broken_with_a_ball_and_every_listed_edge_is_accounted_for() 
         assert!(e.cut_length_mm > 0.75 * e.length_mm, "{e:?}");
         assert_ne!(e.status, "skipped");
     }
-    assert_eq!(by_id("corner").status, "skipped");
-    assert!(by_id("corner").reasons[0].contains("vertical edge"));
+    // The ball's side breaks the corner down to its round end, over the stock's
+    // bottom.
+    let corner = by_id("corner");
+    assert_eq!(corner.status, "partly cut");
+    assert!((corner.cut_length_mm - 14.).abs() < 1e-3, "{corner:?}");
+    assert!(corner.reasons[0].contains("round end"), "{corner:?}");
     assert_eq!(by_id("bottom").status, "skipped");
     assert!(by_id("bottom").reasons[0].contains("faces down"));
     let mut stock = Stock::new(spec.clone()).unwrap();
@@ -1010,7 +1014,14 @@ fn sloped_edges_are_broken_with_a_ball_and_every_listed_edge_is_accounted_for() 
     let mut reached = 0;
     for m in motions.iter().filter(|m| m.kind != MoveKind::Rapid) {
         let curve = m.curve.prepare(1e-5).unwrap();
-        let n = (curve.length_mm() / 0.1).ceil().max(1.) as usize;
+        // Straight up or down, its lowest place says it all.
+        let (a, b) = (m.curve.start(), m.curve.end());
+        let upright = (a[0], a[1]) == (b[0], b[1]);
+        let n = if upright {
+            1
+        } else {
+            (curve.length_mm() / 0.1).ceil().max(1.) as usize
+        };
         for i in 0..=n {
             let p = curve.position(i as f64 / n as f64).unwrap();
             for q in &points {
@@ -1019,6 +1030,10 @@ fn sloped_edges_are_broken_with_a_ball_and_every_listed_edge_is_accounted_for() 
                     continue;
                 };
                 if q[2] - (p[2] + h) <= 1e-6 {
+                    continue;
+                }
+                // The corner's own flat, as deep as legs of 0.5 make it.
+                if q[0] + q[1] <= leg + 1e-6 {
                     continue;
                 }
                 reached += 1;
@@ -1032,4 +1047,269 @@ fn sloped_edges_are_broken_with_a_ball_and_every_listed_edge_is_accounted_for() 
         }
     }
     assert!(reached > 50, "{reached}");
+}
+
+/// An upright prism on a convex, counter-clockwise outline.
+fn prism(outline: &[[f64; 2]], z0: f64, z1: f64) -> Vec<[Vec3; 3]> {
+    let at = |i: usize, z: f64| {
+        let p = outline[i % outline.len()];
+        [p[0], p[1], z]
+    };
+    let mut out = vec![];
+    for i in 0..outline.len() {
+        out.push([at(i, z0), at(i + 1, z0), at(i + 1, z1)]);
+        out.push([at(i, z0), at(i + 1, z1), at(i, z1)]);
+    }
+    for i in 1..outline.len() - 1 {
+        out.push([at(0, z1), at(i, z1), at(i + 1, z1)]);
+        out.push([at(0, z0), at(i + 1, z0), at(i, z0)]);
+    }
+    out
+}
+
+/// Its corners as vertical edges, and each one's outward bisector with the
+/// cosine of the angle from it to either face's normal.
+fn corners(outline: &[[f64; 2]], z0: f64, z1: f64) -> Vec<(camlib::deburr::DeburrEdge, [f64; 3])> {
+    let n = outline.len();
+    let normal = |i: usize| {
+        let (a, b) = (outline[i % n], outline[(i + 1) % n]);
+        let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+        [(b[1] - a[1]) / l, -(b[0] - a[0]) / l, 0.]
+    };
+    (0..n)
+        .map(|i| {
+            let (m1, m2) = (normal(i + n - 1), normal(i));
+            let l = (m1[0] + m2[0]).hypot(m1[1] + m2[1]);
+            let edge = camlib::deburr::DeburrEdge {
+                id: format!("corner-{i}"),
+                kind: "vertical".into(),
+                points: vec![
+                    [outline[i][0], outline[i][1], z0],
+                    [outline[i][0], outline[i][1], z1],
+                ],
+                error_mm: 0.,
+                straight: true,
+                normals: [m1, m2],
+                planar: [true, true],
+            };
+            (
+                edge,
+                [(m1[0] + m2[0]) / l, (m1[1] + m2[1]) / l, l / 2.],
+            )
+        })
+        .collect()
+}
+
+/// Runs the corners' breaks and holds them to the exact flats: every sample of
+/// the part the assembly reaches lies on a corner within `deep(cos)` of its
+/// edge, and every such sample above `down_to` is reached. `runs` is how many
+/// cuts were made.
+#[allow(clippy::too_many_arguments)]
+fn check_corners(
+    outline: &[[f64; 2]],
+    height: f64,
+    tool: &ToolAssembly,
+    mut op: DeburrOperation,
+    spec: &StockSpec,
+    stock: &mut Stock,
+    deep: impl Fn(f64) -> f64,
+    down_to: f64,
+    runs: usize,
+) -> Vec<camlib::deburr::DeburrEdgeReport> {
+    let edges = corners(outline, 0., height);
+    op.tool = tool.id.clone();
+    op.edges = edges.iter().map(|e| e.0.clone()).collect();
+    let cancel = AtomicBool::new(false);
+    let start = [spec.min_mm[0], spec.min_mm[1], 70.];
+    let mut plan = DeburrPlan::prepare(op, tool, spec, start, 1, &cancel).unwrap();
+    let motions = run(&mut plan, tool, stock);
+    let cuts: Vec<_> = motions.iter().filter(|m| m.kind == MoveKind::Cut).collect();
+    assert_eq!(cuts.len(), runs);
+    let prepared = tool.prepare().unwrap();
+    let points = samples(&prism(outline, 0., height), 0.25);
+    let mut reached = vec![false; points.len()];
+    for m in motions.iter().filter(|m| m.kind != MoveKind::Rapid) {
+        let curve = m.curve.prepare(1e-5).unwrap();
+        let (a, b) = (m.curve.start(), m.curve.end());
+        let l2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
+        assert!(curve.length_mm() > 0.);
+        for (q, hit) in points.iter().zip(&mut reached) {
+            // The nearest the axis comes; level moves and straight up or down.
+            let t = if l2 > 0. {
+                (((q[0] - a[0]) * (b[0] - a[0]) + (q[1] - a[1]) * (b[1] - a[1])) / l2).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let d = (q[0] - a[0] - t * (b[0] - a[0])).hypot(q[1] - a[1] - t * (b[1] - a[1]));
+            let low = a[2].min(b[2]);
+            if tool_height(&prepared, tool.cutter.cutting_length_mm, d)
+                .or_else(|| tool_height(&prepared, tool.gauge_length_mm, d)).is_some_and(|h| q[2] > low + h + 1e-6)
+            {
+                *hit = true;
+            }
+        }
+    }
+    let mut broken = 0;
+    for (q, hit) in points.iter().zip(&reached) {
+        let within = edges.iter().any(|(e, b)| {
+            let p = e.points[0];
+            (q[0] - p[0]) * b[0] + (q[1] - p[1]) * b[1] > -deep(b[2]) - 1e-6
+        });
+        if *hit {
+            assert!(within, "the part is cut at {q:?} outside the breaks");
+            broken += 1;
+        }
+        let surely = edges.iter().any(|(e, b)| {
+            let p = e.points[0];
+            (q[0] - p[0]) * b[0] + (q[1] - p[1]) * b[1] > -deep(b[2]) + 1e-3
+        });
+        if surely && q[2] > down_to + 1e-3 {
+            assert!(hit, "the corner is left at {q:?}");
+        }
+    }
+    assert!(broken > 50, "{broken}");
+    plan.report().edges.clone()
+}
+
+/// Legs of 0.5 along both faces: the flat is 0.5 sin g deep.
+fn legs(cos: f64) -> f64 {
+    0.5 * (1. - cos * cos).sqrt()
+}
+
+const BLOCK: [[f64; 2]; 4] = [[5., 5.], [35., 5.], [35., 25.], [5., 25.]];
+
+/// The block with the ring round it cut down to `z`, in stock that goes on 3 mm
+/// below it.
+fn ring(z: f64) -> (StockSpec, Stock) {
+    let mut spec = spec(10.);
+    spec.min_mm[2] = -3.;
+    let mut stock = Stock::new(spec.clone()).unwrap();
+    let mut path = vec![[2., 2., z]];
+    path.extend([[38., 2., z], [38., 28., z], [2., 28., z], [2., 2., z]]);
+    machine(&mut stock, [2., 2., 12.], &path);
+    (spec, stock)
+}
+
+#[test]
+fn vertical_corners_are_broken_flat_with_the_cutters_side_and_nothing_else() {
+    let mut tool = round_end(Some(0.5));
+    tool.cutter.cutting_length_mm = 12.;
+    let block = || operation(mesh(prism(&BLOCK, 0., 10.)), vec![]);
+    // Cut free all round to as far below the block as the round end goes: the
+    // side takes the whole corner.
+    let (spec, mut stock) = ring(-0.5);
+    let edges = check_corners(&BLOCK, 10., &tool, block(), &spec, &mut stock, legs, 0., 4);
+    for e in &edges {
+        assert_eq!((e.status, e.cut_length_mm, e.reasons.len()), ("cut", 10., 0));
+    }
+    // Cut free only to the block's bottom: the tool stays above the stock that
+    // is left there, and says what its round end leaves.
+    let (spec, mut stock) = ring(0.);
+    let edges = check_corners(&BLOCK, 10., &tool, block(), &spec, &mut stock, legs, 0.501, 4);
+    for e in &edges {
+        assert_eq!(e.status, "partly cut");
+        assert!((e.cut_length_mm - 9.5).abs() < 1e-3, "{e:?}");
+        assert!(e.reasons[0].contains("round end"), "{e:?}");
+    }
+    // Corners of 60, 97 and more degrees, conventional, and as a fillet's
+    // break: the flat touches the fillet, rho / cos g - rho deep.
+    let outline = [[6., 5.], [34., 5.], [30., 24.], [16., 25.8]];
+    let mut op = operation(mesh(prism(&outline, 0., 10.)), vec![]);
+    op.cutting_sense = "conventional".into();
+    op.width_mm = None;
+    op.break_radius_mm = Some(0.8);
+    let spec = {
+        let mut s = ring(0.).0;
+        s.min_mm = [0., 0., -3.];
+        s
+    };
+    let mut stock = Stock::new(spec.clone()).unwrap();
+    let deep = |cos: f64| 0.8 / cos - 0.8;
+    check_corners(&outline, 10., &tool, op, &spec, &mut stock, deep, 0.501, 4);
+}
+
+#[test]
+fn a_vertical_edge_taller_than_the_flutes_takes_passes_over_a_slim_neck_only() {
+    let mut tool = round_end(Some(0.5));
+    tool.cutter.cutting_length_mm = 4.;
+    let block = || operation(mesh(prism(&BLOCK, 0., 10.)), vec![]);
+    // The shank is as wide as the cutter: only as far down as the flutes reach.
+    let (spec, mut stock) = ring(-1.);
+    let edges = check_corners(&BLOCK, 10., &tool, block(), &spec, &mut stock, legs, 6.5, 4);
+    for e in &edges {
+        assert!((e.cut_length_mm - 3.5).abs() < 1e-9, "{e:?}");
+        assert!(e.reasons[0].contains("taller than the flutes"), "{e:?}");
+    }
+    // Over a slimmer neck the whole edge, in three passes at each corner.
+    tool.cutter.neck = Some(camlib::tool::Neck {
+        diameter_mm: 3.,
+        length_mm: 14.,
+    });
+    let (spec, mut stock) = ring(-1.);
+    let edges = check_corners(&BLOCK, 10., &tool, block(), &spec, &mut stock, legs, 0., 12);
+    assert!(edges.iter().all(|e| e.status == "cut"), "{edges:?}");
+}
+
+#[test]
+fn a_vertical_edge_is_left_where_its_break_would_cut_more_than_the_corner() {
+    let cancel = AtomicBool::new(false);
+    let plan = |outline: &[[f64; 2]], extra: Vec<[Vec3; 3]>, tool: &ToolAssembly| {
+        let mut part = prism(outline, 0., 10.);
+        part.extend(extra);
+        let mut op = operation(mesh(part), vec![]);
+        op.tool = tool.id.clone();
+        op.edges = vec![corners(outline, 0., 10.)[0].0.clone()];
+        let mut spec = spec(12.);
+        spec.min_mm[2] = -3.;
+        DeburrPlan::prepare(op, tool, &spec, [0., 0., 70.], 1, &cancel).unwrap()
+    };
+    let mut tool = round_end(Some(0.5));
+    tool.cutter.cutting_length_mm = 12.;
+    // A wall thinner than the break is wide: its back would go as well.
+    let thin = [[5., 5.], [35., 5.], [35., 5.4], [5., 5.4]];
+    // A post beside the corner, where the tool would pass.
+    let post = cuboid([1., 1., 0.], [3., 3., 12.]);
+    for plan in [plan(&thin, vec![], &tool), plan(&BLOCK, post, &tool)] {
+        let report = plan.report();
+        assert_eq!(report.edges[0].status, "skipped", "{:?}", report.edges);
+        assert!(report.edges[0].reasons[0].contains("not proven clear"));
+        assert_eq!((report.runs, report.unreachable_length_mm), (0, 10.));
+    }
+    // A cone has no side to cut with.
+    let cone = plan(&BLOCK, vec![], &chamfer_mill());
+    let report = cone.report();
+    assert!(report.edges[0].reasons[0].contains("ball-end or bull-nose"));
+}
+
+#[test]
+fn a_tool_that_does_not_cut_at_its_centre_enters_where_the_stock_is_clear() {
+    let part = prism(&BLOCK, 0., 10.);
+    let mut tool = chamfer_mill();
+    tool.cutter.center_cutting = false;
+    let level = DeburrLevel {
+        regions: vec![rect([5., 5.], [35., 25.])],
+        z_mm: 10.,
+        broken_edges: vec![],
+    };
+    let op = operation(mesh(part), vec![level]);
+    let cancel = AtomicBool::new(false);
+    let plan = |spec: &StockSpec| {
+        DeburrPlan::prepare(op.clone(), &tool, spec, [0., 0., 70.], 1, &cancel).unwrap()
+    };
+    let (spec, mut stock) = ring(0.);
+    let mut machined = plan(&spec);
+    let motions = run(&mut machined, &tool, &mut stock);
+    assert!(motions.iter().any(|m| m.kind == MoveKind::Cut));
+    assert!(machined.report().skipped.is_empty());
+    // Not into stock that is still there.
+    let mut raw = Stock::new(spec.clone()).unwrap();
+    let mut refused = plan(&spec);
+    let error = loop {
+        match refused.next_motion_with_stock(&raw, &cancel) {
+            Ok(Some(m)) => commit(&mut raw, &tool, &m),
+            Ok(None) => panic!("entered uncut stock"),
+            Err(e) => break e,
+        }
+    };
+    assert!(error.contains("not proven clear"), "{error}");
 }
