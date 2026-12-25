@@ -1538,10 +1538,16 @@ fn a_curved_edge_is_broken_all_round_to_its_size() {
         second.planar.reverse();
         op.edges = vec![second, first];
     }));
-    assert_eq!(whole.len(), halves.len());
     for p in &halves {
-        let near = |q: &Vec3| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-6);
-        assert!(whole.iter().any(near), "{p:?}");
+        let off = whole.iter().zip(whole.iter().cycle().skip(1)).map(|(a, b)| {
+            let [d, q] = [0, 1].map(|i| -> Vec3 { std::array::from_fn(|k| [b, p][i][k] - a[k]) });
+            let dot = |a: Vec3, b: Vec3| (0..3).map(|k| a[k] * b[k]).sum::<f64>();
+            let t = (dot(q, d) / dot(d, d).max(1e-12)).clamp(0., 1.);
+            let to: Vec3 = std::array::from_fn(|k| q[k] - t * d[k]);
+            dot(to, to).sqrt()
+        });
+        // (Each has its own points on it, a chord's sag apart at most.)
+        assert!(off.fold(f64::INFINITY, f64::min) < 0.002, "{p:?}");
     }
     // Sampled too coarsely, or with no normals along it, it is not cut.
     for (count, bare) in [(30, false), (100, true)] {

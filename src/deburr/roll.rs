@@ -22,9 +22,12 @@
 //! next face (a slot's side into its round end), wherever the way crosses it.
 //! The foot of c lies where c has no way left to go along the edge, as a rule
 //! not at the section's own point on a sloped edge.
-use super::edges::{FAR, JOINT, SIZE, add, cross, dot, norm, scale, sub, unit};
+use super::edges::{FAR, JOINT, SIZE, add, cross, dot, norm, scale, segment_distance, sub, unit};
 use crate::motion::Vec3;
 use std::sync::Arc;
+
+/// Over how much of the edge, to either side, what turns along it is taken (mm).
+const OVER: f64 = 0.25;
 
 /// A face at a point of the edge: its outward normal, and its height and slope
 /// at each of the ribbon's distances from the edge (none: it is flat).
@@ -121,6 +124,8 @@ struct Place<'a> {
 /// The edge with its faces, from point to point.
 pub(super) struct Ribbon {
     at: Vec<Option<Station>>,
+    /// How far along the edge each point is.
+    run: Vec<f64>,
     /// How far from the edge the faces' heights are.
     far: Arc<Vec<f64>>,
     closed: bool,
@@ -163,9 +168,8 @@ struct Frame {
 }
 
 impl Place<'_> {
-    /// `by` farther along (of the way from the one point to the other).
-    fn frame(&self, by: f64) -> Frame {
-        let (p, q, t) = (self.a, self.b, self.t + by);
+    fn frame(&self) -> Frame {
+        let (p, q, t) = (self.a, self.b, self.t);
         if std::ptr::eq(p, q) {
             return Frame {
                 e: add(p.e, scale(p.v, t * self.long)),
@@ -192,29 +196,21 @@ impl Place<'_> {
         }
     }
 
-    fn height(&self, k: usize, far: &[f64], x: f64, by: f64) -> Option<[f64; 3]> {
+    fn height(&self, k: usize, far: &[f64], x: f64) -> Option<[f64; 3]> {
         let p = self.a.sides[k].height(far, x)?;
         if std::ptr::eq(self.a, self.b) {
             return Some(p);
         }
-        let (q, t) = (self.b.sides[k].height(far, x)?, self.t + by);
+        let (q, t) = (self.b.sides[k].height(far, x)?, self.t);
         Some(std::array::from_fn(|i| p[i] + t * (q[i] - p[i])))
     }
 
     /// The point of face `k` at `x` from the edge.
-    fn point(&self, k: usize, far: &[f64], x: f64, by: f64) -> Option<Vec3> {
-        let Frame { e, v, n } = self.frame(by);
+    fn point(&self, k: usize, far: &[f64], x: f64) -> Option<Vec3> {
+        let Frame { e, v, n } = self.frame();
         let f = away(n[k], v, n[1 - k]);
-        let [h, ..] = self.height(k, far, x, by)?;
+        let [h, ..] = self.height(k, far, x)?;
         Some(add(e, add(scale(f, x), scale(n[k], h))))
-    }
-
-    /// Which way that point goes along the edge.
-    fn onward(&self, k: usize, far: &[f64], x: f64) -> Option<Vec3> {
-        const BY: f64 = 1e-4;
-        let (p, q) = (self.point(k, far, x, -BY)?, self.point(k, far, x, BY)?);
-        let way = sub(q, p);
-        (norm(way) > 0.).then(|| unit(way))
     }
 }
 
@@ -222,6 +218,10 @@ impl Ribbon {
     /// `faces` at each point, given at the distances `far` from the edge.
     pub fn new(points: &[Vec3], faces: &[[Side; 2]], far: Arc<Vec<f64>>, closed: bool) -> Self {
         let last = points.len() - 1;
+        let mut run = vec![0.];
+        for p in points.windows(2) {
+            run.push(run[run.len() - 1] + norm(sub(p[1], p[0])));
+        }
         let at = (0..=last)
             .map(|i| {
                 let (from, to) = match i {
@@ -237,7 +237,12 @@ impl Ribbon {
                 })
             })
             .collect();
-        Self { at, far, closed }
+        Self {
+            at,
+            run,
+            far,
+            closed,
+        }
     }
 
     /// Which way the edge runs at point `i`.
@@ -285,7 +290,7 @@ impl Ribbon {
     /// known as it is there.
     fn place(&self, u: f64) -> Option<Place<'_>> {
         /// Long enough that the listed points' own errors do not grow.
-        const OVER: f64 = 1.;
+        const BACK: f64 = 1.;
         let last = self.at.len() - 1;
         let u = if self.closed {
             u.rem_euclid(last as f64)
@@ -305,7 +310,7 @@ impl Ribbon {
             for a in known {
                 let long = norm(sub(a.e, b.e));
                 from = Some((a, long));
-                if long >= OVER {
+                if long >= BACK {
                     break;
                 }
             }
@@ -359,17 +364,52 @@ impl Ribbon {
         }
     }
 
+    /// `by` farther along the edge than `u` (mm).
+    fn along_by(&self, u: f64, by: f64) -> f64 {
+        let last = self.at.len() - 1;
+        let whole = self.run[last];
+        let i = (u.floor().max(0.) as usize).min(last - 1);
+        let here = if (0. ..=last as f64).contains(&u) {
+            self.run[i] + (u - i as f64) * (self.run[i + 1] - self.run[i])
+        } else if self.closed {
+            return self.along_by(u.rem_euclid(last as f64), by);
+        } else if u < 0. {
+            u
+        } else {
+            whole + u - last as f64
+        };
+        let mut to = here + by;
+        if self.closed {
+            to = to.rem_euclid(whole);
+        } else if to < 0. {
+            return to;
+        } else if to > whole {
+            return last as f64 + to - whole;
+        }
+        let i = (self.run.partition_point(|r| *r <= to).max(1) - 1).min(last - 1);
+        i as f64 + (to - self.run[i]) / (self.run[i + 1] - self.run[i])
+    }
+
+    /// Which way the point `x` from the edge on face `k` goes along it. (Over
+    /// some way to either side: between two points the faces are taken straight,
+    /// so what they turn by jumps at each.)
+    fn onward(&self, k: usize, x: f64, u: f64) -> Option<Vec3> {
+        let at = |by: f64| self.place(self.along_by(u, by))?.point(k, &self.far, x);
+        let way = sub(at(OVER)?, at(-OVER)?);
+        (norm(way) > 0.).then(|| unit(way))
+    }
+
     /// How deep `p` lies under face `k`, looked for from point `i` on. None
     /// where that does not say.
     pub fn depth(&self, k: usize, p: Vec3, i: usize) -> Option<f64> {
-        self.under(k, p, i).map(|foot| foot.distance)
+        self.under(k, p, i as f64).map(|foot| foot.distance)
     }
 
     /// Where `off` along the edge comes to nothing, from point `from` on, and
     /// what it gives there.
-    fn find<T>(&self, from: usize, off: impl Fn(&Place) -> Option<(f64, T)>) -> Option<T> {
-        let value = |u: f64| -> Option<(f64, T)> { off(&self.place(u)?) };
-        let start = from as f64;
+    fn find<T>(&self, from: f64, off: impl Fn(&Place, f64) -> Option<(f64, T)>) -> Option<T> {
+        let value = |u: f64| -> Option<(f64, T)> { off(&self.place(u)?, u) };
+        let start = from;
         let (here, found) = value(start)?;
         if here == 0. {
             return Some(found);
@@ -413,15 +453,15 @@ impl Ribbon {
     }
 
     /// Of `c`, under face `k`: how deep, and the way out to it.
-    fn under(&self, k: usize, c: Vec3, from: usize) -> Option<Foot> {
-        self.find(from, |s| {
-            let Frame { e, v, n } = s.frame(0.);
+    fn under(&self, k: usize, c: Vec3, from: f64) -> Option<Foot> {
+        self.find(from, |s, u| {
+            let Frame { e, v, n } = s.frame();
             let f = away(n[k], v, n[1 - k]);
             let p = sub(c, e);
             let (to, z) = (dot(p, f), dot(p, n[k]));
             let mut x = to;
             for _ in 0..50 {
-                let [h, slope, turn] = s.height(k, &self.far, x, 0.)?;
+                let [h, slope, turn] = s.height(k, &self.far, x)?;
                 // Where the way from c to the face is square to it.
                 let growth = 1. + slope * slope + (h - z) * turn;
                 // (Not as deep as the face's own rounding.)
@@ -434,9 +474,9 @@ impl Ribbon {
                     break;
                 }
             }
-            let [h, slope, _] = s.height(k, &self.far, x, 0.)?;
+            let [h, slope, _] = s.height(k, &self.far, x)?;
             let way = sub(add(e, add(scale(f, x), scale(n[k], h))), c);
-            let onward = s.onward(k, &self.far, x)?;
+            let onward = self.onward(k, x, u)?;
             // Out of the face, square to both its ways.
             let out = cross(add(f, scale(n[k], slope)), onward);
             let out = scale(unit(out), dot(out, n[k]).signum());
@@ -449,22 +489,99 @@ impl Ribbon {
     }
 
     /// Of `c`, on the line `leg` along face `k`: how far, and the way to it.
-    fn line(&self, k: usize, leg: f64, c: Vec3, from: usize) -> Option<Foot> {
-        self.find(from, |s| {
-            let to = sub(s.point(k, &self.far, leg, 0.)?, c);
+    fn line(&self, k: usize, leg: f64, c: Vec3, from: f64) -> Option<Foot> {
+        self.find(from, |s, u| {
+            let to = sub(s.point(k, &self.far, leg)?, c);
             let distance = norm(to);
             let foot = Foot {
                 distance,
                 to: scale(to, 1. / distance),
             };
-            Some((-dot(to, s.onward(k, &self.far, leg)?), foot))
+            Some((-dot(to, self.onward(k, leg, u)?), foot))
         })
     }
 
-    /// The ball of radius `r` at point `i`.
-    pub fn ball(&self, i: usize, r: f64, hold: Hold) -> Result<Rolled, &'static str> {
-        let s = self.at[i].as_ref().ok_or(SIZE)?;
-        let [n1, n2] = [0, 1].map(|k| s.sides[k].n);
+    /// Between two points, where the edge is and how the faces lie there.
+    pub fn between(&self, u: f64) -> Option<(Vec3, [Side; 2])> {
+        let s = self.place(u)?;
+        let Frame { e, n, .. } = s.frame();
+        let sides = [0, 1].map(|k| {
+            let (a, b) = (&s.a.sides[k].rows, &s.b.sides[k].rows);
+            let rows = match (a.len(), b.len()) {
+                (0, 0) => vec![],
+                (0, _) => b.iter().map(|q| q.map(|v| v * s.t)).collect(),
+                (_, 0) => a.iter().map(|p| p.map(|v| v * (1. - s.t))).collect(),
+                (l, m) => (0..l.min(m))
+                    .map(|j| std::array::from_fn(|i| a[j][i] + s.t * (b[j][i] - a[j][i])))
+                    .collect(),
+            };
+            Side {
+                n: n[k],
+                rows: Arc::new(rows),
+            }
+        });
+        Some((e, sides))
+    }
+
+    /// Where to put points between the edge's own, so that the ball's way
+    /// strays from straight between two by at most `stray`: how far along.
+    pub fn splits(&self, r: f64, hold: Hold, stray: f64) -> Vec<f64> {
+        let at = |u: f64| -> Option<Vec3> {
+            let e = self.place(u)?.frame().e;
+            Some(add(e, self.ball(u, r, hold).ok()?.centre))
+        };
+        let mut out = vec![];
+        for i in 0..self.at.len() - 1 {
+            let (a, b) = (i as f64, (i + 1) as f64);
+            let mut left = vec![(a, at(a), b, at(b))];
+            while let Some((a, p, b, q)) = left.pop() {
+                let (Some(p), Some(q)) = (p, q) else { continue };
+                let u = (a + b) / 2.;
+                let Some(c) = at(u) else { continue };
+                // (Across it: how far on it is there does not matter.)
+                if norm(sub(q, p)) > 0.05 && segment_distance(c, p, q) > stray {
+                    out.push(u);
+                    left.push((a, Some(p), u, Some(c)));
+                    left.push((u, Some(c), b, Some(q)));
+                }
+            }
+        }
+        out.sort_by(f64::total_cmp);
+        out
+    }
+
+    /// Which way the ball's centre runs at point `i`. (Not as the fillet's own
+    /// centre does where the corner turns about the edge: what the ball leaves is
+    /// square to its own way.)
+    pub fn way(&self, i: usize, r: f64, hold: Hold) -> Option<Vec3> {
+        let u = i as f64;
+        let at = |u: f64| -> Option<Vec3> {
+            let e = self.place(u)?.frame().e;
+            Some(add(e, self.ball(u, r, hold).ok()?.centre))
+        };
+        // (On a side where it goes on.)
+        let last = (self.at.len() - 1) as f64;
+        let known = |by: f64| {
+            let u = self.along_by(u, by);
+            if self.closed || (0. ..=last).contains(&u) {
+                at(u)
+            } else {
+                None
+            }
+        };
+        let here = at(u)?;
+        let (p, q) = (known(-OVER).unwrap_or(here), known(OVER).unwrap_or(here));
+        let way = sub(q, p);
+        (norm(way) > 1e-9).then(|| unit(way))
+    }
+
+    /// The ball of radius `r` at `i` points along.
+    pub fn ball(&self, i: f64, r: f64, hold: Hold) -> Result<Rolled, &'static str> {
+        let s = self.place(i).ok_or(SIZE)?.frame();
+        let [n1, n2] = s.n;
+        if norm(cross(n1, n2)) < 1e-6 {
+            return Err(SIZE);
+        }
         let b = unit(add(n1, n2));
         let (cos_g, sin_g) = (dot(b, n1), norm(cross(b, n1)));
         // Between flat faces.

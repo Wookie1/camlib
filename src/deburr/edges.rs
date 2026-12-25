@@ -247,7 +247,8 @@ impl Section {
         if n[0][2] < -1e-9 || n[1][2] < -1e-9 || b[2] <= 0. {
             return Err(DOWN);
         }
-        let ball = ribbon.ball(i, r, hold)?;
+        let ball = ribbon.ball(i as f64, r, hold)?;
+        let way = ribbon.way(i, r, hold).unwrap_or(ball.along);
         let c = ball.centre;
         let f = n.map(|n| {
             let f = unit(cross(n, v));
@@ -259,8 +260,8 @@ impl Section {
             b,
             centre: add(e, c),
             plane: {
-                let b = unit(sub(b, scale(ball.along, dot(b, ball.along))));
-                [b, cross(ball.along, b)]
+                let b = unit(sub(b, scale(way, dot(b, way))));
+                [b, cross(way, b)]
             },
             out: dot(b, c),
             over: n.map(|n| dot(n, c)),
@@ -535,7 +536,7 @@ fn flat(t: &[Vec3; 3]) -> bool {
     2. * area(t) <= 1e-5 * long[0].max(long[1]).max(long[2])
 }
 
-fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+pub(super) fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     let (d, q) = (sub(b, a), sub(p, a));
     let l2 = dot(d, d);
     let t = if l2 > 0. {
@@ -570,6 +571,19 @@ pub(super) fn ball_break(
         straight,
         error,
     } = rim;
+    // How long each step is, and whether the edge or a face turns too far in it
+    // to be known between the listed points.
+    let v: Vec<Vec3> = faces.iter().map(|f| cross(f[0].n, f[1].n)).collect();
+    let mut long: Vec<(f64, bool)> = (1..points.len())
+        .map(|i| {
+            let turned = |a: Vec3, b: Vec3| norm(sub(a, b)) > TURN;
+            let (p, q) = (&faces[i - 1], &faces[i]);
+            let way = norm(v[i - 1]) > 0. && norm(v[i]) > 0.;
+            let coarse =
+                (0..2).any(|k| turned(p[k].n, q[k].n)) || way && turned(unit(v[i - 1]), unit(v[i]));
+            (norm(sub(points[i], points[i - 1])), coarse)
+        })
+        .collect();
     let count = points.len();
     if closed {
         points[count - 1] = points[0];
@@ -580,7 +594,34 @@ pub(super) fn ball_break(
         (None, Some(rho)) => Hold::Fillet(rho),
         _ => return Err(SIZE),
     };
-    let ribbon = Ribbon::new(&points, &faces, far, closed);
+    let mut ribbon = Ribbon::new(&points, &faces, far.clone(), closed);
+    let splits = ribbon.splits(r, hold, SKEW / 8.);
+    if !splits.is_empty() {
+        let listed = std::mem::take(&mut points)
+            .into_iter()
+            .zip(std::mem::take(&mut faces));
+        let (steps, whole) = (std::mem::take(&mut on), std::mem::take(&mut long));
+        let mut splits = splits.into_iter().peekable();
+        for (i, (e, sides)) in listed.enumerate() {
+            points.push(e);
+            faces.push(sides);
+            let mut from = i as f64;
+            while let Some(u) = splits.next_if(|u| *u < (i + 1) as f64) {
+                let (e, sides) = ribbon.between(u).ok_or(SIZE)?;
+                points.push(e);
+                faces.push(sides);
+                on.push(steps[i]);
+                long.push(((u - from) * whole[i].0, whole[i].1));
+                from = u;
+            }
+            if i < steps.len() {
+                on.push(steps[i]);
+                long.push((((i + 1) as f64 - from) * whole[i].0, whole[i].1));
+            }
+        }
+        ribbon = Ribbon::new(&points, &faces, far, closed);
+    }
+    let count = points.len();
     let mut sections: Vec<Result<Section, &'static str>> = (0..count)
         .map(|i| {
             let n = [0, 1].map(|k| faces[i][k].n);
@@ -620,25 +661,21 @@ pub(super) fn ball_break(
         sections.reverse();
         points.reverse();
         on.reverse();
+        long.reverse();
         for s in sections.iter_mut().flatten() {
             s.v = scale(s.v, -1.);
         }
     }
     let steps: Vec<(usize, f64, Option<&'static str>)> = sections
         .windows(2)
-        .zip(points.windows(2))
+        .zip(&long)
         .zip(&on)
-        .map(|((w, p), &(edge, _))| {
+        .map(|((w, &(long, coarse)), &(edge, _))| {
             let why = match w {
-                [Ok(p), Ok(q)] => {
-                    let turned = |a: Vec3, b: Vec3| norm(sub(a, b)) > TURN;
-                    (turned(p.n[0], q.n[0]) || turned(p.n[1], q.n[1]) || turned(p.v, q.v))
-                        .then_some(CURVED)
-                }
                 [Err(why), _] | [_, Err(why)] => Some(*why),
-                _ => unreachable!(),
+                _ => coarse.then_some(CURVED),
             };
-            (edge, norm(sub(p[1], p[0])), why)
+            (edge, long, why)
         })
         .collect();
     if steps.iter().all(|s| s.2.is_some()) {
@@ -656,36 +693,6 @@ pub(super) fn ball_break(
     // The cove for the proof: radius rho_c, its chords outside it, its two
     // ends on the face lines, or past them where a face curves away.
     let rho = r + cove_margin;
-    let mut skew = 0f64;
-    for (i, ([p, q], _)) in made.iter().enumerate() {
-        let (at, bt) = (
-            p.arc(rho, [0.; 2]).ok_or(SIZE)?,
-            q.arc(rho, [0.; 2]).ok_or(SIZE)?,
-        );
-        for j in 0..=8 {
-            let on = |s: &Section, a: [f64; 2]| {
-                let a = a[0] + (a[1] - a[0]) * j as f64 / 8.;
-                add(s.centre, scale(s.toward(a), rho))
-            };
-            let (x, y) = (on(p, at), on(q, bt));
-            let mut near = |w: Vec3, [p, q]: [&Section; 2]| {
-                skew = skew.max(rho - segment_distance(w, p.centre, q.centre));
-            };
-            near(x, [p, q]);
-            near(y, [p, q]);
-            near(scale(add(x, y), 0.5), [p, q]);
-            for other in [i.wrapping_sub(1), i + 1] {
-                if let Some((o, _)) = made.get(other) {
-                    near(x, *o);
-                    near(y, *o);
-                }
-            }
-        }
-    }
-    let skew = if skew > 1e-9 { skew.min(SKEW) } else { 0. };
-    let rho_c = rho + skew;
-    // (Many sections: fewer, slightly wider chords.)
-    let band = if straight { band } else { band.max(SKEW / 5.) };
     let gap = surface_error + 1e-9 + error;
     // Past the plane's end by what a curved face may rise.
     let around = |s: &Section, planar: [bool; 2], rho: f64| {
@@ -699,6 +706,41 @@ pub(super) fn ball_break(
         });
         s.arc(rho, over)
     };
+    let mut skew = 0f64;
+    for (i, ([p, q], planar)) in made.iter().enumerate() {
+        let (at, bt) = (
+            around(p, *planar, rho).ok_or(SIZE)?,
+            around(q, *planar, rho).ok_or(SIZE)?,
+        );
+        for j in 0..=8 {
+            let on = |s: &Section, a: [f64; 2], j: usize| {
+                let a = a[0] + (a[1] - a[0]) * j as f64 / 8.;
+                add(s.centre, scale(s.toward(a), rho))
+            };
+            let (x, y) = (on(p, at, j), on(q, bt, j));
+            let mut near = |w: Vec3, [p, q]: [&Section; 2]| {
+                skew = skew.max(rho - segment_distance(w, p.centre, q.centre));
+            };
+            let diagonal = (j < 8).then(|| on(q, bt, j + 1));
+            near(x, [p, q]);
+            near(y, [p, q]);
+            near(scale(add(x, y), 0.5), [p, q]);
+            for (o, _) in &made[i.saturating_sub(4)..(i + 5).min(made.len())] {
+                near(x, *o);
+                near(y, *o);
+            }
+            // Across the two triangles between them, less what a chord loses.
+            if let Some(z) = diagonal {
+                let bent = rho * (1. - ((bt[1] - bt[0]) / 16.).cos());
+                let over = scale(add(x, z), 0.5);
+                skew = skew.max(rho - bent - segment_distance(over, p.centre, q.centre));
+            }
+        }
+    }
+    let skew = if skew > 1e-9 { skew.min(SKEW) } else { 0. };
+    let rho_c = rho + skew;
+    // (Many sections: fewer, slightly wider chords.)
+    let band = if straight { band } else { band.max(SKEW / 5.) };
     let mut widest = 0f64;
     for (pair, planar) in &made {
         for s in pair {
@@ -779,7 +821,7 @@ pub(super) fn ball_break(
     let clip = |of: Vec<[Vec3; 3]>, n: Vec3, c: f64| -> Vec<[Vec3; 3]> {
         of.into_iter().flat_map(|q| clip_half(q, n, c)).collect()
     };
-    // Where the path ends, the break runs out of the part. What the cove takes
+    // Where the path ends, the break runs out of the part, or into the rest of the edge. What the cove takes
     // there, going on straight, is the corner between the two faces, up to where
     // the part ends: on from the edge that is at a face that faces that way. What
     // stands beyond begins with one that faces back, and that stays, but for the
@@ -797,16 +839,30 @@ pub(super) fn ball_break(
         on: Vec<(Vec3, f64)>,
     }
     let last = count - 1;
-    let mut ends: Vec<End> = [(0, 0, -1.), (last, last - 1, 1.)]
-        .into_iter()
-        .filter(|(_, step, _)| !closed && steps[*step].2.is_none())
+    // (Also where it stops short on the way.)
+    let goes = |step: Option<usize>| step.is_some_and(|s| steps[s].2.is_none());
+    let mut ends: Vec<End> = (0..last)
+        .filter(|step| goes(Some(*step)))
+        .flat_map(|step| {
+            let before = step.checked_sub(1).or(closed.then_some(last - 1));
+            let after = (step + 1 < last)
+                .then_some(step + 1)
+                .or(closed.then_some(0));
+            [
+                (!goes(before)).then_some((step, step, -1.)),
+                (!goes(after)).then_some((step + 1, step, 1.)),
+            ]
+        })
+        .flatten()
         .filter_map(|(i, step, way)| {
             let s = sections[i].as_ref().ok()?;
             let u = [s.leg(0, rho_v), s.leg(1, rho_v)];
             let (flat, near) = (gap, gap + 0.1 * u[0].max(u[1]));
             // Going on, the edge would bend as it does here, and what is beside
             // it with it.
-            let before = sections[if i == 0 { 1 } else { i - 1 }].as_ref().ok()?;
+            let before = sections[if i == step { i + 1 } else { step }]
+                .as_ref()
+                .ok()?;
             let bend = norm(sub(s.v, before.v)) / norm(sub(s.e, before.e));
             let stray = 0.5 * bend * rho_v * rho_v;
             let (gap, wide) = (gap + stray, near + stray);
