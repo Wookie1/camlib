@@ -549,6 +549,17 @@ enum Metric {
     },
 }
 
+/// What a query is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// The bound itself. Whoever reports, stores or compares the angle, or
+    /// charges the work to a budget, asks for this: the scan does not stop
+    /// because the angles it has cleared so far are enough for the limit.
+    Angle,
+    /// Only whether the contact stays within the limit (`leading_within`).
+    Within,
+}
+
 impl EngagementScene {
     pub fn new(stock: StockSpec, supports: Vec<ClearedSweep>) -> Result<Self, String> {
         Self::new_with_cancel(stock, supports, &crate::stock::NEVER)
@@ -706,6 +717,49 @@ impl EngagementScene {
             Metric::Leading,
             cancel,
         )
+    }
+    /// Whether `check_leading` with the default options bounds the contact
+    /// along `motion` within `max_angle_deg`: the same answer, without the
+    /// angle, for callers that need nothing else.
+    ///
+    /// Only the scan for the whole motion may stop early (`Look`), and only
+    /// where the finished scan would be within the limit too. The options are
+    /// fixed because a caller's work limit could stop the finished scan where
+    /// this one has its answer already. The default one cannot: a scene holds
+    /// at most 262144 sweeps and twice as many index nodes, under a million
+    /// steps of the 20 million allowed. A motion not settled by that scan goes
+    /// on exactly as in `check_leading`, with the same work counted.
+    pub(crate) fn leading_within(
+        &self,
+        motion: &Motion,
+        radius: f64,
+        max_angle_deg: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let options = EngagementOptions::default();
+        let mut report = EMPTY_REPORT;
+        let report = self.check_metric_into::<true, true>(
+            motion,
+            radius,
+            max_angle_deg,
+            options,
+            Metric::Leading,
+            Answer::Within,
+            &mut report,
+            cancel,
+        )?;
+        let within = report.status == EngagementStatus::Bounded;
+        #[cfg(test)]
+        {
+            let full =
+                self.check_leading(motion, radius, max_angle_deg, options, &crate::stock::NEVER)?;
+            assert_eq!(
+                within,
+                full.status == EngagementStatus::Bounded,
+                "{motion:?} within {max_angle_deg}: {full:?}"
+            );
+        }
+        Ok(within)
     }
     /// Prove the opposite half of the cutter circumference empty relative to
     /// instantaneous feed over the WHOLE motion. CW spindle climb has material
@@ -1140,6 +1194,7 @@ impl EngagementScene {
             max_angle_deg,
             options,
             metric,
+            Answer::Angle,
             &mut report,
             cancel,
         )
@@ -1163,6 +1218,7 @@ impl EngagementScene {
             max_angle_deg,
             options,
             Metric::Leading,
+            Answer::Angle,
             &mut report,
             cancel,
         );
@@ -1177,6 +1233,7 @@ impl EngagementScene {
         max_angle_deg: f64,
         options: EngagementOptions,
         metric: Metric,
+        answer: Answer,
         report: &mut EngagementReport,
         cancel: &impl CancelSignal,
     ) -> Result<EngagementReport, String> {
@@ -1263,6 +1320,9 @@ impl EngagementScene {
                 options.max_work,
                 metric,
                 max_angle_deg,
+                // (A part that stopped early would leave the work limit to the
+                // parts after it otherwise than the full query does.)
+                if depth == 0 { answer } else { Answer::Angle },
                 &mut whole_side_proved,
                 parent.as_deref(),
                 hold.then_some(&mut held),
@@ -1305,6 +1365,7 @@ impl EngagementScene {
                         options.max_work,
                         metric,
                         max_angle_deg,
+                        Answer::Angle,
                         &mut whole_side_proved,
                         held.as_deref(),
                         None,
@@ -1330,6 +1391,10 @@ impl EngagementScene {
         }
         Ok(report.clone())
     }
+    /// An upper bound of the contact over `span` (rad); `None`: the work
+    /// limit came first. Asked for `Answer::Within` it may be a looser bound,
+    /// but only one that is within `max_angle_deg`, where the bound asked for
+    /// with `Answer::Angle` is too.
     #[allow(clippy::too_many_arguments)]
     fn angular_bound<const REFUTE: bool>(
         &self,
@@ -1339,6 +1404,7 @@ impl EngagementScene {
         limit: u64,
         metric: Metric,
         max_angle_deg: f64,
+        answer: Answer,
         whole_side_proved: &mut bool,
         parent: Option<&Held>,
         held: Option<&mut Option<Held>>,
@@ -1404,25 +1470,6 @@ impl EngagementScene {
             [x[0] - r - numeric, y[0] - r - numeric],
             [x[1] + r + numeric, y[1] + r + numeric],
         ];
-        let early_exit = span.a == 0. && span.b == 1. && max_angle_deg < 360.;
-        let mut interval_terms = intervals.len();
-        if early_exit && !intervals.is_empty() {
-            compact_intervals(&mut intervals);
-            let (sp, upper) = interval_metric_bound(
-                &intervals,
-                forbidden,
-                side_proved,
-                metric,
-                contact_upper,
-                interval_terms,
-            );
-            side_proved = sp;
-            if let Some(u) = sufficient_metric_bound(metric, side_proved, upper, max_angle_deg) {
-                return Ok(Some(u));
-            }
-        }
-        let mut prev_len = intervals.len();
-        let mut next_check = prev_len + 4;
         if let Metric::WrongSide { material_on_right } = metric
             && REFUTE
             && !side_proved
@@ -1445,9 +1492,15 @@ impl EngagementScene {
                 Refutation::Covered => (report.support_tests, report.index_visits) = saved,
             }
         }
+        let mut look = (answer == Answer::Within).then(|| Look::new(self.supports.len()));
         let mut stack = IndexStack::new(if parent.is_some() { &[] } else { &self.roots });
         let mut listed = parent.map_or(&[][..], |held| &held.supports).iter();
         loop {
+            if let Some(look) = &mut look
+                && let Some(upper) = look.within(&intervals, metric, contact_upper, max_angle_deg)
+            {
+                return Ok(Some(upper));
+            }
             // The whole history from the index, or what a longer stretch left.
             let (node, listed) = match (stack.pop(), listed.next()) {
                 (Some(node), _) => (node, None),
@@ -1624,7 +1677,9 @@ impl EngagementScene {
                     }
                     if sweep.abs() >= TAU && radius <= h {
                         disk_intervals(p, r, c, radius + h, pad, &mut intervals);
-                    } else if let Some(clear) = angular::arc_tube(
+                        continue;
+                    }
+                    if let Some(clear) = angular::arc_tube(
                         p,
                         r,
                         angular::ArcTube {
@@ -1641,83 +1696,61 @@ impl EngagementScene {
                         support.sector.as_ref(),
                     ) {
                         clear.append_to(&mut intervals);
-                    } else {
-                        let mut events = vec![0., TAU];
-                        circle_events(p, r, c, radius + h, &mut events);
-                        if radius > h {
-                            circle_events(p, r, c, radius - h, &mut events);
+                        continue;
+                    }
+                    let mut events = vec![0., TAU];
+                    circle_events(p, r, c, radius + h, &mut events);
+                    if radius > h {
+                        circle_events(p, r, c, radius - h, &mut events);
+                    }
+                    if sweep.abs() < TAU {
+                        for endpoint in [a, b] {
+                            circle_events(p, r, endpoint, h, &mut events);
                         }
-                        if sweep.abs() < TAU {
-                            for endpoint in [a, b] {
-                                circle_events(p, r, endpoint, h, &mut events);
+                        // Infinite ray lines include all possible angular-sector
+                        // transitions; opposite-ray roots only overpartition.
+                        let shrink = (numeric / radius).min(0.1);
+                        for theta in [
+                            angle + sweep.signum() * shrink,
+                            angle + sweep - sweep.signum() * shrink,
+                        ] {
+                            let normal = [-theta.sin(), theta.cos()];
+                            line_events(
+                                [
+                                    r * normal[0],
+                                    r * normal[1],
+                                    dot([c[0] - p[0], c[1] - p[1]], normal),
+                                ],
+                                &mut events,
+                            );
+                        }
+                    }
+                    partition(
+                        events,
+                        pad,
+                        |theta| {
+                            let q = [p[0] + r * theta.cos(), p[1] + r * theta.sin()];
+                            if sweep.abs() < TAU && (distance(q, a) < h || distance(q, b) < h) {
+                                return true;
                             }
-                            // Infinite ray lines include all possible angular-sector
-                            // transitions; opposite-ray roots only overpartition.
+                            let d = [q[0] - c[0], q[1] - c[1]];
+                            let travel = if sweep > 0. {
+                                (d[1].atan2(d[0]) - angle).rem_euclid(TAU)
+                            } else {
+                                (angle - d[1].atan2(d[0])).rem_euclid(TAU)
+                            };
                             let shrink = (numeric / radius).min(0.1);
-                            for theta in [
-                                angle + sweep.signum() * shrink,
-                                angle + sweep - sweep.signum() * shrink,
-                            ] {
-                                let normal = [-theta.sin(), theta.cos()];
-                                line_events(
-                                    [
-                                        r * normal[0],
-                                        r * normal[1],
-                                        dot([c[0] - p[0], c[1] - p[1]], normal),
-                                    ],
-                                    &mut events,
-                                );
-                            }
-                        }
-                        partition(
-                            events,
-                            pad,
-                            |theta| {
-                                let q = [p[0] + r * theta.cos(), p[1] + r * theta.sin()];
-                                if sweep.abs() < TAU && (distance(q, a) < h || distance(q, b) < h) {
-                                    return true;
-                                }
-                                let d = [q[0] - c[0], q[1] - c[1]];
-                                let travel = if sweep > 0. {
-                                    (d[1].atan2(d[0]) - angle).rem_euclid(TAU)
-                                } else {
-                                    (angle - d[1].atan2(d[0])).rem_euclid(TAU)
-                                };
-                                let shrink = (numeric / radius).min(0.1);
-                                (sweep.abs() >= TAU
-                                    || (travel > shrink && travel < sweep.abs() - shrink))
-                                    && (d[0].hypot(d[1]) - radius).abs() < h
-                            },
-                            &mut intervals,
-                        );
-                    }
-                }
-            }
-            let added = intervals.len() - prev_len;
-            if added > 0 {
-                interval_terms += added;
-                if early_exit && intervals.len() >= next_check {
-                    compact_intervals(&mut intervals);
-                    let (sp, upper) = interval_metric_bound(
-                        &intervals,
-                        forbidden,
-                        side_proved,
-                        metric,
-                        contact_upper,
-                        interval_terms,
+                            (sweep.abs() >= TAU
+                                || (travel > shrink && travel < sweep.abs() - shrink))
+                                && (d[0].hypot(d[1]) - radius).abs() < h
+                        },
+                        &mut intervals,
                     );
-                    side_proved = sp;
-                    if let Some(u) =
-                        sufficient_metric_bound(metric, side_proved, upper, max_angle_deg)
-                    {
-                        return Ok(Some(u));
-                    }
-                    next_check = intervals.len() + 6;
                 }
-                prev_len = intervals.len();
             }
         }
         intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+        let interval_terms = intervals.len();
         let upper = interval_metric_bound(
             &intervals,
             forbidden,
@@ -1741,20 +1774,77 @@ impl EngagementScene {
     }
 }
 
-/// Sort and merge overlapping intervals in place (exact union).
-fn compact_intervals(intervals: &mut Vec<[f64; 2]>) {
-    intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-    let mut write = 0usize;
-    for read in 0..intervals.len() {
-        let cur = intervals[read];
-        if write > 0 && cur[0] <= intervals[write - 1][1] {
-            intervals[write - 1][1] = intervals[write - 1][1].max(cur[1]);
-        } else {
-            intervals[write] = cur;
-            write += 1;
+/// The clear angles a scan has found so far, joined, to end one that is asked
+/// only whether the contact stays within its limit (`Answer::Within`).
+///
+/// They are joined in a list of their own: adding up joined intervals can
+/// differ in the last bits from adding them up as they were found, and the
+/// scan that goes on to its end answers with the latter.
+struct Look {
+    joined: Vec<[f64; 2]>,
+    /// How many of the scan's intervals `joined` holds.
+    taken: usize,
+    /// How many there are to be before it is worth looking again.
+    next: usize,
+    /// The intervals the bound's reserve for rounding is taken for. That
+    /// reserve grows with the intervals added up, so a scan just within the
+    /// limit half way could end just beyond it. One support adds at most 15
+    /// (a line's strip 9 and its two end disks 3 each, by `partition`), and
+    /// the trail and the stock's edges at most 14, so 16 for each support and
+    /// 16 more are not exceeded. Twice that also covers what rounding does to
+    /// the sums themselves, thousands of times less than the reserve.
+    terms: usize,
+}
+impl Look {
+    /// New intervals between two looks: few enough to stop soon, enough that
+    /// a scan that does not stop loses little by them.
+    const EVERY: usize = 6;
+
+    fn new(supports: usize) -> Self {
+        Self {
+            joined: vec![],
+            taken: 0,
+            next: 0,
+            terms: 32 * (supports + 1),
         }
     }
-    intervals.truncate(write);
+    /// The contact that is left by now, if that is within `max_angle_deg`
+    /// whatever the rest of the scan finds: what it finds only clears more.
+    fn within(
+        &mut self,
+        intervals: &[[f64; 2]],
+        metric: Metric,
+        contact_upper: f64,
+        max_angle_deg: f64,
+    ) -> Option<f64> {
+        if intervals.len() < self.next {
+            return None;
+        }
+        self.joined.extend_from_slice(&intervals[self.taken..]);
+        self.taken = intervals.len();
+        self.next = self.taken + Self::EVERY;
+        join_intervals(&mut self.joined);
+        let (side, upper) =
+            interval_metric_bound(&self.joined, None, false, metric, contact_upper, self.terms);
+        sufficient_metric_bound(metric, side, upper, max_angle_deg)
+    }
+}
+
+/// Sort intervals and join those that overlap or touch: the same angles in
+/// the fewest intervals.
+fn join_intervals(intervals: &mut Vec<[f64; 2]>) {
+    intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut kept = 0;
+    for i in 0..intervals.len() {
+        let [lo, hi] = intervals[i];
+        if kept > 0 && lo <= intervals[kept - 1][1] {
+            intervals[kept - 1][1] = intervals[kept - 1][1].max(hi);
+        } else {
+            intervals[kept] = [lo, hi];
+            kept += 1;
+        }
+    }
+    intervals.truncate(kept);
 }
 
 /// Sorted intervals joined where they meet, and what they leave open of the
@@ -4300,9 +4390,7 @@ mod full_column_tests {
     }
 
     #[test]
-    fn differential_early_exit_and_compaction_match_full_scan() {
-        // 1. compact_intervals produces the exact same merged union as merged()
-        //    on unsorted, touching, overlapping, and nested intervals.
+    fn joined_intervals_are_the_same_angles() {
         let cases: &[&[[f64; 2]]] = &[
             &[],
             &[[0.5, 1.0]],
@@ -4313,195 +4401,491 @@ mod full_column_tests {
         for raw in cases {
             let mut sorted = raw.to_vec();
             sorted.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-            let (expected_closed, expected_open) = merged(&sorted);
-            let mut compacted = raw.to_vec();
-            compact_intervals(&mut compacted);
-            let (got_closed, got_open) = merged(&compacted);
-            assert_eq!(got_closed, expected_closed);
-            assert_eq!(got_open, expected_open);
+            let mut joined = raw.to_vec();
+            join_intervals(&mut joined);
+            assert_eq!(merged(&joined), merged(&sorted));
+            assert_eq!(joined, merged(&sorted).0);
         }
+    }
 
-        // 2. Compare angular_bound with early exit (max_angle_deg < 360) against
-        //    the un-short-circuited full scan (max_angle_deg = 360) on grazing
-        //    contact, narrow passages, arcs, and engagement-limit boundaries.
-        let mk_motion = |curve: Curve| Motion {
-            id: 1,
-            operation: "diff".into(),
-            tool: "t".into(),
-            kind: MoveKind::Cut,
-            feed_mm_min: Some(100.),
-            curve,
-            axis: Default::default(),
+    /// What `full_scan` comes to.
+    struct Scan {
+        upper: f64,
+        index_visits: u64,
+        support_tests: u64,
+        intervals: usize,
+    }
+
+    /// `angular_bound` for contact angles as it was before a query could ask
+    /// for less than the angle, written out: every support in the index's
+    /// order, every interval kept as it was found, one sum at the end. It
+    /// stops only at a single sweep that is a bound within the limit by itself.
+    fn full_scan(
+        scene: &EngagementScene,
+        span: &Span<'_>,
+        r: f64,
+        metric: Metric,
+        max_angle_deg: f64,
+    ) -> Scan {
+        let mut scan = Scan {
+            upper: 0.,
+            index_visits: 0,
+            support_tests: 0,
+            intervals: 0,
         };
-        let mk_line = |a: [f64; 2], b: [f64; 2]| {
-            mk_motion(Curve::Line {
-                start: [a[0], a[1], 5.],
-                end: [b[0], b[1], 5.],
-            })
-        };
-        let mk_stock = || StockSpec {
-            version: 1,
-            units: "mm".into(),
-            min_mm: [0., 0., 0.],
-            max_mm: [200., 100., 10.],
-            cell_size_mm: 1.,
-            max_cells: 100_000,
-        };
-        let options = EngagementOptions::default();
-        let r = 5.0;
-        let scenarios: Vec<(&str, Vec<Motion>, Motion)> = vec![
-            (
-                "grazing_tiny_step",
-                vec![mk_line([-20., 50.], [220., 50.])],
-                mk_line([20., 50.002], [180., 50.002]),
-            ),
-            (
-                "grazing_medium_step",
-                vec![mk_line([-20., 50.], [220., 50.])],
-                mk_line([20., 51.5], [180., 51.5]),
-            ),
-            (
-                "narrow_passage_between_two_cleared_lanes",
-                vec![
-                    mk_line([-20., 44.0], [220., 44.0]),
-                    mk_line([-20., 56.0], [220., 56.0]),
-                ],
-                mk_line([20., 50.0], [180., 50.0]),
-            ),
-            (
-                "tight_channel_overlapping_clearances",
-                vec![
-                    mk_line([-20., 45.2], [220., 45.2]),
-                    mk_line([-20., 54.8], [220., 54.8]),
-                ],
-                mk_line([20., 50.0], [180., 50.0]),
-            ),
-            (
-                "multi_support_curved_entry",
-                (0..12)
-                    .map(|k| {
-                        let y = 30. + k as f64 * 1.8;
-                        mk_line([10., y], [190., y])
-                    })
-                    .collect(),
-                mk_motion(Curve::Arc {
-                    start: [80., 52., 5.],
-                    end: [100., 52., 5.],
-                    center: [90., 52., 5.],
-                    plane: Plane::Xy,
-                    sweep_rad: -PI,
-                }),
-            ),
+        let p3 = span.path.position((span.a + span.b) / 2.).unwrap();
+        let p = [p3[0], p3[1]];
+        let scale = span
+            .motion
+            .curve
+            .start()
+            .into_iter()
+            .chain(span.motion.curve.end())
+            .map(f64::abs)
+            .fold(r.max(1.), f64::max);
+        let numeric = 2048. * f64::EPSILON * (1. + scale + r);
+        let pad = (8. * (numeric / r).sqrt()).min(PI);
+        let mut intervals: Vec<[f64; 2]> = vec![];
+        if matches!(metric, Metric::Leading)
+            && let Some([lo, hi]) = trail_sector(span, r, pad)
+        {
+            if hi <= TAU {
+                intervals.push([lo, hi]);
+            } else {
+                intervals.push([lo, TAU]);
+                intervals.push([0., hi - TAU]);
+            }
+        }
+        let x = span.projection([1., 0.]);
+        let y = span.projection([0., 1.]);
+        let material = scene.material_bounds(p3[2]);
+        for h in [
+            [r, 0., material[0][0] - x[1] - span.error - numeric],
+            [-r, 0., x[0] - material[1][0] - span.error - numeric],
+            [0., r, material[0][1] - y[1] - span.error - numeric],
+            [0., -r, y[0] - material[1][1] - span.error - numeric],
+        ] {
+            if let Some(clear) = angular::halfplanes([h], pad) {
+                clear.append_to(&mut intervals);
+                continue;
+            }
+            let mut events = vec![0., TAU];
+            line_events(h, &mut events);
+            partition(
+                events,
+                pad,
+                |angle| h[0] * angle.cos() + h[1] * angle.sin() < h[2],
+                &mut intervals,
+            );
+        }
+        let delta = span.path.length_mm() * (span.b - span.a) / 2. + span.error;
+        let mut contact_upper = TAU;
+        let bounds = [
+            [x[0] - r - numeric, y[0] - r - numeric],
+            [x[1] + r + numeric, y[1] + r + numeric],
         ];
+        let mut stack = IndexStack::new(&scene.roots);
+        while let Some(node) = stack.pop() {
+            scan.index_visits += 1;
+            let node = &scene.index[node];
+            if node.min_floor > p3[2]
+                || (0..2)
+                    .any(|k| bounds[1][k] < node.bounds[0][k] || bounds[0][k] > node.bounds[1][k])
+            {
+                continue;
+            }
+            if let Some(children) = node.children {
+                stack.extend(children);
+                continue;
+            }
+            let support = &scene.supports[node.support.unwrap()];
+            if support.floor > p3[2] {
+                continue;
+            }
+            scan.support_tests += 1;
+            let h = support.radius - support.error - span.error - numeric;
+            if h <= 0. {
+                continue;
+            }
+            match support.shape {
+                Shape::Line { a, b, unit, length } => {
+                    if span.a == 0.
+                        && span.b == 1.
+                        && let Some((_, upper)) =
+                            whole_line_strip_bound(span, r, &support.shape, h, None, numeric, pad)
+                    {
+                        contact_upper = contact_upper.min(upper);
+                        if contact_upper.to_degrees().min(360.) <= max_angle_deg {
+                            scan.upper = contact_upper;
+                            return scan;
+                        }
+                    }
+                    let normal = [-unit[1], unit[0]];
+                    let t = span.projection(unit);
+                    let n = span.projection(normal);
+                    let ta = dot(a, unit);
+                    let na = dot(a, normal);
+                    let constraints = [
+                        [r * unit[0], r * unit[1], length - (t[1] - ta)],
+                        [-r * unit[0], -r * unit[1], t[0] - ta],
+                        [r * normal[0], r * normal[1], h - (n[1] - na)],
+                        [-r * normal[0], -r * normal[1], h + n[0] - na],
+                    ];
+                    if let Some(clear) = angular::halfplanes(constraints, pad) {
+                        clear.append_to(&mut intervals);
+                    } else {
+                        let mut events = vec![0., TAU];
+                        for c in constraints {
+                            line_events(c, &mut events);
+                        }
+                        partition(
+                            events,
+                            pad,
+                            |angle| {
+                                constraints
+                                    .iter()
+                                    .all(|c| c[0] * angle.cos() + c[1] * angle.sin() < c[2])
+                            },
+                            &mut intervals,
+                        );
+                    }
+                    for c in [a, b] {
+                        disk_intervals(p, r, c, h - delta, pad, &mut intervals);
+                    }
+                }
+                Shape::Arc {
+                    a,
+                    b,
+                    c,
+                    radius,
+                    angle,
+                    sweep,
+                } => {
+                    if sweep.abs() >= TAU && radius <= h {
+                        let disk = radius + h;
+                        if disk >= r {
+                            let q = span.farthest(c) + span.error + numeric;
+                            let upper = if q + r <= disk {
+                                return scan;
+                            } else if q == 0. {
+                                TAU
+                            } else {
+                                2. * ((disk * disk - q * q - r * r) / (2. * q * r))
+                                    .clamp(-1., 1.)
+                                    .acos()
+                            };
+                            contact_upper = contact_upper.min(upper);
+                            if contact_upper.to_degrees().min(360.) <= max_angle_deg {
+                                scan.upper = contact_upper;
+                                return scan;
+                            }
+                        }
+                    }
+                    let h = h - delta;
+                    if h <= 0. {
+                        continue;
+                    }
+                    if sweep.abs() >= TAU && radius <= h {
+                        disk_intervals(p, r, c, radius + h, pad, &mut intervals);
+                        continue;
+                    }
+                    let shrink = (numeric / radius).min(0.1);
+                    if let Some(clear) = angular::arc_tube(
+                        p,
+                        r,
+                        angular::ArcTube {
+                            start: a,
+                            end: b,
+                            center: c,
+                            radius,
+                            angle,
+                            sweep,
+                            clearance: h,
+                            shrink,
+                        },
+                        pad,
+                        support.sector.as_ref(),
+                    ) {
+                        clear.append_to(&mut intervals);
+                        continue;
+                    }
+                    let mut events = vec![0., TAU];
+                    circle_events(p, r, c, radius + h, &mut events);
+                    if radius > h {
+                        circle_events(p, r, c, radius - h, &mut events);
+                    }
+                    if sweep.abs() < TAU {
+                        for endpoint in [a, b] {
+                            circle_events(p, r, endpoint, h, &mut events);
+                        }
+                        for theta in [
+                            angle + sweep.signum() * shrink,
+                            angle + sweep - sweep.signum() * shrink,
+                        ] {
+                            let normal = [-theta.sin(), theta.cos()];
+                            line_events(
+                                [
+                                    r * normal[0],
+                                    r * normal[1],
+                                    dot([c[0] - p[0], c[1] - p[1]], normal),
+                                ],
+                                &mut events,
+                            );
+                        }
+                    }
+                    partition(
+                        events,
+                        pad,
+                        |theta| {
+                            let q = [p[0] + r * theta.cos(), p[1] + r * theta.sin()];
+                            if sweep.abs() < TAU && (distance(q, a) < h || distance(q, b) < h) {
+                                return true;
+                            }
+                            let d = [q[0] - c[0], q[1] - c[1]];
+                            let travel = if sweep > 0. {
+                                (d[1].atan2(d[0]) - angle).rem_euclid(TAU)
+                            } else {
+                                (angle - d[1].atan2(d[0])).rem_euclid(TAU)
+                            };
+                            (sweep.abs() >= TAU
+                                || (travel > shrink && travel < sweep.abs() - shrink))
+                                && (d[0].hypot(d[1]) - radius).abs() < h
+                        },
+                        &mut intervals,
+                    );
+                }
+            }
+        }
+        intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+        let (mut clear, mut end) = (0., 0.);
+        for i in &intervals {
+            if i[1] > end {
+                clear += (i[1] - f64::max(end, i[0])).max(0.);
+                end = i[1];
+            }
+        }
+        scan.intervals = intervals.len();
+        let round = 8192. * f64::EPSILON * (1. + intervals.len() as f64) * TAU;
+        scan.upper = (TAU - clear + round).clamp(0., TAU).min(contact_upper);
+        scan
+    }
 
-        for (name, cleared, test_move) in scenarios {
-            let supports: Vec<_> = cleared
-                .iter()
-                .map(|m| ClearedSweep::from_motion(m, r, 1e-5).unwrap())
-                .collect();
-            let scene = EngagementScene::new(mk_stock(), supports).unwrap();
-            let path = test_move.curve.prepare(1e-5).unwrap();
+    #[derive(Debug, Default)]
+    struct Tally {
+        /// Bounds compared, and those that are neither nothing nor the whole rim.
+        bounds: usize,
+        partial: usize,
+        /// Questions answered yes, no, and yes before the scan's end with a
+        /// looser bound than the angle.
+        yes: usize,
+        no: usize,
+        early: usize,
+    }
+
+    /// Hold both answers of `angular_bound` along `motion` against `full_scan`.
+    fn compare_answers(scene: &EngagementScene, motion: &Motion, r: f64, tally: &mut Tally) {
+        let path = motion.curve.prepare(1e-5).unwrap();
+        for (a, b) in [(0., 1.), (0., 0.5), (0.25, 0.25)] {
             let span = Span {
-                motion: &test_move,
+                motion,
                 path: &path,
-                a: 0.,
-                b: 1.,
+                a,
+                b,
                 error: 1e-5,
             };
             for metric in [Metric::Total, Metric::Leading] {
-                // Full scan (max_angle_deg = 0 disables all early exits for positive engagement).
-                let mut ref_report = EngagementReport {
-                    status: EngagementStatus::Bounded,
-                    upper_angle_deg: 0.,
-                    nodes: 0,
-                    support_tests: 0,
-                    index_visits: 0,
-                    maximum_depth: 0,
-                    reason: None,
-                };
-                let mut side = false;
-                let ref_bound_rad = scene
-                    .angular_bound::<false>(
-                        &span,
-                        r,
-                        &mut ref_report,
-                        100_000,
-                        metric,
-                        0.,
-                        &mut side,
-                        None,
-                        None,
-                        &crate::stock::NEVER,
-                    )
-                    .unwrap()
-                    .unwrap();
-                let ref_deg = ref_bound_rad.to_degrees().min(360.);
-                assert!(
-                    ref_deg > 0.,
-                    "{name} {metric:?} expected positive engagement"
-                );
-                // Check limits straddling the exact root bound (in degrees).
-                for delta in [-5.0, -0.1, -1e-4, 1e-4, 0.1, 5.0] {
-                    let limit_deg = (ref_deg + delta).clamp(0.01, 359.99);
-                    let mut fast_report = EngagementReport {
-                        status: EngagementStatus::Bounded,
-                        upper_angle_deg: 0.,
-                        nodes: 0,
-                        support_tests: 0,
-                        index_visits: 0,
-                        maximum_depth: 0,
-                        reason: None,
-                    };
-                    let mut fast_side = false;
-                    let fast_bound_rad = scene
-                        .angular_bound::<false>(
+                let ask = |answer: Answer, limit: f64| {
+                    let mut report = EMPTY_REPORT;
+                    let upper = scene
+                        .angular_bound::<true>(
                             &span,
                             r,
-                            &mut fast_report,
-                            100_000,
+                            &mut report,
+                            u64::MAX,
                             metric,
-                            limit_deg,
-                            &mut fast_side,
+                            limit,
+                            answer,
+                            &mut false,
                             None,
                             None,
                             &crate::stock::NEVER,
                         )
                         .unwrap()
                         .unwrap();
-                    let fast_deg = fast_bound_rad.to_degrees().min(360.);
-                    // Early exit is sound: it can only stop once the upper bound
-                    // is already <= limit_deg, so the root-level pass/fail
-                    // decision must match the full scan identically and never
-                    // understate the full-scan bound.
+                    (upper, report)
+                };
+                let degrees = |upper: f64| upper.to_degrees().min(360.);
+                let at = degrees(full_scan(scene, &span, r, metric, 0.).upper);
+                let mut limits = vec![0., 0.01, 360., 0.5 * at, 0.5 * (at + 360.)];
+                limits.extend([at, at.next_down(), at.next_up()]);
+                for off in [1e-9, 1e-7, 1e-4, 0.1, 5.] {
+                    limits.extend([at - off, at + off]);
+                }
+                for limit in limits.into_iter().map(|limit| limit.clamp(0., 360.)) {
+                    let told = format!("{motion:?} {a}..{b} r={r} {metric:?} limit={limit}");
+                    let full = full_scan(scene, &span, r, metric, limit);
+                    // What the reserve of a look is counted from (`Look::terms`).
+                    assert!(full.intervals <= 16 * (scene.supports.len() + 1), "{told}");
+                    let (upper, report) = ask(Answer::Angle, limit);
+                    assert_eq!(upper.to_bits(), full.upper.to_bits(), "{told}");
                     assert_eq!(
-                        fast_deg <= limit_deg,
-                        ref_deg <= limit_deg,
-                        "{name} {metric:?} limit={limit_deg} ref={ref_deg} fast={fast_deg}"
+                        (report.index_visits, report.support_tests),
+                        (full.index_visits, full.support_tests),
+                        "{told}"
                     );
-                    assert!(
-                        fast_bound_rad + 1e-9 >= ref_bound_rad,
-                        "{name} {metric:?} early exit understated bound: fast={fast_bound_rad} < ref={ref_bound_rad}"
-                    );
-                    // Also check full public check / check_leading decision agrees
-                    // on clear vs exceeded.
-                    let pub_res = match metric {
-                        Metric::Total => scene
-                            .check(&test_move, r, limit_deg, options, &crate::stock::NEVER)
-                            .unwrap(),
-                        Metric::Leading => scene
-                            .check_leading(&test_move, r, limit_deg, options, &crate::stock::NEVER)
-                            .unwrap(),
-                        Metric::WrongSide { .. } => unreachable!(),
-                    };
-                    if ref_deg <= limit_deg {
+                    tally.bounds += 1;
+                    tally.partial += usize::from(full.upper > 1e-3 && full.upper < TAU - 1e-3);
+
+                    let (loose, report) = ask(Answer::Within, limit);
+                    let yes = degrees(full.upper) <= limit;
+                    assert_eq!(degrees(loose) <= limit, yes, "{told}");
+                    if yes {
+                        tally.yes += 1;
+                        tally.early += usize::from(
+                            report.support_tests < full.support_tests && loose > full.upper,
+                        );
+                    } else {
+                        // Not settled: the same bound for the same work.
+                        tally.no += 1;
+                        assert_eq!(loose.to_bits(), full.upper.to_bits(), "{told}");
                         assert_eq!(
-                            pub_res.status,
-                            EngagementStatus::Bounded,
-                            "{name} {limit_deg}"
+                            (report.index_visits, report.support_tests),
+                            (full.index_visits, full.support_tests),
+                            "{told}"
                         );
                     }
                 }
             }
         }
+    }
+
+    fn cut(curve: Curve) -> Motion {
+        Motion {
+            id: 1,
+            operation: "o".into(),
+            tool: "t".into(),
+            kind: MoveKind::Cut,
+            curve,
+            feed_mm_min: Some(100.),
+            axis: Default::default(),
+        }
+    }
+
+    fn cut_line(a: Point, b: Point) -> Motion {
+        cut(Curve::Line {
+            start: [a[0], a[1], 5.],
+            end: [b[0], b[1], 5.],
+        })
+    }
+
+    fn cut_arc(start: Point, radius: f64, phase: f64, sweep: f64) -> Motion {
+        let c = [
+            start[0] - radius * phase.cos(),
+            start[1] - radius * phase.sin(),
+        ];
+        let end = if sweep.abs() >= TAU {
+            start
+        } else {
+            [
+                c[0] + radius * (phase + sweep).cos(),
+                c[1] + radius * (phase + sweep).sin(),
+            ]
+        };
+        cut(Curve::Arc {
+            start: [start[0], start[1], 5.],
+            end: [end[0], end[1], 5.],
+            center: [c[0], c[1], 5.],
+            plane: Plane::Xy,
+            sweep_rad: sweep,
+        })
+    }
+
+    #[test]
+    fn the_angle_is_the_full_scans_and_within_answers_the_same_question() {
+        let spec = |min: [f64; 3], max: [f64; 3]| StockSpec {
+            version: 1,
+            units: "mm".into(),
+            min_mm: min,
+            max_mm: max,
+            cell_size_mm: 1.,
+            max_cells: 100_000,
+        };
+        let mut tally = Tally::default();
+
+        // Grazing contact, narrow passages and an arc into cleared lanes.
+        let lane = |y: f64| cut_line([-20., y], [220., y]);
+        let across = |y: f64| cut_line([20., y], [180., y]);
+        let lanes: Vec<Motion> = (0..12)
+            .map(|k| 30. + k as f64 * 1.8)
+            .map(|y| cut_line([10., y], [190., y]))
+            .collect();
+        for (cleared, motion) in [
+            (vec![lane(50.)], across(50.002)),
+            (vec![lane(50.)], across(51.5)),
+            (vec![lane(44.), lane(56.)], across(50.)),
+            (vec![lane(45.2), lane(54.8)], across(50.)),
+            (lanes, cut_arc([80., 52.], 10., PI, -PI)),
+        ] {
+            let supports = cleared
+                .iter()
+                .map(|m| ClearedSweep::from_motion(m, 5., 1e-5).unwrap())
+                .collect();
+            let scene =
+                EngagementScene::new(spec([0., 0., 0.], [200., 100., 10.]), supports).unwrap();
+            compare_answers(&scene, &motion, 5., &mut tally);
+        }
+
+        // Strokes and arcs over random cuts, up to the stock's edges and
+        // beyond them.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut stroke = |wide: f64| {
+            let start = [wide * (2. * next() - 1.), wide * (2. * next() - 1.)];
+            if next() < 0.5 {
+                let (t, l) = (TAU * next(), 0.05 + 4. * next());
+                cut_line(start, [start[0] + l * t.cos(), start[1] + l * t.sin()])
+            } else {
+                let sweep = if next() < 0.2 {
+                    TAU
+                } else {
+                    3. * (2. * next() - 1.)
+                };
+                cut_arc(start, 0.2 + 2. * next(), TAU * next(), sweep)
+            }
+        };
+        for round in 0..60 {
+            let supports = (0..5 + round)
+                .filter_map(|i| {
+                    ClearedSweep::from_motion(&stroke(5.), 0.6 + 0.1 * (i % 9) as f64, 1e-5).ok()
+                })
+                .collect();
+            let scene =
+                EngagementScene::new(spec([-5., -5., 0.], [5., 5., 10.]), supports).unwrap();
+            for i in 0..8 {
+                let (motion, r) = (stroke(6.5), 0.5 + 0.15 * i as f64);
+                compare_answers(&scene, &motion, r, &mut tally);
+                // The whole query, parts and all: `leading_within` holds its
+                // answer against `check_leading` in a test build.
+                if i < 2 {
+                    let options = EngagementOptions::default();
+                    let never = &crate::stock::NEVER;
+                    let whole = scene
+                        .check_leading(&motion, r, 360., options, never)
+                        .unwrap()
+                        .upper_angle_deg;
+                    for limit in [whole, whole.next_down().max(0.), 0.9 * whole, 0.01] {
+                        scene.leading_within(&motion, r, limit, never).unwrap();
+                    }
+                }
+            }
+        }
+        assert!(tally.partial > 5000, "{tally:?}");
+        assert!(tally.yes > 5000 && tally.no > 5000, "{tally:?}");
+        assert!(tally.early > 500, "{tally:?}");
     }
 }

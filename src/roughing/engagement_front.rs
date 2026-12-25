@@ -415,11 +415,12 @@ impl LinkQueue for std::collections::BinaryHeap<(std::cmp::Reverse<u64>, usize)>
         std::collections::BinaryHeap::pop(self).map(|(key, cell)| (key.0, cell))
     }
 }
-/// The same order from bands one cell of distance wide. A cell is pushed
-/// with a distance at least one whole cell beyond that of the cell being
-/// expanded, so into a later band than the one being taken from: when a
-/// band's turn comes it is complete, and sorted once it gives its cells in
-/// the heap's order.
+/// The same order from bands a sixteenth of a cell of distance wide. A cell
+/// is pushed with a distance at least one whole cell beyond that of the cell
+/// being expanded, so into a later band than the one being taken from: when
+/// a band's turn comes it is complete, and sorted once it gives its cells in
+/// the heap's order. (Bands a whole cell wide would do for that; narrow ones
+/// make many short lists to sort instead of a few long ones.)
 #[derive(Default)]
 struct LinkBuckets {
     bands: Vec<Vec<(u64, usize)>>,
@@ -430,9 +431,6 @@ struct LinkBuckets {
 }
 impl LinkQueue for LinkBuckets {
     fn push(&mut self, key: u64, cell: usize) {
-        // 1/16-cell bands (64 ticks of 1/1024): every pushed step adds at
-        // least 1024 ticks (16 bands), so band >= next still holds while
-        // keeping per-band sorts ~16x smaller.
         let band = (key >> 6) as usize;
         debug_assert!(band >= self.next || self.next == 0);
         if band >= self.bands.len() {
@@ -526,9 +524,10 @@ enum PassOutcome {
     Sliver(String),
 }
 
-/// What a link search answers: the settled distance of every cell (in cells,
-/// `INFINITY` for one it never reached), the cell each was reached from
-/// (`usize::MAX` for one it never reached), and the distance at the goal when
+/// What a link search answers: the shortest distance it found to each cell
+/// (in cells, `INFINITY` for one it never entered: out of reach, or on no way
+/// that can come to the goal within the limit), the cell each was reached from
+/// (`usize::MAX` for one it never entered), and the distance at the goal when
 /// the search settled it (`None`: it stopped short).
 type LinkSearch = (Vec<f64>, Vec<usize>, Option<f64>);
 
@@ -537,6 +536,15 @@ type LinkSearch = (Vec<f64>, Vec<usize>, Option<f64>);
 /// cell is queued at least 1024 (a straight step) or 1448 (a diagonal one:
 /// 1024 times the square root of 2, rounded down) beyond the cell it was
 /// reached from: `LINK_DIAGONAL` names the latter.
+///
+/// A step to a cell from which even the way with nothing in it
+/// (`link_distance`) comes to the goal beyond `limit` is not made. That
+/// changes nothing about a goal within the limit, neither its distance nor
+/// the cells behind it: whatever descends from such a cell is beyond the limit
+/// at the goal too, a longer way to a cell never takes the place of a shorter
+/// one, and the queue hands out the others in the same order without it
+/// (`link_search_whole` makes every step; the reasoning is that of the
+/// corridor in `routed_link`).
 ///
 /// The search takes cells until it ends; cancellation is observed every
 /// 4096 cells (#312). A cancelled search is an error, never a missing link:
@@ -555,11 +563,7 @@ fn link_search(
     let mut prev = vec![usize::MAX; n];
     let mut at_goal = None;
     let (goal_i, goal_j) = (goal % size[0], goal / size[0]);
-    let limit_ticks = if limit.is_finite() {
-        Some((limit * 1024.).ceil() as u64 + 1)
-    } else {
-        None
-    };
+    let farthest = farthest_key(limit);
     dist[start] = 0.;
     queue.push(0, start);
     let mut taken = 0usize;
@@ -601,9 +605,7 @@ fn link_search(
                 continue;
             }
             let key = (nd * 1024.) as u64;
-            if let Some(cap) = limit_ticks
-                && key + link_distance(ni.abs_diff(goal_i), nj.abs_diff(goal_j)) > cap
-            {
+            if key + link_distance(ni.abs_diff(goal_i), nj.abs_diff(goal_j)) > farthest {
                 continue;
             }
             if !enter(ni, nj, d) {
@@ -615,6 +617,103 @@ fn link_search(
         }
     }
     Ok((dist, prev, at_goal))
+}
+
+/// A distance in the queue that no way within `limit` cells has at the goal,
+/// one unit clear of rounding: any way farther than this is longer.
+fn farthest_key(limit: f64) -> u64 {
+    // (An infinite limit is the largest whole number.)
+    ((limit * 1024.).ceil() as u64).saturating_add(1)
+}
+
+/// `link_search` by its definition: a heap for the queue, and every step made
+/// that `enter` allows.
+#[cfg(test)]
+fn link_search_whole(
+    size: [usize; 2],
+    start: usize,
+    goal: usize,
+    limit: f64,
+    enter: impl Fn(usize, usize, f64) -> bool,
+) -> LinkSearch {
+    let n = size[0] * size[1];
+    let mut dist = vec![f64::INFINITY; n];
+    let mut prev = vec![usize::MAX; n];
+    let mut queue = std::collections::BinaryHeap::<(std::cmp::Reverse<u64>, usize)>::new();
+    dist[start] = 0.;
+    LinkQueue::push(&mut queue, 0, start);
+    while let Some((d, k)) = LinkQueue::pop(&mut queue) {
+        let d = d as f64 / 1024.;
+        if d > dist[k] + 1e-9 {
+            continue;
+        }
+        if k == goal || d > limit {
+            return (dist, prev, (k == goal).then_some(d));
+        }
+        let (i, j) = ((k % size[0]) as i64, (k / size[0]) as i64);
+        for (di, dj, step) in [
+            (1, 0, 1.),
+            (-1, 0, 1.),
+            (0, 1, 1.),
+            (0, -1, 1.),
+            (1, 1, std::f64::consts::SQRT_2),
+            (1, -1, std::f64::consts::SQRT_2),
+            (-1, 1, std::f64::consts::SQRT_2),
+            (-1, -1, std::f64::consts::SQRT_2),
+        ] {
+            let (ni, nj) = (i + di, j + dj);
+            if ni < 0 || nj < 0 || ni >= size[0] as i64 || nj >= size[1] as i64 {
+                continue;
+            }
+            let (ni, nj) = (ni as usize, nj as usize);
+            let nk = nj * size[0] + ni;
+            let nd = d + step;
+            if nd >= dist[nk] || nd.is_nan() || !enter(ni, nj, d) {
+                continue;
+            }
+            dist[nk] = nd;
+            prev[nk] = k;
+            LinkQueue::push(&mut queue, (nd * 1024.) as u64, nk);
+        }
+    }
+    (dist, prev, None)
+}
+
+/// Whether a search came to the same as the whole one with the same `limit`:
+/// for the start and every cell whose shortest way can still come to the goal
+/// within it, the distance to the bit and the cell it was reached from, and
+/// nothing for any other cell. A goal within the limit and all cells behind it
+/// are among the former.
+#[cfg(test)]
+fn assert_link_search_is_whole(
+    found: &LinkSearch,
+    whole: &LinkSearch,
+    size: [usize; 2],
+    (start, goal): (usize, usize),
+    limit: f64,
+) {
+    let (hi, hj) = (goal % size[0], goal / size[0]);
+    for (k, &d) in whole.0.iter().enumerate() {
+        let left = link_distance((k % size[0]).abs_diff(hi), (k / size[0]).abs_diff(hj));
+        let matters =
+            k == start || d.is_finite() && (d * 1024.) as u64 + left <= farthest_key(limit);
+        let want = if matters {
+            (d.to_bits(), whole.1[k])
+        } else {
+            (f64::INFINITY.to_bits(), usize::MAX)
+        };
+        assert_eq!(
+            (found.0[k].to_bits(), found.1[k]),
+            want,
+            "cell {k} of {size:?}, goal {goal}, limit {limit}"
+        );
+    }
+    let settled = |at: Option<f64>| at.filter(|&d| d <= limit).map(f64::to_bits);
+    assert_eq!(
+        settled(found.2),
+        settled(whole.2),
+        "goal {goal}, limit {limit}"
+    );
 }
 
 /// What a diagonal step adds at least to a cell's distance in a link
@@ -1948,12 +2047,7 @@ fn area(cells: &[Point], p: Point, r: f64, c: f64) -> f64 {
             n += 1.;
             continue;
         }
-        let d = if d2.is_normal() {
-            d2.sqrt()
-        } else {
-            dx.hypot(dy)
-        };
-        n += ((r - d) / c + 0.5).clamp(0., 1.);
+        n += ((r - dx.hypot(dy)) / c + 0.5).clamp(0., 1.);
     }
     #[cfg(test)]
     assert_eq!((n * c * c).to_bits(), area_plain(cells, p, r, c).to_bits());
@@ -2062,12 +2156,7 @@ fn area_of(cells: &[LoadCell], p: Point, r: f64, c: f64) -> f64 {
             n += 1.;
             continue;
         }
-        let d = if d2.is_normal() {
-            d2.sqrt()
-        } else {
-            dx.hypot(dy)
-        };
-        n += ((r - d) / c + 0.5).clamp(0., 1.);
+        n += ((r - dx.hypot(dy)) / c + 0.5).clamp(0., 1.);
     }
     n * c * c
 }
@@ -2119,18 +2208,18 @@ fn step_load_of(cells: &[LoadCell], p: Point, u: Point, r: f64, c: f64) -> (f64,
             inside += 1.;
             continue;
         }
-        let fwd = v[0] * u[0] + v[1] * u[1] >= 0.;
-        if !fwd && d2 >= area_none {
+        let ahead = v[0] * u[0] + v[1] * u[1] >= 0.;
+        // Behind the cutter a cell counts in the area only, and from half a
+        // cell outside the rim (`area_none`, clear of rounding) its count
+        // there clamps to 0: adding that changes no bit of a sum that starts
+        // at 0 and never falls.
+        if !ahead && d2 >= area_none {
             continue;
         }
-        let d = if d2.is_normal() {
-            d2.sqrt()
-        } else {
-            v[0].hypot(v[1])
-        };
+        let d = v[0].hypot(v[1]);
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
-        if fwd {
+        if ahead {
             let [near, far] = ring_counts(d, within, r, c);
             rings[0] += near;
             rings[1] += far;
@@ -2200,13 +2289,7 @@ fn smoothing_band(r: f64, c: f64, outside: f64) -> (f64, f64) {
 fn area_plain(cells: &[Point], p: Point, r: f64, c: f64) -> f64 {
     let mut n = 0.;
     for q in cells {
-        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-        let d2 = dx * dx + dy * dy;
-        let d = if d2.is_normal() {
-            d2.sqrt()
-        } else {
-            dx.hypot(dy)
-        };
+        let d = (q[0] - p[0]).hypot(q[1] - p[1]);
         n += ((r - d) / c + 0.5).clamp(0., 1.);
     }
     n * c * c
@@ -2239,11 +2322,7 @@ fn step_load(cells: &[Point], p: Point, u: Point, r: f64, c: f64) -> (f64, f64) 
             inside += 1.;
             continue;
         }
-        let d = if d2.is_normal() {
-            d2.sqrt()
-        } else {
-            v[0].hypot(v[1])
-        };
+        let d = v[0].hypot(v[1]);
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
         if v[0] * u[0] + v[1] * u[1] >= 0. {
@@ -2270,12 +2349,7 @@ fn step_load_plain(cells: &[Point], p: Point, u: Point, r: f64, c: f64) -> (f64,
     let (mut inside, mut rings) = (0., [0.; 2]);
     for q in cells {
         let v = [q[0] - p[0], q[1] - p[1]];
-        let d2 = v[0] * v[0] + v[1] * v[1];
-        let d = if d2.is_normal() {
-            d2.sqrt()
-        } else {
-            v[0].hypot(v[1])
-        };
+        let d = v[0].hypot(v[1]);
         let within = ((r - d) / c + 0.5).clamp(0., 1.);
         inside += within;
         if v[0] * u[0] + v[1] * u[1] >= 0. {
@@ -4550,6 +4624,8 @@ impl EngagementFrontPlan {
                 + link_distance(i.abs_diff(ha), j.abs_diff(hb))
                 <= corridor
         };
+        // (Asked for nothing beyond the corridor's own limit, which `settled`
+        // refuses below.)
         let narrow = link_search(
             LinkBuckets::default(),
             size,
@@ -4566,7 +4642,7 @@ impl EngagementFrontPlan {
         if settled {
             shortcut_taken(2);
         }
-        let (dist, prev, _) = if settled {
+        let found = if settled {
             narrow
         } else {
             link_search(
@@ -4581,12 +4657,15 @@ impl EngagementFrontPlan {
         };
         #[cfg(test)]
         {
-            // The definition: the whole window, from a heap.
-            let heap = std::collections::BinaryHeap::new();
-            let (d, p, _) = link_search(heap, size, start, goal, limit, enter, &NeverCancelled)
-                .expect("uncancelled");
-            assert_eq!(dist[goal].to_bits(), d[goal].to_bits());
-            if dist[goal].is_finite() {
+            // The definition: the whole window, from a heap, no step left out.
+            // A goal beyond the link's length may have a distance there and
+            // none here: it is no link either way.
+            let whole = link_search_whole(size, start, goal, limit, enter);
+            let ((dist, prev, _), (d, p, _)) = (&found, &whole);
+            let a_link = |d: f64| d.is_finite() && d * c <= max_len;
+            assert_eq!(a_link(dist[goal]), a_link(d[goal]));
+            if a_link(dist[goal]) {
+                assert_eq!(dist[goal].to_bits(), d[goal].to_bits());
                 let (mut a, mut b) = (goal, goal);
                 while a != start {
                     (a, b) = (prev[a], p[b]);
@@ -4594,9 +4673,10 @@ impl EngagementFrontPlan {
                 }
             }
             if !settled {
-                assert!(prev == p);
+                assert_link_search_is_whole(&found, &whole, size, (start, goal), limit);
             }
         }
+        let (dist, prev, _) = found;
         #[cfg(test)]
         assert!(!out_of_reach || !dist[goal].is_finite() || dist[goal] * c > max_len);
         if !dist[goal].is_finite() || dist[goal] * c > max_len {
@@ -5759,9 +5839,7 @@ impl EngagementFrontPlan {
         if tests::review_reasons(&motion).is_some() {
             return Ok(false);
         }
-        let options = EngagementOptions::default();
-        let report = scene.check_leading(&motion, self.r, NO_CONTACT_DEG, options, cancel)?;
-        Ok(report.status == EngagementStatus::Bounded)
+        scene.leading_within(&motion, self.r, NO_CONTACT_DEG, cancel)
     }
 
     /// `s` at this level as a link at the cutting feed.
@@ -6005,14 +6083,8 @@ impl EngagementFrontPlan {
                 let reaches = gone
                     .iter()
                     .any(|[a, b]| (0..2).all(|k| low[k] <= b[k] + near && a[k] <= high[k] + near));
-                let options = EngagementOptions::default();
                 let motion = self.link_motion(s);
-                if reaches
-                    && scene
-                        .check_leading(&motion, self.r, limit, options, cancel)?
-                        .status
-                        != EngagementStatus::Bounded
-                {
+                if reaches && !scene.leading_within(&motion, self.r, limit, cancel)? {
                     proven = false;
                     break;
                 }
@@ -9894,6 +9966,151 @@ mod tests {
             }
             assert!(runs > 100, "{runs}");
         }
+    }
+
+    /// The load sums take every distance with `hypot`. The root of the sum of
+    /// the squares can be the next number to it, and the steering bisects on
+    /// these sums, so one bit of one of them can move a path. The formulas are
+    /// written out here once more, with either distance, so that nothing the
+    /// sums and their references share can change both.
+    #[test]
+    fn load_sums_measure_every_distance_with_hypot() {
+        type Distance = fn(f64, f64) -> f64;
+        fn sums(cells: &[Point], p: Point, u: Point, r: f64, c: f64, far: Distance) -> [u64; 2] {
+            let (mut inside, mut first, mut second) = (0f64, 0f64, 0f64);
+            for q in cells {
+                let v = [q[0] - p[0], q[1] - p[1]];
+                let d = far(v[0], v[1]);
+                let within = ((r - d) / c + 0.5).clamp(0., 1.);
+                inside += within;
+                if v[0] * u[0] + v[1] * u[1] >= 0. {
+                    let one = ((r + c - d) / c + 0.5).clamp(0., 1.);
+                    let two = ((r + 2. * c - d) / c + 0.5).clamp(0., 1.);
+                    first += one - within;
+                    second += two - one;
+                }
+            }
+            let near = first * c / (r + c / 2.);
+            let next = second * c / (r + 1.5 * c);
+            let contact = near - 0.5 * (next - near).max(0.);
+            [(inside * c * c).to_bits(), contact.to_bits()]
+        }
+        let mut random = Random(761);
+        // Sums that the other distance would have changed.
+        let mut changed = [0; 2];
+        for (r, c, ds) in [(1., 0.05, 0.15), (6., 1. / 6., 0.72), (5., 0.25, 0.75)] {
+            let n = (2. * r / c) as i64;
+            for _ in 0..40 {
+                let p = [random.next() - 0.5, random.next() - 0.5];
+                // Material all round, here and there a cell of it missing.
+                let mut cells = vec![];
+                for (i, j) in (-n..n).flat_map(|i| (-n..n).map(move |j| (i, j))) {
+                    if random.next() < 0.9 {
+                        cells.push([(i as f64 + 0.5) * c, (j as f64 + 0.5) * c]);
+                    }
+                }
+                let mut near = vec![];
+                step_cells(&cells, p, ds, r, c, &mut near);
+                for _ in 0..8 {
+                    let t = std::f64::consts::TAU * random.next();
+                    let u = [t.cos(), t.sin()];
+                    let q = [p[0] + ds * u[0], p[1] + ds * u[1]];
+                    let want = sums(&cells, q, u, r, c, f64::hypot);
+                    let bits = |load: (f64, f64)| [load.0.to_bits(), load.1.to_bits()];
+                    assert_eq!(bits(step_load_of(&near, q, u, r, c)), want);
+                    assert_eq!(bits(step_load(&cells, q, u, r, c)), want);
+                    assert_eq!(area_of(&near, q, r, c).to_bits(), want[0]);
+                    assert_eq!(area(&cells, q, r, c).to_bits(), want[0]);
+                    let root = sums(&cells, q, u, r, c, |x, y| (x * x + y * y).sqrt());
+                    for (n, (a, b)) in changed.iter_mut().zip(root.iter().zip(&want)) {
+                        *n += usize::from(a != b);
+                    }
+                }
+            }
+        }
+        assert!(changed.iter().all(|&n| n > 0), "{changed:?}");
+    }
+
+    /// A link search that leaves out the steps from which the goal is out of
+    /// the limit against the one that makes them all (`link_search_whole`):
+    /// round obstacles, over open windows with many ways of one length, and
+    /// for goals just inside and just outside the limit.
+    #[test]
+    fn a_link_search_without_hopeless_steps_is_the_whole_one() {
+        let mut random = Random(7610);
+        let (mut links, mut none, mut left_out) = (0, 0, 0);
+        for round in 0..240 {
+            let size = [
+                3 + (random.next() * 60.) as usize,
+                3 + (random.next() * 40.) as usize,
+            ];
+            let n = size[0] * size[1];
+            let (start, goal) = (random.below(n), random.below(n));
+            // Every third window is open; every third has walls across it with
+            // two gaps as far from the middle row, the rest scattered cells.
+            let blocked: Vec<bool> = (0..n)
+                .map(|k| {
+                    let (i, j) = (k % size[0], k / size[0]);
+                    match round % 3 {
+                        0 => false,
+                        1 => i % 9 == 4 && j != 1 && j + 2 != size[1],
+                        _ => random.next() < 0.3,
+                    }
+                })
+                .collect();
+            // Near the start more cells may be entered, as in `routed_link`.
+            let enter = |i: usize, j: usize, d: f64| {
+                let k = j * size[0] + i;
+                k == goal || !blocked[k] || (d < 3. && k.is_multiple_of(2))
+            };
+            let open = link_search_whole(size, start, goal, f64::INFINITY, enter);
+            let bare = link_distance(
+                (start % size[0]).abs_diff(goal % size[0]),
+                (start / size[0]).abs_diff(goal / size[0]),
+            ) as f64
+                / 1024.;
+            let mut limits = vec![f64::INFINITY, 0., bare, 1.5 * bare, 20. * random.next()];
+            if let Some(at) = open.2 {
+                let way = open.0[goal];
+                for d in [at, way] {
+                    limits.extend([d, d.next_down().max(0.), d.next_up()]);
+                    for off in [1e-9, 0.5 / 1024., 1. / 1024., 2.5 / 1024., 0.3, 1.] {
+                        limits.extend([(d - off).max(0.), d + off]);
+                    }
+                }
+            }
+            for limit in limits {
+                let whole = link_search_whole(size, start, goal, limit, enter);
+                let heap = std::collections::BinaryHeap::<(std::cmp::Reverse<u64>, usize)>::new();
+                let buckets = LinkBuckets::default();
+                let found = link_search(buckets, size, start, goal, limit, enter, &NeverCancelled)
+                    .expect("uncancelled");
+                let by_heap = link_search(heap, size, start, goal, limit, enter, &NeverCancelled)
+                    .expect("uncancelled");
+                for search in [&found, &by_heap] {
+                    assert_link_search_is_whole(search, &whole, size, (start, goal), limit);
+                    let linked = |s: &LinkSearch| s.0[goal].is_finite() && s.0[goal] <= limit;
+                    assert_eq!(linked(search), linked(&whole));
+                    if linked(&whole) {
+                        assert_eq!(search.0[goal].to_bits(), whole.0[goal].to_bits());
+                        let (mut a, mut b) = (goal, goal);
+                        while a != start {
+                            (a, b) = (search.1[a], whole.1[b]);
+                            assert_eq!(a, b, "the cells behind the goal");
+                        }
+                    }
+                }
+                if whole.0[goal].is_finite() && whole.0[goal] <= limit {
+                    links += 1;
+                } else {
+                    none += 1;
+                }
+                let entered = |s: &LinkSearch| s.0.iter().filter(|d| d.is_finite()).count();
+                left_out += entered(&whole) - entered(&found);
+            }
+        }
+        assert!(links > 500 && none > 500, "{links} links, {none} without");
+        assert!(left_out > 1000, "{left_out}");
     }
 
     /// The contact a step reads off the grid against its closed form. The
