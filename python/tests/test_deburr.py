@@ -153,6 +153,48 @@ def break_against_fillet(solid, edges, motions, ball, radius):
     return beyond, short
 
 
+def deepest_past_fillets(solid, edges, motions, ball, radius):
+    """How deep the tool goes into the part as CadQuery finishes it, mm (0: no deeper than 0.004): over points of the
+    solid with each edge filleted by itself, those no other edge's fillet takes away. Unlike ``break_against_fillet``
+    it holds where the faces bend across the break, and at corners, where one break runs into the next."""
+    import numpy as np
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.gp import gp_Pnt
+    from OCP.TopAbs import TopAbs_OUT
+
+    shape = solid.val()
+    filleted = [shape.fillet(radius, [shape.Edges()[int(e.id.split("-")[1])]]) for e in edges]
+    assert all(f.isValid() and f.Volume() < shape.Volume() for f in filleted)
+    inside = [BRepClass3d_SolidClassifier(f.Solids()[0].wrapped) for f in filleted]
+    places = []
+    for m in motions:
+        if m["kind"] != "rapid":
+            a, b = np.array(m["curve"]["start"]), np.array(m["curve"]["end"])
+            n = max(2, int(np.linalg.norm(b - a) / 0.04) + 1)
+            places.append(a + (b - a) * np.linspace(0, 1, n)[:, None])
+    places = np.concatenate(places) + [0, 0, ball]
+    places = places[places[:, 2] < shape.BoundingBox().zmax + ball]
+    worst = 0.0
+    for f in filleted:
+        vertices, triangles = f.tessellate(0.002, 0.05)
+        vertices = np.array([v.toTuple() for v in vertices])
+        points = np.concatenate([vertices, vertices[np.array(triangles)].mean(1)])
+        for part in np.array_split(points, len(points) // 400 + 1):
+            d = places[None] - part[:, None]
+            across = np.hypot(d[..., 0], d[..., 1])
+            depth = ball - np.where(d[..., 2] < 0, across, np.hypot(across, d[..., 2])).min(1)
+            for i in np.argsort(-depth):
+                if depth[i] <= max(worst, 0.004):
+                    break
+                for c in inside:
+                    c.Perform(gp_Pnt(*map(float, part[i])), 2e-3)
+                    if c.State() == TopAbs_OUT:
+                        break
+                else:
+                    worst = float(depth[i])
+    return worst
+
+
 class DeburrTest(unittest.TestCase):
     def test_pocketed_part_edges_are_broken_and_concave_edges_reported(self):
         from camlib.cadquery import deburr_levels, export_floor_region, export_surface_mesh
@@ -648,6 +690,84 @@ class DeburrTest(unittest.TestCase):
                 beyond, short = break_against_fillet(solid, edges, motions, 1.5, 0.8)
                 self.assertLess(beyond, 0.01)
                 self.assertLess(short, 0.02)
+                with work.post("top", machine=machine_for(work)) as posted:
+                    posted.wait()
+                    status = posted.posting_status()
+                self.assertEqual(status.get("error"), None, status)
+
+    def test_breaks_keep_inside_the_fillet_where_faces_bend_and_run_to_the_corners(self):
+        from support.curved_solid import machine_for
+
+        from camlib.cadquery import deburr_edges, export_surface_mesh
+
+        cone = cq.Workplane("XY").center(20, 15).circle(19).workplane(offset=16).circle(7).loft()
+        # The hole's wall bends into the break: sized between flat planes it
+        # would go 0.038 mm past the fillet.
+        hole = cone.cut(cq.Workplane("XY").center(27, 15).circle(4).extrude(30))
+        # Three broken edges meet at each of its corners.
+        boss = cone.intersect(cq.Workplane("XY").center(23, 17).circle(5.5).extrude(30))
+        # Straight edges beside a round top, higher than the ball's centre.
+        bar = cq.Workplane("YZ").center(15, -8).circle(22).extrude(40)
+        bar = bar.intersect(cq.Workplane("XY").box(40, 30, 40, centered=False))
+        for name, solid, diameter, radius, cell in (
+            ("hole", hole, 2, 0.9, 0.2),
+            ("boss", boss, 3, 0.6, 0.2),
+            ("bar", bar, 4, 0.3, 0.2),
+        ):
+            with self.subTest(name):
+                solid = cq.Workplane(solid.val())
+                edges = tuple(
+                    e for e in deburr_edges(solid) if e.kind != "vertical" and min(p[2] for p in e.points) > 1
+                )
+                ball = ToolAssembly(
+                    "ball",
+                    BallEndMill("ball", diameter=diameter, flute_length=20, overall_length=60),
+                    30,
+                    70,
+                    (HolderSection(30, 70, 8, 16),),
+                )
+                box = solid.val().BoundingBox()
+                deburr = Deburr(
+                    "deburr",
+                    ball,
+                    export_surface_mesh(solid, max_error_mm=0.002),
+                    (),
+                    None,
+                    box.zmax + 10,
+                    tip_clearance_mm=0.05,
+                    break_radius_mm=radius,
+                    edges=edges,
+                    feed_mm_min=600,
+                    plunge_mm_min=200,
+                    spindle_rpm=10000,
+                    tool_number=1,
+                    length_register=1,
+                    coolant="flood",
+                )
+                setup = Setup(
+                    "top",
+                    StockSpec((box.xmin - 3, box.ymin - 3, 0), (box.xmax + 3, box.ymax + 3, box.zmax), cell),
+                    (ball,),
+                    (OperationNode(deburr, sources=()),),
+                    (box.xmin - 3, box.ymin - 3, box.zmax + 20),
+                )
+                work = Job("bent", "1", (setup,))
+                report, motions = None, []
+                with work.regenerate() as run:
+                    for event in run:
+                        update = event.update
+                        if not isinstance(update, OperationUpdate):
+                            motions.append(update.motion)
+                        elif update.stage == "end":
+                            report = update.report
+                broken = [e for e, k in zip(edges, report["edges"], strict=True) if k["cut_length_mm"] > 0]
+                if name == "hole":
+                    # Steep on its lower side, where a break that wide does not fit.
+                    self.assertEqual(report["edges"][1]["status"], "cut")
+                    self.assertTrue(all(k["cut_length_mm"] > 0.5 for k in report["edges"]), report["edges"])
+                else:
+                    self.assertEqual([k["status"] for k in report["edges"]], ["cut"] * len(edges), report["edges"])
+                self.assertLess(deepest_past_fillets(solid, broken, motions, diameter / 2, radius), 0.012)
                 with work.post("top", machine=machine_for(work)) as posted:
                     posted.wait()
                     status = posted.posting_status()

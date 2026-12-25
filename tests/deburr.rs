@@ -924,6 +924,7 @@ fn sloped_edges_are_broken_with_a_ball_and_every_listed_edge_is_accounted_for() 
         normals,
         planar: [true, true],
  face_normals: vec![],
+ face_bends: vec![],
     };
     let edges = vec![
         edge(
@@ -1092,6 +1093,7 @@ fn corners(outline: &[[f64; 2]], z0: f64, z1: f64) -> Vec<(camlib::deburr::Debur
                 normals: [m1, m2],
                 planar: [true, true],
  face_normals: vec![],
+ face_bends: vec![],
             };
             (
                 edge,
@@ -1390,6 +1392,19 @@ fn slanted_boss(count: usize) -> (camlib::deburr::DeburrEdge, Vec<[Vec3; 3]>) {
                 [top, [(p[0] - 20.) / 9., (p[1] - 15.) / 9., 0.]]
             })
             .collect(),
+        // A cylinder falls away by 1/9 for a step round it: of a step along
+        // the edge as much as is level, and of one square to it, away from the
+        // top, the rest.
+        face_bends: (0..=count)
+            .map(|i| {
+                let p = at(i, count, None);
+                let n = [(p[0] - 20.) / 9., (p[1] - 15.) / 9.];
+                let v = [-top[2] * n[1], top[2] * n[0], top[0] * n[1]];
+                let l = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                let (level, up) = (top[2] / l, v[2] / l);
+                [[0.; 2], [-up * up / 9., -up * level / 9.]]
+            })
+            .collect(),
     };
     let n = 720;
     let mut mesh = vec![];
@@ -1486,11 +1501,12 @@ fn a_curved_edge_is_broken_all_round_to_its_size() {
         let plan = plan(count, &|op| {
             if bare {
                 op.edges[0].face_normals.clear();
+                op.edges[0].face_bends.clear();
             }
         });
         let e = &plan.report().edges[0];
         assert_eq!(e.status, "skipped");
-        assert!(e.reasons[0].contains("normals along it"), "{e:?}");
+        assert!(e.reasons[0].contains("normals and bends along it"), "{e:?}");
     }
     // A post beside it: that stretch is left, and the rest is one run round.
     let post = plan(100, &|op| {

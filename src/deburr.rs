@@ -56,6 +56,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 mod edges;
+mod roll;
 pub use edges::{DeburrEdge, DeburrEdgeReport};
 
 fn climb() -> String {
@@ -489,6 +490,10 @@ struct Prover {
     sections: Vec<Section>,
     /// Radial growth: the mesh's surface error and the stock grid.
     grow: f64,
+    /// Up to this height over the tip the tool cuts and the break is made to
+    /// size with it: there it grows by the surface error alone. The grid's part
+    /// is for what must not touch stock at all.
+    cutting: f64,
     /// Vertical allowance: the mesh's surface error.
     lift: f64,
     /// Arc sub-chord sagitta budget.
@@ -540,12 +545,20 @@ impl Prover {
     fn grown(&self, extra: f64) -> Vec<Section> {
         self.sections
             .iter()
-            .map(|s| Section {
-                z0: s.z0,
-                r0: s.r0 + self.grow + extra,
-                r1: s.r1 + self.grow + extra,
-                rise: s.rise,
-                arc: s.arc,
+            .map(|s| {
+                let by = extra
+                    + if s.z0 < self.cutting {
+                        self.lift
+                    } else {
+                        self.grow
+                    };
+                Section {
+                    z0: s.z0,
+                    r0: s.r0 + by,
+                    r1: s.r1 + by,
+                    rise: s.rise,
+                    arc: s.arc,
+                }
             })
             .collect()
     }
@@ -1220,6 +1233,7 @@ impl DeburrPlan {
                 part_stamp: 0,
                 sections: sections.clone(),
                 grow,
+                cutting: 0.,
                 lift: e,
                 sagitta: band,
                 stamp: 0,
@@ -1337,6 +1351,7 @@ impl DeburrPlan {
                             part_stamp: 0,
                             sections: sections.clone(),
                             grow,
+                            cutting: 0.,
                             lift: e,
                             sagitta: band,
                             stamp: 0,
@@ -1389,7 +1404,7 @@ impl DeburrPlan {
                 climb,
                 &op.surface.triangles,
                 e,
-                grow + band,
+                e + band,
                 band,
             ) {
                 Ok(path) => path,
@@ -1417,6 +1432,7 @@ impl DeburrPlan {
                 part_stamp: 0,
                 sections: sections.clone(),
                 grow,
+                cutting: cutter.cutting_length_mm - guard,
                 lift: e,
                 sagitta: band,
                 stamp: 0,

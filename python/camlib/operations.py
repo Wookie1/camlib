@@ -1328,7 +1328,11 @@ class DeburrEdge:
     a polyline along the edge within ``error_mm`` (the ends of a straight
     edge); ``normals`` its two faces' outward unit normals at its midpoint,
     and ``planar`` whether each face is planar. ``face_normals`` is a pair of
-    normals for every point, where the edge or a face beside it is curved."""
+    normals for every point, where the edge or a face beside it is curved, and
+    ``face_bends`` how each of the two faces bends there: ``(across, twist)`` in
+    1/mm, its curvature square to the edge (positive where the face rises to its
+    normal's side, as a hole's wall does, negative where it falls away from it)
+    and its twist, for a step away from the edge and one along n1 x n2."""
 
     id: str
     kind: str
@@ -1338,13 +1342,15 @@ class DeburrEdge:
     normals: tuple
     planar: tuple
     face_normals: tuple = ()
+    face_bends: tuple = ()
 
     def __post_init__(self):
         object.__setattr__(self, "points", tuple(tuple(float(v) for v in p) for p in self.points))
         object.__setattr__(self, "normals", tuple(tuple(float(v) for v in n) for n in self.normals))
         object.__setattr__(self, "planar", tuple(bool(p) for p in self.planar))
-        pairs = tuple(tuple(tuple(float(v) for v in n) for n in pair) for pair in self.face_normals)
-        object.__setattr__(self, "face_normals", pairs)
+        for name in ("face_normals", "face_bends"):
+            pairs = tuple(tuple(tuple(float(v) for v in n) for n in pair) for pair in getattr(self, name))
+            object.__setattr__(self, name, pairs)
 
     def to_dict(self):
         result = dict(
@@ -1356,8 +1362,9 @@ class DeburrEdge:
             normals=[list(n) for n in self.normals],
             planar=list(self.planar),
         )
-        if self.face_normals:
-            result["face_normals"] = [[list(n) for n in pair] for pair in self.face_normals]
+        for name in ("face_normals", "face_bends"):
+            if getattr(self, name):
+                result[name] = [[list(n) for n in pair] for pair in getattr(self, name)]
         return result
 
 
