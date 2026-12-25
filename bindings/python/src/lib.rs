@@ -3441,6 +3441,20 @@ impl MillTurnRun {
     }
 }
 
+/// Validate verification configuration against a setup's operations and refuse
+/// a setup whose protected surface material target leaves its starting stock
+/// (#546). Used when posting skips planning-side verification that would be
+/// discarded before posting.
+#[pyfunction]
+fn check_part_in_stock(py: Python<'_>, manifest_json: &str) -> PyResult<()> {
+    py.detach(|| {
+        let manifest: camlib::stream::StreamManifest =
+            serde_json::from_str(manifest_json).map_err(|e| e.to_string())?;
+        camlib::part_in_stock::check_manifest(&manifest, &|| false)
+    })
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<RegionSession>()?;
@@ -3486,6 +3500,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<IntentSession>()?;
     module.add_function(wrap_pyfunction!(check_regroup_travel, module)?)?;
     module.add_function(wrap_pyfunction!(check_lathe_machine_route, module)?)?;
+    module.add_function(wrap_pyfunction!(check_part_in_stock, module)?)?;
     module.add_class::<MotionDecoder>()?;
     module.add_class::<DefaultMotionPost>()?;
     module.add_function(wrap_pyfunction!(format_post_words, module)?)?;

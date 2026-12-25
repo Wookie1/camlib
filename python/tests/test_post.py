@@ -203,6 +203,100 @@ class PostTest(unittest.TestCase):
             self.assertEqual(result['posted_material']['residual']['definite_cells'], 12)
             self.assertTrue(nc.read_text().endswith('M2\n'))
 
+    def test_arc_word_cache_and_fast_copy_rollback(self):
+        p, m = fixture()
+        arc = Motion(1, 'pocket', 't1', Arc((5, 0, 3), (-5, 0, 3), (0, 0, 3), math.pi), 1200)
+        bad = Motion(2, 'pocket', 't1', Line((-5, 0, 3), (5, 0, 3)), 99999)
+        good = Motion(3, 'pocket', 't1', Line((-5, 0, 3), (0, 0, 3)), 1200)
+        engine = PostEngine(m, GCodePost, decoder=NativeGCodeDecoder)
+        engine.begin(replace(p, events=()))
+        first = engine.consume((*p.events[:3], arc))
+        self.assertEqual(len(first.motions), 1)
+        self.assertIsInstance(first.motions[0].curve, Arc)
+        pos_before = engine.post.position_mm
+        with self.assertRaises(ValueError):
+            engine.consume((bad,))
+        self.assertEqual(engine.post.position_mm, pos_before)
+        after = engine.consume((good,))
+        self.assertEqual(after.motions[0].curve.end, (0.0, 0.0, 3.0))
+        engine.finish()
+
+    def test_exact_circular_values_cache_snapshots_mutable_coordinates(self):
+        p, m = fixture()
+        post = GCodePost(m)
+        post.geometry_tolerance_mm = p.tolerance_mm
+        post.position_mm = (5.0, 0.0, 3.0)
+        arc = Arc([5, 0, 3], [-5, 0, 3], [0, 0, 3], math.pi)
+        first = post.exact_circular_values(arc)
+        self.assertEqual(first, ((-5.0, 0.0, 3.0), (-5.0, 0.0, 0.0)))
+
+        # Mutate coordinates in place on the same Arc instance; cache must miss.
+        arc.end[0] = 1
+        arc.center[0] = 3
+        second = post.exact_circular_values(arc)
+        post.__dict__.pop('_arc_word_cache', None)
+        uncached = post.exact_circular_values(arc)
+        self.assertEqual(second, uncached)
+        self.assertEqual(second, ((1.0, 0.0, 3.0), (-2.0, 0.0, 0.0)))
+
+        # Mutating start on the same instance must also miss.
+        post.position_mm = (4.0, 0.0, 3.0)
+        arc.start[0] = 4
+        arc.end[0] = 2
+        arc.center[0] = 3
+        third = post.exact_circular_values(arc)
+        post.__dict__.pop('_arc_word_cache', None)
+        self.assertEqual(third, post.exact_circular_values(arc))
+
+    def test_transactional_copy_preserves_mutable_container_aliasing(self):
+        from copy import deepcopy
+
+        _, m = fixture()
+        # Empty and non-empty shared list, dict, set, plus shallow-to-nested
+        # aliasing in both attribute-traversal orders.
+        post = GCodePost(m)
+        post.empty_list_a = post.empty_list_b = []
+        post.empty_dict_a = post.empty_dict_b = {}
+        post.empty_set_a = post.empty_set_b = set()
+        post.list_a = post.list_b = [1, 'x', (2, 3)]
+        post.dict_a = post.dict_b = {'k': 42}
+        post.set_a = post.set_b = {'a', 'b'}
+        shared_first = [10, 20]
+        post.shallow_first = shared_first
+        post.nested_second = [shared_first]
+        shared_second = {'v': 1}
+        post.nested_first = [shared_second]
+        post.shallow_second = shared_second
+        shared_tuple_item = [99]
+        post.tuple_a = post.tuple_b = (shared_tuple_item,)
+        post.tuple_item = shared_tuple_item
+
+        copied = deepcopy(post)
+        self.assertIsNot(copied.empty_list_a, post.empty_list_a)
+        self.assertIs(copied.empty_list_a, copied.empty_list_b)
+        self.assertIsNot(copied.empty_dict_a, post.empty_dict_a)
+        self.assertIs(copied.empty_dict_a, copied.empty_dict_b)
+        self.assertIsNot(copied.empty_set_a, post.empty_set_a)
+        self.assertIs(copied.empty_set_a, copied.empty_set_b)
+        self.assertIsNot(copied.list_a, post.list_a)
+        self.assertIs(copied.list_a, copied.list_b)
+        self.assertIsNot(copied.dict_a, post.dict_a)
+        self.assertIs(copied.dict_a, copied.dict_b)
+        self.assertIsNot(copied.set_a, post.set_a)
+        self.assertIs(copied.set_a, copied.set_b)
+        self.assertIs(copied.shallow_first, copied.nested_second[0])
+        self.assertIs(copied.shallow_second, copied.nested_first[0])
+        self.assertIs(copied.tuple_a, copied.tuple_b)
+        self.assertIs(copied.tuple_a[0], copied.tuple_item)
+        # Mutations through one alias are visible through the other and do not
+        # leak back to the original.
+        copied.empty_list_a.append('mut')
+        self.assertEqual(copied.empty_list_b, ['mut'])
+        self.assertEqual(post.empty_list_a, [])
+        copied.shallow_second['v'] = 2
+        self.assertEqual(copied.nested_first[0]['v'], 2)
+        self.assertEqual(post.shallow_second['v'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

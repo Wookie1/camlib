@@ -533,18 +533,11 @@ impl StreamManifest {
             _ => None,
         }
     }
-    pub fn validate(&self) -> Result<(), String> {
-        if ![1, 2].contains(&self.version)
-            || !valid_id(&self.run.id)
-            || self.run.revision.is_empty()
-            || self.run.revision.len() > 512
-            || !point_valid(self.initial_position_mm)
-            || self.tools.is_empty()
-        {
-            return Err(
-                "invalid stream version/run/revision, initial position or tool count".into(),
-            );
-        }
+    /// Validate starting stock geometry, grid, and initial-stock declaration.
+    /// Shared by `StreamManifest::validate` and `part_in_stock::check_manifest`
+    /// so preflight checks never drift from stream validation or panic on
+    /// malformed initial stock.
+    pub(crate) fn validate_starting_stock(&self) -> Result<(), String> {
         match &self.stock {
             RunStockSpec::Height(_) | RunStockSpec::Mesh(_) => {
                 let spec = self.stock.height()?;
@@ -557,6 +550,59 @@ impl StreamManifest {
                     }
                     initial.validate(spec)?;
                 }
+            }
+            RunStockSpec::Dexel(spec) => {
+                spec.grid()?;
+                if self.initial_stock.is_some() {
+                    return Err(
+                        "declared initial stock bounds are whole height-field cells; tri-dexel stock starts from its box or its own blank (DexelStockSpec.blank: a round bar or a closed mesh)"
+                            .into(),
+                    );
+                }
+            }
+            RunStockSpec::Turn(spec) => {
+                if self.initial_stock.is_some() {
+                    return Err(
+                        "height-field initial stock is not a turning stock declaration".into(),
+                    );
+                }
+                spec.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate configured verification checks against this manifest's
+    /// operations and stock. Shared by `StreamManifest::validate` and
+    /// `part_in_stock::check_manifest`.
+    pub(crate) fn validate_verification(&self) -> Result<(), String> {
+        if let Some(config) = &self.verification {
+            config.validate(&self.operations)?;
+            if let Some(part) = &config.solid {
+                let RunStockSpec::Dexel(spec) = &self.stock else {
+                    return Err("the finished part (SolidCheck) is compared with tri-dexel stock (DexelStockSpec); a height-field run compares its stock with a MaterialCheck".into());
+                };
+                part.validate(spec)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if ![1, 2].contains(&self.version)
+            || !valid_id(&self.run.id)
+            || self.run.revision.is_empty()
+            || self.run.revision.len() > 512
+            || !point_valid(self.initial_position_mm)
+            || self.tools.is_empty()
+        {
+            return Err(
+                "invalid stream version/run/revision, initial position or tool count".into(),
+            );
+        }
+        self.validate_starting_stock()?;
+        match &self.stock {
+            RunStockSpec::Height(_) | RunStockSpec::Mesh(_) => {
                 if self.turning.is_some() {
                     return Err("a turning setup needs turning stock".into());
                 }
@@ -587,14 +633,7 @@ impl StreamManifest {
                     ));
                 }
             }
-            RunStockSpec::Dexel(spec) => {
-                spec.grid()?;
-                if self.initial_stock.is_some() {
-                    return Err(
-                        "declared initial stock bounds are whole height-field cells; tri-dexel stock starts from its box or its own blank (DexelStockSpec.blank: a round bar or a closed mesh)"
-                            .into(),
-                    );
-                }
+            RunStockSpec::Dexel(_) => {
                 if self.turning.is_some() {
                     return Err("a turning setup needs turning stock".into());
                 }
@@ -619,13 +658,7 @@ impl StreamManifest {
                     );
                 }
             }
-            RunStockSpec::Turn(spec) => {
-                if self.initial_stock.is_some() {
-                    return Err(
-                        "height-field initial stock is not a turning stock declaration".into(),
-                    );
-                }
-                spec.validate()?;
+            RunStockSpec::Turn(_) => {
                 let turning = self
                     .turning
                     .as_ref()
@@ -805,15 +838,7 @@ impl StreamManifest {
                 return Err("invalid/duplicate operation ID or unknown operation tool".into());
             }
         }
-        if let Some(config) = &self.verification {
-            config.validate(&self.operations)?;
-            if let Some(part) = &config.solid {
-                let RunStockSpec::Dexel(spec) = &self.stock else {
-                    return Err("the finished part (SolidCheck) is compared with tri-dexel stock (DexelStockSpec); a height-field run compares its stock with a MaterialCheck".into());
-                };
-                part.validate(spec)?;
-            }
-        }
+        self.validate_verification()?;
         for index in 0..self.operations.len() {
             crate::holes::preparation_report(
                 self,

@@ -20,6 +20,18 @@ Both APIs replay actual decoded output against stock before export. See
 head/table axes, lathe equipment, rapid envelopes and tool-change routes.
 Low-level `post_events` remains a stockless formatter, not a release gate.
 
+### Planning preflight vs. authoritative posted verification
+
+When `Job.post` / `Setup.post` streams a setup through a postprocessor,
+`PostedRun` runs every configured `StreamChecks` check (scene, stock contact,
+machine limits, material, solid) authoritatively on the decoded posted
+program (#757). The upstream planning `Simulation` omits checks whose records
+`OperationEvents` would discard (retaining `scene`/`stock_contact` only where
+the manifest requires them for `r_plane_travel` or `supplied_toolpath`), after
+a native preflight validates starting stock, `InitialStock`, verification
+configuration, and the part-within-stock check (#546) before any move is
+planned.
+
 ## Machine
 
 ```python

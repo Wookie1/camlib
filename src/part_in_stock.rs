@@ -93,6 +93,14 @@ struct Finding {
     empty: Option<[f64; 2]>,
 }
 
+/// Validate starting stock, initial stock, and verification configuration
+/// against the manifest's operations and stock, then run [`check`] (#546).
+pub fn check_manifest(manifest: &StreamManifest, cancel: &impl CancelSignal) -> Result<(), String> {
+    manifest.validate_starting_stock()?;
+    manifest.validate_verification()?;
+    check(manifest, cancel)
+}
+
 /// Refuse a run whose part does not lie within its stock (see the module
 /// documentation). Runs without a surface material target, and turning and
 /// tri-dexel runs, are not checked here.
@@ -167,6 +175,13 @@ fn part_outside(
     let Some(empty) = empty else {
         return Ok(None);
     };
+    if empty.len() != nx * ny {
+        return Err(format!(
+            "initial stock bounds length {} does not match stock grid {}",
+            empty.len(),
+            nx * ny
+        ));
+    }
     let mut flagged = vec![false; nx * ny];
     let mut found: Vec<(usize, Finding)> = vec![];
     let range = |k: usize, a: f64, b: f64, n: usize| {

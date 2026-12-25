@@ -425,6 +425,17 @@ class X7Post(LNCMillPost):
 _TOP_XY = re.compile(r'G0 X(-?[0-9.]+) Y(-?[0-9.]+)')
 _APPLY_LENGTH = re.compile(r'G0 G43 Z(-?[0-9]+\.[0-9]*) H([0-9]+)')
 _LONG_CODE = re.compile(r'\b([GM])0([0-9])\b(?!\.)')
+_BAD_CHAR = re.compile(r'[\x00-\x08\x0a-\x1f\x7f]')
+_TRAIL_COMMENT = re.compile(r'\s*\([^()]*\)$')
+_FULL_COMMENT = re.compile(r'\([^()]*\)')
+_O_NUM = re.compile(r'O[0-9]{1,4}')
+_G4_P = re.compile(r'G4 P([0-9]+)')
+_TOOL_M = re.compile(r'(T[0-9]+) (M[0-9]+)')
+_G03 = re.compile(r'G([0-3])\b')
+_G123 = re.compile(r'G[123]\b')
+_G_NUM = re.compile(r'G([0-9]+)')
+_FEED_WORD = re.compile(r'\bF[0-9.]+')
+_WHITESPACE = re.compile(r'\s+')
 _HEADER = 'G90 G94 G17 G49 G40 G80'
 
 
@@ -447,7 +458,7 @@ class X7Decoder(LNCMillDecoder):
         reads itself: only whole LNC words, no duplicates, a decimal point and
         at most 0.001 mm on dimensional words (p.18), whole milliseconds on P
         (p.9), whole numbers on S, T, H and M."""
-        compact = re.sub(r'\s+', '', body)
+        compact = _WHITESPACE.sub('', body)
         pieces = lnc._WORD.findall(compact)
         if ''.join(a + b for a, b in pieces) != compact:
             raise ValueError('unsupported LNC words')
@@ -465,16 +476,20 @@ class X7Decoder(LNCMillDecoder):
                 raise ValueError(f'{word} is a whole number without a sign or decimal point')
 
     def read_line(self, line, context=None):
-        if len(line) > 1024 or not line.isascii() or any(ord(c) < 32 and c != '\t' or ord(c) == 127 for c in line):
+        if len(line) > 1024 or not line.isascii() or _BAD_CHAR.search(line) is not None:
             raise ValueError('invalid LNC physical block')
-        body = _LONG_CODE.sub(r'\1\2', line.strip().upper())
-        if not body.startswith('('):
-            # A comment at the end of a block (the tool name after M06).
-            body = re.sub(r'\s*\([^()]*\)$', '', body)
-        if not self.end_seen and re.fullmatch(r'\([^()]*\)', body):
-            return []
-        top_xy = _TOP_XY.fullmatch(body)
-        apply_length = _APPLY_LENGTH.fullmatch(body)
+        body = line.strip().upper()
+        if 'G0' in body or 'M0' in body:
+            body = _LONG_CODE.sub(r'\1\2', body)
+        if '(' in body:
+            if not body.startswith('('):
+                # A comment at the end of a block (the tool name after M06).
+                body = _TRAIL_COMMENT.sub('', body)
+            elif not self.end_seen and _FULL_COMMENT.fullmatch(body):
+                return []
+        is_g0 = body.startswith('G0 ')
+        top_xy = _TOP_XY.fullmatch(body) if is_g0 else None
+        apply_length = _APPLY_LENGTH.fullmatch(body) if is_g0 else None
         if self.early_spindle is not None:
             # The controller is already spinning. Only these three blocks,
             # in order, reach the planned spindle event at the approach pose.
@@ -496,11 +511,12 @@ class X7Decoder(LNCMillDecoder):
             raise ValueError('only % may follow M30')
         if '(' in body or ')' in body or ';' in body or '%' in body:
             raise ValueError('unsupported LNC comment or block syntax')
-        if not re.fullmatch(r'O[0-9]{1,4}', body):
+        is_o_num = body.startswith('O') and _O_NUM.fullmatch(body) is not None
+        if not is_o_num:
             self._check_words(body)
         if self.homed and body not in ('G90', 'M30'):
             raise ValueError('only G90 and M30 may follow G28')
-        if re.fullmatch(r'O[0-9]{1,4}', body):
+        if is_o_num:
             return []
         if body == _HEADER:
             # The shop's one-block start modes, read one code at a time.
@@ -560,15 +576,15 @@ class X7Decoder(LNCMillDecoder):
             if self.rpm or self.coolant != 'off' or not self.at_top:
                 raise ValueError('M1 only at the top with spindle and coolant off')
             return []
-        d = self.machine.dialect
-        starts = '|'.join(re.escape(d.code(e)) for e in ('spindle_cw', 'spindle_ccw'))
-        m = re.fullmatch(rf'S[0-9]+ (?:{starts})', body)
-        if m and self.changed and self.at_top and self.length is None:
-            # The spindle start right after M6, at the top: it takes effect
-            # in the plan with the G04 wait that follows the G43 block.
-            self.early_spindle = body
-            return []
-        m = re.fullmatch(r'G4 P([0-9]+)', body)
+        if body.startswith('S') and self.changed and self.at_top and self.length is None:
+            d = self.machine.dialect
+            starts = '|'.join(re.escape(d.code(e)) for e in ('spindle_cw', 'spindle_ccw'))
+            if re.fullmatch(rf'S[0-9]+ (?:{starts})', body):
+                # The spindle start right after M6, at the top: it takes effect
+                # in the plan with the G04 wait that follows the G43 block.
+                self.early_spindle = body
+                return []
+        m = _G4_P.fullmatch(body) if body.startswith('G4 ') else None
         if m and int(m.group(1)) != SPINDLE_WAIT_MS:
             raise ValueError(f'the spindle wait is G04 P{SPINDLE_WAIT_MS} (3 s, p.9)')
         if m and self.early_spindle is not None:
@@ -578,31 +594,32 @@ class X7Decoder(LNCMillDecoder):
             if not self.rpm:
                 raise ValueError('the spindle wait G4 P follows a spindle start')
             return []
-        m = re.fullmatch(r'(T[0-9]+) (M[0-9]+)', body)
-        if m:
-            if m.group(2) != d.code('tool_change'):
-                raise ValueError(f'a tool number on a line is written with {d.code("tool_change")} only')
-            if not self.at_top:
-                raise ValueError('change tools only at machine Z0 (after G53 G00 Z0.)')
-            self.changed = True
-            return super().read_line(m.group(1), context) + super().read_line(m.group(2), context)
-        m = re.match(r'G([0-3])\b', body)
+        if body.startswith('T'):
+            m = _TOOL_M.fullmatch(body)
+            if m:
+                d = self.machine.dialect
+                if m.group(2) != d.code('tool_change'):
+                    raise ValueError(f'a tool number on a line is written with {d.code("tool_change")} only')
+                if not self.at_top:
+                    raise ValueError('change tools only at machine Z0 (after G53 G00 Z0.)')
+                self.changed = True
+                return super().read_line(m.group(1), context) + super().read_line(m.group(2), context)
+        m = _G03.match(body) if body.startswith('G') else None
         if m:
             self.motion = 'G' + m.group(1)
-        elif re.match(r'[XYZ]', body):
+        elif body[:1] in 'XYZ':
             # A move that leaves out its motion code: the last G00-G03.
             if self.motion is None:
                 raise ValueError('a move without G00-G03 needs one in effect')
             body = self.motion + ' ' + body
-        elif any(
-            g in ('73', '74', '76', '80', '81', '82', '83', '84', '85', '86', '89')
-            for g in re.findall(r'G([0-9]+)', body)
+        elif 'G' in body and any(
+            g in ('73', '74', '76', '80', '81', '82', '83', '84', '85', '86', '89') for g in _G_NUM.findall(body)
         ):
             # Canned cycles and their G80 end the G00-G03 and F in effect.
             self.motion = None
             self.feed = None
-        if re.match(r'G[123]\b', body):
-            f = re.search(r'\bF[0-9.]+', body)
+        if body.startswith('G') and _G123.match(body):
+            f = _FEED_WORD.search(body) if 'F' in body else None
             if f:
                 self.feed = f.group(0)
             else:

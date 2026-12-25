@@ -497,6 +497,29 @@ class _MachineReplay:
         return json.loads(self._session.incomplete(self._stopped))
 
 
+def _planning_verification(config):
+    """Checks the planning Simulation in Setup.post still needs on its manifest.
+
+    OperationEvents discards every verification frame and PostedRun runs all
+    configured checks authoritatively on the posted program; keep only the
+    checks StreamManifest requires for r_plane_travel or supplied_toolpath.
+    """
+    verif = config.get('verification')
+    if not isinstance(verif, dict):
+        return verif
+    ops = config.get('operations') or ()
+    need_r_plane = any(isinstance(op, dict) and op.get('kind') == 'drilling' and op.get('r_plane_travel') for op in ops)
+    need_supplied = any(isinstance(op, dict) and op.get('kind') == 'supplied_toolpath' for op in ops)
+    if not need_r_plane and not need_supplied:
+        return None
+    kept = {}
+    if need_r_plane and verif.get('scene') is not None:
+        kept['scene'] = verif['scene']
+    if verif.get('stock_contact') is not None:
+        kept['stock_contact'] = verif['stock_contact']
+    return kept or None
+
+
 def _start_axis(setup, motion):
     """Which way the tool points as a posted setup's first move starts, in the setup's coordinates; None along +Z."""
     axis = motion.axis
@@ -685,7 +708,35 @@ class CompiledSetup:
         check_tool_change_pose(machine, config)
         if 'initial_stock' in options and _plain(options['initial_stock']) != config.get('initial_stock'):
             raise ValueError('posted initial stock differs from the compiled setup')
-        simulation = Simulation(**config, executable=options.get('executable'))
+        plan_config = dict(config)
+        plan_verif = _planning_verification(config)
+        if plan_verif is None:
+            plan_config.pop('verification', None)
+        else:
+            plan_config['verification'] = plan_verif
+        if config.get('verification') is not None and plan_verif != config.get('verification'):
+            from .simulation import SimulationError, simulation_manifest
+
+            check_manifest = simulation_manifest(
+                config['stock'],
+                config['tools'],
+                revision=config['revision'],
+                initial_position_mm=config['initial_position_mm'],
+                sweep=config['sweep'],
+                operations=config.get('operations', ()),
+                verification=config['verification'],
+                tool_change=config.get('tool_change'),
+                rapid_retracts=config.get('rapid_retracts', True),
+                turning=config.get('turning'),
+                initial_stock=config.get('initial_stock'),
+                end_position=config.get('end_position'),
+                indexed=config.get('indexed'),
+            )
+            try:
+                native.check_part_in_stock(json.dumps(check_manifest, allow_nan=False, separators=(',', ':')))
+            except ValueError as error:
+                raise SimulationError(str(error)) from None
+        simulation = Simulation(**plan_config, executable=options.get('executable'))
         source = OperationEvents(
             simulation,
             reuse_active_tool=True,

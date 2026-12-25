@@ -21,6 +21,9 @@ _OEM = {'tool_change', 'spindle_cw', 'spindle_ccw', 'spindle_off', 'coolant_off'
 # (p.83). They are reserved whenever the machine declares those cycles.
 _RESERVED = (0, 1, 2, 30, 98, 99)
 _WORD = re.compile(r'([A-Z])([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))')
+_BAD_CHAR = re.compile(r'[\x00-\x08\x0a-\x1f\x7f]')
+_COMMENT = re.compile(r'\([^()]*\)')
+_WHITESPACE = re.compile(r'\s+')
 
 
 def _dialect(
@@ -348,14 +351,11 @@ class LNCMillDecoder(NativeGCodeDecoder):
         self.rigid_open = False
 
     def read_line(self, line, context=None):
-        if (
-            self.end_seen
-            or len(line) > 1024
-            or not line.isascii()
-            or any(ord(c) < 32 and c != '\t' or ord(c) == 127 for c in line)
-        ):
+        if self.end_seen or len(line) > 1024 or not line.isascii() or _BAD_CHAR.search(line) is not None:
             raise ValueError('invalid LNC physical block, or a block after M30')
-        body = re.sub(r'\([^()]*\)', ' ', line.strip().upper()).strip()
+        body = line.strip().upper()
+        if '(' in body:
+            body = _COMMENT.sub(' ', body).strip()
         if '(' in body or ')' in body or ';' in body or '%' in body:
             raise ValueError('unsupported LNC comment or block syntax')
         if not body:
@@ -378,7 +378,7 @@ class LNCMillDecoder(NativeGCodeDecoder):
         return events
 
     def _read_block(self, body, context):
-        compact = re.sub(r'\s+', '', body)
+        compact = _WHITESPACE.sub('', body)
         pieces = _WORD.findall(compact)
         if ''.join(a + b for a, b in pieces) != compact:
             raise ValueError('unsupported LNC words')
