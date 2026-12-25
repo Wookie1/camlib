@@ -851,3 +851,87 @@ class RowEntryTest(unittest.TestCase):
         self.assertGreater(len(plunges), 0)
         self.assertGreater(report["side_entries"], 0)
         self.assertEqual(report.get("ramped_entries", 0), 0)
+
+
+class RoofTest(unittest.TestCase):
+    """Roofs of facets larger than the cutter: a flat or bull-nose end rests on one with a point of its rim."""
+
+    def deepest(self, turn_deg, slopes, radius, corner, stepover, axis):
+        import numpy as np
+
+        c, s, top, floor = math.cos(math.radians(turn_deg)), math.sin(math.radians(turn_deg)), 17.0, 2.0
+
+        def height(x, y):
+            across = (x - 18) * c + (y - 22) * s
+            return np.maximum(top - np.where(across > 0, slopes[0] * across, -slopes[1] * across), floor)
+
+        # Its four planes, each cut to the part's 40 x 40.
+        feet, far, triangles = (-(top - floor) / slopes[1], (top - floor) / slopes[0]), 200, []
+        for low, high in ((-far, feet[0]), (feet[0], 0), (0, feet[1]), (feet[1], far)):
+            plan = [
+                (18 + a * c - b * s, 22 + a * s + b * c)
+                for a, b in ((low, -far), (high, -far), (high, far), (low, far))
+            ]
+            for k, limit, side in ((0, 0, -1), (0, 40, 1), (1, 0, -1), (1, 40, 1)):
+                kept = []
+                for p, q in zip(plan, plan[1:] + plan[:1], strict=True):
+                    past, next_past = side * (p[k] - limit), side * (q[k] - limit)
+                    if past <= 0:
+                        kept.append(p)
+                    if past * next_past < 0:
+                        kept.append(tuple(u + past / (past - next_past) * (v - u) for u, v in zip(p, q, strict=True)))
+                plan = kept
+            # (On its own plane, not the next one's where they meet.)
+            points = [(x, y, float(height(np.float64(x), np.float64(y)))) for x, y in plan]
+            triangles += [(points[0], points[i], points[i + 1]) for i in range(1, len(points) - 1)]
+        size = dict(diameter=2 * radius, flute_length=25, overall_length=70)
+        cutter = camlib.BullEndMill("t", corner_radius=corner, **size) if corner else EndMill("t", **size)
+        tool = ToolAssembly("t", cutter, 40, 80, (HolderSection(40, 80, 8, 16),))
+        op = camlib.Parallel(
+            "rows",
+            tool,
+            SurfaceMesh(tuple(triangles), 0.001),
+            2,
+            stepover,
+            30,
+            axis=axis,
+            feed_mm_min=600,
+            plunge_mm_min=200,
+            spindle_rpm=9000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+        )
+        stock = camlib.StockSpec((0, 0, 0), (40, 40, 17.5), 0.5)
+        turn, out = np.meshgrid(np.linspace(0, math.tau, 72, endpoint=False), np.linspace(0, radius, 9))
+        rise = corner - np.sqrt(np.maximum(corner**2 - np.maximum(out - (radius - corner), 0) ** 2, 0))
+        worst, moves = 0.0, 0
+        with Simulation(stock, (tool,), operations=(op,), revision="1", initial_position_mm=(-10, -10, 40)) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, OperationUpdate) or update.motion["kind"] == "rapid":
+                    continue
+                moves += 1
+                a, b = (np.array(update.motion["curve"][k]) for k in ("start", "end"))
+                for t in np.linspace(0, 1, max(2, int(np.linalg.norm(b - a) / 0.2) + 1)):
+                    p = a + t * (b - a)
+                    x, y = p[0] + out * np.cos(turn), p[1] + out * np.sin(turn)
+                    over = (x >= 0) & (x <= 40) & (y >= 0) & (y <= 40)
+                    if over.any():
+                        worst = max(worst, float((height(x, y) - rise - p[2])[over].max()))
+        self.assertGreater(moves, 100)
+        return worst
+
+    def test_flat_and_bull_nose_rows_over_large_facets_stay_out_of_the_part(self):
+        # The chord check left out the point of the rim that a facet lifts most, by rounding: rows went up to
+        # 2.4 mm into the part.
+        for case in ROOFS:
+            with self.subTest(case=case):
+                self.assertLess(self.deepest(*case), 0.006)
+
+
+ROOFS = (
+    (1, (0.41, 0.76), 5.0, 0.0, 2.1, "y"),
+    (142, (1.01, 0.47), 3.0, 0.0, 1.7, "x"),
+    (156, (1.17, 0.87), 3.0, 0.0, 1.5, "y"),
+    (106, (0.64, 1.13), 5.0, 1.0, 1.8, "x"),
+)
