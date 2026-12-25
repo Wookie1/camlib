@@ -24,10 +24,10 @@ level `Setup` is the job setup (`camlib.jobs.Setup`).
 | `camlib.surface` | `SurfaceMesh` (triangle surfaces with a finite stated `surface_error_mm` in the inclusive range 0–0.1 mm, checked at construction; `transformed(frame)` for rigid placement) |
 | `camlib.simulation` | `StockSpec(min, max, cell_size, max_cells=, mesh=)` and `StockSpec.from_mesh(mesh, cell_size)`, `InitialStock` (declared whole-cell blank bounds, [preparation](preparation.md)), `StockMesh` (closed stock solid: `from_triangles`, `transformed`; `StockState.stock_mesh()` returns the finished stock), `DexelStockSpec(min, max, cell_size, max_rays=, max_intervals=, blank=)` (tri-dexel stock: undercuts), `DexelStockSpec.round_bar(radius, from, to, cell_size, axis=, point_mm=)`, `DexelStockSpec.from_mesh(mesh, cell_size)`, `RoundBar`, `SweepOptions` (chord error, tip step and work budgets of the stock sweep), `Simulation`, `ToolChangePosition`, `ToolChangeTable`, `ToolChangeInPlace`, `EndPosition`, `ProgressUpdate` ([planning progress](#planning-progress)), `SimulationError`, `ReachRefused` and its typed `ReachRefusal` ([reach refusals](operations.md#pocket-pocket-restpocket)), `CamWarning`, low-level streaming |
 | `camlib.verification` | `StreamChecks(scene=, options=, material=, stock_contact=, solid=)`, `SolidCheck` (the finished part, for a run on tri-dexel stock; its report's `deviations` are the [certified deviations of swarf walls](operations.md#swarf-milling-swarf) it allowed), `StockContactOptions` (resolution, work and finding limits), `Scene(id, revision, bodies, machine, work_to_machine)`, `Prism` (fixture or protected part; `z_error_mm`, `representation`), `MachineLimits` (travel of one tip or of the gauge line, feed, acceleration, axis feeds), `MaterialCheck(target, after_operation=)` |
-| `camlib.playback` | `Player`, `Cursor` (operation, motion and `fraction` along it), `RecordedRun` (replay, seek, save) |
+| `camlib.playback` | `Player`, `Cursor` (operation, motion and `fraction` along it), `RecordedRun` (replay, seek, save, sequential `iter_chunks`) |
 | `camlib.dexel_state` | `DexelStockState` (a tri-dexel run's committed stock: `volume()`, `heights` (the height view), `ray(axis, index)`, `rays(axis)`, `grid`, `preview(frame, fraction)`, `compare_solid(mesh, tolerance_mm)` (leftover material and over-cut against a closed mesh of the part, undercuts included), checkpoints), `heights_at` |
 | `camlib.post` | `Machine`, `ToolSetting`, `GCodeDialect`, `GCodePost`, `NativeGCodeDecoder`, `LoweringOptions`, `post_program`, `post_events` (post an event list you built), `post_job_input`/`post_job` (the Rust default post, see [posts](posts.md#posting-without-python-rust-webassembly)) |
-| `camlib.posted` | `PostedRun`: replays a posted program from its decoded G-code (what the controller will do), with stock and checks |
+| `camlib.posted` | `PostedRun`: replays a posted program from its decoded G-code (what the controller will do), with stock, checks, and sequential `iter_posted_chunks` / `iter_motion_lines` |
 | `camlib.dynamics` | `MotionPolicy` (acceleration, rapid feed, junction mode, optional fixed stop cost) and feed scheduling / time estimates |
 | `camlib.motion` | Typed motion and events (`Motion`, `Line`, `Arc`, `Helix`, `Dwell`, `Cycle`, `SpindleOrient`, `CutterCompensation`, `Beam`, `BeamMark`, `BeamPower`, `HeightControl`, `SurfaceSpeed`, `FeedPerRev`, ..., `RotaryClamp`), `WorkFrame(origin_mm, x, y, z)` |
 | `camlib.turning` | Lathe setups (`Setup(turning=...)`): `TurningSetup`, `TurnStockSpec`, `TurningTool`, `TurningInsert` (`iso`, `iso_code` constructors), `InsertOutline`, `TurningHolder` (`rectangle`, `from_model`), `TurningToolModel`, `TurningModelPlacement`, `TurningModelInsertCheck`, `TurningModelWithoutInsert`, `TurningBar`, `Outline`/`Line`/`Arc`, `GrooveInsert`, `ThreadInsert`, `TurnToolSetting`, `TurnToolChange` (a lathe's `Setup(tool_change=...)`: `tip_kept`, `carriage_kept` with each tool's offset or with `tip_within_mm`, `machine_position`), `TurnFace`, `TurnRough`, `TurnFinish`, `TurnGroove`, `TurnPartOff`, `TurnThread`, `DrillInsert`, `TurnDrill`, `TurnBoreRough`, `TurnBoreFinish`, `FaceGroove`, `FaceGrooveInsert`, `TurnFaceGroove` |
@@ -331,3 +331,28 @@ orthonormal, and right-handed (`1e-12` tolerance on axis norms, orthogonality,
 and `x × y == z`); reflections and scaled or skewed frames are refused with
 `ValueError`. Because a rigid isometry preserves distances and triangle winding,
 `surface_error_mm` and `source` carry over without re-tessellating the CAD solid.
+
+### Sequential playback journal reading
+
+For full-program export or replay over an already-published prefix (`0..count`,
+defaulting to `status()["available"]`; raises `NotReady` if `count` exceeds the
+published prefix), `RecordedRun` and `PostedRun` provide kept-open sequential
+iterators (#758):
+
+- `RecordedRun.iter_chunks(count=None)` yields `(frame, start_s, end_s)` in
+  motion order using kept-open journal handles instead of reopening `motions.idx`
+  and `motions.bin` per motion.
+- `PostedRun.iter_posted_chunks(count=None)` yields
+  `(frame, start_s, end_s, first_nc_line)` in motion order. It verifies each
+  referenced post chunk once and enforces every per-motion check performed by
+  `posted_motion()` (`post-motions.idx` bounds, `move_id`, motion SHA-256
+  digest, ordinal count, source/NC linkage, and committed `motions.bin` digest
+  cross-binding).
+- `PostedRun.iter_motion_lines(count=None)` delegates to `iter_posted_chunks()`
+  and yields each motion's first NC line number, or `None` when a motion has no
+  dedicated NC line interval (for example, a move inside a canned-cycle block
+  whose cycle lines carry it).
+
+Each iterator holds its journal file handles open until exhausted or closed;
+callers that may stop early or handle exceptions before `run.close()` (especially
+on Windows) should wrap the iterator with `contextlib.closing(...)`.

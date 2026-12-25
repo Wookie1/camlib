@@ -7,6 +7,7 @@ or qualification of arbitrary imported NC/proof bytes.
 from copy import deepcopy
 from dataclasses import asdict, replace
 import collections
+import contextlib
 import hashlib
 import itertools
 import json
@@ -17,6 +18,7 @@ import uuid
 from .playback import RecordedRun, NotReady
 from .post import Cancellation, GCodePost, Machine, NativeGCodeDecoder, PostEngine
 from .simulation import (
+    Frame,
     MaterialStage,
     OperationUpdate,
     ProgressUpdate,
@@ -932,7 +934,7 @@ class PostedRun(RecordedRun):
         return data
 
     @staticmethod
-    def _validate_link(data, index, mapping):
+    def _validate_link(data, index, mapping, *, first=None, last=None, scheduling_records=None):
         check = data['checked'][index]
         motion = check['motion']
         if (
@@ -949,7 +951,11 @@ class PostedRun(RecordedRun):
         except ValueError:
             raise ProtocolError('invalid source event digest') from None
         if 'motion_scheduling' in data:
-            records = [r for r in data['motion_scheduling']['records'] if r['check_index'] == index]
+            records = (
+                scheduling_records.get(index, ())
+                if scheduling_records is not None
+                else [r for r in data['motion_scheduling']['records'] if r['check_index'] == index]
+            )
             if len(records) != 1:
                 raise ProtocolError('missing/duplicate scheduling motion record')
             record = records[0]
@@ -989,7 +995,10 @@ class PostedRun(RecordedRun):
             if end != start - 1 or check['cycle_event_index'] >= check['event_index']:
                 raise ProtocolError('NC line/source-motion link mismatch')
             return
-        selected = [nc_line for nc_line in data['lines'] if start <= nc_line['number'] <= end]
+        if first is not None and last is not None:
+            selected = data['lines'][start - first : end - first + 1] if first <= start <= end <= last else []
+        else:
+            selected = [nc_line for nc_line in data['lines'] if start <= nc_line['number'] <= end]
         if (
             not selected
             or len(selected) != end - start + 1
@@ -1066,14 +1075,17 @@ class PostedRun(RecordedRun):
             self.posting_manifest()
             self.__dict__['_manifest_verified'] = (digest, self._stock_identity[2])
 
-    def _post_entry(self, index):
+    def _post_entry(self, index, files=None):
         with self._condition:
             count = self._post_chunks
         if type(index) is not int or not 0 <= index < count:
             raise NotReady('post chunk not published')
-        with (self.directory / 'post-chunks.idx').open('rb') as f:
-            f.seek(index * _CHUNK.size)
-            raw = f.read(_CHUNK.size)
+        if files is not None:
+            raw = files.read('post-chunks.idx', index * _CHUNK.size, _CHUNK.size)
+        else:
+            with (self.directory / 'post-chunks.idx').open('rb') as f:
+                f.seek(index * _CHUNK.size)
+                raw = f.read(_CHUNK.size)
         if len(raw) != _CHUNK.size:
             raise ProtocolError('missing post chunk index')
         row = _CHUNK.unpack(raw)
@@ -1081,15 +1093,20 @@ class PostedRun(RecordedRun):
             raise ProtocolError('invalid post chunk index')
         return row
 
-    def _read_post(self, index):
+    def _read_post(self, index, files=None):
         self._verify_manifest()
-        offset, length, _, first, last, ordinal, count, digest = self._post_entry(index)
-        path = self.directory / 'post-chunks.bin'
-        if offset + length > path.stat().st_size:
-            raise ProtocolError('missing post chunk extent')
-        with path.open('rb') as f:
-            f.seek(offset)
-            raw = f.read(length)
+        offset, length, _, first, last, ordinal, count, digest = self._post_entry(index, files)
+        if files is not None:
+            if offset + length > files.size('post-chunks.bin'):
+                raise ProtocolError('missing post chunk extent')
+            raw = files.read('post-chunks.bin', offset, length)
+        else:
+            path = self.directory / 'post-chunks.bin'
+            if offset + length > path.stat().st_size:
+                raise ProtocolError('missing post chunk extent')
+            with path.open('rb') as f:
+                f.seek(offset)
+                raw = f.read(length)
         if len(raw) != length or _sha(raw) != digest:
             raise ProtocolError('post chunk integrity mismatch')
         # Every read verifies the bytes on disk; only the parse of bytes with
@@ -1171,6 +1188,98 @@ class PostedRun(RecordedRun):
                 next(r for r in data['motion_scheduling']['records'] if r['check_index'] == n)
             )
         return result
+
+    def iter_posted_chunks(self, count=None):
+        """Yield ``(frame, start_s, end_s, first_nc_line)`` for motions
+        ``0..count`` using kept-open journal files.
+
+        Verifies each referenced post chunk once while enforcing every
+        per-motion index, identity, digest, source/NC linkage, and committed
+        stock-motion cross-check performed by ``posted_motion()``.
+        """
+        from .playback import _JournalFiles
+
+        if count is not None and type(count) is not int:
+            raise TypeError('count must be an integer or None')
+        with self._condition:
+            available = self._available
+        limit = available if count is None else count
+        if not 0 <= limit <= available:
+            raise NotReady('posted motion not available in requested prefix')
+        if limit == 0:
+            return
+        with _JournalFiles(self.directory) as files:
+            current_chunk = None
+            data = None
+            ordinal = chunk_moves = first = last = 0
+            motion_ordinals = ()
+            scheduling_records = None
+            for index in range(limit):
+                raw_move = files.read('post-motions.idx', index * _MOVE.size, _MOVE.size)
+                if len(raw_move) != _MOVE.size:
+                    raise ProtocolError('missing posted motion index')
+                chunk, n, m, move_id, digest = _MOVE.unpack(raw_move)
+                if chunk != current_chunk:
+                    data, ordinal, chunk_moves = self._read_post(chunk, files)
+                    lines = data['lines']
+                    first, last = lines[0]['number'], lines[-1]['number']
+                    seen_moves = 0
+                    ordinals = []
+                    for c in data['checked']:
+                        ordinals.append(seen_moves)
+                        if c['motion'] is not None:
+                            seen_moves += 1
+                    motion_ordinals = ordinals
+                    if 'motion_scheduling' in data:
+                        scheduling_records = {}
+                        for rec in data['motion_scheduling']['records']:
+                            scheduling_records.setdefault(rec['check_index'], []).append(rec)
+                    else:
+                        scheduling_records = None
+                    current_chunk = chunk
+                if not ordinal <= index < ordinal + chunk_moves or not n < len(data['checked']) or m != n:
+                    raise ProtocolError('invalid post motion/check index')
+                check = data['checked'][n]
+                mapping = data['mappings'][m]
+                motion = check['motion']
+                if motion is None or motion['id'] != move_id or _motion_digest(motion) != digest:
+                    raise ProtocolError('posted motion identity/digest mismatch')
+                if motion_ordinals[n] != index - ordinal:
+                    raise ProtocolError('posted motion ordinal mismatch')
+                self._validate_link(
+                    data,
+                    n,
+                    mapping,
+                    first=first,
+                    last=last,
+                    scheduling_records=scheduling_records,
+                )
+                offset, length, start_s, end_s = self._entry(index, files)
+                if offset + length > files.size('motions.bin'):
+                    raise ProtocolError('retained frame extent is missing')
+                frame = Frame.parse(files.read('motions.bin', offset, length))
+                d = _Decoder(frame.payload)
+                if (
+                    frame.kind not in (1, 10, 11)
+                    or (d.string(128), d.string(512), d.take(32).tobytes()) != self._stock_identity
+                    or d.unpack('<3Q') != (index, index, index + 1)
+                    or _motion_digest(d.motion()) != digest
+                ):
+                    raise ProtocolError('posted proof differs from committed stock motion')
+                a, b = mapping['line_interval']
+                line = a if a <= b and first <= a <= last else None
+                yield frame, start_s, end_s, line
+
+    def iter_motion_lines(self, count=None):
+        """Yield the first NC line number (or None) for motions 0..count using kept-open files.
+
+        Reads and verifies each post chunk once while running the same
+        per-motion index, digest, link, and stock cross-binding checks as
+        ``posted_motion()``.
+        """
+        with contextlib.closing(self.iter_posted_chunks(count)) as items:
+            for _, _, _, line in items:
+                yield line
 
     def check_machine(self, *, timeout=300):
         """Check every retained actual decoded event against the bound model.

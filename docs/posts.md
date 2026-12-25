@@ -20,6 +20,19 @@ Both APIs replay actual decoded output against stock before export. See
 head/table axes, lathe equipment, rapid envelopes and tool-change routes.
 Low-level `post_events` remains a stockless formatter, not a release gate.
 
+### Sequential playback journal reading
+
+To export or inspect a posted run's committed prefix (`0..count`) without
+reopening journal files on every motion, use `PostedRun.iter_posted_chunks(count=None)`
+(yielding `(frame, start_s, end_s, first_nc_line)`) or
+`PostedRun.iter_motion_lines(count=None)` (#758). Each referenced post chunk is
+verified once while every motion still checks `post-motions.idx`, identity,
+digest, source/NC linkage, and committed `motions.bin` cross-binding. Motions
+without a dedicated line interval (such as moves inside canned cycles) yield
+`None` for `first_nc_line`. Wrap the iterator in `contextlib.closing(...)` when
+consuming a prefix or before `run.close()` so journal handles close
+deterministically.
+
 ## Machine
 
 ```python

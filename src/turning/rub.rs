@@ -132,6 +132,25 @@
 //!   taken as there. (A given move that belongs to no operation of the setup
 //!   is held to the greatest feed any of them states.)
 //!
+//! An insert seated with a rake or an inclination has its cutting face in a
+//! tilted plane (#753). Its shadow is not the face as drawn, and a point of the
+//! edge raised off the centre plane cuts at its own radius, farther out than it
+//! looks: held to the face as drawn and level, the seated edge was itself taken
+//! for body, in the stock it was cutting. So where a tilted insert is not clear
+//! by the above, it is held in the plane of its face (`Seated`). The material
+//! beside a body point s below that plane passed it at the place V* above (a
+//! threading pass's, with no lead: s·k farther out, k bound over the piece),
+//! s·P / D along the feed ahead of it. That place, and all those up to that far
+//! ahead of it, are held to the sweep of the seated face's shadow as any other
+//! body to the face's, the same way along a line and an arc piece; and besides
+//! to what the cut just before swept, which the bins say only to within a bin.
+//! It may also have been cut before, by the nose, when the tool was not yet
+//! where it is: the nose is all but on the centre plane, so its sweep is taken
+//! at the radii it cuts at, and the piece at its own.
+//! What is left is compared with the stock at the radius of that place, over the
+//! heights the piece passed it at. The piece is cut in two and each half
+//! looked at again, as a threading pass's is. What is clear by either is clear.
+//!
 //! A face grooving blade plunges into the face, where the stock's outer
 //! radius says nothing of the ring beside it: the bins keep the surface over
 //! its groove. Its body is exposed as any other's, less the rings earlier
@@ -148,6 +167,9 @@
 //! grows, so its two ends hold every depth.
 //!
 //! Limits (each on the refusing side):
+//! - (Not on the refusing side: the ridges a feed f leaves under a nose of
+//!   radius r, f²/8r high, count as cut, as they do in the stock. A body with
+//!   next to no clearance under its nose may touch them.)
 //! - An arc piece's exposed set is enclosed within its sagitta (above). In a
 //!   bore the body is the hull of its images at the piece's points. An arc
 //!   read back that strays from its circle by nearly the whole tolerance
@@ -190,6 +212,7 @@ pub(crate) struct Shield {
 }
 
 /// An arc piece of a move along its chord (module note).
+#[derive(Clone, Copy)]
 pub(crate) struct ArcPiece {
     from: P2,
     by: P2,
@@ -805,6 +828,193 @@ pub(crate) struct Thread {
     guard: f64,
 }
 
+/// A cutting move of an insert whose seat tilts it, held in the plane of its
+/// face (module note).
+pub(crate) struct Seated<'a> {
+    /// The step, or an arc piece's chord, as a pass with no lead: the seated
+    /// face and where the material beside a piece passed its plane.
+    still: Thread,
+    arc: Option<&'a ArcPiece>,
+    /// The advance in one turn, along each direction the move has.
+    ways: Vec<P2>,
+    /// What the cut just before swept.
+    last: Vec<Vec<(P2, f64)>>,
+    /// The nose by radius, and how far off the centre plane it reaches.
+    nose: Option<Shield>,
+    nose_off: f64,
+    /// What the nose swept, by radius, on the cut just before.
+    nose_last: Vec<Vec<(P2, f64)>>,
+}
+
+impl<'a> Seated<'a> {
+    /// As `Thread::new`; `rn`: the nose radius; `cuts`: what was cut just
+    /// before, from where and by how much, a line or an arc piece's chord.
+    /// None: the seat is level.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        faces: &[Vec<P2>],
+        seat: &[P3; 2],
+        path: [P2; 2],
+        arc: Option<&'a ArcPiece>,
+        ways: &[P2],
+        cuts: &[(P2, P2, Option<ArcPiece>)],
+        rn: f64,
+        guard: f64,
+    ) -> Option<Self> {
+        if seat[0][2] == 0. && seat[1][2] == 0. {
+            return None;
+        }
+        let still = Thread::new(faces, seat, path, 0., guard);
+        let swept = |shields: &[Shield]| -> Vec<Vec<(P2, f64)>> {
+            let of = |(from, by, arc): &(P2, P2, Option<ArcPiece>)| {
+                let one = |s: &Shield| match arc {
+                    Some(arc) => s.drawn_in(arc).map(|s| s.swept(*from, *by)),
+                    None => Some(s.swept(*from, *by)),
+                };
+                shields.iter().filter_map(one).collect::<Vec<_>>()
+            };
+            cuts.iter().flat_map(of).collect()
+        };
+        let last = swept(&still.shields);
+        // The nose's points as seated (its polygon's: steps of at most 2
+        // degrees), at the radii they cut at. Farther from the axis a point
+        // is lifted less, so toward the axis they are as at the path's least
+        // radius, and away from it as if level: within the nose's true image
+        // at every place of the path.
+        let bow = |arc: Option<&ArcPiece>| arc.map_or(0., |a| a.sag + a.slack);
+        let near = cuts
+            .iter()
+            .map(|(from, by, arc)| (from, by, bow(arc.as_ref())))
+            .chain([(&path[0], &path[1], bow(arc))])
+            .map(|(from, by, bow)| from[1].min(from[1] + by[1]) - bow)
+            .fold(f64::INFINITY, f64::min);
+        let reach = rn / 1f64.to_radians().cos() * (1. + 1e-9) + 1e-12;
+        let seated: Vec<P3> = faces
+            .iter()
+            .flatten()
+            .filter(|p| p[0].hypot(p[1]) <= reach)
+            .map(|p| [0, 1, 2].map(|k| p[0] * seat[0][k] + p[1] * seat[1][k]))
+            .collect();
+        let nose_off = seated.iter().map(|p| p[2].abs()).fold(0., f64::max);
+        let level = |p: &P3| {
+            if p[1] > 0. {
+                [p[0], p[1]]
+            } else {
+                [p[0], (near + p[1]).hypot(p[2]) - near]
+            }
+        };
+        let nose = (near > rn)
+            .then(|| Shield::new(&seated.iter().map(level).collect::<Vec<_>>(), guard))
+            .flatten();
+        let nose_last = swept(nose.as_slice());
+        Some(Self {
+            still,
+            arc,
+            ways: ways.to_vec(),
+            last,
+            nose,
+            nose_off,
+            nose_last,
+        })
+    }
+
+    /// As `Thread::rub`: how far a convex piece reaches into the stock the
+    /// move finds where the seated face has not cut it by then.
+    pub(crate) fn rub(&self, piece: &[P3], into: &dyn Fn(&[P2]) -> f64) -> f64 {
+        self.still
+            .halved(piece, &|cell: &[P3]| self.cell(cell, into))
+    }
+
+    /// `rub` of one piece as a whole, its points (u, v, depth).
+    fn cell(&self, cell: &[P3], into: &dyn Fn(&[P2]) -> f64) -> f64 {
+        let by_nose = self.by_nose(cell, into);
+        if by_nose <= 0. {
+            return by_nose;
+        }
+        let Some(met) = self.still.met(cell, 0.) else {
+            return by_nose;
+        };
+        // Above the plane it was cut up to a turn before.
+        let above = cell.iter().any(|p| p[2] < -NOISE);
+        let late = if above { 1. } else { met.lag[1].max(0.) };
+        let place = cell
+            .iter()
+            .flat_map(|p| met.shift[1].map(|out| [p[0], p[1] + p[2] * out]))
+            .collect();
+        self.exposed(place, late, &self.still.shields)
+            .into_iter()
+            .flat_map(|part| outside_of(part, &self.last))
+            .flat_map(|part| {
+                // By its own radius, and less what the nose had cut before.
+                let at = |off: f64| part.iter().map(move |p| [p[0], p[1].hypot(off)]);
+                let own = hull(at(met.least_off).chain(at(met.off)).collect());
+                outside_of(own, &self.nose_last)
+            })
+            .map(|part| into(&part))
+            .fold(f64::NEG_INFINITY, f64::max)
+            .min(by_nose)
+    }
+
+    /// `cell`, the piece at its own radii held to what the nose has swept
+    /// alone. It cut near the centre plane, so what stands beside the piece
+    /// below that passed it on the way there, and what stands beside a piece
+    /// higher up has not come to it yet: a turn before, then.
+    fn by_nose(&self, cell: &[P3], into: &dyn Fn(&[P2]) -> f64) -> f64 {
+        let piece: Vec<P3> = cell
+            .iter()
+            .map(|p| [p[0], p[1], self.still.across(p)])
+            .collect();
+        let ends = [self.still.place(0.), self.still.place(1.)];
+        let nearest = range(piece.iter().flat_map(|p| ends.map(|c| (c[1] + p[1]).abs())))[0];
+        let y = range(piece.iter().map(|p| p[2]));
+        let late = if y[1] > -self.nose_off || nearest <= 0. {
+            1.
+        } else {
+            metallic::atan2(self.nose_off - y[0], nearest) / TAU
+        };
+        let place = ends
+            .iter()
+            .flat_map(|c| {
+                radii(&piece, *c)
+                    .into_iter()
+                    .map(|q| [q[0] - c[0], q[1] - c[1]])
+            })
+            .collect();
+        self.exposed(place, late, self.nose.as_slice())
+            .into_iter()
+            .flat_map(|part| outside_of(part, &self.nose_last))
+            .map(|part| into(&part))
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Where the points `place`, in the tool's frame, and all up to `late` of
+    /// a turn's advance ahead of them are while `shields` have not swept there.
+    fn exposed(&self, mut place: Vec<P2>, late: f64, shields: &[Shield]) -> Vec<Vec<P2>> {
+        let ahead: Vec<P2> = place
+            .iter()
+            .flat_map(|p| {
+                let ways = self.ways.iter();
+                ways.map(|w| [p[0] + late * w[0], p[1] + late * w[1]])
+            })
+            .collect();
+        place.extend(ahead);
+        let place = hull(place);
+        match self.arc {
+            Some(arc) => exposed_fixed(&place, shields)
+                .iter()
+                .flat_map(|part| exposed_arc(part, shields, arc))
+                .collect(),
+            None => {
+                let at = |t: f64| -> Vec<P2> {
+                    let c = self.still.place(t);
+                    place.iter().map(|p| [p[0] + c[0], p[1] + c[1]]).collect()
+                };
+                exposed_line(&at(0.), &at(1.), shields, self.still.from, self.still.by)
+            }
+        }
+    }
+}
+
 /// Where the material beside a piece of the body met the face's plane some
 /// whole turns before the last time, over the piece and the pass.
 struct Met {
@@ -819,8 +1029,9 @@ struct Met {
     /// What the pass has moved the tool by since, back along it: in z by
     /// the whole shift, in radius.
     since: [Range; 2],
-    /// How far off the centre plane it met it, at most.
+    /// How far off the centre plane it met it, at most and at least.
     off: f64,
+    least_off: f64,
 }
 
 impl Thread {
@@ -861,6 +1072,13 @@ impl Thread {
     /// a polygon (u, r) does) where it is not in the groove the face has cut
     /// by then. Not positive: clear.
     pub(crate) fn rub(&self, piece: &[P3], into: &dyn Fn(&[P2]) -> f64) -> f64 {
+        self.halved(piece, &|cell: &[P3]| self.cell(cell, into))
+    }
+
+    /// The worst of a measure of a piece, taken by its points' depth below the
+    /// face's plane: where it says rub the piece is cut in two and each half
+    /// measured again, until it is no larger than the guard.
+    fn halved(&self, piece: &[P3], measure: &dyn Fn(&[P3]) -> f64) -> f64 {
         // From here on by its depth below the face's plane, not by y.
         let whole: Vec<P3> = piece
             .iter()
@@ -875,7 +1093,7 @@ impl Thread {
         };
         let (mut worst, mut cuts) = (f64::NEG_INFINITY, 0);
         while let Some(cell) = cells.pop() {
-            let rub = self.cell(&cell, into);
+            let rub = measure(&cell);
             if rub <= 0. {
                 worst = worst.max(rub);
                 continue;
@@ -1046,6 +1264,11 @@ impl Thread {
             lag: turned.map(|g| turns + g / TAU),
             since: [plus(times(deep, shift), [back[0]; 2]), rise],
             off: off[0].abs().max(off[1].abs()),
+            least_off: if off[0] <= 0. && off[1] >= 0. {
+                0.
+            } else {
+                off[0].abs().min(off[1].abs())
+            },
         })
     }
 }
