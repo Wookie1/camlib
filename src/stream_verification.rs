@@ -1558,6 +1558,89 @@ fn turning_contact(
     })
 }
 
+/// The scene, targets, proofs and finished part a run's checks work with, made
+/// from their configuration. One place makes them, for a run (`Runtime::prepare`)
+/// and for the question whether a run could (`check_preparation`), so both
+/// refuse the same configurations in the same words.
+struct PreparedChecks {
+    scene: Option<verification::PreparedScene>,
+    targets: Vec<material::PreparedMaterial>,
+    proofs: Vec<Option<material::SweepProof>>,
+    part: Option<ObliqueSurface>,
+}
+impl PreparedChecks {
+    fn new(
+        config: &Config,
+        stock: &crate::stock::StockSpec,
+        history_complete: bool,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        // Between the parts that do not look at the signal themselves.
+        let go_on = || {
+            if cancel.is_cancelled() {
+                Err("verification preparation cancelled".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let proofs = config
+            .material
+            .iter()
+            .map(|c| {
+                go_on()?;
+                match &c.target {
+                    material::Definition::Surface(t) => {
+                        material::SweepProof::new(t, c.options, stock, history_complete, cancel)
+                    }
+                    material::Definition::Prismatic(t) => {
+                        material::SweepProof::new_prismatic(t, c.options, stock, history_complete)
+                    }
+                }
+                .map(Some)
+            })
+            .collect::<Result<_, String>>()?;
+        go_on()?;
+        let scene = config
+            .scene
+            .as_ref()
+            .map(|c| c.scene.prepare(c.options))
+            .transpose()?;
+        let targets = config
+            .material
+            .iter()
+            .map(|c| {
+                go_on()?;
+                c.target.prepare_cancel(c.options, cancel)
+            })
+            .collect::<Result<_, String>>()?;
+        go_on()?;
+        let part = config
+            .solid
+            .as_ref()
+            .map(|c| ObliqueSurface::new(&c.surface, cancel))
+            .transpose()?;
+        Ok(Self {
+            scene,
+            targets,
+            proofs,
+            part,
+        })
+    }
+}
+
+/// Refuse a run whose configured checks cannot be prepared, as the run itself
+/// would when it starts. What is prepared is let go: the identities a run's
+/// records carry (`Binding`) are not worked out for it.
+pub(crate) fn check_preparation(
+    manifest: &StreamManifest,
+    cancel: &impl CancelSignal,
+) -> Result<(), String> {
+    let Some(config) = &manifest.verification else {
+        return Ok(());
+    };
+    PreparedChecks::new(config, &manifest.view_spec()?, raw_stock(manifest), cancel).map(drop)
+}
+
 pub(crate) struct Runtime {
     wear_by_operation: HashMap<String, f64>,
     scene: Option<verification::PreparedScene>,
@@ -1594,31 +1677,19 @@ impl Runtime {
         states: Option<&[Vec<u8>]>,
     ) -> Result<Self, String> {
         let binding = Arc::new(Binding::new(manifest)?);
-        let never = std::sync::atomic::AtomicBool::new(false);
-        let proofs = binding
-            .config
-            .material
-            .iter()
-            .map(|c| match &c.target {
-                // A retained snapshot is not proof of raw stock, including
-                // one restored at cursor zero with valid bounded cell data.
-                material::Definition::Surface(t) => material::SweepProof::new(
-                    t,
-                    c.options,
-                    &binding.stock,
-                    !restored && completed == 0 && binding.raw_stock,
-                    &never,
-                )
-                .map(Some),
-                material::Definition::Prismatic(t) => material::SweepProof::new_prismatic(
-                    t,
-                    c.options,
-                    &binding.stock,
-                    !restored && completed == 0 && binding.raw_stock,
-                )
-                .map(Some),
-            })
-            .collect::<Result<_, String>>()?;
+        // A retained snapshot is not proof of raw stock, including one restored
+        // at cursor zero with valid bounded cell data.
+        let PreparedChecks {
+            scene,
+            targets,
+            proofs,
+            part,
+        } = PreparedChecks::new(
+            &binding.config,
+            &binding.stock,
+            !restored && completed == 0 && binding.raw_stock,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
         let mut runtime = Self {
             wear_by_operation: manifest
                 .operations
@@ -1630,39 +1701,22 @@ impl Runtime {
                     _ => None,
                 })
                 .collect(),
-            scene: binding
-                .config
-                .scene
-                .as_ref()
-                .map(|c| c.scene.prepare(c.options))
-                .transpose()?,
-            targets: binding
-                .config
-                .material
-                .iter()
-                .map(|c| c.target.prepare(c.options))
-                .collect::<Result<_, _>>()?,
+            scene,
+            targets,
             turning: binding.config.material.iter().map(|_| None).collect(),
             swarfed: swarf_walls(manifest, &binding.config)
                 .into_iter()
                 .map(|w| Swarfed::new(w, binding.config.material.len(), completed))
                 .collect(),
             frame: setup_frame(manifest),
-            part: binding
-                .config
-                .solid
-                .as_ref()
-                .map(|c| {
-                    Ok::<_, String>(PartProof {
-                        surface: ObliqueSurface::new(&c.surface, &never)?,
-                        moves: PartMoves {
-                            from_completed: completed,
-                            ..PartMoves::default()
-                        },
-                        before: None,
-                    })
-                })
-                .transpose()?,
+            part: part.map(|surface| PartProof {
+                surface,
+                moves: PartMoves {
+                    from_completed: completed,
+                    ..PartMoves::default()
+                },
+                before: None,
+            }),
             proofs,
             sweep_tolerance_mm: manifest.sweep.tolerance_mm,
             sweep_options: manifest.sweep,

@@ -17,6 +17,7 @@ import json
 import re
 import uuid
 from types import MappingProxyType
+from weakref import WeakKeyDictionary
 
 from ._buffers import native
 from .dynamics import MotionPolicy
@@ -1704,7 +1705,8 @@ class _TransactionCopy:
     would. A subclass with its own pickling state (__getstate__/__setstate__,
     __reduce__, __slots__) is copied by copy.deepcopy's own rules."""
 
-    _fast_copy_ok: dict[type, bool] = {}
+    # Weak: a caller may make a post class for every program it writes.
+    _fast_copy_ok = WeakKeyDictionary()
 
     def __deepcopy__(self, memo):
         import copy
@@ -1728,6 +1730,23 @@ class _TransactionCopy:
         for key, value in self.__dict__.items():
             state[key] = _fast_copy(value, memo)
         return new
+
+
+class _ArcWords:
+    """The last answer of ``GCodePost.exact_circular_values`` and the question it
+    answers. It never changes, so the copies of a post share it. It holds the
+    machine itself: an ``id`` could be another machine's once this one is gone."""
+
+    __slots__ = ('machine', 'kind', 'question', 'answer')
+
+    def __init__(self, machine, kind, question, answer):
+        self.machine, self.kind, self.question, self.answer = machine, kind, question, answer
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def answers(self, machine, kind, question):
+        return self.machine is machine and self.kind is kind and self.question == question
 
 
 def _machine_memo(machine):
@@ -3070,21 +3089,24 @@ class GCodePost(PostProcessor):
         setup = getattr(self, 'setup_tolerance_mm', None)
         tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
         pos = tuple(self.position_mm)
-        cache_key = (
-            type(curve),
-            tuple(curve.start),
-            tuple(curve.end),
-            tuple(curve.center),
-            curve.plane,
-            curve.sweep_rad,
-            pos,
-            tolerance,
-            self.geometry_tolerance_mm,
-            id(self.machine),
+        # As text, which tells -0.0 from 0.0: the position's own zero comes back
+        # in the end (a level arc's height, a full circle's start), and a post
+        # with its own number format may write the sign.
+        question = repr(
+            (
+                tuple(curve.start),
+                tuple(curve.end),
+                tuple(curve.center),
+                curve.plane,
+                curve.sweep_rad,
+                pos,
+                tolerance,
+                self.geometry_tolerance_mm,
+            )
         )
         cached = self.__dict__.get('_arc_word_cache')
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
+        if cached is not None and cached.answers(self.machine, type(curve), question):
+            return cached.answer
         try:
             end, offsets = native.round_circular_words(
                 _json(curve.to_dict()),
@@ -3116,7 +3138,7 @@ class GCodePost(PostProcessor):
                 f'accepts that precision.'
             ) from error
         result = (tuple(end), tuple(offsets))
-        self._arc_word_cache = (cache_key, result)
+        self._arc_word_cache = _ArcWords(self.machine, type(curve), question, result)
         return result
 
     def on_finish(self):
@@ -5569,14 +5591,18 @@ class PostEngine:
             getattr(self.post.circular_values, '__func__', None) is GCodePost.circular_values
             and getattr(self.post.exact_circular_values, '__func__', None) is GCodePost.exact_circular_values
         ):
-            saved = self.post.position_mm
+            # A post has no position before its first event is written.
+            saved = getattr(self.post, 'position_mm', _MISSING)
             self.post.position_mm = self.decoder.position
             try:
                 self.post.circular_values(c)
             except ValueError:
                 return 'lines_precision'
             finally:
-                self.post.position_mm = saved
+                if saved is _MISSING:
+                    del self.post.position_mm
+                else:
+                    self.post.position_mm = saved
             return 'native'
         post = deepcopy(self.post, self._post_memo())
         post.position_mm = self.decoder.position

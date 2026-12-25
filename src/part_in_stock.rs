@@ -35,9 +35,10 @@ use crate::{
     material::Definition,
     motion::Vec3,
     resources::check_memory,
-    stock::{CancelSignal, HeightBounds, StockSpec},
+    stock::{CancelSignal, HeightBounds, Signal, StockSpec},
     stock_mesh::{StockMesh, cell_edge, clip},
     stream::{RunStockSpec, StreamManifest},
+    stream_verification::check_preparation,
 };
 use robust::{Coord, orient2d};
 
@@ -93,11 +94,17 @@ struct Finding {
     empty: Option<[f64; 2]>,
 }
 
-/// Validate starting stock, initial stock, and verification configuration
-/// against the manifest's operations and stock, then run [`check`] (#546).
+/// What a run of `manifest` with all its checks refuses because of them before
+/// its first move, for a caller that plans without them (posting, whose checks
+/// are the posted program's): a starting stock or a verification configuration
+/// that is not valid, checks that cannot be prepared, and a part outside its
+/// stock (`check`, #546). In a run's order, so the same fault is named first.
+/// The rest of the manifest is for the planning run to judge.
 pub fn check_manifest(manifest: &StreamManifest, cancel: &impl CancelSignal) -> Result<(), String> {
+    let cancel = &Signal(cancel);
     manifest.validate_starting_stock()?;
     manifest.validate_verification()?;
+    check_preparation(manifest, cancel)?;
     check(manifest, cancel)
 }
 

@@ -607,7 +607,7 @@ class X7Decoder(LNCMillDecoder):
         m = _G03.match(body) if body.startswith('G') else None
         if m:
             self.motion = 'G' + m.group(1)
-        elif body[:1] in 'XYZ':
+        elif body.startswith(('X', 'Y', 'Z')):
             # A move that leaves out its motion code: the last G00-G03.
             if self.motion is None:
                 raise ValueError('a move without G00-G03 needs one in effect')

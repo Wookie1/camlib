@@ -117,10 +117,12 @@ def machine(j, **settings):
 
 def read(m, j, text):
     decoder = X7Decoder(m, j.compile().setup('top').program_header())
+    events = []
     for line in text.splitlines():
         # Canned cycle blocks carry their own moves: read without a move context.
         cycle = line.startswith(('G73', 'G74', 'G76', 'G8'))
-        decoder.read_line(line, None if cycle else dict(id=1, operation='file', kind='cut'))
+        events += decoder.read_line(line, None if cycle else dict(id=1, operation='file', kind='cut'))
+    return events
 
 
 class X7PostTest(unittest.TestCase):
@@ -217,6 +219,22 @@ class X7PostTest(unittest.TestCase):
                 self.assertNotEqual(broken, text)
                 with self.assertRaises(ValueError):
                     read(self.machine, self.job, broken)
+
+    def test_a_blank_line_is_no_block(self):
+        # Neither refused for want of a motion code nor read as another move
+        # of the one in effect.
+        plain = read(self.machine, self.job, self.text)
+        cycle = next(i for i, line in enumerate(self.lines) if line.startswith('G85 '))
+        modal = next(i for i, line in enumerate(self.lines) if line.startswith('Z'))
+        for name, after in (
+            ('before the first move', self.lines.index('G61')),
+            ('after a cycle', cycle),
+            ('with a motion code in effect', modal),
+        ):
+            for blank in ('', ' \t'):
+                with self.subTest(name, blank=blank):
+                    lines = [*self.lines[: after + 1], blank, *self.lines[after + 1 :]]
+                    self.assertEqual(read(self.machine, self.job, '\n'.join(lines)), plain)
 
     def test_export_refuses_interrupted_tool_approach(self):
         for after, extra in (

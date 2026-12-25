@@ -1,15 +1,18 @@
 from dataclasses import replace
+import gc
 import math
 import unittest
 from pathlib import Path
 import tempfile
 import sys
+import weakref
 
 from camlib.motion import Program, WorkOffset, ToolChange, Spindle, Coolant, Motion, Line, Arc, Helix, Stop
 from camlib.post import (
     Cancellation,
     GCodeDialect,
     GCodePost,
+    LoweringOptions,
     Machine,
     NativeGCodeDecoder,
     PostEngine,
@@ -247,6 +250,69 @@ class PostTest(unittest.TestCase):
         third = post.exact_circular_values(arc)
         post.__dict__.pop('_arc_word_cache', None)
         self.assertEqual(third, post.exact_circular_values(arc))
+
+    def test_an_arc_as_the_first_event_is_judged_before_the_post_has_a_position(self):
+        p, m = fixture()
+        arc = Motion(1, 'pocket', 't1', Arc((5, 0, 3), (-5, 0, 3), (0, 0, 3), math.pi), 1200)
+        lowering = LoweringOptions(chord_tolerance_mm=0.0005, native_arcs=True)
+        engine = PostEngine(m, GCodePost, decoder=NativeGCodeDecoder, lowering=lowering)
+        engine.begin(replace(p, events=()))
+        self.assertFalse(hasattr(engine.post, 'position_mm'))
+        # The program's own fault is named, as it is for a line.
+        with self.assertRaisesRegex(ValueError, 'motion must name its operation and active tool'):
+            list(engine.consume_events((arc,)))
+        self.assertFalse(hasattr(engine.post, 'position_mm'))
+        # The refused arc changed nothing: the program goes on, its arc whole.
+        chunks = list(engine.consume_events((*p.events[:3], arc)))
+        curves = [motion.curve for chunk in chunks for motion in chunk.motions]
+        self.assertEqual([type(c) for c in curves], [Arc])
+        self.assertEqual(engine.arc_output['native'], 1)
+
+    def test_arc_words_are_kept_for_one_machine_and_one_sign_of_zero(self):
+        p, m = fixture()
+
+        def post(z, machine=m):
+            made = GCodePost(machine)
+            made.geometry_tolerance_mm = p.tolerance_mm
+            made.position_mm = (5.0, 0.0, z)
+            return made
+
+        # A level arc ends at the height the tool is at, a zero with its sign.
+        arc = Arc((5, 0, 0), (-5, 0, 0), (0, 0, 0), math.pi)
+        kept = post(0.0)
+        self.assertEqual(math.copysign(1, kept.exact_circular_values(arc)[0][2]), 1)
+        kept.position_mm = (5.0, 0.0, -0.0)
+        self.assertEqual(math.copysign(1, kept.exact_circular_values(arc)[0][2]), -1)
+        self.assertEqual(repr(kept.exact_circular_values(arc)), repr(post(-0.0).exact_circular_values(arc)))
+
+        # Two machines that differ only in what they round to; the first is not
+        # let go while its answer is kept, so no other can have its identity.
+        sweep = math.pi / 2 + 2 * math.atan2(0.0002, 4.9998)
+        arc = Arc((5, 0, 3), (0, 5, 3), (0.0002, 0.0002, 3), sweep)
+        fine = replace(m, decimals=6)
+        coarse = replace(m, decimals=3)
+        kept = post(3.0, fine)
+        first = kept.exact_circular_values(arc)
+        self.assertIs(kept.exact_circular_values(arc), first)
+        alive = weakref.ref(fine)
+        kept.machine = coarse
+        del fine
+        gc.collect()
+        self.assertIsNotNone(alive())
+        second = kept.exact_circular_values(arc)
+        self.assertNotEqual(second, first)
+        self.assertEqual(second, post(3.0, coarse).exact_circular_values(arc))
+
+    def test_copying_a_post_does_not_keep_its_class(self):
+        from copy import deepcopy
+
+        _, m = fixture()
+        made = type('PostOfOneProgram', (GCodePost,), {})
+        self.assertIs(type(deepcopy(made(m))), made)
+        alive = weakref.ref(made)
+        del made
+        gc.collect()
+        self.assertIsNone(alive())
 
     def test_transactional_copy_preserves_mutable_container_aliasing(self):
         from copy import deepcopy

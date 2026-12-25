@@ -5,6 +5,7 @@ import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from camlib.jobs import OperationNode, RegenerationCache
 from camlib.simulation import OperationUpdate, VerificationUpdate, StockState, ProtocolError
@@ -343,10 +344,79 @@ class JobTest(unittest.TestCase):
                     Simulation(**compiled.simulation_options())
                 with self.assertRaises(SimulationError) as post_err:
                     compiled.post(machine=base.machine)
-                # Strip the subprocess prefix ("simulation stream: ") if present
-                # and verify both paths fail with the same controlled validation error.
-                sim_msg = str(sim_err.exception).removeprefix('simulation stream: ')
-                self.assertEqual(str(post_err.exception), sim_msg)
+                self.assertEqual(str(post_err.exception), str(sim_err.exception))
+
+    def refused_before_planning(self, message, *, checks, stock=None):
+        """A setup with these checks: ``compiled.post`` refuses it as an ordinary ``Simulation`` does, and plans
+        nothing."""
+        from camlib.simulation import Simulation, SimulationError
+        from test_planning import candidate
+
+        base = candidate()
+        setup = base.job.setups[0]
+        setup = replace(setup, verification=checks, stock=stock or setup.stock)
+        compiled = replace(base.job, setups=(setup,)).compile().setup('top')
+        with self.assertRaisesRegex(SimulationError, message) as ordinary:
+            Simulation(**compiled.simulation_options())
+        with patch('camlib.jobs.Simulation', side_effect=AssertionError('planning started')):
+            with self.assertRaises(SimulationError) as posted:
+                compiled.post(machine=base.machine)
+        self.assertIs(type(posted.exception), type(ordinary.exception))
+        self.assertEqual(str(posted.exception), str(ordinary.exception))
+
+    def test_post_refuses_a_scene_that_cannot_be_prepared(self):
+        scene = Scene('bad id!', '1', machine=MachineLimits((-100, -100, -100), (100, 100, 100), 10000))
+        self.refused_before_planning('verification scene needs version 1/mm', checks=StreamChecks(scene))
+
+    def test_post_refuses_a_surface_target_that_cannot_be_prepared(self):
+        from camlib.material import SurfaceTarget
+        from camlib.surface import SurfaceMesh
+        from test_mesh_stock import box_triangles
+
+        # Its base plane is above the mesh's lowest facets.
+        part = SurfaceTarget('part', '1', SurfaceMesh(box_triangles((0, 0, 0), (8, 8, 0.5))), 0.1)
+        self.refused_before_planning('above the base plane', checks=StreamChecks(material=(MaterialCheck(part),)))
+
+    def test_post_refuses_a_prismatic_target_that_cannot_be_prepared(self):
+        from test_planning import candidate
+
+        good = candidate().job.setups[0].verification.material[0]
+        bad = replace(good, target=replace(good.target, id='bad id!'))
+        self.refused_before_planning('material target needs version 1/mm', checks=StreamChecks(material=(bad,)))
+
+    def test_post_refuses_a_target_whose_sweep_proof_cannot_be_prepared(self):
+        from camlib.material import SurfaceTarget
+        from camlib.surface import SurfaceMesh
+        from test_mesh_stock import box_triangles
+
+        part = SurfaceTarget('part', '1', SurfaceMesh(box_triangles((0, 0, 0), (2e6, 8, 0.5))), 0)
+        self.refused_before_planning(
+            'surface vertices must be finite and bounded', checks=StreamChecks(material=(MaterialCheck(part),))
+        )
+
+    def test_post_refuses_a_finished_part_whose_surface_cannot_be_prepared(self):
+        from camlib.simulation import DexelStockSpec
+        from camlib.surface import SurfaceMesh
+        from camlib.verification import SolidCheck
+        from test_mesh_stock import box_triangles
+
+        surface = dict(SurfaceMesh(box_triangles((0, 0, 0), (8, 8, 0.5))).to_dict(), version=2)
+        self.refused_before_planning(
+            'surface mesh version 2 is unsupported',
+            checks=StreamChecks(solid=SolidCheck('part', '1', surface, tolerance_mm=0.1)),
+            stock=DexelStockSpec((0, 0, 0), (8, 8, 1), 0.5),
+        )
+
+    def test_cancelling_a_post_stops_the_checks_before_planning(self):
+        from camlib.post import Cancellation
+        from test_planning import candidate
+
+        base = candidate()
+        token = Cancellation()
+        token.cancel()
+        with patch('camlib.jobs.Simulation', side_effect=AssertionError('planning started')):
+            with self.assertRaisesRegex(ValueError, 'post cancelled; nothing was planned'):
+                base.job.compile().setup('top').post(machine=base.machine, cancel=token)
 
     def test_post_verification_findings_match_full_planning_verification(self):
         from camlib.export import ExportRefused

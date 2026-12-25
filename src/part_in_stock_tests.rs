@@ -1,5 +1,6 @@
 use super::*;
-use crate::stock_mesh::height_field_mesh;
+use crate::{stock_mesh::height_field_mesh, stream::StreamProducer};
+use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
 static NEVER: AtomicBool = AtomicBool::new(false);
@@ -193,4 +194,92 @@ fn simulation_of_simplicity_counts_a_shared_edge_once() {
     assert_eq!(usize::from(covers(a, c)) + usize::from(covers(b, c)), 1);
     // A vertical facet never.
     assert!(!covers([[0., 1., 0.], [2., 1., 0.], [2., 1., 2.]], c));
+}
+
+/// A pocket planned in a 26 x 26 x 10 box, with `checks`.
+fn checked(checks: Value) -> StreamManifest {
+    let mut manifest: StreamManifest =
+        serde_json::from_str(include_str!("../fixtures/operations/adaptive-pocket.json")).unwrap();
+    manifest.verification = Some(serde_json::from_value(checks).unwrap());
+    manifest
+}
+
+/// A material check of a block's surface, whose base plane is at `base`.
+fn block_check(id: &str, a: Vec3, b: Vec3, base: f64) -> Value {
+    json!({"after_operation": null, "target": {
+        "version": 1, "units": "mm", "id": id, "revision": "1", "base_z_mm": base,
+        "surface": {"version": 1, "units": "mm", "surface_error_mm": 0., "source": null,
+            "triangles": cuboid(a, b)}}})
+}
+
+fn limits(id: &str) -> Value {
+    json!({"scene": {"version": 1, "units": "mm", "id": id, "revision": "1", "bodies": [],
+        "work_to_machine": crate::motion::WorkFrame::identity(),
+        "machine": {"min_tip_mm": [-100., -100., -100.], "max_tip_mm": [100., 100., 100.],
+            "max_feed_mm_min": 10000.}}})
+}
+
+#[test]
+fn checks_that_cannot_be_prepared_are_refused_in_the_words_of_the_run() {
+    let (a, b) = ([0.; 3], [26., 26., 8.]);
+    for (checks, words) in [
+        (
+            json!({"scene": limits("bad id!")}),
+            "verification scene needs",
+        ),
+        // Refused by the target, by its proof, and with two faults by the one
+        // the run comes to first.
+        (
+            json!({"material": [block_check("part", a, b, 1.)]}),
+            "above the base plane",
+        ),
+        (
+            json!({"material": [block_check("part", a, [2e6, 26., 8.], 0.)]}),
+            "finite and bounded",
+        ),
+        (
+            json!({"scene": limits("bad id!"),
+                "material": [block_check("part", a, [2e6, 26., 8.], 0.)]}),
+            "finite and bounded",
+        ),
+    ] {
+        let manifest = checked(checks);
+        let refused = check_manifest(&manifest, &NEVER).unwrap_err();
+        assert!(refused.contains(words), "{refused}");
+        assert_eq!(StreamProducer::new(manifest).err(), Some(refused));
+    }
+    // What can be prepared passes, and only then is the part looked for.
+    let good = json!({"scene": limits("limits"), "material": [block_check("part", a, b, 0.)]});
+    check_manifest(&checked(good), &NEVER).unwrap();
+    let outside = json!({"material": [block_check("part", a, [27., 26., 8.], 0.)]});
+    let refused = check_manifest(&checked(outside), &NEVER).unwrap_err();
+    assert!(
+        refused.contains("does not lie within the stock"),
+        "{refused}"
+    );
+}
+
+/// Wherever the caller stops it, it ends without an answer and says why.
+#[test]
+fn the_checks_before_planning_stop_at_every_look_at_the_signal() {
+    let manifest = checked(json!({"scene": limits("limits"),
+        "material": [block_check("part", [0.; 3], [26., 26., 8.], 0.)]}));
+    let looks = std::cell::Cell::new(0);
+    check_manifest(&manifest, &|| {
+        looks.set(looks.get() + 1);
+        false
+    })
+    .unwrap();
+    let all = looks.get();
+    // Each facet of the target is one look at the least.
+    assert!(all > 12, "{all}");
+    for stop in 0..all {
+        looks.set(0);
+        let refused = check_manifest(&manifest, &|| {
+            looks.set(looks.get() + 1);
+            looks.get() > stop
+        })
+        .unwrap_err();
+        assert!(refused.contains("cancelled"), "{stop}: {refused}");
+    }
 }

@@ -369,9 +369,18 @@ impl Definition {
         }
     }
     pub fn prepare(&self, options: Options) -> Result<PreparedMaterial, String> {
-        match self {
-            Self::Prismatic(t) => Ok(PreparedMaterial::Prismatic(Box::new(t.prepare(options)?))),
-            Self::Surface(t) => Ok(PreparedMaterial::Surface(Box::new(t.prepare(options)?))),
-        }
+        self.prepare_cancel(options, &AtomicBool::new(false))
+    }
+    pub(crate) fn prepare_cancel(
+        &self,
+        options: Options,
+        cancel: &impl CancelSignal,
+    ) -> Result<PreparedMaterial, String> {
+        Ok(match self {
+            Self::Prismatic(t) => PreparedMaterial::Prismatic(Box::new(t.prepare(options)?)),
+            Self::Surface(t) => {
+                PreparedMaterial::Surface(Box::new(t.prepare_cancel(options, cancel)?))
+            }
+        })
     }
 }

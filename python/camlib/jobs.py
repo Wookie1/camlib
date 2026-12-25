@@ -715,7 +715,7 @@ class CompiledSetup:
         else:
             plan_config['verification'] = plan_verif
         if config.get('verification') is not None and plan_verif != config.get('verification'):
-            from .simulation import SimulationError, simulation_manifest
+            from .simulation import _stream_error, simulation_manifest
 
             check_manifest = simulation_manifest(
                 config['stock'],
@@ -732,10 +732,15 @@ class CompiledSetup:
                 end_position=config.get('end_position'),
                 indexed=config.get('indexed'),
             )
+            cancel = options.get('cancel')
             try:
-                native.check_part_in_stock(json.dumps(check_manifest, allow_nan=False, separators=(',', ':')))
+                native.check_before_planning(json.dumps(check_manifest, allow_nan=False, separators=(',', ':')), cancel)
             except ValueError as error:
-                raise SimulationError(str(error)) from None
+                if cancel is not None and cancel.is_cancelled():
+                    # As PostEngine says it of any other batch.
+                    raise ValueError('post cancelled; nothing was planned') from None
+                # What the planning run, with these checks, writes as it stops.
+                raise _stream_error(f'simulation stream: {error}') from None
         simulation = Simulation(**plan_config, executable=options.get('executable'))
         source = OperationEvents(
             simulation,

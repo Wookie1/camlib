@@ -3,6 +3,7 @@
 from dataclasses import replace
 import os
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -556,6 +557,30 @@ class PlanningTest(unittest.TestCase):
         exhausted = compare_candidates((candidate(),), reference='reference', policy=replace(POLICY, max_seconds=1e-9))
         self.assertFalse(exhausted.complete)
         self.assertIsNone(exhausted.selected)
+
+    def test_a_stopped_search_stops_the_checks_before_planning(self):
+        from camlib import jobs
+
+        token = Cancellation()
+        checked = jobs.native.check_before_planning
+
+        def check(manifest, cancel):
+            # The search is stopped (as by its time limit) with the candidate's
+            # checks at hand: its watcher passes that on to this candidate.
+            token.cancel()
+            until = time.monotonic() + 30
+            while not cancel.is_cancelled():
+                self.assertLess(time.monotonic(), until)
+                time.sleep(0.005)
+            return checked(manifest, cancel)
+
+        with patch.object(jobs.native, 'check_before_planning', side_effect=check) as called:
+            result = compare_candidates((candidate(),), reference='reference', policy=POLICY, cancel=token)
+        self.assertEqual(called.call_count, 1)
+        self.assertFalse(result.complete)
+        self.assertIsNone(result.selected)
+        self.assertEqual(result.evaluations[0].status, 'incomplete')
+        self.assertEqual(result.evaluations[0].reasons, ('post cancelled; nothing was planned',))
 
     def test_compiled_post_uses_snapshot_and_release_check_does_not_collect_text(self):
         base = candidate()
