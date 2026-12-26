@@ -233,15 +233,22 @@ def _comment_text(raw, *, field, max_len=_MAX_BLOCK_CHARS - 2):
                 'which is not allowed in an LNC comment'
             )
     parts = []
+    prev_fraction = False
     for ch in unicodedata.normalize('NFC', text):
         folded = ''.join(c for c in unicodedata.normalize('NFKD', ch) if not unicodedata.combining(c))
+        is_fraction = '\u2044' in folded and ch != '\u2044'
         piece = folded.translate(_COMMENT_MAP).upper()
         if not piece or any(not (' ' <= c <= '~') for c in piece):
             raise ValueError(
                 f'{field} {text!r} contains character {ch!r} (U+{ord(ch):04X}) '
                 'that cannot be represented in an ASCII LNC comment'
             )
+        if is_fraction and parts and parts[-1][-1].isdigit():
+            parts.append(' ')
+        elif prev_fraction and piece[0].isdigit():
+            parts.append(' ')
         parts.append(piece)
+        prev_fraction = is_fraction
     out = ''.join(parts)
     if '(' in out or ')' in out:
         raise ValueError(f'{field} {text!r} cannot be safely encoded in an LNC comment')

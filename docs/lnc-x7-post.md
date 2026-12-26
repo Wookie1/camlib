@@ -97,7 +97,8 @@ words:
 - Embedded parentheses `(` and `)` are encoded deterministically as `[` and `]`
   so a name cannot end a comment early or create a nested comment.
 - Common workshop symbols (`×` → `X`, `°` → `DEG`, `±` → `+/-`, `⌀` → `D`,
-  en/em/minus dashes, smart quotes and Unicode fractions) and Latin accents
+  en/em/minus dashes, smart quotes and Unicode fractions — with a space
+  inserted next to adjacent digits so `1½"` becomes `1 1/2"`) and Latin accents
   (e.g. `Fräser` → `FRASER`) are folded to ASCII uppercase.
 - Control characters and line breaks, remaining non-ASCII characters that have
   no ASCII equivalent, and comments that would push a block past the 1024-byte

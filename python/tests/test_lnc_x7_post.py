@@ -368,6 +368,13 @@ class X7PostTest(unittest.TestCase):
                 '90° chamfer Fräser ¼"',
                 '90DEG CHAMFER FRASER 1/4"',
             ),
+            (
+                'mixed unicode fractions',
+                '1½" drill (short)',
+                '1 1/2" DRILL [SHORT]',
+                '2-¾" / 2 ¾" / 1\u20442" reamer',
+                '2-3/4" / 2 3/4" / 1/2" REAMER',
+            ),
         )
         for label, drill_name, t1_comment, reamer_name, t2_comment in cases:
             with self.subTest(label), tempfile.TemporaryDirectory() as directory:
