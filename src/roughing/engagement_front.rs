@@ -9996,8 +9996,9 @@ mod tests {
             [(inside * c * c).to_bits(), contact.to_bits()]
         }
         let mut random = Random(761);
-        // Sums that the other distance would have changed.
+        // Sums that `(x * x + y * y).sqrt()` and a 1-ULP distance shift change.
         let mut changed = [0; 2];
+        let mut perturbed = [0; 2];
         for (r, c, ds) in [(1., 0.05, 0.15), (6., 1. / 6., 0.72), (5., 0.25, 0.75)] {
             let n = (2. * r / c) as i64;
             for _ in 0..40 {
@@ -10025,10 +10026,21 @@ mod tests {
                     for (n, (a, b)) in changed.iter_mut().zip(root.iter().zip(&want)) {
                         *n += usize::from(a != b);
                     }
+                    let nudged = sums(&cells, q, u, r, c, |x, y| x.hypot(y).next_up());
+                    for (n, (a, b)) in perturbed.iter_mut().zip(nudged.iter().zip(&want)) {
+                        *n += usize::from(a != b);
+                    }
                 }
             }
         }
-        assert!(changed.iter().all(|&n| n > 0), "{changed:?}");
+        // A 1-ULP distance shift must change both sums on every platform.
+        assert!(perturbed.iter().all(|&n| n > 0), "{perturbed:?}");
+        // On Windows MSVC, UCRT's `hypot` produced identical results to
+        // `(x * x + y * y).sqrt()` across these test inputs (`changed == [0, 0]`),
+        // so only require the `sqrt` divergence where the platform libm differs.
+        if !cfg!(all(target_os = "windows", target_env = "msvc")) {
+            assert!(changed.iter().all(|&n| n > 0), "{changed:?}");
+        }
     }
 
     /// A link search that leaves out the steps from which the goal is out of
