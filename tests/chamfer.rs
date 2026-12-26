@@ -839,3 +839,225 @@ fn inside_corners_report_the_exact_unreached_amount() {
     assert!((corner.unreached_mm - expected).abs() < 1e-6, "{}", corner.unreached_mm);
     assert_eq!(report.max_unreached_corner_mm, corner.unreached_mm);
 }
+
+#[test]
+fn beveled_target_axis_tube_refusal_distinguishes_entry_and_exit_leads() {
+    // #781 reproduction: circular hole of radius 4.953 mm, center-cutting
+    // 6.35 mm 90-degree sharp-point chamfer mill (cutting_length 3.175 mm),
+    // top Z 19.05, width 2.286, width_step 1.15, tip_clearance 0.50.
+    // Straight tangent leads move outward toward the circular hole wall:
+    // 0/0 and 0.1/0.1 are admitted; 0.5/0 fails on lead-in only; 0/0.5 fails
+    // on lead-out only; 0.5/0.5 fails on lead-in first (preserving check order).
+    use camlib::planar::{Boundary, Component};
+    let mut tool = fixture().tools[1].clone();
+    tool.cutter.diameter_mm = 6.35;
+    tool.cutter.shank_diameter_mm = 6.35;
+    tool.cutter.cutting_length_mm = 3.175;
+    tool.cutter.overall_length_mm = 63.5;
+    tool.cutter.center_cutting = true;
+    #[allow(clippy::approx_constant)] // Exact 1.5708 rad reproducer keeps cone height <= 3.175 mm cutting length.
+    let included_angle_rad = 1.5708;
+    tool.cutter.shape = CutterShape::Chamfer {
+        included_angle_rad,
+        tip_diameter_mm: 0.,
+    };
+    let mut spec = fixture().stock.height().unwrap().clone();
+    spec.max_mm = [40., 40., 19.05];
+    let r = 4.953;
+    let hole = Boundary {
+        vertices: vec![[20. + r, 20., -1.], [20. - r, 20., -1.]],
+    };
+    let make_op = |lead_in: f64, lead_out: f64| {
+        let mut op = operation();
+        op.id = "dowel_lead_chamfers".into();
+        op.boundaries = Boundaries::Holes;
+        op.top_z_mm = 19.05;
+        op.width_mm = 2.286;
+        op.width_step_mm = Some(1.15);
+        op.tip_clearance_mm = 0.50;
+        op.clearance_z_mm = 25.;
+        op.lead_in_mm = lead_in;
+        op.lead_out_mm = lead_out;
+        op.region = PlanarRegion {
+            version: 1,
+            units: "mm".into(),
+            name: "hole-plate".into(),
+            boundary_error_mm: 0.,
+            source: serde_json::Value::Null,
+            components: vec![Component {
+                outer: rect_boundary(0., 0., 40., 40.),
+                holes: vec![hole.clone()],
+            }],
+        };
+        op
+    };
+    let prepare = |lead_in: f64, lead_out: f64| {
+        ChamferPlan::prepare(
+            make_op(lead_in, lead_out),
+            &tool,
+            &spec,
+            [0., 0., 25.],
+            1,
+            &NEVER,
+        )
+    };
+
+    // Admitted controls.
+    for (li, lo) in [(0., 0.), (0.1, 0.1)] {
+        let plan = prepare(li, lo).unwrap_or_else(|e| panic!("leads {li}/{lo} should admit: {e}"));
+        assert_eq!(plan.report().loops, 1);
+        assert_eq!(plan.report().width_passes, 2);
+    }
+
+    // Entry-only failure: identifies loop, component/hole, lead-in, axis-tube check, witness & fix.
+    let err_in = prepare(0.5, 0.).err().expect("0.5/0 lead-in must be refused");
+    assert!(
+        err_in.starts_with("chamfer dowel_lead_chamfers, loop 0 (component 0, hole 0), lead-in: axis-tube clearance check failed (Violation);"),
+        "{err_in}"
+    );
+    assert!(err_in.contains("planned 0.500 mm offset"), "{err_in}");
+    assert!(err_in.contains("at tip X"), "{err_in}");
+    assert!(err_in.contains("closer by at least"), "{err_in}");
+    assert!(err_in.contains("lead_in_mm"), "{err_in}");
+    assert!(!err_in.contains("lead-out") && !err_in.contains("lead_out_mm"), "{err_in}");
+    assert!(!err_in.contains("neighboring-part"), "{err_in}");
+
+    // Exit-only failure: identifies lead-out specifically.
+    let err_out = prepare(0., 0.5).err().expect("0/0.5 lead-out must be refused");
+    assert!(
+        err_out.starts_with("chamfer dowel_lead_chamfers, loop 0 (component 0, hole 0), lead-out: axis-tube clearance check failed (Violation);"),
+        "{err_out}"
+    );
+    assert!(err_out.contains("planned 0.500 mm offset"), "{err_out}");
+    assert!(err_out.contains("at tip X"), "{err_out}");
+    assert!(err_out.contains("closer by at least"), "{err_out}");
+    assert!(err_out.contains("lead_out_mm"), "{err_out}");
+    assert!(!err_out.contains("lead-in") && !err_out.contains("lead_in_mm"), "{err_out}");
+    assert!(!err_out.contains("neighboring-part"), "{err_out}");
+
+    // Both leads failing preserves check order (lead-in checked before lead-out).
+    let err_both = prepare(0.5, 0.5).err().expect("0.5/0.5 must be refused");
+    assert!(err_both.contains(", lead-in: axis-tube clearance check failed (Violation);"), "{err_both}");
+}
+
+#[test]
+fn beveled_target_refusal_distinguishes_neighboring_part_from_axis_tube() {
+    // #781: separate neighboring-part clearance check from axis-tube check,
+    // covering contour, lead-in-only, lead-out-only, and an admitted control.
+    use camlib::planar::Component;
+    let m = fixture();
+    let mut tool = m.tools[1].clone();
+    tool.cutter.center_cutting = true;
+    let mut spec = m.stock.height().unwrap().clone();
+    spec.max_mm = [60., 60., 10.];
+
+    let plan_with_neighbor = |neighbor: (f64, f64, f64, f64),
+                              lead_in: f64,
+                              lead_out: f64,
+                              lead_out_arc: Option<ArcLead>| {
+        let mut op = operation();
+        op.id = "island_bevel".into();
+        op.boundaries = Boundaries::Outer;
+        op.width_mm = 1.;
+        op.lead_in_mm = lead_in;
+        op.lead_out_mm = lead_out;
+        op.lead_out_arc = lead_out_arc;
+        op.region = PlanarRegion {
+            version: 1,
+            units: "mm".into(),
+            name: "two-islands".into(),
+            boundary_error_mm: 0.,
+            source: serde_json::Value::Null,
+            components: vec![
+                Component {
+                    outer: rect_boundary(10., 20., 20., 30.),
+                    holes: vec![],
+                },
+                Component {
+                    outer: rect_boundary(neighbor.0, neighbor.1, neighbor.2, neighbor.3),
+                    holes: vec![],
+                },
+            ],
+        };
+        ChamferPlan::prepare(op, &tool, &spec, [0., 0., 12.], 1, &NEVER)
+    };
+
+    // Admitted control: component 1 far away.
+    let admitted = plan_with_neighbor((35., 20., 45., 30.), 0., 0., None).unwrap();
+    assert_eq!(admitted.report().loops, 2);
+
+    // Neighbor 2 mm to the right of component 0 (X=22..32): axis tube (r=0.75)
+    // stays clear of component 0 (X=20), while the real 6 mm 90-deg chamfer cone
+    // (radius 1.75 mm at top_z=10) centered at X=20.755 overlaps component 1 by
+    // 0.505 mm on the contour itself.
+    let err_contour = plan_with_neighbor((22., 20., 32., 30.), 0., 0., None)
+        .err()
+        .expect("contour must fail neighboring-part check");
+    assert!(
+        err_contour.starts_with(
+            "chamfer island_bevel, loop 0 (component 0, outer boundary), contour: neighboring-part clearance check failed (Violation) against component 1;"
+        ),
+        "{err_contour}"
+    );
+    assert!(err_contour.contains("cutter overlaps neighboring component 1"), "{err_contour}");
+    assert!(err_contour.contains("at tip X"), "{err_contour}");
+    assert!(err_contour.contains("overlap at least"), "{err_contour}");
+    assert!(!err_contour.contains("axis-tube"), "{err_contour}");
+
+    // Find component 0's exact lead-in and outward arc lead-out tips so we can
+    // place component 1 well clear of both contours (gap > 3.5 mm) yet directly
+    // in one lead's path.
+    let out_arc = Some(ArcLead {
+        radius_mm: 2.,
+        sweep_deg: 90.,
+    });
+    let mut stock = Stock::new(spec.clone()).unwrap();
+    let mut probe = plan_with_neighbor((45., 45., 55., 55.), 3., 2., out_arc).unwrap();
+    let mut lead_moves = vec![];
+    while let Some(mv) = probe.next_motion_with_stock(&stock, &NEVER).unwrap() {
+        if mv.kind == MoveKind::Lead {
+            lead_moves.push(mv.curve.clone());
+        }
+        commit(&mut stock, &mv, &tool);
+    }
+    // Loop 0's straight lead-in is lead_moves[0]; its arc+straight lead-out ends on lead_moves[2].
+    let box_around = |p: Vec3, from: Vec3| {
+        let dx = p[0] - from[0];
+        let dy = p[1] - from[1];
+        let l = dx.hypot(dy);
+        let cx = p[0] + 2.5 * dx / l;
+        let cy = p[1] + 2.5 * dy / l;
+        (cx - 2., cy - 2., cx + 2., cy + 2.)
+    };
+    let in_box = box_around(lead_moves[0].start(), lead_moves[0].end());
+    let out_box = box_around(lead_moves[2].end(), lead_moves[2].start());
+
+    // Clear with 0/0 leads; refused on lead-in only when lead_in_mm = 3.
+    plan_with_neighbor(in_box, 0., 0., None).expect("contour without leads clears lead-in neighbor");
+    let err_lead_in = plan_with_neighbor(in_box, 3., 0., None)
+        .err()
+        .expect("lead-in must hit neighboring component 1");
+    assert!(
+        err_lead_in.starts_with(
+            "chamfer island_bevel, loop 0 (component 0, outer boundary), lead-in: neighboring-part clearance check failed (Violation) against component 1;"
+        ),
+        "{err_lead_in}"
+    );
+    assert!(err_lead_in.contains("lead_in_mm"), "{err_lead_in}");
+    assert!(!err_lead_in.contains("axis-tube"), "{err_lead_in}");
+
+    // Clear with 0/0 leads; refused on lead-out only when lead_out_mm = 2 + out_arc.
+    plan_with_neighbor(out_box, 0., 0., None)
+        .expect("contour without leads clears lead-out neighbor");
+    let err_lead_out = plan_with_neighbor(out_box, 0., 2., out_arc)
+        .err()
+        .expect("lead-out must hit neighboring component 1");
+    assert!(
+        err_lead_out.starts_with(
+            "chamfer island_bevel, loop 0 (component 0, outer boundary), lead-out: neighboring-part clearance check failed (Violation) against component 1;"
+        ),
+        "{err_lead_out}"
+    );
+    assert!(err_lead_out.contains("lead_out_mm"), "{err_lead_out}");
+    assert!(!err_lead_out.contains("axis-tube"), "{err_lead_out}");
+}

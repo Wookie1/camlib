@@ -337,6 +337,199 @@ fn scene(
         ..Default::default()
     })
 }
+#[derive(Clone, Copy)]
+enum AdmissionPhase {
+    Contour,
+    LeadIn,
+    LeadOut,
+}
+
+impl AdmissionPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Contour => "contour",
+            Self::LeadIn => "lead-in",
+            Self::LeadOut => "lead-out",
+        }
+    }
+}
+
+enum AdmissionCheck {
+    AxisTube { offset_mm: f64 },
+    NeighborPart { component: Option<usize> },
+}
+
+fn tool_part_label(finding: Option<&verification::Finding>) -> String {
+    match finding.and_then(|f| f.part) {
+        Some(verification::ToolPart::Cutter) => "cutter".into(),
+        Some(verification::ToolPart::Neck) => "neck".into(),
+        Some(verification::ToolPart::Shank) => "shank".into(),
+        Some(verification::ToolPart::Holder) => match finding.and_then(|f| f.holder_section) {
+            Some(section) => format!("holder section {section}"),
+            None => "holder".into(),
+        },
+        None => "tool".into(),
+    }
+}
+
+fn format_margin_mm(margin_mm: f64) -> String {
+    if margin_mm >= 0.001 {
+        format!("{margin_mm:.3} mm")
+    } else if margin_mm >= 1e-6 {
+        format!("{margin_mm:.6} mm")
+    } else {
+        format!("{margin_mm:.2e} mm")
+    }
+}
+
+fn uncertain_span(curve: &Curve, finding: Option<&verification::Finding>) -> String {
+    let (start, end) = (curve.start(), curve.end());
+    let span = finding.map_or(String::new(), |f| {
+        format!(
+            " (search span {:.3}..{:.3})",
+            f.fraction_interval[0], f.fraction_interval[1]
+        )
+    });
+    format!(
+        " along X{:.3} Y{:.3} -> X{:.3} Y{:.3}{span}",
+        start[0], start[1], end[0], end[1]
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admission_refusal(
+    op_id: &str,
+    loop_index: usize,
+    component: usize,
+    hole: Option<usize>,
+    phase: AdmissionPhase,
+    check: AdmissionCheck,
+    curve: &Curve,
+    report: &verification::Report,
+) -> String {
+    let boundary = match hole {
+        Some(h) => format!("component {component}, hole {h}"),
+        None => format!("component {component}, outer boundary"),
+    };
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.status == report.status)
+        .or_else(|| report.findings.first());
+    let violation = report.status == verification::Status::Violation;
+    let witness = violation
+        .then(|| finding.and_then(|f| f.witness.as_ref()))
+        .flatten();
+    match check {
+        AdmissionCheck::AxisTube { offset_mm } => {
+            let summary = if violation {
+                let detail = witness.map_or(String::new(), |w| {
+                    format!(
+                        " at tip X{:.3} Y{:.3} Z{:.3} (closer by at least {})",
+                        w.tip_mm[0],
+                        w.tip_mm[1],
+                        w.tip_mm[2],
+                        format_margin_mm(w.margin_lower_mm)
+                    )
+                });
+                format!(
+                    "tool axis comes closer to this loop's own edge than the planned {offset_mm:.3} mm offset{detail}"
+                )
+            } else {
+                format!(
+                    "tool axis is not proven clear of this loop's own edge at the planned {offset_mm:.3} mm offset{}",
+                    uncertain_span(curve, finding)
+                )
+            };
+            let action = match (phase, violation) {
+                (AdmissionPhase::LeadIn, true) => {
+                    "Reduce or remove lead_in_mm (or adjust lead_in_arc / tip_clearance_mm); a straight tangent lead on a curved boundary moves toward the edge"
+                }
+                (AdmissionPhase::LeadIn, false) => {
+                    "Reduce or remove lead_in_mm (or adjust lead_in_arc / tip_clearance_mm), or tighten boundary_tolerance_mm or tolerance_mm"
+                }
+                (AdmissionPhase::LeadOut, true) => {
+                    "Reduce or remove lead_out_mm (or adjust lead_out_arc / tip_clearance_mm); a straight tangent lead on a curved boundary moves toward the edge"
+                }
+                (AdmissionPhase::LeadOut, false) => {
+                    "Reduce or remove lead_out_mm (or adjust lead_out_arc / tip_clearance_mm), or tighten boundary_tolerance_mm or tolerance_mm"
+                }
+                (AdmissionPhase::Contour, _) => {
+                    "Reduce tip_clearance_mm, use a sharper chamfer mill, tighten boundary_tolerance_mm or tolerance_mm, or check the boundary geometry"
+                }
+            };
+            format!(
+                "chamfer {op_id}, loop {loop_index} ({boundary}), {}: axis-tube clearance check failed ({:?}); {summary}. {action}",
+                phase.label(),
+                report.status
+            )
+        }
+        AdmissionCheck::NeighborPart {
+            component: neighbor,
+        } => {
+            let target = match neighbor {
+                Some(n) => format!("component {n}"),
+                None => "another component".into(),
+            };
+            let part = tool_part_label(finding);
+            let summary = if violation {
+                let detail = witness.map_or(String::new(), |w| {
+                    format!(
+                        " at tip X{:.3} Y{:.3} Z{:.3} (overlap at least {})",
+                        w.tip_mm[0],
+                        w.tip_mm[1],
+                        w.tip_mm[2],
+                        format_margin_mm(w.margin_lower_mm)
+                    )
+                });
+                format!("{part} overlaps neighboring {target}{detail}")
+            } else {
+                format!(
+                    "{part} is not proven clear of neighboring {target}{}",
+                    uncertain_span(curve, finding)
+                )
+            };
+            let action = match (phase, violation) {
+                (AdmissionPhase::LeadIn, true) => {
+                    format!(
+                        "Reduce or remove lead_in_mm (or adjust lead_in_arc), use a smaller chamfer mill, or increase clearance to {target}"
+                    )
+                }
+                (AdmissionPhase::LeadIn, false) => {
+                    format!(
+                        "Reduce or remove lead_in_mm (or adjust lead_in_arc), use a smaller chamfer mill, tighten boundary_tolerance_mm or tolerance_mm, or increase clearance to {target}"
+                    )
+                }
+                (AdmissionPhase::LeadOut, true) => {
+                    format!(
+                        "Reduce or remove lead_out_mm (or adjust lead_out_arc), use a smaller chamfer mill, or increase clearance to {target}"
+                    )
+                }
+                (AdmissionPhase::LeadOut, false) => {
+                    format!(
+                        "Reduce or remove lead_out_mm (or adjust lead_out_arc), use a smaller chamfer mill, tighten boundary_tolerance_mm or tolerance_mm, or increase clearance to {target}"
+                    )
+                }
+                (AdmissionPhase::Contour, true) => {
+                    format!(
+                        "Use a smaller chamfer mill, reduce width_mm or tip_clearance_mm, or increase clearance to {target}"
+                    )
+                }
+                (AdmissionPhase::Contour, false) => {
+                    format!(
+                        "Use a smaller chamfer mill, reduce width_mm or tip_clearance_mm, tighten boundary_tolerance_mm or tolerance_mm, or increase clearance to {target}"
+                    )
+                }
+            };
+            format!(
+                "chamfer {op_id}, loop {loop_index} ({boundary}), {}: neighboring-part clearance check failed ({:?}) against {target}; {summary}. {action}",
+                phase.label(),
+                report.status
+            )
+        }
+    }
+}
+
 /// Where a chamfer's cone would cut material standing above the chamfer's
 /// top (#515): a wall or boss beside the chamfered edge, or stock not yet
 /// cleared down to `top_z_mm`. A chamfer cuts the bevel below its top only;
@@ -824,10 +1017,14 @@ impl ChamferPlan {
             let curves = ring
                 .strokes
                 .iter()
-                .map(|s| s.curve(tip))
-                .chain(lead_in)
-                .chain(lead(op.lead_out_mm, op.lead_out_arc, true));
-            for curve in curves {
+                .map(|s| (AdmissionPhase::Contour, s.curve(tip)))
+                .chain(lead_in.into_iter().map(|c| (AdmissionPhase::LeadIn, c)))
+                .chain(
+                    lead(op.lead_out_mm, op.lead_out_arc, true)
+                        .into_iter()
+                        .map(|c| (AdmissionPhase::LeadOut, c)),
+                );
+            for (phase, curve) in curves {
                 if matches!(curve,Curve::Line {start,end}if start==end) {
                     continue;
                 }
@@ -844,9 +1041,15 @@ impl ChamferPlan {
                 nodes += report.stats.nodes;
                 tests += report.stats.boundary_tests;
                 if report.status != verification::Status::Clear {
-                    return Err(format!(
-                        "chamfer beveled-target admission {:?}; axis tube/neighbor part is not proven clear",
-                        report.status
+                    return Err(admission_refusal(
+                        &op.id,
+                        index,
+                        ring.component,
+                        ring.hole,
+                        phase,
+                        AdmissionCheck::AxisTube { offset_mm: d },
+                        &motion.curve,
+                        &report,
                     ));
                 }
                 let checked = neighbors.verify_motion_except(
@@ -858,9 +1061,17 @@ impl ChamferPlan {
                 nodes += checked.nodes;
                 tests += checked.boundary_tests;
                 if let Some(report) = checked.unclear {
-                    return Err(format!(
-                        "chamfer beveled-target admission {:?}; axis tube/neighbor part is not proven clear",
-                        report.status
+                    return Err(admission_refusal(
+                        &op.id,
+                        index,
+                        ring.component,
+                        ring.hole,
+                        phase,
+                        AdmissionCheck::NeighborPart {
+                            component: checked.component,
+                        },
+                        &motion.curve,
+                        &report,
                     ));
                 }
                 if let Some(stock) = stock {
@@ -1074,5 +1285,154 @@ impl ChamferPlan {
         self.report.cut_edges_emitted = self.motion.cuts;
         self.report.loops_completed = self.motion.closed_loops;
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_report(
+        status: verification::Status,
+        finding: verification::Finding,
+    ) -> verification::Report {
+        verification::Report {
+            scene_id: "test".into(),
+            revision: "1".into(),
+            scene_sha256: String::new(),
+            tool_sha256: String::new(),
+            motion_sha256: String::new(),
+            motion_id: 1,
+            operation: "op".into(),
+            tool: "tool".into(),
+            status,
+            coverage: verification::Coverage {
+                configured_prism_bodies: 1,
+                enclosure_only_bodies: 0,
+                machine_tip_travel_examined: false,
+                declared_fed_rate_checked: false,
+                nominal_normal_accel_checked: false,
+                nominal_axis_feed_checked: false,
+                evolving_stock_contact: false,
+                remaining_material: false,
+                controller_execution: false,
+            },
+            findings: vec![finding],
+            stats: verification::Stats::default(),
+            numerical_policy: String::new(),
+            target_floor_tolerance_mm: None,
+        }
+    }
+
+    #[test]
+    fn uncertain_admission_refusal_never_claims_a_proven_collision() {
+        let curve = Curve::Line {
+            start: [10., 20., 16.264],
+            end: [10.5, 20., 16.264],
+        };
+        let uncertain_finding = verification::Finding {
+            status: verification::Status::Uncertain,
+            kind: verification::FindingKind::Gouge,
+            object_id: "axis-reference".into(),
+            part: Some(verification::ToolPart::Cutter),
+            holder_section: None,
+            fraction_interval: [0.25, 0.5],
+            witness: None,
+            detail: "Contact/uncertainty remains within resolution".into(),
+        };
+        let axis_msg = admission_refusal(
+            "dowel_chamfer",
+            0,
+            0,
+            Some(0),
+            AdmissionPhase::LeadIn,
+            AdmissionCheck::AxisTube { offset_mm: 0.5 },
+            &curve,
+            &synthetic_report(verification::Status::Uncertain, uncertain_finding),
+        );
+        assert!(axis_msg.contains("chamfer dowel_chamfer, loop 0 (component 0, hole 0), lead-in:"));
+        assert!(axis_msg.contains("axis-tube clearance check failed (Uncertain)"));
+        assert!(axis_msg.contains("is not proven clear"));
+        assert!(
+            axis_msg
+                .contains("along X10.000 Y20.000 -> X10.500 Y20.000 (search span 0.250..0.500)")
+        );
+        assert!(axis_msg.contains("lead_in_mm"));
+        for forbidden in ["comes closer", "overlaps", "collides", "at tip"] {
+            assert!(!axis_msg.contains(forbidden), "{axis_msg}");
+        }
+
+        let neighbor_finding = verification::Finding {
+            status: verification::Status::Uncertain,
+            kind: verification::FindingKind::Gouge,
+            object_id: "neighbor-parts".into(),
+            part: Some(verification::ToolPart::Holder),
+            holder_section: Some(0),
+            fraction_interval: [0.1, 0.2],
+            witness: None,
+            detail: "Work budget exhausted".into(),
+        };
+        let neighbor_msg = admission_refusal(
+            "rim_chamfer",
+            2,
+            0,
+            None,
+            AdmissionPhase::LeadOut,
+            AdmissionCheck::NeighborPart { component: Some(1) },
+            &curve,
+            &synthetic_report(verification::Status::Uncertain, neighbor_finding),
+        );
+        assert!(
+            neighbor_msg
+                .contains("chamfer rim_chamfer, loop 2 (component 0, outer boundary), lead-out:")
+        );
+        assert!(
+            neighbor_msg.contains(
+                "neighboring-part clearance check failed (Uncertain) against component 1"
+            )
+        );
+        assert!(
+            neighbor_msg
+                .contains("holder section 0 is not proven clear of neighboring component 1")
+        );
+        assert!(neighbor_msg.contains("(search span 0.100..0.200)"));
+        assert!(neighbor_msg.contains("lead_out_mm"));
+        for forbidden in ["overlaps", "collides", "at tip"] {
+            assert!(!neighbor_msg.contains(forbidden), "{neighbor_msg}");
+        }
+    }
+
+    #[test]
+    fn violation_refusal_formats_cleanly_without_witness() {
+        let curve = Curve::Line {
+            start: [0., 0., 8.5],
+            end: [5., 0., 8.5],
+        };
+        let finding = verification::Finding {
+            status: verification::Status::Violation,
+            kind: verification::FindingKind::Gouge,
+            object_id: "neighbor-parts".into(),
+            part: Some(verification::ToolPart::Shank),
+            holder_section: None,
+            fraction_interval: [0., 1.],
+            witness: None,
+            detail: "violation".into(),
+        };
+        let msg = admission_refusal(
+            "bevel",
+            1,
+            0,
+            None,
+            AdmissionPhase::Contour,
+            AdmissionCheck::NeighborPart { component: Some(2) },
+            &curve,
+            &synthetic_report(verification::Status::Violation, finding),
+        );
+        assert!(msg.contains("chamfer bevel, loop 1 (component 0, outer boundary), contour:"));
+        assert!(
+            msg.contains("neighboring-part clearance check failed (Violation) against component 2")
+        );
+        assert!(msg.contains("shank overlaps neighboring component 2."));
+        assert!(!msg.contains("at tip"), "{msg}");
     }
 }

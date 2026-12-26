@@ -2510,6 +2510,27 @@ cone. Finer stock bounds can resolve an uncertain result.
 Standalone planning with only a `StockSpec` cannot check a previously cut
 wall or boss. Use a streamed setup to check the remaining stock.
 
+Before any chamfer starts (standalone or streamed), the planner also checks
+every loop's `contour`, `lead-in` and `lead-out` with two beveled-target
+clearance checks, and refusals identify the operation, loop index, component
+and outer/hole boundary, motion phase, failing check and verification status:
+
+- **Axis-tube clearance check**: tests a cylinder of the planned axis offset
+  (`tip_diameter_mm / 2 + tip_clearance_mm`) against that loop's own boundary.
+  A `Violation` means the tool axis comes closer to this loop's own edge than
+  planned — for example, a straight tangent `lead_in_mm` or `lead_out_mm` on a
+  circular hole moving outward toward the wall — rather than a collision with a
+  neighboring feature.
+- **Neighboring-part clearance check**: tests the real tool assembly (cutter,
+  neck, shank and holder) against every other component in the region, naming
+  the neighboring component and offending tool part when refused.
+
+When verification proves a `Violation` with a localized witness, the refusal
+includes the witness tip position and lower bound on the margin. An `Uncertain`
+refusal reports only that clearance was not proven along the move's search span
+and does not imply a proven collision; reduce leads or `tip_clearance_mm`, use
+a smaller chamfer mill, or tighten `boundary_tolerance_mm` / `tolerance_mm`.
+
 **Inside corners (#35).** The tool axis runs on the boundary's offset. Round
 a convex corner of the part that is an arc, and the chamfer is whole. Inside a
 corner of the part the axis turns on the spot and the cone cannot follow the
