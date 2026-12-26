@@ -86,6 +86,27 @@ operation each tool change starts and each tool's spindle start; only the
 second, final program is written to `path`. `accept` is passed to
 `Job.post_nc` unchanged and has no default: name the findings you accept.
 
+## Comments
+
+Cutter display names (on `T M06 (...)`), operation names (before each tool
+change and when the operation changes without a tool change) and the tool list
+at the top are formatted as single-line ASCII uppercase `(...)` comments
+without changing the underlying tool or operation identifiers or any executable
+words:
+
+- Embedded parentheses `(` and `)` are encoded deterministically as `[` and `]`
+  so a name cannot end a comment early or create a nested comment.
+- Common workshop symbols (`×` → `X`, `°` → `DEG`, `±` → `+/-`, `⌀` → `D`,
+  en/em/minus dashes, smart quotes and Unicode fractions) and Latin accents
+  (e.g. `Fräser` → `FRASER`) are folded to ASCII uppercase.
+- Control characters and line breaks, remaining non-ASCII characters that have
+  no ASCII equivalent, and comments that would push a block past the 1024-byte
+  LNC physical block limit are refused, naming the offending tool number or
+  operation field (cutter names are checked in `on_begin` before any tool
+  change).
+- `X7Decoder` stays strict: nested or unmatched parentheses, comment breakouts
+  and malformed external blocks are still refused.
+
 ## Decoding
 
 The decoder accepts the blocks at machine Z0 (`G53 G00 Z0.`, the X/Y move, `G28`)

@@ -36,6 +36,7 @@ import math
 from pathlib import Path
 import re
 import tempfile
+import unicodedata
 
 from camlib.postprocessor import Machine
 from camlib.post import LoweringOptions
@@ -192,6 +193,66 @@ def _dotted(text):
     return text if '.' in text else text + '.'
 
 
+# Embedded parentheses cannot appear inside an LNC (...) comment; encode them
+# as brackets and fold common machining symbols and Latin diacritics to ASCII.
+_COMMENT_MAP = str.maketrans(
+    {
+        '(': '[',
+        ')': ']',
+        '×': 'X',
+        '°': 'DEG',
+        '±': '+/-',
+        '–': '-',
+        '—': '-',
+        '−': '-',
+        '‘': "'",
+        '’': "'",
+        '“': '"',
+        '”': '"',
+        '\u2044': '/',
+        '⌀': 'D',
+    }
+)
+_MAX_BLOCK_CHARS = 1024
+
+
+def _comment_text(raw, *, field, max_len=_MAX_BLOCK_CHARS - 2):
+    """Format display text for an LNC parenthesized comment.
+
+    Embedded parentheses are encoded as brackets so a name cannot end a comment
+    early or nest one, and common machining symbols and Latin accents fold to
+    ASCII uppercase. Control characters, line breaks, remaining non-ASCII
+    characters and comments exceeding the 1024-character physical block limit
+    are refused with the offending field.
+    """
+    text = str(raw)
+    for ch in text:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ('Cc', 'Cf', 'Zl', 'Zp'):
+            raise ValueError(
+                f'{field} {text!r} contains control or line-break character {ch!r} (U+{ord(ch):04X}), '
+                'which is not allowed in an LNC comment'
+            )
+    parts = []
+    for ch in unicodedata.normalize('NFC', text):
+        folded = ''.join(c for c in unicodedata.normalize('NFKD', ch) if not unicodedata.combining(c))
+        piece = folded.translate(_COMMENT_MAP).upper()
+        if not piece or any(not (' ' <= c <= '~') for c in piece):
+            raise ValueError(
+                f'{field} {text!r} contains character {ch!r} (U+{ord(ch):04X}) '
+                'that cannot be represented in an ASCII LNC comment'
+            )
+        parts.append(piece)
+    out = ''.join(parts)
+    if '(' in out or ')' in out:
+        raise ValueError(f'{field} {text!r} cannot be safely encoded in an LNC comment')
+    if len(out) > max_len:
+        raise ValueError(
+            f'{field} exceeds the {_MAX_BLOCK_CHARS}-character LNC physical block limit '
+            f'({len(out)} > {max_len} comment characters)'
+        )
+    return out
+
+
 def _describe(tool, number):
     """(list text after D=, tool type, description) for the tool list and M6."""
     c = tool.cutter
@@ -204,7 +265,7 @@ def _describe(tool, number):
         extra += f' TAPER={round(math.degrees(shape["point_angle_rad"]))}DEG'
     names = {'flat': 'FLAT END MILL', 'ball': 'BALL END MILL', 'bull': 'BULLNOSE END MILL', 'drill': 'DRILL'}
     label = 'TAP' if c.name.lower().startswith('tap') else names.get(kind, kind.upper())
-    return d + extra, label, c.name.upper()
+    return d + extra, label, c.name
 
 
 # Two-digit G and M codes, as in the shop's programs (G00, M03).
@@ -230,7 +291,9 @@ class X7Post(LNCMillPost):
 
     def emit(self, *words):
         line = ' '.join(str(w) for w in words if w is not None and w != '')
-        line = _SHORT_CODE.sub(lambda m: f'{m.group(1)}0{m.group(2)}', line)
+        code, paren, comment = line.partition('(')
+        code = _SHORT_CODE.sub(lambda m: f'{m.group(1)}0{m.group(2)}', code)
+        line = code + paren + comment
         if not hasattr(self, '_last_words'):
             self._reset_modal()
         line = self._modal_line(line)
@@ -241,8 +304,9 @@ class X7Post(LNCMillPost):
         shop's programs: the motion code, unchanged X/Y/Z on straight moves,
         and an unchanged F. Blocks that are not plain G00-G03 moves keep all
         their words and reset what is known."""
-        tokens = line.split()
-        if not tokens or line.startswith('('):
+        code, paren, comment = line.partition('(')
+        tokens = code.split()
+        if not tokens:
             return line
         gs = [t for t in tokens if t.startswith('G')]
         motion = gs[0] if gs and gs[0] in ('G00', 'G01', 'G02', 'G03') else None
@@ -287,7 +351,12 @@ class X7Post(LNCMillPost):
             # Nothing moves: keep the block whole rather than write a bare F.
             out = tokens
         self._last_motion = motion
-        return ' '.join(out)
+        body = ' '.join(out)
+        return f'{body} {paren}{comment}' if paren else body
+
+    @staticmethod
+    def _operation_comment(operation):
+        return '(' + _comment_text(operation, field='operation name') + ')'
 
     # -- program ------------------------------------------------------------
     def on_begin(self, program):
@@ -301,15 +370,25 @@ class X7Post(LNCMillPost):
         self._tool_names = {}
         self.emit('%')
         self.emit(f'O{self.program_number:04d}')
+        m_code = _SHORT_CODE.sub(lambda m: f'{m.group(1)}0{m.group(2)}', self.machine.dialect.code('tool_change'))
         for setting in sorted(self.machine.tools, key=lambda s: s.number):
             tool = next((t for t in program.tools if t.id == setting.tool), None)
             if tool is None:
                 continue
             text, label, name = _describe(tool, self.number)
-            self._tool_names[setting.number] = name
+            prefix = f'T{setting.number} {m_code} '
+            self._tool_names[setting.number] = _comment_text(
+                name,
+                field=f'tool T{setting.number} cutter name',
+                max_len=_MAX_BLOCK_CHARS - len(prefix) - 2,
+            )
             z = self.tool_zmin.get(setting.number)
             zmin = f' - ZMIN={_dotted(self.number(z))}' if z is not None else ''
-            self.emit(f'(T{setting.number} D={text}{zmin} - {label})')
+            list_body = _comment_text(
+                f'T{setting.number} D={text}{zmin} - {label}',
+                field=f'tool T{setting.number} list comment',
+            )
+            self.emit(f'({list_body})')
         start = len(self._lines)
         super().on_begin(program)
         written = self._lines[start:]
@@ -363,7 +442,7 @@ class X7Post(LNCMillPost):
             # The operation's name before its tool change, as in the shop's
             # programs (known from the first posting).
             self._operation = self.tool_ops[self._changes]
-            self.emit('(' + str(self._operation).upper() + ')')
+            self.emit(self._operation_comment(self._operation))
         spindle = self.tool_spindles[self._changes] if self._changes < len(self.tool_spindles) else None
         self._changes += 1
         self._awaiting_op = True
@@ -398,7 +477,7 @@ class X7Post(LNCMillPost):
                 self.record_ops.append(motion.operation)
         if motion.operation != self._operation:
             self._operation = motion.operation
-            self.emit('(' + str(motion.operation).upper() + ')')
+            self.emit(self._operation_comment(motion.operation))
         c = motion.curve
         if motion.feed_mm_min is None and motion.kind in ('rapid', 'shift'):
             level = c.start[2] == c.end[2]
