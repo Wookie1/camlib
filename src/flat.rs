@@ -8548,6 +8548,45 @@ mod tests {
     }
 
     #[test]
+    fn a_triangle_grazed_far_below_the_tool_does_not_stop_the_proof() {
+        // From a rising move over a bumpy part: the flat end passes 0.001 mm
+        // over the edge of this triangle's reach, 3.3 mm above it. The search
+        // used to run on until its bracket was one end of the 0.004 mm where
+        // the two overlap; rounding puts that end out of reach, and the
+        // missing height counted as no bound at all.
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: std::sync::Arc::new(vec![[
+                [21.095652173913045, 10.504347826086956, 8.700999769574173],
+                [21.278260869565216, 10.68695652173913, 8.865118672322415],
+                [21.095652173913045, 10.68695652173913, 8.797170371778762],
+            ]]),
+            surface_error_mm: 0.,
+            source: serde_json::json!({}),
+        };
+        let index = Index::new(&mesh, -1., 1.5, &crate::stock::NEVER).unwrap();
+        let (mut seen, mut stamp) = (vec![0; index.len()], 0);
+        let a = [16.18500141042788, 5.733125410041595, 8.040613091907005];
+        let b = [30.381847765041655, 28.090896094964737, 24.];
+        let mut clear = |radius: f64, down: f64| {
+            let end = [Section {
+                z0: 0.,
+                r0: radius,
+                r1: radius,
+                rise: 0.,
+                arc: 0.,
+            }];
+            let (a, b) = ([a[0], a[1], a[2] - down], [b[0], b[1], b[2] - down]);
+            index.sections_chord_clear(a, b, &end, 0., &mut seen, &mut stamp)
+        };
+        // (0.0005 mm of surface error and 0.0095 mm of tolerance.)
+        assert!(clear(1.5 + 0.0005 - 0.0095, 0.));
+        // The same graze with the triangle in the way is still refused.
+        assert!(!clear(1.5 + 0.0005 - 0.0095, 3.5));
+    }
+
+    #[test]
     fn sections_chord_clearance_agrees_with_dense_positions() {
         let mesh = SurfaceMesh {
             version: 1,

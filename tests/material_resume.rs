@@ -83,6 +83,7 @@ fn manifest() -> StreamManifest {
             stock_contact: None,
             solid: None,
             swarf: vec![],
+            register_wear: vec![],
             scene: None,
             material: vec![MaterialCheck {
                 after_operation: None,

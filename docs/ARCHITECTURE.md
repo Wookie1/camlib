@@ -404,9 +404,9 @@ none (its columns reach its box's faces).
   What one move's proof may cost is limited (`flat::ProofBudget`, #755), by
   what the move meets and not by the size of the mesh: 1,000,000 contact
   searches (one for a triangle near enough to the end, and one for a
-  triangle and another section that no dismissal settled) and 4,000,000 visits (every section, every bin, every entry of a
-  bin with a triangle met again included, every pair of triangle and section
-  looked at). Where 1,000,000 pairs of the whole mesh's triangles and the
+  triangle and another section that no dismissal settled) and 4,000,000
+  visits (every section, every bin, every entry of a bin with a triangle met
+  again included, every pair of triangle and section looked at). Where 1,000,000 pairs of the whole mesh's triangles and the
   tool's sections allow the move chords whose worst case on this index is
   more visits, the visit limit is that worst case instead
   (`flat::Index::proof_budget`): a coarse mesh of long thin triangles puts

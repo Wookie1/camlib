@@ -717,6 +717,7 @@ fn checked_manifest() -> StreamManifest {
         stock_contact: None,
         solid: None,
         swarf: vec![],
+        register_wear: vec![],
         scene: Some(SceneCheck {
             scene: verification::Scene {
                 version: 1,

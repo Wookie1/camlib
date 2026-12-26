@@ -180,6 +180,14 @@ class PlaybackTest(unittest.TestCase):
             with self.assertRaisesRegex(SimulationError, "cancelled"):
                 recording.wait()
 
+    def test_iter_chunks_matches_random_access_reads(self):
+        with run(checkpoint_every=2) as recording:
+            recording.wait()
+            total = recording.status()["available"]
+            expected = [(recording.read_chunk(i), *recording.motion_time(i)) for i in range(total)]
+            self.assertEqual(list(recording.iter_chunks()), expected)
+            self.assertEqual(list(recording.iter_chunks(2)), expected[:2])
+
 
 if __name__ == "__main__":
     unittest.main()
