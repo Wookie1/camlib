@@ -217,8 +217,10 @@ class SuppliedToolpathTest(unittest.TestCase):
         released = job.post_nc("top", machine=self.machine, accept=ACCEPT)
         self.assertEqual(released.findings, ())
         lines = released.text.splitlines()
+        # Facing before it turns the same tool at the same speed: only its
+        # flood is changed for mist, and the spindle keeps turning (#850).
         expected = [
-            "M3 S12000",
+            "M9",
             "M7",
             "G0 X6 Y6.123 Z8",
             "G0 X6 Y6.123 Z5.5",
