@@ -32,6 +32,9 @@
 //! Then certain material loses every outer interval and possible material
 //! every inner one, and the neck, shank and holder must miss possible
 //! material in one grid, exactly as in `super::sweep`.
+mod shown;
+pub use shown::{Shown, ShownEnd, ShownLine, ShownSpan};
+
 use super::{
     DexelDelta, DexelGrid, DexelStock, DexelSweepStats, Ray, RayChange, Spans, intersect,
     setup::SetupDelta,
@@ -702,6 +705,7 @@ struct Body {
 }
 
 /// One ray's cross-section.
+#[derive(Clone, Copy)]
 struct Cell {
     /// The ray's axis and its two cross axes.
     grid: [usize; 3],
@@ -1063,19 +1067,10 @@ fn tip_ball(outline: &[Stretch], ends: [f64; 2]) -> Option<(f64, [f64; 2])> {
     (inside >= radius - NO_HEIGHT_MM * (1. + radius)).then_some((height, [inside, radius]))
 }
 
-/// The cutting part, curved stretches within `error`. `open`: how far over
-/// it nothing stands, so that a cut leaves its footprint empty there too.
-fn cutting_bodies(tool: &PreparedAssembly, error: f64, open: f64) -> Result<Vec<Body>, String> {
+/// A solid cutter's outline, from the tip up over its cutting length and
+/// `open` more.
+fn cutter_outline(tool: &PreparedAssembly, open: f64) -> Result<Vec<Stretch>, String> {
     let cutter = tool.cutter();
-    if let Some(geometry) = cutter.indexable() {
-        return geometry
-            .cutting()
-            .definition()
-            .regions
-            .iter()
-            .map(|region| ring_body(region, error))
-            .collect();
-    }
     let mut outline: Vec<Stretch> = cutter
         .profile_pieces()
         .into_iter()
@@ -1117,6 +1112,24 @@ fn cutting_bodies(tool: &PreparedAssembly, error: f64, open: f64) -> Result<Vec<
         let radius = cutter.radius_at(top).map_or(0., |s| s.radius_mm);
         outline.extend(Stretch::straight([radius, top], [radius, top + open]));
     }
+    Ok(outline)
+}
+
+/// The cutting part, curved stretches within `error`. `open`: how far over
+/// it nothing stands, so that a cut leaves its footprint empty there too.
+fn cutting_bodies(tool: &PreparedAssembly, error: f64, open: f64) -> Result<Vec<Body>, String> {
+    let cutter = tool.cutter();
+    if let Some(geometry) = cutter.indexable() {
+        return geometry
+            .cutting()
+            .definition()
+            .regions
+            .iter()
+            .map(|region| ring_body(region, error))
+            .collect();
+    }
+    let top = cutter.definition().cutting_length_mm;
+    let outline = cutter_outline(tool, open)?;
     let inner = solid(&outline, error, false);
     let Some((height, radius)) = tip_ball(&outline, [0., top + open]) else {
         let outer = solid(&outline, error, true).ok_or("a cutter without height")?;

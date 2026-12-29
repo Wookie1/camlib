@@ -3677,6 +3677,79 @@ impl StreamReceiver {
         shown.apply_delta(&delta)?;
         Ok(shown)
     }
+    /// The run's tri-dexel blank as it looks, on lines `cell_mm` apart (none:
+    /// the stock's own cells). For pictures: [`crate::dexel::Shown`].
+    pub fn shown(
+        &self,
+        cell_mm: Option<f64>,
+        cancel: &impl CancelSignal,
+    ) -> Result<crate::dexel::Shown, String> {
+        crate::dexel::Shown::new(self.stock.dexel()?.spec(), cell_mm, cancel)
+    }
+    /// Take a move of this run away from its picture; the lines it changed.
+    /// One picture may go on from a setup's run to the next one's.
+    pub fn show(
+        &self,
+        shown: &mut crate::dexel::Shown,
+        motion: &Motion,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<(u8, u32)>, String> {
+        let Some((tool, pose)) = self.shown_pose(shown, motion)? else {
+            return Ok(vec![]);
+        };
+        shown.cut(&tool, &pose, self.manifest.sweep, cancel)
+    }
+    /// [`Self::show`] for a picture written down as the run goes on
+    /// (`Shown::follow`): the lines that are done with.
+    pub fn show_on(
+        &self,
+        shown: &mut crate::dexel::Shown,
+        motion: &Motion,
+        behind_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<crate::dexel::ShownLine>, String> {
+        let (from, to) = (motion.curve.start(), motion.curve.end());
+        let way = (0..3)
+            .map(|k| (to[k] - from[k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let Some((tool, pose)) = self.shown_pose(shown, motion)? else {
+            shown.pass(way);
+            return Ok(vec![]);
+        };
+        shown.follow(&tool, &pose, [way, behind_mm], self.manifest.sweep, cancel)
+    }
+    /// The tool and the way of a move that cuts.
+    #[allow(clippy::type_complexity)]
+    fn shown_pose(
+        &self,
+        shown: &mut crate::dexel::Shown,
+        motion: &Motion,
+    ) -> Result<
+        Option<(
+            std::sync::Arc<crate::tool::PreparedAssembly>,
+            crate::kinematics::PoseMove,
+        )>,
+        String,
+    > {
+        if !motion.kind.cuts() {
+            return Ok(None);
+        }
+        let definition = self
+            .manifest
+            .tools
+            .iter()
+            .find(|t| t.id == motion.tool)
+            .ok_or("the move's tool is not one of the run's")?;
+        let tool = shown.tool(definition)?;
+        let pose = crate::indexed::stock_pose(
+            self.manifest.indexed.as_ref(),
+            tool.definition(),
+            motion,
+            self.manifest.sweep.tolerance_mm,
+        )?;
+        Ok(Some((tool, pose)))
+    }
     /// [`Self::preview_dexel`] of the next committed move. A lathe tool's cut
     /// in a mill-turn run is no milling sweep: what its frame took away is
     /// shown gone as far as the insert has come. A move of such a run that

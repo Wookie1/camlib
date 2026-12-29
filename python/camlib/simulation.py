@@ -29,6 +29,7 @@ import zlib
 
 from . import _resources
 from ._buffers import native as _native_buffers
+from ._geometry import loads
 from ._runtime import executable as _executable
 
 # Mirrors camlib::stream: the frame payload length field is a u32, the only
@@ -1316,7 +1317,7 @@ def _parsed_manifest(digest, raw):
         if parsed is not None:
             _MANIFESTS.move_to_end(digest)
             return parsed
-    parsed = json.loads(raw)
+    parsed = loads(raw)
     with _MANIFESTS_LOCK:
         _MANIFESTS[digest] = parsed
         while len(_MANIFESTS) > 4:
@@ -1533,7 +1534,7 @@ class StockState:
     def manifest(self):
         from ._geometry import resolve_geometry
 
-        return resolve_geometry(json.loads(self.canonical_manifest))
+        return resolve_geometry(loads(self.canonical_manifest))
 
     @property
     def heights(self):
@@ -2069,7 +2070,7 @@ class PartialStockView:
     def manifest(self):
         from ._geometry import resolve_geometry
 
-        return resolve_geometry(json.loads(self.canonical_manifest))
+        return resolve_geometry(loads(self.canonical_manifest))
 
     @property
     def controls(self):

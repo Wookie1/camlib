@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ._buffers import native
+from ._geometry import loads
 from .motion import Motion, Program, RotaryClamp, ToolChange, WorkFrame
 from .playback import RecordedRun
 from .simulation import (
@@ -36,7 +37,7 @@ def _plain(value):
         value = value.to_dict()
     elif is_dataclass(value):
         value = asdict(value)
-    return json.loads(json.dumps(value, allow_nan=False, separators=(",", ":")))
+    return loads(json.dumps(value, allow_nan=False, separators=(",", ":")))
 
 
 def _digest(value):
@@ -632,7 +633,7 @@ class CompiledSetup:
 
     @property
     def config(self):
-        return json.loads(self._config_json)
+        return loads(self._config_json)
 
     @property
     def dependencies(self):
@@ -655,7 +656,7 @@ class CompiledSetup:
         """The ``Simulation`` arguments of this setup. ``stock_before``: what the setup it starts after left
         (``JobRun.results``, or a finished ``DexelStockState`` of it)."""
         # A fresh plain-JSON object: one parse of the compiled configuration.
-        result = json.loads(self._config_json)
+        result = loads(self._config_json)
         if cache is not None:
             result['regeneration'] = cache.options(self.dependencies)
         if self.starts_after is None:

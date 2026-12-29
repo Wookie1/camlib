@@ -63,6 +63,11 @@ while the Rust side does the planning and the checking.
    `dexel_state.DexelStockState` (the native `DexelReceiver`). **Every frame is
    checked against the receiver's own stock before it commits**: cursor,
    attribution, continuity, each changed cell's old value, material only removed.
+   For a picture of tri-dexel stock, `DexelStockState.shown()` gives a second
+   stock (`src/dexel/pose/shown.rs`): the surface itself on the centre lines of
+   a grid of its own, with its slope, where the checked stock holds bounds for
+   whole cells. Drawn as a surface those bounds show steps and stray facets no
+   tool leaves. No check reads it.
 5. **Consume.** `Simulation.run_operations()` yields:
    - `Update`: one move and its stock change;
    - `OperationUpdate`: an operation's begin, mid-operation events and end,

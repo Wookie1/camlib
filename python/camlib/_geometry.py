@@ -4,7 +4,57 @@ The native manifest binds definitions and references into its existing digest.
 These helpers only transform transport; standalone operation dictionaries stay inline.
 """
 
+import hashlib
 import json
+import re
+import weakref
+
+
+class _Array(list):
+    """A mesh's coordinates or indices as read, one for all the readers of the same text (``loads``)."""
+
+    __slots__ = ('__weakref__',)
+
+
+_HELD = weakref.WeakValueDictionary()
+_ARRAY = re.compile(r'(?<!\\)"(vertices|indices|triangles)": ?(?=\[\[)')
+# Shorter arrays are read as any JSON is.
+_LONG = 4096
+_PLACE = '\x00array'
+
+
+def loads(text):
+    """``json.loads`` for a manifest or a setup's configuration, whose meshes are most of it: an equal array of numbers
+    is read once and shared by everything that holds it, and let go with the last of them. The arrays are not to be
+    changed in place; all else in the result is the caller's own."""
+    if not isinstance(text, str):
+        text = str(text, 'utf-8')
+    parts, arrays, at = [], [], 0
+    for match in _ARRAY.finditer(text):
+        start = match.end()
+        if start < at:
+            continue
+        closing = ']]]' if match[1] == 'triangles' else ']]'
+        end = text.find(closing, start) + len(closing)
+        if end - start < _LONG:
+            continue
+        written = text[start:end]
+        if '"' in written or '{' in written:
+            continue
+        key = hashlib.blake2b(written.encode(), digest_size=20).digest()
+        array = _HELD.get(key)
+        if array is None:
+            array = _HELD[key] = _Array(json.loads(written))
+        parts += [text[at:start], json.dumps({_PLACE: len(arrays)})]
+        arrays.append(array)
+        at = end
+    if not arrays:
+        return json.loads(text)
+
+    def place(value):
+        return arrays[value[_PLACE]] if len(value) == 1 and _PLACE in value else value
+
+    return json.loads(''.join((*parts, text[at:])), object_hook=place)
 
 
 def _swarf_slots(op):

@@ -640,3 +640,121 @@ fn a_shadow_covers_the_body_it_is_of() {
         }
     }
 }
+
+/// The picture's stock against the tool's own shape: an end a cut made lies on
+/// the surface of what the tool swept, and its slope is that surface's; a
+/// line between its ends holds nothing the tool passed through. The oracle
+/// walks the move and measures the distance to the cutter, by none of the
+/// sweep's formulas.
+#[test]
+fn the_picture_is_the_surface_the_tool_leaves() {
+    let options = SweepOptions::default();
+    for (name, shape) in [
+        ("flat", CutterShape::Flat),
+        ("ball", CutterShape::Ball),
+        (
+            "bull",
+            CutterShape::Bull {
+                corner_radius_mm: 0.5,
+            },
+        ),
+    ] {
+        let radius = 1.5;
+        let tool = assembly(shape.clone(), 2. * radius, 12., None);
+        let start = [0.3f64.sin(), 0., 0.3f64.cos()];
+        let (from, to) = ([1.5, 2., 4.2], [6.5, 5., 3.9]);
+        let mut cut = motion(Curve::Line {
+            start: from,
+            end: to,
+        });
+        cut.axis = AxisLaw::Turn {
+            start,
+            about: [0., 1., 0.],
+            angle_rad: -0.5,
+        };
+        // How far a point is from the cutter at `t`, inside below zero.
+        let at = |p: Vec3, t: f64| {
+            let axis = rotate([0., 1., 0.], -0.5 * t, start);
+            let q: Vec3 = std::array::from_fn(|k| p[k] - from[k] - t * (to[k] - from[k]));
+            let h = dot(q, axis);
+            let rho = (dot(q, q) - h * h).max(0.).sqrt();
+            match shape {
+                CutterShape::Ball if h < radius => rho.hypot(h - radius) - radius,
+                CutterShape::Bull {
+                    corner_radius_mm: c,
+                } if h < c && rho > radius - c => (rho - radius + c).hypot(h - c) - c,
+                _ => (rho - radius).max(-h),
+            }
+        };
+        let swept = |p: Vec3| {
+            let n = 400;
+            let near = (0..=n)
+                .map(|i| f64::from(i) / f64::from(n))
+                .min_by(|a, b| at(p, *a).total_cmp(&at(p, *b)))
+                .unwrap();
+            let step = 1. / f64::from(n);
+            let (mut a, mut b) = ((near - step).max(0.), (near + step).min(1.));
+            for _ in 0..40 {
+                let (c, d) = (a + (b - a) / 3., b - (b - a) / 3.);
+                if at(p, c) < at(p, d) { b = d } else { a = c }
+            }
+            at(p, a).min(at(p, near))
+        };
+        let pose = PoseMove::of(&cut, &WorkFrame::identity(), 1e-5, None).unwrap();
+        let mut shown = Shown::new(stock(0.1).spec(), Some(0.13), &crate::stock::NEVER).unwrap();
+        let changed = shown
+            .cut(&tool, &pose, options, &crate::stock::NEVER)
+            .unwrap();
+        assert!(changed.len() > 1500, "{name}: {}", changed.len());
+        let (spec, grid) = (shown.spec().clone(), shown.grid());
+        let (mut ends, mut sloped, mut off) = (0, 0, 0);
+        for (axis, index) in changed.into_iter().step_by(3) {
+            let (a, index) = (axis as usize, index as usize);
+            let [u, v] = DexelGrid::cross(a);
+            let mut p = [0.; 3];
+            p[u] = spec.min_mm[u] + ((index % grid.cells[u]) as f64 + 0.5) * grid.step_mm[u];
+            p[v] = spec.min_mm[v] + ((index / grid.cells[u]) as f64 + 0.5) * grid.step_mm[v];
+            let line = &shown.line(a, index).unwrap();
+            for s in line {
+                for i in 1..20 {
+                    p[a] = s[0].at + (s[1].at - s[0].at) * f64::from(i) / 20.;
+                    assert!(
+                        swept(p) > -0.01,
+                        "{name}: material where the tool was, {p:?}, {}, {s:?}",
+                        swept(p)
+                    );
+                }
+            }
+            for end in line.iter().flatten() {
+                if end.at == spec.min_mm[a] || end.at == spec.max_mm[a] {
+                    continue;
+                }
+                p[a] = end.at;
+                let d = swept(p);
+                assert!(d.abs() < 0.01, "{name}: {d} off the surface at {p:?}");
+                ends += 1;
+                let along: Vec3 = std::array::from_fn(|k| {
+                    let (mut q, mut r) = (p, p);
+                    q[k] += 1e-3;
+                    r[k] -= 1e-3;
+                    (swept(q) - swept(r)) / 2e-3
+                });
+                if along[a].abs() < 0.2 {
+                    continue;
+                }
+                sloped += 1;
+                let truth = [-along[u] / along[a], -along[v] / along[a]];
+                let error = (0..2)
+                    .map(|k| (truth[k] - f64::from(end.slope[k])).abs())
+                    .fold(0., f64::max);
+                off += i32::from(error > 0.08 * (1. + truth[0].hypot(truth[1])));
+            }
+        }
+        // An end on an edge has two slopes, and the picture one of them.
+        assert!(ends > 400 && sloped > 300, "{name}: {ends} {sloped}");
+        assert!(
+            f64::from(off) < 0.03 * f64::from(sloped),
+            "{name}: {off} of {sloped}"
+        );
+    }
+}
