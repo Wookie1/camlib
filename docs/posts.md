@@ -797,6 +797,66 @@ controller's moves, and each is checked against the planned motion it covers.
 Pass it with `job.post(..., post=MyShopPost)`. See
 [`examples/python_post.py`](../examples/python_post.py).
 
+### Same-tool continuation
+
+When posting a setup (`OperationEvents(..., reuse_active_tool=True)`, used by
+`Job.post`, `Job.post_nc`, `PostedRun` and Rust `post_job`), an operation's
+trailing coolant-off and spindle-stop events are held until the next operation
+begins.
+If the next operation continues with the **same** tool assignment (`tool`,
+`number`, `length_register`), work offset, tip pose and spindle direction
+(`cw` or `ccw`), the held stop and the next operation's redundant work-offset
+and tool-change events are omitted so the spindle keeps running:
+
+- **Same RPM and coolant**: no spindle or coolant block is written between the
+  two operations.
+- **Changed RPM (higher or lower)**: only the new spindle block (`M3 S<rpm>` or
+  `M4 S<rpm>`, or `S<rpm> M03` followed by `G04 P3000` in `lnc_x7_post.py`) is
+  written; the spindle is not stopped first.
+- **Changed coolant**: only the coolant transition is written. Turning coolant
+  off writes `M9`; switching between two active modes (flood `M8` ↔ mist `M7`)
+  writes `M9` before the new mode (`GCodePost.on_coolant` and `src/gcode/post.rs`)
+  so both cannot remain on together.
+- **Changed RPM and coolant together**: the spindle speed block is written
+  first, then the coolant transition.
+
+**Exceptions (full stop and restart are kept):**
+
+- a different tool, tool number or length register;
+- a declared tool-change pose reset (`position_after_mm` differs from the
+  current position);
+- a different work offset (e.g. `G54` → `G55`);
+- a spindle direction reversal (`cw` ↔ `ccw`), which always writes `M5` before
+  starting the opposite direction;
+- non-standard or zero-RPM starts (`spindle_rpm == 0`, constant surface speed
+  `G96`, beam or probing operations);
+- segmented runs (`OperationEvents.segmented = True`), which never merge across
+  a segment boundary;
+- setup boundaries (rotary indexing and program end always stop coolant and
+  spindle first).
+
+**Controller references and settling premise.** Updating `S` with the active
+direction (`M3`/`M4`) while turning in the same direction is supported across
+camlib's milling controllers, while reversing direction (`M3` ↔ `M4`) keeps an
+explicit `M5` first:
+
+| Controller | Authoritative reference | Notes |
+| --- | --- | --- |
+| LinuxCNC 2.9 | G-Code Reference, *S: Set Spindle Speed*, *M3, M4, M5*, *M7, M8, M9* | "It is OK to program an S word whether the spindle is turning or not"; `M7` and `M8` can be active simultaneously, so `M9` precedes switching between them. Waiting for new RPM before cutting depends on HAL (`spindle.0.at-speed`) |
+| Haas NGC | Mill Operator's Manual, 96-8210 Rev N, Dec 2020, pp. 432–434 | `S` and `M03`/`M04` are modal; a new `S` updates speed while running. On geared spindles, automatic gear selection applies (`M41`/`M42` are not written) |
+| FANUC 0i-MB | Operator's Manual, B-63844EN/02, Feb 2003, ch. 9 (S Function) and ch. 11 (pp. 114–116) | `S` is modal (one S code per block); M-codes are builder PMC functions. Keeping `M05` before `M03` ↔ `M04` avoids PMC reversal faults; mechanical gear-range limits are the machine's |
+| SINUMERIK 808D | Milling Programming and Operating Manual, 6FC5398-4DP10-0BA7 (07/2018), *Spindle speed S, directions of rotation* | `S` and `M3`/`M4` are modal; by default axis feed waits until the new speed is reached. The manual's example emits `M5` before switching `M3` → `M4`, then updates `S` without `M5` |
+| SINUMERIK 828D / 840D sl / ONE | SINUMERIK 840D sl / 828D Fundamentals (6FC5398-1BP40-3BA1, 03/2013) and SINUMERIK 828D NC programming (A5E48764001B AL, 04/2026); see [siemens828d-post.md](siemens828d-post.md) | Same modal `S` and `M3`/`M4`/`M5` language as the 808D profile |
+| Centroid CNC12 | Milling Machine Operators Manual (v5.42+), ch. 13 (M-Functions) | `S` and `M3`/`M4` are modal; up-to-speed wait before cutting feed applies where encoder feedback and Parameter 149 are configured |
+| LNC M8000 / M5800 (SYIL X7) | A-LNC Milling Machine Series Programming Manual V01.02.000, pp. 3, 9 | M-codes are builder PLC functions (p. 3); `examples/lnc_x7_post.py` writes `G04 P3000` (3 s dwell, p. 9) after every spindle start or speed change |
+| GRBL 1.1h | `gnea/grbl` `bfb67f0`, `grbl/gcode.c` (`gc_execute_line` steps 4, 7) and `spindle_control.c` (`spindle_sync`) | In milling mode (`$32=0`), `M3`/`M4` with a new `S` drains the planner buffer (`spindle_sync`) and updates PWM output without `M5`; `M7`/`M8` are independent bits cleared by `M9`. Open-loop PWM spindles have no at-speed feedback |
+| Makera Carvera | Community firmware M-code table and `Switch.cpp` | `M3 S<rpm>` updates speed without `M5` (`M4` is unwired and refused); `M7`/`M9` (compressed air) are each preceded by `M400` in the post |
+
+Whether a physical machine pauses until the spindle reaches the new RPM (and
+whether a speed change crosses a mechanical gear range) is a property of that
+controller and machine configuration; camlib models the commanded speed, not
+spindle inertia.
+
 ### Run again for the next part
 
 The release of a program (`Job.post_nc`, `PostedRun.export`, the Rust

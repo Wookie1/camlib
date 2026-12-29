@@ -38,6 +38,7 @@ import re
 import tempfile
 import unicodedata
 
+from camlib.motion import Spindle
 from camlib.postprocessor import Machine
 from camlib.post import LoweringOptions
 
@@ -526,13 +527,14 @@ _HEADER = 'G90 G94 G17 G49 G40 G80'
 
 
 class X7Decoder(LNCMillDecoder):
-    version = 'x7-shop-3'
+    version = 'x7-shop-4'
 
     def __init__(self, machine, program):
         super().__init__(machine, program)
         self.at_top = False
         self.top_xy = None
         self.early_spindle = None
+        self.pending_spindle = None
         self.homed = False
         self.changed = False
         self.motion = None  # the motion code in effect for blocks that leave it out
@@ -560,6 +562,7 @@ class X7Decoder(LNCMillDecoder):
                     raise ValueError('P is whole milliseconds without a decimal point, 1..99999999 (p.9)')
             elif word in 'STHM' and ('.' in text or text.startswith(('-', '+'))):
                 raise ValueError(f'{word} is a whole number without a sign or decimal point')
+        return pieces
 
     def read_line(self, line, context=None):
         if len(line) > 1024 or not line.isascii() or _BAD_CHAR.search(line) is not None:
@@ -587,6 +590,11 @@ class X7Decoder(LNCMillDecoder):
                     raise ValueError('tool approach requires the X/Y rapid immediately after spindle start')
             elif not apply_length:
                 raise ValueError('tool approach requires the G43 descent immediately after the X/Y rapid')
+        if self.pending_spindle is not None:
+            if body != f'G4 P{SPINDLE_WAIT_MS}':
+                raise ValueError(f'spindle start or speed change requires G04 P{SPINDLE_WAIT_MS} immediately after')
+            pending, self.pending_spindle = self.pending_spindle, None
+            return super().read_line(pending, context)
         if body == '%':
             if self.end_seen:
                 if getattr(self, 'closed', False):
@@ -598,8 +606,7 @@ class X7Decoder(LNCMillDecoder):
         if '(' in body or ')' in body or ';' in body or '%' in body:
             raise ValueError('unsupported LNC comment or block syntax')
         is_o_num = body.startswith('O') and _O_NUM.fullmatch(body) is not None
-        if not is_o_num:
-            self._check_words(body)
+        pieces = () if is_o_num else self._check_words(body)
         if self.homed and body not in ('G90', 'M30'):
             raise ValueError('only G90 and M30 may follow G28')
         if is_o_num:
@@ -662,13 +669,22 @@ class X7Decoder(LNCMillDecoder):
             if self.rpm or self.coolant != 'off' or not self.at_top:
                 raise ValueError('M1 only at the top with spindle and coolant off')
             return []
-        if body.startswith('S') and self.changed and self.at_top and self.length is None:
+        if len(pieces) == 2 and {w for w, _ in pieces} == {'S', 'M'}:
             d = self.machine.dialect
-            starts = '|'.join(re.escape(d.code(e)) for e in ('spindle_cw', 'spindle_ccw'))
-            if re.fullmatch(rf'S[0-9]+ (?:{starts})', body):
-                # The spindle start right after M6, at the top: it takes effect
-                # in the plan with the G04 wait that follows the G43 block.
-                self.early_spindle = body
+            starts = {
+                f'M{int(code[1:])}' if code.startswith('M') and code[1:].isdigit() else code
+                for code in (d.code('spindle_cw'), d.code('spindle_ccw'))
+            }
+            m_val = next(t for w, t in pieces if w == 'M')
+            if f'M{int(m_val)}' in starts:
+                if self.changed and self.at_top and self.length is None:
+                    # The spindle start right after M6, at the top: it takes effect
+                    # in the plan with the G04 wait that follows the G43 block.
+                    self.early_spindle = body
+                    return []
+                # An in-place spindle start or speed change takes effect only
+                # with the G04 P3000 settling wait immediately following it.
+                self.pending_spindle = body
                 return []
         m = _G4_P.fullmatch(body) if body.startswith('G4 ') else None
         if m and int(m.group(1)) != SPINDLE_WAIT_MS:
@@ -677,9 +693,7 @@ class X7Decoder(LNCMillDecoder):
             early, self.early_spindle = self.early_spindle, None
             return super().read_line(early, context)
         if m:
-            if not self.rpm:
-                raise ValueError('the spindle wait G4 P follows a spindle start')
-            return []
+            raise ValueError('the spindle wait G4 P follows a spindle start')
         if body.startswith('T'):
             m = _TOOL_M.fullmatch(body)
             if m:
@@ -690,6 +704,7 @@ class X7Decoder(LNCMillDecoder):
                     raise ValueError('change tools only at machine Z0 (after G53 G00 Z0.)')
                 self.changed = True
                 return super().read_line(m.group(1), context) + super().read_line(m.group(2), context)
+        is_cycle = False
         m = _G03.match(body) if body.startswith('G') else None
         if m:
             self.motion = 'G' + m.group(1)
@@ -702,6 +717,7 @@ class X7Decoder(LNCMillDecoder):
             g in ('73', '74', '76', '80', '81', '82', '83', '84', '85', '86', '89') for g in _G_NUM.findall(body)
         ):
             # Canned cycles and their G80 end the G00-G03 and F in effect.
+            is_cycle = True
             self.motion = None
             self.feed = None
         if body.startswith('G') and _G123.match(body):
@@ -715,7 +731,12 @@ class X7Decoder(LNCMillDecoder):
                 body = body + ' ' + self.feed
         if body[:2] in ('G0', 'G1', 'G2', 'G3'):
             self.at_top = False
-        return super().read_line(body, context)
+        events = super().read_line(body, context)
+        if not is_cycle and any(isinstance(e, Spindle) and e.rpm > 0 for e in events):
+            raise ValueError(
+                f'spindle start or speed change must be a standalone block followed by G04 P{SPINDLE_WAIT_MS}'
+            )
+        return events
 
 
 def tool_zmin(nc_text):

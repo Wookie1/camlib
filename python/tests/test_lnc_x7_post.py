@@ -572,6 +572,385 @@ class X7PostTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             decoder.read_line('T1 M06 (END MILL\nS9000 M03)')
 
+    def test_same_tool_keeps_spindle_on_across_rpm_and_coolant_changes(self):
+        from camlib.post import post_job, post_job_input
+        from test_drill_cycles import linuxcnc
+
+        drill, _ = tools()
+        common = dict(retract_feed_mm_min=6000, tool_number=1, length_register=1)
+        ops = (
+            camlib.Drilling(
+                'first', drill, HOLES[:1], 0.5, 12, feed_mm_min=150, spindle_rpm=6000, coolant='flood', **common
+            ),
+            # Same tool, RPM increase, same coolant: update RPM without stopping spindle or coolant.
+            camlib.Drilling(
+                'faster', drill, HOLES[1:], 0.5, 12, feed_mm_min=150, spindle_rpm=8000, coolant='flood', **common
+            ),
+            # Same tool, simultaneous RPM decrease and coolant off: update both without stopping spindle.
+            camlib.Drilling(
+                'slower_dry', drill, ((14, 6),), 0.5, 12, feed_mm_min=150, spindle_rpm=4000, coolant='off', **common
+            ),
+            # Same tool, same RPM, coolant back on: emit flood without stopping or restarting spindle.
+            camlib.Drilling(
+                'back_flood', drill, ((14, 12),), 0.5, 12, feed_mm_min=150, spindle_rpm=4000, coolant='flood', **common
+            ),
+        )
+        setup = camlib.Setup(
+            'top',
+            stock=camlib.StockSpec((0, 0, 0), (28, 16, 10), 0.1),
+            tools=(drill,),
+            operations=tuple(camlib.OperationNode(op, sources=()) for op in ops),
+            initial_position_mm=(*HOLES[0], APPROACH_Z),
+            verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+        )
+        j_plain = camlib.Job('x7-same-tool', '1', (setup,))
+        header = j_plain.compile().setup('top').program_header()
+        table = (
+            ToolSetting.for_tool(
+                header.tools[0], number=1, length_register=1, position_after_mm=(*HOLES[0], APPROACH_Z)
+            ),
+        )
+        m = define_x7_machine(
+            'X7 test mill',
+            table,
+            m_codes=OEM,
+            arc_radius_tolerance_mm=0.002,
+            work_to_machine=WorkFrame(),
+            linear_xy_rapids=True,
+            dwell_max_s=1e5,
+            **SETTINGS,
+        )
+        j = camlib.Job('x7-same-tool', '1', (replace(setup, tool_change=camlib.ToolChangeTable.from_machine(m)),))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'X7.NC'
+            program = post_x7(j, 'top', machine=m, path=path, accept=ACCEPT)
+            lines = path.read_text().splitlines()
+        self.assertEqual(program.findings, ())
+        # Only M05 at program end (none between same-tool ops).
+        t1 = next(i for i, line in enumerate(lines) if line.startswith('T1 M06'))
+        end_m05 = len(lines) - 1 - lines[::-1].index('M05')
+        self.assertEqual(lines[end_m05 - 1], 'M09')
+        body = lines[t1 : end_m05 - 1]
+        self.assertNotIn('M05', body)
+        controls = [line for line in body if line.startswith(('S', 'M08', 'M09'))]
+        self.assertEqual(controls, ['S6000 M03', 'M08', 'S8000 M03', 'S4000 M03', 'M09', 'M08'])
+        # Each live speed change must be immediately followed by the 3 s settling wait.
+        for block in ('S8000 M03', 'S4000 M03'):
+            self.assertEqual(body[body.index(block) + 1], 'G04 P3000')
+        text = '\n'.join(lines) + '\n'
+        read(m, j, text)
+
+        # X7Decoder independently refuses missing/shortened speed-change waits,
+        # stray waits, and whitespace variants that omit the settling wait.
+        for label, broken in (
+            ('missing 8000 rpm wait', text.replace('S8000 M03\nG04 P3000\n', 'S8000 M03\n', 1)),
+            ('missing 4000 rpm wait', text.replace('S4000 M03\nG04 P3000\n', 'S4000 M03\n', 1)),
+            ('two spaces without wait', text.replace('S8000 M03\nG04 P3000\n', 'S8000  M03\n', 1)),
+            ('no space without wait', text.replace('S8000 M03\nG04 P3000\n', 'S8000M03\n', 1)),
+            ('tab without wait', text.replace('S8000 M03\nG04 P3000\n', 'S8000\tM03\n', 1)),
+            ('reversed order no space without wait', text.replace('S8000 M03\nG04 P3000\n', 'M03S8000\n', 1)),
+            ('shortened speed-change wait', text.replace('S8000 M03\nG04 P3000\n', 'S8000 M03\nG04 P1000\n', 1)),
+            ('stray G04 P3000', text.replace('M08\n', 'M08\nG04 P3000\n', 1)),
+        ):
+            with self.subTest(label):
+                self.assertNotEqual(broken, text)
+                with self.assertRaises(ValueError):
+                    read(m, j, broken)
+
+        # Export itself refuses a post that omits the speed-change settling wait,
+        # including non-standard whitespace and M03/M3 variants accepted by LNCMillDecoder.
+        for label, fmt in (
+            ('single space', lambda s: f'{s} M03'),
+            ('two spaces', lambda s: f'{s}  M03'),
+            ('no space M03', lambda s: f'{s}M03'),
+            ('no space M3', lambda s: f'{s}M3'),
+            ('tab', lambda s: f'{s}\tM03'),
+            ('reversed no space', lambda s: f'M03{s}'),
+        ):
+            with self.subTest('export refuses missing wait', variant=label), tempfile.TemporaryDirectory() as directory:
+
+                class DropSpeedChangeWait(X7Post):
+                    tool_spindles = ((6000, 'cw'),)
+
+                    def on_spindle(self, event, _fmt=fmt):
+                        if event.rpm in (8000, 4000):
+                            d = self.machine.dialect
+                            s_word = self.word(d.speed_word, event.rpm, dimensional=False)
+                            # Write directly to _lines so the raw whitespace variant
+                            # reaches X7Decoder verbatim during checked export.
+                            self._lines.append(_fmt(s_word))
+                            self._spindle_direction = event.direction
+                            self._spindle_on = True
+                            self._rpm = event.rpm
+                            return
+                        super().on_spindle(event)
+
+                path = Path(directory) / 'X7.NC'
+                path.write_text('KEEP\n')
+                with self.assertRaises(camlib.SimulationError):
+                    j.post_nc(
+                        'top',
+                        machine=m,
+                        path=path,
+                        accept=ACCEPT,
+                        post=DropSpeedChangeWait,
+                        decoder=X7Decoder,
+                        lowering=LoweringOptions(native_arcs=True),
+                    )
+                self.assertEqual(path.read_text(), 'KEEP\n')
+
+        # Python and Rust default posts agree and keep spindle on between same-tool ops.
+        lm = linuxcnc(j_plain)
+        py_nc = j_plain.post_nc('top', machine=lm, accept=ACCEPT).text
+        rust = post_job(post_job_input(j_plain, 'top', machine=lm, accept=ACCEPT))
+        self.assertTrue(rust['released'])
+        self.assertEqual(rust['program'], py_nc)
+        py_lines = py_nc.splitlines()
+        m6 = py_lines.index('M6')
+        final_m5 = len(py_lines) - 1 - py_lines[::-1].index('M5')
+        py_body = py_lines[m6 : final_m5 - 1]
+        self.assertNotIn('M5', py_body)
+        py_controls = [line for line in py_body if line.startswith(('M3 ', 'M4 ', 'M7', 'M8', 'M9'))]
+        self.assertEqual(py_controls, ['M3 S6000', 'M8', 'M3 S8000', 'M3 S4000', 'M9', 'M8'])
+
+    def test_same_tool_coolant_flood_mist_switching_keeps_spindle_on_with_m9(self):
+        from camlib.post import post_job, post_job_input
+        from test_drill_cycles import linuxcnc
+
+        drill, _ = tools()
+        common = dict(retract_feed_mm_min=6000, tool_number=1, length_register=1)
+        ops = (
+            camlib.Drilling(
+                'flood_start', drill, HOLES[:1], 0.5, 12, feed_mm_min=150, spindle_rpm=6000, coolant='flood', **common
+            ),
+            # Flood -> mist must emit M9 before M7 without stopping the spindle.
+            camlib.Drilling(
+                'to_mist', drill, HOLES[1:], 0.5, 12, feed_mm_min=150, spindle_rpm=6000, coolant='mist', **common
+            ),
+            # Simultaneous RPM decrease + mist -> flood must emit M3 S4500, M9, M8 without M5.
+            camlib.Drilling(
+                'slower_flood', drill, ((14, 6),), 0.5, 12, feed_mm_min=150, spindle_rpm=4500, coolant='flood', **common
+            ),
+        )
+        setup = camlib.Setup(
+            'top',
+            stock=camlib.StockSpec((0, 0, 0), (28, 16, 10), 0.1),
+            tools=(drill,),
+            operations=tuple(camlib.OperationNode(op, sources=()) for op in ops),
+            initial_position_mm=(*HOLES[0], APPROACH_Z),
+            verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+        )
+        j = camlib.Job('coolant-switch', '1', (setup,))
+        lm = replace(linuxcnc(j), flood=True, mist=True)
+        py_nc = j.post_nc('top', machine=lm, accept=ACCEPT).text
+        rust = post_job(post_job_input(j, 'top', machine=lm, accept=ACCEPT))
+        self.assertTrue(rust['released'])
+        self.assertEqual(rust['program'], py_nc)
+        lines = py_nc.splitlines()
+        m6 = lines.index('M6')
+        final_m5 = len(lines) - 1 - lines[::-1].index('M5')
+        self.assertEqual(lines[final_m5 - 1], 'M9')
+        body = lines[m6 : final_m5 - 1]
+        self.assertNotIn('M5', body)
+        controls = [line for line in body if line.startswith(('M3 ', 'M4 ', 'M7', 'M8', 'M9'))]
+        self.assertEqual(controls, ['M3 S6000', 'M8', 'M9', 'M7', 'M3 S4500', 'M9', 'M8'])
+
+    def test_same_tool_stops_spindle_on_continuation_exceptions(self):
+        from camlib.posted import OperationEvents, OperationUpdate
+
+        def op_updates(
+            op_id,
+            *,
+            work_offset=1,
+            tool='d5',
+            number=1,
+            length_register=1,
+            pose=(0.0, 0.0, 10.0),
+            rpm=6000,
+            direction='cw',
+            coolant='flood',
+        ):
+            begin = (
+                {'kind': 'work_offset', 'number': work_offset},
+                {
+                    'kind': 'tool_change',
+                    'tool': tool,
+                    'number': number,
+                    'length_register': length_register,
+                    'position_after_mm': list(pose),
+                },
+                {'kind': 'spindle', 'rpm': rpm, 'direction': direction},
+                {'kind': 'coolant', 'mode': coolant},
+            )
+            end = (
+                {'kind': 'coolant', 'mode': 'off'},
+                {'kind': 'spindle', 'rpm': 0, 'direction': direction},
+            )
+            return (
+                OperationUpdate(operation=op_id, stage='begin', completed=0, events=begin, report=None, frame=None),
+                OperationUpdate(operation=op_id, stage='end', completed=1, events=end, report=None, frame=None),
+            )
+
+        class FakeSim:
+            state = type('State', (), {'manifest': {'initial_position_mm': [0.0, 0.0, 10.0]}})()
+
+            def __init__(self, updates):
+                self._updates = updates
+
+            def run_operations(self, progress_interval_s=None):
+                yield from self._updates
+
+        # 1. Direction reversal (cw -> ccw): spindle stops before starting CCW.
+        rev = list(
+            OperationEvents(
+                FakeSim(op_updates('a', direction='cw') + op_updates('b', direction='ccw')),
+                reuse_active_tool=True,
+            )
+        )
+        stop_i = next(i for i, e in enumerate(rev) if e['kind'] == 'spindle' and e['rpm'] == 0)
+        ccw_i = next(i for i, e in enumerate(rev) if e['kind'] == 'spindle' and e['direction'] == 'ccw')
+        self.assertLess(stop_i, ccw_i)
+        self.assertEqual(
+            [(e['rpm'], e['direction']) for e in rev if e['kind'] == 'spindle'],
+            [(6000, 'cw'), (0, 'cw'), (6000, 'ccw'), (0, 'ccw')],
+        )
+
+        # 2. Work-offset change (G54 -> G55): spindle stops before the new work_offset event.
+        wo = list(
+            OperationEvents(
+                FakeSim(op_updates('a', work_offset=1) + op_updates('b', work_offset=2)),
+                reuse_active_tool=True,
+            )
+        )
+        stop_i = next(i for i, e in enumerate(wo) if e['kind'] == 'spindle' and e['rpm'] == 0)
+        g55_i = next(i for i, e in enumerate(wo) if e['kind'] == 'work_offset' and e['number'] == 2)
+        self.assertLess(stop_i, g55_i)
+
+        # 3. Changed tool number, changed length register, or declared pose reset:
+        # spindle must stop before the second tool_change event.
+        for label, next_kwargs in (
+            ('changed tool number', dict(number=2)),
+            ('changed length register', dict(length_register=2)),
+            ('declared pose reset', dict(pose=(5.0, 0.0, 10.0))),
+        ):
+            with self.subTest(label):
+                events = list(
+                    OperationEvents(
+                        FakeSim(op_updates('a') + op_updates('b', **next_kwargs)),
+                        reuse_active_tool=True,
+                    )
+                )
+                stop_i = next(i for i, e in enumerate(events) if e['kind'] == 'spindle' and e['rpm'] == 0)
+                tcs = [i for i, e in enumerate(events) if e['kind'] == 'tool_change']
+                self.assertEqual(len(tcs), 2)
+                self.assertLess(stop_i, tcs[1])
+
+        # 4. Segmented run: never merge across a segment boundary.
+        source = OperationEvents(
+            FakeSim(op_updates('a', rpm=6000) + op_updates('b', rpm=6000)),
+            reuse_active_tool=True,
+        )
+        source.segmented = True
+        seg1 = list(source)
+        self.assertEqual(source.boundary, 'a')
+        self.assertEqual(seg1[-2], {'kind': 'coolant', 'mode': 'off'})
+        self.assertEqual(seg1[-1], {'kind': 'spindle', 'rpm': 0, 'direction': 'cw'})
+        source.boundary = None
+        seg2 = list(source)
+        self.assertEqual(source.boundary, 'b')
+        self.assertIn({'kind': 'spindle', 'rpm': 6000, 'direction': 'cw'}, seg2)
+        self.assertEqual(seg2[-1], {'kind': 'spindle', 'rpm': 0, 'direction': 'cw'})
+
+        # 5. Zero-RPM and non-standard operation starts (CSS, beam, probing):
+        # never merged; prior operation's coolant and spindle stop are flushed first.
+        same_tc = {
+            'kind': 'tool_change',
+            'tool': 'd5',
+            'number': 1,
+            'length_register': 1,
+            'position_after_mm': [0.0, 0.0, 10.0],
+        }
+        non_standard_cases = (
+            (
+                'zero-RPM',
+                (
+                    {'kind': 'work_offset', 'number': 1},
+                    same_tc,
+                    {'kind': 'spindle', 'rpm': 0, 'direction': 'cw'},
+                    {'kind': 'coolant', 'mode': 'off'},
+                ),
+                lambda e: e['kind'] == 'work_offset',
+                2,
+            ),
+            (
+                'CSS (surface_speed)',
+                (
+                    {'kind': 'work_offset', 'number': 1},
+                    same_tc,
+                    {'kind': 'surface_speed', 'm_min': 180.0, 'max_rpm': 3000.0, 'direction': 'cw'},
+                    {'kind': 'coolant', 'mode': 'flood'},
+                ),
+                lambda e: e['kind'] == 'surface_speed',
+                1,
+            ),
+            (
+                'beam',
+                (
+                    {'kind': 'work_offset', 'number': 1},
+                    same_tc,
+                    {'kind': 'beam', 'power_percent': 100.0},
+                ),
+                lambda e: e['kind'] == 'beam',
+                1,
+            ),
+            (
+                'probing',
+                (
+                    {'kind': 'work_offset', 'number': 1},
+                    same_tc,
+                    {'kind': 'probe', 'cycle': {'kind': 'surface'}},
+                ),
+                lambda e: e['kind'] == 'probe',
+                1,
+            ),
+        )
+        for label, next_begin, target_pred, target_occurrence in non_standard_cases:
+            with self.subTest(label):
+                next_updates = (
+                    OperationUpdate(
+                        operation='non_std', stage='begin', completed=1, events=next_begin, report=None, frame=None
+                    ),
+                    OperationUpdate(
+                        operation='non_std',
+                        stage='end',
+                        completed=2,
+                        events=({'kind': 'coolant', 'mode': 'off'}, {'kind': 'spindle', 'rpm': 0, 'direction': 'cw'}),
+                        report=None,
+                        frame=None,
+                    ),
+                )
+                events = list(OperationEvents(FakeSim(op_updates('cut') + next_updates), reuse_active_tool=True))
+                coolant_off_i = next(i for i, e in enumerate(events) if e['kind'] == 'coolant' and e['mode'] == 'off')
+                spindle_stop_i = next(i for i, e in enumerate(events) if e['kind'] == 'spindle' and e['rpm'] == 0)
+                target_indices = [i for i, e in enumerate(events) if target_pred(e)]
+                self.assertGreaterEqual(len(target_indices), target_occurrence)
+                target_i = target_indices[target_occurrence - 1]
+                self.assertLess(coolant_off_i, target_i)
+                self.assertLess(spindle_stop_i, target_i)
+
+        # Consecutive zero-RPM ops also never merge (begin_modal returns None for rpm == 0).
+        zero_pair = list(
+            OperationEvents(
+                FakeSim(op_updates('z1', rpm=0, coolant='off') + op_updates('z2', rpm=0, coolant='off')),
+                reuse_active_tool=True,
+            )
+        )
+        work_offsets = [i for i, e in enumerate(zero_pair) if e['kind'] == 'work_offset']
+        self.assertEqual(len(work_offsets), 2)
+        spindle_stops = [i for i, e in enumerate(zero_pair) if e['kind'] == 'spindle' and e['rpm'] == 0]
+        self.assertEqual(len(spindle_stops), 4)
+        self.assertLess(spindle_stops[1], work_offsets[1])
+
 
 if __name__ == '__main__':
     unittest.main()

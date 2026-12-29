@@ -409,13 +409,18 @@ class OperationEvents:
     about posted stock; PostedRun performs and retains its own configured checks.
     ``reuse_active_tool`` omits identical native boundary tool assignments only
     when they declare no change to the current pose. Real changes remain events.
-    With it, an operation that continues with the same tool, spindle speed and
-    direction, coolant and work offset also omits the previous operation's
-    spindle/coolant stop and its own restart (as commercial CAM does between
-    sections). Any difference keeps every stop and start. Segmented runs never
-    merge across a segment boundary. ``active_tool`` is the assignment (tool,
-    number, length register) already in the spindle where the run starts: the
-    setup before it in the same program left it there.
+    With it, an operation that continues with the same tool, work offset, pose
+    and spindle direction omits the previous operation's spindle/coolant stop
+    and tool change, emitting only a changed spindle speed and/or coolant mode
+    (LinuxCNC 2.9 S/M3/M4/M7–M9; Haas 96-8210 Rev N pp. 432–434; FANUC
+    B-63844EN/02 ch. 9 & pp. 114–116; SINUMERIK 808D 6FC5398-4DP10-0BA7;
+    Centroid CNC12 ch. 13; A-LNC V01.02 pp. 3, 9; GRBL 1.1h gcode.c; see
+    docs/posts.md#same-tool-continuation). A different tool, number, length
+    register, pose, work offset or reversed spindle direction keeps every stop
+    and start. Segmented runs never merge across a segment boundary.
+    ``active_tool`` is the assignment (tool, number, length register) already
+    in the spindle where the run starts: the setup before it in the same
+    program left it there.
     """
 
     def __init__(
@@ -538,20 +543,42 @@ class OperationEvents:
                 return update.motion
 
     def _continue(self, events):
-        """Begin events after any held stop: all-or-nothing modal continuation."""
+        """Begin events after any held stop: keep the spindle running across
+        same-tool operations (same work offset, pose and spindle direction),
+        emitting only a changed spindle speed and/or coolant mode.
+
+        Supported by modal S/M3/M4 updates in LinuxCNC 2.9 ("It is OK to
+        program an S word whether the spindle is turning or not"), Haas NGC
+        (96-8210 Rev N pp. 432–434), FANUC 0i-MB (B-63844EN/02 ch. 9),
+        SINUMERIK 808D (6FC5398-4DP10-0BA7 "Spindle speed S, directions of
+        rotation"), Centroid CNC12 (ch. 13), LNC (A-LNC V01.02 pp. 3, 9),
+        GRBL 1.1h (gcode.c spindle_sync) and Carvera. Reversing direction
+        (cw <-> ccw) keeps M5 first (as in the SINUMERIK 808D example and
+        builder PMC rules); active coolant switches emit M9 first in
+        on_coolant (LinuxCNC M7/M8 and GRBL allow both active together)."""
         begin = _begin_modal(events)
         held, self._held = self._held, None
         modal = None if begin is None else begin[0]
-        # Same offset, tool, spindle and coolant as the running state, and the
-        # tool change declares no pose change: nothing would change on the machine.
         if (
             held is not None
             and modal is not None
-            and modal == self._modal
+            and self._modal is not None
+            and modal[0] == self._modal[0]
             and modal[1] == self._active_tool
             and begin[1] == self._position
+            and modal[2][1] == self._modal[2][1]
         ):
-            return []
+            prev = self._modal
+            self._modal = modal
+            if modal == prev:
+                return []
+            by = {e['kind']: e for e in events}
+            out = []
+            if modal[2] != prev[2]:
+                out.append(by['spindle'])
+            if modal[3] != prev[3]:
+                out.append(by['coolant'])
+            return out
         self._modal = modal
         return (held or []) + events
 

@@ -123,7 +123,11 @@ the machine's declared spindle codes) at the wait that must directly follow
 the `G43` block, written as exactly `G04 P3000`. Once the spindle starts at
 machine Z0, the next three executable blocks must be the X/Y rapid over the
 declared tool position, the G43 descent to the approach height, and that wait.
-An intervening retract, optional stop, or premature wait refuses export.
+An intervening retract, optional stop, or premature wait refuses export. An
+in-place spindle start or speed change (such as between consecutive same-tool
+operations) must likewise be immediately followed by `G04 P3000`; omitting or
+shortening that wait, or placing a `G04 P3000` without a preceding spindle
+start or speed change, is refused.
 
 ## Pecking
 
