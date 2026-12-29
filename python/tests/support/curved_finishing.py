@@ -20,7 +20,7 @@ def curved_job(strategy="parallel"):
     surface = export_hemisphere_surface(face, source=dict(model="CadQuery spherical boss", revision="curved-1"))
     tool = ToolAssembly(
         "ball4",
-        BallEndMill("be4", diameter=4, flute_length=20, overall_length=50),
+        BallEndMill("be4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),

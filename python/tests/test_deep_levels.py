@@ -35,7 +35,16 @@ FED = dict(plunge_mm_min=200, **CUTTING)
 def mill(slimmer_mm=0, stickout=34, flutes=10, make=camlib.EndMill, **end):
     """An 8 mm end mill; above its flutes its shank, or a neck this much slimmer on each side."""
     neck = Neck(8 - 2 * slimmer_mm, 22) if slimmer_mm else None
-    cutter = make("e8", diameter=8, flute_length=flutes, overall_length=80, shank_diameter=8, neck=neck, **end)
+    cutter = make(
+        "e8",
+        diameter=8,
+        flute_length=flutes,
+        overall_length=80,
+        shank_diameter=8,
+        neck=neck,
+        center_cutting=True,
+        **end,
+    )
     holder = (camlib.HolderSection(stickout, stickout + 40, 12, 12),)
     return camlib.ToolAssembly("d8", cutter, stickout, stickout + 40, holder)
 
@@ -331,7 +340,9 @@ def turned_run(deg, tool, ops, *before):
     frame = tilted(deg)
     # Over the highest corner of the stock's box, wherever that is in the setup.
     high = 30 if deg in (0, 90) else 60
-    cutter = camlib.EndMill("f16", diameter=16, flute_length=40, overall_length=120, shank_diameter=16)
+    cutter = camlib.EndMill(
+        "f16", diameter=16, flute_length=40, overall_length=120, shank_diameter=16, center_cutting=True
+    )
     big = camlib.ToolAssembly("d16", cutter, 60, 100, (camlib.HolderSection(60, 100, 20, 20),))
     cutting = dict(CUTTING, tool_number=2, length_register=2)
     face = camlib.Facing("face", big, TOP, 8, 8, high + 20, plunge_mm_min=300, **cutting)

@@ -1,5 +1,5 @@
 //! Lazy whole-stock planar facing. Coverage and exterior entry/link contract:
-//! docs/operations.md. Nominal coverage is separate from stock/model uncertainty.
+//! docs/operations/facing-and-pockets.md. Nominal coverage is separate from stock/model uncertainty.
 use crate::{
     motion::{Coolant, Curve, Event, Motion, MoveKind, SpindleDirection, Vec3},
     pocket::ResidualStatus,

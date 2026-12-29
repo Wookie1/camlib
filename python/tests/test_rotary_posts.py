@@ -655,6 +655,7 @@ class Planes(unittest.TestCase):
                 'M11',
                 'M13',
                 'G0 A90.',
+                'G0 C0.',
                 'M10',
                 'M12',
                 'G54',
@@ -725,7 +726,7 @@ class Planes(unittest.TestCase):
             [
                 'G53 G0 Z200.',
                 'G53 G0 X0. Y0.',
-                'G0 A90.',
+                'G0 A90. C0.',
                 'G54',
                 'T1',
                 'M6',
@@ -750,7 +751,7 @@ class Planes(unittest.TestCase):
         for old, new, says in (
             ('G69', None, 'plane mode'),
             ('G53.1', None, 'G53.1'),
-            ('G0 A90.', None, 'turns A to 0'),
+            ('G0 A90. C0.', None, 'turns A to 0'),
             ('G0 G43 H1 X0. Y0. Z188.', 'G0 X0. Y0. Z188.', 'length|mode|ends at'),
             ('G0 G49 X10. Y0. Z80.', 'G49', 'moves the machine by the offset'),
             ('G68.2 P3 Q2 I0. J-1000. K0.', 'G68.2 P3 Q2 I0. J1000. K0.', 'would turn the tool'),
@@ -765,7 +766,7 @@ class Planes(unittest.TestCase):
             [
                 'G0 SUPA Z200 D0',
                 'G0 SUPA X0 Y0 D0',
-                'G0 A=90',
+                'G0 A=90 C=ACP(0)',
                 'G54',
                 'T1',
                 'M6 D1',
@@ -788,7 +789,7 @@ class Planes(unittest.TestCase):
             ('CYCLE800()', None, 'plane mode'),
             (swivel, swivel.replace(',90,', ',-90,'), 'would turn'),
             (swivel, swivel.replace('57', '27'), '_MODE 57'),
-            ('G0 A=90', 'G0 A90', 'written with "="'),
+            ('G0 A=90 C=ACP(0)', 'G0 A90 C=ACP(0)', 'written with "="'),
         ):
             self.refused(machine, SIEMENS, old, new, says)
 
@@ -846,6 +847,75 @@ class Planes(unittest.TestCase):
             for p, q in zip(turned, again):
                 for u, v in zip(p, q):
                     self.assertAlmostEqual(u, v)
+
+
+class NamedAtTheStart(unittest.TestCase):
+    """The table is named before the tool first comes down though it stands there: the last run may have left it turned."""
+
+    def controls(self):
+        kin = trunnion()
+        yield 'linuxcnc', lathe_or_mill(kin, words()), {}, (('G0 A0 C0', ['to', 'to']),)
+        wrapped = lathe_or_mill(kin, words(wrapped=(False, True)))
+        yield 'linuxcnc, C wrapped', wrapped, {}, (('G0 A0 C0', ['to', 'up']),)
+        apart = (['to', None], [None, 'to'])
+        yield 'haas', haas_machine(kin, haas_words(kin)), HAAS, tuple(zip(('G0 A0.', 'G0 C0.'), apart))
+        yield 'centroid', centroid_machine(kin), CENTROID, tuple(zip(('G0 A0', 'G0 C0'), apart))
+        yield 'fanuc', fanuc_machine(kin), FANUC, (('G0 A0. C0.', ['to', 'shortest']),)
+        endless = fanuc_machine(kin, roll_over=(False, False))
+        yield 'fanuc, no roll-over', endless, FANUC, (('G0 A0. C0.', ['to', 'to']),)
+        for control in ('840D', '828D'):
+            machine = siemens_machine(kin, control=control)
+            yield control, machine, SIEMENS, (('G0 A=0 C=ACP(0)', ['to', 'up']),)
+
+    def test_every_control_names_the_axes_and_reads_which_way_they_turn(self):
+        setup = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=(0, 0, 200))
+        header = program('top', WorkFrame(), cutting())
+        for name, machine, pair, want in self.controls():
+            with self.subTest(name):
+                done = post_setups([(header, setup)], machine, **pair)
+                before = done.lines[: next(i for i, v in enumerate(done.lines) if 'M6' in v.split())]
+                self.assertEqual([v for v in before if re.match(r'G0 [AC]', v)], [line for line, _ in want])
+                self.assertFalse([v for v in done.report['premises'] if 'does not turn' in v])
+                checked = [c for part in done.chunks for chunk in part for c in chunk.data['checked']]
+                named = [c for c in checked if 'rotary_ways' in c]
+                self.assertEqual([c['rotary_ways'] for c in named], [ways for _, ways in want])
+                # Nothing moves on the first run: the block says where the joints are.
+                for c in named:
+                    move = dict(linear_mm=[None] * 3, rotary_rad=[0, 0], independent=False)
+                    self.assertEqual((c['motion'], c['axis_move']), (None, move))
+                # Left out, it is missed.
+                for line, _ in want:
+                    post = changed(pair.get('post', RotaryGCodePost), swap(line, None))
+                    with self.assertRaisesRegex(ValueError, 'names no angle for'):
+                        post_setups([(header, setup)], machine, **{**pair, 'post': post})
+
+    def test_with_no_place_for_it_the_program_says_what_it_rests_on(self):
+        lean = (
+            move(1, (0, 0, 20), (0, 0, 2)),
+            Motion(2, 'face', 't1', Line((0, 0, 2), (10, 0, 2)), 600, 'cut', AxisTurn((0, 0, 1), (1, 0, 0), 0.2)),
+        )
+        header = program('top', WorkFrame(), lean)
+        start = RotarySetup(start_rotary_deg=(0, 0))
+        machine = lathe_or_mill(trunnion(), words())
+
+        def said(setup, machine=machine):
+            done = post_setups([(header, setup)], machine)
+            return done.lines, [v for v in done.report['premises'] if 'does not turn' in v]
+
+        lines, premises = said(start)
+        self.assertEqual(len(premises), 1)
+        self.assertIn('must stand at', premises[0])
+        self.assertIn('give the first setup its index_position_mm', premises[0])
+        lines, premises = said(replace(start, index_position_mm=(0, 0, 200)))
+        self.assertEqual((premises, lines.index('G0 A0 C0') < lines.index('M6')), ([], True))
+        # The travel of the machine says how high it goes, X and Y staying.
+        high = replace(machine, gauge_travel_mm=((-200, -200, -200), (200, 200, 250)))
+        lines, premises = said(start, high)
+        self.assertEqual((premises, lines[lines.index('G0 A0 C0') - 1]), ([], 'G53 G0 Z250'))
+        # Told not to.
+        lines, premises = said(replace(start, index_position_mm=(0, 0, 200), opening='none'))
+        self.assertEqual(len(premises), 1)
+        self.assertNotIn('G0 A0 C0', lines)
 
 
 class ToolCentrePoint(unittest.TestCase):
@@ -1023,6 +1093,7 @@ class ToolCentrePoint(unittest.TestCase):
         index = RotarySetup(start_rotary_deg=(0, 0), index_position_mm=(0, 0, 200))
         front = post_setups([(program('front', FRONT, cutting()), index)], machine, **CENTROID)
         self.assertEqual(after(front.lines, 'G53 Z200')[:4], ['G53 Z200', 'G53 X0', 'G53 Y0', 'G0 A90'])
+        self.assertEqual(after(front.lines, 'G0 A90')[1], 'G0 C0')
         self.assertIn('G1 X13 Y34 Z-41 F600', front.lines)
         with self.assertRaisesRegex(ValueError, 'does not say whether'):
             centroid_machine(trunnion(), words_turn_with_table=None)
@@ -1322,6 +1393,32 @@ class ToolCentrePoint(unittest.TestCase):
         )
         read = Arc((10.28, 3.971, 0), (5.096, 8.355, 0), (8.236, 6.811, 0), -2.651635327)
         self.assertLess(_curve_gap(plan, 0.0, 1.0, read), 0.0072)
+
+    def test_an_arc_whose_end_is_off_its_circle_is_lines_where_its_words_are_not_near_enough(self):
+        """A planner's arc may end some microns off its circle. The nearest words for this one are shown within 0.0099
+        mm of it at nine places and within 0.0104 at its two ends, which is what the program is held to."""
+        machine = lathe_or_mill(one_axis(), words(wrapped=(False,)))
+        center, start, sweep = (-17.9316, 8.5306, 0), (-24.3379, 20.5593, 0), 0.38919666897184224
+
+        def posted(end):
+            curve = Arc(start, end, center, sweep)
+            moves = (move(1, (*start[:2], 40), start), Motion(2, 'face', 't1', curve, 600, 'cut'))
+            p = replace(program('arc', WorkFrame(), moves, start=(*start[:2], 40)), tolerance_mm=0.01)
+            return post_setups([(p, RotarySetup(start_rotary_deg=(0,)))], machine)
+
+        off = (-28.4256, 17.2246, 0)
+        x, y = (a - b for a, b in zip(start[:2], center))
+        on = (
+            center[0] + x * math.cos(sweep) - y * math.sin(sweep),
+            center[1] + x * math.sin(sweep) + y * math.cos(sweep),
+            0,
+        )
+        self.assertGreater(math.dist(on, off), 0.004)
+        done = posted(off)
+        self.assertFalse([v for v in done.lines if v.startswith('G3 ')])
+        self.assertGreater(len([v for v in done.lines if v.startswith('G1 ')]), 5)
+        self.assertLessEqual(done.report['max_tip_deviation_mm'], machine.tolerance_mm)
+        self.assertEqual(len([v for v in posted(on).lines if v.startswith('G3 ')]), 1)
 
     def test_an_arc_is_held_to_the_normal_acceleration(self):
         # Half a turn of radius 0.502 at 200 mm/s2 is 60 sqrt(200 0.502) = 601.1988 mm/min. On two decimals its centre

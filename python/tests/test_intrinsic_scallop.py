@@ -85,7 +85,7 @@ class IntrinsicScallopTest(unittest.TestCase):
         surface, stock = dome()
         tool = camlib.ToolAssembly(
             "ball1",
-            camlib.BallEndMill("d1", diameter=1, flute_length=10, overall_length=20),
+            camlib.BallEndMill("d1", diameter=1, flute_length=10, overall_length=20, shank_diameter=1),
             12,
             24,
             (camlib.HolderSection(12, 24, 2.0, 2.0),),

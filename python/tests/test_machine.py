@@ -583,7 +583,7 @@ class MachineJobExportTest(unittest.TestCase):
 
         tool = ToolAssembly(
             'em12',
-            EndMill('em12', diameter=12, flute_length=26, overall_length=75),
+            EndMill('em12', diameter=12, flute_length=26, overall_length=75, shank_diameter=12, center_cutting=True),
             stickout_mm=40,
             gauge_length_mm=90,
             holders=(HolderSection(z_min_mm=40, z_max_mm=90, radius_min_mm=12, radius_max_mm=12),),

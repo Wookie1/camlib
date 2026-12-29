@@ -10,10 +10,18 @@ from camlib.tools import HolderSection, ThreadMill, ToolAssembly
 
 def tools():
     holder = (HolderSection(35, 60, 4, 4),)
-    mill = ToolAssembly("mill4", camlib.EndMill("em4", diameter=4, flute_length=30, overall_length=50), 35, 60, holder)
+    mill = ToolAssembly(
+        "mill4",
+        camlib.EndMill("em4", diameter=4, flute_length=30, overall_length=50, shank_diameter=4, center_cutting=True),
+        35,
+        60,
+        holder,
+    )
     thread = ToolAssembly(
         "thread8",
-        ThreadMill("tm8", diameter=8, tooth_height=1.2, neck_diameter=5, neck_length=10, overall_length=50),
+        ThreadMill(
+            "tm8", diameter=8, tooth_height=1.2, neck_diameter=5, neck_length=10, overall_length=50, shank_diameter=8
+        ),
         35,
         60,
         holder,

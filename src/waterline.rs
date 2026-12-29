@@ -1,5 +1,5 @@
 //! Conservative adaptive waterlines with continuous solid/error certificates.
-//! Geometry contract, including inside distance and contour error: docs/waterline.md.
+//! Geometry contract, including inside distance and contour error: docs/operations/waterline.md.
 use crate::{
     Point,
     finishing::{FinishingStockTop, StockCeiling},
@@ -4436,7 +4436,7 @@ fn stitch_clipped_runs(
     runs
 }
 
-/// Clip flat and bull-nose waterline loops to `limits` (`docs/operations.md`):
+/// Clip flat and bull-nose waterline loops to `limits` (`docs/operations/waterline.md`):
 /// stretches whose cutter is not proven inside the limits are left out and the
 /// rest is cut as separate runs. Wholly-allowed loops stay closed with their
 /// original strokes and arcs intact.

@@ -19,11 +19,24 @@ except ImportError:  # pragma: no cover - CI installs CadQuery
     cq = None
 
 EM6 = ToolAssembly(
-    "em6", EndMill("em6", diameter=6, flute_length=18, overall_length=60), 30, 100, (HolderSection(30, 100, 8, 12),)
+    "em6",
+    EndMill("em6", diameter=6, flute_length=18, overall_length=60, shank_diameter=6, center_cutting=True),
+    30,
+    100,
+    (HolderSection(30, 100, 8, 12),),
 )
 C90 = ToolAssembly(
     "c90",
-    ChamferMill("c90", angle=90, tip_diameter=0.2, diameter=6, flute_length=4, overall_length=50, center_cutting=True),
+    ChamferMill(
+        "c90",
+        angle=90,
+        tip_diameter=0.2,
+        diameter=6,
+        flute_length=4,
+        overall_length=50,
+        center_cutting=True,
+        shank_diameter=6,
+    ),
     20,
     60,
     (HolderSection(20, 60, 8, 16),),
@@ -32,14 +45,16 @@ C90 = ToolAssembly(
 
 B3 = ToolAssembly(
     "b3",
-    BallEndMill("b3", diameter=3, flute_length=6, overall_length=50),
+    BallEndMill("b3", diameter=3, flute_length=6, overall_length=50, shank_diameter=3),
     20,
     60,
     (HolderSection(20, 60, 8, 16),),
 )
 R4 = ToolAssembly(
     "r4",
-    BullEndMill("r4", corner_radius=1, diameter=4, flute_length=6, overall_length=50),
+    BullEndMill(
+        "r4", corner_radius=1, diameter=4, flute_length=6, overall_length=50, shank_diameter=4, center_cutting=True
+    ),
     20,
     60,
     (HolderSection(20, 60, 8, 16),),
@@ -444,7 +459,7 @@ class DeburrTest(unittest.TestCase):
         # reach the lowest edge through it.
         ball = ToolAssembly(
             "b3l",
-            BallEndMill("b3l", diameter=3, flute_length=18, overall_length=50),
+            BallEndMill("b3l", diameter=3, flute_length=18, overall_length=50, shank_diameter=3),
             20,
             60,
             (HolderSection(20, 60, 8, 16),),
@@ -532,7 +547,7 @@ class DeburrTest(unittest.TestCase):
         block = cq.Workplane("XY").polyline(outline).close().extrude(8)
         # The same block on a plate, its corners ending on the plate's top.
         plate = cq.Workplane("XY").box(38, 26, 2, centered=False).translate((1, 1, -2))
-        r4 = dict(diameter=4, flute_length=10, overall_length=50)
+        r4 = dict(diameter=4, flute_length=10, overall_length=50, shank_diameter=4, center_cutting=True)
         bull, square = BullEndMill("r4", corner_radius=0.5, **r4), EndMill("sq4", **r4)
         for solid, cutter, floor in ((block, bull, -1), (block, square, -1), (plate.union(block), square, 0)):
             with self.subTest(cutter=cutter.id, floor=floor):
@@ -550,7 +565,7 @@ class DeburrTest(unittest.TestCase):
         self.assertEqual(len(edges), 4)
         em = ToolAssembly(
             "em6",
-            EndMill("em6", diameter=6, flute_length=12, overall_length=60),
+            EndMill("em6", diameter=6, flute_length=12, overall_length=60, shank_diameter=6, center_cutting=True),
             30,
             100,
             (HolderSection(30, 100, 8, 12),),
@@ -631,7 +646,7 @@ class DeburrTest(unittest.TestCase):
         round_side = wedge(30).intersect(box.edges("|Z").fillet(6))
         ball = ToolAssembly(
             "b3l",
-            BallEndMill("b3l", diameter=3, flute_length=18, overall_length=50),
+            BallEndMill("b3l", diameter=3, flute_length=18, overall_length=50, shank_diameter=3),
             20,
             60,
             (HolderSection(20, 60, 8, 16),),
@@ -726,7 +741,7 @@ class DeburrTest(unittest.TestCase):
                 ball = ToolAssembly(
                     "ball",
                     # Flutes over the whole block, which nothing has cut yet.
-                    BallEndMill("ball", diameter=diameter, flute_length=25, overall_length=60),
+                    BallEndMill("ball", diameter=diameter, flute_length=25, overall_length=60, shank_diameter=diameter),
                     30,
                     70,
                     (HolderSection(30, 70, 8, 16),),
@@ -814,7 +829,7 @@ class DeburrTest(unittest.TestCase):
         self.assertGreaterEqual(len(edges), 3)
         tool = ToolAssembly(
             "ball",
-            BallEndMill("ball", diameter=2 * ball, flute_length=25, overall_length=60),
+            BallEndMill("ball", diameter=2 * ball, flute_length=25, overall_length=60, shank_diameter=2 * ball),
             30,
             70,
             (HolderSection(30, 70, 8, 16),),
@@ -871,8 +886,10 @@ class DeburrTest(unittest.TestCase):
         def tool(cutter):
             return ToolAssembly(cutter.id, cutter, 30, 70, (HolderSection(30, 70, 8, 16),))
 
-        ball = tool(BallEndMill("ball", diameter=3, flute_length=20, overall_length=60))
-        flat = tool(EndMill("flat", diameter=3, flute_length=20, overall_length=60))
+        ball = tool(BallEndMill("ball", diameter=3, flute_length=20, overall_length=60, shank_diameter=3))
+        flat = tool(
+            EndMill("flat", diameter=3, flute_length=20, overall_length=60, shank_diameter=3, center_cutting=True)
+        )
         # A step's long edges run up to a wall: as far as the ball itself fits.
         step = box(30, 20, 6, (0, 0, 0)).union(box(10, 20, 12, (30, 0, 0)))
         # A corner 3.4 from a wall, for a mill of 3.

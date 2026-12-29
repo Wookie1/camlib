@@ -15,14 +15,14 @@ HOLES = ((8, 8), (20, 8))
 def tools():
     drill = camlib.ToolAssembly(
         "drill5",
-        camlib.Drill("drill5", diameter=5, point_angle=118, flute_length=20, overall_length=60),
+        camlib.Drill("drill5", diameter=5, point_angle=118, flute_length=20, overall_length=60, shank_diameter=5),
         40,
         80,
         (camlib.HolderSection(40, 80, 10, 10),),
     )
     spot = camlib.ToolAssembly(
         "drill3",
-        camlib.Drill("drill3", diameter=3, point_angle=118, flute_length=12, overall_length=50),
+        camlib.Drill("drill3", diameter=3, point_angle=118, flute_length=12, overall_length=50, shank_diameter=3),
         30,
         75,
         (camlib.HolderSection(30, 75, 10, 10),),
@@ -204,14 +204,14 @@ def gauge_tools(long=115):
     tool's gauge length."""
     short = camlib.ToolAssembly(
         "short",
-        camlib.Drill("short", diameter=3, point_angle=118, flute_length=12, overall_length=50),
+        camlib.Drill("short", diameter=3, point_angle=118, flute_length=12, overall_length=50, shank_diameter=3),
         30,
         75,
         (camlib.HolderSection(30, 75, 10, 10),),
     )
     long = camlib.ToolAssembly(
         "long",
-        camlib.Drill("long", diameter=5, point_angle=118, flute_length=20, overall_length=60),
+        camlib.Drill("long", diameter=5, point_angle=118, flute_length=20, overall_length=60, shank_diameter=5),
         40,
         long,
         (camlib.HolderSection(40, long, 10, 10),),
@@ -345,7 +345,7 @@ class ToolChangeInPlaceTest(unittest.TestCase):
 
         mid = camlib.ToolAssembly(
             "mid",
-            camlib.Drill("mid", diameter=4, point_angle=118, flute_length=16, overall_length=55),
+            camlib.Drill("mid", diameter=4, point_angle=118, flute_length=16, overall_length=55, shank_diameter=4),
             35,
             95,
             (camlib.HolderSection(35, 95, 10, 10),),

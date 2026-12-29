@@ -29,7 +29,11 @@ def adaptive_job(path_strategy="engagement_front"):
     # Export the same XY floor at the nominal final depth.
     region = export_floor_region(face, name="l-pocket", source=dict(model="CadQuery L-pocket", revision="adaptive-1"))
     tool = ToolAssembly(
-        "t1", EndMill("em4", diameter=4, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 4, 4),)
+        "t1",
+        EndMill("em4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 4, 4),),
     )
     op = AdaptivePocket(
         "adaptive",

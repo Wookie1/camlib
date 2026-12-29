@@ -11,7 +11,16 @@ from camlib.simulation import Simulation, SimulationError, VerificationUpdate
 def vbit():
     return camlib.ToolAssembly(
         "v90",
-        camlib.ChamferMill("v90", angle=90, tip_diameter=0, diameter=12, flute_length=8, overall_length=50),
+        camlib.ChamferMill(
+            "v90",
+            angle=90,
+            tip_diameter=0,
+            diameter=12,
+            flute_length=8,
+            overall_length=50,
+            shank_diameter=12,
+            center_cutting=True,
+        ),
         30,
         60,
         (camlib.HolderSection(30, 60, 6, 6),),

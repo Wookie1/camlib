@@ -777,7 +777,7 @@ fn uncached<C: CancelSignal>(
             let mut plan = OperationPlan::prepare_in_run(
                 &manifest,
                 index,
-                producer.stock().unwrap(),
+                (producer.stock().unwrap(), producer.solid_stock()),
                 from,
                 producer
                     .completed()
@@ -1339,7 +1339,7 @@ fn cached<C: CancelSignal>(
                 OperationPlan::prepare_in_run(
                     producer.manifest(),
                     index,
-                    producer.stock()?,
+                    (producer.stock()?, producer.solid_stock()),
                     from,
                     first_id,
                     cancel,

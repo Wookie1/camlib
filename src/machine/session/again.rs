@@ -39,9 +39,12 @@
 //!
 //! With rotary joints the same is done from their last angles, over the
 //! program's machine positions (G53) and the turns it makes before its first
-//! tool. A program that turns none of them back rests on them standing where
-//! it was told they do (`RotarySetup.start_rotary_deg`, a premise its post
-//! states), and is not followed: where they stand then is the operator's.
+//! tool, or where that is changed. Each word turns its joint the way the control
+//! runs it from there: unwinding whole turns, the shortest way, or one way
+//! round (`second_run::landings`). A program that turns none of them back
+//! rests on them standing where it was told they do
+//! (`RotarySetup.start_rotary_deg`, a premise its post states), and is not
+//! followed: where they stand then is the operator's.
 use super::{carried::Stands, *};
 use crate::{
     limits::AvoidArea,
@@ -49,7 +52,8 @@ use crate::{
         geometry::dot,
         rotary::{Follows, Put, STILL_MM},
     },
-    second_run::{self, Around, Met, Opening, Passage, Story, Way, go, near, spot},
+    post::AxisMove,
+    second_run::{self, Around, Met, Opening, Passage, Story, Way, go, landings, near, spot},
     verification::Scene,
 };
 
@@ -94,7 +98,7 @@ impl Again {
     /// first run had it, from `ends`.
     fn turns_back(&self, ends: [f64; 2]) -> bool {
         let (mut now, mut then) = (ends, self.rotary);
-        for to in &self.opening.axes {
+        for (to, _) in &self.opening.axes {
             now = std::array::from_fn(|k| to.rotary_rad[k].unwrap_or(now[k]));
             then = std::array::from_fn(|k| to.rotary_rad[k].unwrap_or(then[k]));
         }
@@ -198,13 +202,36 @@ impl Session {
         // The next blank, with the last tool where the run left it.
         self.meet_blank(&last, &story, mark, cancel)?;
         // Machine positions named before there is a tool.
-        for to in &opening.axes {
+        for (to, turns) in &opening.axes {
             let from = self.report.findings.len();
-            self.failed = false;
-            let moved = self.axis_move(to, &on_second_run(), cancel);
-            self.failed = true;
-            moved?;
-            self.retell(mark, from, &story, true);
+            let (stood, held) = (
+                self.carried.as_ref().map_or([0.; 2], Carried::rotary),
+                (self.axes, self.exact, self.how),
+            );
+            let ends = landings(stood, to.rotary_rad, turns);
+            let sure = ends.len() == 1;
+            let turning = ends.iter().any(|end| *end != stood);
+            for end in ends {
+                (self.axes, self.exact, self.how) = held;
+                if let Some(c) = &mut self.carried {
+                    c.stand_at(stood);
+                }
+                let to = AxisMove {
+                    rotary_rad: std::array::from_fn(|k| to.rotary_rad[k].map(|_| end[k])),
+                    ..*to
+                };
+                self.failed = false;
+                let moved = self.axis_move(&to, &on_second_run(), cancel);
+                self.failed = true;
+                moved?;
+            }
+            // Whole turns on, a joint stands as the first run had it.
+            if let Some(c) = &mut self.carried {
+                c.stand_at(std::array::from_fn(|k| {
+                    to.rotary_rad[k].unwrap_or(stood[k])
+                }));
+            }
+            self.retell(mark, from, &story, sure, turning);
             first_rotary = std::array::from_fn(|k| to.rotary_rad[k].unwrap_or(first_rotary[k]));
         }
 
@@ -249,7 +276,7 @@ impl Session {
             if !kept {
                 let from = self.report.findings.len();
                 self.mount(&first, &mut on_second_run(), true, cancel)?;
-                self.retell(mark, from, &story, true);
+                self.retell(mark, from, &story, true, false);
             }
             story.start = self.stands_at(self.axes, &first)?;
             let mut stand = Stand {
@@ -323,7 +350,9 @@ impl Session {
                 self.exact[k]
             }
         });
-        let turns = rotary != stand.rotary;
+        let named = std::array::from_fn(|k| way.joints[k].then_some(first_rotary[k]));
+        let lands = landings(stand.rotary, named, &way.ways);
+        let turns = lands.iter().any(|end| *end != stand.rotary);
         let follows =
             (self.carried.as_ref()).map_or(Follows::Unknown, |c| c.rule(way.offset_turns));
         let held = if turns {
@@ -343,16 +372,18 @@ impl Session {
         // Where both runs stand together before and after, the block's move
         // is the first run's, unless the machine is only said to stand there.
         if (turns || !near(stand.axes, next.axes)) && !(was && is && !stand.how.stray()) {
-            self.axes = stand.axes;
-            if let Some(c) = &mut self.carried {
-                c.stand_at(stand.rotary);
+            for end in lands {
+                self.axes = stand.axes;
+                if let Some(c) = &mut self.carried {
+                    c.stand_at(stand.rotary);
+                }
+                let to = Goal {
+                    axes: next.axes,
+                    rotary: end,
+                    how: next.how,
+                };
+                self.follow(first, around, &to, !way.straight, story, mark, cancel)?;
             }
-            let to = Goal {
-                axes: next.axes,
-                rotary,
-                how: next.how,
-            };
-            self.follow(first, around, &to, !way.straight, story, mark, cancel)?;
         }
         if way.keeps_level && dot(sub(stand.axes, stand.first_axes), columns[2]) < -1e-6 {
             let low = self.stands_at(stand.axes, first)?;
@@ -395,7 +426,7 @@ impl Session {
             self.check_path(&path, on_second_run(), !turning, cancel)?;
             false
         };
-        self.retell(mark, from, story, !story.skipped);
+        self.retell(mark, from, story, !story.skipped, turns);
         if turning {
             // Its bodies are all there is to a lathe.
             return Ok(());
@@ -444,7 +475,7 @@ impl Session {
             let found = self.report.findings.split_off(from);
             self.report.findings.extend(found.into_iter().filter(stock));
             self.settle_status();
-            self.retell(mark, from, story, true);
+            self.retell(mark, from, story, true, false);
             return Ok(());
         }
         let ends = [self.how; 2];
@@ -459,7 +490,7 @@ impl Session {
                 self.check_stock(&body, &path, &on_second_run(), &mut work)?;
             }
         }
-        self.retell(mark, from, story, true);
+        self.retell(mark, from, story, true, false);
         if turning {
             return Ok(());
         }
@@ -514,8 +545,9 @@ impl Session {
         )
     }
     /// The findings after `from`, which a check of a route made, in the
-    /// second run's words. `sure`: the machine certainly goes there.
-    fn retell(&mut self, mark: usize, from: usize, story: &Story<'_>, sure: bool) {
+    /// second run's words. `sure`: the machine certainly goes there. `turning`:
+    /// its rotary joints turn on that route.
+    fn retell(&mut self, mark: usize, from: usize, story: &Story<'_>, sure: bool, turning: bool) {
         let found = self.report.findings.split_off(from);
         for mut f in found {
             // An axis out of its travel on the first run is told already.
@@ -526,7 +558,7 @@ impl Session {
             if !sure {
                 f.status = Status::Uncertain;
             }
-            f.detail = story.route(&f.bodies, &f.detail);
+            f.detail = story.route(&f.bodies, &f.detail, turning);
             if self.known(mark, &f.bodies, f.status, &f.detail) {
                 continue;
             }

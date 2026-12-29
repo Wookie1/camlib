@@ -6,8 +6,8 @@ source is the **A-LNC Milling Machine Series Programming Manual, V01.02.000
 (4408230009), 2016/05, Advantech-LNC Technology Co., Ltd.** Page numbers below
 are the manual's printed pages. The manual is not redistributed here. This
 reference does not establish compatibility with other LNC series or with a
-machine builder's PLC configuration, and it has not run on a real LNC control
-(#20).
+machine builder's PLC configuration, and it is not proven on a real machine
+(#20; what was tried is on the [X7 page](lnc-x7-post.md)).
 
 ## What the manual fixes
 

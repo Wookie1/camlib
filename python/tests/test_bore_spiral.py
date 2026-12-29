@@ -19,7 +19,15 @@ CENTRE, FLOOR, STEPDOWN, TOOL, CELL = (20, 20), 2, 2, 6, 0.1
 
 def bore(diameter, **extra):
     holder = (HolderSection(35, 60, 8, 8),)
-    tool = ToolAssembly("em6", camlib.EndMill("e6", diameter=TOOL, flute_length=20, overall_length=60), 35, 60, holder)
+    tool = ToolAssembly(
+        "em6",
+        camlib.EndMill(
+            "e6", diameter=TOOL, flute_length=20, overall_length=60, shank_diameter=TOOL, center_cutting=True
+        ),
+        35,
+        60,
+        holder,
+    )
     op = camlib.Bore(
         "bore",
         tool,

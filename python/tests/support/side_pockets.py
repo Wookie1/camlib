@@ -32,7 +32,7 @@ def build_job(revision='1', max_error_mm=0.005):
     )
     tool = ToolAssembly(
         'small-mill',
-        EndMill('flat', diameter=0.8, flute_length=3, overall_length=30),
+        EndMill('flat', diameter=0.8, flute_length=3, overall_length=30, shank_diameter=0.8, center_cutting=True),
         8,
         30,
         (HolderSection(8, 30, 3, 3),),

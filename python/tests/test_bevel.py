@@ -63,7 +63,7 @@ def cut(**changes):
         length_register=1,
     )
     values.update(changes)
-    return BevelCut("bevel", torch(), values.pop("parts", None) or plate(), **values)
+    return BevelCut("bevel", values.pop("tool", None) or torch(), values.pop("parts", None) or plate(), **values)
 
 
 def job(operation=None, *, stock=None, cell=0.5):
@@ -181,6 +181,19 @@ class BevelJob(unittest.TestCase):
     def test_too_low_a_nozzle_says_how_far_to_raise_it(self):
         with self.assertRaisesRegex(SimulationError, "torch_clearance_mm 1.*raise cut_height_mm by at least"):
             run(job(cut(cut_height_mm=1.5)))
+
+    def test_a_body_starts_where_its_nozzle_ends(self):
+        """A 60 mm body on a 10 mm nozzle, leaning 30 degrees: the body's low side is the nearest to the sheet. It stands the
+        nozzle's whole length up the beam, so (1 + 30 sin 30) / cos 30 - 10 = 8.475 mm of nozzle height is the least that keeps 1 mm."""
+        wide = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=3, nozzle_length=10, body_diameter=60, body_length=120
+        )
+        self.assertEqual((wide.stickout_mm, wide.gauge_length_mm), (10, 130))
+        self.assertEqual([(h.z_min_mm, h.z_max_mm) for h in wide.holders], [(10, 130)])
+        with self.assertRaisesRegex(SimulationError, "torch_clearance_mm 1.*raise cut_height_mm by at least 0.00[56]"):
+            run(job(cut(tool=wide, cut_height_mm=8.47, pierce_height_mm=9)))
+        _, report, _ = run(job(cut(tool=wide, cut_height_mm=8.48, pierce_height_mm=9)))
+        self.assertIsNotNone(report)
 
 
 COS30, SIN30 = math.cos(math.radians(30)), 0.5

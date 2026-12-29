@@ -89,7 +89,7 @@ class ParallelTest(unittest.TestCase):
 
         tool = ToolAssembly(
             "be2",
-            BallEndMill("d2", diameter=2, flute_length=15, overall_length=50),
+            BallEndMill("d2", diameter=2, flute_length=15, overall_length=50, shank_diameter=2),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),
@@ -156,7 +156,7 @@ class ParallelTest(unittest.TestCase):
         config = example().parallel_job()
         face_tool = ToolAssembly(
             "face8",
-            EndMill("em8", diameter=8, flute_length=20, overall_length=50),
+            EndMill("em8", diameter=8, flute_length=20, overall_length=50, shank_diameter=8, center_cutting=True),
             30,
             60,
             (HolderSection(30, 60, 5, 5),),
@@ -283,7 +283,7 @@ class ParallelTest(unittest.TestCase):
 
         tool = ToolAssembly(
             "ball2",
-            BallEndMill("be2", diameter=2, flute_length=15, overall_length=50),
+            BallEndMill("be2", diameter=2, flute_length=15, overall_length=50, shank_diameter=2),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),
@@ -511,10 +511,20 @@ class ActualDepthTest(unittest.TestCase):
         self.mesh = export_surface_mesh(part.val())
         holder = (camlib.HolderSection(40, 80, 10, 10),)
         self.mill = camlib.ToolAssembly(
-            "em8", camlib.EndMill("em8", diameter=8, flute_length=25, overall_length=60), 40, 80, holder
+            "em8",
+            camlib.EndMill(
+                "em8", diameter=8, flute_length=25, overall_length=60, shank_diameter=8, center_cutting=True
+            ),
+            40,
+            80,
+            holder,
         )
         self.ball = camlib.ToolAssembly(
-            "b6", camlib.BallEndMill("b6", diameter=6, flute_length=18, overall_length=60), 40, 80, holder
+            "b6",
+            camlib.BallEndMill("b6", diameter=6, flute_length=18, overall_length=60, shank_diameter=6),
+            40,
+            80,
+            holder,
         )
         self.cut = dict(feed_mm_min=1200, plunge_mm_min=300, spindle_rpm=9000, coolant="flood")
 
@@ -593,7 +603,7 @@ class RowEntryTest(unittest.TestCase):
         surface = export_surface_mesh(part, source=dict(model="stepped", revision="1"))
         tool = ToolAssembly(
             "ball4",
-            BallEndMill("b4", diameter=4, flute_length=20, overall_length=50),
+            BallEndMill("b4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),
@@ -628,7 +638,7 @@ class RowEntryTest(unittest.TestCase):
         surface = export_surface_mesh(part, source=dict(model="wedge", revision="1"))
         tool = ToolAssembly(
             "ball4",
-            BallEndMill("b4", diameter=4, flute_length=20, overall_length=50),
+            BallEndMill("b4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),
@@ -816,7 +826,7 @@ class RowEntryTest(unittest.TestCase):
         surface = export_surface_mesh(part, source=dict(model="block", revision="1"))
         tool = ToolAssembly(
             "ball4",
-            BallEndMill("b4", diameter=4, flute_length=20, overall_length=50),
+            BallEndMill("b4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),
@@ -884,7 +894,9 @@ class RoofTest(unittest.TestCase):
             # (On its own plane, not the next one's where they meet.)
             points = [(x, y, float(height(np.float64(x), np.float64(y)))) for x, y in plan]
             triangles += [(points[0], points[i], points[i + 1]) for i in range(1, len(points) - 1)]
-        size = dict(diameter=2 * radius, flute_length=25, overall_length=70)
+        size = dict(
+            diameter=2 * radius, flute_length=25, overall_length=70, shank_diameter=2 * radius, center_cutting=True
+        )
         cutter = camlib.BullEndMill("t", corner_radius=corner, **size) if corner else EndMill("t", **size)
         tool = ToolAssembly("t", cutter, 40, 80, (HolderSection(40, 80, 8, 16),))
         op = camlib.Parallel(

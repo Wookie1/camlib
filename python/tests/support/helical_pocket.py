@@ -27,7 +27,11 @@ def helical_job(adaptive=False):
         source=dict(model='CadQuery island pocket', revision='helical-1'),
     )
     tool = ToolAssembly(
-        't1', EndMill('em4', diameter=4, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 4, 4),)
+        't1',
+        EndMill('em4', diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 4, 4),),
     )
     cls = AdaptivePocket if adaptive else Pocket
     operation = cls(

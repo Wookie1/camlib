@@ -1,5 +1,5 @@
 //! Top chamfers certified against height-dependent retained sections, not an
-//! unchamfered prism. Proof/entry/accuracy scope: docs/chamfer.md.
+//! unchamfered prism. Proof/entry/accuracy scope: docs/operations/edges.md.
 use crate::{
     contour::Boundaries,
     motion::{Curve, Event, Motion, MoveKind, Vec3, WorkFrame},

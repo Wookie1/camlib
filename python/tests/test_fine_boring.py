@@ -17,7 +17,9 @@ def bar():
     # 8 mm bore from a 4 mm bar (inside the 5 mm pilot), 12 mm reach.
     return camlib.ToolAssembly(
         "bar8",
-        camlib.BoringBar("b8", diameter=8, bar_diameter=4, reach=12, overall_length=60, shank_diameter=8),
+        camlib.BoringBar(
+            "b8", diameter=8, bar_diameter=4, reach=12, overall_length=60, shank_diameter=8, insert_length=1
+        ),
         35,
         60,
         holder,

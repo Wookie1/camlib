@@ -29,7 +29,9 @@ def parts():
 
 
 def job(tool=None, **cut):
-    tool = tool or camlib.Torch("torch", kerf_width=1.5)
+    tool = tool or camlib.Torch(
+        "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+    )
     values = dict(
         height_mode="program",
         pierce_height_mm=3.8,
@@ -264,7 +266,9 @@ class ThermalCutTest(unittest.TestCase):
         from test_drill_cycles import example
 
         q = example("qtplasmac_post")
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         j = job(
             tool,
             height_mode="fixed",
@@ -326,7 +330,9 @@ class ThermalCutTest(unittest.TestCase):
         from test_drill_cycles import example
 
         c = example("centroid_plasma_post")
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         fixed = dict(
             height_mode="fixed",
             pierce_height_mm=None,
@@ -397,7 +403,9 @@ class ThermalCutTest(unittest.TestCase):
         from dataclasses import replace
 
         w = example("wincnc_plasma_post")
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         fixed = dict(
             height_mode="fixed",
             pierce_height_mm=None,
@@ -804,7 +812,9 @@ class ThermalCutTest(unittest.TestCase):
         self.assertNotIn("accept=", message)
 
     def test_grbl_laser_m4_power(self):
-        laser = camlib.LaserHead("laser", kerf_width=0.2)
+        laser = camlib.LaserHead(
+            "laser", kerf_width=0.2, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80
+        )
         j = job(
             laser,
             height_mode="fixed",
@@ -889,7 +899,9 @@ class ThermalCutTest(unittest.TestCase):
             from grbl_post import GrblDecoder, GrblPost, define_machine
         finally:
             sys.path.remove(examples)
-        laser = camlib.LaserHead("laser", kerf_width=0.2)
+        laser = camlib.LaserHead(
+            "laser", kerf_width=0.2, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80
+        )
         fixed = dict(height_mode="fixed", pierce_height_mm=None, travel_height_mm=None, plunge_mm_min=None)
         common = dict(
             pierce_delay_s=0.2,
@@ -1271,7 +1283,9 @@ class BeamPostsInInchesTest(unittest.TestCase):
             "qtplasmac_post",
             "QtPlasmaCPost",
             "QtPlasmaCDecoder",
-            camlib.Torch("torch", kerf_width=1.5),
+            camlib.Torch(
+                "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+            ),
             dict(planes=("xy",), helices=False, max_sweep_rad=math.tau),
         )
         self.assertGreater(arcs, 0)
@@ -1281,7 +1295,9 @@ class BeamPostsInInchesTest(unittest.TestCase):
             "centroid_plasma_post",
             "CentroidPlasmaPost",
             "CentroidPlasmaDecoder",
-            camlib.Torch("torch", kerf_width=1.5),
+            camlib.Torch(
+                "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+            ),
             dict(helices=False, max_sweep_rad=math.tau),
             height_control=False,
         )
@@ -1294,7 +1310,9 @@ class BeamPostsInInchesTest(unittest.TestCase):
             "wincnc_plasma_post",
             "WinCNCPlasmaPost",
             "WinCNCPlasmaDecoder",
-            camlib.Torch("torch", kerf_width=1.5),
+            camlib.Torch(
+                "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+            ),
             dict(helices=False),
             height_control=False,
         )
@@ -1306,7 +1324,9 @@ class BeamPostsInInchesTest(unittest.TestCase):
         # certified against the plan like the rest.
         from test_drill_cycles import example
 
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         crop = camlib.CropCut(((150, 0), (150, 120)))
         for module, post, decoder, machine, cut in (
             ("qtplasmac_post", "QtPlasmaCPost", "QtPlasmaCDecoder", dict(planes=("xy",), max_sweep_rad=math.tau), {}),
@@ -1351,7 +1371,9 @@ class BeamPostsInInchesTest(unittest.TestCase):
 
         from test_drill_cycles import example
 
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         corners = dict(
             corner_loops=camlib.CornerLoops(3, min_angle_deg=45, max_angle_deg=135),
             corner_slowdown=camlib.CornerSlowdown(4, feed_percent=50, min_angle_deg=60),
@@ -1523,7 +1545,9 @@ class ChainCuttingTest(unittest.TestCase):
         from test_drill_cycles import example
 
         _, region = self.row()
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         fixed, limits = BeamPostsInInchesTest.FIXED, BeamPostsInInchesTest.LIMITS
         for module, post, decoder, machine, cut, on in (
             (
@@ -1617,7 +1641,9 @@ class BridgesTest(unittest.TestCase):
         from test_drill_cycles import example
 
         _, region = ChainCuttingTest.row()
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         fixed, limits = BeamPostsInInchesTest.FIXED, BeamPostsInInchesTest.LIMITS
         for module, post, decoder, machine, cut, on in (
             (
@@ -1699,7 +1725,9 @@ class StraightEdgedHolesTest(unittest.TestCase):
         }
         names = list(holes)
         plate = Component(Boundary.polygon(((0, 0), (160, 0), (160, 100), (0, 100))), tuple(holes[n][0] for n in names))
-        torch = camlib.Torch("torch", kerf_width=1.5)
+        torch = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         op = camlib.ThermalCut(
             "plasma",
             torch,

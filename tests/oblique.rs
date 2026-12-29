@@ -857,6 +857,70 @@ fn a_cut_into_many_small_facets_is_as_deep_as_it_is_worked_out() {
     }
 }
 
+/// A closed bar about the x axis, its outline from end to end through the
+/// points (x, radius), `n` flats round and each as long as its stretch of the
+/// outline.
+fn turned(outline: &[[f64; 2]], n: usize) -> Vec<[Vec3; 3]> {
+    let at = |[x, r]: [f64; 2], k: usize| {
+        let (s, c) = (TAU * (k % n) as f64 / n as f64).sin_cos();
+        [x, r * c, r * s]
+    };
+    let mut out = vec![];
+    for k in 0..n {
+        for w in outline.windows(2) {
+            let (a, b, c, d) = (at(w[0], k), at(w[1], k), at(w[0], k + 1), at(w[1], k + 1));
+            if w[0][1] > 0. {
+                out.push([a, b, c]);
+            }
+            if w[1][1] > 0. {
+                out.push([b, d, c]);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_cut_too_deep_round_a_bar_is_told_as_deep_as_it_is() {
+    // A bar of radius 23 with a groove of radius 18 round it from x = 8 to 24,
+    // its facets as long as the bar's steps: 200 flats round are inside by
+    // 23 (1 - cos 0.9 degrees) = 0.0028 at most. A 6 mm flat cutter is led
+    // round it beside the wall at x = 8, a degree a move.
+    let outline = [[0., 0.], [0., 23.], [8., 23.], [8., 18.], [24., 18.], [24., 23.], [50., 23.], [50., 0.]];
+    let surface = index(turned(&outline, 200), 0.003);
+    let tool = assembly(cutter(CutterShape::Flat, 6., 12.));
+    let step = 1f64.to_radians();
+    let run = |name: &str, x: f64, radius: f64| {
+        let started = std::time::Instant::now();
+        let found: Vec<_> = (0..150)
+            .map(|k| {
+                let [a, b] = [k, k + 1].map(|k| {
+                    let (s, c) = (k as f64 * step).sin_cos();
+                    ([x, radius * c, radius * s], [0., c, s])
+                });
+                check(&surface, &tool, &swing([a.0, b.0], a.1, b.1))
+            })
+            .collect();
+        let each = started.elapsed().as_secs_f64() / found.len() as f64;
+        println!("{name}: {each:.6} s a move, the first {:?}", found[0]);
+        found
+    };
+    for (k, found) in run("clear", 11., 18.).iter().enumerate() {
+        assert!(clear(found), "{k}: {found:?}");
+    }
+    // Its end 1 mm under the floor, its side 1 mm in the wall: a chord of
+    // the move is 18 (1 - cos 0.5 degrees) = 0.0007 nearer the axis, and the
+    // facets' middles 0.0023.
+    for (name, x, radius) in [("floor", 11., 17.), ("wall", 10., 18.)] {
+        for (k, found) in run(name, x, radius).iter().enumerate() {
+            assert!(
+                matches!(found, PoseClearance::Gouge { depth_mm, .. } if (0.9975..1.0008).contains(depth_mm)),
+                "{name} {k}: {found:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn is_clear_matches_check_move_across_verdicts_and_errors() {
     let up = [0., 0., 1.];

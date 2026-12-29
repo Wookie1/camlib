@@ -2,7 +2,7 @@
 
 An operation says where the cutter touches the part (``passes=``), which way the tool points there (``axis=``) and how
 far apart the passes are; the engine places the cutter, keeps the whole tool off the part and proves every move. The
-mathematics is docs/multi-axis.md, section 8; how to choose is docs/operations.md, *Five-axis finishing*.
+mathematics is docs/multi-axis.md, section 8; how to choose is docs/operations/five-axis.md.
 
 These operations need tri-dexel stock (``camlib.DexelStockSpec``) and a machine whose post drives rotary axes. In a
 setup with ``rotary=`` they are smoothed for that machine; elsewhere state ``machine=`` or ``max_turn_deg_mm``.

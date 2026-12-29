@@ -25,7 +25,11 @@ from grbl_post import GrblDecoder, GrblPost, define_machine  # noqa: E402
 
 def inputs():
     tool = ToolAssembly(
-        't1', EndMill('em4', diameter=4, flute_length=30, overall_length=50), 35, 60, (HolderSection(35, 60, 4, 4),)
+        't1',
+        EndMill('em4', diameter=4, flute_length=30, overall_length=50, shank_diameter=4, center_cutting=True),
+        35,
+        60,
+        (HolderSection(35, 60, 4, 4),),
     )
     current = (2.0, 2.0, 12.0)
     events = [WorkOffset(1), ToolChange('t1', 1, 1, current), Spindle(12000), Coolant('flood')]

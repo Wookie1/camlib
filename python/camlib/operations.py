@@ -163,7 +163,7 @@ class Parallel:
     # Pass direction: False (default) alternates the rows (zigzag); True
     # cuts every row in the same direction along the axis (from the low end,
     # or the high end with reverse) and returns at retract_z_mm with a rapid
-    # link, for a consistent climb or conventional cut (docs/operations.md).
+    # link, for a consistent climb or conventional cut (docs/operations/surface-finishing.md).
     one_way: bool = False
     # Rows along X or Y are cut as arcs in their own vertical plane (G18/G19) where they are circular there: over a
     # cylinder, a fillet, a dome (#39). Rows at a pass angle, and rows under slope, rest or machining limits, stay
@@ -1533,7 +1533,7 @@ def _rows_reverse(cutting_sense, axis, one_way, reverse, needs, pass_angle_deg=N
     high end of the other axis, so with one-way rows the uncut stock lies on
     their +Y side along X (on the left from the low end: conventional with a
     clockwise spindle) and on their +X side along Y (on the right: climb);
-    reverse swaps each (docs/operations.md, Parallel finishing). Rows at any
+    reverse swaps each (docs/operations/surface-finishing.md). Rows at any
     other pass angle step toward the angle plus 90 degrees, to their left:
     conventional, as along X."""
     _check_sense(cutting_sense)

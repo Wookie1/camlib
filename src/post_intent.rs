@@ -1819,6 +1819,7 @@ impl IntentChecker {
             axis_move: None,
             machine_mm: None,
             offset_turns: None,
+            rotary_ways: None,
         });
         Ok(chunk)
     }

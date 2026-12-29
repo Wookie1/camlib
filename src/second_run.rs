@@ -31,7 +31,7 @@ use crate::{
     limits::AvoidArea,
     motion::{AxisLaw, Curve, Event, Motion, MoveKind, Plane, Vec3, WorkFrame},
     planar::{ConstructionOptions, PreparedRegion},
-    post::{AxisMove, Checked, Line},
+    post::{AxisMove, Checked, Line, RotaryWay, RotaryWays},
     stock::{CancelSignal, HeightBounds, Stock},
     stream::{StreamManifest, StreamProducer, ToolChangePose},
     tool::{CutterShape, PreparedAssembly},
@@ -77,6 +77,46 @@ pub(crate) fn go(from: Vec3, to: Vec3, named: [bool; 3], ways: &[Vec3; 3]) -> Ve
     at
 }
 
+/// Where words that name rotary joints take them from `now`, when they took the
+/// first run to `then`: by the way the control turns each. Two places where it
+/// is half a turn off and the control may go either way. A place may be whole
+/// turns from `then`, which is the same angle of the machine.
+pub(crate) fn landings(now: [f64; 2], then: [Option<f64>; 2], ways: &RotaryWays) -> Vec<[f64; 2]> {
+    use std::f64::consts::{PI, TAU};
+    // Numeric safety: two joints stand at one angle.
+    const SAME_RAD: f64 = 1e-9;
+    // How near half a turn a control's own rounding may decide the way: a
+    // word's last digit (0.001 degrees).
+    const HALF_RAD: f64 = 2e-5;
+    let mut out = vec![now];
+    for (k, (to, way)) in then.into_iter().zip(ways).enumerate() {
+        let Some(to) = to else { continue };
+        let on = (to - now[k]).rem_euclid(TAU);
+        let there = on <= SAME_RAD || TAU - on <= SAME_RAD;
+        let ends = match way.unwrap_or(RotaryWay::To) {
+            RotaryWay::To => vec![to],
+            _ if there => vec![now[k]],
+            RotaryWay::Up => vec![now[k] + on],
+            RotaryWay::Down => vec![now[k] + on - TAU],
+            RotaryWay::Shortest if (on - PI).abs() <= HALF_RAD => {
+                vec![now[k] + on, now[k] + on - TAU]
+            }
+            RotaryWay::Shortest if on > PI => vec![now[k] + on - TAU],
+            RotaryWay::Shortest => vec![now[k] + on],
+        };
+        out = (out.iter())
+            .flat_map(|at| {
+                ends.iter().map(move |end| {
+                    let mut at = *at;
+                    at[k] = *end;
+                    at
+                })
+            })
+            .collect();
+    }
+    out
+}
+
 /// One opening block, as the first run ran it.
 #[derive(Clone, Debug)]
 pub(crate) struct Way {
@@ -92,6 +132,8 @@ pub(crate) struct Way {
     /// where it turned one.
     pub joints: [bool; 2],
     pub turned: Option<[f64; 2]>,
+    /// Which way the control turns those it names.
+    pub ways: RotaryWays,
     /// The machine positions it names (G53), which no work offset has a part
     /// in.
     pub placed: [Option<f64>; 3],
@@ -116,8 +158,8 @@ pub struct Opening {
     straight: Vec<String>,
     initial: Vec<String>,
     /// Moves to machine positions before there is a tool, each with the axes
-    /// its blocks name alone.
-    pub(crate) axes: Vec<AxisMove>,
+    /// its blocks name alone, and which way they turn those that are rotary.
+    pub(crate) axes: Vec<(AxisMove, RotaryWays)>,
     first: Option<(String, Vec3)>,
     pub(crate) ways: Vec<Way>,
     /// A turning run, which moves X and Z.
@@ -346,6 +388,7 @@ impl Opening {
                 keeps_level: false,
                 joints: self.turns(line),
                 turned: None,
+                ways: Default::default(),
                 placed: [None; 3],
                 offset_turns,
             };
@@ -401,17 +444,32 @@ impl Opening {
             return;
         }
         if let Some(to) = &check.axis_move {
+            let (mut named, mut turns) = ([false; 3], [false; 2]);
+            for line in own {
+                let (n, t) = (self.names(line), self.turns(line));
+                named = std::array::from_fn(|k| named[k] | n[k]);
+                turns = std::array::from_fn(|k| turns[k] | t[k]);
+            }
+            let ways = check.rotary_ways.unwrap_or_default();
             if self.first.is_none() {
-                let (mut named, mut turns) = ([false; 3], [false; 2]);
-                for line in own {
-                    let (n, t) = (self.names(line), self.turns(line));
-                    named = std::array::from_fn(|k| named[k] | n[k]);
-                    turns = std::array::from_fn(|k| turns[k] | t[k]);
-                }
-                self.axes.push(AxisMove {
+                let go = AxisMove {
                     linear_mm: std::array::from_fn(|k| to.linear_mm[k].filter(|_| named[k])),
                     rotary_rad: std::array::from_fn(|k| to.rotary_rad[k].filter(|_| turns[k])),
                     independent: to.independent,
+                };
+                self.axes.push((go, ways));
+            } else if to.linear_mm == [None; 3] {
+                // The joints named where they stood, with the first tool.
+                self.push(Way {
+                    named,
+                    to: self.at,
+                    straight: false,
+                    keeps_level: false,
+                    joints: turns,
+                    turned: Some(to.rotary_rad.map(|v| v.unwrap_or(0.))),
+                    ways,
+                    placed: [None; 3],
+                    offset_turns: check.offset_turns,
                 });
             }
             return;
@@ -465,6 +523,7 @@ impl Opening {
                 keeps_level: false,
                 joints: [false; 2],
                 turned: None,
+                ways: Default::default(),
                 placed: [None; 3],
                 offset_turns: check.offset_turns,
             });
@@ -502,6 +561,7 @@ impl Opening {
                 std::array::from_fn(|k| joints[k] || (to[k] - from[k]).abs() > 1e-12)
             }),
             turned: turns.map(|[_, to]| to),
+            ways: check.rotary_ways.unwrap_or_default(),
             placed,
             offset_turns: check.offset_turns,
         });
@@ -870,6 +930,9 @@ pub(crate) const NO_ROOM: &str =
 /// What keeps a lathe's second run clear.
 pub(crate) const PUT_AWAY: &str = "Put the tools away further from the work: they are parked at the setup's initial_position_mm, or where a machine_position tool change has them";
 
+/// What keeps the turn back of rotary axes clear.
+pub(crate) const TURN_CLEAR: &str = "Turn them back clear of it: a first setup whose index_position_mm is higher, or further from what stands on the table, or another place for it (RotarySetup.opening)";
+
 /// What keeps a second run clear. `gauge_mm`: a spindle gauge height above
 /// everything declared, where one is known and can be reached. `over`: the
 /// program's start, and why it has to end over it, where it has to.
@@ -958,14 +1021,20 @@ impl Story<'_> {
             self.remedy
         )
     }
-    /// What a check of the machine's bodies found on the way.
-    pub fn route(&self, bodies: &[String; 2], detail: &str) -> String {
+    /// What a check of the machine's bodies found on the way, or `turning`
+    /// the rotary joints back.
+    pub fn route(&self, bodies: &[String; 2], detail: &str, turning: bool) -> String {
         format!(
-            "run again for the next part, {} / {} on the way to where the program starts: {}. {detail}. {}",
+            "run again for the next part, {} / {} {}: {}. {detail}. {}",
             bodies[0],
             bodies[1],
+            if turning {
+                "as the rotary axes turn back to where the program starts"
+            } else {
+                "on the way to where the program starts"
+            },
             self.begins(),
-            self.remedy
+            if turning { TURN_CLEAR } else { &self.remedy }
         )
     }
     /// The last tool where the run before left it, or on its way up from
@@ -1365,6 +1434,7 @@ mod tests {
                 axis_move: None,
                 machine_mm: None,
                 offset_turns: None,
+                rotary_ways: None,
             });
         }
         (lines, checked)
@@ -1428,6 +1498,45 @@ mod tests {
             }],
             source: Value::Null,
         }
+    }
+
+    #[test]
+    fn a_rotary_word_turns_the_way_its_control_reads_it() {
+        use std::f64::consts::{PI, TAU};
+        let to = |now: f64, then: f64, way| {
+            let ends = landings([now, 0.5], [Some(then), None], &[way, None]);
+            assert!(
+                ends.iter().all(|end| end[1] == 0.5),
+                "a joint no word names stays"
+            );
+            ends.iter().map(|end| end[0]).collect::<Vec<_>>()
+        };
+        let near = |found: Vec<f64>, want: &[f64]| {
+            assert_eq!(found.len(), want.len(), "{found:?} {want:?}");
+            assert!(
+                found.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{found:?} {want:?}"
+            );
+        };
+        // Three turns on: unwound on an endless scale, nothing to turn on one that is read within a turn.
+        near(to(3. * TAU, 0., Some(RotaryWay::To)), &[0.]);
+        near(to(3. * TAU, 0., None), &[0.]);
+        for way in [RotaryWay::Shortest, RotaryWay::Up, RotaryWay::Down] {
+            near(to(3. * TAU, 0., Some(way)), &[3. * TAU]);
+        }
+        // From 312 degrees to 0.
+        let now = 312f64.to_radians();
+        near(to(now, 0., Some(RotaryWay::To)), &[0.]);
+        near(to(now, 0., Some(RotaryWay::Shortest)), &[TAU]);
+        near(to(now, 0., Some(RotaryWay::Up)), &[TAU]);
+        near(to(now, 0., Some(RotaryWay::Down)), &[0.]);
+        near(to(-now, 0., Some(RotaryWay::Shortest)), &[-TAU]);
+        // Half a turn off, the control may go either way.
+        near(to(PI, 0., Some(RotaryWay::Shortest)), &[TAU, 0.]);
+        near(to(PI, 0., Some(RotaryWay::Up)), &[TAU]);
+        // Both joints named: every pair.
+        let ways = [Some(RotaryWay::Shortest); 2];
+        assert_eq!(landings([PI, PI], [Some(0.), Some(0.)], &ways).len(), 4);
     }
 
     #[test]

@@ -15,6 +15,7 @@ machine, its setups and their modes are declared is in
 | Before a turn | `G53 G0 Z`, `G53 G0 X Y`, then `G0 A... C...`. `G53` words are the machine's own position, whatever length offset is active |
 | Brakes | the blocks of `RotaryJoint.clamp_codes`. LinuxCNC's interpreter has no `M10` or `M11`: a brake is a digital output (`"M64 P0"` engages, `"M65 P0"` releases), or a remapped or user-defined M code of the configuration |
 | Setup held at an angle | `G43 H` and the setup in the work offset's coordinates; with an upright spindle arcs and drilling cycles stay whole |
+| Start | every rotary axis is named before the first tool change, also where it stands there. Run again, `C0` unwinds the turns the table made; with `WRAPPED_ROTARY = 1` it goes on to 0 in the positive direction |
 | Rotary words | the angle as it stands, or, on an axis with `WRAPPED_ROTARY = 1`, within a turn, its sign the way it goes |
 | Rapids | one straight line of X Y Z and A B C, so `G0` is used for traverses |
 | Feed | `G93` for blocks that turn an axis. In `G94` LinuxCNC takes `F` over X Y Z alone, and as degrees a minute when only rotary axes move; the decoder reads both |

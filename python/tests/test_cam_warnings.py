@@ -14,7 +14,9 @@ from camlib.tools import EndMill, HolderSection, ToolAssembly
 def run(diameter, square, rest=False):
     tool = ToolAssembly(
         "m",
-        EndMill("e", diameter=diameter, flute_length=20, overall_length=60),
+        EndMill(
+            "e", diameter=diameter, flute_length=20, overall_length=60, shank_diameter=diameter, center_cutting=True
+        ),
         30,
         70,
         (HolderSection(30, 70, 10, 10),),
@@ -59,7 +61,7 @@ def flipped_run(second_square):
     below; the second side pockets `second_square` from Z10 to Z7."""
     tool = ToolAssembly(
         "m",
-        EndMill("e", diameter=4, flute_length=20, overall_length=60),
+        EndMill("e", diameter=4, flute_length=20, overall_length=60, shank_diameter=4, center_cutting=True),
         30,
         70,
         (HolderSection(30, 70, 10, 10),),

@@ -23,7 +23,7 @@ tool.
 
 camlib supplies no value for any of these: no standard's tolerance, no maker's
 limit, no default. A standard's tolerance class does not state the nose radius
-or the side angles (see [operations.md](operations.md#turning-insert-premises)).
+or the side angles (see [operations.md](operations/turning-tools.md#turning-insert-premises)).
 
 Declared premises about the rest of the insert:
 

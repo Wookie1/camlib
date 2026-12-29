@@ -22,14 +22,14 @@ def build_finishing_job(*, revision="1", finish="parallel", rough_stepdown=1):
     surface = export_surface_mesh(solid, source=dict(model="roof", revision=revision))
     rough_tool = ToolAssembly(
         "rough4",
-        EndMill("rough-mill", diameter=4, flute_length=20, overall_length=50),
+        EndMill("rough-mill", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),
     )
     ball = ToolAssembly(
         "ball4",
-        BallEndMill("finish-mill", diameter=4, flute_length=10, overall_length=50),
+        BallEndMill("finish-mill", diameter=4, flute_length=10, overall_length=50, shank_diameter=4),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),
@@ -153,7 +153,7 @@ def parallel_job():
     surface = export_surface_mesh(target(), source=dict(model="CadQuery roof", revision="parallel-1"))
     tool = ToolAssembly(
         "ball4",
-        BallEndMill("be4", diameter=4, flute_length=20, overall_length=50),
+        BallEndMill("be4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),

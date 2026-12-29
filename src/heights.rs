@@ -68,6 +68,21 @@ impl Heights {
             feed,
         })
     }
+    /// The heights of an operation whose holes start at `from`, in a stock whose
+    /// top `[highest, from]` is higher elsewhere: rapids between the holes stay
+    /// over all of it, and only the way down goes by what is under the holes.
+    pub(crate) fn over(
+        clearance: f64,
+        retract: Option<f64>,
+        feed: Option<f64>,
+        [highest, from]: [f64; 2],
+        guard: f64,
+    ) -> Result<Self, String> {
+        if from < highest {
+            Self::resolve(clearance, retract, None, highest, guard)?;
+        }
+        Self::resolve(clearance, retract, feed, from, guard)
+    }
 }
 
 /// Check named requirements in order and report the first that fails as
@@ -109,5 +124,11 @@ mod tests {
                 .contains("clearance")
         );
         assert!(Heights::resolve(20., Some(f64::NAN), None, 10., 1e-4).is_err());
+        // Holes that start at 4 beside stock up to 10: down to 5, across over 10.
+        let h = Heights::over(20., None, Some(5.), [10., 4.], 1e-4).unwrap();
+        assert_eq!((h.retract, h.feed), (20., 5.));
+        assert!(Heights::over(20., Some(8.), Some(5.), [10., 4.], 1e-4).is_err());
+        assert!(Heights::over(20., None, Some(3.), [10., 4.], 1e-4).is_err());
+        assert!(Heights::over(20., None, Some(5.), [10., 10.], 1e-4).is_err());
     }
 }

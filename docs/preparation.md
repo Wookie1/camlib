@@ -49,13 +49,13 @@ recomputes and validates the saved proposal before use. AABB fit is advice, not
 physical registration. CAD import, measurement and confirmation belong to the
 consumer. Welding needs a new complete measured source, not a material-adding
 replay delta. A blank missing required original part material cannot be released.
-This does not complete arbitrary mesh stock/export (#121) or resumed-history
-material proof (#108).
+For any other solid as stock, use `StockSpec.from_mesh`
+([Getting started](getting-started.md#stock-from-a-mesh-and-back)).
 
 ## Material limits
 
 Scoped asymmetric material tolerances retain separate gouge and residual limits.
 Source uncertainty and actual arc/end-point gaps are spent by the continuous
 proof rather than hidden by endpoint sampling. Conservative or incomplete
-results stay uncertain. Ball/bull material proof retains the existing enclosing
-flat end; real-shape material proof remains separate work in #107.
+results stay uncertain. Ball and bull-nose ends are proven with their real
+shape (#107).

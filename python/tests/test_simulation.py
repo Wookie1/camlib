@@ -23,7 +23,11 @@ from camlib.tools import EndMill, HolderSection, ToolAssembly
 
 def tool():
     return ToolAssembly(
-        "t1", EndMill("em4", diameter=4, flute_length=30, overall_length=50), 35, 60, (HolderSection(35, 60, 4, 4),)
+        "t1",
+        EndMill("em4", diameter=4, flute_length=30, overall_length=50, shank_diameter=4, center_cutting=True),
+        35,
+        60,
+        (HolderSection(35, 60, 4, 4),),
     )
 
 

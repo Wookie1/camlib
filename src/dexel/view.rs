@@ -175,6 +175,40 @@ impl DexelStock {
         Some(solid)
     }
 
+    /// The highest certain material whose place, seen along the setup's Z, is
+    /// within `radius` of `at`: all the stock there is no lower. A certain
+    /// span is solid over its ray's whole cell, so the corner of that box
+    /// farthest along Z is material. Of a side cut square to Z those corners
+    /// lie on it, however the rays run.
+    pub(crate) fn certain_top(&self, frame: &WorkFrame, at: [f64; 2], radius: f64) -> Option<f64> {
+        let dot = |a: Vec3, b: Vec3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut top: Option<f64> = None;
+        for a in 0..3 {
+            let [u, v] = DexelGrid::cross(a);
+            for (index, ray) in self.rays[a].iter().enumerate() {
+                let (iu, iv) = (index % self.grid.cells[u], index / self.grid.cells[u]);
+                for span in ray.certain.as_slice() {
+                    let mut corner = [0.; 3];
+                    for (k, [lo, hi]) in [
+                        (u, [self.cell_bound(u, iu), self.cell_bound(u, iu + 1)]),
+                        (v, [self.cell_bound(v, iv), self.cell_bound(v, iv + 1)]),
+                        (a, *span),
+                    ] {
+                        corner[k] = if frame.z[k] >= 0. { hi } else { lo } - frame.origin_mm[k];
+                    }
+                    let z = dot(frame.z, corner);
+                    if top.is_none_or(|t| z > t)
+                        && (dot(frame.x, corner) - at[0]).hypot(dot(frame.y, corner) - at[1])
+                            <= radius
+                    {
+                        top = Some(z);
+                    }
+                }
+            }
+        }
+        top
+    }
+
     /// The stock as a height field over a setup's grid: `spec` is the setup's
     /// box in its own coordinates, `frame` places the setup in the stock's.
     ///
@@ -297,5 +331,16 @@ mod tests {
             }
         }
         assert!(seen > 500, "{seen}");
+        // The certain material reaches the ridge itself, at Y 0, Z 4: 3.2 up
+        // and 2.4 across. A cell away and more it is as high as the planes.
+        let ridge = stock.certain_top(&frame, [4., 2.4], 0.5).unwrap();
+        assert!((ridge - 3.2).abs() < 1e-9, "{ridge}");
+        // Z = 5 - 0.75 y, least across at the near side of the disk.
+        let slope = stock.certain_top(&frame, [4., 4.], 0.5).unwrap();
+        assert!(
+            slope <= 5. - 0.75 * 3.5 + 1e-9 && slope > 5. - 0.75 * 3.75,
+            "{slope}"
+        );
+        assert!(stock.certain_top(&frame, [40., 4.], 0.5).is_none());
     }
 }

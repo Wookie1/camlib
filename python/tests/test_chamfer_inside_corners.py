@@ -19,7 +19,14 @@ WIDTH, TOP = 1.0, 10.0
 
 def tool():
     mill = camlib.ChamferMill(
-        "v90", diameter=6, flute_length=20, overall_length=50, angle=90, tip_diameter=0.5, center_cutting=True
+        "v90",
+        diameter=6,
+        flute_length=20,
+        overall_length=50,
+        angle=90,
+        tip_diameter=0.5,
+        center_cutting=True,
+        shank_diameter=6,
     )
     return camlib.ToolAssembly("chamfer6", mill, 30, 60, (camlib.HolderSection(30, 60, 4, 4),))
 

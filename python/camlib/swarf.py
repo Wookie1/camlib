@@ -1,6 +1,6 @@
 """Swarf milling: ruled walls cut in one pass with the side of the cutter, its axis following the wall (#6).
 
-The mathematics is ``docs/multi-axis.md`` 8.6; parameters and refusals are in ``docs/operations.md``.
+The mathematics is ``docs/multi-axis.md`` 8.6; parameters and refusals are in ``docs/operations/five-axis.md``.
 """
 
 from dataclasses import dataclass, field

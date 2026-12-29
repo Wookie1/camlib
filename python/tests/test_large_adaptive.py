@@ -23,7 +23,11 @@ class LargeAdaptiveTest(unittest.TestCase):
         # come off every side and the square boss must keep its original top.
         lo, hi = 2, side - 2
         tool = ToolAssembly(
-            't1', EndMill('em2', diameter=2, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 4, 4),)
+            't1',
+            EndMill('em2', diameter=2, flute_length=20, overall_length=50, shank_diameter=2, center_cutting=True),
+            30,
+            60,
+            (HolderSection(30, 60, 4, 4),),
         )
         cutting = dict(
             top_z_mm=10,

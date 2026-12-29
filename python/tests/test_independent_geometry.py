@@ -25,7 +25,14 @@ CUT = dict(feed_mm_min=600, plunge_mm_min=150, spindle_rpm=12000, coolant="flood
 def end_mill(radius):
     return ToolAssembly(
         "mill",
-        EndMill("em", diameter=2 * radius, flute_length=20, overall_length=50),
+        EndMill(
+            "em",
+            diameter=2 * radius,
+            flute_length=20,
+            overall_length=50,
+            shank_diameter=2 * radius,
+            center_cutting=True,
+        ),
         stickout_mm=30,
         gauge_length_mm=60,
         holders=(HolderSection(z_min_mm=30, z_max_mm=60, radius_min_mm=4, radius_max_mm=4),),
@@ -274,7 +281,9 @@ class OutlineTest(unittest.TestCase):
 
     def test_thermal_cut(self):
         kerf = 1.5
-        torch = camlib.Torch("torch", kerf_width=kerf)
+        torch = camlib.Torch(
+            "torch", kerf_width=kerf, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         op = camlib.ThermalCut(
             "op", torch, self.part(), 2500, 1.5, height_mode="program", pierce_height_mm=3.8, travel_height_mm=10,
             plunge_mm_min=1000, pierce_delay_s=0.5, lead_in=camlib.Lead(2, 3), lead_out=camlib.Lead(1, 2),

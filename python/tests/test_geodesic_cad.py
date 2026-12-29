@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover - CAD environment absent
 
 BALL = ToolAssembly(
     "ball6",
-    BallEndMill("ball6", diameter=6, flute_length=30, overall_length=70),
+    BallEndMill("ball6", diameter=6, flute_length=30, overall_length=70, shank_diameter=6),
     40,
     80,
     (HolderSection(40, 80, 6, 6),),

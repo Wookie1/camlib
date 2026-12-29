@@ -23,7 +23,7 @@ INITIAL_Z = 14
 def tool():
     return ToolAssembly(
         "mill4",
-        camlib.EndMill("em4", diameter=4, flute_length=20, overall_length=50),
+        camlib.EndMill("em4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),

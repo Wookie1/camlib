@@ -11,14 +11,24 @@ class NeckClearanceTest(unittest.TestCase):
     def test_m5_coarse_grid_explains_refusal_and_fine_grid_proves_clearance(self):
         drill = ToolAssembly(
             'drill',
-            camlib.Drill('drill4', diameter=4.2, flute_length=15, overall_length=30),
+            camlib.Drill(
+                'drill4', diameter=4.2, flute_length=15, overall_length=30, point_angle=118, shank_diameter=4.2
+            ),
             20,
             30,
             (HolderSection(20, 30, 4, 4),),
         )
         thread = ToolAssembly(
             'thread',
-            ThreadMill('tm3', diameter=3, tooth_height=0.5, neck_diameter=2, neck_length=10, overall_length=30),
+            ThreadMill(
+                'tm3',
+                diameter=3,
+                tooth_height=0.5,
+                neck_diameter=2,
+                neck_length=10,
+                overall_length=30,
+                shank_diameter=3,
+            ),
             20,
             30,
             (HolderSection(20, 30, 4, 4),),

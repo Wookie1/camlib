@@ -64,7 +64,10 @@ done = post_setups(setups, machine, post=FanucRotaryPost, decoder=FanucRotaryDec
   the figure, and there is no default. Prove it on the machine.
 - `roll_over`: the axes with ROA = 1. They take the shorter way to a word
   (RAB = 0, RAA = 0), so longer turns are written in parts, and
-  `start_rotary_deg` is needed.
+  `start_rotary_deg` is needed. Every rotary axis is named before the first tool
+  change, also where it stands there: run again, one with roll-over goes back the
+  shorter way (either way when it is half a turn), and one without unwinds the
+  turns it made.
 
 ## Not written
 

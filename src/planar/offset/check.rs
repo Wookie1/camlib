@@ -42,6 +42,7 @@ use super::super::{
 };
 use crate::pocket::Stroke;
 pub(in crate::planar) mod combined;
+pub(in crate::planar) mod cover;
 pub(in crate::planar) mod run;
 
 fn sub(a: Point, b: Point) -> Point {
@@ -544,7 +545,25 @@ impl Outline {
     /// How often the outline runs round `p`, counterclockwise positive.
     fn winding(&self, p: Point) -> i32 {
         let mut turns = 0;
-        for e in &self.edges {
+        // Only what reaches the height of `p` to the right of it counts.
+        let leaves = self.boxes.len() / 2;
+        let mut stack = [0usize; 64];
+        stack[0] = 1;
+        let mut depth = 1;
+        while depth > 0 {
+            depth -= 1;
+            let i = stack[depth];
+            let [_, low, right, high] = self.boxes[i];
+            if !(low <= p[1] && p[1] <= high && p[0] <= right) {
+                continue;
+            }
+            if i < leaves {
+                stack[depth] = 2 * i + 1;
+                stack[depth + 1] = 2 * i;
+                depth += 2;
+                continue;
+            }
+            let e = &self.edges[i - leaves];
             let d = sub(e.b, e.a);
             // On the chord itself `p` counts as a hair to the right of it, or
             // over a level one, as the crossings below take it.

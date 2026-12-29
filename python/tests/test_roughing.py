@@ -89,7 +89,7 @@ class RoughingTest(unittest.TestCase):
         stock = camlib.StockSpec((-30, -15, 0), (30, 15, 5), 0.5)
         tool = camlib.ToolAssembly(
             "d4",
-            camlib.EndMill("e4", diameter=4, flute_length=16, overall_length=45),
+            camlib.EndMill("e4", diameter=4, flute_length=16, overall_length=45, shank_diameter=4, center_cutting=True),
             20,
             50,
             (camlib.HolderSection(20, 50, 3, 3),),
@@ -279,7 +279,7 @@ class RoughingTest(unittest.TestCase):
         block = cq.Workplane('XY').box(100, 60, 20, centered=False).val()
         mill = ToolAssembly(
             'mill10',
-            EndMill('em10', diameter=10, flute_length=30, overall_length=75),
+            EndMill('em10', diameter=10, flute_length=30, overall_length=75, shank_diameter=10, center_cutting=True),
             45,
             115,
             (HolderSection(45, 115, 20, 20),),

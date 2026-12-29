@@ -45,7 +45,9 @@ def rect(x0, y0, x1, y1):
 
 def head(kerf=0.2, **limits):
     limits = limits or dict(power_range_percent=(5, 100), feed_range_mm_min=(200, 12000))
-    return camlib.LaserHead("laser", kerf_width=kerf, **limits)
+    return camlib.LaserHead(
+        "laser", kerf_width=kerf, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80, **limits
+    )
 
 
 def offset(tool):
@@ -521,7 +523,9 @@ class CutFeaturePostsTest(unittest.TestCase):
         fast = camlib.CutFeature(((0, 1),), power_percent=45, feed_mm_min=12500)
         with self.assertRaisesRegex(SimulationError, r"feed 12500 mm/min is outside .* 200 to 12000 mm/min"):
             planned(self.cut(features=(fast,)))
-        bare = camlib.LaserHead("laser", kerf_width=0.2)
+        bare = camlib.LaserHead(
+            "laser", kerf_width=0.2, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80
+        )
         with self.assertRaisesRegex(SimulationError, "features needs the limits .*power_range_percent"):
             planned(self.cut(bare))
         for wrong in (
@@ -534,7 +538,9 @@ class CutFeaturePostsTest(unittest.TestCase):
                 head(**wrong)
 
     def test_what_is_not_asked_for_leaves_the_operation_as_it_was(self):
-        bare = camlib.LaserHead("laser", kerf_width=0.2)
+        bare = camlib.LaserHead(
+            "laser", kerf_width=0.2, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80
+        )
         self.assertIsNone(bare.beam_limits)
         self.assertNotIn("beam_limits", head().to_dict())
         plain = definition(job(grid(), bare))
@@ -600,7 +606,15 @@ class EngravingPassesTest(unittest.TestCase):
         # Held to the head's limits like every power.
         for wrong, message in (
             (mark(more_passes=(camlib.MarkPass(power_percent=4, feed_mm_min=3000),)), r"more_passes\[0\]: power 4 %"),
-            (mark(tool=camlib.LaserHead("laser", kerf_width=0.2), more_passes=passes), "more_passes needs the limits"),
+            (
+                mark(
+                    tool=camlib.LaserHead(
+                        "laser", kerf_width=0.2, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80
+                    ),
+                    more_passes=passes,
+                ),
+                "more_passes needs the limits",
+            ),
         ):
             with self.assertRaisesRegex(SimulationError, message):
                 with job(parts, tool, before=(wrong,)).regenerate() as run:

@@ -283,7 +283,9 @@ class MondrianTraceTest(unittest.TestCase):
 
 def sheet_job(origin, side, **options):
     """A 100 mm square part on a 120 mm sheet, marked with the partition before any cut."""
-    torch = camlib.Torch("torch", kerf_width=1.5)
+    torch = camlib.Torch(
+        "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+    )
     outline = Boundary.polygon(((10, 10), (110, 10), (110, 110), (10, 110)))
     parts = PlanarRegion("parts", (Component(outline),), 0)
     values = dict(power_percent=100, mark_width_mm=0.8, tool_number=1, length_register=1)

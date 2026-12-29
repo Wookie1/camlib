@@ -57,11 +57,15 @@ def _cutter(
     overall_length,
     shank_diameter=None,
     flutes=3,
-    center_cutting=True,
+    center_cutting=None,
     material="carbide",
     name=None,
     neck=None,
 ):
+    # What a wrong guess would let pass: a shank wider than the cutter that meets the work, a plunge on an end that does not cut there.
+    unsaid = [w for w, v in (("shank_diameter", shank_diameter), ("center_cutting", center_cutting)) if v is None]
+    if unsaid:
+        raise TypeError(f"cutter {id!r}: state its {' and '.join(unsaid)}; camlib assumes nothing of a tool")
     return Cutter(
         id,
         name or id,
@@ -69,7 +73,7 @@ def _cutter(
         diameter,
         flute_length,
         overall_length,
-        diameter if shank_diameter is None else shank_diameter,
+        shank_diameter,
         flutes,
         center_cutting,
         material,
@@ -82,6 +86,8 @@ def EndMill(id, **dimensions):
 
 
 def BallEndMill(id, **dimensions):
+    """A ball end mill cuts at its centre, unless ``center_cutting=False`` says otherwise."""
+    dimensions.setdefault("center_cutting", True)
     return _cutter(id, {"kind": "ball"}, **dimensions)
 
 
@@ -265,12 +271,15 @@ def HighFeedMill(id, **declarations):
     return _indexable_mill(id, "high_feed", **declarations)
 
 
-def Drill(id, *, point_angle=118, **dimensions):
+def Drill(id, *, point_angle, **dimensions):
+    """A drill of ``point_angle`` degrees (its maker's: 118, 130, 135, 140 are all common). It cuts at its centre."""
     dimensions.setdefault("flutes", 2)
+    dimensions.setdefault("center_cutting", True)
     return _cutter(id, {"kind": "drill", "point_angle_rad": math.radians(point_angle)}, **dimensions)
 
 
-def ChamferMill(id, *, angle=90, tip_diameter=0, **dimensions):
+def ChamferMill(id, *, angle, tip_diameter, **dimensions):
+    """A chamfer mill of included ``angle`` degrees with a flat tip ``tip_diameter`` wide (0: a point)."""
     return _cutter(
         id,
         {"kind": "chamfer", "included_angle_rad": math.radians(angle), "tip_diameter_mm": tip_diameter},
@@ -423,7 +432,7 @@ def BoringBar(
     bar_diameter,
     reach,
     overall_length,
-    insert_length=1,
+    insert_length,
     shank_diameter=None,
     material="carbide",
     name=None,
@@ -470,12 +479,14 @@ def _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_le
     if not 0 < kerf_width < nozzle_diameter <= body_diameter:
         raise ValueError("kerf_width < nozzle_diameter <= body_diameter")
     leaning = _leaning(leaning_kerfs, nozzle_diameter)
+    # The nozzle stands its whole length out of the body, and is held in it up to the mount.
+    gauge = nozzle_length + body_length
     cutter = _cutter(
         id,
         {"kind": "beam", "leaning": leaning} if leaning else {"kind": "beam"},
         diameter=kerf_width,
         flute_length=nozzle_length / 2,
-        overall_length=nozzle_length,
+        overall_length=gauge,
         shank_diameter=nozzle_diameter,
         flutes=1,
         center_cutting=True,
@@ -483,26 +494,26 @@ def _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_le
         name=name,
     )
     # The body (torch or laser head) above the nozzle, for collision checks.
-    holder = (
-        HolderSection(nozzle_length * 0.75, nozzle_length * 0.75 + body_length, body_diameter / 2, body_diameter / 2),
-    )
-    return ToolAssembly(id, cutter, nozzle_length * 0.75, nozzle_length * 0.75 + body_length, holder)
+    holder = (HolderSection(nozzle_length, gauge, body_diameter / 2, body_diameter / 2),)
+    return ToolAssembly(id, cutter, nozzle_length, gauge, holder)
 
 
 def Torch(
     id,
     *,
     kerf_width,
-    nozzle_diameter=6,
-    nozzle_length=20,
-    body_diameter=30,
-    body_length=150,
+    nozzle_diameter,
+    nozzle_length,
+    body_diameter,
+    body_length,
     name=None,
     leaning_kerfs=(),
 ):
     """Plasma torch: the arc cuts a kerf of ``kerf_width`` through the whole
     sheet below the nozzle tip. The nozzle and torch body are collision
-    geometry. Returns a ToolAssembly ready for ThermalCut.
+    geometry, from the torch's own drawing: ``nozzle_length`` is from the tip up to where the body starts,
+    ``body_length`` from there to the mount (the gauge line). Returns a
+    ToolAssembly ready for ThermalCut.
 
     ``leaning_kerfs``, for a ``BevelCut``: as :func:`LaserHead`'s."""
     return _beam(id, kerf_width, nozzle_diameter, nozzle_length, body_diameter, body_length, name, leaning_kerfs)
@@ -512,17 +523,18 @@ def LaserHead(
     id,
     *,
     kerf_width,
-    nozzle_diameter=3,
-    nozzle_length=15,
-    body_diameter=25,
-    body_length=80,
+    nozzle_diameter,
+    nozzle_length,
+    body_diameter,
+    body_length,
     name=None,
     power_range_percent=None,
     feed_range_mm_min=None,
     leaning_kerfs=(),
 ):
     """Laser cutting head: the beam cuts a kerf of ``kerf_width`` through the
-    sheet below the nozzle (focus) tip. Returns a ToolAssembly.
+    sheet below the nozzle (focus) tip. ``nozzle_length`` and ``body_length``
+    as :func:`Torch`'s. Returns a ToolAssembly.
 
     ``leaning_kerfs``, for a ``BevelCut``: the kerf of a beam that leans,
     square to itself, by its angle from the vertical in degrees

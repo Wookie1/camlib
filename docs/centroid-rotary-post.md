@@ -34,6 +34,7 @@ done = post_setups(setups, machine, post=CentroidRotaryPost, decoder=CentroidRot
 | Topic | Choice | Manual |
 | --- | --- | --- |
 | Before a turn | `G49`, `G53 Z`, `G53 X`, `G53 Y`, then the rotary axes | p. 251: `G53` is itself the rapid move, for its own block. Whether it leaves a length offset out is not stated, so the offset is cancelled first |
+| Start | every rotary axis is named before the first tool change, also where it stands there. Run again it is turned back over every turn it made | neither manual has a rule for a shorter way, so the word is taken as the angle on an endless scale |
 | Traverses | `G1` at `traverse_feed_mm_min` | as in the three-axis post |
 | Tool centre point | `G43.4 H`, `G1` blocks, `G49` | p. 250: "the tip of the tool moves in a straight line", for `G1`. No other move is written |
 | Feed | `G93` for every block that turns an axis | what `F` in `G94` means for such a block is not stated |

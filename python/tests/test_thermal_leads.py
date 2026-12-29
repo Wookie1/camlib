@@ -27,7 +27,9 @@ def to_plate(p, r=PLATE):
 
 
 def cut_job(lead_in, lead_out, start, **cut):
-    tool = camlib.Torch("torch", kerf_width=KERF)
+    tool = camlib.Torch(
+        "torch", kerf_width=KERF, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+    )
     x0, y0, x1, y1 = PLATE
     op = camlib.ThermalCut(
         "plasma",
@@ -318,7 +320,9 @@ class LeadShapesTest(unittest.TestCase):
             ),
             0,
         )
-        tool = camlib.Torch("torch", kerf_width=KERF)
+        tool = camlib.Torch(
+            "torch", kerf_width=KERF, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         make_job = lambda lead_out: camlib.Job(  # noqa: E731
             "plasma",
             "1",

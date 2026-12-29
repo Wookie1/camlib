@@ -27,7 +27,11 @@ def roughing_job(adaptive=False, *, routing=None, offset=False, omit_empty_cuts=
     if adaptive and routing is not None:
         raise ValueError('routing selects RasterClearing; use it without --adaptive')
     tool = ToolAssembly(
-        't1', EndMill('em2', diameter=2, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 4, 4),)
+        't1',
+        EndMill('em2', diameter=2, flute_length=20, overall_length=50, shank_diameter=2, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 4, 4),),
     )
     clearing = (
         AdaptiveClearing(0.25) if adaptive else OffsetClearing(0.8) if offset else RasterClearing(0.8, routing=routing)

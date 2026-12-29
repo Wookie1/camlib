@@ -612,7 +612,18 @@ none (its columns reach its box's faces).
   the result lies on the operands' within the tolerance, and every point more than two
   tolerances from both is in the result exactly where it should be. One that is not is
   made again (`PreparedRegion::boolean_again`).
-- **Not proven:** posts have not been run on real machines (issue #20); camlib
+- **What the integer library makes is measured too.** Its booleans, with and without
+  strips too thin to vouch for, and what the disks swept along finished passes leave of
+  a floor are measured the same way (`combined.rs`; whether a point is swept is told by
+  its distance from the passes alone). The unions of a mesh's facets, closed over its
+  seams or not (what roughing, flat, waterline and silhouettes protect), and regions
+  grown with square corners are measured by `src/planar/offset/check/cover.rs`: all of
+  it is held, and nothing farther than the closing or the corners reach. The library is
+  off on some unions whose facets miss each other by a few nanometres, where it filled
+  open floor or left out part of the mesh. One that is off is made again on another
+  grid; a union still off by no more than 4 tolerances states that much more error, and
+  any other is refused.
+- **Not proven:** no post has been proven on a real machine (issue #20); camlib
   cannot know the real work offsets, tool lengths or clamps. A probing cycle
   (`src/probe.rs`) records what it stores on the controller (a work offset, a
   tool length or radius) as a premise; the program after it is checked with

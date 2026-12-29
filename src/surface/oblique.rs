@@ -68,6 +68,12 @@ const LEAST_SHARE: f64 = 1e-9;
 const PLANE_TRIES: usize = 64;
 /// Positions of a failed move at which its gouge is measured first.
 const SAMPLES: usize = 32;
+/// How much deeper than the depth reported for a pose (mm) any point of the
+/// surface may still be.
+const DEPTH_SLACK: f64 = 1e-8;
+/// Numeric safety: the most cuts `ObliqueSurface::deepest` makes in one facet.
+/// Each takes at least a third of what is left, so some sixty settle any.
+const MOST_CUTS: usize = 256;
 
 fn length(a: Vec3) -> f64 {
     dot(a, a).sqrt()
@@ -729,45 +735,88 @@ fn nearest_on_triangle([a, b, c]: [Vec3; 3]) -> (Vec3, u8) {
     (add(a, add(mul(ab, vb * whole), mul(ac, vc * whole))), 7)
 }
 
-/// The greatest value of a concave function on `[lo, hi]`, and where.
-/// Stops early once the interval is narrower than `tol` (0 runs all `steps`).
-fn peak(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, tol: f64, steps: usize) -> (f64, f64) {
-    let mut best = (lo, f(lo));
-    if hi <= lo {
-        return best;
+/// The depth under a plane beside a solid, at points given from the tool's tip.
+/// The solid lies wholly on the plane's inner side, so no point is deeper in
+/// the solid than under the plane.
+#[derive(Clone, Copy)]
+struct Under {
+    normal: Vec3,
+    at_tip: f64,
+}
+impl Under {
+    fn depth(&self, p: Vec3) -> f64 {
+        self.at_tip - dot(self.normal, p)
     }
-    let share = (5f64.sqrt() - 1.) / 2.;
-    let (mut a, mut b) = (lo, hi);
-    let mut try_at = |x: f64| {
-        let y = f(x);
-        if y > best.1 {
-            best = (x, y);
-        }
-        y
-    };
-    try_at(hi);
-    if b - a <= tol {
-        return best;
+    /// At least as deep as every point of the surface below `node`: they are
+    /// in its box, and in its slab, whose normal's share of the plane's own is
+    /// taken from the slab and only the rest from the box. The slab tells of
+    /// a wall that lies in the plane, however large it is.
+    fn node(&self, node: &Node, tip: Vec3) -> f64 {
+        let center = sub(node.center, tip);
+        let boxed = self.depth(center) + extent(self.normal, node.half);
+        let along = dot(self.normal, node.normal);
+        let rest = sub(self.normal, mul(node.normal, along));
+        let near = node.span[usize::from(along <= 0.)] - dot(node.normal, tip);
+        let slab = self.at_tip - along * near - dot(rest, center) + extent(rest, node.half);
+        boxed.min(slab)
     }
-    let (mut x1, mut x2) = (b - share * (b - a), a + share * (b - a));
-    let (mut f1, mut f2) = (try_at(x1), try_at(x2));
-    for _ in 0..steps {
-        if b - a <= tol {
-            break;
+}
+
+/// What of a facet may still be deeper than the deepest point found: a convex
+/// polygon in the shares `[s, t]` of the point `a + s (b - a) + t (c - a)`.
+/// A facet without area has them too.
+struct Left {
+    corners: Vec<[f64; 2]>,
+    cut: Vec<[f64; 2]>,
+}
+impl Left {
+    /// Cut it down to what is deeper than `least` under a plane, given the
+    /// depths under it at the facet's corners.
+    fn keep(&mut self, [a, b, c]: Vec3, least: f64) {
+        let over = |[s, t]: [f64; 2]| a + s * (b - a) + t * (c - a) - least;
+        self.cut.clear();
+        let Some(&last) = self.corners.last() else {
+            return;
+        };
+        let (mut from, mut was) = (last, over(last));
+        for &to in &self.corners {
+            let is = over(to);
+            if (was > 0.) != (is > 0.) {
+                let share = was / (was - is);
+                self.cut
+                    .push(std::array::from_fn(|k| from[k] + share * (to[k] - from[k])));
+            }
+            if is > 0. {
+                self.cut.push(to);
+            }
+            (from, was) = (to, is);
         }
-        if f1 < f2 {
-            a = x1;
-            (x1, f1) = (x2, f2);
-            x2 = a + share * (b - a);
-            f2 = try_at(x2);
+        std::mem::swap(&mut self.corners, &mut self.cut);
+    }
+    /// Its centre of gravity: a cut through there leaves at most 1 - 1/e of a
+    /// convex area (B. Gruenbaum, "Partitions of mass-distributions and of
+    /// convex bodies by hyperplanes", Pacific J. Math. 10(4), 1960).
+    fn center(&self) -> [f64; 2] {
+        let first = self.corners[0];
+        let (mut area, mut sum, mut mean, mut reach) = (0f64, [0.; 2], [0.; 2], 0f64);
+        for w in self.corners.windows(2) {
+            let [p, q] = [w[0], w[1]].map(|v| [v[0] - first[0], v[1] - first[1]]);
+            let part = p[0] * q[1] - p[1] * q[0];
+            area += part;
+            reach = reach.max(q[0] * q[0] + q[1] * q[1]);
+            for k in 0..2 {
+                sum[k] += part * (p[k] + q[k]) / 3.;
+                mean[k] += q[k] / self.corners.len() as f64;
+            }
+        }
+        // Too thin for its area to be told from rounding: its corners' mean.
+        let from = if area.abs() > 1e-12 * reach {
+            sum.map(|v| v / area)
         } else {
-            b = x2;
-            (x2, f2) = (x1, f1);
-            x1 = b - share * (b - a);
-            f1 = try_at(x1);
-        }
+            mean
+        };
+        [first[0] + from[0], first[1] + from[1]]
     }
-    best
 }
 
 /// One solid of the assembly in a proof.
@@ -1149,7 +1198,7 @@ impl ObliqueSurface {
     ) -> Result<f64, String> {
         let axis = unit(axis, "the tool axis")?;
         let solid = filled(cutter)?.grown(allowance_mm);
-        Ok(self.deepest(&solid, &Pose { tip, axis }).0)
+        Ok(self.deepest(&solid, &Pose { tip, axis }, None).0)
     }
 
     fn guard(&self, near: Vec3) -> f64 {
@@ -1454,111 +1503,110 @@ impl ObliqueSurface {
 
     /// How deep the surface comes into `solid` at a pose, and the point that
     /// does; negative, how near it comes. At least that deep: a point of the
-    /// surface is there.
-    fn deepest(&self, solid: &Solid, pose: &Pose) -> (f64, Vec3) {
-        let mut deep = (f64::NEG_INFINITY, [0.; 3]);
+    /// surface is there; and nowhere more than `DEPTH_SLACK` deeper. `known`:
+    /// a point of the surface to begin with, such as the deepest at a pose
+    /// close by, which leaves little to search.
+    ///
+    /// Depth is the least of the depths under all planes beside the solid
+    /// (`Solid::separation`), so the plane met at any point bounds it
+    /// everywhere. A node or a facet that some plane says is no deeper than
+    /// the point found is done with. In a facet that is not, the planes met
+    /// cut away what is no deeper, each at the middle of what the others
+    /// left, until nothing is left (Levin's method of central sections).
+    fn deepest(&self, solid: &Solid, pose: &Pose, known: Option<Vec3>) -> (f64, Vec3) {
         let frame = Frame::new(pose.tip, pose.axis);
-        let depth = |p: Vec3| {
-            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
-            -solid.separation([r, p[2]]).0
+        // How deep a point is, and the plane that says so.
+        let look = |p: Vec3| {
+            #[cfg(test)]
+            tests::LOOKS.with(|n| n.set(n.get() + 1));
+            let [x, y, h] = frame.local(p);
+            let r = (x * x + y * y).sqrt();
+            let (apart, n) = solid.separation([r, h]);
+            let way = if r > 0. { [x / r, y / r] } else { [1., 0.] };
+            let under = Under {
+                normal: frame.direction([n[0] * way[0], n[0] * way[1], n[1]]),
+                at_tip: n[0] * r + n[1] * h - apart,
+            };
+            (-apart, under)
         };
-        // Distance changes no faster than the point moves.
-        let bound = |node: &Node| depth(frame.local(node.center)) + length(node.half);
+        let mut point = known.unwrap_or(self.triangles[0][0]);
+        let (mut deep, mut plane) = look(point);
+        let mut left = Left {
+            corners: Vec::with_capacity(16),
+            cut: Vec::with_capacity(16),
+        };
+        let bound = |node: &Node, plane: &Under, least: f64| {
+            let most = plane.node(node, pose.tip);
+            if most <= least {
+                return most;
+            }
+            most.min(look(node.center).1.node(node, pose.tip))
+        };
         let mut stack = [(0u32, 0f64); DEPTH];
-        stack[0].1 = bound(&self.nodes[0]);
+        stack[0].1 = f64::INFINITY;
         let mut waiting = 1;
         while waiting > 0 {
             waiting -= 1;
             let (at, most) = stack[waiting];
-            if most <= deep.0 {
+            let node = &self.nodes[at as usize];
+            // The plane may be a later one than the node was put by with.
+            if most.min(plane.node(node, pose.tip)) <= deep + DEPTH_SLACK {
                 continue;
             }
-            let node = &self.nodes[at as usize];
             if node.count == 0 {
-                let pair = [at + 1, node.first].map(|i| (i, bound(&self.nodes[i as usize])));
+                let least = deep + DEPTH_SLACK;
+                let pair = [at + 1, node.first]
+                    .map(|i| (i, bound(&self.nodes[i as usize], &plane, least)));
+                // The deeper first: it cuts off the most.
                 let [low, high] = if pair[0].1 > pair[1].1 {
                     [pair[1], pair[0]]
                 } else {
                     pair
                 };
-                stack[waiting] = low;
-                stack[waiting + 1] = high;
-                waiting += 2;
+                for next in [low, high] {
+                    if next.1 > least {
+                        stack[waiting] = next;
+                        waiting += 1;
+                    }
+                }
                 continue;
             }
             let first = node.first as usize;
             for t in &self.triangles[first..first + node.count as usize] {
-                let [a, b, c] = t.map(|p| frame.local(p));
-                let middle = mul(add(add(a, b), c), 1. / 3.);
-                let mut mid_depth = 0.;
-                for (idx, p) in [a, b, c, middle].into_iter().enumerate() {
-                    let d = depth(p);
-                    if idx == 3 {
-                        mid_depth = d;
-                    }
-                    if d > deep.0 {
-                        deep = (d, add(pose.tip, frame.direction(p)));
-                    }
-                }
-                let size = [a, b, c]
-                    .map(|p| length(sub(p, middle)))
-                    .into_iter()
-                    .fold(0., f64::max);
-                if mid_depth + size <= deep.0 + 1e-6 {
+                let corners = t.map(|p| sub(p, pose.tip));
+                let under = |plane: &Under| corners.map(|p| plane.depth(p));
+                let depths = under(&plane);
+                if depths.iter().all(|d| *d <= deep + DEPTH_SLACK) {
                     continue;
                 }
-                // The distance is the greatest from any plane beside the solid
-                // (`Solid::separation`), and a point's from the one met at the
-                // middle is known all over the triangle: it comes in no deeper
-                // than under that. A facet that a flat end runs along is so
-                // told by its corners, where the search below takes thousands
-                // of points.
-                let out = (middle[0] * middle[0] + middle[1] * middle[1]).sqrt();
-                let (_, n) = solid.separation([out, middle[2]]);
-                let way = if out > 0. {
-                    [middle[0] / out, middle[1] / out]
-                } else {
-                    [1., 0.]
-                };
-                let most = [a, b, c]
-                    .map(|p| sub(p, middle))
-                    .map(|d| -(n[0] * (way[0] * d[0] + way[1] * d[1]) + n[1] * d[2]))
-                    .into_iter()
-                    .fold(0., f64::max);
-                if mid_depth + most <= deep.0 + 1e-6 {
-                    continue;
+                let mut met = [depths; 4];
+                for (p, met) in t.iter().zip(&mut met[1..]) {
+                    let (d, beside) = look(*p);
+                    *met = under(&beside);
+                    if d > deep {
+                        (deep, point, plane) = (d, *p, beside);
+                    }
                 }
-                // Concave over the triangle, so over the lines across it too.
-                // Distance is 1-Lipschitz, so stopping once the parameter span
-                // corresponds to <= 1e-8 mm bounds the remaining error to 1e-8 mm.
-                let ab = sub(b, a);
-                let ac = sub(c, a);
-                let bc_len = length(sub(c, b));
-                let outer_len = length(ab).max(length(ac));
-                let inner_tol = if bc_len > 0. { 1e-8 / bc_len } else { 1. };
-                let outer_tol = if outer_len > 0. { 1e-8 / outer_len } else { 1. };
-                let on = |s: f64, t: f64| add(a, add(mul(ab, s - t), mul(ac, t)));
-                let across = |s: f64| peak(|t| depth(on(s, t)), 0., s, inner_tol, 48);
-                let mut best_st = (0., 0., f64::NEG_INFINITY);
-                let (_, d) = peak(
-                    |s| {
-                        let (t_at, d) = across(s);
-                        if d > best_st.2 {
-                            best_st = (s, t_at, d);
-                        }
-                        d
-                    },
-                    0.,
-                    1.,
-                    outer_tol,
-                    48,
-                );
-                if d > deep.0 {
-                    deep = (d, add(pose.tip, frame.direction(on(best_st.0, best_st.1))));
+                left.corners.clear();
+                left.corners.extend([[0., 0.], [1., 0.], [0., 1.]]);
+                for depths in met {
+                    left.keep(depths, deep + DEPTH_SLACK);
+                }
+                for _ in 0..MOST_CUTS {
+                    if left.corners.is_empty() {
+                        break;
+                    }
+                    let [u, v] = left.center();
+                    let p = add(t[0], add(mul(sub(t[1], t[0]), u), mul(sub(t[2], t[0]), v)));
+                    let (d, beside) = look(p);
+                    if d > deep {
+                        (deep, point, plane) = (d, p, beside);
+                    }
+                    left.keep(under(&beside), deep + DEPTH_SLACK);
                 }
             }
         }
-        deep
+        (deep, point)
     }
 
     /// What a proof that stopped says: a gouge, where the tool at some
@@ -1580,8 +1628,10 @@ impl ObliqueSurface {
         }
         let mut worst = (
             stop.at,
-            self.deepest(&body.real, &check.pose.pose(stop.at)?),
+            self.deepest(&body.real, &check.pose.pose(stop.at)?, None),
         );
+        // Each pose begins with the deepest point of the one before it.
+        let mut near = worst.1.1;
         // A tool that stands is as deep at any one share of its move as at
         // another: a third and a half of the way tell it from a full circle.
         let start = check.pose.pose(0.)?;
@@ -1592,7 +1642,8 @@ impl ObliqueSurface {
         for i in (0..=SAMPLES).filter(|_| !stands) {
             cancelled(check.cancel)?;
             let s = i as f64 / SAMPLES as f64;
-            let found = self.deepest(&body.real, &check.pose.pose(s)?);
+            let found = self.deepest(&body.real, &check.pose.pose(s)?, Some(near));
+            near = found.1;
             if found.0 > worst.1.0 {
                 worst = (s, found);
             }
@@ -1606,7 +1657,8 @@ impl ObliqueSurface {
             let tries = [low + third, high - third];
             let mut depths = [0.; 2];
             for (depth, s) in depths.iter_mut().zip(tries) {
-                let found = self.deepest(&body.real, &check.pose.pose(s)?);
+                let found = self.deepest(&body.real, &check.pose.pose(s)?, Some(near));
+                near = found.1;
                 *depth = found.0;
                 if found.0 > worst.1.0 {
                     worst = (s, found);
@@ -1732,5 +1784,197 @@ impl ObliqueSurface {
             .chunk_by(|a, b| a == b)
             .all(|same| same.len().is_multiple_of(2));
         Ok(*self.closed.get_or_init(|| closed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool::*;
+
+    std::thread_local! {
+        /// Points whose depth `deepest` worked out.
+        pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn index(triangles: Vec<[Vec3; 3]>) -> ObliqueSurface {
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: triangles.into(),
+            surface_error_mm: 0.003,
+            source: serde_json::Value::Null,
+        };
+        ObliqueSurface::new(&mesh, &|| false).unwrap()
+    }
+    fn cutter(shape: CutterShape) -> Cutter {
+        Cutter {
+            id: "cutter".into(),
+            name: "test".into(),
+            shape,
+            diameter_mm: 6.,
+            cutting_length_mm: 12.,
+            overall_length_mm: 60.,
+            shank_diameter_mm: 6.,
+            flutes: 2,
+            center_cutting: true,
+            material: "carbide".into(),
+            neck: None,
+        }
+    }
+    fn shapes() -> Vec<Solid> {
+        let mut all: Vec<_> = [
+            CutterShape::Flat,
+            CutterShape::Ball,
+            CutterShape::Bull {
+                corner_radius_mm: 1.,
+            },
+        ]
+        .into_iter()
+        .map(|shape| *cutter(shape).prepare().unwrap().solid().unwrap())
+        .collect();
+        all.push(Solid::frustum([0., 9.], [0.5, 4.]));
+        all
+    }
+
+    /// The greatest value of a concave function on `[lo, hi]`, by golden
+    /// section.
+    fn peak(mut f: impl FnMut(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+        let share = (5f64.sqrt() - 1.) / 2.;
+        let mut best = f(lo).max(f(hi));
+        for _ in 0..44 {
+            let [a, b] = [hi - share * (hi - lo), lo + share * (hi - lo)];
+            let [y, z] = [f(a), f(b)];
+            best = best.max(y).max(z);
+            if y < z {
+                lo = a;
+            } else {
+                hi = b;
+            }
+        }
+        best
+    }
+    fn depth(solid: &Solid, pose: &Pose, p: Vec3) -> f64 {
+        let (h, r) = split(sub(p, pose.tip), pose.axis);
+        -solid.separation([r, h]).0
+    }
+
+    /// Against a search of every facet by itself, which knows nothing of
+    /// planes, nodes or what was found before: over random facets, large and
+    /// thin and without area, and round and flat cutters inside and beside
+    /// them, from no point, a point far off and the deepest itself.
+    #[test]
+    fn the_deepest_point_is_the_deepest_of_every_facet() {
+        let mut state = 0x5eed_0007u64;
+        let mut r = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 52) as f64 - 1.
+        };
+        let (mut inside, mut beside) = (0, 0);
+        for case in 0..100 {
+            let mut facets = vec![];
+            for k in 0..12 {
+                let mut at = || [8. * r(), 8. * r(), 8. * r()];
+                let a = at();
+                let size = [1., 0.05, 4.][k % 3];
+                let b = add(a, mul(at(), size));
+                let c = match k % 4 {
+                    // Without area, and a wall square to an upright tool.
+                    0 => add(a, mul(sub(b, a), 0.3)),
+                    1 => [b[0], b[1], a[2] + 5.],
+                    _ => add(a, mul(at(), size)),
+                };
+                facets.push([a, b, c]);
+            }
+            let surface = index(facets.clone());
+            let axis = [0.3 * r(), 0.3 * r(), 1.];
+            // Every other tool stands upright, square on to the walls.
+            let axis = if case % 2 == 0 { [0., 0., 1.] } else { axis };
+            let pose = Pose {
+                tip: [4. * r(), 4. * r(), 4. * r() - 3.],
+                axis: mul(axis, 1. / length(axis)),
+            };
+            for (i, solid) in shapes().iter().enumerate() {
+                let most = facets
+                    .iter()
+                    .map(|[a, b, c]| {
+                        let on = |s: f64, t: f64| {
+                            let p = add(mul(sub(*b, *a), s - t), mul(sub(*c, *a), t));
+                            depth(solid, &pose, add(*a, p))
+                        };
+                        peak(|s| peak(|t| on(s, t), 0., s), 0., 1.)
+                    })
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let (found, point) = surface.deepest(solid, &pose, None);
+                assert!(found > most - 1.1e-8, "{case} {i}: {found} {most}");
+                // No deeper than there is: that point is on a facet.
+                assert!((depth(solid, &pose, point) - found).abs() < 1e-12);
+                let off = facets
+                    .iter()
+                    .map(|t| length(nearest_on_triangle(t.map(|p| sub(p, point))).0))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off < 1e-12, "{case} {i}: {point:?} is {off} off");
+                for known in [facets[case % facets.len()][2], point] {
+                    let again = surface.deepest(solid, &pose, Some(known)).0;
+                    assert!(
+                        (again - found).abs() < 1.1e-8,
+                        "{case} {i}: {again} {found}"
+                    );
+                }
+                if found > 0. {
+                    inside += 1;
+                } else {
+                    beside += 1;
+                }
+            }
+        }
+        assert!(inside > 60 && beside > 30, "{inside} {beside}");
+    }
+
+    /// The time a refusal takes, as points looked at: a flat cutter 1 mm into
+    /// the wall of a groove round a bar, whose long facets all but touch the
+    /// line where it is deepest: a search of each by itself takes thousands
+    /// of points a facet.
+    #[test]
+    fn a_cut_too_deep_is_measured_in_few_points() {
+        let at = |[x, r]: [f64; 2], k: usize| {
+            let (s, c) = (std::f64::consts::TAU * k as f64 / 200.).sin_cos();
+            [x, r * c, r * s]
+        };
+        let outline = [
+            [0., 23.],
+            [8., 23.],
+            [8., 18.],
+            [24., 18.],
+            [24., 23.],
+            [50., 23.],
+        ];
+        let mut facets = vec![];
+        for k in 0..200 {
+            for w in outline.windows(2) {
+                facets.push([at(w[0], k), at(w[1], k), at(w[0], k + 1)]);
+                facets.push([at(w[1], k), at(w[1], k + 1), at(w[0], k + 1)]);
+            }
+        }
+        let surface = index(facets);
+        let solid = shapes()[0];
+        for (x, radius) in [(10., 18.), (11., 17.)] {
+            let mut near = None;
+            LOOKS.with(|n| n.set(0));
+            for k in 0..90 {
+                let (s, c) = (k as f64 / 90.).sin_cos();
+                let pose = Pose {
+                    tip: [x, radius * c, radius * s],
+                    axis: [0., c, s],
+                };
+                let (deep, point) = surface.deepest(&solid, &pose, near);
+                assert!((0.9975..1.0001).contains(&deep), "{x} {k}: {deep}");
+                near = Some(point);
+            }
+            let looks = LOOKS.with(|n| n.get());
+            assert!(looks < 90 * 1000, "{x}: {looks} points");
+        }
     }
 }

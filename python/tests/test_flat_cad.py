@@ -29,7 +29,7 @@ def settings(*, surface_error_mm=0.04):
     blank = cq.Workplane("XY").box(40, 30, 4.1, centered=False).union(plane.polyline(polygon).close().extrude(3.1))
     tool = ToolAssembly(
         "mill6",
-        camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=50),
+        camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=50, shank_diameter=6, center_cutting=True),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),
@@ -195,7 +195,14 @@ class FlatBlocksTest(unittest.TestCase):
     def run_flat(self, x, y, heights, *, diameter, stepover, surface=None, moves=None, floors=()):
         tool = ToolAssembly(
             "mill",
-            camlib.EndMill("em", diameter=diameter, flute_length=30, overall_length=90),
+            camlib.EndMill(
+                "em",
+                diameter=diameter,
+                flute_length=30,
+                overall_length=90,
+                shank_diameter=diameter,
+                center_cutting=True,
+            ),
             34,
             74,
             (HolderSection(34, 74, 12, 12),),

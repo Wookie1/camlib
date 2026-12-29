@@ -179,7 +179,7 @@ class IndexableTest(unittest.TestCase):
             config['tools'][0],
             ToolAssembly(
                 'flat',
-                EndMill('end', diameter=10, flute_length=10, overall_length=30),
+                EndMill('end', diameter=10, flute_length=10, overall_length=30, shank_diameter=10, center_cutting=True),
                 15,
                 40,
                 (HolderSection(15, 40, 6, 6),),

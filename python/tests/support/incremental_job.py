@@ -30,7 +30,15 @@ def build_job(width=10, *, document_revision=1, feed=600, diameter=4, rough_floo
     )
     tool = ToolAssembly(
         "t1",
-        EndMill("em4", diameter=diameter, flute_length=20, overall_length=50, flutes=3),
+        EndMill(
+            "em4",
+            diameter=diameter,
+            flute_length=20,
+            overall_length=50,
+            flutes=3,
+            shank_diameter=diameter,
+            center_cutting=True,
+        ),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),
@@ -91,7 +99,12 @@ def build_job(width=10, *, document_revision=1, feed=600, diameter=4, rough_floo
     )
     plate = cq.Workplane("XY").box(12, 12, 3, centered=False)
     secondary_source = CadSource.from_shape("secondary", 1, plate, document_id="secondary-part")
-    independent_tool = replace(tool, cutter=EndMill("em4", diameter=4, flute_length=20, overall_length=50, flutes=3))
+    independent_tool = replace(
+        tool,
+        cutter=EndMill(
+            "em4", diameter=4, flute_length=20, overall_length=50, flutes=3, shank_diameter=4, center_cutting=True
+        ),
+    )
     secondary = Setup(
         "secondary",
         StockSpec((0, 0, 0), (12, 12, 4), 0.5),

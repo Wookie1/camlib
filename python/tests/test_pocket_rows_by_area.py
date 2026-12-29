@@ -92,7 +92,13 @@ class PocketRowsByAreaTest(unittest.TestCase):
         def config(**changes):
             holder = (camlib.HolderSection(35, 60, 8, 8),)
             tool = camlib.ToolAssembly(
-                "em6", camlib.EndMill("e6", diameter=6, flute_length=20, overall_length=60), 35, 60, holder
+                "em6",
+                camlib.EndMill(
+                    "e6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True
+                ),
+                35,
+                60,
+                holder,
             )
             cut = dict(feed_mm_min=600, plunge_mm_min=150, spindle_rpm=12000, coolant="flood")
             op = camlib.Pocket(

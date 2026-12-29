@@ -1,5 +1,5 @@
 //! Flat-cutter column protection and stock-minus-retained-body layer geometry.
-//! See docs/retained-body-roughing.md; shadows are not tip-plane cross-sections.
+//! See docs/operations/roughing.md; shadows are not tip-plane cross-sections.
 use crate::{
     Point,
     adaptive::{AdaptivePathStrategy, CuttingSense},

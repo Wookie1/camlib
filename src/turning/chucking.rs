@@ -196,7 +196,7 @@ pub(super) fn within_stock(
 ///
 /// What the setup's part means there, from its documented model:
 /// - The profile runs from the front face on the axis, and "a part with a
-///   hole also declares its bore" (docs/operations.md, Turning); the
+///   hole also declares its bore" (docs/operations/turning.md); the
 ///   CadQuery reader returns a `bore` whenever the front face has a hole
 ///   (`turning_section`). A part with no `bore` has no hole open at its
 ///   front face.

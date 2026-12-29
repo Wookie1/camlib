@@ -254,7 +254,13 @@ def dome_job():
     """A cap of the sphere of radius 40 in rows 0.8 mm apart, a tapered ball leading by 15 degrees."""
     grid = parts.steps(-HALF, HALF, 20)
     cutter = camlib.TaperedBallEndMill(
-        "taper6", ball_diameter=6, taper_angle=5, flute_length=14, shank_diameter=10, overall_length=75
+        "taper6",
+        ball_diameter=6,
+        taper_angle=5,
+        flute_length=14,
+        shank_diameter=10,
+        overall_length=75,
+        center_cutting=True,
     )
     operation = camlib.MultiaxisFinish(
         "finish",

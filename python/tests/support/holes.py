@@ -22,14 +22,14 @@ def hole_job():
     assert len(centers) == 2 and all(abs(r - 6) < 1e-7 for r in radii)
     drill = ToolAssembly(
         "drill4",
-        Drill("drill-bit", diameter=4, flute_length=30, overall_length=50),
+        Drill("drill-bit", diameter=4, flute_length=30, overall_length=50, point_angle=118, shank_diameter=4),
         35,
         60,
         (HolderSection(35, 60, 4, 4),),
     )
     mill = ToolAssembly(
         "mill4",
-        EndMill("mill-bit", diameter=4, flute_length=30, overall_length=50),
+        EndMill("mill-bit", diameter=4, flute_length=30, overall_length=50, shank_diameter=4, center_cutting=True),
         35,
         60,
         (HolderSection(35, 60, 4, 4),),

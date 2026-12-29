@@ -432,6 +432,89 @@ class WatertightCadMeshTest(unittest.TestCase):
                     self.assertLessEqual(math.dist(surface.Value(*p).Coord(), flat), bound + 1e-9)
             self.assertGreater(tighter, 20)
 
+    def test_band_bounds_of_a_torus_are_its_derivatives_greatest_in_the_band(self):
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.gp import gp_Pnt, gp_Vec
+        from camlib._cad_surface import _interpolation_error, _local_bounds, _surface_bounds
+
+        ring = cq.Solid.makeTorus(5, 2).rotate((0, 0, 0), (1, 2, 3), 31).translate((20, -5, 7))
+        for shape in (ring, ring.mirror("XY")):
+            surface = BRepAdaptor_Surface(shape.Faces()[0].wrapped)
+            local, whole = _local_bounds(surface), _surface_bounds(surface)
+
+            def sizes(u, v):
+                out = [gp_Vec() for _ in range(5)]
+                surface.D2(u, v, gp_Pnt(), *out)
+                du, dv, duu, dvv, duv = (d.Magnitude() for d in out)
+                return du, dv, duu, duv, dvv
+
+            # Bands round the inside, the outside and the top, over the seam and beyond a turn, and none wide.
+            for low, high in (
+                (math.pi - 0.4, math.pi + 0.7),
+                (2.0, 2.4),
+                (-0.3, 0.2),
+                (1.2, 1.9),
+                (math.tau - 0.1, math.tau + 1.0),
+                (-math.pi - 0.2, -math.pi + 0.1),
+                (3.5, 3.5),
+                (0.0, math.tau),
+            ):
+                bounds = local(low, high)
+                found = [sizes(0.7, low + (high - low) * k / 2000) for k in range(2001)]
+                for k in range(5):
+                    most = max(f[k] for f in found)
+                    self.assertGreaterEqual(bounds[k] + 1e-12, most, (low, high, k))
+                    self.assertLess(bounds[k], most + 1e-5, (low, high, k))
+                    self.assertLessEqual(bounds[k], whole[k])
+            # What the bounds are for: the facet over any triangle of the band is as near the surface as they say.
+            state = 2718
+            for _ in range(300):
+                uv = []
+                for _ in range(3):
+                    state = (state * 6364136223846793005 + 1442695040888963407) % 2**64
+                    fu = (state >> 11) / 2**53
+                    state = (state * 6364136223846793005 + 1442695040888963407) % 2**64
+                    uv.append((1.0 + fu, 2.6 + 1.2 * (state >> 11) / 2**53))
+                v = [p[1] for p in uv]
+                bound = _interpolation_error(uv, local(min(v), max(v)))
+                corners = [surface.Value(*p).Coord() for p in uv]
+                for weights in ((0.2, 0.3, 0.5), (0.05, 0.9, 0.05), (1 / 3, 1 / 3, 1 / 3), (0.5, 0.5, 0)):
+                    p = tuple(sum(w * q[k] for w, q in zip(weights, uv)) for k in (0, 1))
+                    flat = tuple(sum(w * q[k] for w, q in zip(weights, corners)) for k in range(3))
+                    self.assertLessEqual(math.dist(surface.Value(*p).Coord(), flat), bound + 1e-9)
+
+    def test_a_hollow_flank_is_meshed_for_its_own_side_of_the_ring(self):
+        from unittest import mock
+
+        from camlib import _cad_surface
+
+        # A quarter of the inner side of a ring of 36 and 30: its own radius about the axis is 10 to 36, not 66.
+        profile = cq.Workplane("XZ").moveTo(0, 0).lineTo(36, 0).lineTo(36, 6)
+        middle = (36 - 30 * math.sin(math.radians(30)), 36 - 30 * math.cos(math.radians(30)))
+        top = (36 - 30 * math.sin(math.radians(60)), 36 - 30 * math.cos(math.radians(60)))
+        hub = profile.threePointArc(middle, top).lineTo(0, top[1]).close().revolve(360, (0, 0, 0), (0, 1, 0)).val()
+        self.assertIn("TORUS", [f.geomType() for f in hub.Faces()])
+        surface = export_surface_mesh(hub, max_error_mm=0.02)
+        self.assertEqual(unmatched_edges(surface.triangles), [])
+        on_flank = 0
+        for t in surface.triangles:
+            middle = [sum(p[k] for p in t) / 3 for k in range(3)]
+            far = math.hypot(math.hypot(middle[0], middle[1]) - 36, middle[2] - 36)
+            if 0.5 < middle[2] < top[1] - 0.5 and math.hypot(middle[0], middle[1]) < 35.5:
+                self.assertAlmostEqual(far, 30, delta=0.021)
+                on_flank += 1
+        self.assertGreater(on_flank, 300)
+        band = _cad_surface._local_bounds
+
+        def ring_wide(adaptor):
+            from OCP.GeomAbs import GeomAbs_Torus
+
+            return None if adaptor.GetType() == GeomAbs_Torus else band(adaptor)
+
+        with mock.patch.object(_cad_surface, "_local_bounds", ring_wide):
+            before = export_surface_mesh(hub, max_error_mm=0.02)
+        self.assertLess(len(surface.triangles), len(before.triangles))
+
     def test_roughing_plans_the_layers_whose_shadow_was_refused(self):
         # With the facet-by-facet refinement these two were refused: the
         # sphere at its first layer (Z3.5, "constructed short edge cannot be
@@ -453,7 +536,14 @@ class WatertightCadMeshTest(unittest.TestCase):
                 box = shape.BoundingBox()
                 tool = ToolAssembly(
                     "em",
-                    EndMill("em", diameter=diameter, flute_length=40, overall_length=70),
+                    EndMill(
+                        "em",
+                        diameter=diameter,
+                        flute_length=40,
+                        overall_length=70,
+                        shank_diameter=diameter,
+                        center_cutting=True,
+                    ),
                     50,
                     80,
                     (HolderSection(50, 80, 10, 10),),

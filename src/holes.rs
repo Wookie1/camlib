@@ -1,5 +1,5 @@
 //! Explicit drilling/peck and full-interior bore milling. No canned-cycle dialect
-//! assumptions. Depth/coverage/reentry contract is in docs/operations.md.
+//! assumptions. Depth/coverage/reentry contract is in docs/operations/holes.md.
 use crate::{
     Point,
     motion::{Coolant, Curve, DrillCycle, Event, Motion, MoveKind, Plane, SpindleDirection, Vec3},
@@ -12,6 +12,7 @@ use std::f64::consts::TAU;
 
 mod preparation;
 mod ream;
+pub(crate) use preparation::preparation_on;
 pub use preparation::{DrillingPreparation, PreparationReport, preparation_report};
 mod tap;
 mod thread;
@@ -81,6 +82,95 @@ impl PeckSchedule {
         }
         Ok(depths)
     }
+}
+/// What stands under an operation's holes in a setup aslant of the block. The
+/// stock's top is a corner of the tilted block there, which may be far above
+/// the side the holes are made in: a depth counted from it is counted against
+/// the flutes, and a feed or a layer that starts there is through air.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Under {
+    /// No stock stands higher under any of the holes.
+    pub top: f64,
+    /// Where feeding starts when the operation does not say: a millimetre over
+    /// that, and as high as the tool above its cutter needs beside the holes.
+    pub plane: f64,
+}
+impl crate::pocket::Operation {
+    /// Feed the operation's holes from `plane`, where it says no height of its
+    /// own. (A canned reaming cycle travels between the holes at that height,
+    /// so it keeps the clearance height.)
+    pub(crate) fn feed_from(&mut self, plane: f64) {
+        let [retract, feed] = match self {
+            Self::Drilling(p) => {
+                p.retract_z_mm.get_or_insert(plane);
+                return;
+            }
+            Self::Bore(p) => [&mut p.retract_z_mm, &mut p.feed_z_mm],
+            Self::Reaming(p) if !p.canned_cycle => [&mut p.retract_z_mm, &mut p.feed_z_mm],
+            Self::Tapping(p) => [&mut p.retract_z_mm, &mut p.feed_z_mm],
+            Self::ThreadMill(p) => [&mut p.retract_z_mm, &mut p.feed_z_mm],
+            _ => return,
+        };
+        if retract.is_none() {
+            feed.get_or_insert(plane);
+        }
+    }
+}
+/// `Under` for the operation's holes. None: it makes none, the plane is no
+/// lower than the stock's top, or it is over the clearance height, and the
+/// operation counts from the stock's top as in any other setup.
+pub(crate) fn under(
+    op: &crate::pocket::Operation,
+    tool: &ToolAssembly,
+    stock: &Stock,
+) -> Option<Under> {
+    use crate::pocket::Operation;
+    let r = tool.cutter.diameter_mm / 2.;
+    // The holes, how far round each the tool goes, the clearance height.
+    let (centers, radius, clearance, tolerance) = match op {
+        Operation::Drilling(p) => (&p.centers_mm, r, p.clearance_z_mm, p.tolerance_mm),
+        Operation::Bore(p) => (
+            &p.centers_mm,
+            p.diameter_mm / 2.,
+            p.clearance_z_mm,
+            p.tolerance_mm,
+        ),
+        Operation::Reaming(p) => (&p.centers_mm, r, p.clearance_z_mm, p.tolerance_mm),
+        Operation::Tapping(p) => (&p.centers_mm, r, p.clearance_z_mm, p.tolerance_mm),
+        Operation::ThreadMill(p) => (
+            &p.centers_mm,
+            if p.internal {
+                p.diameter_mm / 2.
+            } else {
+                // It comes down beside the boss, a lead arc out from it.
+                p.start_diameter_mm / 2. + 2. * r + (p.start_diameter_mm - p.diameter_mm).abs()
+            },
+            p.clearance_z_mm,
+            p.tolerance_mm,
+        ),
+        _ => return None,
+    };
+    let guard = 16. * tolerance;
+    let highest = |radius: f64| {
+        (centers.iter())
+            .map(|c| stock.top_under_disk(*c, radius + guard))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let top = highest(radius);
+    // On a tenth, as a person would write it.
+    let mut plane = ((top + 1.) * 10.).ceil() / 10.;
+    let prepared = tool.prepare().ok()?;
+    for part in crate::verification::parts(&prepared).ok()? {
+        if part.min > 0. {
+            // The rapid down stops with every part of the tool over what
+            // stands beside the holes.
+            let least = highest(part.radius.max_over(part.min, part.max)) - part.min + guard;
+            plane = plane.max((least * 10.).floor() / 10. + 0.1);
+        }
+    }
+    let spec = stock.spec();
+    (plane.is_finite() && plane <= spec.max_mm[2] && plane <= clearance)
+        .then_some(Under { top, plane })
 }
 #[derive(Debug, Serialize)]
 pub struct RPlaneTravelReport {
@@ -1230,7 +1320,12 @@ pub struct BorePlan {
     /// A bore deeper than the flutes (#727): what each feed move really cuts
     /// is checked against the committed stock, before it is handed out. The
     /// spiral path then finishes every layer: its core flat, and the wall.
+    /// On a side the parts over the flutes are checked so in any bore.
     move_depth: Option<crate::reach::DepthGate>,
+    /// Whether the bore is deeper than the flutes.
+    deep: bool,
+    /// Where the layers start.
+    top: f64,
 }
 impl BorePlan {
     /// The spiral path's moves at depth `z` after the layer's helical turn,
@@ -1264,7 +1359,7 @@ impl BorePlan {
         let rings = self.report.rings_per_layer;
         let radius = |k: usize| ((k + 1) as f64 * step).min(self.rough);
         let mut moves = vec![];
-        let deep = self.move_depth.is_some();
+        let deep = self.deep;
         if last || deep {
             // The helix leaves a ramp: the floor is cut flat here only, or,
             // in a bore deeper than the flutes, at every layer, since what
@@ -1318,13 +1413,27 @@ impl BorePlan {
         }
     }
     pub fn prepare(
-        mut op: BoreOperation,
+        op: BoreOperation,
         assembly: &ToolAssembly,
         spec: &StockSpec,
         initial: Vec3,
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        Self::prepare_from(op, assembly, spec, None, initial, first_id, cancel)
+    }
+    /// `top`: where the layers start, proven to have no stock over it in the
+    /// holes (`under`). None: the stock's top.
+    pub(crate) fn prepare_from(
+        mut op: BoreOperation,
+        assembly: &ToolAssembly,
+        spec: &StockSpec,
+        top: Option<f64>,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let start = top.unwrap_or(spec.max_mm[2]);
         let tool = assembly.prepare()?;
         let def = tool.cutter().definition();
         let r = def.diameter_mm / 2.;
@@ -1383,10 +1492,10 @@ impl BorePlan {
                     "allowances must not be negative".into(),
                 ),
                 (
-                    op.floor_z_mm >= spec.min_mm[2] && target < spec.max_mm[2],
+                    op.floor_z_mm >= spec.min_mm[2] && target < start,
                     format!(
                         "floor_z_mm {} plus bottom allowance must be within the stock Z range {}..{}",
-                        op.floor_z_mm, spec.min_mm[2], spec.max_mm[2]
+                        op.floor_z_mm, spec.min_mm[2], start
                     ),
                 ),
                 (
@@ -1394,7 +1503,7 @@ impl BorePlan {
                     crate::reach::ReachRefusal::of_stepdown(
                         &op.id,
                         &op.tool,
-                        [spec.max_mm[2], target],
+                        [start, target],
                         op.stepdown_mm,
                         def.cutting_length_mm,
                         format_args!(
@@ -1433,7 +1542,7 @@ impl BorePlan {
         core.validate(assembly, op.diameter_mm / 2., cancel)?;
         // A bore deeper than the flutes is cut in layers within them, each
         // move checked against the stock the layers above left (#727).
-        let depths = [spec.max_mm[2], target];
+        let depths = [start, target];
         let move_depth = crate::reach::DepthGate::deeper_than_the_flutes(
             &op.id,
             assembly,
@@ -1441,7 +1550,19 @@ impl BorePlan {
             guard,
             op.tolerance_mm,
         )?;
-        let layers = ((spec.max_mm[2] - target) / op.stepdown_mm).ceil() as usize;
+        let deep = move_depth.is_some();
+        // On a side the stock beside the hole may stand higher than where the
+        // layers start: what is over the flutes is held to it.
+        let move_depth = match top {
+            Some(_) if !deep => Some(crate::reach::DepthGate::over(
+                &op.id,
+                assembly,
+                def.cutting_length_mm,
+                op.tolerance_mm,
+            )?),
+            _ => move_depth,
+        };
+        let layers = ((start - target) / op.stepdown_mm).ceil() as usize;
         let rings = (rough / step).ceil() as usize;
         if layers == 0 || rings == 0 {
             return Err("bore needs at least one layer and ring".into());
@@ -1461,7 +1582,7 @@ impl BorePlan {
             completed_holes: 0,
             helical_turns: 0,
             level_circles: 0,
-            coverage_policy: if spiral && move_depth.is_some() {
+            coverage_policy: if spiral && deep {
                 "seed orbit <= cutter radius; one helix down, a full circle at the seed radius and a pass through the centre at every layer; overlapping radial bands, each ring a full circle entered on a tangent half circle; no pre-drilled core assumed"
             } else if spiral {
                 "seed orbit <= cutter radius; one helix down, a full circle at the seed radius at the floor; overlapping radial bands, each ring a full circle entered on a tangent half circle; no pre-drilled core assumed"
@@ -1471,13 +1592,13 @@ impl BorePlan {
             path_strategy: op.path_strategy,
             finish_allowance_mm: op.finish_allowance_mm,
             finish_circles: op.finish_allowance_mm.map(|_| 0),
-            reach_proof: move_depth.as_ref().map(|_| crate::reach::REACH_PROOF),
+            reach_proof: deep.then_some(crate::reach::REACH_PROOF),
         };
-        let heights = crate::heights::Heights::resolve(
+        let heights = crate::heights::Heights::over(
             op.clearance_z_mm,
             op.retract_z_mm,
             op.feed_z_mm,
-            spec.max_mm[2],
+            [spec.max_mm[2], start],
             16. * op.tolerance_mm,
         )?;
         Ok(Self {
@@ -1494,6 +1615,8 @@ impl BorePlan {
             rough,
             queue: Default::default(),
             move_depth,
+            deep,
+            top: start,
         })
     }
     pub fn report(&self) -> &BoreReport {
@@ -1538,7 +1661,7 @@ impl BorePlan {
                 return Ok(None);
             }
             let c = self.core.centers[self.hole];
-            let top = self.core.spec.max_mm[2];
+            let top = self.top;
             let previous = top - self.layer as f64 * self.op.stepdown_mm;
             let z =
                 (top - (self.layer + 1) as f64 * self.op.stepdown_mm).max(self.report.target_z_mm);

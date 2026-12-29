@@ -98,7 +98,7 @@ def job(name, operation, stock, start):
 
 def dome_job(cell_mm=0.25, **values):
     """The dome with a 6 mm ball leading 15 degrees, constant-stepover passes inward from its edge."""
-    tool = assembly(camlib.BallEndMill("ball6", diameter=6, flute_length=14, overall_length=75))
+    tool = assembly(camlib.BallEndMill("ball6", diameter=6, flute_length=14, overall_length=75, shank_diameter=6))
     operation = camlib.MultiaxisFinish(
         "finish",
         tool,
@@ -125,7 +125,17 @@ def blade_z(x, y):
 def blade_job(cell_mm=0.25):
     """The blade side along its span with a 10 mm bull-nose cutter, rows by scallop height, axes smoothed by how fast
     they turn along the path."""
-    tool = assembly(camlib.BullEndMill("bull10", corner_radius=2, diameter=10, flute_length=22, overall_length=80))
+    tool = assembly(
+        camlib.BullEndMill(
+            "bull10",
+            corner_radius=2,
+            diameter=10,
+            flute_length=22,
+            overall_length=80,
+            shank_diameter=10,
+            center_cutting=True,
+        )
+    )
     # Curvature is largest across the chord, 0.05 / mm: cells of 0.5 mm lie within 0.125 / 40 of it.
     surface = camlib.SurfaceMesh(height_field(blade_z, steps(-10, 10, 40), steps(0, 30, 60)), 0.0032)
     operation = camlib.MultiaxisFinish(
@@ -152,7 +162,11 @@ def trench_z(x, y):
 
 def cavity_job(cell_mm=0.25):
     """A trench's rounded floor under a 40 mm wall the holder reaches over: the tool has to lean away beside it."""
-    tool = assembly(camlib.BallEndMill("ball8", diameter=8, flute_length=16, overall_length=70), stickout=30, holder=14)
+    tool = assembly(
+        camlib.BallEndMill("ball8", diameter=8, flute_length=16, overall_length=70, shank_diameter=8),
+        stickout=30,
+        holder=14,
+    )
     xs = steps(0, 16, 8)
     # Cells of 0.5 mm across a curvature of 1/30: sag 0.25 / 240.
     surface = camlib.SurfaceMesh(height_field(trench_z, xs, steps(-10, 9, 38)), 0.0012)
@@ -180,7 +194,16 @@ RING, GROOVE_DEPTH, GROOVE_ANGLE = 5.0, 0.4, 60.0
 def groove_job(cell_mm=0.1):
     """A ring of radius 5 engraved 0.4 mm deep into the finished dome with a 60 degree V-bit square to it."""
     tool = assembly(
-        camlib.ChamferMill("v60", angle=GROOVE_ANGLE, tip_diameter=0, diameter=6, flute_length=6, overall_length=75)
+        camlib.ChamferMill(
+            "v60",
+            angle=GROOVE_ANGLE,
+            tip_diameter=0,
+            diameter=6,
+            flute_length=6,
+            overall_length=75,
+            shank_diameter=6,
+            center_cutting=True,
+        )
     )
     # Chords of 2.5 degrees leave a ring of 5 mm by 5 (1 - cos 1.25 degrees) = 0.0012 mm.
     turns = [math.tau * (k % 144) / 144 for k in range(145)]

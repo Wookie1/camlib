@@ -30,11 +30,20 @@ def build_job():
     def assembly(id, cutter):
         return ToolAssembly(id, cutter, 12, 35, (HolderSection(12, 35, 4, 4),))
 
-    mill = assembly('mill', EndMill('flat', diameter=4, flute_length=8, overall_length=30))
+    mill = assembly(
+        'mill', EndMill('flat', diameter=4, flute_length=8, overall_length=30, shank_diameter=4, center_cutting=True)
+    )
     cone = assembly(
         'bevel',
         ChamferMill(
-            'cone', diameter=6, flute_length=8, overall_length=30, tip_diameter=0.5, angle=90, center_cutting=False
+            'cone',
+            diameter=6,
+            flute_length=8,
+            overall_length=30,
+            tip_diameter=0.5,
+            angle=90,
+            center_cutting=False,
+            shank_diameter=6,
         ),
     )
     operations = (

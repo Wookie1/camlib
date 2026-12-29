@@ -6,11 +6,13 @@
 //! and the numbers they should give are those of
 //! `docs/multi-axis-checks/swarf.py`, which knows nothing of this engine.
 use camlib::{
-    kinematics::{Pose, PoseMove},
+    dynamics::RotaryLimits,
+    kinematics::{Kinematics, Pose, PoseMove},
     motion::{AxisLaw, Coolant, Curve, Motion, MoveKind, Plane, Vec3, WorkFrame},
     multiaxis::swarf::*,
     operation::{OperationPlan, OperationReport},
     pocket::Operation,
+    pose_lowering::{BlockLaw, LoweringOptions, lower},
     regeneration,
     stock::{Stock, StockSpec, SweepOptions},
     stream::{DEFAULT_FRAME_LIMIT, StreamManifest, StreamProducer, StreamReceiver},
@@ -19,6 +21,7 @@ use camlib::{
     tool::{Cutter, CutterShape, HolderSection, PreparedCutter, ToolAssembly},
     verification::Status,
 };
+use serde_json::{Value, json};
 use std::f64::consts::{PI, TAU};
 
 fn dot(a: Vec3, b: Vec3) -> f64 {
@@ -1146,6 +1149,133 @@ fn it_is_an_operation_like_any_other() {
     let json = serde_json::from_value::<Operation>(written).unwrap();
     let cancelled = || true;
     assert!(OperationPlan::prepare(json, &tool, &stock(), [0., 0., 80.], 1, &cancelled).is_err());
+}
+
+// The way to the wall on a machine's own travel.
+
+/// A cradle A 50 mm under the part, carrying a table C about its zero.
+fn cradle() -> Value {
+    let joint = |word: &str, axis: Vec3, point: Vec3| {
+        json!({"word": word, "side": "work", "axis": axis, "point_mm": point, "max_rate_rad_s": 1.})
+    };
+    let mut tilt = joint("A", [-1., 0., 0.], [0., 0., -50.]);
+    tilt["travel_rad"] = json!([-0.1, 2.]);
+    let mut table = joint("C", [0., 0., -1.], [0.; 3]);
+    table["wraps"] = json!(true);
+    json!({"joints": [tilt, table], "tool_axis": [0., 0., 1.], "gauge_mm": [0., 0., 0.],
+        "part_to_machine": WorkFrame::identity()})
+}
+const CHANGER: Vec3 = [-300., 0., 62.];
+/// A wall along Y that leans along X, one way at one end and the other at the
+/// other, and its run from a tool changer 300 mm to the side on a machine
+/// with `y` mm of travel either way of the table's middle.
+fn run_from_the_changer(y: f64) -> (SwarfOperation, StreamManifest) {
+    let mut op = operation(vec![guides(
+        line([0., -40., 0.], [0., 40., 0.]),
+        line([6., -40., 30.], [-6., 40., 30.]),
+    )]);
+    op.wall_tolerance_mm = 0.08;
+    let tool = assembly(cutter(CutterShape::Flat, 10., 35.));
+    let box_mm = json!({"version": 1, "units": "mm", "min_mm": [-14., -40., -3.], "max_mm": [12., 40., 30.],
+        "cell_size_mm": 1.});
+    let mut stock = box_mm.clone();
+    let mut view = box_mm;
+    stock["model"] = json!("tri_dexel");
+    stock["max_rays"] = json!(1_000_000);
+    stock["max_intervals"] = json!(10_000_000);
+    view["max_cells"] = json!(1_000_000);
+    let run = serde_json::from_value(json!({
+        "version": 1, "run": {"id": "run", "revision": "1"}, "stock": stock, "tools": [tool],
+        "initial_position_mm": CHANGER, "sweep": SweepOptions::default(),
+        "operations": [Operation::Swarf(op.clone())],
+        "indexed": {"frame": WorkFrame::identity(), "view": view, "machine": {
+            "kinematics": cradle(), "min_mm": [-400., -y, -50.], "max_mm": [400., y, 400.],
+            "rotary_rad": [0., 0.]}},
+    }))
+    .unwrap();
+    (op, run)
+}
+/// The farthest machine Y goes from the table's middle, every joint block of
+/// the moves looked at.
+fn farthest_y(moves: &[Motion]) -> f64 {
+    let machine: Kinematics = serde_json::from_value(cradle()).unwrap();
+    let limits: RotaryLimits =
+        serde_json::from_value(json!({"max_feed_mm_min": 5000.})).unwrap();
+    let options = LoweringOptions {
+        law: BlockLaw::Joints,
+        tip_tolerance_mm: 0.005,
+        axis_tolerance_rad: 1e-4,
+        pole_limit_rad: 0.,
+        reposition_rate_share: 1.,
+    };
+    let gauge = assembly(cutter(CutterShape::Flat, 10., 35.)).gauge_length_mm;
+    let blocks = lower(
+        moves,
+        &WorkFrame::identity(),
+        &machine.prepare().unwrap(),
+        gauge,
+        [0.; 2],
+        &limits,
+        &options,
+        &|| false,
+    )
+    .unwrap();
+    blocks
+        .iter()
+        .flat_map(|b| b.joints)
+        .fold(0., |m: f64, j| m.max(j.linear_mm[1].abs()))
+}
+
+#[test]
+fn the_table_turns_where_the_linear_axes_have_the_travel() {
+    // The tool has to lean along X, for which the table first stands a
+    // quarter turn on, the tip held to the work. At the changer that takes
+    // machine Y 300 mm to the side.
+    let (op, _) = run_from_the_changer(100.);
+    let (moves, _) = {
+        let tool = assembly(cutter(CutterShape::Flat, 10., 35.));
+        let spec = StockSpec {
+            min_mm: [-14., -40., -3.],
+            max_mm: [12., 40., 30.],
+            ..stock()
+        };
+        let never = || false;
+        let mut plan = SwarfPlan::prepare(op, &tool, &spec, CHANGER, 1, &never).unwrap();
+        let start = Stock::new(spec).unwrap();
+        let mut moves = vec![];
+        while let Some(m) = plan.next_motion_with_stock(&start, &never).unwrap() {
+            moves.push(m);
+        }
+        (moves, plan)
+    };
+    assert!(farthest_y(&moves) > 290.);
+    // With 100 mm to each side it turns over the start of the cut; the wall
+    // is 40 to each side of the middle, so with 36 over the table's own axis.
+    for (y, over) in [(100., 40.), (36., 0.)] {
+        let (_, manifest) = run_from_the_changer(y);
+        let mut producer = StreamProducer::new(manifest.clone()).unwrap();
+        let mut receiver = StreamReceiver::new(manifest).unwrap();
+        let mut made = vec![];
+        regeneration::run_uncached(&mut producer, &|| false, |bytes| {
+            if u16::from_le_bytes([bytes[10], bytes[11]]) == 11 {
+                made.push(receiver.accept(bytes, DEFAULT_FRAME_LIMIT)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+        sound(&made);
+        let far = farthest_y(&made);
+        assert!(far <= y, "{far} of {y}");
+        let turn = made.iter().find(|m| m.axis != AxisLaw::Fixed).unwrap();
+        let [x, at, _] = turn.curve.start();
+        assert!((at.abs() - over).abs() < 5., "it turns at ({x}, {at})");
+        // The cut itself is the same.
+        let cut = |moves: &[Motion]| -> Vec<Curve> {
+            let cuts = moves.iter().filter(|m| m.kind == MoveKind::Cut);
+            cuts.map(|m| m.curve.clone()).collect()
+        };
+        assert_eq!(cut(&made), cut(&moves));
+    }
 }
 
 // The checks of a run.

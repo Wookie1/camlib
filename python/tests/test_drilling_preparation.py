@@ -24,7 +24,9 @@ def job(*, declared=True, canned=False, diameter=2.0):
         return replace(
             base,
             id=name,
-            cutter=camlib.Drill(name + "-point", diameter=dia, flute_length=30, overall_length=60, point_angle=angle),
+            cutter=camlib.Drill(
+                name + "-point", diameter=dia, flute_length=30, overall_length=60, point_angle=angle, shank_diameter=dia
+            ),
         )
 
     spot_tool, pilot_tool = tool("spot6", 6, 150), tool("pilot2", 2, 140)
@@ -111,7 +113,9 @@ class PreparationTest(unittest.TestCase):
                 run(with_operations(source, ops))
         bad_tool = replace(
             source.setups[0].tools[0],
-            cutter=camlib.Drill("sharp", diameter=6, flute_length=30, overall_length=60, point_angle=90),
+            cutter=camlib.Drill(
+                "sharp", diameter=6, flute_length=30, overall_length=60, point_angle=90, shank_diameter=6
+            ),
         )
         bad_spot = replace(spot, tool=bad_tool, depth_z_mm=9.0)
         changed = with_operations(source, (bad_spot, pilot, final))

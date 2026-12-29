@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 GAUGE = 114.3  # 4.5 in: exact at 4 decimals of an inch
 DRILL = ToolAssembly(
     "dr68",
-    Drill("dr68", diameter=6.8, flute_length=60, overall_length=100),
+    Drill("dr68", diameter=6.8, flute_length=60, overall_length=100, point_angle=118, shank_diameter=6.8),
     70,
     GAUGE,
     (HolderSection(70, GAUGE, 17.5, 17.5),),

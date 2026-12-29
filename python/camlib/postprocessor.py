@@ -606,6 +606,14 @@ class RotarySetup:
 
     ``goes_to_index``: a program that begins with this setup goes to ``index_position_mm`` whether or not a joint turns.
     ``Job.post_program`` says so of a first setup planned from there: the machine may stand anywhere as it starts.
+
+    ``opening`` is where a program that begins with this setup names every rotary joint before its tool comes down, also
+    one that stands there already: run again for the next part, it finds them where the last run left them. ``"index"``:
+    the index position. ``"top"``: the top of Z the machine declares, over it. ``"tool_change"``: where the first tool
+    change leaves the spindle. ``"none"``: it names none it does not turn, and the program rests on them standing where it
+    was told (``RotaryPostEngine.report``, premises). None: the index position, or else the top; none where the machine
+    declares neither. ``Job.post_program``, ``Job.post`` and ``Job.post_nc`` take the first of them whose turn on the next
+    run is shown clear.
     """
 
     rotary_deg: tuple | None = None
@@ -615,11 +623,14 @@ class RotarySetup:
     cylinder_radius_mm: float | None = None
     index_moves: tuple = ()
     goes_to_index: bool = False
+    opening: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, 'index_moves', tuple(self.index_moves))
         if self.goes_to_index and self.index_position_mm is None:
             raise ValueError('goes_to_index needs the index_position_mm it goes to')
+        if self.opening not in (None, 'index', 'top', 'tool_change', 'none'):
+            raise ValueError('opening is index, top, tool_change or none')
         if any(not isinstance(e, (Motion, RotaryClamp)) for e in self.index_moves):
             raise ValueError('index_moves are the Motion and RotaryClamp events that turn the machine to the setup')
         for name, count in (('rotary_deg', None), ('start_rotary_deg', None), ('index_position_mm', 3)):
@@ -1619,6 +1630,10 @@ class Machine:
         if 'rotary_setup' in data:
             # The way between two setups belongs to one program's posting.
             data['rotary_setup'].pop('index_moves')
+            # Named only where they say something: the Rust posts know no such field.
+            for key, unsaid in (('goes_to_index', False), ('opening', None)):
+                if data['rotary_setup'][key] is unsaid:
+                    data['rotary_setup'].pop(key)
         if data['dialect']['rotary_words'] is None:
             data['dialect'].pop('rotary_words')
         if self.crash_model is not None:

@@ -52,10 +52,21 @@ def assembly(name, cutter):
     return ToolAssembly(name, cutter, 40, 70, (HolderSection(40, 70, 12, 12),))
 
 
-ROUGHER = assembly("em6", EndMill("em6", diameter=6, flute_length=30, overall_length=60))
-SMALLER = assembly("em3", EndMill("em3", diameter=3, flute_length=30, overall_length=60))
-FLAT = assembly("flat4", EndMill("flat4", diameter=4, flute_length=30, overall_length=60))
-BULL = assembly("bull4", BullEndMill("bull4", corner_radius=1, diameter=4, flute_length=30, overall_length=60))
+ROUGHER = assembly(
+    "em6", EndMill("em6", diameter=6, flute_length=30, overall_length=60, shank_diameter=6, center_cutting=True)
+)
+SMALLER = assembly(
+    "em3", EndMill("em3", diameter=3, flute_length=30, overall_length=60, shank_diameter=3, center_cutting=True)
+)
+FLAT = assembly(
+    "flat4", EndMill("flat4", diameter=4, flute_length=30, overall_length=60, shank_diameter=4, center_cutting=True)
+)
+BULL = assembly(
+    "bull4",
+    BullEndMill(
+        "bull4", corner_radius=1, diameter=4, flute_length=30, overall_length=60, shank_diameter=4, center_cutting=True
+    ),
+)
 
 
 def operations(surface):

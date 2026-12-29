@@ -934,17 +934,26 @@ class Player:
     def __init__(self, run: RecordedRun, *, compact=False):
         self.compact = compact
         self.run = run
-        manifest = run.wait_ready()
-        # Start the retained worker before allocating a second full stock view.
-        self._prefix = run.preview_session()
-        self._base = stock_state(manifest, max_cells=0xFFFFFFFF)
-        self._shown = self._base
+        self._follow()
+        self._fresh = False
         self.cursor = Cursor()
         self.playing, self.speed, self.waiting_for_data = False, 1.0, False
         self.motion = None
         self.posting = run.cursor_metadata(self.cursor, None)
         self.last_seek = dict(checkpoint=0, replayed=0)
         self.full_refresh, self.dirty_rect, self._partial_dirty = True, None, None
+
+    def _follow(self):
+        """Shows the run as it is: one that was written again for its release (``posted.PostedRun``) is another program,
+        with a stock of its own, and is played from its start."""
+        manifest = self.run.wait_ready()
+        if manifest is getattr(self, "_manifest", None):
+            return
+        # Start the retained worker before allocating a second full stock view.
+        self._prefix = self.run.preview_session()
+        self._base = stock_state(manifest, max_cells=0xFFFFFFFF)
+        self._shown, self._partial_dirty = self._base, None
+        self._manifest, self._fresh = manifest, True
 
     @property
     def state(self):
@@ -988,6 +997,7 @@ class Player:
 
     def seek(self, cursor):
         cursor = cursor.normalized()
+        self._follow()
         status = self.run.status()
         if cursor.completed > status["available"] or cursor.fraction and cursor.completed >= status["available"]:
             raise NotReady("motion/stock cursor has not been produced")
@@ -1052,7 +1062,8 @@ class Player:
         self._base, self._shown, self.cursor, self.motion = work, shown, cursor, motion
         self.posting = posting
         self.last_seek = dict(checkpoint=loaded_checkpoint, from_complete=origin, replayed=replayed)
-        self.full_refresh, self.dirty_rect, self._partial_dirty = loaded_checkpoint is not None, dirty, partial_dirty
+        self.full_refresh, self._fresh = self._fresh or loaded_checkpoint is not None, False
+        self.dirty_rect, self._partial_dirty = dirty, partial_dirty
         return self.state
 
     def play(self):

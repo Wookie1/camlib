@@ -34,7 +34,14 @@ def surface(max_error_mm=MAX_ERROR):
 def bull_waterline_job(mesh=None):
     mesh = mesh or surface()
     cutter = BullEndMill(
-        "bull10", diameter=2 * RADIUS, corner_radius=CORNER, flute_length=30, overall_length=75, flutes=3
+        "bull10",
+        diameter=2 * RADIUS,
+        corner_radius=CORNER,
+        flute_length=30,
+        overall_length=75,
+        flutes=3,
+        shank_diameter=2 * RADIUS,
+        center_cutting=True,
     )
     tool = ToolAssembly("bull10", cutter, 45, 95, (HolderSection(45, 95, 20, 20),))
     op = Waterline(
@@ -69,7 +76,9 @@ def ball_waterline_job(mesh=None, top_z_mm=35.0, bottom_z_mm=10.5, floor_z_mm=0.
     """A 6 mm ball end mill down the same cone, a level a millimetre. The cone stands on the centre of the stock, and
     so of the contouring grid: its levels are circles about a grid corner."""
     mesh = mesh or surface()
-    cutter = BallEndMill("ball6", diameter=2 * BALL, flute_length=30, overall_length=75, flutes=2)
+    cutter = BallEndMill(
+        "ball6", diameter=2 * BALL, flute_length=30, overall_length=75, flutes=2, shank_diameter=2 * BALL
+    )
     tool = ToolAssembly("ball6", cutter, 45, 95, (HolderSection(45, 95, 20, 20),))
     op = Waterline(
         "walls",

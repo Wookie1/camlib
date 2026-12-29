@@ -57,9 +57,18 @@ def asm(id_, cutter, gauge, stick=45):
     return ToolAssembly(id_, cutter, stick, gauge, (HolderSection(stick, gauge, 17.5, 17.5),))
 
 
-EM10 = asm("em10", EndMill("em10", diameter=10, flute_length=30, overall_length=75), 90)
-EM6 = asm("em6", EndMill("em6", diameter=6, flute_length=18, overall_length=60), 75)
-DRILL = asm("dr68", Drill("dr68", diameter=6.8, flute_length=60, overall_length=100), 115, 70)
+EM10 = asm(
+    "em10", EndMill("em10", diameter=10, flute_length=30, overall_length=75, shank_diameter=10, center_cutting=True), 90
+)
+EM6 = asm(
+    "em6", EndMill("em6", diameter=6, flute_length=18, overall_length=60, shank_diameter=6, center_cutting=True), 75
+)
+DRILL = asm(
+    "dr68",
+    Drill("dr68", diameter=6.8, flute_length=60, overall_length=100, point_angle=118, shank_diameter=6.8),
+    115,
+    70,
+)
 TAP = asm("tap8", Tap("tap8", drill_diameter=6.8, thread_length=20, overall_length=90, shank_diameter=8), 105, 60)
 BOSS = PlanarRegion("boss", (Component(Boundary.polygon(((60, 10), (90, 10), (90, 40), (60, 40)))),))
 

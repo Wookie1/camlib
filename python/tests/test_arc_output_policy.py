@@ -27,7 +27,11 @@ from camlib.verification import StockContactOptions, StreamChecks
 
 def island_job():
     mill = ToolAssembly(
-        "m6", EndMill("em6", diameter=6, flute_length=20, overall_length=60), 30, 70, (HolderSection(30, 70, 10, 10),)
+        "m6",
+        EndMill("em6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
+        30,
+        70,
+        (HolderSection(30, 70, 10, 10),),
     )
     region = PlanarRegion(
         "pocket", (Component(Boundary.polygon(((5, 5), (35, 5), (35, 25), (5, 25))), (Boundary.circle((20, 15), 4),)),)
@@ -100,7 +104,11 @@ def adaptive_job(stepover):
     from camlib.operations import AdaptivePocket, Facing, HelicalEntry
 
     mill = ToolAssembly(
-        "em", EndMill("em", diameter=12, flute_length=26, overall_length=75), 40, 90, (HolderSection(40, 90, 12, 12),)
+        "em",
+        EndMill("em", diameter=12, flute_length=26, overall_length=75, shank_diameter=12, center_cutting=True),
+        40,
+        90,
+        (HolderSection(40, 90, 12, 12),),
     )
     common = dict(
         feed_mm_min=1000, plunge_mm_min=300, spindle_rpm=10000, tool_number=1, length_register=1, coolant="flood"

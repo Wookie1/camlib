@@ -97,9 +97,11 @@ exact stock change. Never bypass them.
 
 ## 8. Documentation and roadmap
 
-- `docs/operations.md`: parameters, behaviour, what is refused, with the
-  reference.
-- `docs/library-capabilities.md`: the capability table.
+- The operation's page under `docs/operations/`: parameters, behaviour, what is
+  refused, with the reference. A new operation also gets its line in
+  `docs/operations.md`.
+- `docs/library-capabilities.md`: what the operation does not do, where that is a
+  limit of the library.
 - `README.md` if the feature list changes.
 - Close the issue from the PR (`Closes #N`). Don't edit `ROADMAP.md`: it lists
   open issues only, and feature PRs leave it alone so they don't conflict.

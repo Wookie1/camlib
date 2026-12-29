@@ -18,7 +18,9 @@ def rect(x0, y0, x1, y1):
 
 
 def cut(gap=None, count=2, **changes):
-    tool = camlib.Torch("torch", kerf_width=KERF)
+    tool = camlib.Torch(
+        "torch", kerf_width=KERF, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+    )
     values = dict(
         height_mode="program",
         pierce_height_mm=3.8,

@@ -137,7 +137,7 @@ zero is and, by its z, which way is up. The job solves the angles.
 ```python
 mill = camlib.ToolAssembly(
     "mill6",
-    camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=60),
+    camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
     stickout_mm=40,
     gauge_length_mm=70,
     holders=(camlib.HolderSection(40, 70, 8, 8),),
@@ -331,7 +331,7 @@ the cut may leave it: a straight cutter cannot lie on a wall that twists.
 ```python
 side_mill = camlib.ToolAssembly(
     "mill8",
-    camlib.EndMill("em8", diameter=8, flute_length=20, overall_length=70),
+    camlib.EndMill("em8", diameter=8, flute_length=20, overall_length=70, shank_diameter=8, center_cutting=True),
     40,
     80,
     (camlib.HolderSection(40, 80, 12, 12),),
@@ -392,7 +392,7 @@ Give the faces to finish, the contact path and which way the tool leans.
 ```python
 ball = camlib.ToolAssembly(
     "ball6",
-    camlib.BallEndMill("ball", diameter=6, flute_length=14, overall_length=75),
+    camlib.BallEndMill("ball", diameter=6, flute_length=14, overall_length=75, shank_diameter=6),
     45,
     90,
     (camlib.HolderSection(45, 90, 14, 14),),
@@ -449,7 +449,7 @@ polyhedron it is, the tool swinging at every edge. Put everything else the tool 
 keep off, clamps too, into `part=`; `avoid_tilt_deg=` then lets it turn away where it
 would touch, by the least angle that clears, to within 0.1 degree. How to choose
 the axis and the passes is in
-[Operations](operations.md#five-axis-finishing-multiaxisfinish-multiaxiscontour).
+[Operations](operations/five-axis.md#five-axis-finishing-multiaxisfinish-multiaxiscontour).
 
 ## 8. Run it, and write the program
 
@@ -515,12 +515,12 @@ def write(job, path):
 
 `accept={"unchecked_machine"}` says on purpose that the machine's bodies were not
 checked; what the release covers, and how to have them checked, is in
-[Programs](operations.md#programs). An `uncertain` or `violation` result refuses the
+[Programs](operations/setups.md#programs). An `uncertain` or `violation` result refuses the
 program, and nothing is written.
 
 Settings such as `wrapped`, the tool centre words and the wiring of the tool length
-are the control's: read them in its configuration, and see
-[the setup notes](linuxcnc-rotary-post.md) for what each is.
+are the control's: read them in its configuration.
+[Rotary control settings](rotary-control-settings.md) lists them for every control.
 
 ## Limits
 

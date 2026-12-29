@@ -9,7 +9,8 @@ conventions, THC codes, G-code filter).
 import math
 import qtplasmac_post as q
 
-torch = camlib.Torch("torch", kerf_width=1.5)
+torch = camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20,
+                     body_diameter=30, body_length=150)  # your torch's drawing
 setting = ToolSetting.for_tool(torch, number=1, length_register=1, position_after_mm=start)
 # camlib assumes nothing about the machine: declare it.
 declared = dict(

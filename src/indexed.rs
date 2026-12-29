@@ -15,9 +15,11 @@
 //! (6.2) before the run makes it.
 use crate::{
     dexel::{Axis, DexelDelta, DexelStock, DexelStockSpec, Ray, Spans},
+    dynamics::RotaryLimits,
     kinematics::{Joints, Kinematics, Pose, PoseMove, PreparedKinematics, Side, rotate},
     machine::{Model, RapidMode},
     motion::{AxisLaw, Curve, Event, MIN_LINE_MM, Motion, MoveKind, Plane, Vec3, WorkFrame},
+    pose_lowering::{BlockLaw, LoweringOptions, lower},
     stock::{CancelSignal, Stock, StockSnapshot, StockSpec, SweepOptions},
     tool::{PreparedAssembly, ToolAssembly, valid_id},
     travel::{ArcGap, Calibration, Travel, curve_calibrated},
@@ -54,7 +56,7 @@ fn point_ok(p: Vec3) -> bool {
     p.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
 }
 /// A point of the part in the coordinates `frame` places there.
-fn into_setup(frame: &WorkFrame, p: Vec3) -> Vec3 {
+pub(crate) fn into_setup(frame: &WorkFrame, p: Vec3) -> Vec3 {
     let d = sub(p, frame.origin_mm);
     [dot(d, frame.x), dot(d, frame.y), dot(d, frame.z)]
 }
@@ -603,6 +605,11 @@ impl IndexedSetup {
             })
         })
     }
+    /// Whether the setup looks at the stock's box aslant, so that the top of
+    /// the setup's own box is a corner or an edge of it and no face.
+    pub(crate) fn slanted(&self) -> bool {
+        stock_axis(self.frame.z).is_none()
+    }
     /// Whether the setup's coordinates and grid are the stock's own, so the
     /// stock's height view is the setup's.
     pub(crate) fn upright(&self, stock: &DexelStockSpec) -> bool {
@@ -795,6 +802,68 @@ impl IndexedSetup {
             Some(m) => m.check_travel(&self.frame, tool, motion, tolerance_mm),
             None => Ok(()),
         }
+    }
+    /// Whether the linear axes have the travel for these planned moves of a
+    /// turning tool, one after the other from the setup's own angles. It
+    /// chooses between ways to plan them, and proves none: the moves are held to the
+    /// travel as they were lowered (`check_travel`). So a way the joints cannot take
+    /// is no worse than another here, and the post names the place.
+    pub(crate) fn has_travel_for(
+        &self,
+        tool: &ToolAssembly,
+        moves: &[Motion],
+        cancel: &impl CancelSignal,
+    ) -> bool {
+        let Some(m) = &self.machine else {
+            return true;
+        };
+        let Ok(machine) = m.kinematics.prepare() else {
+            return true;
+        };
+        // Neither changes where the joints go; coarse, for few blocks.
+        let limits = RotaryLimits {
+            max_feed_mm_min: 1000.,
+            rapid_feed_mm_min: None,
+            max_axis_feed_mm_min: None,
+            max_normal_accel_mm_s2: None,
+        };
+        let options = LoweringOptions {
+            law: BlockLaw::Joints,
+            tip_tolerance_mm: 0.05,
+            axis_tolerance_rad: 1e-3,
+            pole_limit_rad: 0.,
+            reposition_rate_share: 1.,
+        };
+        let gauge = tool.gauge_length_mm;
+        lower(
+            moves,
+            &self.frame,
+            &machine,
+            gauge,
+            m.rotary_rad,
+            &limits,
+            &options,
+            cancel,
+        )
+        .map_or(true, |blocks| {
+            blocks
+                .iter()
+                .flat_map(|b| b.joints)
+                .all(|j| outside(j.linear_mm, [m.min_mm, m.max_mm]).is_none())
+        })
+    }
+    /// Where the table that carries the part turns about the setup's Z, in the
+    /// setup's coordinates: there it turns under a tool that stands still. None
+    /// on a machine without such a table, or tilted.
+    pub(crate) fn table_axis(&self) -> Option<[f64; 2]> {
+        let kinematics = &self.machine.as_ref()?.kinematics;
+        // The work side's joints come first, from the base to the workpiece.
+        let joint = (kinematics.joints.iter()).rfind(|j| j.side == Side::Work)?;
+        let part = &kinematics.part_to_machine;
+        let way = direction_into_setup(&self.frame, direction_into_setup(part, joint.axis));
+        let at = into_setup(&self.frame, into_setup(part, joint.point_mm));
+        let aside = metallic::hypot(way[0], way[1]);
+        (aside <= SAME_AXIS_RAD * length(way)).then_some([at[0], at[1]])
     }
     /// Down along the tool from `end`: the first point at which every linear
     /// axis that is out of its travel at `end` is back where it is at

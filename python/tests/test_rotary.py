@@ -19,7 +19,14 @@ AXIS = camlib.RotaryAxis((0, 0, 0), (1, 0, 0), (0, 0, 1))
 def end_mill(diameter=6):
     return camlib.ToolAssembly(
         f"em{diameter}",
-        camlib.EndMill(f"em{diameter}", diameter=diameter, flute_length=16, overall_length=70),
+        camlib.EndMill(
+            f"em{diameter}",
+            diameter=diameter,
+            flute_length=16,
+            overall_length=70,
+            shank_diameter=diameter,
+            center_cutting=True,
+        ),
         45,
         80,
         (camlib.HolderSection(45, 80, 10, 10),),
@@ -110,7 +117,16 @@ class Wrapped(unittest.TestCase):
         # The pocket's edge broken all round afterwards: one target of both.
         mill = camlib.ToolAssembly(
             "v8",
-            camlib.ChamferMill("v8", diameter=8, tip_diameter=1, flute_length=16, overall_length=70),
+            camlib.ChamferMill(
+                "v8",
+                diameter=8,
+                tip_diameter=1,
+                flute_length=16,
+                overall_length=70,
+                angle=90,
+                shank_diameter=8,
+                center_cutting=True,
+            ),
             45,
             80,
             (camlib.HolderSection(45, 80, 10, 10),),
@@ -471,7 +487,16 @@ class RoundTheBar(unittest.TestCase):
         fed = dict(CUT, clearance_z_mm=3)
 
         def bit(name, diameter, tip):
-            cutter = camlib.ChamferMill(name, diameter=diameter, tip_diameter=tip, flute_length=16, overall_length=70)
+            cutter = camlib.ChamferMill(
+                name,
+                diameter=diameter,
+                tip_diameter=tip,
+                flute_length=16,
+                overall_length=70,
+                angle=90,
+                shank_diameter=diameter,
+                center_cutting=True,
+            )
             return camlib.ToolAssembly(name, cutter, 45, 80, (camlib.HolderSection(45, 80, 10, 10),))
 
         blunt, sharp = bit("v8", 8, 0.5), bit("v6", 6, 0)

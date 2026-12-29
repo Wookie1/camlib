@@ -575,6 +575,18 @@ impl DepthGate {
             held: None,
         }))
     }
+    /// A gate for the parts of the tool from `reach` over the tip alone: what
+    /// is below is known to fit where it goes.
+    pub(crate) fn over(
+        operation: &str,
+        tool: &crate::tool::ToolAssembly,
+        reach: f64,
+        tolerance: f64,
+    ) -> Result<Self, String> {
+        let mut depth = MoveDepth::new(operation, tool, tolerance)?;
+        depth.sections.retain(|s| s.bottom >= reach - tolerance);
+        Ok(Self { depth, held: None })
+    }
     /// The same gate for an operation that finishes what others roughed, in
     /// no levels of its own (`Flat`): a refusal then says to rough first.
     pub(crate) fn after_roughing(mut self) -> Self {

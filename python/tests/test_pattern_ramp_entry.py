@@ -72,14 +72,14 @@ class PatternRampEntryTest(unittest.TestCase):
         part = ridge()
         em10 = ToolAssembly(
             "em10",
-            EndMill("em10", diameter=10, flute_length=30, overall_length=75),
+            EndMill("em10", diameter=10, flute_length=30, overall_length=75, shank_diameter=10, center_cutting=True),
             45,
             90,
             (HolderSection(45, 90, 17.5, 17.5),),
         )
         ball = ToolAssembly(
             "ball6",
-            BallEndMill("ball6", diameter=6, flute_length=24, overall_length=80),
+            BallEndMill("ball6", diameter=6, flute_length=24, overall_length=80, shank_diameter=6),
             50,
             90,
             (HolderSection(50, 90, 17.5, 17.5),),

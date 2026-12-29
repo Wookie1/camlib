@@ -21,6 +21,7 @@
 //! [`place_on_rulings`] is the same placement for other operations, such as
 //! radial walls round a rotary axis (7.3).
 use crate::{
+    indexed::IndexedSetup,
     kinematics::{Pose, PoseMove, angle_between, turn_between},
     motion::{
         AxisLaw, Coolant, Curve, Event, MIN_LINE_MM, Motion, MoveKind, SpindleDirection, Vec3,
@@ -641,6 +642,31 @@ impl Course {
         self.moves.push((kind, self.at, to, feed));
         self.at = to;
     }
+    fn motions(self, op: &SwarfOperation, first_id: u64) -> Result<Vec<Motion>, String> {
+        let mut motions = vec![];
+        let mut id = first_id;
+        for (kind, from, to, feed) in self.moves {
+            let axis = if [from, to].iter().all(|p| angle_between(p.axis, Z) < 1e-12) {
+                AxisLaw::Fixed
+            } else {
+                turn_between(from.axis, to.axis)?
+            };
+            motions.push(Motion {
+                id,
+                operation: op.id.clone(),
+                tool: op.tool.clone(),
+                kind,
+                curve: Curve::Line {
+                    start: from.tip,
+                    end: to.tip,
+                },
+                feed_mm_min: feed,
+                axis,
+            });
+            id = id.checked_add(1).ok_or("motion ID budget exhausted")?;
+        }
+        Ok(motions)
+    }
 }
 
 /// The stock's box and the tool, for travel outside the cut.
@@ -765,33 +791,46 @@ impl SwarfPlan {
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        Self::prepare_in(op, assembly, spec, (initial, first_id), None, cancel)
+    }
+    /// The same in a run whose setup may say which machine it runs on, so that
+    /// the way to the wall stays within the travel of its linear axes.
+    pub(crate) fn prepare_in(
+        op: SwarfOperation,
+        assembly: &ToolAssembly,
+        spec: &StockSpec,
+        (initial, first_id): (Vec3, u64),
+        setup: Option<&IndexedSetup>,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
         spec.grid()?;
         let tool = assembly.prepare()?;
         check(&op, assembly, spec, initial, first_id)?;
         let body = Body::of(tool.cutter(), op.allowance_mm)?;
         let laid = lay_within(&op, tool.cutter(), &body, cancel)?;
-        let course = drive(&op, &tool, spec, initial, &laid)?;
-        let mut motions = vec![];
-        let mut id = first_id;
-        for (kind, from, to, feed) in course.moves {
-            let axis = if [from, to].iter().all(|p| angle_between(p.axis, Z) < 1e-12) {
-                AxisLaw::Fixed
-            } else {
-                turn_between(from.axis, to.axis)?
+        let mut motions = drive(&op, &tool, spec, initial, &laid, None)?.motions(&op, first_id)?;
+        if let Some(setup) = setup {
+            // The table turns under the tool before it leans, the tip held to
+            // the work: far from the table's axis, at a tool changer, that
+            // carries the linear axes out of their travel. The tool then goes
+            // over upright and turns where they have the room.
+            let fits = |motions: &[Motion]| {
+                let n = motions.iter().take_while(|m| m.kind == MoveKind::Rapid);
+                setup.has_travel_for(assembly, &motions[..n.count()], cancel)
             };
-            motions.push(Motion {
-                id,
-                operation: op.id.clone(),
-                tool: op.tool.clone(),
-                kind,
-                curve: Curve::Line {
-                    start: from.tip,
-                    end: to.tip,
-                },
-                feed_mm_min: feed,
-                axis,
-            });
-            id = id.checked_add(1).ok_or("motion ID budget exhausted")?;
+            if !fits(&motions) {
+                let beside = laid.leads.first().and_then(|[onto, _]| onto.first());
+                let travel = Travel::new(&tool, spec, op.approach_mm, op.clearance_z_mm);
+                let beside = beside.map(|p| travel.out(p).tip).map(|t| [t[0], t[1]]);
+                for place in [beside, setup.table_axis()].into_iter().flatten() {
+                    let other = drive(&op, &tool, spec, initial, &laid, Some(place))?;
+                    let other = other.motions(&op, first_id)?;
+                    if fits(&other) {
+                        motions = other;
+                        break;
+                    }
+                }
+            }
         }
         let mut report = SwarfReport {
             strategy: "swarf",
@@ -1283,13 +1322,16 @@ fn lay(
 }
 
 /// The moves: over the stock, down the tool's axis beside the wall, onto it,
-/// along it, off it and back up the axis, for each depth.
+/// along it, off it and back up the axis, for each depth. `turn_over`: where
+/// the tool goes upright before it turns to the first of them; None: it turns
+/// on the way.
 fn drive(
     op: &SwarfOperation,
     tool: &PreparedAssembly,
     spec: &StockSpec,
     initial: Vec3,
     laid: &Laid,
+    turn_over: Option<[f64; 2]>,
 ) -> Result<Course, String> {
     let travel = Travel::new(tool, spec, op.approach_mm, op.clearance_z_mm);
     let mut course = Course {
@@ -1312,6 +1354,15 @@ fn drive(
         let end = |p: &Pose| along(p.tip, p.axis, height);
         op.feed_mm_min * tip / tip.max(norm(sub(end(to), end(from))))
     };
+    if let (Some([x, y]), Some([onto, _])) = (turn_over, laid.leads.first())
+        && let Some(first) = onto.first()
+    {
+        let high = travel.height(&course.at, &travel.out(first));
+        for [x, y] in [[initial[0], initial[1]], [x, y]] {
+            let tip = [x, y, high];
+            course.go(MoveKind::Rapid, Pose { tip, axis: Z }, None);
+        }
+    }
     for ((track, [onto, away]), by) in laid.tracks.iter().zip(&laid.leads).zip(&laid.ways) {
         let (Some(first), Some(last)) = (onto.first(), away.last()) else {
             return Err("a pass has no leads".into());

@@ -23,7 +23,11 @@ from camlib.tools import EndMill, HolderSection, ToolAssembly
 from camlib.verification import MaterialCheck, StreamChecks
 
 MILL = ToolAssembly(
-    "em4", EndMill("em4", diameter=4, flute_length=12, overall_length=50), 25, 90, (HolderSection(25, 90, 10, 15),)
+    "em4",
+    EndMill("em4", diameter=4, flute_length=12, overall_length=50, shank_diameter=4, center_cutting=True),
+    25,
+    90,
+    (HolderSection(25, 90, 10, 15),),
 )
 
 

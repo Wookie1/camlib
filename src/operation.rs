@@ -296,11 +296,39 @@ impl OperationPlan {
             other => Self::prepare(other, tool, stock.spec(), initial, first_id, cancel),
         }
     }
+    /// `prepare_with_stock` for holes with no stock over `top` in them, in a
+    /// setup where stock stands higher beside them (`crate::holes::under`).
+    fn prepare_on_side(
+        op: Operation,
+        tool: &ToolAssembly,
+        stock: &Stock,
+        top: f64,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let cancel = &Signal(cancel);
+        let (op, spec, top) = (hole_limits(op, tool)?, stock.spec(), Some(top));
+        probe_only_probes(&op, tool)?;
+        match op {
+            Operation::Bore(p) => Ok(Self::Bore(Box::new(BorePlan::prepare_from(
+                p, tool, spec, top, initial, first_id, cancel,
+            )?))),
+            Operation::Reaming(p) => Ok(Self::Reaming(Box::new(ReamingPlan::prepare_from(
+                p, tool, spec, top, initial, first_id, cancel,
+            )?))),
+            Operation::ThreadMill(p) => Ok(Self::ThreadMill(Box::new(
+                ThreadMillPlan::prepare_from(p, tool, spec, top, initial, first_id, cancel)?,
+            ))),
+            // Drilling and tapping are held to the stock itself.
+            other => Self::prepare_with_stock(other, tool, stock, initial, first_id, cancel),
+        }
+    }
     /// Resolve declared drilling dependencies from the complete source run.
     pub(crate) fn prepare_in_run(
         manifest: &crate::stream::StreamManifest,
         index: usize,
-        stock: &Stock,
+        (stock, solid): (&Stock, Option<&crate::dexel::DexelStock>),
         initial: Vec3,
         first_id: u64,
         cancel: &impl CancelSignal,
@@ -310,7 +338,7 @@ impl OperationPlan {
             .get(index)
             .ok_or("operation index missing")?
             .clone();
-        let report = crate::holes::preparation_report(manifest, index, cancel)?;
+        let report = crate::holes::preparation_on(manifest, index, Some((stock, solid)), cancel)?;
         let tool = manifest
             .tools
             .iter()
@@ -319,17 +347,40 @@ impl OperationPlan {
         if let Operation::Drilling(d) = &mut op {
             d.preparation = None;
         }
+        // Holes in a side the block is tilted for start from that side.
+        let under = (manifest.indexed.as_ref())
+            .filter(|s| s.slanted())
+            .and_then(|_| crate::holes::under(&op, tool, stock));
+        if let Some(under) = under {
+            op.feed_from(under.plane);
+        }
         let lifts = manifest.lifts(&op);
         let id = op.id().to_string();
-        let mut plan = Self::prepare_with_stock(op, tool, stock, initial, first_id, cancel)
-            .map_err(|refusal| {
-                // A cancelled plan is no refusal of the operation.
-                if cancel.is_cancelled() {
-                    refusal
-                } else {
-                    named_refusal(&id, refusal)
+        let made = match op {
+            Operation::Swarf(p) => crate::multiaxis::swarf::SwarfPlan::prepare_in(
+                p,
+                tool,
+                stock.spec(),
+                (initial, first_id),
+                manifest.indexed.as_ref(),
+                &Signal(cancel),
+            )
+            .map(|plan| Self::Swarf(Box::new(plan))),
+            op => match under {
+                Some(under) => {
+                    Self::prepare_on_side(op, tool, stock, under.top, initial, first_id, cancel)
                 }
-            })?;
+                None => Self::prepare_with_stock(op, tool, stock, initial, first_id, cancel),
+            },
+        };
+        let mut plan = made.map_err(|refusal| {
+            // A cancelled plan is no refusal of the operation.
+            if cancel.is_cancelled() {
+                refusal
+            } else {
+                named_refusal(&id, refusal)
+            }
+        })?;
         if let Self::Drilling(d) = &mut plan {
             d.set_preparation_report(report);
         }

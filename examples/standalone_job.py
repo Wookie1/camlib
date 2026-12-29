@@ -58,7 +58,14 @@ def end_mill_assembly(id, diameter):
     """A flat end mill held 30 mm out of a 4 mm radius holder (gauge length 60 mm)."""
     return ToolAssembly(
         id,
-        EndMill(f"em{diameter:g}", diameter=diameter, flute_length=20, overall_length=50),
+        EndMill(
+            f"em{diameter:g}",
+            diameter=diameter,
+            flute_length=20,
+            overall_length=50,
+            shank_diameter=diameter,
+            center_cutting=True,
+        ),
         stickout_mm=30,
         gauge_length_mm=60,
         holders=(HolderSection(z_min_mm=30, z_max_mm=60, radius_min_mm=4, radius_max_mm=4),),
@@ -133,7 +140,16 @@ def build_rest_job(width=10, *, revision=1, rough_floor=3, small_diameter=2):
     setup = job.setups[0]
     large = setup.tools[0]
     small = replace(
-        large, id="mill2", cutter=EndMill("rest-mill", diameter=small_diameter, flute_length=20, overall_length=50)
+        large,
+        id="mill2",
+        cutter=EndMill(
+            "rest-mill",
+            diameter=small_diameter,
+            flute_length=20,
+            overall_length=50,
+            shank_diameter=small_diameter,
+            center_cutting=True,
+        ),
     )
     rough = replace(setup.operations[1], floor_z_mm=rough_floor)
     rest = RestPocket(

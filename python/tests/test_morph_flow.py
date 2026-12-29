@@ -275,7 +275,7 @@ class MorphFlowTest(unittest.TestCase):
         paths = flow_paths(face, stepover_mm=0.8, ball_radius_mm=ball)
         tool = camlib.ToolAssembly(
             "ball6",
-            camlib.BallEndMill("ball6", diameter=6, flute_length=24, overall_length=80),
+            camlib.BallEndMill("ball6", diameter=6, flute_length=24, overall_length=80, shank_diameter=6),
             50,
             90,
             (camlib.HolderSection(50, 90, 17.5, 17.5),),

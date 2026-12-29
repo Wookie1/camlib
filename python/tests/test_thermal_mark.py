@@ -97,7 +97,9 @@ def job(operations, tool, initial=(0, 0, 40)):
 
 
 def marked_job(tool=None, *, mark_power=100, cut_power=100, **mark_options):
-    tool = tool or camlib.Torch("torch", kerf_width=1.5)
+    tool = tool or camlib.Torch(
+        "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+    )
     return job((mark(tool, power=mark_power, **mark_options), cut(tool, power=cut_power)), tool)
 
 
@@ -124,8 +126,12 @@ DECLARED = dict(
 
 def scribed_job_and_machine(offset):
     q = example("qtplasmac_post")
-    torch = camlib.Torch("torch", kerf_width=1.5)
-    scribe = camlib.Torch("scribe", kerf_width=MARK_WIDTH)
+    torch = camlib.Torch(
+        "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+    )
+    scribe = camlib.Torch(
+        "scribe", kerf_width=MARK_WIDTH, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+    )
     stroke = replace(mark(scribe, scribe_offset_mm=offset), tool_number=2, length_register=2)
     j = job((stroke, cut(torch)), torch)
     change = camlib.ToolChangeInPlace(xy_offsets_mm={"torch": (0, 0), "scribe": offset})
@@ -246,12 +252,16 @@ class ThermalMarkTest(unittest.TestCase):
         self.assertEqual(cell(result["heights"], (20 - 0.75, 60)), (0, 0))
 
     def test_marking_after_the_cut_is_refused(self):
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         with self.assertRaisesRegex(SimulationError, "part 0 is already cut.*before the cut"):
             run(job((cut(tool), mark(tool)), tool))
 
     def test_a_mark_off_its_part_is_refused_unless_asked(self):
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         for path, message in (
             (line((98, 40), (102, 40)), "outside every part"),  # in the bolt hole
             (line((25, 60), (15, 60)), "not proven inside part 0"),  # across the edge
@@ -268,7 +278,9 @@ class ThermalMarkTest(unittest.TestCase):
         # A milling cutter cannot mark.
         mill = camlib.ToolAssembly(
             "mill",
-            camlib.EndMill("mill", diameter=6, flute_length=20, overall_length=60),
+            camlib.EndMill(
+                "mill", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True
+            ),
             30,
             45,
             (camlib.HolderSection(30, 45, 12, 12),),
@@ -332,7 +344,9 @@ class ThermalMarkTest(unittest.TestCase):
 
     def test_a_laser_marks_with_its_power_word(self):
         """beam_mark="power": the same beam word at the marking power."""
-        laser = camlib.LaserHead("laser", kerf_width=0.2)
+        laser = camlib.LaserHead(
+            "laser", kerf_width=0.2, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80
+        )
         j = job(
             (
                 mark(laser, power=12),
@@ -383,7 +397,9 @@ class ThermalMarkTest(unittest.TestCase):
         from camlib.motion import Line, Motion, Program, ToolChange, WorkOffset
         from camlib.post import post_program
 
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         j = marked_job(tool)
         a, b = (10.0, 10.0, 8.0), (30.0, 10.0, 8.0)
 
@@ -425,7 +441,9 @@ class ThermalMarkTest(unittest.TestCase):
         from camlib.motion import Line, Motion, Program, ToolChange, WorkOffset
         from camlib.posted import PostedRun
 
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         j = marked_job(tool)
         z = THICKNESS + MARK_HEIGHT
         start = (0.0, 0.0, 40.0)
@@ -493,7 +511,9 @@ class ThermalMarkTest(unittest.TestCase):
         from camlib.simulation import Simulation
 
         grbl = example("grbl_post")
-        laser = camlib.LaserHead("laser", kerf_width=0.2)
+        laser = camlib.LaserHead(
+            "laser", kerf_width=0.2, nozzle_diameter=3, nozzle_length=15, body_diameter=25, body_length=80
+        )
         j = job(
             (
                 mark(laser, power=15),
@@ -607,7 +627,9 @@ class ThermalMarkTest(unittest.TestCase):
 
     def test_qtplasmac_marks_with_declared_materials(self):
         q = example("qtplasmac_post")
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         j = marked_job(tool)
 
         def table(**declared):
@@ -662,7 +684,9 @@ class ThermalMarkTest(unittest.TestCase):
 
     def test_plasma_posts_without_a_marking_method_refuse(self):
         """Centroid and WinCNC: no marking method is declared for them."""
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         j = job((mark(tool), cut(tool)), tool, initial=(0, 0, THICKNESS + MARK_HEIGHT))
         for name, post_class, decoder in (
             ("centroid_plasma_post", "CentroidPlasmaPost", "CentroidPlasmaDecoder"),
@@ -679,7 +703,9 @@ class ThermalMarkTest(unittest.TestCase):
 
 class ThermalMarkDefinitionTest(unittest.TestCase):
     def test_definition_and_recipe_scope(self):
-        tool = camlib.Torch("torch", kerf_width=1.5)
+        tool = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         data = mark(tool).to_dict()
         self.assertEqual(data["kind"], "thermal_mark")
         self.assertEqual(data["tool"], "torch")

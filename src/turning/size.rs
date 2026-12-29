@@ -6,7 +6,7 @@
 //! thickness s. The thickness is applied with the body (`body.rs`); this
 //! module applies d and m to the insert's outline.
 //!
-//! Sources (read for this module; see docs/operations.md):
+//! Sources (read for this module; see docs/operations/turning-tools.md):
 //! - ISO 1832:2017, 5.3 "Symbol for tolerance class", as shown in the
 //!   standard's public preview (standards.iteh.ai sample of ISO 1832:2017):
 //!   table 3 (classes A, F, C, H, E, G, J, K, L, M, N, U: tolerances on d,

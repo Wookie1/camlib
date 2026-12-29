@@ -21,12 +21,12 @@ job = MillTurnJob(
     id="shaft", stock=stock, turning=turning_setup, tools=(turning_tool,),
     live_tools=(LiveTool(drill, 5, 5, "radial"), LiveTool(mill, 6, 6, "radial"), LiveTool(small, 7, 7, "axial")),
     operations=(
-        camlib.TurnFace(...), camlib.TurnRough(...),
-        Mill(camlib.Drilling("cross-hole", "drill", ((0, -10),), depth_z_mm=-12, clearance_z_mm=25, ...),
+        facing, roughing,                               # camlib.TurnFace(...), camlib.TurnRough(...)
+        Mill(camlib.Drilling("cross-hole", "drill", ((0, -10),), depth_z_mm=-12, clearance_z_mm=25, **drilling),
              Radial((90,))),
-        CentrelinePasses(id="keyway", tool="mill", angles_deg=(0,), ...),
-        Mill(camlib.Drilling("bolts", "small", bolt_circle(6, 24), ...), Face()),
-        camlib.TurnFinish(...),
+        CentrelinePasses(id="keyway", tool="mill", angles_deg=(0,), **keyway),
+        Mill(camlib.Drilling("bolts", "small", bolt_circle(6, 24), **bolts), Face()),
+        finishing,                                      # camlib.TurnFinish(...)
     ),
     initial_position_mm=(80, 50), axes=axes, cell_size_mm=0.25, tolerance_mm=0.005,
     tool_change_position_mm=(120, 80),
@@ -50,7 +50,8 @@ comes under the tool at C -90.
 
 ## Where an operation runs
 
-`Mill(operation, place)` runs one of camlib's milling operations at a place:
+`Mill(operation, place)` runs one of camlib's milling operations at a place. Take the
+places from `camlib.millturn`: `camlib.Radial` is a surface finishing operation.
 
 | Place | The operation's x, y, z | Notes |
 |---|---|---|
@@ -84,14 +85,14 @@ not count as stock above the work.
   face by C and X each bore is brought under the tool by C and bored with C
   held, so the edge points along X at every one of them.
 - **Work wrapped round the diameter**: `camlib.Wrap` at `Round`, its axis
-  `SpindleAxis()`:
-
-  ```python
-  drawn = camlib.Trace("mark", engraver, paths, top_z_mm=0, depth_z_mm=-0.2, ...)
-  Mill(camlib.Wrap(drawn, SpindleAxis(), radius_mm=15, stock_radius_mm=20), Round())
-  ```
+  `SpindleAxis()` (below).
 - **Face pockets, contours, engraving**: `Pocket`, `Contour`, `Trace`,
   `VCarve` at `Face`.
+
+```python
+drawn = camlib.Trace("mark", engraver, paths, top_z_mm=0, depth_z_mm=-0.2, **engraving)
+Mill(camlib.Wrap(drawn, SpindleAxis(), radius_mm=15, stock_radius_mm=20), Round())
+```
 
 ## On the face by C and X
 
@@ -151,7 +152,7 @@ checks on the safe side.
 Every milling operation knows what the ones before it emptied with the tool
 standing the same way, whatever was cut in between (#739). So a floor deeper
 than the flutes is roughed at every place first and finished after, as in
-[one setup](operations.md).
+[one setup](operations/common.md#deeper-than-the-flutes).
 
 `plan.ray(axis, at)` shows the material along a ray, `plan.report()` the
 volumes and every operation's report. With `part` (a `SurfaceMesh`) and
@@ -193,13 +194,13 @@ and the decoder refuses one that does not.
 
 That rapid sets out from wherever the change leaves the new tip. The job says where
 that is, for turning and live tools alike, as a lathe setup does
-([Lathe tool changes](operations.md#lathe-tool-changes)):
+([Lathe tool changes](operations/turning-tool-changes.md)):
 
 | The machine at a tool change | `MillTurnJob(tool_change=...)` | Asked of each tool |
 |---|---|---|
 | The turret turns where it stands | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))`: no tool's tip is further than that from any other's | nothing |
 | The same, placed exactly | `TurnToolChange.carriage_kept()` | `carriage_to_tip_mm` of `TurnToolSetting` and `LiveTool` |
-| The control takes the turret to a place of its own first | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))`: a tool's tip is at the first there, and no other tool's is further than the second from it ([how it is checked](operations.md#a-machine-position-within-a-stated-bound)) | nothing |
+| The control takes the turret to a place of its own first | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))`: a tool's tip is at the first there, and no other tool's is further than the second from it ([how it is checked](operations/turning-tool-changes.md#a-machine-position-within-a-stated-bound)) | nothing |
 | The same, placed exactly | `TurnToolChange.machine_position(radius_mm, z_mm)` | `carriage_to_tip_mm` of `TurnToolSetting` and `LiveTool` |
 
 The whole tool, its holder too, is then checked everywhere between there and where

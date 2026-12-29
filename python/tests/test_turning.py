@@ -318,7 +318,7 @@ class TurningTest(unittest.TestCase):
         self.assertEqual(written["material"]["residual"]["definite_cells"], len(corner))
 
     def test_a_negative_insert_on_its_catalogue_seat_faces_roughs_and_finishes(self):
-        # The example of docs/operations.md, "Turning": a CNMG insert (no
+        # The example of docs/operations/turning.md, "A lathe setup": a CNMG insert (no
         # clearance of its own) on a PCLNR holder, whose seat tilts it -6
         # degrees in rake and in inclination, the values a holder catalogue
         # prints. The tilt is what backs both flanks off the work. With the

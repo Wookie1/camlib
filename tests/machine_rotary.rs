@@ -6,7 +6,7 @@ use camlib::{
     kinematics::{Joints, Kinematics, RotaryJoint, Side},
     machine::*,
     motion::*,
-    post::{AxisMove, Checked, Line},
+    post::{AxisMove, Checked, Line, RotaryWay},
     stream::StreamManifest,
     tool::{PreparedAssembly, ToolAssembly},
     verification::Status,
@@ -1186,6 +1186,7 @@ fn posted(
             axis_move,
             machine_mm: None,
             offset_turns: None,
+            rotary_ways: None,
         },
     )
 }
@@ -1308,6 +1309,137 @@ fn the_first_turn_is_checked_before_there_is_a_tool() {
     let beyond: Vec<_> = r.findings.iter().map(|f| f.bodies[0].as_str()).collect();
     assert_eq!(beyond, ["axis_a", "axis_z"], "{r:?}");
     assert!(r.findings.iter().all(|f| f.kind == "machine_travel"));
+}
+
+/// A clamp out on the part's -Y side: with the table at A 90 it stands under
+/// the head, up to Z69.03, and the head's face is at the spindle's Z.
+fn swinging() -> Model {
+    let clamp = cube([-1., -69., -2.], [1., -61., 2.]);
+    let mut m = trunnion(0., vec![body("clamp", "fixture", Mount::Workpiece, clamp)]);
+    let joint = &mut m.kinematics.as_mut().unwrap().joints[0];
+    (joint.travel_rad, joint.wraps) = (None, true);
+    m
+}
+fn letters() -> Value {
+    json!({"axes": ["X", "Y", "Z"], "parentheses_comments": true,
+        "commands": [{"effect": "rapid", "code": "G0"}]})
+}
+/// A block that turns A alone.
+fn a_word(n: usize, degrees: f64, way: Option<RotaryWay>) -> (Line, Checked) {
+    let to = AxisMove {
+        linear_mm: [None; 3],
+        rotary_rad: [Some(degrees.to_radians()), None],
+        independent: false,
+    };
+    let (block, mut check) = posted(n, &format!("G0 A{degrees}"), None, vec![], None, Some(to));
+    check.rotary_ways = way.map(|w| [Some(w), None]);
+    (block, check)
+}
+fn t1(n: usize, tip: Vec3) -> (Line, Checked) {
+    let change = Event::ToolChange {
+        tool: "t1".into(),
+        number: 1,
+        length_register: 1,
+        position_after_mm: tip,
+    };
+    posted(n, "T1 M6", None, vec![change], None, None)
+}
+fn to_z(n: usize, z: f64) -> (Line, Checked) {
+    let to = AxisMove {
+        linear_mm: [None, None, Some(z)],
+        rotary_rad: [None; 2],
+        independent: false,
+    };
+    posted(n, &format!("G53 G0 Z{z}"), None, vec![], None, Some(to))
+}
+
+/// The program names the table's angle before it has a tool, where the table
+/// stands already, and leaves it turned. Run again it turns it back there,
+/// the way the control goes, past the clamp or not.
+#[test]
+fn a_second_run_turns_the_table_back_where_the_program_names_it() {
+    let m = swinging();
+    let start = |z: f64| [0., 0., z - 25.];
+    let run = |z: f64, ends: f64, way: Option<RotaryWay>| {
+        let mut m = m.clone();
+        m.initial_axes_mm[2] = z;
+        let mut s = session_of(&m, &WorkFrame::identity(), start(z), letters()).unwrap();
+        let blocks = vec![
+            to_z(1, z),
+            a_word(2, 0., way),
+            t1(3, start(z)),
+            told(4, "G0 Z135", start(z), [0., 0., 135.], Some(false), None),
+            a_word(5, ends, None),
+        ];
+        read(&mut s, blocks).unwrap();
+        let r = s.finish(1, &NEVER).unwrap().clone();
+        assert!(r.complete);
+        assert!(
+            r.findings.iter().all(|f| f.kind == "second_run"
+                && f.route.as_deref() == Some("second_run")
+                && f.bodies == ["clamp", "head"]
+                && f.detail.contains("as the rotary axes turn back to where the program starts: the run before ends with t1")
+                && f.detail.contains("index_position_mm is higher")),
+            "{r:?}"
+        );
+        // Asked of the opening alone, from where the run ends, it is the same.
+        let mut s = session_of(&m, &WorkFrame::identity(), start(z), letters()).unwrap();
+        read(&mut s, vec![to_z(1, z), a_word(2, 0., way), t1(3, start(z))]).unwrap();
+        let met = s
+            .opens_again([0., 0., 160.], [ends.to_radians(), 0.], "t1", &NEVER)
+            .unwrap();
+        assert_eq!(met.len(), r.findings.len(), "{met:?} {r:?}");
+        assert!(s.finish(0, &NEVER).is_err(), "it is of no more use");
+        r.status
+    };
+    use RotaryWay::*;
+    // The head at Z60 is in the clamp's way at A 90, and at Z150 it is not.
+    assert_eq!(run(60., 135., Some(To)), Status::Violation);
+    assert_eq!(run(150., 135., Some(To)), Status::Clear);
+    // Nothing is said of the way: the angle on its endless scale.
+    assert_eq!(run(60., 135., None), Status::Violation);
+    // On to 360, or back past 90.
+    assert_eq!(run(60., 315., Some(To)), Status::Violation);
+    assert_eq!(run(60., 315., Some(Down)), Status::Violation);
+    assert_eq!(run(60., 315., Some(Shortest)), Status::Clear);
+    assert_eq!(run(60., 315., Some(Up)), Status::Clear);
+    // Whole turns on: unwound past the clamp, or nothing to do.
+    assert_eq!(run(60., 1080., Some(To)), Status::Violation);
+    assert_eq!(run(60., 1080., Some(Shortest)), Status::Clear);
+    // Half a turn: one way passes the clamp, and it may be that one.
+    assert_eq!(run(60., 180., Some(Shortest)), Status::Uncertain);
+    assert_eq!(run(150., 180., Some(Shortest)), Status::Clear);
+    // It stands there already.
+    assert_eq!(run(60., 0., Some(To)), Status::Clear);
+}
+
+/// Named after the first tool's change, which takes the spindle up to Z150.
+/// A control that has the tool may skip the change: then the table turns where
+/// the run before ended, at Z60.
+#[test]
+fn a_table_named_after_the_change_turns_back_where_that_leaves_the_spindle() {
+    let mut m = swinging();
+    m.tool_change_routes.get_mut("t1").unwrap().before_index_mm = vec![[None, None, Some(150.)]];
+    m.initial_axes_mm[2] = 150.;
+    let (high, low) = ([0., 0., 125.], [0., 0., 35.]);
+    let run = |named: bool, way: RotaryWay| {
+        let mut s = session_of(&m, &WorkFrame::identity(), high, letters()).unwrap();
+        let mut blocks = vec![t1(1, high)];
+        if named {
+            blocks.push(a_word(2, 0., Some(way)));
+        }
+        blocks.push(told(3, "G0 Z35", high, low, Some(false), None));
+        // By A -90, where the clamp is under the table: A 135 is reached clear.
+        blocks.push(a_word(4, -225., None));
+        read(&mut s, blocks).unwrap();
+        let r = s.finish(1, &NEVER).unwrap().clone();
+        assert!(r.findings.iter().all(|f| f.bodies == ["clamp", "head"]), "{r:?}");
+        r.status
+    };
+    assert_eq!(run(true, RotaryWay::To), Status::Clear);
+    assert_eq!(run(true, RotaryWay::Shortest), Status::Uncertain);
+    // Not named, where it stands is the operator's, and it is not followed.
+    assert_eq!(run(false, RotaryWay::Shortest), Status::Clear);
 }
 
 /// A posted block that is a move, read in `turns`' kind of mode and naming

@@ -137,6 +137,35 @@ class ParametricCadTest(unittest.TestCase):
         mesh = export_surface_mesh(part, max_error_mm=0.005)
         self.assertLessEqual(mesh.surface_error_mm, 0.005)
 
+    def test_a_cone_trimmed_by_twisted_walls_is_followed_as_closely_as_asked(self):
+        """The tip of an impeller's blade: a cone cut off by walls that twist. Its trims run in V, in millimetres, on a surface that moves
+        tens of millimetres a radian: they were charged as if they strayed in U, and the export was refused at every error asked for."""
+        import cadquery as cq
+
+        def section(z, turn):
+            wire = (
+                cq.Workplane("XY")
+                .moveTo(-7, -1.3)
+                .threePointArc((0, 0.2), (7, -1.3))
+                .threePointArc((8.3, 0), (7, 1.3))
+                .threePointArc((0, 2.8), (-7, 1.3))
+                .threePointArc((-8.3, 0), (-7, -1.3))
+                .close()
+                .val()
+            )
+            return wire.rotate(cq.Vector(-7, 0, 0), cq.Vector(-7, 0, 1), turn).moved(cq.Location(cq.Vector(24, 0, z)))
+
+        blade = cq.Solid.makeLoft([section(0, 0), section(31, 20)], True)
+        over = (
+            cq.Workplane("XZ").polyline([(5, 28.5), (45, 8.5), (45, 40), (5, 40)]).close().revolve(360, (0, 0), (0, 1))
+        )
+        part = cq.Workplane(obj=blade).cut(over)
+        self.assertIn("CONE", {face.geomType() for face in part.val().Faces()})
+        for error in (0.02, 0.01):
+            mesh = export_surface_mesh(part, max_error_mm=error)
+            self.assertLessEqual(mesh.surface_error_mm, error)
+            self.assertLess(len(mesh.triangles), 60_000)
+
     def test_positive_rational_weights_and_c0_join_use_valid_derivative_bounds(self):
         from OCP.gp import gp_Pnt, gp_Vec
         from OCP.Geom import Geom_BezierCurve, Geom_BSplineCurve
@@ -203,7 +232,7 @@ class ParametricCadTest(unittest.TestCase):
 
         tool = ToolAssembly(
             'ball',
-            BallEndMill('bit', diameter=3, flute_length=20, overall_length=40),
+            BallEndMill('bit', diameter=3, flute_length=20, overall_length=40, shank_diameter=3),
             25,
             50,
             (HolderSection(25, 50, 4, 4),),

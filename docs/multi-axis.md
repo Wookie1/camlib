@@ -1,5 +1,11 @@
 # Multi-axis machining: the mathematics and the delivery plan
 
+> **Design notes.** Nothing here is needed to use camlib. To write a job, read the
+> [multi-axis guide](multi-axis-guide.md); for an operation, [Several setups on one
+> stock](operations/setups.md), [Work round a rotary axis](operations/rotary.md) and
+> [Five-axis milling](operations/five-axis.md); for a control,
+> [Rotary control settings](rotary-control-settings.md).
+
 This is the plan for 3+1, 3+2, continuous 4-axis and simultaneous 5-axis
 work in camlib, with mill-turn and bevel cutting as they follow from it
 (issues #2, #3, #4, #5, #6, #15, #19). It is written to be built from
@@ -26,21 +32,21 @@ angle `t` about the unit vector `u` by the right-hand rule:
 
 ## Contents
 
-1. What exists
-2. Kinematics
-3. Motion between samples
-4. Feeds and dynamics
-5. Swept volume and stock
-6. 3+1 and 3+2 (#3, #5)
-7. Continuous 4-axis (#4)
-8. 5-axis simultaneous (#6)
-9. Mill-turn (#15) and bevel cutting (#19)
-10. Posting and decoding
-11. Verification
-12. What we deliver, in order
-13. Open questions
-14. What was run
-15. Sources
+1. [What exists](#1-what-exists)
+2. [Kinematics](#2-kinematics)
+3. [Motion between samples](#3-motion-between-samples)
+4. [Feeds and dynamics](#4-feeds-and-dynamics)
+5. [Swept volume and stock](#5-swept-volume-and-stock)
+6. [3+1 and 3+2 (#3, #5)](#6-31-and-32-3-5)
+7. [Continuous 4-axis (#4)](#7-continuous-4-axis-4)
+8. [5-axis simultaneous (#6)](#8-5-axis-simultaneous-6)
+9. [Mill-turn (#15) and bevel cutting (#19)](#9-mill-turn-15-and-bevel-cutting-19)
+10. [Posting and decoding](#10-posting-and-decoding)
+11. [Verification](#11-verification)
+12. [What we deliver, in order](#12-what-we-deliver-in-order)
+13. [Open questions](#13-open-questions)
+14. [What was run](#14-what-was-run)
+15. [Sources](#15-sources)
 
 ---
 
@@ -760,7 +766,7 @@ Rules that follow, each **Proven** from the quoted definition:
   block planned at the machine's highest path feed or axis speed, for the
   way between its rounded words. The dialect declares the largest F
   (Haas: 45000) and a block shorter than `F_tip / F_max` is merged or, if
-  it cannot be, refused by name.
+  it cannot be, written with that F, which runs it slower than planned (10.5).
 - **Tool-centre-point mode, `G94`.** `F = F_tip`: the controlled point is
   the tip and the feed is its speed in the programmed coordinates. This is
   the definition for LinuxCNC (the programmed XYZ are work coordinates
@@ -1156,6 +1162,9 @@ a tool change):
 2. the rotary move: law P4, a rapid, the linear joints held;
 3. the approach to the next setup's start, in that setup.
 
+From a table that a turning tool left elsewhere than the setup's own angles the
+post goes the same way from where the joints stand, and the replay proves it (6.4).
+
 A head that leans (`IndexedSetup::leans`) has its setup's Z aslant of the
 machine's. From the start, or a tool change, at the top of the machine's
 travel, a way over the work that is level in the setup climbs on the
@@ -1242,6 +1251,18 @@ so `q(s) = Rw Fr w(s) + constant`: a rigid image of the setup's tip curve.
   point, `G254`) has the axes off by `R e`, and nothing is left between
   the two. The machine check bounds what the posted block's mode does
   (`Checked.offset_turns`), and either where it is not known.
+- *After a tool that turned.* With the tool along the setup's Z on a table
+  about that direction the table's angle is free, and an operation whose axis
+  turned leaves it where its cut ended (2.5). The next operation is planned,
+  and held to the travel, at the setup's own angles. A tip at the distance `r`
+  from the table's axis is `2 r sin(Δ/2)` elsewhere on the machine for an angle
+  `Δ` off: from a changer 300 mm away and 67° off, 331 mm, beyond the end of
+  an axis. The post therefore turns the joints back to the setup's angles
+  before each operation (`RotaryPostEngine._back_to_setup`): the linear axes
+  stand while they turn, so they leave no travel, and the way over the work is
+  the planned one. Upright moves of the turning operation itself stay on the table
+  as it stands and are read as moves of the joints held there (`AxisJoints` with
+  equal ends), so that the replay holds them to the travel where they are made.
 - *Machine positions.* A `G53` block names the axes' own positions: no
   offset has a part in it, so the axis stands there exactly
   (`Checked.machine_mm`) until a block commands it to a work position. The
@@ -2255,13 +2276,8 @@ compares with the plan like any block.
 
 ### 10.5 What cannot be posted
 
-| Case | Reason |
-|---|---|
-| Cutter radius compensation (`G41`/`G42`) in a block where a rotary joint moves | the controllers' manuals read define it in a plane with the tool along that plane's normal; none defines it for a turning tool axis. Inside an indexed setup on a table machine it works as today. Refused: the controller's manual rules it out |
-| A canned cycle with rotary motion, or in a plane that is not a principal plane of the mode in force | LinuxCNC forbids the first; the second has no word. Written as its moves instead (existing mechanism), not refused |
-| An arc or helix not in a principal plane of the mode in force | lowered to checked lines (existing mechanism), not refused |
-| A `G93` block shorter than `F_tip / F_max` that cannot join a neighbour | the controller's largest F word: written with that word, so the block runs slower than planned; not refused |
-| Any word whose semantics were not read in its control's manual | would risk hitting the machine: an unread word is a guess (AGENTS.md rule 1) |
+The cases, why, and what is done in each: refused, written as something else, or
+written slower. They are in [Rotary control settings](rotary-control-settings.md#what-cannot-be-posted).
 
 ### 10.6 Rounding
 

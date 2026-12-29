@@ -10,7 +10,8 @@ WinCNC's own plasma posts (SheetCAM "WinCNC Plasma THC", Fusion
 ```python
 import wincnc_plasma_post as w
 
-torch = camlib.Torch("torch", kerf_width=1.5)
+torch = camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20,
+                     body_diameter=30, body_length=150)  # your torch's drawing
 # camlib assumes nothing about the machine: declare it.
 declared = dict(
     output_units="mm",
@@ -97,7 +98,7 @@ control. How the control takes it is declared, as the table's owner knows it:
 | Declared | Written | Source |
 | --- | --- | --- |
 | `control_kerf="g41"` | `G41 O<kerf/2>` on a block of its own before each straight lead-in, `G40` on its own before each straight lead-out; `O` in output units at the linear resolution | WinCNC Users Guide, Controller 3.1, revision 3.1.04, pp. 138-139: "G41 Cutter Compensation Left - G41 O# ... Starts to the left on the first move. O# is the compensation amount on machines without a tool changer", G42 likewise to the right, "G40 Cutter Compensation Off". ShopSabre's own plasma post (Autodesk post library, "shopsabre plasma", $Revision 44226, lines 490-504) writes `G41 O<kerfWidth/2>` alone, then the G1 lead-in, and `G40` alone, and refuses a compensation change on a rapid or an arc |
-| `control_kerf="material", material_kerf_mm=...` | No compensation word | **The owner's declaration of their control**, not a WinCNC manual fact: the control applies half the kerf of the material setup chosen at it, to the left of travel, from the first move after the torch fires (`M61`) to the last before it goes off (`M62`), and the parts come out on size. Only cuts planned with `compensation="control"` can be cut on such a table: loops, and crop and skeleton cuts, which are written half a kerf to the right for the control to offset too (#718; [operations](operations.md)). No chain or micro-joint cuts, in the usual direction (`reverse=False`), with the torch's kerf equal to `material_kerf_mm` |
+| `control_kerf="material", material_kerf_mm=...` | No compensation word | **The owner's declaration of their control**, not a WinCNC manual fact: the control applies half the kerf of the material setup chosen at it, to the left of travel, from the first move after the torch fires (`M61`) to the last before it goes off (`M62`), and the parts come out on size. Only cuts planned with `compensation="control"` can be cut on such a table: loops, and crop and skeleton cuts, which are written half a kerf to the right for the control to offset too (#718; [crop and skeleton cuts](operations/sheet-cutting.md#crop-and-skeleton-cuts-with-compensationcontrol)). No chain or micro-joint cuts, in the usual direction (`reverse=False`), with the torch's kerf equal to `material_kerf_mm` |
 | `control_kerf=None` (default) | | `compensation="control"` is refused |
 
 Wear compensation (`compensation="wear"`, `G41/G42 D<register>` with the head's diameter register, the control trimming
@@ -118,7 +119,7 @@ and 0.5 degrees: an arc of a larger radius turning less is cut as a line), and
 ends are closer is taken as a full circle; no documented default, so it must
 be declared, 0 where it is not set, before a compensated arc is posted).
 
-What camlib plans and checks (see [ThermalCut](operations.md)): the beam
+What camlib plans and checks (see [ThermalCut](operations/sheet-cutting.md#controller-kerf)): the beam
 path the control cuts from the written path. At an outside corner WinCNC
 joins its offset elements at their intersection (Versions Information List
 3.1.01a: arcs are offset and "a new intersection point" calculated), so the

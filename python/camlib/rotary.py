@@ -5,8 +5,7 @@ The axis is any line of the part, given in the setup's coordinates (:meth:`Rotar
 part's). It must be square to the setup's tool axis: with one rotary joint the tool stays square to it. Every operation
 here starts and ends with the tool along the setup's +Z over the axis.
 
-The mathematics is docs/multi-axis.md, section 7; what each operation does and refuses is docs/operations.md, "Round a
-rotary axis".
+The mathematics is docs/multi-axis.md, section 7; what each operation does and refuses is docs/operations/rotary.md.
 """
 
 from dataclasses import dataclass, field

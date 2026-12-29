@@ -163,6 +163,9 @@ pub struct ThreadMillPlan {
     report: ThreadMillReport,
     /// How the run splits the straight-up lift out of each pass (#441).
     lift_split: Option<crate::lift::Lifts>,
+    /// On a side the stock beside a hole may stand higher than the hole
+    /// starts: what is over the teeth and the neck is held to it.
+    move_depth: Option<crate::reach::DepthGate>,
 }
 
 /// Every stock cell touching the disk is at or below `z`.
@@ -192,13 +195,27 @@ pub(super) fn column_open(stock: &Stock, center: Point, radius: f64, z: f64) -> 
 
 impl ThreadMillPlan {
     pub fn prepare(
-        mut op: ThreadMillOperation,
+        op: ThreadMillOperation,
         assembly: &ToolAssembly,
         spec: &StockSpec,
         initial: Vec3,
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        Self::prepare_from(op, assembly, spec, None, initial, first_id, cancel)
+    }
+    /// `top`: where the depth is counted from, proven to have no stock over it
+    /// where the tool goes (`super::under`). None: the stock's top.
+    pub(crate) fn prepare_from(
+        mut op: ThreadMillOperation,
+        assembly: &ToolAssembly,
+        spec: &StockSpec,
+        top: Option<f64>,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let start = top.unwrap_or(spec.max_mm[2]);
         let tool = assembly.prepare()?;
         let def = tool.cutter().definition();
         let r = def.diameter_mm / 2.;
@@ -290,10 +307,10 @@ impl ThreadMillPlan {
                     ),
                 ),
                 (
-                    spec.max_mm[2] - op.bottom_z_mm <= reach - guard,
+                    start - op.bottom_z_mm <= reach - guard,
                     format!(
                         "depth {} below the stock top exceeds the tooth and neck reach {reach}",
-                        spec.max_mm[2] - op.bottom_z_mm
+                        start - op.bottom_z_mm
                     ),
                 ),
                 (
@@ -411,14 +428,18 @@ impl ThreadMillPlan {
             radial_schedule: op.radial_schedule,
             full_profile: op.full_profile,
         };
-        let heights = crate::heights::Heights::resolve(
+        let heights = crate::heights::Heights::over(
             op.clearance_z_mm,
             op.retract_z_mm,
             op.feed_z_mm,
-            spec.max_mm[2],
+            [spec.max_mm[2], start],
             guard,
         )?;
+        let move_depth = top
+            .map(|_| crate::reach::DepthGate::over(&op.id, assembly, reach, op.tolerance_mm))
+            .transpose()?;
         Ok(Self {
+            move_depth,
             core,
             heights,
             radius: r,
@@ -530,6 +551,17 @@ impl ThreadMillPlan {
         self.lift_split = Some(lifts);
     }
     pub fn next_motion_with_stock(
+        &mut self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Motion>, String> {
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None => self.next_planned(stock, cancel)?,
+        };
+        crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)
+    }
+    fn next_planned(
         &mut self,
         stock: &Stock,
         cancel: &impl CancelSignal,

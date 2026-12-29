@@ -19,7 +19,11 @@ def roughing_job(max_error_mm=0.005):
     from camlib.cadquery import export_surface_mesh
 
     tool = ToolAssembly(
-        "em6", EndMill("em6", diameter=6, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 5, 5),)
+        "em6",
+        EndMill("em6", diameter=6, flute_length=20, overall_length=50, shank_diameter=6, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 5, 5),),
     )
     operation = Roughing(
         "rough",

@@ -14,7 +14,13 @@ HOLES = ((8, 8), (20, 8))
 
 def tools():
     holder = (HolderSection(35, 60, 6, 6),)
-    drill = ToolAssembly("drill5", camlib.Drill("d5", diameter=5, flute_length=30, overall_length=60), 35, 60, holder)
+    drill = ToolAssembly(
+        "drill5",
+        camlib.Drill("d5", diameter=5, flute_length=30, overall_length=60, point_angle=118, shank_diameter=5),
+        35,
+        60,
+        holder,
+    )
     tap = ToolAssembly(
         "m6", Tap("m6-tap", drill_diameter=5, thread_length=12, overall_length=60, shank_diameter=6), 35, 60, holder
     )
@@ -547,11 +553,17 @@ class ReamingTest(unittest.TestCase):
     def test_reams_drilled_holes_feed_in_feed_out_and_refuses_undrilled(self):
         holder = (HolderSection(35, 60, 6, 6),)
         drill = ToolAssembly(
-            "drill5", camlib.Drill("d5", diameter=5, flute_length=30, overall_length=60), 35, 60, holder
+            "drill5",
+            camlib.Drill("d5", diameter=5, flute_length=30, overall_length=60, point_angle=118, shank_diameter=5),
+            35,
+            60,
+            holder,
         )
         reamer = ToolAssembly(
             "ream52",
-            camlib.EndMill("r52", diameter=5.2, flute_length=20, overall_length=60, center_cutting=False),
+            camlib.EndMill(
+                "r52", diameter=5.2, flute_length=20, overall_length=60, center_cutting=False, shank_diameter=5.2
+            ),
             35,
             60,
             holder,
@@ -621,11 +633,13 @@ class PocketFloorTappingTest(unittest.TestCase):
     ):
         from camlib.planar import Boundary, Component, PlanarRegion
 
-        cutter = camlib.EndMill("em6", diameter=6, flute_length=30, overall_length=80)
+        cutter = camlib.EndMill(
+            "em6", diameter=6, flute_length=30, overall_length=80, shank_diameter=6, center_cutting=True
+        )
         pocket_tool = ToolAssembly("em6", cutter, 40, 80, (HolderSection(40, 80, 3, 3),))
         drill = ToolAssembly(
             "drill5",
-            camlib.Drill("d5", diameter=5, flute_length=35, overall_length=80),
+            camlib.Drill("d5", diameter=5, flute_length=35, overall_length=80, point_angle=118, shank_diameter=5),
             40,
             80,
             (HolderSection(40, 80, 6, 6),),

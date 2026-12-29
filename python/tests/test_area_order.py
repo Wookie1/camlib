@@ -21,7 +21,11 @@ from camlib.tools import EndMill, HolderSection, ToolAssembly
 from camlib.verification import StockContactOptions, StreamChecks
 
 TOOL = ToolAssembly(
-    "em6", EndMill("em6", diameter=6, flute_length=20, overall_length=60), 30, 60, (HolderSection(30, 60, 10, 10),)
+    "em6",
+    EndMill("em6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
+    30,
+    60,
+    (HolderSection(30, 60, 10, 10),),
 )
 CUT = dict(feed_mm_min=900, plunge_mm_min=250, spindle_rpm=6000, tool_number=1, length_register=1, coolant="off")
 STARTS = (4, 38, 72)

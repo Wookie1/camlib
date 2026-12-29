@@ -37,7 +37,9 @@ def surface():
 
 
 def _ball(name, radius, stickout):
-    cutter = BallEndMill(name, diameter=2 * radius, flute_length=16, overall_length=stickout + 27, flutes=2)
+    cutter = BallEndMill(
+        name, diameter=2 * radius, flute_length=16, overall_length=stickout + 27, flutes=2, shank_diameter=2 * radius
+    )
     return ToolAssembly(name, cutter, stickout, stickout + 50, (HolderSection(stickout, stickout + 50, 20, 20),))
 
 

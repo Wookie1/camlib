@@ -18,7 +18,11 @@ def contour_job():
         part.faces(">Z").val(), name="retained-annulus", source=dict(revision="contour-1", model="CadQuery annulus")
     )
     tool = ToolAssembly(
-        "t1", EndMill("em4", diameter=4, flute_length=30, overall_length=50), 35, 60, (HolderSection(35, 60, 4, 4),)
+        "t1",
+        EndMill("em4", diameter=4, flute_length=30, overall_length=50, shank_diameter=4, center_cutting=True),
+        35,
+        60,
+        (HolderSection(35, 60, 4, 4),),
     )
     op = Contour(
         "profile",

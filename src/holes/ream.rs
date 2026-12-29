@@ -125,17 +125,34 @@ pub struct ReamingPlan {
     events: Vec<Event>,
     /// Canned mode: the moves still to make (lead-in, a hole, or the exit).
     queue: std::collections::VecDeque<Step>,
+    /// On a side the stock beside a hole may stand higher than the hole
+    /// starts: what is over the cutter and its neck is held to it.
+    move_depth: Option<crate::reach::DepthGate>,
 }
 
 impl ReamingPlan {
     pub fn prepare(
-        mut op: ReamingOperation,
+        op: ReamingOperation,
         assembly: &ToolAssembly,
         spec: &StockSpec,
         initial: Vec3,
         first_id: u64,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
+        Self::prepare_from(op, assembly, spec, None, initial, first_id, cancel)
+    }
+    /// `top`: where the depth is counted from, proven to have no stock over it
+    /// in the holes (`super::under`). None: the stock's top.
+    pub(crate) fn prepare_from(
+        mut op: ReamingOperation,
+        assembly: &ToolAssembly,
+        spec: &StockSpec,
+        top: Option<f64>,
+        initial: Vec3,
+        first_id: u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Self, String> {
+        let start = top.unwrap_or(spec.max_mm[2]);
         let tool = assembly.prepare()?;
         let def = tool.cutter().definition();
         let r = def.diameter_mm / 2.;
@@ -163,19 +180,19 @@ impl ReamingPlan {
                     ),
                 ),
                 (
-                    op.depth_z_mm >= spec.min_mm[2] && op.depth_z_mm < spec.max_mm[2],
+                    op.depth_z_mm >= spec.min_mm[2] && op.depth_z_mm < start,
                     format!(
                         "depth_z_mm {} must be within the stock Z range {}..{}",
-                        op.depth_z_mm, spec.min_mm[2], spec.max_mm[2]
+                        op.depth_z_mm, spec.min_mm[2], start
                     ),
                 ),
                 (
                     // A neck (boring bar) follows the cutter down the bore it
                     // cuts; stock contact checks it on every move.
-                    spec.max_mm[2] - op.depth_z_mm <= reach - guard,
+                    start - op.depth_z_mm <= reach - guard,
                     format!(
                         "depth {} below the stock top exceeds the reach {reach} (cutting length plus neck)",
-                        spec.max_mm[2] - op.depth_z_mm,
+                        start - op.depth_z_mm,
                     ),
                 ),
                 (
@@ -265,11 +282,11 @@ impl ReamingPlan {
             }
             core.centers = centers;
         }
-        let heights = crate::heights::Heights::resolve(
+        let heights = crate::heights::Heights::over(
             op.clearance_z_mm,
             op.retract_z_mm,
             op.feed_z_mm,
-            spec.max_mm[2],
+            [spec.max_mm[2], start],
             guard,
         )?;
         let pilot = op.pilot_diameter_mm / 2.;
@@ -290,7 +307,11 @@ impl ReamingPlan {
                 heights.feed, heights.retract
             ));
         }
+        let move_depth = top
+            .map(|_| crate::reach::DepthGate::over(&op.id, assembly, reach, op.tolerance_mm))
+            .transpose()?;
         let mut plan = Self {
+            move_depth,
             core,
             heights,
             op,
@@ -523,9 +544,18 @@ impl ReamingPlan {
         stock: &Stock,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Motion>, String> {
-        if self.op.canned_cycle {
-            return self.next_canned(stock, cancel);
-        }
+        let motion = match crate::reach::DepthGate::held(&mut self.move_depth, stock)? {
+            Some(motion) => Some(motion),
+            None if self.op.canned_cycle => self.next_canned(stock, cancel)?,
+            None => self.next_planned(stock, cancel)?,
+        };
+        crate::reach::DepthGate::admit(&mut self.move_depth, motion, stock, cancel)
+    }
+    fn next_planned(
+        &mut self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Motion>, String> {
         loop {
             self.core.check(stock, cancel)?;
             if self.phase == Phase::Done {

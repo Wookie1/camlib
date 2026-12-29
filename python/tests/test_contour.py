@@ -168,7 +168,7 @@ class ContourTest(unittest.TestCase):
 
         face_tool = ToolAssembly(
             "face8",
-            EndMill("em8", diameter=8, flute_length=30, overall_length=50),
+            EndMill("em8", diameter=8, flute_length=30, overall_length=50, shank_diameter=8, center_cutting=True),
             35,
             60,
             (HolderSection(35, 60, 5, 5),),

@@ -24,7 +24,14 @@ def job():
     mesh = export_surface_mesh(plate, source=dict(model="plate with a hole", revision="1"), max_error_mm=0.005)
     ball = ToolAssembly(
         "ball6",
-        camlib.BallEndMill("ball6c", diameter=2 * BALL_RADIUS, flute_length=13, overall_length=57, flutes=2),
+        camlib.BallEndMill(
+            "ball6c",
+            diameter=2 * BALL_RADIUS,
+            flute_length=13,
+            overall_length=57,
+            flutes=2,
+            shank_diameter=2 * BALL_RADIUS,
+        ),
         30,
         80,
         (HolderSection(30, 80, 20, 20),),

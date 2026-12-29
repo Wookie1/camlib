@@ -31,14 +31,14 @@ def square(x0, y0, x1, y1):
 def assemblies(holder_radius):
     long = ToolAssembly(
         "long",
-        EndMill("em20", diameter=20, flute_length=60, overall_length=90),
+        EndMill("em20", diameter=20, flute_length=60, overall_length=90, shank_diameter=20, center_cutting=True),
         65,
         100,
         (HolderSection(65, 100, 12, 12),),
     )
     short = ToolAssembly(
         "short",
-        EndMill("em6", diameter=6, flute_length=6, overall_length=40),
+        EndMill("em6", diameter=6, flute_length=6, overall_length=40, shank_diameter=6, center_cutting=True),
         15,
         60,
         (HolderSection(15, 60, holder_radius, holder_radius),),

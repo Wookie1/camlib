@@ -1,5 +1,5 @@
 //! Analytic ball contact and continuous clearance for downward-extruded facets.
-//! Surface uncertainty is independent of display geometry: docs/finishing.md.
+//! Surface uncertainty is independent of display geometry: docs/operations/surface-finishing.md.
 use crate::{Point, motion::Vec3, stock::CancelSignal};
 use robust::{Coord, orient2d};
 use serde::{Deserialize, Serialize};
@@ -909,7 +909,7 @@ impl PreparedSurface {
     }
     /// Exact edge extrema of one convex prism's ball-offset slice. The slice
     /// support lies on a prism-edge cross section or its analytic stationary
-    /// height, not on a sampled surface. See docs/waterline-support-plan.md.
+    /// height, not on a sampled surface. See docs/operations/waterline.md.
     pub fn slice_support(
         &self,
         index: usize,

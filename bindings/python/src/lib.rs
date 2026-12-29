@@ -3562,6 +3562,28 @@ impl MachineCrashSession {
         self.failed = false;
         Ok(())
     }
+    /// What the program meets as it is run again from there, by its opening
+    /// blocks so far (`camlib::machine::Session::opens_again`): findings as JSON.
+    #[pyo3(signature=(axes, rotary_rad, tool, cancel=None))]
+    fn opens_again(
+        &mut self,
+        py: Python<'_>,
+        axes: [f64; 3],
+        rotary_rad: [f64; 2],
+        tool: &str,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<String> {
+        if self.failed {
+            return Err(PyValueError::new_err("machine session is failed"));
+        }
+        self.failed = true;
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        py.detach(|| {
+            let found = self.inner.opens_again(axes, rotary_rad, tool, &*flag)?;
+            serde_json::to_string(&found).map_err(|e| e.to_string())
+        })
+        .map_err(PyValueError::new_err)
+    }
     fn incomplete(&self, reason: String) -> PyResult<String> {
         serde_json::to_string(&self.inner.incomplete(reason))
             .map_err(|e| PyValueError::new_err(e.to_string()))

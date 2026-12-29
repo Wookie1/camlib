@@ -29,7 +29,7 @@ def round_boss_job(*, faceted=False):
     blank = cq.Workplane("XY").box(40, 30, 4.1, centered=False).union(plane.polyline(polygon).close().extrude(3.1))
     tool = ToolAssembly(
         "mill6",
-        camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=50),
+        camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=50, shank_diameter=6, center_cutting=True),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),
@@ -126,7 +126,9 @@ class FlatFilletedBossTest(unittest.TestCase):
         )
         tool = ToolAssembly(
             "mill6",
-            camlib.EndMill("em6", diameter=6, flute_length=18, overall_length=60),
+            camlib.EndMill(
+                "em6", diameter=6, flute_length=18, overall_length=60, shank_diameter=6, center_cutting=True
+            ),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),

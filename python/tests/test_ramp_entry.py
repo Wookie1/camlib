@@ -33,7 +33,14 @@ SLOT = ((3.0, 9.5), (29.0, 14.5))
 def tool(**cutter):
     return ToolAssembly(
         't1',
-        EndMill('em4', diameter=4, flute_length=20, overall_length=50, **cutter),
+        EndMill(
+            'em4',
+            diameter=4,
+            flute_length=20,
+            overall_length=50,
+            shank_diameter=4,
+            **{'center_cutting': True, **cutter},
+        ),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),

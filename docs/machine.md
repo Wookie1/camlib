@@ -128,7 +128,7 @@ geometry shares the planner's hand,
 seat, bore and controlled-point transforms: a turning tool is checked as the
 convex solids it is made of, the insert with its clearance as its seat tilts it,
 the holder's outline over its width and a bar, or each slice of a holder given as a
-model ([Tool bodies from a model](operations.md#tool-bodies-from-a-model)). Each
+model ([Tool bodies from a model](operations/turning-tools.md#tool-bodies-from-a-model)). Each
 solid encloses its piece and passes none of its faces by more than
 `options.spatial_resolution_mm` (0.001 mm at the finest), so straight edges are where
 they are and a nose or a round insert has a few planes round it. A drill is its half
@@ -234,7 +234,7 @@ wall feeds through the stock beside it (#430). It feeds until the tool's
 lowest point is at the highest cell bound within reach of the tool, and the
 rest of the lift, which starts above every one of those cells, is a rapid
 that this rule decides (#441; see
-[Common parameters](operations.md#common-parameters)). A feed lift's cutter
+[Common parameters](operations/common.md#common-parameters)). A feed lift's cutter
 contact is decided by the exact stock kernel.
 
 Stock simulation reuses the existing native stock and turning kernels.
@@ -323,7 +323,7 @@ with that run's last tool, and the stock is the one the program began with:
 A lathe is followed the same way. Its turret stands where the last run put its last
 tool away, and turns there: the first tool's tip is off the start position by the
 difference of the two tools' offsets, and the program's first block takes it there
-([Operations](operations.md#the-first-tool-on-the-next-part)). The declared route
+([Operations](operations/turning-tool-changes.md#the-first-tool-on-the-next-part)). The declared route
 and index envelope are examined from there, and over that rapid every body: the
 turret with its other tools, what the slide carries, the tailstock, a steady rest,
 guards. The planner has held the tool's own shape to the new bar, the part and the
@@ -355,8 +355,10 @@ With rotary joints the same is done from the angles the program ends at, over th
 machine positions (`G53`) and the turns it makes before its first tool. A program
 that begins with those is brought to one place whatever it finds, but the way
 there, and the turn back with a new blank on the table, are the second run's own.
-A program that was told where its joints start (`start_rotary_deg`,
-`initial_rotary_deg`) and does not turn them all back there itself is not
+The posts name every rotary axis there for that (`RotarySetup.opening`, see
+[Postprocessors](posts.md)), and each word is followed the way the control turns
+the axis for it: unwinding whole turns, the shorter way (both ways where it is
+half a turn), or one way round. A program that does not turn them all back is not
 followed: they stand where the operator puts them, and the program's premises say
 so.
 

@@ -625,6 +625,7 @@ fn posted(header: &[&str], blocks: &[Block]) -> (Vec<camlib::post::Line>, Vec<ca
             axis_move: None,
             machine_mm: None,
             offset_turns: None,
+            rotary_ways: None,
         });
     }
     (lines, checked)
@@ -1173,6 +1174,7 @@ fn posted_cycle(
             axis_move: None,
             machine_mm: None,
             offset_turns: None,
+            rotary_ways: None,
         });
     }
     assert!(after.is_empty(), "the cycle is the last block here");
@@ -1273,6 +1275,7 @@ fn rapids(blocks: &[(&str, Vec3)]) -> (Vec<camlib::post::Line>, Vec<camlib::post
         axis_move: None,
         machine_mm: None,
         offset_turns: None,
+        rotary_ways: None,
     };
     let mut at = [0., 0., 35.];
     let change = Event::ToolChange {
@@ -1762,6 +1765,7 @@ fn lathe_run_again_with(
             axis_move: None,
             machine_mm: None,
             offset_turns: None,
+            rotary_ways: None,
         });
     };
     let change = |tool: &str, number, position_after_mm| Event::ToolChange {
@@ -2008,6 +2012,7 @@ fn lathe_pass(tool: TurningTool, lo: Vec3, hi: Vec3) -> Vec<Finding> {
             axis_move: None,
             machine_mm: None,
             offset_turns: None,
+            rotary_ways: None,
         });
     }
     let mut s = Session::new(lathe, manifest, &definition, &NEVER).unwrap();
@@ -2126,6 +2131,7 @@ fn in_inches_after(
         axis_move: None,
         machine_mm: None,
         offset_turns: None,
+        rotary_ways: None,
     };
     let change = Event::ToolChange {
         tool: "t1".into(),

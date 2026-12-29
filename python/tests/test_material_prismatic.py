@@ -39,21 +39,21 @@ HOLE_R = 3.3
 TOOLS = {
     "em10": ToolAssembly(
         "em10",
-        EndMill("em10", diameter=10, flute_length=30, overall_length=75),
+        EndMill("em10", diameter=10, flute_length=30, overall_length=75, shank_diameter=10, center_cutting=True),
         40,
         110,
         (HolderSection(40, 110, 17.5, 23),),
     ),
     "em6": ToolAssembly(
         "em6",
-        EndMill("em6", diameter=6, flute_length=18, overall_length=60),
+        EndMill("em6", diameter=6, flute_length=18, overall_length=60, shank_diameter=6, center_cutting=True),
         30,
         100,
         (HolderSection(30, 100, 17.5, 23),),
     ),
     "dr66": ToolAssembly(
         "dr66",
-        Drill("dr66", diameter=6.6, flute_length=60, overall_length=100),
+        Drill("dr66", diameter=6.6, flute_length=60, overall_length=100, point_angle=118, shank_diameter=6.6),
         70,
         140,
         (HolderSection(70, 140, 17.5, 23),),

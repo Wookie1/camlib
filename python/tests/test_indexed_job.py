@@ -26,7 +26,7 @@ START = (-5, 0, 30)
 BAR = camlib.DexelStockSpec((0, -20, -20), (40, 20, 20), cell_size_mm=0.5)
 MILL = camlib.ToolAssembly(
     "mill6",
-    camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=60),
+    camlib.EndMill("em6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
     stickout_mm=40,
     gauge_length_mm=70,
     holders=(camlib.HolderSection(40, 70, 8, 8),),
@@ -350,7 +350,7 @@ class IndexedJob(unittest.TestCase):
         def drilling(k, setup):
             drill = camlib.ToolAssembly(
                 "drill6",
-                camlib.Drill("d6", diameter=6, point_angle=118, flute_length=30, overall_length=60),
+                camlib.Drill("d6", diameter=6, point_angle=118, flute_length=30, overall_length=60, shank_diameter=6),
                 stickout_mm=40,
                 gauge_length_mm=70,
                 holders=(camlib.HolderSection(40, 70, 8, 8),),
@@ -545,6 +545,24 @@ class IndexedJob(unittest.TestCase):
         (found,) = [f for f in refused.exception.findings if f["status"] == "violation"]
         self.assertEqual((found["setup"], found["completed"]), ("face0", 9))
 
+    def test_a_floor_below_the_block_is_said_before_anything_is_planned(self):
+        made = job(rotary=table())
+        region = camlib.PlanarRegion(
+            "square", (camlib.Component(camlib.Boundary.polygon(((5, -8), (30, -8), (30, 8), (5, 8)))),)
+        )
+        deep = camlib.Pocket(
+            "through", MILL, region, top_z_mm=20, floor_z_mm=-20.5, stepdown_mm=2, stepover_mm=2.5, clearance_z_mm=30,
+            feed_mm_min=600, plunge_mm_min=100, spindle_rpm=6000, coolant="off", tool_number=1, length_register=1,
+        )  # fmt: skip
+        last = replace(made.setups[-1], operations=(*made.setups[-1].operations, deep))
+        wrong = replace(made, setups=(*made.setups[:-1], last))
+        started = []
+        with self.assertRaisesRegex(
+            ValueError, "'face3', operation through: floor_z_mm -20.5 is below the stock bottom -20;"
+        ):
+            wrong.post_program(machine=self.turning(made), on_operation=started.append)
+        self.assertEqual(started, [])
+
     def test_one_program_turns_the_table_between_the_setups(self):
         made = job(rotary=table())
         machine = self.turning(made)
@@ -561,13 +579,18 @@ class IndexedJob(unittest.TestCase):
         angles = [float(a) for a in re.findall(r"\bA(-?[\d.]+)", text)]
         self.assertEqual(list(dict.fromkeys(a for a in angles if a)), [90, 180, 270])
         # The first setup states where the spindle stands as the machine turns to it: the program goes there before
-        # anything else, also where nothing has to turn. It is where the setup was planned from.
+        # anything else, also where nothing has to turn, and names the table there: run again for the next bar, it stands
+        # where the last run left it. It is where the setup was planned from.
         self.assertLess(text.index("T1"), text.index("G53"))
         first = replace(made.setups[0], index_position_mm=(-5, 0, 100))
         opened = replace(made, setups=(first, *made.setups[1:]))
         lines = opened.post_program(machine=machine, accept={"unchecked_machine"}).text.splitlines()
-        self.assertEqual(lines[lines.index("T1") - 3 : lines.index("T1")], ["G53 G0 Z100", "G53 G0 X-5 Y0", "G54"])
-        self.assertEqual([w for line in lines for w in line.split() if w.startswith("A")], ["A90", "A180", "A270"])
+        self.assertEqual(
+            lines[lines.index("T1") - 4 : lines.index("T1")], ["G53 G0 Z100", "G53 G0 X-5 Y0", "G0 A0", "G54"]
+        )
+        self.assertEqual(
+            [w for line in lines for w in line.split() if w.startswith("A")], ["A0", "A90", "A180", "A270"]
+        )
         # Another machine than the one the setups were planned for.
         with self.assertRaisesRegex(ValueError, "Machine.kinematics"):
             made.post_program(machine=replace(machine, kinematics=table((0, 360)).kinematics))

@@ -66,7 +66,16 @@ def holder(cutter, stickout=30):
 
 
 def slot_mill(diameter):
-    return holder(camlib.EndMill(f"em{diameter:g}", diameter=diameter, flute_length=15, overall_length=50))
+    return holder(
+        camlib.EndMill(
+            f"em{diameter:g}",
+            diameter=diameter,
+            flute_length=15,
+            overall_length=50,
+            shank_diameter=diameter,
+            center_cutting=True,
+        )
+    )
 
 
 def slot(tool, width_center_y, depth_z):

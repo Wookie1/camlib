@@ -792,7 +792,7 @@ impl Insert {
     }
 }
 
-/// ISO 1832 and ISO 5608 code tables. Sources (see docs/operations.md):
+/// ISO 1832 and ISO 5608 code tables. Sources (see docs/operations/turning-tools.md):
 /// shapes and corner angles, ISO 1832:1991 section 4.1 table 1; sizes and
 /// corner radii, Sumitomo Electric Hardmetal general catalog, section B
 /// "Indexable Insert Identification Code", tables 5 and 7 (p. B3), which

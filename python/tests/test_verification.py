@@ -157,7 +157,7 @@ class TravelLimitTest(unittest.TestCase):
 
         mill = ToolAssembly(
             "mill10",
-            EndMill("em10", diameter=10, flute_length=30, overall_length=75),
+            EndMill("em10", diameter=10, flute_length=30, overall_length=75, shank_diameter=10, center_cutting=True),
             45,
             115,
             (HolderSection(45, 115, 20, 20),),
@@ -226,7 +226,7 @@ class TravelLimitTest(unittest.TestCase):
         def mill(id, gauge):
             return ToolAssembly(
                 id,
-                EndMill("em4", diameter=4, flute_length=30, overall_length=50),
+                EndMill("em4", diameter=4, flute_length=30, overall_length=50, shank_diameter=4, center_cutting=True),
                 35,
                 gauge,
                 (HolderSection(35, gauge, 4, 4),),

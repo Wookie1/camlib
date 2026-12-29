@@ -38,7 +38,7 @@ class DenseWaterlineTest(unittest.TestCase):
     def test_dense_mesh_waterline_completes_within_normal_clearance(self):
         ball = ToolAssembly(
             "ball4",
-            BallEndMill("b4", diameter=4, flute_length=12, overall_length=60),
+            BallEndMill("b4", diameter=4, flute_length=12, overall_length=60, shank_diameter=4),
             30,
             70,
             (HolderSection(30, 70, 4, 4),),

@@ -1,5 +1,9 @@
 # Multi-axis controllers: what their words mean
 
+> **Reference for post authors.** To use a post, read its own page and
+> [Rotary control settings](rotary-control-settings.md), which says what to read off
+> your control. This page is where those come from.
+
 This page is the reference for posting and decoding rotary, tilted-plane,
 tool-centre-point, cylindrical and polar programs, and bevel heads. It
 fills the entries that the multi-axis plan (`docs/multi-axis.md`, "the
@@ -24,9 +28,18 @@ line, rotary joints linear; **P4** all joints linear.
 Rotations: `Rx(θ)`, `Ry(θ)`, `Rz(θ)` turn a vector by the right-hand rule
 about the fixed X, Y, Z. `ex ey ez` are the unit vectors.
 
-Contents: 1 FANUC, 2 Siemens, 3 Haas, 4 LinuxCNC, 5 Centroid, 6 bevel
-heads, 7 what contradicts the plan, 8 what must be declared, 9 sources,
-10 the table.
+## Contents
+
+1. [FANUC 30i/31i/32i-MODEL B (and 0i-MODEL F)](#1-fanuc-30i31i32i-model-b-and-0i-model-f)
+2. [Siemens SINUMERIK 840D sl, 828D, ONE](#2-siemens-sinumerik-840d-sl-828d-one)
+3. [Haas NGC](#3-haas-ngc)
+4. [LinuxCNC 2.9](#4-linuxcnc-29)
+5. [Centroid CNC12](#5-centroid-cnc12)
+6. [Bevel heads: Hypertherm EDGE Connect / Phoenix](#6-bevel-heads-hypertherm-edge-connect--phoenix)
+7. [Where the plan is contradicted or completed](#7-where-the-plan-is-contradicted-or-completed)
+8. [What a dialect must declare](#8-what-a-dialect-must-declare)
+9. [Sources](#9-sources)
+10. [The table](#10-the-table)
 
 ---
 

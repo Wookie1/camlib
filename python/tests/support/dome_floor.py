@@ -46,7 +46,7 @@ def geodesic_job(seed, mesh=None):
     mesh = mesh or surface()
     tool = ToolAssembly(
         "ball6",
-        BallEndMill("b6", diameter=2 * BALL, flute_length=30, overall_length=75, flutes=2),
+        BallEndMill("b6", diameter=2 * BALL, flute_length=30, overall_length=75, flutes=2, shank_diameter=2 * BALL),
         45,
         95,
         (HolderSection(45, 95, 20, 20),),

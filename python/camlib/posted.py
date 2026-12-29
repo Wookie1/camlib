@@ -13,6 +13,7 @@ import itertools
 import json
 import math
 import struct
+import time
 import uuid
 
 from .playback import RecordedRun, NotReady
@@ -644,6 +645,9 @@ class PostedRun(RecordedRun):
         # replayed moves have none, and a second run's way to its start keeps
         # out of them (`check_machine`).
         self._avoid = list(options.pop('avoid', None) or ())
+        # How a program that would turn its rotary axes back into something is written with another place for it
+        # (`_settle_opening`).
+        self._write_again = options.pop('write_again', None)
         if getattr(machine, 'kinematics', None) is not None:
             # In the setup's own coordinates, which turn with the machine.
             options['tool_change'] = planned_tool_change
@@ -1412,6 +1416,98 @@ class PostedRun(RecordedRun):
             for _, _, _, line in items:
                 yield line
 
+    def _crash_session(self, manifest):
+        """A new check of the program against the machine's bodies, before its first block."""
+        from ._buffers import native
+
+        stock = self.wait_ready().payload.tobytes()
+        if "decoded_initial_position_mm" in manifest:
+            # The machine itself starts where the setup does.
+            stock = _encode(dict(json.loads(stock), initial_position_mm=manifest["decoded_initial_position_mm"]))
+        session = native.MachineCrashSession(
+            _encode(manifest["definition"]["machine"]["crash_model"]).decode(),
+            stock.decode(),
+            _encode(manifest["definition"]).decode(),
+        )
+        if manifest.get("avoid"):
+            session.keep_off(_encode(manifest["avoid"]).decode())
+        return session
+
+    def _meets_again(self):
+        """``multiaxis_post.meets_again`` of this program, once it is written."""
+        from .multiaxis_post import meets_again
+        from .playback import _JournalFiles
+
+        def opened():
+            session = self._crash_session(self.posting_manifest())
+            with _JournalFiles(self.directory) as files:
+                for index in range(self._post_chunks):
+                    text = self._chunk_text(index, files)
+                    session.push(text, self._post_cancel)
+                    kinds = [c['motion']['kind'] for c in json.loads(text)['checked'] if c['motion'] is not None]
+                    if any(kind not in ('rapid', 'shift', 'retract') for kind in kinds):
+                        break
+            return session
+
+        return meets_again(self._engine.ends, opened)
+
+    def _settle_opening(self, timeout):
+        """Where the next run would turn the rotary axes back into something, this run becomes the one of the program that
+        turns them elsewhere, or names none and says what it rests on, as ``Job.post_program`` chooses. Its playback, its
+        journal and its text are that program's."""
+        write_again, self._write_again = getattr(self, '_write_again', None), None
+        if write_again is None:
+            return
+        from .multiaxis_post import turns_back, where_it_turns
+
+        ends = self._engine.ends
+        if not turns_back(ends):
+            return
+        places, write = write_again
+        deadline = time.monotonic() + timeout
+
+        def written(place):
+            # With a stop of its own: closing the one that is not taken must not stop the one that is. This run's stop,
+            # which may be the caller's, is asked for while it is written.
+            made = write(place, Cancellation())
+            try:
+                while True:
+                    left = deadline - time.monotonic()
+                    try:
+                        made.wait(max(min(left, 0.1), 0.0))
+                        return made
+                    except TimeoutError:
+                        if self._post_cancel.is_cancelled():
+                            raise ValueError('post cancelled') from None
+                        if left <= 0.1:
+                            raise
+            except BaseException:
+                made.close()
+                raise
+
+        # The program itself stays as it is until another is chosen: a wait that runs out can be asked again.
+        try:
+            chosen = where_it_turns(self, places(ends), written, PostedRun._meets_again, PostedRun.close)
+        except TimeoutError:
+            self._write_again = write_again
+            raise
+        if chosen is self:
+            return
+        # Both have stopped: neither's thread reads its run any more.
+        adjustments = getattr(self, 'adjustments', None)
+        self.__dict__, chosen.__dict__ = chosen.__dict__, self.__dict__
+        # What stops this run is what stopped it before.
+        self._post_cancel, chosen._post_cancel = chosen._post_cancel, self._post_cancel
+        if adjustments is not None:
+            self.adjustments = adjustments
+        chosen.close()
+
+    def save(self, destination, *, cancel=None, max_bytes=8 * 1024**3):
+        """Save a completed run independently of this producer's lifetime: of the program that is released."""
+        if getattr(self, '_write_again', None) is not None and self.status()['finished']:
+            self._settle_opening(300)
+        return super().save(destination, cancel=cancel, max_bytes=max_bytes)
+
     def check_machine(self, *, timeout=300):
         """Check every retained actual decoded event against the bound model.
 
@@ -1421,12 +1517,12 @@ class PostedRun(RecordedRun):
         part, from where it ends to its start (docs/posts.md, "Run again for
         the next part"); without a model that is all that is checked.
         """
-        from ._buffers import native
         from .playback import _JournalFiles
 
         self.wait(timeout)
         if not self.posting_status()["finished"]:
             raise ValueError("machine check needs the finished checked program")
+        self._settle_opening(timeout)
         manifest = self.posting_manifest()
         model = manifest["definition"]["machine"].get("crash_model")
         if model is None:
@@ -1434,17 +1530,7 @@ class PostedRun(RecordedRun):
 
             return unchecked_machine(self._second_run(manifest))
         # Configuration errors are actionable errors, never clear results.
-        stock = self.wait_ready().payload.tobytes()
-        if "decoded_initial_position_mm" in manifest:
-            # The machine itself starts where the setup does.
-            stock = _encode(dict(json.loads(stock), initial_position_mm=manifest["decoded_initial_position_mm"]))
-        session = native.MachineCrashSession(
-            _encode(model).decode(),
-            stock.decode(),
-            _encode(manifest["definition"]).decode(),
-        )
-        if manifest.get("avoid"):
-            session.keep_off(_encode(manifest["avoid"]).decode())
+        session = self._crash_session(manifest)
         cancel = getattr(self, "_post_cancel", None)
         with _JournalFiles(self.directory) as files:
             try:
@@ -1512,6 +1598,7 @@ class PostedRun(RecordedRun):
         self.wait(timeout)
         if not self.posting_status()["finished"]:
             raise ValueError("export needs the finished, checked program")
+        self._settle_opening(timeout)
         findings = []
         for update in self._iter_release_verification_records():
             status = update.status

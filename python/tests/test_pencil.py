@@ -44,7 +44,9 @@ class PencilTest(unittest.TestCase):
         tools = tuple(
             ToolAssembly(
                 f"ball{diameter}",
-                BallEndMill(f"be{diameter}", diameter=diameter, flute_length=20, overall_length=50),
+                BallEndMill(
+                    f"be{diameter}", diameter=diameter, flute_length=20, overall_length=50, shank_diameter=diameter
+                ),
                 30,
                 60,
                 (HolderSection(30, 60, 4, 4),),
@@ -129,7 +131,7 @@ class PencilTest(unittest.TestCase):
         surface = export_surface_mesh(part(), source=dict(model="stepped", revision="1"))
         tool = ToolAssembly(
             "ball4",
-            BallEndMill("be4", diameter=4, flute_length=20, overall_length=50),
+            BallEndMill("be4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),

@@ -132,7 +132,15 @@ class ContainedFlatAndBullWaterlineTest(unittest.TestCase):
         for kind, cutter, corner in (
             (
                 "flat",
-                EndMill("flat-3-16", diameter=2 * radius, flute_length=16, overall_length=57, flutes=2),
+                EndMill(
+                    "flat-3-16",
+                    diameter=2 * radius,
+                    flute_length=16,
+                    overall_length=57,
+                    flutes=2,
+                    shank_diameter=2 * radius,
+                    center_cutting=True,
+                ),
                 0.0,
             ),
             (
@@ -144,6 +152,8 @@ class ContainedFlatAndBullWaterlineTest(unittest.TestCase):
                     flute_length=16,
                     overall_length=57,
                     flutes=2,
+                    shank_diameter=2 * radius,
+                    center_cutting=True,
                 ),
                 0.5,
             ),

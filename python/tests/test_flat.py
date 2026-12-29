@@ -40,7 +40,9 @@ class FlatTest(unittest.TestCase):
         surface = export_surface_mesh(part(), source=dict(model="stepped", revision="1"))
         tool = ToolAssembly(
             "mill4",
-            camlib.EndMill("em4", diameter=4, flute_length=20, overall_length=50),
+            camlib.EndMill(
+                "em4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True
+            ),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),
@@ -96,7 +98,9 @@ class FlatTest(unittest.TestCase):
         surface = export_surface_mesh(part(), source=dict(model="stepped", revision="1"))
         tool = ToolAssembly(
             "mill4",
-            camlib.EndMill("em4", diameter=4, flute_length=20, overall_length=50),
+            camlib.EndMill(
+                "em4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True
+            ),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),

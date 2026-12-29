@@ -21,7 +21,11 @@ CUTTING = dict(feed_mm_min=600, plunge_mm_min=150, spindle_rpm=12000, coolant="f
 
 def run(stepdown):
     tool = ToolAssembly(
-        "em6", EndMill("em6", diameter=6, flute_length=30, overall_length=50), 35, 60, (HolderSection(35, 60, 5, 5),)
+        "em6",
+        EndMill("em6", diameter=6, flute_length=30, overall_length=50, shank_diameter=6, center_cutting=True),
+        35,
+        60,
+        (HolderSection(35, 60, 5, 5),),
     )
     face = camlib.Facing("face", tool, floor_z_mm=20, stepdown_mm=1, stepover_mm=4, clearance_z_mm=25, **CUTTING)
     region = PlanarRegion("pocket", (Component(Boundary.polygon(((20, 15), (80, 15), (80, 45), (20, 45)))),))

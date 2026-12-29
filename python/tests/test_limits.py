@@ -21,7 +21,13 @@ def square(x0, y0, x1, y1, name="area"):
 def tool():
     holder = (camlib.HolderSection(35, 60, 8, 8),)
     return camlib.ToolAssembly(
-        "em6", camlib.EndMill("e6", diameter=2 * R, flute_length=20, overall_length=60), 35, 60, holder
+        "em6",
+        camlib.EndMill(
+            "e6", diameter=2 * R, flute_length=20, overall_length=60, shank_diameter=2 * R, center_cutting=True
+        ),
+        35,
+        60,
+        holder,
     )
 
 
@@ -129,7 +135,9 @@ class LimitsTest(unittest.TestCase):
         # A 1 mm skim with a 12 mm end mill, the setup's jaw areas beside the
         # stock with their tops below the facing floor (#411): the native
         # one-way facing runs move for move, plunging outside the stock.
-        cutter = camlib.EndMill("e12", diameter=12, flute_length=36, overall_length=72)
+        cutter = camlib.EndMill(
+            "e12", diameter=12, flute_length=36, overall_length=72, shank_diameter=12, center_cutting=True
+        )
         holders = (camlib.HolderSection(42, 72, 17.5, 17.5), camlib.HolderSection(72, 112, 19.5, 23))
         t = camlib.ToolAssembly("em12", cutter, 42, 112, holders)
         stock = camlib.StockSpec((-52, -32, -21), (52, 32, 0), 0.5)

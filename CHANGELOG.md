@@ -8,6 +8,14 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0 a minor
 version (0.x) may change the Python API, the report fields or the toolpaths an
 operation plans; a patch version (0.x.y) does not change the API.
 
+## Unreleased
+
+- A tool is what its caller says, all of it. `shank_diameter` and `center_cutting` are asked of every end mill, the angle of
+  every drill and chamfer mill, a boring bar's insert, and a torch's or laser head's nozzle and body: camlib used to fill in a
+  shank as wide as the cutter, an end that cuts at its centre, a 118 degree point, and a body of its own. A ball end mill and a
+  drill still cut at their centre unless told otherwise.
+- A torch's or laser head's body starts where its nozzle ends. It was checked a quarter of the nozzle lower.
+
 ## 0.1.0
 
 The first published release.
@@ -23,7 +31,7 @@ The first published release.
   were not accepted is refused.
 - Postprocessors for LinuxCNC, GRBL, FANUC, Haas, Siemens 808D, Centroid,
   LNC, Carvera, QtPlasmaC and WinCNC plasma (see `docs/posts.md`). None has
-  been run on a real machine yet: see the safety note in the README.
+  been proven on a real machine yet: see the safety note in the README.
 - Wheels for Linux x86_64 and aarch64 (manylinux_2_28) and Windows x64, for
   CPython 3.12 and later. Other platforms install from the source
   distribution and need a Rust toolchain.

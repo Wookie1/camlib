@@ -369,7 +369,9 @@ class SuppliedToolpathTest(unittest.TestCase):
             lathe.job.compile()
 
     def test_a_beam_takes_no_supplied_toolpath(self):
-        torch = camlib.Torch("torch", kerf_width=1.5)
+        torch = camlib.Torch(
+            "torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+        )
         setup = self.planned.setups[0]
         operation = SuppliedToolpath("outside", torch, slot(), 8, **DECLARED)
         job = replace(self.planned, setups=(replace(setup, tools=(torch,), operations=(operation,)),))

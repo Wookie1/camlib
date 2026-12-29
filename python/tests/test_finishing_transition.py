@@ -46,7 +46,7 @@ def _prism(skin):
 def _tool():
     return camlib.ToolAssembly(
         "ball2",
-        camlib.BallEndMill("be2", diameter=2, flute_length=15, overall_length=50),
+        camlib.BallEndMill("be2", diameter=2, flute_length=15, overall_length=50, shank_diameter=2),
         30,
         60,
         (camlib.HolderSection(30, 60, 4, 4),),

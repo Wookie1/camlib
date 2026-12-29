@@ -291,7 +291,7 @@ class TurningInsert:
         ``holder`` as an ISO 5608 designation (e.g. ``"PCLNR2525M12"``, style
         L: 95 degrees). Values: ISO 1832:1991 and ISO 5608:1995 tables, and
         the size and corner radius tables of Sumitomo's code key (see
-        docs/operations.md).
+        docs/operations/turning-tools.md).
 
         The outline is the insert at its nominal size. Its tolerance class
         (the code's third letter) gives the tolerance on its inscribed
@@ -1151,7 +1151,7 @@ class TurnToolChange:
       program's first and last tools before a new bar too, and refuses the
       change if either is not clear. Neither value is ever assumed.
 
-    See docs/operations.md (Lathe tool changes)."""
+    See docs/operations/turning-tool-changes.md."""
 
     mode: str = "tip_kept"
     position_mm: tuple | None = None

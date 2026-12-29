@@ -67,7 +67,11 @@ def build_job(width=10, *, revision=1, feed_mm_min=600):
         floors[0], name="pocket-floor", source=dict(document_id="part", revision=str(revision))
     )
     tool = ToolAssembly(
-        "mill4", EndMill("em4", diameter=4, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 4, 4),)
+        "mill4",
+        EndMill("em4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 4, 4),),
     )
     face = Facing("face", tool, 5, 1, 2, 8, **CUTTING, tool_number=7, length_register=9)
     pocket = Pocket(
@@ -116,7 +120,16 @@ def build_rest_job(width=10, *, revision=1, rough_floor=3, small_diameter=2):
     setup = job.setups[0]
     large = setup.tools[0]
     small = replace(
-        large, id="mill2", cutter=EndMill("rest-mill", diameter=small_diameter, flute_length=20, overall_length=50)
+        large,
+        id="mill2",
+        cutter=EndMill(
+            "rest-mill",
+            diameter=small_diameter,
+            flute_length=20,
+            overall_length=50,
+            shank_diameter=small_diameter,
+            center_cutting=True,
+        ),
     )
     rough = replace(setup.operations[1], floor_z_mm=rough_floor)
     rest = RestPocket(

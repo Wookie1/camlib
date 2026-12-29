@@ -2056,9 +2056,17 @@ def _local_bounds(adaptor):
     inside the triangle, so bounds over the triangle's own v range are enough.
     A sphere's and a cone's u derivatives vanish towards the pole and the
     apex: face-wide bounds there ask for facets far smaller than the surface
-    needs (and, bisected, for facets below the numeric resolution).
+    needs (and, bisected, for facets below the numeric resolution). A torus's
+    are least on its inner side: a hub's hollow flank, face-wide, is meshed
+    for the outside of a ring it has no part of.
     """
-    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_OffsetSurface, GeomAbs_Sphere, GeomAbs_SurfaceOfRevolution
+    from OCP.GeomAbs import (
+        GeomAbs_Cone,
+        GeomAbs_OffsetSurface,
+        GeomAbs_Sphere,
+        GeomAbs_SurfaceOfRevolution,
+        GeomAbs_Torus,
+    )
 
     kind = adaptor.GetType()
     if kind == GeomAbs_SurfaceOfRevolution:
@@ -2089,6 +2097,29 @@ def _local_bounds(adaptor):
             return r, 1.0, r, abs(sine), 0.0
 
         return conical
+    if kind == GeomAbs_Torus:
+        # F = C + (R + r cos v)(cos u X + sin u Y) + r sin v Z, X, Y and Z
+        # square to one another and of length one, either hand:
+        # |Fu| = |Fuu| = |R + r cos v|, |Fuv| = r |sin v|, |Fv| = |Fvv| = r.
+        torus = adaptor.Torus()
+        major, minor = torus.MajorRadius(), torus.MinorRadius()
+
+        def toroidal(v0, v1):
+            # Between two angles a cosine is greatest and least at them, but
+            # for a whole turn (1) or a half one more (-1) between; a sine is
+            # greatest in size at a quarter turn and every half one on.
+            def holds(first, step):
+                return first + math.ceil((v0 - first) / step) * step <= v1
+
+            c0, c1 = math.cos(v0), math.cos(v1)
+            most = 1.0 if holds(0.0, math.tau) else max(c0, c1)
+            least = -1.0 if holds(math.pi, math.tau) else min(c0, c1)
+            sine = 1.0 if holds(math.pi / 2, math.pi) else max(abs(math.sin(v0)), abs(math.sin(v1)))
+            # The rounding of the angles, never beyond the whole ring's own.
+            u = min(max(abs(major + minor * most), abs(major + minor * least)) * (1.0 + 1e-12), major + minor)
+            return u, minor, u, min(minor * sine * (1.0 + 1e-12), minor), minor
+
+        return toroidal
     return None
 
 
@@ -2138,7 +2169,10 @@ def _trim_reach(curve):
     where that is nearer. Its bound over the whole curve is its tightest
     bend's, and held every chord of the trim to that.
 
-    Lines, circles and ellipses keep their closed-form sag."""
+    Lines, circles and ellipses keep their closed-form sag.
+
+    ``scale``: the distance with U and V each multiplied by its own, for a surface that moves further along one than the
+    other. An affine map keeps hulls and nearest ways, so all of the above holds in it."""
     from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_BezierCurve, GeomAbs_OffsetCurve
 
     kind = curve.GetType()
@@ -2171,11 +2205,12 @@ def _trim_reach(curve):
             arc.Segment((t0 - low) / (high - low), (t1 - low) / (high - low))
             return [arc.Pole(i).Coord() for i in range(1, arc.NbPoles() + 1)]
 
-    def reach(t0, t1, a, b, shift):
-        gap = max(
-            math.dist(node, tuple(v + delta for v, delta in zip(curve.Value(t).Coord(), shift)))
-            for node, t in ((a, t0), (b, t1))
-        )
+    def reach(t0, t1, a, b, shift, scale=(1.0, 1.0)):
+        def put(point, by=(0.0, 0.0)):
+            return (point[0] + by[0]) * scale[0], (point[1] + by[1]) * scale[1]
+
+        a, b = put(a), put(b)
+        gap = max(math.dist(node, put(curve.Value(t).Coord(), shift)) for node, t in ((a, t0), (b, t1)))
         if t1 <= t0:
             return gap
         if poles is not None:
@@ -2184,8 +2219,8 @@ def _trim_reach(curve):
             except Exception:  # a span below the kernel's parametric resolution
                 found = None
             if found:
-                return gap + max(_segment_distance((u + shift[0], v + shift[1]), a, b) for u, v in found)
-        return gap + (speed * (t1 - t0) / 2 if accel is None else accel * (t1 - t0) ** 2 / 8)
+                return gap + max(_segment_distance(put(point, shift), a, b) for point in found)
+        return gap + max(scale) * (speed * (t1 - t0) / 2 if accel is None else accel * (t1 - t0) ** 2 / 8)
 
     return reach
 
@@ -2624,6 +2659,7 @@ def _face_data(face, cancel, spline=None):
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve2d
     from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GeomAbs import GeomAbs_OffsetCurve
     from OCP.TopLoc import TopLoc_Location
 
     adaptor = BRepAdaptor_Surface(face.wrapped)
@@ -2637,8 +2673,8 @@ def _face_data(face, cancel, spline=None):
         0.0 if spline is None else max(spline.domain[1] - spline.domain[0], spline.domain[3] - spline.domain[2]) / 128
     )
 
-    def speed(a, b, reach):
-        """|F'| over the UV box that holds a and b, grown by `reach`."""
+    def speeds(a, b, reach):
+        """|F_u| and |F_v| over the UV box that holds a and b, grown by `reach`."""
         if spline is not None:
             # No finer than 1/64 of the surface: a first-derivative bound
             # over a wider box holds, and a chord is no reason to resolve
@@ -2651,7 +2687,7 @@ def _face_data(face, cancel, spline=None):
             found = local(min(a[1], b[1]) - reach, max(a[1], b[1]) + reach)
         else:
             found = bounds
-        return math.hypot(found[0], found[1])
+        return found[0], found[1]
 
     location = TopLoc_Location()
     mesh = BRep_Tool.Triangulation_s(face.wrapped, location)
@@ -2706,7 +2742,7 @@ def _face_data(face, cancel, spline=None):
                         f'CAD UV mesh node {uv[i]} is outside the spline surface domain '
                         f'[{low_u:g}, {high_u:g}] x [{low_v:g}, {high_v:g}]'
                     )
-                clamp_error = max(clamp_error, speed(inside, inside, moved) * moved)
+                clamp_error = max(clamp_error, math.hypot(*speeds(inside, inside, moved)) * moved)
                 uv[i] = inside
     represented = Counter()
     trims = []
@@ -2736,6 +2772,7 @@ def _face_data(face, cancel, spline=None):
             ):
                 raise _MesherMismatch('CAD trim parameter chain is incomplete')
             reach_of = _trim_reach(curve)
+            by_axis = curve.GetType() != GeomAbs_OffsetCurve
             ids = [polygon.Node(i) for i in range(1, count + 1)]
             first_uv = tuple(curve.Value(params[0]).Coord())
             shift = [0.0, 0.0]
@@ -2756,7 +2793,15 @@ def _face_data(face, cancel, spline=None):
                 if not point:
                     represented[tuple(sorted((p, q)))] += 1
                 reach = ends + reach_of(t0, t1, uv[p], uv[q], shift)
-                trim_error = max(trim_error, speed(uv[p], uv[q], reach) * reach)
+                along = speeds(uv[p], uv[q], reach)
+                error = math.hypot(*along) * reach
+                if by_axis and error > 1e-4:
+                    # U is an angle and V a length on a cone or a cylinder: a chord that strays in V alone is not to be charged
+                    # what the surface moves in a radian. |dF| <= |F_u| |du| + |F_v| |dv|, at most sqrt(2) of the distance with
+                    # each axis in millimetres.
+                    apart = ends * max(along) + reach_of(t0, t1, uv[p], uv[q], shift, along)
+                    error = min(error, math.sqrt(2) * apart)
+                trim_error = max(trim_error, error)
                 trim_segments += 1
             trims.append((edge, curve, tuple(shift), ids, params))
             explorer.Next()
@@ -3910,10 +3955,13 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel, owne
             rows.append(row)
         return rows, False, None
 
-    for attempt in range(8):
+    # Four seeds, then four more on the tightened copy. Where all that is left to do is to follow the trims closer, a finer
+    # seed does it and tightening does not: it goes on from the seed it has, as far as the memory guard lets it.
+    attempt = restarted = 0
+    while True:
         _check_cancel(cancel)
         cusp_bisections = 0
-        if attempt == 4:
+        if attempt and attempt == restarted:
             from OCP.ShapeFix import ShapeFix_ShapeTolerance
             from OCP.TopAbs import TopAbs_SHAPE
 
@@ -3939,6 +3987,7 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel, owne
         # not fit (#556).
         _refuse_unless_memory_fits(_seed_facets(faces), 0, max_error_mm, fixed_error, seed=True)
         data, mismatch, problem = collect_faces()
+        follows_trims = not mismatch
         if mismatch:
             # At a tangent cusp the kernel's UV trim chords can cross regardless
             # of deflection (#360). Bisect offending chords on their CAD edges
@@ -3951,11 +4000,17 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel, owne
                 problem = f'the CAD mesher cannot triangulate {target} consistently with its trims: {cusp_reason}'
             elif bisections > 0:
                 cusp_bisections = bisections
-                data, _, problem = collect_faces()
+                data, mismatch, problem = collect_faces()
+                follows_trims = not mismatch
         if problem is None:
             break
         seed_deflection /= step
-    else:
+        attempt += 1
+        if attempt - restarted < (4 if not follows_trims else 12):
+            continue
+        if not restarted:
+            restarted = attempt
+            continue
         raise ValueError(
             f'{problem}, at every triangulation tried (down to a deflection of {seed_deflection * step:.3g} mm, '
             'also with tightened tolerances); request a larger max_error_mm or repair the face'

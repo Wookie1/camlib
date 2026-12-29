@@ -39,7 +39,7 @@ def annulus():
 def job(offset=0.0, error=0.013):
     tool = ToolAssembly(
         "drill",
-        Drill("drill", diameter=4.2, flute_length=16, overall_length=60, point_angle=118),
+        Drill("drill", diameter=4.2, flute_length=16, overall_length=60, point_angle=118, shank_diameter=4.2),
         30,
         80,
         (HolderSection(30, 80, 20, 20),),

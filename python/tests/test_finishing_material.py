@@ -24,7 +24,12 @@ class FinishingMaterialTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'matching tool'):
             FinishingScope.from_operation(replace(op, tool='unresolved'))
         with self.assertRaisesRegex(ValueError, 'ball cutters'):
-            flat = replace(op.tool, cutter=EndMill('flat', diameter=3, flute_length=20, overall_length=40))
+            flat = replace(
+                op.tool,
+                cutter=EndMill(
+                    'flat', diameter=3, flute_length=20, overall_length=40, shank_diameter=3, center_cutting=True
+                ),
+            )
             FinishingScope.from_operation(replace(op, tool=flat))
         waterline = Waterline(
             'levels',

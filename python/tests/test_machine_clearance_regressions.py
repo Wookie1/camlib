@@ -25,7 +25,7 @@ def clamp(x, y, bottom, top):
 def assembly(stickout=10):
     return ToolAssembly(
         'short',
-        EndMill('em2', diameter=2, flute_length=5, overall_length=40),
+        EndMill('em2', diameter=2, flute_length=5, overall_length=40, shank_diameter=2, center_cutting=True),
         stickout,
         50,
         (HolderSection(stickout, 50, 6, 6),),

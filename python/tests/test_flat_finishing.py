@@ -13,7 +13,7 @@ def flat_job(**op_values):
     config = roof().parallel_job()
     flat = camlib.ToolAssembly(
         "flat4",
-        camlib.EndMill("fe4", diameter=4, flute_length=20, overall_length=50),
+        camlib.EndMill("fe4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
         30,
         60,
         (camlib.HolderSection(30, 60, 4, 4),),
@@ -94,7 +94,15 @@ class FlatFinishingTest(unittest.TestCase):
         base = flat_job()
         bull = camlib.ToolAssembly(
             "bull4",
-            camlib.BullEndMill("bn4", corner_radius=1, diameter=4, flute_length=20, overall_length=50),
+            camlib.BullEndMill(
+                "bn4",
+                corner_radius=1,
+                diameter=4,
+                flute_length=20,
+                overall_length=50,
+                shank_diameter=4,
+                center_cutting=True,
+            ),
             30,
             60,
             (camlib.HolderSection(30, 60, 4, 4),),

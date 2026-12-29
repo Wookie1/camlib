@@ -206,7 +206,7 @@ def _mill4():
 
     return ToolAssembly(
         "mill4",
-        camlib.EndMill("em4", diameter=4, flute_length=20, overall_length=50),
+        camlib.EndMill("em4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),
@@ -218,7 +218,7 @@ def _ball4():
 
     return ToolAssembly(
         "ball4",
-        BallEndMill("be4", diameter=4, flute_length=20, overall_length=50),
+        BallEndMill("be4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),
@@ -354,7 +354,7 @@ def _adaptive_rect_wide():
 
     tool = ToolAssembly(
         "t1",
-        EndMill("em10", diameter=10, flute_length=30, overall_length=75),
+        EndMill("em10", diameter=10, flute_length=30, overall_length=75, shank_diameter=10, center_cutting=True),
         45,
         115,
         (HolderSection(45, 115, 20, 20),),
@@ -394,7 +394,7 @@ def _adaptive_plate():
 
     tool = ToolAssembly(
         "t1",
-        EndMill("em8", diameter=8, flute_length=20, overall_length=60),
+        EndMill("em8", diameter=8, flute_length=20, overall_length=60, shank_diameter=8, center_cutting=True),
         35,
         95,
         (HolderSection(35, 95, 16, 16),),
@@ -511,7 +511,7 @@ def _roughing_large():
 
     tool = ToolAssembly(
         "mill12",
-        camlib.EndMill("em12", diameter=12, flute_length=30, overall_length=75),
+        camlib.EndMill("em12", diameter=12, flute_length=30, overall_length=75, shank_diameter=12, center_cutting=True),
         45,
         115,
         (HolderSection(45, 115, 20, 20),),
@@ -603,7 +603,9 @@ def _thread_milling(full_profile=False):
         # The same thread with a full-profile mill: teeth over 5 mm, one turn of one pitch a pass (#33).
         from camlib.tools import HolderSection, ThreadMill, ToolAssembly
 
-        cutter = ThreadMill("tm8f", diameter=8, tooth_height=5, neck_diameter=5, neck_length=10, overall_length=50)
+        cutter = ThreadMill(
+            "tm8f", diameter=8, tooth_height=5, neck_diameter=5, neck_length=10, overall_length=50, shank_diameter=8
+        )
         tool = ToolAssembly("thread8f", cutter, 35, 60, (HolderSection(35, 60, 4, 4),))
     return dict(
         stock=camlib.StockSpec((0, 0, 0), (40, 24, 10), 0.1),
@@ -845,7 +847,7 @@ def _wrap_engrave():
     # The Mondrian panel of the flat engraving, 40 mm of it along and 40 round a 60 mm bar.
     ball = camlib.ToolAssembly(
         "ball1",
-        camlib.BallEndMill("ball1", diameter=1, flute_length=4, overall_length=60),
+        camlib.BallEndMill("ball1", diameter=1, flute_length=4, overall_length=60, shank_diameter=1),
         30,
         70,
         (camlib.HolderSection(30, 70, 8, 8),),
@@ -993,7 +995,9 @@ def _pencil_rest():
     tools = tuple(
         ToolAssembly(
             f"ball{diameter}",
-            BallEndMill(f"be{diameter}", diameter=diameter, flute_length=20, overall_length=50),
+            BallEndMill(
+                f"be{diameter}", diameter=diameter, flute_length=20, overall_length=50, shank_diameter=diameter
+            ),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),

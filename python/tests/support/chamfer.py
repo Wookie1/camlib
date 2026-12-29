@@ -18,7 +18,11 @@ def chamfer_job():
         part.faces(">Z").val(), name="annular-top", source=dict(revision="chamfer-1", model="CadQuery annular top")
     )
     rough = ToolAssembly(
-        "mill4", EndMill("em4", diameter=4, flute_length=30, overall_length=50), 35, 60, (HolderSection(35, 60, 4, 4),)
+        "mill4",
+        EndMill("em4", diameter=4, flute_length=30, overall_length=50, shank_diameter=4, center_cutting=True),
+        35,
+        60,
+        (HolderSection(35, 60, 4, 4),),
     )
     bevel = ToolAssembly(
         "chamfer6",
@@ -30,6 +34,7 @@ def chamfer_job():
             angle=90,
             tip_diameter=0.5,
             center_cutting=False,
+            shank_diameter=6,
         ),
         30,
         60,

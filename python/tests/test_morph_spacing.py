@@ -224,7 +224,7 @@ class MorphOnTheDomeTest(unittest.TestCase):
         part = dome_floor
         flat = ToolAssembly(
             "flat6",
-            EndMill("f6", diameter=6, flute_length=30, overall_length=75),
+            EndMill("f6", diameter=6, flute_length=30, overall_length=75, shank_diameter=6, center_cutting=True),
             45,
             95,
             (HolderSection(45, 95, 20, 20),),

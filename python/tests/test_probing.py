@@ -27,7 +27,7 @@ finally:
 PROBE = camlib.ProbeTool('probe', ball_diameter=4, stem_diameter=3, stylus_length=50, body_diameter=40, body_length=60)
 MILL = camlib.ToolAssembly(
     'mill',
-    camlib.EndMill('mill', diameter=10, flute_length=20, overall_length=60),
+    camlib.EndMill('mill', diameter=10, flute_length=20, overall_length=60, shank_diameter=10, center_cutting=True),
     40,
     80,
     (camlib.HolderSection(40, 80, 15, 15),),

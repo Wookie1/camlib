@@ -283,14 +283,22 @@ class DexelUndercut(unittest.TestCase):
 
         mill = ToolAssembly(
             "mill",
-            EndMill("em4", diameter=4, flute_length=15, overall_length=60),
+            EndMill("em4", diameter=4, flute_length=15, overall_length=60, shank_diameter=4, center_cutting=True),
             40,
             70,
             (HolderSection(40, 70, 3, 3),),
         )
         tslot = ToolAssembly(
             "tslot",
-            EndMill("ts10", diameter=10, flute_length=2, overall_length=60, shank_diameter=6, neck=Neck(3, 10)),
+            EndMill(
+                "ts10",
+                diameter=10,
+                flute_length=2,
+                overall_length=60,
+                shank_diameter=6,
+                neck=Neck(3, 10),
+                center_cutting=True,
+            ),
             20,
             60,
             (HolderSection(20, 60, 8, 8),),

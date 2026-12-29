@@ -77,6 +77,12 @@ fn empty_ear(
     if t[0] == t[1] {
         return Ok(true);
     }
+    // An edge wholly to one side of the triangle has nothing to do with it.
+    let low = [0, 1].map(|k| t[0][k].min(t[1][k]).min(t[2][k]));
+    let high = [0, 1].map(|k| t[0][k].max(t[1][k]).max(t[2][k]));
+    let beside = |p: Point, q: Point| {
+        (0..2).any(|k| p[k] < low[k] && q[k] < low[k] || p[k] > high[k] && q[k] > high[k])
+    };
     if orient(t[0], t[1], t[2]) == 0.
         && (t[1][0] - t[0][0]) * (t[2][0] - t[1][0]) + (t[1][1] - t[0][1]) * (t[2][1] - t[1][1])
             < 0.
@@ -100,6 +106,9 @@ fn empty_ear(
                 let p = boundary.vertices[j];
                 let q = boundary.vertices[(j + 1) % boundary.vertices.len()];
                 let (p, q) = ([p[0], p[1]], [q[0], q[1]]);
+                if beside(p, q) {
+                    continue;
+                }
                 if [p, q]
                     .iter()
                     .any(|p| !fixed.contains(p) && in_triangle(*p, t))
@@ -318,11 +327,22 @@ pub(super) fn normalize(
         })
         .collect();
     let (mut error, mut removed) = (0f64, identity_removed);
+    // Where the last one was: no edge before it on its loop is short, nor any
+    // loop before that.
+    let mut from = (0, 0, 0);
     loop {
         let mut candidate = None;
-        'search: for (ci, c) in components.iter().enumerate() {
+        'search: for (ci, c) in components.iter().enumerate().skip(from.0) {
             for (bi, b) in std::iter::once(&c.outer).chain(&c.holes).enumerate() {
-                for i in 0..b.vertices.len() {
+                if (ci, bi) < (from.0, from.1) {
+                    continue;
+                }
+                let begin = if (ci, bi) == (from.0, from.1) {
+                    from.2
+                } else {
+                    0
+                };
+                for i in begin..b.vertices.len() {
                     count(&mut work)?;
                     let a = b.vertices[i];
                     let next = b.vertices[(i + 1) % b.vertices.len()];
@@ -364,6 +384,8 @@ pub(super) fn normalize(
         chain_errors[ci][bi][i] = local_error;
         chain_errors[ci][bi].remove(next);
         ring.vertices.remove((i + 1) % ring.vertices.len());
+        // The last edge takes the loop's first corner with it.
+        from = (ci, bi, if next == 0 { 0 } else { i });
         error = error.max(local_error);
         removed += 1;
     }

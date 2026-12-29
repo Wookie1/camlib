@@ -22,7 +22,7 @@ TIGHT = 0.01  # stock height bounds carry the sweep's chord error
 def config(tabs, boundaries="all"):
     tool = camlib.ToolAssembly(
         "em6",
-        camlib.EndMill("e6", diameter=6, flute_length=20, overall_length=60),
+        camlib.EndMill("e6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
         35,
         60,
         (camlib.HolderSection(35, 60, 8, 8),),

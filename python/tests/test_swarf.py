@@ -101,7 +101,13 @@ class SwarfTest(unittest.TestCase):
     def test_an_upright_wall_cut_in_depths_does_too(self):
         # Three depths, the flutes shorter than the wall: a neck, whose way the depth above cut.
         cutter = camlib.EndMill(
-            "c", diameter=8, flute_length=8, overall_length=70, shank_diameter=8, neck=camlib.tools.Neck(7.5, 20)
+            "c",
+            diameter=8,
+            flute_length=8,
+            overall_length=70,
+            shank_diameter=8,
+            neck=camlib.tools.Neck(7.5, 20),
+            center_cutting=True,
         )
         tool = camlib.ToolAssembly("em", cutter, 40, 80, (camlib.HolderSection(40, 80, 12, 12),))
         setup = swarf.upright_setup()

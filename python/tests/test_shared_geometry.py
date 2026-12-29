@@ -40,7 +40,7 @@ def job():
     surface = SurfaceMesh(triangles, source={'revision': '1'})
     tool = ToolAssembly(
         'ball',
-        BallEndMill('bit', diameter=2, flute_length=10, overall_length=20),
+        BallEndMill('bit', diameter=2, flute_length=10, overall_length=20, shank_diameter=2),
         12,
         25,
         (HolderSection(12, 25, 3, 3),),

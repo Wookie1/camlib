@@ -31,7 +31,16 @@ def region():
 def v_bit():
     return camlib.ToolAssembly(
         "v90",
-        camlib.ChamferMill("v90", angle=90, tip_diameter=0, diameter=12, flute_length=8, overall_length=50),
+        camlib.ChamferMill(
+            "v90",
+            angle=90,
+            tip_diameter=0,
+            diameter=12,
+            flute_length=8,
+            overall_length=50,
+            shank_diameter=12,
+            center_cutting=True,
+        ),
         30,
         60,
         (camlib.HolderSection(30, 60, 6, 6),),
@@ -41,7 +50,9 @@ def v_bit():
 def end_mill(diameter=3.0):
     return camlib.ToolAssembly(
         "em3",
-        camlib.EndMill("em3", diameter=diameter, flute_length=20, overall_length=50),
+        camlib.EndMill(
+            "em3", diameter=diameter, flute_length=20, overall_length=50, shank_diameter=diameter, center_cutting=True
+        ),
         30,
         60,
         (camlib.HolderSection(30, 60, 4, 4),),

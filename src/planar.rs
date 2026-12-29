@@ -190,6 +190,12 @@ impl PlanarRegion {
             }
             let error = self.boundary_error_mm + tolerance + chord_mm + 2. * widest;
             let built = frame.integer_result(closed, "parted", error, chord_mm, grid)?;
+            // All of it but at those corners.
+            let of = loops_as_components(&paths, grid, frame.origin);
+            let made = &built.region.definition.components;
+            let most = tolerance + built.report.normalization_error_mm + 2. * widest;
+            offset::check::combined::check([&of, &of], Boolean::Union, made, most)
+                .map_err(|miss| miss.to_string())?;
             Ok(built.into_parts().1)
         };
         parted().map_err(|_| refusal)
@@ -692,6 +698,8 @@ fn group_loops(
 /// How much finer the arc kernel is told to tell points apart when its first
 /// result was off (`PreparedRegion::offset_again`).
 const FINER: f64 = 32.;
+/// How much finer the integer kernel's grid is when its first result was off.
+const FINER_GRID: f64 = 1.7;
 const BOOLEAN_AGAIN_FINER: &str =
     "the first boolean was not where it belongs and was made again with a finer joining distance";
 
@@ -1273,13 +1281,12 @@ impl PreparedRegion {
         let mut made = self
             .integer_boolean_prepared(other, operation, error)
             .map_err(|why| NotMade { why, off: false })?;
-        self.check_boolean(other, operation, &made)?;
         made.report.diagnostics.push(
             "the first boolean was not where it belongs and was made again from chords: it has no arcs".into(),
         );
         Ok(made)
     }
-    /// The arc kernel's word is not taken for a boolean either: it is measured
+    /// Neither kernel's word is taken for a boolean either: it is measured
     /// against its operands (`offset::check::combined`).
     fn check_boolean(
         &self,
@@ -1287,13 +1294,24 @@ impl PreparedRegion {
         operation: Boolean,
         made: &PreparedConstruction,
     ) -> Result<(), NotMade> {
+        let tolerance = self.options.tolerance_mm + made.report.normalization_error_mm;
+        let made = &made.region.definition.components;
+        self.check_combined(other, operation, made, tolerance)
+    }
+    fn check_combined(
+        &self,
+        other: &PreparedRegion,
+        operation: Boolean,
+        made: &[Component],
+        tolerance: f64,
+    ) -> Result<(), NotMade> {
         #[cfg(feature = "profile-planning")]
         let _profile = crate::planning_profile::span("planar.check_boolean");
         offset::check::combined::check(
             [&self.definition.components, &other.definition.components],
             operation,
-            &made.region.definition.components,
-            self.options.tolerance_mm + made.report.normalization_error_mm,
+            made,
+            tolerance,
         )
         .map_err(|miss| NotMade {
             why: format!(
@@ -1324,15 +1342,56 @@ impl PreparedRegion {
     ///
     /// A caller with curved strokes chords them first and shrinks the radius
     /// by the chords' sagitta.
+    ///
+    /// What is left is measured against the region, `covered` and the disks
+    /// themselves (`offset::check::combined::swept`), and made again on a finer
+    /// grid where it is off: floor taken for cut that is not would be neither
+    /// cut nor reported.
     pub(crate) fn subtract_chain_sweeps(
         &self,
         covered: Option<&PreparedRegion>,
         chains: &[(Vec<Point>, f64)],
         cancel: &impl crate::stock::CancelSignal,
     ) -> Result<PreparedConstruction, String> {
+        let grid = (self.options.tolerance_mm / 128.).max(1e-8);
+        let of = &self.definition.components;
+        let widest = chains.iter().map(|c| c.1).fold(0., f64::max);
+        let asked: Vec<_> = chains
+            .iter()
+            .filter(|(points, radius)| !points.is_empty() && *radius > 2. * grid)
+            .cloned()
+            .collect();
+        let mut why = String::new();
+        for grid in [grid, grid / FINER_GRID] {
+            let left = self.without_sweeps(covered, chains, grid, cancel)?;
+            let made = &left.region.definition;
+            // The chords of a disk's outline lie that far inside it.
+            let within = made.boundary_error_mm - self.definition.boundary_error_mm
+                + SWEEP_SAGITTA * widest
+                + 4. * grid;
+            #[cfg(feature = "profile-planning")]
+            let _profile = crate::planning_profile::span("planar.check_sweeps");
+            let covered = covered.map(|c| &c.definition.components[..]);
+            match offset::check::combined::swept(of, covered, &asked, &made.components, within) {
+                Ok(()) => return Ok(left),
+                Err(miss) => {
+                    why = format!(
+                        "what the sweeps leave is not what is left, and was not used: {miss}"
+                    );
+                }
+            }
+        }
+        Err(why)
+    }
+    fn without_sweeps(
+        &self,
+        covered: Option<&PreparedRegion>,
+        chains: &[(Vec<Point>, f64)],
+        grid: f64,
+        cancel: &impl crate::stock::CancelSignal,
+    ) -> Result<PreparedConstruction, String> {
         let tolerance = self.options.tolerance_mm;
         let chord = tolerance / 8.;
-        let grid = (tolerance / 128.).max(1e-8);
         let mut clipper = Clipper64::new();
         clipper.add_subject(&integer_paths(self, self.origin, grid, chord)?);
         if let Some(covered) = covered {
@@ -1428,6 +1487,9 @@ impl PreparedRegion {
     /// twice `half_mm` (`open_slivers`), which never has to be a region's
     /// boundary: `None` when nothing is left. The stated error is that much
     /// more.
+    ///
+    /// Measured with that error against the operands, and made again on a finer
+    /// grid where it is off: what is wider is in it wherever it should be.
     pub(crate) fn boolean_without_strips(
         &self,
         other: &Self,
@@ -1438,7 +1500,39 @@ impl PreparedRegion {
         if tolerance != other.options.tolerance_mm {
             return Err("boolean operands must use the same construction tolerance".into());
         }
-        let (grid, chord) = ((tolerance / 128.).max(1e-8), tolerance / 8.);
+        let grid = (tolerance / 128.).max(1e-8);
+        let stated = self
+            .definition
+            .boundary_error_mm
+            .max(other.definition.boundary_error_mm);
+        let mut why = String::new();
+        for grid in [grid, grid / FINER_GRID] {
+            let made = self.opened_boolean(other, operation, half_mm, grid)?;
+            let (components, within) = match &made {
+                None => (&[][..], tolerance + half_mm),
+                Some(made) => {
+                    let made = &made.definition;
+                    (&made.components[..], made.boundary_error_mm - stated)
+                }
+            };
+            match self.check_combined(other, operation, components, within + 4. * grid) {
+                Ok(()) => return Ok(made),
+                Err(off) => {
+                    why = off.why;
+                }
+            }
+        }
+        Err(why)
+    }
+    fn opened_boolean(
+        &self,
+        other: &Self,
+        operation: Boolean,
+        half_mm: f64,
+        grid: f64,
+    ) -> Result<Option<Self>, String> {
+        let tolerance = self.options.tolerance_mm;
+        let chord = tolerance / 8.;
         let mut clipper = Clipper64::new();
         clipper.add_subject(&integer_paths(self, self.origin, grid, chord)?);
         clipper.add_clip(&integer_paths(other, self.origin, grid, chord)?);
@@ -1532,9 +1626,14 @@ impl PreparedRegion {
         let mut paths = integer_paths(self, self.origin, grid, chord).ok()?;
         let joined = join_corner_contacts(&mut paths, grid, tolerance)?;
         let error = self.definition.boundary_error_mm + tolerance + 2. * joined.distance_mm;
-        self.integer_result(paths, "clipper2_rust_1.2.0_chorded", error, chord, grid)
-            .ok()
-            .map(|built| built.into_parts().1)
+        let built = self
+            .integer_result(paths, "clipper2_rust_1.2.0_chorded", error, chord, grid)
+            .ok()?;
+        let made = &built.region.definition;
+        let within = made.boundary_error_mm - self.definition.boundary_error_mm + 4. * grid;
+        self.check_combined(self, Boolean::Union, &made.components, within)
+            .ok()?;
+        Some(built.into_parts().1)
     }
     fn integer_boolean_prepared(
         &self,
@@ -1549,29 +1648,37 @@ impl PreparedRegion {
             self.options.tolerance_mm / 8.
         };
         let grid = (self.options.tolerance_mm / 128.).max(1e-8);
-        let mut clipper = Clipper64::new();
-        clipper.add_subject(&integer_paths(self, self.origin, grid, chord_error)?);
-        clipper.add_clip(&integer_paths(other, self.origin, grid, chord_error)?);
-        let mut closed = Vec::new();
-        if !clipper.execute(operation.into(), FillRule::NonZero, &mut closed, None) {
-            return Err("integer boolean backend failed".into());
+        let mut why = String::new();
+        for grid in [grid, grid / FINER_GRID] {
+            let mut clipper = Clipper64::new();
+            clipper.add_subject(&integer_paths(self, self.origin, grid, chord_error)?);
+            clipper.add_clip(&integer_paths(other, self.origin, grid, chord_error)?);
+            let mut closed = Vec::new();
+            if !clipper.execute(operation.into(), FillRule::NonZero, &mut closed, None) {
+                return Err("integer boolean backend failed".into());
+            }
+            let mut output = self.integer_result(
+                closed,
+                if all_linear {
+                    "clipper2_rust_1.2.0_linear"
+                } else {
+                    "clipper2_rust_1.2.0_chorded"
+                },
+                error,
+                chord_error,
+                grid,
+            )?;
+            if let Err(off) = self.check_boolean(other, operation, &output) {
+                why = off.why;
+                continue;
+            }
+            output
+                .report
+                .operand_sources
+                .push(other.definition.source.clone());
+            return Ok(output);
         }
-        let mut output = self.integer_result(
-            closed,
-            if all_linear {
-                "clipper2_rust_1.2.0_linear"
-            } else {
-                "clipper2_rust_1.2.0_chorded"
-            },
-            error,
-            chord_error,
-            grid,
-        )?;
-        output
-            .report
-            .operand_sources
-            .push(other.definition.source.clone());
-        Ok(output)
+        Err(why)
     }
     fn integer_result(
         &self,
@@ -1636,14 +1743,14 @@ impl PreparedRegion {
             return Err("union closing distance must be finite, 0..1 mm".into());
         }
         let first = regions.first().ok_or("linear union needs an operand")?;
-        let (closed, operand_error) = Self::linear_union_paths(first, None, regions)?;
-        Self::fill_and_close(first, closed, operand_error, fill_holes_below_mm2, close_mm)
+        let (of, operand_error) = Self::operand_paths(first, None, regions)?;
+        Self::fill_and_close(first, of, operand_error, fill_holes_below_mm2, close_mm)
     }
 
-    /// The integer union of `kept` (if any) and `regions`, in the frame of
-    /// `frame` (its origin, its tolerance's grid), with the largest stated
-    /// error of the operands.
-    fn linear_union_paths(
+    /// The paths of `kept` (if any) and `regions`, in the frame of `frame` (its
+    /// origin, its tolerance's grid), with the largest stated error of the
+    /// operands.
+    fn operand_paths(
         frame: &Self,
         kept: Option<&LinearUnion>,
         regions: &[Self],
@@ -1655,22 +1762,42 @@ impl PreparedRegion {
             return Err("batch union needs linear regions with identical tolerance".into());
         }
         let grid = (options.tolerance_mm / 128.).max(1e-8);
-        let mut clipper = Clipper64::new();
-        if let Some(kept) = kept {
-            clipper.add_subject(&kept.paths);
-        }
+        let mut of = kept.map_or_else(Vec::new, |kept| kept.paths.clone());
         for r in regions {
-            clipper.add_subject(&integer_paths(r, frame.origin, grid, 0.)?);
-        }
-        let mut closed = vec![];
-        if !clipper.execute(ClipType::Union, FillRule::NonZero, &mut closed, None) {
-            return Err("integer batch union backend failed".into());
+            of.extend(integer_paths(r, frame.origin, grid, 0.)?);
         }
         let error = regions
             .iter()
             .map(|r| r.definition.boundary_error_mm)
             .fold(kept.map_or(0., |k| k.operand_error_mm), f64::max);
-        Ok((closed, error))
+        Ok((of, error))
+    }
+    /// The integer union of `of`, its points first put on a grid `coarser` times
+    /// as wide: the result is on that one.
+    fn united(of: &Paths64, coarser: i64) -> Result<Paths64, String> {
+        let on = |v: i64| (v as f64 / coarser as f64).round() as i64;
+        let mut clipper = Clipper64::new();
+        if coarser == 1 {
+            clipper.add_subject(of);
+        } else {
+            let mut paths = of.clone();
+            for path in &mut paths {
+                for p in path.iter_mut() {
+                    *p = Point64::new(on(p.x), on(p.y));
+                }
+                path.dedup();
+                if path.len() > 1 && path.first() == path.last() {
+                    path.pop();
+                }
+            }
+            paths.retain(|path| path.len() > 2);
+            clipper.add_subject(&paths);
+        }
+        let mut closed = Paths64::new();
+        if !clipper.execute(ClipType::Union, FillRule::NonZero, &mut closed, None) {
+            return Err("integer batch union backend failed".into());
+        }
+        Ok(closed)
     }
 
     /// `union_linear_filling` of the operands a kept union was made of and
@@ -1689,10 +1816,10 @@ impl PreparedRegion {
         if !close_mm.is_finite() || !(0. ..=1.).contains(&close_mm) {
             return Err("union closing distance must be finite, 0..1 mm".into());
         }
-        let (closed, operand_error) = Self::linear_union_paths(&kept.frame, Some(kept), regions)?;
+        let (of, operand_error) = Self::operand_paths(&kept.frame, Some(kept), regions)?;
         Self::fill_and_close(
             &kept.frame,
-            closed,
+            of,
             operand_error,
             fill_holes_below_mm2,
             close_mm,
@@ -1714,26 +1841,91 @@ impl PreparedRegion {
         if regions.is_empty() {
             return Ok(kept);
         }
-        let (paths, operand_error_mm) = Self::linear_union_paths(&frame, kept.as_ref(), regions)?;
-        Ok(Some(LinearUnion {
-            paths,
-            frame,
-            operand_error_mm,
-        }))
+        let (of, operand_error_mm) = Self::operand_paths(&frame, kept.as_ref(), regions)?;
+        let tolerance = frame.options.tolerance_mm;
+        let grid = (tolerance / 128.).max(1e-8);
+        let asked = offset::check::cover::Asked {
+            below: 0.,
+            reach: 0.,
+            tolerance,
+            slack: tolerance,
+        };
+        let loops = loops_of(&of, grid, frame.origin);
+        let mut why = String::new();
+        for coarser in coarser_grids(grid, tolerance) {
+            let mut paths = Self::united(&of, coarser)?;
+            for p in paths.iter_mut().flatten() {
+                *p = Point64::new(p.x * coarser, p.y * coarser);
+            }
+            let made = loops_of(&paths, grid, frame.origin);
+            match offset::check::cover::check(&loops, &made, &[], asked) {
+                Ok(()) => {
+                    return Ok(Some(LinearUnion {
+                        paths,
+                        frame,
+                        operand_error_mm,
+                    }));
+                }
+                Err(miss) => {
+                    why = not_the_union(&miss);
+                }
+            }
+        }
+        Err(why)
     }
 
-    /// The tail of `union_linear_filling`: the integer union `closed` of
-    /// operands whose largest stated error is `operand_error`, made a region.
+    /// The tail of `union_linear_filling`: the integer union of the operands
+    /// `of`, whose largest stated error is `operand_error`, made a region.
+    ///
+    /// What is given back is measured against the operands
+    /// (`offset::check::cover`): it holds all of them, and nothing farther from
+    /// them than the closing reaches. The integer kernel's closing is off on
+    /// some unions with seams far below the distance, whose sides are a few
+    /// units of its grid long: it filled what is open, or left out what is
+    /// protected; its union alone was off on seams of a unit. That is made again
+    /// on wider grids, where such seams are gone, and with short sides absorbed
+    /// first and a little more distance (`first_right`).
     fn fill_and_close(
         first: &Self,
-        mut closed: Paths64,
+        of: Paths64,
         operand_error: f64,
         fill_holes_below_mm2: f64,
         close_mm: f64,
     ) -> Result<(Construction, FilledHoles, Option<SeamClosing>), String> {
-        let options = first.options;
-        let grid = (options.tolerance_mm / 128.).max(1e-8);
-        let error = operand_error + options.tolerance_mm;
+        let tolerance = first.options.tolerance_mm;
+        let grid = (tolerance / 128.).max(1e-8);
+        let error = operand_error + tolerance;
+        type Union = (Construction, FilledHoles, Option<SeamClosing>);
+        type Made = (Union, Vec<Vec<Point>>);
+        // The region of `paths`, and the holes that were filled.
+        let made = |mut paths: Paths64, coarser: i64, closing| {
+            let grid = grid * coarser as f64;
+            let (filled, holes) = fill_small_holes(&mut paths, grid, fill_holes_below_mm2);
+            first
+                .integer_result(paths, "clipper2_rust_1.2.0_linear_batch", error, 0., grid)
+                .map(|r| {
+                    let holes = loops_of(&holes, grid, first.origin);
+                    ((r.report, filled, closing), holes)
+                })
+        };
+        let loops = loops_of(&of, grid, first.origin);
+        // `wider`: how many tolerances it may be off by.
+        let measured = |(made, holes): (&Union, &[Vec<Point>]), reach: f64, wider: f64| {
+            #[cfg(feature = "profile-planning")]
+            let _profile = crate::planning_profile::span("planar.check_union");
+            let asked = offset::check::cover::Asked {
+                below: 0.,
+                reach,
+                tolerance: wider * tolerance + made.0.normalization_error_mm,
+                slack: reach / 4.,
+            };
+            let result = component_loops(&made.0.region.components);
+            match offset::check::cover::check(&loops, &result, holes, asked) {
+                Ok(()) => Ok(()),
+                Err(miss) => Err(not_the_union(&miss)),
+            }
+        };
+        let closed = Self::united(&of, 1)?;
         // The exact union, and the union closed by the declared distance.
         // Seams between the operands show in the exact union as boundaries
         // that touch (it is then not a valid region) or as sliver holes and
@@ -1742,51 +1934,137 @@ impl PreparedRegion {
         // union is then used as it is, because closing it would only move
         // its boundary by the rounding margin: enough to change what is
         // planned around it, for nothing.
-        let exact = {
-            let mut exact = closed.clone();
-            let filled = fill_small_holes(&mut exact, grid, fill_holes_below_mm2);
-            first
-                .integer_result(exact, "clipper2_rust_1.2.0_linear_batch", error, 0., grid)
-                .map(|r| (r.report, filled, None))
+        let exact = made(closed.clone(), 1, None);
+        let taken = |(mut made, _): (Union, Vec<Vec<Point>>), wider: f64| {
+            made.0.region.boundary_error_mm += (wider - 1.) * tolerance;
+            made
+        };
+        // The first of the unions (`None`: not made) that is right, and how far
+        // it may reach; if none is, the first that is off by no more than
+        // `NEARLY` tolerances, which its error then states.
+        let first_right = |ways: &mut dyn Iterator<Item = Option<(Made, f64)>>| {
+            let (mut why, mut nearly) = (None, None);
+            for (union, reach) in ways.flatten() {
+                match measured((&union.0, &union.1), reach, 1.) {
+                    Ok(()) => return Ok(taken(union, 1.)),
+                    Err(off) => why = why.or(Some(off)),
+                }
+                if nearly.is_none() && measured((&union.0, &union.1), reach, NEARLY).is_ok() {
+                    nearly = Some(union);
+                }
+            }
+            match nearly {
+                Some(union) => Ok(taken(union, NEARLY)),
+                None => Err(why.unwrap_or_default()),
+            }
+        };
+        let exact_right = |exact: Made| {
+            let again = coarser_grids(grid, tolerance)
+                .skip(1)
+                .map(|c| Some((made(Self::united(&of, c).ok()?, c, None).ok()?, 0.)));
+            first_right(&mut std::iter::once(Some((exact, 0.))).chain(again))
         };
         if close_mm == 0. {
             return match exact {
-                Ok(exact) => Ok(exact),
+                Ok(exact) => exact_right(exact),
                 Err(refusal) => {
                     // Parts that stand corner to corner touch in a point,
                     // which is no region's boundary (#729): joined there.
-                    let Some(closing) =
-                        join_corner_contacts(&mut closed, grid, options.tolerance_mm)
-                    else {
+                    let mut closed = closed;
+                    let Some(closing) = join_corner_contacts(&mut closed, grid, tolerance) else {
                         return Err(refusal);
                     };
-                    let filled = fill_small_holes(&mut closed, grid, fill_holes_below_mm2);
-                    first
-                        .integer_result(closed, "clipper2_rust_1.2.0_linear_batch", error, 0., grid)
-                        .map(|r| (r.report, filled, Some(closing)))
-                        .map_err(|_| refusal)
+                    let joined = made(closed, 1, Some(closing)).map_err(|_| refusal)?;
+                    first_right(&mut std::iter::once(Some((
+                        joined,
+                        2. * closing.distance_mm,
+                    ))))
                 }
             };
         }
         // Edges within 32 times the kernel's shortest (a quarter of the
         // tolerance, `boundary_to_polyline`) are absorbed.
-        let closing = close_protectively(&mut closed, grid, close_mm, 8. * options.tolerance_mm);
-        let filled = fill_small_holes(&mut closed, grid, fill_holes_below_mm2);
-        let joined = first
-            .integer_result(closed, "clipper2_rust_1.2.0_linear_batch", error, 0., grid)
-            .map(|r| (r.report, filled, Some(closing)));
-        match (&exact, &joined) {
-            (Ok((a, ..)), Ok((b, ..)))
-                if (a.after_components, a.after_holes) == (b.after_components, b.after_holes) =>
-            {
-                exact
+        let short = 8. * tolerance;
+        let closed_by = |mut paths: Paths64, coarser: i64, absorbed: bool, by: f64| {
+            let (grid, distance) = (grid * coarser as f64, by * close_mm);
+            if absorbed {
+                absorb_short_edges(&mut paths, short / grid, distance / grid);
             }
-            // The closing joined something, or the exact union is not a
-            // valid region: the closed one, reported by the caller. If the
-            // closed one fails, its refusal is the one to show.
-            _ => joined,
-        }
+            let closing = close_protectively(&mut paths, grid, distance, short);
+            // A square corner reaches that much past the distance; and each end
+            // of a short edge may be put back where its neighbours meet.
+            let reach = std::f64::consts::SQRT_2 * distance + 80. * tolerance;
+            made(paths, coarser, Some(closing)).map(|made| (made, reach))
+        };
+        // The closing joined something, or the exact union is not a valid
+        // region: the closed one, reported by the caller. If the closed one
+        // fails, its refusal is the one to show.
+        let joined = closed_by(closed, 1, false, 1.)?;
+        let counts = |r: &Construction| (r.after_components, r.after_holes);
+        let exact = match exact {
+            Ok(exact) if counts(&exact.0.0) == counts(&joined.0.0.0) => return exact_right(exact),
+            exact => exact.ok(),
+        };
+        let again = coarser_grids(grid, tolerance)
+            .flat_map(|c| [(c, false, 1.), (c, true, 1.03)])
+            .skip(1)
+            .map(|(c, absorbed, by)| closed_by(Self::united(&of, c).ok()?, c, absorbed, by).ok());
+        first_right(&mut std::iter::once(Some(joined)).chain(again)).or_else(|off| match exact {
+            Some(exact) => exact_right(exact),
+            None => Err(off),
+        })
     }
+}
+
+/// How many tolerances a union may be off by where none of the ways to make it
+/// gives one that is right: slivers of facets no wider than that are lost.
+const NEARLY: f64 = 4.;
+
+/// How many times as wide the integer kernel's grid is made for a union, in
+/// turn, where one is off: seams of about a unit are gone on a wider one. No
+/// point moves by more than an eighth of the tolerance.
+fn coarser_grids(grid: f64, tolerance: f64) -> impl Iterator<Item = i64> {
+    let most = tolerance / (4. * std::f64::consts::SQRT_2 * grid);
+    [1, 8, 3, 20]
+        .into_iter()
+        .filter(move |&c| c == 1 || c as f64 <= most)
+}
+/// What a union that is not one is refused for.
+fn not_the_union(miss: &offset::check::Miss) -> String {
+    format!("the union of the facets is not where they are, and was not used: {miss}")
+}
+/// Integer paths as points about `origin`.
+fn loops_of(paths: &[clipper2_rust::Path64], grid: f64, origin: Point) -> Vec<Vec<Point>> {
+    let at = |p: &Point64| [p.x as f64 * grid + origin[0], p.y as f64 * grid + origin[1]];
+    paths
+        .iter()
+        .map(|path| path.iter().map(at).collect())
+        .collect()
+}
+/// The same, each a component of its own: the region is on the left of all.
+fn loops_as_components(
+    paths: &[clipper2_rust::Path64],
+    grid: f64,
+    origin: Point,
+) -> Vec<Component> {
+    let vertices = |points: Vec<Point>| points.into_iter().map(|[x, y]| [x, y, 0.]).collect();
+    loops_of(paths, grid, origin)
+        .into_iter()
+        .map(|points| Component {
+            outer: Boundary {
+                vertices: vertices(points),
+            },
+            holes: vec![],
+        })
+        .collect()
+}
+/// The loops of straight-sided components.
+fn component_loops(components: &[Component]) -> Vec<Vec<Point>> {
+    components
+        .iter()
+        .flat_map(|c| std::iter::once(&c.outer).chain(&c.holes))
+        .map(|b| b.vertices.iter().map(|v| [v[0], v[1]]).collect())
+        .collect()
 }
 
 impl PreparedRegion {
@@ -1813,27 +2091,82 @@ impl PreparedRegion {
             return Err("square inflation distance must be finite, 0..1000 mm".into());
         }
         let grid = (self.options.tolerance_mm / 128.).max(1e-8);
-        let paths = integer_paths(self, self.origin, grid, 0.)?;
-        // Integer rounding of the offset vertices: half a grid unit, covered
-        // by one more grid unit of distance.
-        let mut closed = clipper2_rust::inflate_paths_64(
-            &paths,
-            delta_mm / grid + 1.,
-            clipper2_rust::JoinType::Square,
-            clipper2_rust::EndType::Polygon,
-            2.,
-            0.,
-        );
-        let filled = fill_small_holes(&mut closed, grid, fill_holes_below_mm2);
-        let error = self.definition.boundary_error_mm + self.options.tolerance_mm;
-        self.integer_result(
-            closed,
-            "clipper2_rust_1.2.0_square_inflate",
-            error,
-            0.,
-            grid,
-        )
-        .map(|r| (r.report, filled))
+        let loops = component_loops(&self.definition.components);
+        let mut why = String::new();
+        // The kernel turns a side of a few grid units by as much as rounding turns
+        // it, and what it puts beside it with it. Where that shows it is made
+        // again on a wider grid, with such sides absorbed (which only adds), and
+        // last from the round offset, whose chords are within that much of it.
+        let tolerance = self.options.tolerance_mm;
+        let short = 8. * tolerance;
+        let sagitta = (delta_mm / 64.).max(tolerance);
+        let coarse = coarser_grids(grid, tolerance).nth(1).unwrap_or(1) as f64 * grid;
+        for (grid, absorbed, round) in [
+            (grid, 0., false),
+            (coarse, 0., false),
+            (grid, short, false),
+            (grid, 0., true),
+        ] {
+            let paths = if round {
+                let Ok(round) = self.offset_prepared(-(delta_mm + sagitta + 2. * tolerance)) else {
+                    break;
+                };
+                integer_paths(&round.region, self.origin, grid, sagitta)?
+            } else {
+                let mut paths = integer_paths(self, self.origin, grid, 0.)?;
+                if absorbed > 0. {
+                    absorb_short_edges(&mut paths, absorbed / grid, absorbed / grid);
+                }
+                paths
+            };
+            // Integer rounding of the offset vertices: half a grid unit, covered
+            // by one more grid unit of distance.
+            let mut closed = if round {
+                paths
+            } else {
+                clipper2_rust::inflate_paths_64(
+                    &paths,
+                    delta_mm / grid + 1.,
+                    clipper2_rust::JoinType::Square,
+                    clipper2_rust::EndType::Polygon,
+                    2.,
+                    0.,
+                )
+            };
+            let (filled, holes) = fill_small_holes(&mut closed, grid, fill_holes_below_mm2);
+            let error = self.definition.boundary_error_mm + self.options.tolerance_mm;
+            let made = self.integer_result(
+                closed,
+                "clipper2_rust_1.2.0_square_inflate",
+                error,
+                0.,
+                grid,
+            )?;
+            // It holds all within the distance, and nothing past its corners.
+            #[cfg(feature = "profile-planning")]
+            let _profile = crate::planning_profile::span("planar.check_union");
+            let tolerance = self.options.tolerance_mm + made.report.normalization_error_mm;
+            let asked = offset::check::cover::Asked {
+                below: delta_mm,
+                reach: std::f64::consts::SQRT_2 * delta_mm
+                    + 2. * grid
+                    + 5. * absorbed
+                    + 8. * tolerance,
+                tolerance,
+                slack: delta_mm / 64.,
+            };
+            let result = component_loops(&made.region.definition.components);
+            let holes = loops_of(&holes, grid, self.origin);
+            match offset::check::cover::check(&loops, &result, &holes, asked) {
+                Ok(()) => return Ok((made.report, filled)),
+                Err(miss) => {
+                    why = format!(
+                        "the region grown by {delta_mm} mm is not where it belongs, and was not used: {miss}"
+                    );
+                }
+            }
+        }
+        Err(why)
     }
 }
 
@@ -2174,9 +2507,10 @@ fn open_slivers(paths: &Paths64, units: f64) -> Paths64 {
     by(&by(paths, -units), units)
 }
 
-/// Drop the holes (negative paths) smaller than `below_mm2`.
-fn fill_small_holes(closed: &mut Paths64, grid: f64, below_mm2: f64) -> FilledHoles {
+/// Drop the holes (negative paths) smaller than `below_mm2`: how many, and which.
+fn fill_small_holes(closed: &mut Paths64, grid: f64, below_mm2: f64) -> (FilledHoles, Paths64) {
     let mut filled = FilledHoles::default();
+    let mut holes = Paths64::new();
     if below_mm2 > 0. {
         // Exact integer shoelace sum (twice the signed area in grid units);
         // a filled hole only adds area.
@@ -2191,13 +2525,14 @@ fn fill_small_holes(closed: &mut Paths64, grid: f64, below_mm2: f64) -> FilledHo
             if area < 0. && -area < below_mm2 {
                 filled.holes += 1;
                 filled.area_mm2 += -area;
+                holes.push(path.clone());
                 false
             } else {
                 true
             }
         });
     }
-    filled
+    (filled, holes)
 }
 
 /// What closing a protective union added (`PreparedRegion::union_linear_filling`).
@@ -2474,3 +2809,6 @@ mod corner_contact_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod unions;

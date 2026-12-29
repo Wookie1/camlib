@@ -19,7 +19,11 @@ CENTER, BORE, RADIUS = (20.0, 20.0), 15.0, 3.0
 def job(**contour):
     holder = (camlib.HolderSection(35, 60, 8, 8),)
     tool = camlib.ToolAssembly(
-        "em6", camlib.EndMill("e6", diameter=6, flute_length=20, overall_length=60), 35, 60, holder
+        "em6",
+        camlib.EndMill("e6", diameter=6, flute_length=20, overall_length=60, shank_diameter=6, center_cutting=True),
+        35,
+        60,
+        holder,
     )
     part = PlanarRegion(
         "part",

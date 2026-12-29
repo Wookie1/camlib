@@ -60,7 +60,14 @@ def twisted_mesh(columns=40, rows=8):
 def mill(diameter=8, flute_length=20):
     return camlib.ToolAssembly(
         "em",
-        camlib.EndMill("em-cutter", diameter=diameter, flute_length=flute_length, overall_length=70),
+        camlib.EndMill(
+            "em-cutter",
+            diameter=diameter,
+            flute_length=flute_length,
+            overall_length=70,
+            shank_diameter=diameter,
+            center_cutting=True,
+        ),
         40,
         80,
         (camlib.HolderSection(40, 80, 12, 12),),

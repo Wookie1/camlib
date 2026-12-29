@@ -904,7 +904,9 @@ class MillTurnTest(unittest.TestCase):
                 self.assertEqual(sum(line.startswith(f"{haas_code} Z-6. ") for line in lines), 2)
 
     def test_fine_boring_stops_the_live_spindle_and_shifts_off_the_wall(self):
-        bar = BoringBar("bar", diameter=7, bar_diameter=5, reach=41, overall_length=70, shank_diameter=7)
+        bar = BoringBar(
+            "bar", diameter=7, bar_diameter=5, reach=41, overall_length=70, shank_diameter=7, insert_length=1
+        )
         bar = ToolAssembly("bar", bar, stickout_mm=45, gauge_length_mm=75, holders=(HolderSection(45, 75, 6.5, 6.5),))
         across = LiveTool(bar, 10, 10, "radial")
         along = LiveTool(bar, 10, 10, "axial")

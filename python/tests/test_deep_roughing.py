@@ -51,7 +51,9 @@ def two_pockets():
 def tool(slimmer_mm, flutes_mm=10):
     """An 8 mm end mill with 10 mm flutes; above them its shank, or a neck this much slimmer on each side."""
     neck = Neck(8 - 2 * slimmer_mm, 22) if slimmer_mm else None
-    cutter = camlib.EndMill("e8", diameter=8, flute_length=flutes_mm, overall_length=80, shank_diameter=8, neck=neck)
+    cutter = camlib.EndMill(
+        "e8", diameter=8, flute_length=flutes_mm, overall_length=80, shank_diameter=8, neck=neck, center_cutting=True
+    )
     return camlib.ToolAssembly("d8", cutter, 34, 74, (camlib.HolderSection(34, 74, 12, 12),))
 
 

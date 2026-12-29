@@ -7,7 +7,11 @@ from camlib.tools import EndMill, HolderSection, ToolAssembly
 
 def facing_job():
     tool = ToolAssembly(
-        "face8", EndMill("em8", diameter=8, flute_length=30, overall_length=50), 35, 60, (HolderSection(35, 60, 5, 5),)
+        "face8",
+        EndMill("em8", diameter=8, flute_length=30, overall_length=50, shank_diameter=8, center_cutting=True),
+        35,
+        60,
+        (HolderSection(35, 60, 5, 5),),
     )
     face = Facing(
         "face",
@@ -50,7 +54,7 @@ def clamped_facing_job(*, clamp_allowance_mm=0.0):
 
     tool = ToolAssembly(
         "face10",
-        EndMill("em10", diameter=10, flute_length=30, overall_length=60),
+        EndMill("em10", diameter=10, flute_length=30, overall_length=60, shank_diameter=10, center_cutting=True),
         35,
         60,
         (HolderSection(35, 60, 8, 8),),

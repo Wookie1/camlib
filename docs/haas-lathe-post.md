@@ -95,8 +95,8 @@ one of these:
 With a bound, each `T` word is followed by one rapid of X and Z to the
 setup's start position (`T0202`, then `G0 X120. Z80.`), checked everywhere the
 bound allows ([the carriage kept within a
-stated bound](operations.md#the-carriage-kept-within-a-stated-bound), [a machine
-position within one](operations.md#a-machine-position-within-a-stated-bound)). Read
+stated bound](operations/turning-tool-changes.md#the-carriage-kept-within-a-stated-bound), [a machine
+position within one](operations/turning-tool-changes.md#a-machine-position-within-a-stated-bound)). Read
 back, any other block there is refused.
 
 The first `T` word is followed by the same rapid, whichever way the change is
@@ -108,7 +108,7 @@ of the two offsets. Without the rapid the first moves, one axis at a time,
 would run at whatever X (or Z) that happens to be. The first tool is checked over
 that way against the new bar, within the bound or from its stated offset, and a
 start too close is refused ([the first tool on the next
-part](operations.md#the-first-tool-on-the-next-part)). Bring the turret clear of
+part](operations/turning-tool-changes.md#the-first-tool-on-the-next-part)). Bring the turret clear of
 the work before the first cycle start.
 
 An unclamping turret "moves towards the spindle a tiny amount (perhaps

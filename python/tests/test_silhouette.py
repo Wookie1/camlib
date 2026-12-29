@@ -22,7 +22,11 @@ from camlib.verification import MaterialCheck, StreamChecks
 from support import silhouette as boss
 
 TOOL = ToolAssembly(
-    "t1", EndMill("em4", diameter=4, flute_length=30, overall_length=50), 35, 60, (HolderSection(35, 60, 4, 4),)
+    "t1",
+    EndMill("em4", diameter=4, flute_length=30, overall_length=50, shank_diameter=4, center_cutting=True),
+    35,
+    60,
+    (HolderSection(35, 60, 4, 4),),
 )
 # Z3.01: beside the boss, just above the base's top face at Z3.
 FLOORS = (7.0, 5.0, 3.01, 0.0)

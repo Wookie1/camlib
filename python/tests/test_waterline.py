@@ -70,7 +70,7 @@ class WaterlineTest(unittest.TestCase):
         config = example().waterline_job()
         face_tool = ToolAssembly(
             "face8",
-            EndMill("em8", diameter=8, flute_length=20, overall_length=50),
+            EndMill("em8", diameter=8, flute_length=20, overall_length=50, shank_diameter=8, center_cutting=True),
             30,
             60,
             (HolderSection(30, 60, 5, 5),),
@@ -280,7 +280,7 @@ class WaterlineTest(unittest.TestCase):
         # The same job with a flat end mill claims no scallop bound.
         flat_tool = ToolAssembly(
             "flat4",
-            EndMill("fe4", diameter=4, flute_length=20, overall_length=50),
+            EndMill("fe4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
             30,
             60,
             (HolderSection(30, 60, 4, 4),),

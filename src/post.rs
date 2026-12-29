@@ -64,7 +64,27 @@ pub struct Checked {
     /// own axes from an offset that stands still (false). None: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset_turns: Option<bool>,
+    /// Which way the control turns the rotary joints an opening block names,
+    /// in their declared order: on the program's next run they come from
+    /// where this one ended (`crate::second_run`). None: a joint it does not
+    /// name, or a block of which it is not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_ways: Option<RotaryWays>,
 }
+/// How a rotary word is run from wherever the joint stands, by the control's
+/// own reading of it (`RotaryWords.reading`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotaryWay {
+    /// To the angle on its endless scale: whole turns are unwound.
+    To,
+    /// The shortest way to the angle; half a turn either way.
+    Shortest,
+    /// To the angle within a turn, the angle growing, or falling.
+    Up,
+    Down,
+}
+pub type RotaryWays = [Option<RotaryWay>; 2];
 /// A rapid to machine positions. None: the joint stays where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

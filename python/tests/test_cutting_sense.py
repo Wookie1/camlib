@@ -1,7 +1,7 @@
 """Climb or conventional milling along the part's walls (#618), measured on the moves.
 
 With a clockwise spindle (M3) a wall on the right of the travel is climb milled, on the left conventional
-(docs/operations.md, Parallel finishing; G41 is climb with M3). Each cut along a wall is classified by which
+(docs/operations/surface-finishing.md; G41 is climb with M3). Each cut along a wall is classified by which
 side of it the wall lies on, independently of the flags that chose it.
 """
 
@@ -28,7 +28,11 @@ BOSS = (15.0, 15.0, 25.0, 25.0)  # x0, y0, x1, y1 of the part's boss
 
 def tool():
     return ToolAssembly(
-        't1', EndMill('em4', diameter=4, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 6, 6),)
+        't1',
+        EndMill('em4', diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 6, 6),),
     )
 
 
@@ -192,7 +196,7 @@ class WaterlineCuttingSense(unittest.TestCase):
         cls.mesh = export_surface_mesh(part, source=dict(model='boss and cavity', revision='1'))
         cls.tool = ToolAssembly(
             't1',
-            BallEndMill('b4', diameter=4, flute_length=20, overall_length=50),
+            BallEndMill('b4', diameter=4, flute_length=20, overall_length=50, shank_diameter=4),
             30,
             60,
             (HolderSection(30, 60, 6, 6),),

@@ -283,7 +283,7 @@ class FitArcsLevelTest(unittest.TestCase):
 
         tool = ToolAssembly(
             "ball4",
-            BallEndMill("b4", diameter=4, flute_length=16, overall_length=60),
+            BallEndMill("b4", diameter=4, flute_length=16, overall_length=60, shank_diameter=4),
             30,
             70,
             (HolderSection(30, 70, 4, 4),),

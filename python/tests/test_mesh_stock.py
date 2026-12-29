@@ -80,7 +80,14 @@ def inside(triangles, p):
 def tool(diameter=4):
     return ToolAssembly(
         f"mill{diameter}",
-        EndMill(f"em{diameter}", diameter=diameter, flute_length=20, overall_length=50),
+        EndMill(
+            f"em{diameter}",
+            diameter=diameter,
+            flute_length=20,
+            overall_length=50,
+            shank_diameter=diameter,
+            center_cutting=True,
+        ),
         30,
         60,
         (HolderSection(30, 60, 4, 4),),

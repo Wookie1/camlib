@@ -1826,6 +1826,39 @@ impl Session {
         });
         report
     }
+    /// What the program meets as it is run again from where a run is known to
+    /// leave the machine, its opening blocks given so far: to choose where
+    /// they turn its rotary joints before all of it is checked. `finish` checks
+    /// the same with the rest. The session is of no more use then.
+    pub fn opens_again(
+        &mut self,
+        axes: Vec3,
+        rotary_rad: [f64; 2],
+        tool: &str,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<Finding>, String> {
+        if self.failed || self.finished {
+            return Err("machine session is failed or finished".into());
+        }
+        self.failed = true;
+        self.calibration(tool)?;
+        let mark = self.report.findings.len();
+        self.axes = axes;
+        self.exact = [None; 3];
+        self.how = (self.how).sent([true; 3], &[None; 3], Follows::Unknown);
+        self.active = Some(tool.into());
+        if let Some(c) = &mut self.carried {
+            c.stand_at(rotary_rad);
+        }
+        let route = self.prepared.model.program_end_route_mm.clone();
+        let at = Attribution {
+            route: Some("program_end".into()),
+            ..Default::default()
+        };
+        self.waypoints(&route, &at, cancel)?;
+        self.run_again(cancel)?;
+        Ok(self.report.findings.split_off(mark))
+    }
     pub fn finish(
         &mut self,
         expected_motions: u64,

@@ -322,7 +322,9 @@ def boring_job(**reaming):
     holder = (camlib.HolderSection(35, 60, 6, 6),)
     reamer = camlib.ToolAssembly(
         "ream52",
-        camlib.EndMill("r52", diameter=5.2, flute_length=20, overall_length=60, center_cutting=False),
+        camlib.EndMill(
+            "r52", diameter=5.2, flute_length=20, overall_length=60, center_cutting=False, shank_diameter=5.2
+        ),
         35,
         60,
         holder,

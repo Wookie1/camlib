@@ -1,108 +1,81 @@
 # Capabilities and limits
 
-What camlib does, what it checks, and where its responsibility ends.
+What camlib does, what it checks, and where its responsibility ends. The
+operations themselves are listed, a line each, in [Operations](operations.md).
 
-## Inputs and outputs
+No post has been proven on a real machine.
 
-You supply a job: stock (a box, or any solid as a closed triangle mesh), a
-work frame, tool assemblies and an ordered list of operations. Geometry is either authored directly (planar line/arc regions with
-islands, hole centres, triangle-mesh surfaces with a stated error) or extracted
-from CadQuery solids with the optional adapter. A solid alone does not choose
-operations, tools or workholding; you do.
+## What goes in, what comes out
 
-camlib produces typed motion (lines, arcs, helices) with operation and tool
-identity, simulated stock removal streamed alongside it, check results, the
-finished stock as a closed mesh (approximate, containing all remaining
-material), and G-code through a Python postprocessor. It never connects to a machine.
+You supply a job: stock, a work frame, tool assemblies, and an ordered list of
+operations. Geometry is planar regions, hole centres, triangle meshes with a stated
+error, or turned profiles, written directly or taken
+[from CadQuery solids](cad-input.md). A solid alone does not choose operations,
+tools or workholding. You do.
 
-## Operations
+camlib gives back:
 
-See [Operations](operations.md) for parameters. Summary:
+- typed motion (lines, arcs, helices) with its operation and tool;
+- the stock each move removes, streamed with it, and the finished stock as a closed
+  mesh (approximate, containing all remaining material);
+- check results for each move;
+- G-code through a Python postprocessor.
 
-| Operation | Scope |
-| --- | --- |
-| Facing | Rectangular stock top; flat mills and declared indexable face/high-feed mills; zig-zag or one-way; explicit or opt-in automatic X/Y; round clamps and other limits that reach the passes, its rows stopped at them and linked at depth, with a climb pass along each limit's edge |
-| Pocket / rest pocket | Line/arc regions with islands; plunge, helical, ramp (zigzag along the path) or stock-edge entry; rest pocket cuts only what the simulated stock still holds |
-| Adaptive pocket | Engagement-limited clearing with an opt-in hard corner cap; helical or ramp entry into enclosed material |
-| 3D roughing / rest roughing | Layered clearing above a mesh part: raster, offset, adaptive (stock-edge, helical or ramp entry); air passes can be omitted |
-| Contour | Outer walls and/or hole walls of a part: climb (default) or conventional, tangent leads, wear compensation (G41/G42), holding tabs (triangle or rectangle; spread evenly or at given points), ramp entry around the loop |
-| Silhouette of a mesh part | `Engine.silhouette_region`: the part's plan-view outline at or above a depth as a planar region with a stated error bound, for `Contour` and the other 2D operations |
-| 3D finishing cutters | Ball (all patterns, certified error), flat and bull-nose (raster, spiral, radial, project, waterline; exact contacts, proven no-gouge moves, sampled error) |
-| Parallel / spiral / radial / project / pencil / scallop finishing | Mesh surfaces; zigzag or one-way parallel rows, at a stated angle or one chosen for the part; slope (contact-angle) limits; rest finishing from the stock model |
-| Waterline, ramp finishing | Constant-Z contours, or one continuous descent per level (`ramp=True`); steep-and-shallow pairs waterline with parallel or spiral |
-| Flat-area finishing | Horizontal faces of a mesh part at their exact heights, flat end mills |
-| Morph, flow | Passes between two guide curves; CAD face parameter lines (CadQuery) followed with Project |
-| V-carve | Maximal inscribed disks along the outline, sharp corners, overcut-checked between samples |
-| Machining limits | Avoid areas (clamps, fixtures) with a top height and containment regions, for every operation: region operations plan around them, profiles lift over them, finishing leaves out what is not proven allowed, holes/slots are refused; rapids and links checked |
-| Drilling, pecking | Tip or full-diameter depth; full-retract or chip-break pecks; bounded caller-declared decreasing explicit pecks; dwell at depth (G4 or G82); canned G81/G82/G83/G73 with G98 or opt-in G99; R-plane XY travel requires scene and stock Clear before commit; bounded hole ordering with optional nearest-neighbour multi-start and fixed final hole; original final clearance exit and export gates |
-| Reaming, boring | Feed out (G85), dwell (G89), spindle stop and rapid out (G86) or fine boring with an oriented stop and shift (G76, or M19 and explicit moves), as canned cycles where declared; pilot hole proven open first; every shift proven inside the bore |
-| Bore milling | Helical full-hole clearing |
-| Trochoidal slot | Straight slots, or along a centreline of lines and arcs; width between 1x and 2x tool diameter |
-| Thread milling | Internal/external helical threads; hole or boss proven in the stock first |
-| Tapping | Rigid right- and left-hand tapping cycles (G33.1 under M3/M4, or G84/G74 and G80 where declared); drilled hole proven first |
-| Chamfer | Top edges, depth from the chamfer tool's angle and tip; stepped widths, leads |
-| Deburr | Horizontal edges of a finished part (every upward-facing face's boundary) and straight sloped edges (ball-end mill), every convex edge accounted for in the report; chamfer mill (chamfer break) or ball-end/bull-nose mill (arc break sized by leg or by the fillet it stays inside); next to vertical or drafted walls (chamfer mill), tangent fillets reported as already broken; the rest of the part proven untouched (whole tool assembly); unreachable and concave stretches reported |
-| Trace / engrave | Open or closed line/arc paths at depth, no radius offset; or the cutter beside an open path (left/right side offset) |
-| Perfect Mondrian partition panel | A pattern: a square divided into 42 rectangles of equal area, no two the same shape (a published, machine-checked partition), its lines engraved (`mondrian_trace`) or marked on sheet (`mondrian_mark`), each line once; no machining benefit claimed |
-| Undercut | T-slot, keyseat, lollipop and dovetail cutters along paths at one depth under material, entering and leaving through proven-open columns; tri-dexel stock |
-| Several setups on one stock | A job's setups on one tri-dexel stock in the part's coordinates, turned by hand or by up to two rotary joints (3+1, 3+2): each starts from exactly what the ones before left; joint values solved with the travel, the alternatives reported; the index move between setups proven clear of the stock and the declared machine bodies; every move proven against the finished part and the finished stock compared with it once ([details](operations.md#several-setups-on-one-stock)) |
-| Swarf milling | Ruled walls cut with the side of a cylindrical, bull-nose, ball, tapered or tapered-ball end mill whose axis follows the wall: from two guide curves or a face of the part (its rulings found, or refused with its distance from ruled); several walls in one pass round outside and inside corners, closed walls, either side, climb or conventional; middle, balanced or best placement with the deviation certified between the samples and refused above the tolerance; the end held at the foot or on a floor; passes in depth, allowance, arc leads, links along the axis; every move proven against the part with the certified deviation allowed on the wall alone |
-| Five-axis finishing and contouring | `MultiaxisFinish` (parallel, constant-stepover, morph and flow passes) and `MultiaxisContour` (edges and curves; with `depth_mm` engraved lines and V grooves by a pointed cutter, depth and both edges proven) with ball, bull-nose, flat, barrel, tapered ball and lollipop cutters; tool axis from lead and tilt, a point, a curve, fixed or interpolated directions, turned away from collisions by the least angle inside a declared limit and smoothed under the machine's rotary rates; stepover from curvature; every move proven against the part for the whole assembly; places no allowed axis reaches refused or left and reported; rest finishing from the stock; tri-dexel stock |
-| Wrapped work | `Wrap`: a pocket, adaptive pocket, contour, trace, chamfer or V-carve drawn in the unwrapped plane and cut round any line of the part, across any angle and more than once round; the cutter on centre with the outline never overcut, walls parallel to it with their deviation stated, or finished along radii off centre; the solid a pocket or trace leaves as a mesh to check against |
-| Rotary roughing and finishing | `RotaryRoughing`, `RotaryFinishing`: a closed mesh about any axis square to the setup's tool axis, by levels of distance from it (from the solid stock that is left), then rings, one helix or passes along the axis with the step from a distance or a ridge height |
-| Supplied toolpath | `SuppliedToolpath`: the caller's own line/arc/helix moves with their feeds, run unchanged between planned operations through the same stream (stock handed on, per-move checks, material check, export gate, posting and decoding); camlib adds only the rapid travel to the first point; malformed moves refused by index; stock contact checking required; three-axis milling only |
-| Feeds and speeds | `cutting_data`: rpm and feed from surface speed and feed per tooth, chip thinning, ball effective diameter |
-| Probing, tool setting | Surface, outside and inside corner, bore, boss, pocket and web cycles that correct a work offset, and tool length and diameter on a declared tool setter, with a `ProbeTool` (stylus ball, stem, body); protected positioning, measuring moves checked clear until `search_mm` before the expected contact; stock never changed; what is stored recorded as a premise |
-| Plasma and laser cutting | Sheet parts with holes: kerf compensation (computed, G41/G42 wear, or applied by the controller from the written part side: `compensation="control"`, its offset replayed from the posted words with both corner joins proven clear), leads from the scrap (line-arc of any sweep, arc, straight at an angle or in line with the edge, in-line at a corner along both edges' extensions), overcut or negative overburn, pierce clearance (center pierce in small holes), inner features and nested parts first, small-hole feed and THC off, micro-joints, common-line cutting of parts one kerf path apart (pairs and rows, opt-in), fixed or programmed pierce/cut heights; every lead, kerf path and pierce proven clear of the parts; sheet simulated cut through |
-| Sheet nesting ([nesting](nesting.md)) | Copies of parts with holes and arcs placed on a sheet or remnant by bottom-left fill, with declared kerf, leads, part spacing, edge margin, rotations, mirror and quantities; parts in holes of other parts; optional seeded search of the order; deterministic; the distances between parts and to the sheet edge proven by an independent closed-form check; parts that do not fit refused or listed. A heuristic: no claim of the densest nest |
-| Turning (lathe) | Facing, outside roughing (axial passes, every diameter left at its allowance, tapers and fillets in steps; behind a larger front, type II: along the profile over it and down to each pass, within what the insert can follow, bridging a dip such as a groove it cannot follow and reporting it left), finishing, external, internal and face grooving, parting off (each blade held to its declared depth below the walls it cuts), external and internal single-point threading, drilling on the axis (pecks), inside roughing and finishing (boring bars) of a turned profile and bore with insert/holder/bar geometry, the holder's body also from a supplied model (`TurningToolModel`: a mesh with its error, a declared placement and a cross-check against the declared insert); every move checked against the part, its bore, the stock and the chuck; axisymmetric stock with outer and inner bounds; constant surface speed (G96 with its G50/D limit) and feed per revolution (G95/G99); G18 output, finishing arcs (fillets, ball ends, the nose rolling round corners) as native G2/G3, radius or diameter X, T0101 words; a declared tool change (`TurnToolChange`: the tip kept, the carriage kept with each tool's declared offset from the carriage or within one stated bound for the tool post, or the carriage at a machine position, each tool there by its offset or within one stated bound), each tool planned, checked and decoded from where its change leaves it; a lathe setup is an ordinary `Setup` streamed like every run (per-move stock, playback with partial moves, cancellation, posted replay on the stock) with a material check (leftover material against the part) after each operation |
-| Mill-turn ([mill-turn](mill-turn.md)) | Live radial and axial tools on a lathe with a C axis and optionally Y, turning and milling in any order on one stock: holes and tapped holes across and on the face, bolt circles, flats, polygons, keyways, face pockets, contours and engraving, work round the diameter; C held and clamped, C and X together within a stated tolerance and through the centre, or the control's polar and cylindrical modes; fine boring and tapping with live tools, both hands of thread; tools changed at a declared safe position; checked against the chuck and declared bodies of revolution, and on a declared machine with C turning the chuck and jaws and every other tool where the turret has it; streamed, played back, cancelled and saved like any run; posted for LinuxCNC and Haas lathes and read back |
+It never connects to a machine.
 
-Turning uses the supplied insert profile for cutting and clearance checks.
-See the [turning insert premises](operations.md#turning-insert-premises).
-For an insert known only within a range of nose radii and side directions,
-`CompiledSetup.insert_range_bounds` bounds what a posted program does with every
-insert of the range ([insert ranges](insert-ranges.md)).
+## What it does not do
 
-A part turned in two chuckings is two lathe setups
-([second chucking](operations.md#second-chucking)): a declared grip
-(`ChuckGrip`) lets the chuck face sit along the part and is checked against
-the stock; the second setup's stock is what the first left, turned end for
-end (`TurnStockSpec.from_turned`; a stepped blank is declared the same way,
-as `TurnStockSection`s); `TurnRough` and `TurnFinish` take the stretch of
-the profile each chucking turns (`z_from_mm`, `z_to_mm`) and report the
-rest as left, from a bar of any diameter over the part (a finishing pass
-that ends against standing stock feeds out along X to above it before any
-rapid); a cut that would reach the jaws is refused by name.
-`turning_section` reports a hole in the chuck-side end (`back_bore`)
-instead of refusing the part.
+**Machines**
 
-[Indexable mills](indexable-geometry.md) use mounted annular cutting profiles,
-separate noncutting bodies and declared depth/entry limits. They support Facing,
-Pocket (exterior, helical, or verified linear `RampEntry`), raster/offset
-Roughing, Contour without tabs (exterior air entry or verified linear
-`RampEntry`) and supplied paths (including linear cutting ramps with verified
-reversal/exit clearance). Their actual shoulder and curved-floor residual
-reaches the stock and material checks. Adaptive clearing and contour tabs
-refuse these tools.
+- More than two rotary joints, or a tool changer or tailstock as a joint.
+- Tell whether the declaration is right. Axis centres, directions, offsets, tool lengths
+  and fixtures are taken as declared ([premises](machine.md#limits-and-external-premises)).
+- Servo lag, controller blending, tool deflection and breakage.
 
-A machine may have up to two rotary joints, in the table, the head or one in
-each ([how to write such jobs](multi-axis-guide.md)). What that does not
-include:
+**Milling**
 
-- a tool that leans or turns on height-field stock: it needs `DexelStockSpec`;
-- avoid areas and containment of a setup for `Swarf`, `MultiaxisFinish`,
-  `MultiaxisContour`, `Wrap`, `RotaryRoughing` and `RotaryFinishing`: they are
-  regions of the XY plane and are refused (limits drawn in a wrapped operation's
-  own plane belong to that operation);
-- supplied toolpaths whose tool turns: the tool stands along the setup's Z;
-- feed scheduling (`schedule_post_feeds`) and with it
-  [recipe comparison](planning.md) on a machine with rotary joints;
-- lathe setups, declared blanks and the regeneration cache on a stock that
-  setups share. A lathe's C axis is [mill-turn](mill-turn.md).
+- A tool that leans or turns on height-field stock. It needs `DexelStockSpec`.
+- Undercuts on height-field stock.
+- Avoid areas and containment of a setup for `Swarf`, `MultiaxisFinish`,
+  `MultiaxisContour`, `Wrap`, `RotaryRoughing` and `RotaryFinishing`: they are regions
+  of the XY plane and are refused. Limits drawn in a wrapped operation's own plane
+  belong to that operation. Put clamps into `part=` or the machine's bodies.
+- Supplied toolpaths whose tool turns, or for turning, plasma and laser: the tool of a
+  [`SuppliedToolpath`](operations/supplied-toolpath.md) stands along the setup's Z.
+- Adaptive clearing and contour tabs with
+  [indexable mills](indexable-geometry.md).
 
-Unsupported tool/operation
-combinations and impossible dimensions are rejected before any motion.
+**Jobs on shared stock and machines with rotary joints**
+
+- Lathe setups, declared blanks (`InitialStock`) and the regeneration cache on a stock that
+  setups share. Tri-dexel runs take no regeneration cache.
+- Feed scheduling (`schedule_post_feeds`), and with it
+  [recipe comparison](planning.md).
+- Probing with a rotary axis away from 0.
+
+**Turning and mill-turn**
+
+- Holding in a bore, a collet on a taper, soft jaws on a contour, a tailstock, a steady
+  rest, or a sub-spindle transfer, in a [second chucking](operations/second-chucking.md).
+- A lathe that cuts at negative X.
+- Wear compensation for live tools, a sub-spindle and a second turret, in
+  [mill-turn](mill-turn.md#not-covered).
+
+**Plasma and laser**
+
+- Parts that tip up after they are cut free: plan travel heights for them.
+- With [bevels](operations/bevel-cutting.md): common lines, bridges, micro-joints, chains,
+  nesting room for the bevel, and leads kept off chosen edges.
+- The densest [nest](nesting.md#limits): it is a heuristic.
+
+**Posting without Python**
+
+- [Rust posting](posts.md#posting-without-python-rust-webassembly) of lathe setups, of a head
+  that swivels, of a tool that turns while it cuts, and of any rotary mode but `joints`. Of the controller posts, Haas NGC 2020,
+  Makera Carvera and FANUC 0i-MB run in Rust; the others are Python.
+
+Unsupported tool and operation combinations and impossible dimensions are refused
+before any motion.
 
 ## Linking and heights
 
@@ -150,130 +123,9 @@ combinations and impossible dimensions are rejected before any motion.
   neither guarantees every surface is reachable. Sharp valleys, steep walls and
   tool size leave material, which remaining-stock reports show.
 
-The CadQuery adapter exports planar faces (lines, circles, and bounded
-approximations of ellipses/B-splines) and surfaces made of planes, cylinders,
-cones, spheres, tori, extrusions, surfaces of revolution (with analytic,
-B-spline, Bezier, or offset-curve meridians), B-spline and Bezier surfaces
-(polynomial or rational, periodic, with poles, trimmed), and regular offset
-surfaces over those bases. Load STEP/BREP in CadQuery first; camlib does not
-parse STEP.
+## Stock simulation
 
-A solid's mesh (`export_surface_mesh`) is watertight and comes with a proven
-`surface_error_mm` no larger than the `max_error_mm` asked for. For a spline
-face the proof is a bound on its second derivatives from the control nets of
-its Bezier patches, taken over pieces of each patch no larger than the facet
-in question (Filip, Magedson and Markot, "Surface algorithms using bounds on
-derivatives", CAGD 3, 1986; the engine's `surface::spline_bounds`), and each
-trim chord is bounded by the control polygon of the trimming curve's own
-span. The mesh has about twice the facets of the kernel's own (unproven)
-triangulation at the same deflection.
-
-An edge so short that the kernel meshes it as one point (a few nanometres,
-as two offsets of a spline outline leave) is one vertex of the mesh on every
-face it bounds (#714); what that moves is part of the measured error.
-
-Offset curves are exported too (#666): the edges `offset2D` leaves on a
-spline wire, as trimming curves and as the basis curves of extruded walls.
-An offset curve is its basis curve moved along its unit normal (in 3D, its
-tangent crossed with the curve's offset direction, over its length), so its
-derivatives are bounded from the basis curve's first three and the least
-length of that cross product, each from the control nets of its Bezier
-spans. The spans are taken from the B-spline's own poles and knots in exact
-rational arithmetic, and halved where the hull of the derivative does not
-keep off the origin. An extruded wall is bounded span by span of its basis
-curve, and a trim chord over its own span: by its second derivative there,
-or by the hull of the span's poles moved along the hull of its normals where
-that is nearer. The basis curve may be a line, a circle, an ellipse, or a
-B-spline or Bezier curve, polynomial or rational, in any plane; one that is
-only C1 at a knot gives an offset with a corner there, bounded by its first
-derivative. Refused by name: a basis curve that stops, has a cusp or a
-corner (no normal there), and one whose tangent comes parallel to the offset
-direction. A 30 x 20 mm spline pocket offset 2 mm takes 1.6 times the facets
-of the same pocket drawn on the spline itself (2,876 against 1,830 at
-0.005 mm).
-
-Offset surfaces are exported too (#815): `G(u, v) = F(u, v) + d n(u, v)` with
-exact closed-form bounds for planes, cylinders, spheres, cones and tori (refusing
-degenerate or inverted radii and apex crossings), reduction to offset curves for
-extrusions and 1D meridian subdivision for surfaces of revolution, and exact
-rational Bezier third-derivative bounds with a proven positive lower bound on
-`|F_u x F_v|` over dyadic sub-patches for B-spline and Bezier basis surfaces. A
-basis surface that is only C1 along a knot line gives an offset with a crease
-there, bounded by its first derivative across the crease; a C0 basis surface or
-one whose normal vanishes on the face is refused by name.
-
-What the adapter does with a spline solid, and reports in the mesh's `source`:
-
-- A face that is only C0 along a knot line (a crease, or a quadric the CAD
-  system wrote as a NURBS with full-multiplicity knots), or the extrusion of
-  a curve with such a knot, is divided there by the kernel into C1 faces that
-  share the new edge (`faces_divided_at_c0`). The crease is then an edge of
-  the mesh.
-- A seam edge whose pcurves lean slightly from vertical or horizontal in UV is
-  straightened on the adapter's private copy before meshing when the proven 3D
-  move stays within the edge's tolerance (`seams_straightened`,
-  `seam_straighten_error_mm`), charged to trim and surface error. Exact seams
-  stay untouched; unstraightenable leaning seams are reported on mesher refusal.
-- A sphere face that holds one of its sphere's poles (a dome or a dish modelled
-  with an upright sphere) is meshed on the same sphere with its axis turned a
-  quarter turn, so that neither pole nor the seam is on it
-  (`sphere_poles_turned_off`, #583). At a pole the sphere's parameter lines
-  meet and its mixed derivative is the radius itself, so the facets the bound
-  proves there are a fan of slivers (1,244 of them, down to 1e-5 mm wide, at
-  the top of an 80 mm cap), which Geodesic cannot plan over. Only the
-  parametrization changes: the face is the same region of the same sphere with
-  the same edges. Each edge gets a pcurve on the turned sphere, a C2 cubic
-  through the exact sphere parameters of the edge's points at the edge's own
-  parameters, and the bound on its distance from the edge (from the
-  derivative bounds of each span, within a thousandth of `max_error_mm`)
-  becomes the edge's tolerance, charged as CAD tolerance below. The face is
-  checked (valid, same area, the solid valid with the same volume) before it
-  replaces the original; a face with holes in it (a dome with a slot) has
-  each loop run the way round that makes the same area (#599). A face that
-  reaches within 10 degrees of its equator (a hemisphere) or holds both poles
-  cannot be turned clear of them as it is: it is first cut along the circle
-  45 degrees from each pole it holds (the face's exact section with the plane
-  square to the sphere's axis, an edge of the solid like any other, checked
-  by the solid's validity, volume and sphere area; `sphere_pole_caps_cut`),
-  so that each pole is on a cap that is turned and the band between holds
-  none. A face neither can be done to keeps its pole, and
-  `sphere_poles_kept` says which face and why.
-- The solid's own tolerances (`cad_topology_error_mm`, twice the largest) are
-  part of the error. A solid whose tolerances alone exceed `max_error_mm` is
-  refused; a loosely toleranced import needs a larger `max_error_mm`, or
-  healing in the CAD system.
-- If the kernel's triangulation does not match a face's trims, camlib first
-  checks for self-intersecting UV trim polygons (for example at a zero-angle
-  tangent cusp, #360): offending curved chords are bisected at their mid
-  parameter on the real CAD edge across all incident faces
-  (`cusp_trim_bisections`) so the kernel can triangulate with the extra shared
-  nodes. If a mismatch remains, the whole solid is triangulated again, finer,
-  then with the tolerances of the adapter's private copy tightened
-  (`tolerances_tightened_for_meshing`; the error still charges the original
-  ones). A face is never meshed on its own: its edges would not be shared with
-  its neighbours.
-- Refusals name the face (`face 12 (BSPLINE, 48.300 mm2): ...`): a surface
-  with no bound (a singular or degenerate offset surface, or an unrecognized
-  surface type), a face no triangulation matches, or `max_facets` exceeded.
-- Memory (#556) is checked before it is spent, against what is available
-  (`CAMLIB_MEMORY_BUDGET_BYTES`, else the system's and the container's free
-  memory): the kernel's seed facets before they are read, then, from each
-  seed facet's own error bound, about how many facets the requested
-  `max_error_mm` needs (the next power of two above the bound over what the
-  face may spend: within 1.1x on the parts measured, quadrics over, splines
-  as low as 0.88x) and whether they fit, and while refining, each further
-  block beyond that estimate. A mesh that does not fit is refused with the
-  facet count, the memory and about the finest `max_error_mm` that fits,
-  instead of the process being killed part way. The kernel's own seed
-  triangulation (about 500 bytes a seed facet) is made before any of these
-  checks. Measured on 36 hemispherical bumps on an 80 x 80 mm plate at
-  `max_error_mm` 0.005 (922,260 facets, CPython 3.12, Linux): the export's
-  peak is 1,340 MB with 386 MB before it (it was 1,921 MB, the same facets),
-  so 0.002 mm (about 2.5 million facets) is refused in a 3 GB container.
-
-## Stock simulation and checks
-
-Stock is a grid of columns with lower/upper height bounds. It models top-down
+Height-field stock (`StockSpec`) is a grid of columns with lower/upper height bounds. It models top-down
 removal well and reports removed and remaining volume as bounds. It cannot
 represent overhangs or enclosed voids. Cell size is independent of machining
 tolerance. Display meshes are approximations, never evidence.
@@ -297,7 +149,7 @@ a tool along any axis through it, fixed or turning during the move
 (`DexelStock::preview_sweep_pose`), within `SweepOptions.axis_error_mm`, and
 gives an indexed setup the stock's heights along its own Z
 (`DexelStock::setup_view`): a setup may cut it from any direction
-([several setups on one stock](operations.md#several-setups-on-one-stock)). Planners
+([several setups on one stock](operations/setups.md)). Planners
 and height-field checks read the run's height view (a valid height-field
 bound of the same material), so three-axis jobs plan the same toolpaths on
 either stock; the rays decide stock contact the height view leaves
@@ -306,6 +158,8 @@ uncertain. It starts as its box, as a round bar
 (`DexelStockSpec.from_mesh`: a casting, a forging, a pre-machined blank), whose
 undercuts, holes and voids it keeps; what is removed is counted from that blank. Tri-dexel runs take no regeneration cache. Memory and time
 against the height field are in [Tri-dexel benchmarks](benchmarks-dexel.md).
+
+## Checks
 
 Configured checks examine every line/arc/helix continuously (not just its
 endpoints) against:
@@ -358,8 +212,18 @@ each move against the part, bore, chuck and stock as it is planned or
 replayed, and the stock against the part (material) after each operation.
 
 The checks of the finished part (`SolidCheck`, `Job(part=...)`, a surface
-`MaterialCheck`) allow a [swarf](operations.md#swarf-milling-swarf) pass the
+`MaterialCheck`) allow a [swarf](operations/five-axis.md#swarf-milling-swarf) pass the
 deviation it was certified with, on its own walls alone, and say so.
+
+## Streaming, replay and reuse
+
+Motion and stock stream together with bounded buffers. A run can be paused,
+cancelled, sped up and sought. Dwells, cycles, spindle stops and compensation stream
+with the motion. A job reuses unchanged operations (`RegenerationCache`, size-bounded)
+and recomputes what a change affects, by the dependencies between operations
+(`OperationNode(depends_on=...)`) and source identities (`CadSource`). A finished run can
+be [saved and reopened](persistence.md), and a posted program replayed from its decoded
+G-code.
 
 ## Tolerances
 
@@ -379,93 +243,6 @@ All dimensions are mm. Manufacturing budgets are separate from numerical guards:
 The numerical tolerance is not a machine accuracy. Source error, path error,
 post rounding, stock resolution, scallop height and stock-to-leave are
 different quantities; setting one does not replace another.
-
-## Posting
-
-Machines and posts are Python; the named Haas NGC 2020, Makera Carvera and FANUC 0i-MB references, default post and declared dialects also
-run in Rust, without Python, with byte-identical output. Posts for machines with
-rotary axes are Python, except setups held at an angle by a table
-([Posting without Python](posts.md#posting-without-python-rust-webassembly)).
-The engine handles units, modal state, work
-frames, work and length offsets, tools, spindle/coolant, controller curve
-capabilities and optional curve-to-line conversion, then independently decodes
-the emitted text. Output precision defaults to 3 decimals (mm). See
-[Postprocessors](posts.md). Physical execution (tool-change routines,
-controller parameters, real offsets) is outside what camlib can check.
-
-| Feature | Output |
-| --- | --- |
-| Arcs and helices | G2/G3 where the controller declares them and the rounded words stay within tolerance (spiral mismatch included); otherwise checked line segments |
-| Dwell | G4 with the controller's unit and resolution, never shorter |
-| Drilling and boring cycles | G81/G82/G83/G73 with G98 or G99; G85/G89/G86 and G76 with G98; G80 cancellation, decoded back into moves and checked |
-| Rigid tapping | G33.1 (M3 right, M4 left), or G84 / G74 with feed or lead word; SINUMERIK 808D native `CYCLE84` (signed lead) |
-| Lathe threading | G33 K<lead> or G32 F<lead> (spindle-synchronized), decoded back |
-| Plasma and laser bevels | `BevelCut`: V, A, Y, X and K bevels per edge or loop on a turning and tilting head, the drawn size on a chosen face; the kerf offset in three dimensions on lines and arcs; corner loops found and proven clear, inside corners leant into, or pierced again; tilted leads and pierces on whole plate; torch clearance at every tilt; passes in the declared order; for each pass its own kerf (by the beam's angle), feed and power, changed on the move within one firing; the sheet cut on tri-dexel stock. Posts for LinuxCNC (plasma and laser), Hypertherm EDGE Connect (plasma) and SINUMERIK 840D sl (laser). No physical-machine validation |
-| Plasma and laser marking | `ThermalMark`: caller-supplied lines and arcs (part numbers, bend lines) traced with the beam in the machine's marking process, before the cut; marking feed, height, power and line width declared by the caller; every mark proven inside its part (or explicitly allowed on the scrap), parts with marks not yet cut, sheet left whole under a mark (the stock refuses a mark over cut sheet) |
-| Lathe spindle and feed modes | G96 S (with G50 S or D limit) / G97, G95 or G99 F per revolution / G94 or G98, decoded back; per-move feed bounds checked |
-| Cutter compensation | G41/G42 with the tool's D register (wear), G40: on their own line (LinuxCNC, Centroid) or in the lead move's block (FANUC, Haas) |
-| Oriented spindle stop | M19 (declared per machine) for fine boring |
-| Probing | LinuxCNC `G38.3` (protected, with a trip check) and `G38.2` with `#5061`-`#5063` into `G10 L2`/`L10`/`L1`; or Renishaw Inspection Plus `G65 P9810`/`P9811`/`P9812`/`P9814`/`P9815` (FANUC); decoded back into moves and checked |
-| Laser power per feature, corner ramps, fly cutting | `ThermalCut(features=..., corner_ramp=..., fly_cut=...)`: chosen loops at their own power and feed; feed and power falling to corners in declared steps, in proportion or on a profile of their own; grids and rows of straight-edged holes cut in straight sweeps with run-up and run-out from the declared acceleration, the beam switched on the move and the finished sweeps read back against the holes' edges. All held to the limits the `LaserHead` declares. Round holes are not fly cut |
-| Edge starts (experimental) | `ThermalCut(edge_starts=EdgeStarts(...))`: off-sheet or earlier straight-kerf starts at cut height, checked against stock and counted separately from pierces. WinCNC supports declared native starts with independent decoding; other supplied posts refuse `BeamStart`. No physical-machine validation |
-| Beam on/off, power | Plasma `M3 S1`/`M5`, laser `M4 S<power>` (GRBL laser mode) or `M3 S`, from the declared S at full power |
-| Beam power on the move | Only as the control documents it (`beam_power_moving`): S in the move's own block (GRBL 1.1 laser mode) or an analog output in step with the motion (LinuxCNC `M67`/`M68`); every step and switch decoded back at its own move, a switch later than the output tolerance refused |
-| Beam marking | Only as the machine declares it (`beam_mark`): the beam word at the marking power (lasers, GRBL laser mode), or the controller's declared marking and cutting process codes; QtPlasmaC: the machine's declared marking and cutting materials (`M190 P`/`M66 P3 L3 Q`). Decoded back, with the cutting process or power proven stated again before every cut |
-| Torch height control | Declared on/off codes (e.g. `M63 P2`/`M62 P2`) |
-| Tool changes | Table poses, preserved tip, preserved spindle position (the tip moves by the gauge-length difference), or Z home |
-| Redundant codes | Omitted only where the tracked state proves them redundant |
-
-LinuxCNC is the `GCodeDialect.linuxcnc()` dialect of an ordinary `Machine`.
-Haas NGC 2020 also runs in Rust via the explicit `controller.name="haas_ngc"`
-machine JSON contract; [Makera Carvera](carvera-post.md) uses `controller.name="carvera"`,
-and [FANUC 0i-MB](fanuc-0imb-post.md) uses `controller.name="fanuc_0i_mb"`.
-All three Python examples stay available. Remaining controller
-subclasses require Python. Rust job replay does not yet support lathe setups.
-
-Python controller posts (examples): GRBL 1.1h (laser mode `M4 S`), Haas NGC (mill and lathe), Makera Carvera,
-FANUC 0i-MB, FANUC lathe (G-code system A), LNC milling (LNC-M8000), Siemens 808D (native and ISO), Siemens 828D and 840D sl,
-Centroid CNC12 (mill, lathe and plasma), LinuxCNC QtPlasmaC, WinCNC plasma.
-With rotary axes: LinuxCNC, Haas NGC, FANUC 30i/31i/32i-B, SINUMERIK 840D sl and
-Centroid CNC12 ([modes and checks](posts.md#machines-with-rotary-axes)). Bevel heads: LinuxCNC (plasma,
-laser), Hypertherm EDGE Connect and SINUMERIK 840D sl (laser) ([Bevel heads](posts.md#bevel-heads)).
-
-## Streaming, replay and reuse
-
-Motion and stock stream together with bounded buffers, cancellation, pause,
-speed control and seeking. Mid-operation events (dwells, cycles, spindle
-stops, compensation) stream with the motion. Jobs reuse unchanged operations
-(`RegenerationCache`, size-bounded) and recompute what a change affects, with
-dependencies between operations (`OperationNode(depends_on=...)`) and source
-identities (`CadSource`). Finished runs can be [saved and
-reopened](persistence.md), and a posted program can be replayed from its
-decoded G-code.
-
-## CAD input (CadQuery, optional)
-
-- Planar regions from faces (`export_floor_region`), surface meshes from
-  solids with a stated error (`export_surface_mesh`), `Roughing.from_solid`.
-  The mesh of a solid is watertight: every facet edge is shared by two
-  facets with identical end points, within a face and across the faces of a
-  CAD edge (nodes on a CAD edge are points of the edge curve, and an edge is
-  bisected in all its facets at once), with no zero-area facet. The stated
-  error covers the distance between the edge curves and each face
-  (`edge_weld_mm` per face in the mesh's `source`).
-- `export_stock_mesh(solid)`: a planar-faced solid (blank, casting envelope) as
-  a `StockMesh` for `StockSpec.from_mesh`.
-- `flow_paths(face, stepover_mm=, ball_radius_mm=, ...)`: a face's parameter
-  lines as XY passes for flow finishing, placed so the ball's contact (or,
-  with `ball_radius_mm=None`, its centre) follows them.
-- `turning_section(solid)`: the turned profile and bore of a solid of
-  revolution about Z for a lathe setup (`TurningSetup.from_section`), proven axisymmetric by its volume.
-- `tool_body_from_step(path, max_error_mm=, placement=, ...)` /
-  `tool_body_from_shape(...)`: a turning tool's body from its maker's model
-  (`TurningToolModel`), tessellated to a stated error, with a declared
-  placement and a cross-check of the model's insert against the declared
-  one; `step_mesh(path, max_error_mm=)` for a milling holder's envelope
-  (`camlib.tools.holder_sections_from_mesh`). See
-  [Tool bodies from a model](operations.md#tool-bodies-from-a-model).
-- The host application (any CadQuery program) supplies solids and persistent references;
-  the engine never parses STEP itself (the CadQuery adapter reads it).
 
 ## Size, memory and time
 

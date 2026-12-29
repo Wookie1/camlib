@@ -2,7 +2,7 @@
 
 `camlib.Nest` places copies of parts on a sheet for plasma or laser cutting and
 returns their placements and the placed parts as one `PlanarRegion`, which is
-the `parts` of a [`ThermalCut`](operations.md#plasma-and-laser-cutting-thermalcut).
+the `parts` of a [`ThermalCut`](operations/sheet-cutting.md#plasma-and-laser-cutting-thermalcut).
 Nesting is a planning step on geometry only: it produces no motion, and the
 same request always gives the same nest.
 
@@ -16,7 +16,8 @@ import camlib
 from camlib.planar import Boundary, Component, PlanarRegion
 
 sheet = PlanarRegion("sheet", (Component(Boundary.polygon(((0, 0), (1250, 0), (1250, 625), (0, 625)))),))
-torch = camlib.Torch("torch", kerf_width=1.5)
+torch = camlib.Torch("torch", kerf_width=1.5, nozzle_diameter=6, nozzle_length=20,
+                     body_diameter=30, body_length=150)  # your torch's drawing
 cut = camlib.ThermalCut("plasma", torch, None, feed_mm_min=2500, cut_height_mm=1.5,
                         lead_in=camlib.Lead(length_mm=2, radius_mm=3),
                         lead_out=camlib.Lead(length_mm=1, radius_mm=2),
@@ -63,7 +64,7 @@ part. A lead starts where its loop starts; its pierce point lies the lead's arc
 radius along the loop and radius + length away from it, so at most
 `hypot(radius, radius + length)` from the loop, and the pierce crater reaches
 `pierce_clearance_mm` beyond half a kerf round it. The other lead shapes
-(`Lead.line`, `Lead.arc`, `Lead.line_arc`, [operations](operations.md)) reach
+(`Lead.line`, `Lead.arc`, `Lead.line_arc`, [leads](operations/sheet-cutting.md#leads)) reach
 no further from the loop than their farthest point: their length for a
 straight lead, the far end of the arc or the straight part tangent to it
 otherwise. The larger of the lead-in's
@@ -243,7 +244,7 @@ marking = camlib.ThermalMark("labels", torch, result.region, result.marks, feed_
 part's outline that must not carry a lead (a seen or welded edge): paths
 along the drawn edge in the part's coordinates. They are placed with every
 copy and returned as `result.no_lead`, the `keep_off` of the cut's
-`LeadPlacement` ([operations](operations.md)):
+`LeadPlacement` ([lead placement](operations/sheet-cutting.md#lead-placement)):
 
 ```python
 edge = camlib.TracePath((0, 0), (camlib.TraceLine((70, 0)),))          # the part's bottom edge
@@ -304,13 +305,13 @@ coordinates of the sheet it was cut from: it is only as good as the plate's
 position when it is put back. `Nest.remnant` also takes the `parts` region of
 any `ThermalCut` (a hand layout). Parts held by micro-joints count as removed.
 
-With the cut's crop cut ([operations](operations.md), `ThermalCut(crop=...)`),
+With the cut's [crop cut](operations/sheet-cutting.md#crop-cut) (`ThermalCut(crop=...)`),
 `Nest.remnant(result, remnant_margin_mm=..., crop=cut.crop)` also removes the
 crop cut's kerf, its pierce clearance and the margin to both sides of it, so
 the offcut it frees is one of the `pieces`, apart from the skeleton. On a cut
 with `compensation="control"` the controller offsets the crop cut too, and it
 is pierced and ends half a kerf beside its line
-([operations](operations.md), "Crop and skeleton cuts"): on that side, the
+([crop and skeleton cuts](operations/sheet-cutting.md#crop-and-skeleton-cuts-with-compensationcontrol)): on that side, the
 right of travel (the left with `reverse=True`), half a kerf more is removed
 all along it. `Nest.for_cut` reads both from the cut; a `Nest` built by hand
 states them. The crop cut is checked like the parts: points along it, and its

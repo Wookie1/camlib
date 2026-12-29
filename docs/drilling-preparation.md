@@ -16,7 +16,14 @@ checked posting validate the complete source-bound run.
 The report computes nominal geometry from the declared conical cutters and stock
 top. The requested spot diameter must match its depth while the cut remains on the
 point. The spot angle must be at least every following drill's point angle, and the
-spot cannot pass the next drill's tip target. A larger spot reports both radial
+spot cannot pass the next drill's tip target. In a setup aslant of a shared block
+the stock's top is a corner of the block and not where the holes start. There the
+spot is held to the finished part's own face round every hole, square to the setup's
+Z, where the job has a part (`Job(part=...)`). Where it has none, or no such face
+there, the spot is held to the lowest the stock may stand round the hole and to the
+highest: of a side cut in this setup, or in one before it that looks the same way,
+these are one height; of any other side the stock's cells leave them apart by a cell
+or two, and the operation is refused, since nobody can tell how wide the spot is. A larger spot reports both radial
 chamfer width and axial depth. These are nominal dimensions, not a measured finish.
 See the [ISCAR Drilling Handbook, printed p.186](https://www.iscar.com/Catalogs/Publication/english_1/Drilling_Handbook/Drilling_Handbook_flipview/files/basic-html/page188.html).
 

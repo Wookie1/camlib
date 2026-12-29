@@ -57,7 +57,7 @@ The `T<tt><oo>` word is the same on every CNC12 lathe; what the tool-change
 macro behind it does is the machine's own (a turret that indexes, a gang
 plate, a quick-change tool post). camlib assumes none of them: declare it on
 the setup and on the machine (see
-[Lathe tool changes](operations.md#lathe-tool-changes)).
+[Lathe tool changes](operations/turning-tool-changes.md)).
 
 | The macro | Setup | `define_machine(...)` |
 |---|---|---|
@@ -65,7 +65,7 @@ the setup and on the machine (see
 | Moves no axis and only applies the new offset; the operator swaps the holder while the program waits (a quick-change tool post) | `TurnToolChange.carriage_kept()` and each `TurnToolSetting.carriage_to_tip_mm` | `tool_change_position_mode="preserve_carriage"`, each `ToolSetting.carriage_to_tip_mm` |
 | The same, with the offsets only in the control's Offset Library | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))` | `tool_change_position_mode="preserve_carriage"`, `tool_change_tip_within_mm=(radius, z)` |
 | Moves the carriage to a fixed machine X, Z | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `"table"`, each `position_after_mm=change.tip_mm(setting)` |
-| The same, with the offsets only in the control's Offset Library | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` ([within a bound](operations.md#a-machine-position-within-a-stated-bound)) | `"machine_position"`, `tool_change_tip_at_mm` and `tool_change_tip_within_mm` the same |
+| The same, with the offsets only in the control's Offset Library | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` ([within a bound](operations/turning-tool-changes.md#a-machine-position-within-a-stated-bound)) | `"machine_position"`, `tool_change_tip_at_mm` and `tool_change_tip_within_mm` the same |
 
 A quick-change tool post whose macro moves nothing:
 
@@ -74,7 +74,7 @@ from camlib.turning import TurnToolChange
 
 settings = (camlib.TurnToolSetting(turning_tool, 1, 1, carriage_to_tip_mm=(-25, -40)),
             camlib.TurnToolSetting(blade, 2, 2, carriage_to_tip_mm=(-22, -52)))
-lathe = camlib.Setup("lathe", tools=settings, tool_change=TurnToolChange.carriage_kept(), ...)
+lathe = camlib.Setup("lathe", tools=settings, tool_change=TurnToolChange.carriage_kept(), **rest)
 offsets = {s.tool.id: s.carriage_to_tip_mm for s in settings}
 tools = tuple(ToolSetting.for_tool(t, number=i, length_register=i,
                                    carriage_to_tip_mm=offsets[t.id])
@@ -96,7 +96,7 @@ the change finds the carriage where the last tool was put away, and where the
 macro moves no axis the first tool's tip is off the start by the difference of
 the two offsets. The first tool is checked over that way against the new bar,
 and a start too close is refused
-([The first tool on the next part](operations.md#the-first-tool-on-the-next-part)).
+([The first tool on the next part](operations/turning-tool-changes.md#the-first-tool-on-the-next-part)).
 
 The program text does not say where the tool is after `T0202`: the next
 block is an absolute move from wherever the change left the tool. With the
@@ -125,7 +125,7 @@ instead: how far any tool's tip can be from any other's.
 change = TurnToolChange.carriage_kept(tip_within_mm=(30, 40))     # radius, z in mm
 lathe = camlib.Setup("lathe", tools=(camlib.TurnToolSetting(turning_tool, 1, 1),
                                      camlib.TurnToolSetting(blade, 2, 2)),
-                     initial_position_mm=(60, 0, 80), tool_change=change, ...)
+                     initial_position_mm=(60, 0, 80), tool_change=change, **rest)
 tools = tuple(ToolSetting.for_tool(t, number=i, length_register=i)
               for i, t in enumerate(header.tools, 1))
 machine = c.define_machine("Lathe", tools, tool_change_position_mode="preserve_carriage",
@@ -149,7 +149,7 @@ tool is not on a known line to begin with, and both axes have to be
 commanded under the new offset. camlib has checked the blade, insert and
 holder, everywhere in the box and so on every path the two axes can take to
 the start position (see
-[The carriage kept within a stated bound](operations.md#the-carriage-kept-within-a-stated-bound)):
+[The carriage kept within a stated bound](operations/turning-tool-changes.md#the-carriage-kept-within-a-stated-bound)):
 a start position too close to the bar or the chuck for the bound is refused
 before any program is written. Read back, the block after a `T` word must
 be exactly this rapid; anything else is refused. The first tool's rapid is

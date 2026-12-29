@@ -85,7 +85,7 @@ def job(**options):
     """The whole top finished with a 6 mm ball, on what a rough left."""
     tool = ToolAssembly(
         "ball6",
-        BallEndMill("b6", diameter=6, flute_length=30, overall_length=75, flutes=2),
+        BallEndMill("b6", diameter=6, flute_length=30, overall_length=75, flutes=2, shank_diameter=6),
         45,
         95,
         (HolderSection(45, 95, 20, 20),),

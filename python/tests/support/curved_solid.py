@@ -28,7 +28,7 @@ def build_job(*, cad_contacts=False, cad_inner_patches=False):
     surface = export_surface_mesh(part, source={'revision': '1'})
     tool = ToolAssembly(
         'ball',
-        BallEndMill('bit', diameter=3, flute_length=20, overall_length=40),
+        BallEndMill('bit', diameter=3, flute_length=20, overall_length=40, shank_diameter=3),
         25,
         50,
         (HolderSection(25, 50, 4, 4),),
@@ -107,9 +107,15 @@ def build_machining_job(*, rest_clearing=None):
     def assembly(name, cutter):
         return ToolAssembly(name, cutter, 25, 50, (HolderSection(25, 50, 4, 4),))
 
-    rougher = assembly('rougher', EndMill('rough-bit', diameter=2, flute_length=20, overall_length=40))
-    smaller = assembly('smaller', EndMill('rest-bit', diameter=1, flute_length=20, overall_length=40))
-    ball = assembly('ball', BallEndMill('ball-bit', diameter=3, flute_length=20, overall_length=40))
+    rougher = assembly(
+        'rougher',
+        EndMill('rough-bit', diameter=2, flute_length=20, overall_length=40, shank_diameter=2, center_cutting=True),
+    )
+    smaller = assembly(
+        'smaller',
+        EndMill('rest-bit', diameter=1, flute_length=20, overall_length=40, shank_diameter=1, center_cutting=True),
+    )
+    ball = assembly('ball', BallEndMill('ball-bit', diameter=3, flute_length=20, overall_length=40, shank_diameter=3))
     entry = StockEdgeEntry(helix=HelicalEntry(radius_mm=0.5))
     rough = Roughing(
         'rough',

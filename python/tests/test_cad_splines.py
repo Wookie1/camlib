@@ -318,6 +318,27 @@ class TrimBoundTest(unittest.TestCase):
         line = dict((name, curve) for name, curve, _ in self.curves())["line"]
         self.assertLessEqual(cad._trim_reach(line)(1.0, 4.0, (0.6, 0.8), (2.4, 3.2), (0.0, 0.0)), 1e-12)
 
+    def test_a_trims_reach_holds_with_each_axis_in_its_own_unit(self):
+        # U in radians and V in millimetres: the same bound with each axis multiplied by what the surface moves along it.
+        for name, curve, (first, last) in self.curves():
+            reach = cad._trim_reach(curve)
+            for scale in ((30.0, 1.0), (0.2, 7.0), (0.0, 1.0)):
+                for start in (0.07, 0.83):
+                    t0 = first + start * (last - first)
+                    t1 = t0 + (last - first) / 64
+                    a, b = (curve.Value(t).Coord() for t in (t0, t1))
+
+                    def put(point):
+                        return point[0] * scale[0], point[1] * scale[1]
+
+                    sag = max(
+                        cad._segment_distance(put(curve.Value(t0 + (t1 - t0) * k / 96).Coord()), put(a), put(b))
+                        for k in range(97)
+                    )
+                    bound = reach(t0, t1, a, b, (0.0, 0.0), scale)
+                    self.assertGreaterEqual(bound, sag - 1e-12, (name, scale))
+                    self.assertLessEqual(bound, max(scale) * reach(t0, t1, a, b, (0.0, 0.0)) + 1e-12, (name, scale))
+
 
 def _creased_prism():
     """A prism over a closed wire of a creased quadratic B-spline (a C0 knot

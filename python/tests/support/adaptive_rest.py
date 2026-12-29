@@ -25,10 +25,18 @@ def rest_job():
         source=dict(model="CadQuery corner rest", revision="rest-1"),
     )
     large = ToolAssembly(
-        "rough8", EndMill("em8", diameter=8, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 4, 4),)
+        "rough8",
+        EndMill("em8", diameter=8, flute_length=20, overall_length=50, shank_diameter=8, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 4, 4),),
     )
     small = ToolAssembly(
-        "rest4", EndMill("em4", diameter=4, flute_length=20, overall_length=50), 30, 60, (HolderSection(30, 60, 4, 4),)
+        "rest4",
+        EndMill("em4", diameter=4, flute_length=20, overall_length=50, shank_diameter=4, center_cutting=True),
+        30,
+        60,
+        (HolderSection(30, 60, 4, 4),),
     )
     rough = Pocket(
         "rough",

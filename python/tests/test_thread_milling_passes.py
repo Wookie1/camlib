@@ -20,7 +20,9 @@ START, FINAL, BOTTOM, TOP, PITCH = (12 - 8) / 2, (14 - 8) / 2, 5, 9.5, 1.5
 
 def full_profile_tool():
     """A full-profile mill: teeth over 5 mm, enough for the 4.5 mm thread."""
-    mill = ThreadMill("tm8f", diameter=8, tooth_height=5, neck_diameter=5, neck_length=10, overall_length=50)
+    mill = ThreadMill(
+        "tm8f", diameter=8, tooth_height=5, neck_diameter=5, neck_length=10, overall_length=50, shank_diameter=8
+    )
     return ToolAssembly("thread8f", mill, 35, 60, (HolderSection(35, 60, 4, 4),))
 
 

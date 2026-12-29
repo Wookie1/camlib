@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - CI installs CadQuery
 
 TOOL = ToolAssembly(
     "em6",
-    EndMill("em6", diameter=6, flute_length=30, overall_length=60),
+    EndMill("em6", diameter=6, flute_length=30, overall_length=60, shank_diameter=6, center_cutting=True),
     40,
     60,
     (HolderSection(40, 60, 12, 12),),

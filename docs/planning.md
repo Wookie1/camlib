@@ -277,8 +277,8 @@ supply whole-history proof that the target part existed before machining.
 
 ## Limits and related work
 
-Material proof keeps the existing enclosing flat end for ball/bull cutters;
-real-shape material proof remains #107. A conservative uncertain result stops
+Material proof uses the real shape of ball and bull-nose ends (#107). An
+uncertain result stops
 comparison and correction, and cannot be accepted by the planning API. Native
 reach queries use conservative curved-cutter enclosures for their own supplied
 samples; a reach result does not establish per-move material or NC clearance.

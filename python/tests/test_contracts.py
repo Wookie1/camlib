@@ -2,6 +2,7 @@ import json
 import math
 import unittest
 
+import camlib
 from camlib import Engine
 from camlib.tools import (
     EndMill,
@@ -23,7 +24,7 @@ def assembly(cutter):
 
 class ContractsTest(unittest.TestCase):
     def test_python_tool_families_are_prepared_by_native_geometry(self):
-        dims = dict(diameter=6, flute_length=18, overall_length=50)
+        dims = dict(diameter=6, flute_length=18, overall_length=50, shank_diameter=6, center_cutting=True)
         tools = [
             EndMill("flat", **dims),
             BallEndMill("ball", **dims),
@@ -41,16 +42,51 @@ class ContractsTest(unittest.TestCase):
                 self.assertFalse(response["profile"][2]["cutting"])
                 self.assertEqual(response["profile"][3]["radius_mm"], 10)
                 self.assertIsNone(response["profile"][-1])
-            invalid = assembly(EndMill("bad", diameter=-1, flute_length=18, overall_length=50))
+            invalid = assembly(
+                EndMill("bad", diameter=-1, flute_length=18, overall_length=50, shank_diameter=-1, center_cutting=True)
+            )
             with self.assertRaisesRegex(ValueError, "diameter_mm"):
                 engine.inspect_tool(invalid, [0])
+
+    def test_nothing_is_assumed_of_a_tool(self):
+        """What nobody said is asked for, not made up: a shank wider than the cutter meets the work, a mill that does not cut at
+        its centre must not be plunged, and a torch is checked as the body it is."""
+        dims = dict(diameter=6, flute_length=18, overall_length=50)
+        with self.assertRaisesRegex(TypeError, "'em': state its shank_diameter and center_cutting"):
+            EndMill("em", **dims)
+        with self.assertRaisesRegex(TypeError, "state its center_cutting;"):
+            EndMill("em", shank_diameter=6, **dims)
+        with self.assertRaisesRegex(TypeError, "state its shank_diameter;"):
+            BallEndMill("ball", **dims)
+        self.assertTrue(BallEndMill("ball", shank_diameter=6, **dims).center_cutting)
+        for make, unsaid in (
+            (lambda: Drill("d", shank_diameter=6, **dims), "point_angle"),
+            (lambda: ChamferMill("c", shank_diameter=6, center_cutting=False, **dims), "'angle' and 'tip_diameter'"),
+            (
+                lambda: camlib.Torch("t", kerf_width=1.5),
+                "'nozzle_diameter', 'nozzle_length', 'body_diameter', and 'body_length'",
+            ),
+            (
+                lambda: camlib.LaserHead("l", kerf_width=0.2, nozzle_diameter=3, nozzle_length=15, body_diameter=25),
+                "body_length",
+            ),
+        ):
+            with self.assertRaisesRegex(TypeError, unsaid):
+                make()
 
     def test_barrel_and_tapered_ball_profiles_from_catalogue_numbers(self):
         # Arc centres 51 - 1 = 50 apart. Tangential: the ball tip is on the axis, so they are 51 - 3 = 48 apart in
         # radius and 14 in height; the widest circle is 1 + 14 up. The arcs meet at 48/50 and 14/50 round the ball:
         # radius 0.96, height 0.72.
         tangential = BarrelMill(
-            "tangential", diameter=6, flank_radius=51, corner_radius=1, flute_length=15, overall_length=50
+            "tangential",
+            diameter=6,
+            flank_radius=51,
+            corner_radius=1,
+            flute_length=15,
+            overall_length=50,
+            shank_diameter=6,
+            center_cutting=True,
         )
         self.assertAlmostEqual(dict(tangential.shape)["widest_height_mm"], 15)
         # The same arcs 2 mm out, and 3 mm of flute above the widest circle.
@@ -62,14 +98,30 @@ class ContractsTest(unittest.TestCase):
             widest_height=15,
             flute_length=18,
             overall_length=50,
+            shank_diameter=10,
+            center_cutting=True,
         )
         # Tangent 3/4 a side off a ball of radius 2: from (1.6, 0.8) up 7.2 and out 5.4 to the 8 mm of flute.
         taper = math.degrees(math.atan(0.75))
-        tapered = TaperedBallEndMill("tapered", ball_diameter=4, taper_angle=taper, flute_length=8, overall_length=50)
+        tapered = TaperedBallEndMill(
+            "tapered",
+            ball_diameter=4,
+            taper_angle=taper,
+            flute_length=8,
+            overall_length=50,
+            shank_diameter=14,
+            center_cutting=True,
+        )
         self.assertAlmostEqual(tapered.diameter_mm, 14)
         # A 10 mm shank ends the taper 3.4 out, 0.8 + 3.4 / 0.75 up.
         shank = TaperedBallEndMill(
-            "shank", ball_diameter=4, taper_angle=taper, flute_length=8, overall_length=50, shank_diameter=10
+            "shank",
+            ball_diameter=4,
+            taper_angle=taper,
+            flute_length=8,
+            overall_length=50,
+            shank_diameter=10,
+            center_cutting=True,
         )
         self.assertEqual(shank.diameter_mm, 10)
         narrowed = math.sqrt(51**2 - 3**2) - 46
@@ -88,17 +140,35 @@ class ContractsTest(unittest.TestCase):
                     self.assertAlmostEqual(got["radius_mm"], radius, places=7)
                     self.assertTrue(got["cutting"])
             wide = TaperedBallEndMill(
-                "wide", ball_diameter=4, taper_angle=3, diameter=10, flute_length=8, overall_length=50
+                "wide",
+                ball_diameter=4,
+                taper_angle=3,
+                diameter=10,
+                flute_length=8,
+                overall_length=50,
+                shank_diameter=10,
+                center_cutting=True,
             )
             with self.assertRaisesRegex(ValueError, "the taper only reaches"):
                 engine.inspect_tool(assembly(wide), [0])
         with self.assertRaisesRegex(ValueError, "give widest_height"):
-            BarrelMill("no", diameter=6, flank_radius=51, corner_radius=4, flute_length=15, overall_length=50)
+            BarrelMill(
+                "no",
+                diameter=6,
+                flank_radius=51,
+                corner_radius=4,
+                flute_length=15,
+                overall_length=50,
+                shank_diameter=6,
+                center_cutting=True,
+            )
         with self.assertRaisesRegex(ValueError, "taper_angle"):
             TaperedBallEndMill("no", ball_diameter=4, taper_angle=0, flute_length=8, overall_length=50)
 
     def test_line_arc_helix_program_native_round_trip(self):
-        tool = assembly(EndMill("em6", diameter=6, flute_length=18, overall_length=50))
+        tool = assembly(
+            EndMill("em6", diameter=6, flute_length=18, overall_length=50, shank_diameter=6, center_cutting=True)
+        )
         p = Program(
             "job",
             "revision-1",

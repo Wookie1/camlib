@@ -33,7 +33,9 @@ def plate():
 
 
 def setup_job(compensation="control", parts=None, **cut):
-    tool = camlib.Torch("torch", kerf_width=KERF)
+    tool = camlib.Torch(
+        "torch", kerf_width=KERF, nozzle_diameter=6, nozzle_length=20, body_diameter=30, body_length=150
+    )
     op = camlib.ThermalCut(
         "plasma",
         tool,
