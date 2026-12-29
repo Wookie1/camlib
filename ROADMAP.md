@@ -1,45 +1,41 @@
 # Roadmap
 
-The order of camlib's remaining work. Read [AGENTS.md](AGENTS.md) for the
-engineering and contribution rules. The first-release checklist is
-[issue #21](https://github.com/stevecad/camlib/issues/21).
+What is left, in order. [AGENTS.md](AGENTS.md) has the engineering and
+contribution rules.
 
-## How to use this roadmap
+The planned features are built: milling on three to five axes, turning,
+mill-turn, and plasma and laser cutting with bevels. What remains is to release
+them. Two issues are open.
 
-- Until v0.1.0, follow the release order below. An open feature or optimization
-  is not automatically a release gate.
-- Correctness defects in the release scope take priority. Respect existing
-  claims, explicit parked status and each issue's dependencies. Independent
-  release/workflow tasks may proceed while an owned fix is in progress.
-- Open issues describe the backlog. Closed work is omitted; refresh
-  this file in roadmap-only PRs, never alongside toolpath implementation.
-- New evidence of unsafe output or a broken advertised workflow promotes an
-  otherwise deferred issue into the release gates. No tolerance or verification
-  check is weakened to meet a release date.
+## 1. Release v0.1.0 ([#21](https://github.com/stevecad/camlib/issues/21))
 
-## Ordered work for v0.1.0
+The first release is everything on `main`: the Python `camlib` API, distributed
+as `cam-engine`. It is not on PyPI yet.
 
-Scope: everything on main. Milling on three to five axes, turning, mill-turn and
-plasma/laser cutting, with the Python `camlib` API distributed as `cam-engine`.
-The feature and optimization issues of the former phases 1 to 6 are closed.
+1. **Qualify a candidate.** Select an exact commit on `main`. Check
+   [capabilities and limits](docs/library-capabilities.md) and the setup premises.
+   Pass required CI, engine verification, posted-program decoding and replay,
+   interpreter tests, and benchmark expectations. Rehearse clean installation and
+   the example export and refusal tests from the Linux x86_64 and aarch64 wheels,
+   the Windows x64 wheel and the sdist, without publishing. Verify the
+   publication configuration ([releasing](docs/release.md)).
+2. **Publish.** Reconcile the changelog, capabilities and installation docs with
+   the evidence. Then publish the commit the maintainer selects, and verify a clean
+   installation of the public package.
 
-1. **Qualify a candidate under #21.** Select an exact main commit. Check the
-   capability matrix and setup premises. Pass required CI, engine verification,
-   posted-program decoding and replay, interpreter tests, and benchmark
-   expectations. Rehearse clean installation and example export/refusal tests
-   from the Linux x86_64/aarch64 wheels, Windows x64 wheel and sdist without
-   publishing. Verify the publication configuration.
-2. **Publish under #21.** Reconcile the changelog, capabilities and installation
-   docs with the evidence, then publish the maintainer-selected `v0.1.0`
-   commit and verify a clean public-package installation.
+A demonstrated correctness defect in the release scope blocks the release,
+however it was found. No tolerance or check is weakened to meet a date.
 
-Voluntary machine runs belong in #20 and can follow publication. Record
-controller previews, air runs and measured cuts separately for the post,
-controller version and setup tested. Mark missing hardware coverage as
-untested. A demonstrated correctness defect in the release scope blocks
-release regardless of how it was found.
+## 2. Reports from real machines ([#20](https://github.com/stevecad/camlib/issues/20))
 
-## Open issues
+No post has been proven on a real machine. Reports are voluntary and can follow
+the release. Record controller previews, air runs and measured cuts separately,
+with the post, controller version and setup tested, and mark what was not covered
+as untested. [Post validation](docs/post-validation.md) has a fixed job for it.
 
-- #20 Voluntary controller-specific reports from physical machine runs.
-- #21 First-release candidate qualification and publication.
+## Using this page
+
+- Correctness defects come first. Respect claims, parked status and each issue's
+  dependencies.
+- Closed work is left out. Refresh this page in roadmap-only pull requests, never
+  with toolpath work.
