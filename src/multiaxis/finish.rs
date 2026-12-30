@@ -769,7 +769,13 @@ impl Planner {
         cancel: &impl CancelSignal,
     ) -> Result<Result<Sample, Blocked>, String> {
         let (pa, pb) = (a.contact.point, b.contact.point);
-        let foot = self.surface.nearest(lerp(pa, pb, share));
+        // On the side of a sharp edge the first is on, as their pass is.
+        let halfway = lerp(pa, pb, share);
+        let foot = if a.given {
+            self.surface.nearest(halfway)
+        } else {
+            self.surface.nearest_beside(halfway, a.contact.normal)
+        };
         let one_place = distance(pa, pb) <= EDGE * self.placer.path_error_mm;
         let normal = if a.given || one_place {
             unit(lerp(a.contact.normal, b.contact.normal, share)).unwrap_or(a.contact.normal)

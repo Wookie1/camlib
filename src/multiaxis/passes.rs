@@ -714,21 +714,22 @@ pub(crate) fn contacts(
     }
     let n = targets.len() - 1;
     let blend = |v: &[Vec3], i: usize, t: f64| unit(lerp(v[i], v[i + 1], t)).unwrap_or(v[i]);
-    let placed: Vec<(Vec3, Vec3)> = targets
-        .iter()
-        .map(|target| {
-            let (p, i, t) = point_at(points, &sum, *target);
-            let foot = match &stroke.faces {
-                Some(faces) => surface.nearest_facing(p, blend(faces, i, t)),
-                None => surface.nearest(p),
-            };
-            let normal = match &stroke.normals {
-                Some(normals) => blend(normals, i, t),
-                None => surface.normal(&foot),
-            };
-            (foot.point, normal)
-        })
-        .collect();
+    let mut placed: Vec<(Vec3, Vec3)> = Vec::with_capacity(n + 1);
+    for target in &targets {
+        let (p, i, t) = point_at(points, &sum, *target);
+        let foot = match (&stroke.faces, placed.last()) {
+            (Some(faces), _) => surface.nearest_facing(p, blend(faces, i, t)),
+            (None, Some((_, before))) if stroke.normals.is_none() => {
+                surface.nearest_beside(p, *before)
+            }
+            _ => surface.nearest(p),
+        };
+        let normal = match &stroke.normals {
+            Some(normals) => blend(normals, i, t),
+            None => surface.normal(&foot),
+        };
+        placed.push((foot.point, normal));
+    }
     let mut out: Vec<Contact> = Vec::with_capacity(n + 1);
     for (k, &(point, normal)) in placed.iter().enumerate() {
         if closed && k == n {
@@ -979,6 +980,53 @@ mod tests {
         let got = rows([1., 0., 0.]).unwrap();
         assert_eq!(got.len(), 10);
         assert!(got.iter().all(|r| (r.length() - 13.).abs() < 1e-9));
+    }
+
+    #[test]
+    fn a_pass_along_a_sharp_edge_stays_on_its_side() {
+        // The end of a hub: a neck of radius 13 below z = 0 and a 45 degree
+        // bevel of 1 mm over it, drawn as 48 facets round.
+        let count = 48;
+        let ring = |r: f64, z: f64, k: usize| {
+            let (s, c) = (std::f64::consts::TAU * k as f64 / count as f64).sin_cos();
+            [r * c, r * s, z]
+        };
+        let mut t = vec![];
+        for k in 0..count {
+            for [(r, z), (s, y)] in [[(13., -3.), (13., 0.)], [(13., 0.), (12., 1.)]] {
+                let (a, b) = (ring(r, z, k), ring(r, z, k + 1));
+                let (c, d) = (ring(s, y, k + 1), ring(s, y, k));
+                t.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        let (s, _) = surface(t, 13. * (1. - (std::f64::consts::PI / count as f64).cos()));
+        let laid = |points: Vec<Vec3>| {
+            let curve = ContactCurve {
+                points_mm: points,
+                normals: None,
+            };
+            let strokes = given(&s, &[curve], 0.005).unwrap();
+            contacts(&s, &strokes[0], 0.3, 0.005)
+        };
+        let up = |c: &Contact| c.normal[2].asin().to_degrees();
+        // Round the edge itself, off by what rounding and drawing make it.
+        let round: Vec<Vec3> = (0..=600)
+            .map(|k| {
+                let (s, c) = (std::f64::consts::TAU * k as f64 / 600.).sin_cos();
+                let off = 0.004 * (1.7 * k as f64).sin();
+                [13. * c, 13. * s, off]
+            })
+            .collect();
+        let got = laid(round);
+        assert!(got.len() > 250);
+        let first = up(&got[0]);
+        assert!(got.iter().all(|c| (up(c) - first).abs() < 5.), "{first}");
+        // Down over the edge: the bevel to its end, then the neck.
+        let down = laid(vec![[12.2, 0., 0.8], [13., 0., 0.], [13., 0., -2.]]);
+        let (over, under): (Vec<_>, Vec<_>) = down.iter().partition(|c| c.point[2] > 0.05);
+        assert!(!over.is_empty() && over.iter().all(|c| up(c) > 40.));
+        let under: Vec<_> = under.iter().filter(|c| c.point[2] < -0.05).collect();
+        assert!(!under.is_empty() && under.iter().all(|c| up(c).abs() < 5.));
     }
 
     #[test]
