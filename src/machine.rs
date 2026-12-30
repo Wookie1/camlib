@@ -59,14 +59,14 @@ pub enum RapidMode {
     AxisIndependent,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Axis {
     pub drive: Drive,
     pub min_mm: f64,
     pub max_mm: f64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Body {
     pub id: String,
@@ -77,7 +77,7 @@ pub struct Body {
     /// Empty means the geometry does not change at tool selection.
     pub indexed_solids: BTreeMap<String, Vec<Solid>>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCalibration {
     pub tool: String,
@@ -92,7 +92,7 @@ pub struct ToolCalibration {
     pub gauge_offset_min_mm: Vec3,
     pub gauge_offset_max_mm: Vec3,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedContact {
     pub bodies: [String; 2],
@@ -103,7 +103,7 @@ pub struct AllowedContact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_contact_mm2: Option<f64>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolRoute {
     pub reference: String,
@@ -115,7 +115,7 @@ pub struct ToolRoute {
     pub replaces: Vec<String>,
     pub after_index_mm: Vec<[Option<f64>; 3]>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
     pub tolerance_mm: f64,
@@ -124,7 +124,7 @@ pub struct Options {
     pub max_findings: usize,
     pub stock_contact: crate::stock_contact::Options,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub version: u32,

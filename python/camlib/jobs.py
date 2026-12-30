@@ -160,7 +160,8 @@ class RotaryMachine:
 
     ``rotary_deg`` states them instead, in the kinematics' order. ``crash_model`` (``camlib.machine.MachineModel``
     with the same kinematics) has the machine's bodies: the move that turns the machine to the setup is then proven
-    clear of them and the fixtures, not of the stock alone."""
+    clear of them and the fixtures, not of the stock alone, and a five-axis operation sets its tool only where they are
+    clear of each other: it leans away within its ``avoid_tilt_deg``, or says which two would meet."""
 
     kinematics: object
     min_mm: tuple
@@ -1256,7 +1257,7 @@ class Job:
                     from .multiaxis import on_machine
 
                     start = shared[len(compiled)]['rotary']['rotary_rad']
-                    definition = on_machine(definition, rotary.kinematics, frame, start)
+                    definition = on_machine(definition, rotary.kinematics, frame, start, rotary.crash_model)
                 id = _identifier(definition['id'])
                 from .limits import merged
 

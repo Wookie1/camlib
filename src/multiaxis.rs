@@ -15,6 +15,7 @@
 //! * [`swarf`]: ruled walls cut with the side of the cutter.
 use crate::motion::Vec3;
 
+pub mod bodies;
 pub mod contact;
 pub mod contour;
 pub mod field;

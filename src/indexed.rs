@@ -391,7 +391,7 @@ fn slides(
     }
 }
 /// Rotary values in the machine's words, for a person: "A 30.000°, C 45.000°".
-fn angles(kinematics: &Kinematics, rotary: &[f64; 2]) -> String {
+pub(crate) fn angles(kinematics: &Kinematics, rotary: &[f64; 2]) -> String {
     kinematics
         .joints
         .iter()

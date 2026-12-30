@@ -808,6 +808,7 @@ impl SwarfPlan {
         check(&op, assembly, spec, initial, first_id)?;
         let body = Body::of(tool.cutter(), op.allowance_mm)?;
         let laid = lay_within(&op, tool.cutter(), &body, cancel)?;
+        within_the_machine(&op, assembly, &tool, &laid, cancel)?;
         let mut motions = drive(&op, &tool, spec, initial, &laid, None)?.motions(&op, first_id)?;
         if let Some(setup) = setup {
             // The table turns under the tool before it leans, the tip held to
@@ -1041,6 +1042,43 @@ fn check(
             (first_id != 0, "motion ID budget exhausted".into()),
         ],
     )
+}
+
+/// The tool's axis comes from the wall, so where the machine's bodies are in
+/// its way there is nothing to lean: said here, not by the check of the
+/// finished program. Every few poses are asked, no more than `MOST` a pass.
+fn within_the_machine(
+    op: &SwarfOperation,
+    assembly: &ToolAssembly,
+    tool: &PreparedAssembly,
+    laid: &Laid,
+    cancel: &impl CancelSignal,
+) -> Result<(), String> {
+    const MOST: usize = 256;
+    let Some(machine) = &op.machine else {
+        return Ok(());
+    };
+    let Some(bodies) =
+        super::bodies::MachineBodies::new(machine, assembly, op.holder_clearance_mm, cancel)?
+    else {
+        return Ok(());
+    };
+    for track in &laid.tracks {
+        let last = track.poses.len().saturating_sub(1);
+        let step = track.poses.len().div_ceil(MOST).max(1);
+        for k in (0..last).step_by(step).chain([last]) {
+            let Some(p) = track.poses.get(k) else {
+                continue;
+            };
+            if let Some(why) = bodies.in_the_way(tool, (p.tip, p.axis), cancel)? {
+                return Err(format!(
+                    "swarf {}: with the tool along the wall at ({:.3}, {:.3}, {:.3}) {why}",
+                    op.id, p.tip[0], p.tip[1], p.tip[2]
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The walls laid out for the cutter with a certified deviation within the

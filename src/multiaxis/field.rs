@@ -4,8 +4,8 @@
 //!
 //! The axis is the unit vector from the tip toward the spindle.
 use super::{
-    contact::Contact, cross, distance, dot, groove::Groove, norm, square_to, sub, tangent, turned,
-    unit,
+    bodies::MachineBodies, contact::Contact, cross, distance, dot, groove::Groove, norm, square_to,
+    sub, tangent, turned, unit,
 };
 use crate::{
     kinematics::{PoseMove, PreparedKinematics, turn_between},
@@ -302,6 +302,8 @@ pub struct Placer {
     /// The groove a pointed cutter cuts under the contact; none: the cutter
     /// touches the surface there.
     pub groove: Option<Groove>,
+    /// The machine's bodies, where they are declared.
+    pub bodies: Option<MachineBodies>,
 }
 
 impl Placer {
@@ -468,6 +470,33 @@ impl Placer {
         axis: Vec3,
         cancel: &impl CancelSignal,
     ) -> Result<Result<Placed, Blocked>, String> {
+        let placed = match self.place_on_part(contact, axis, cancel)? {
+            Ok(placed) => placed,
+            Err(why) => return Ok(Err(why)),
+        };
+        Ok(match self.in_the_way(&placed, cancel)? {
+            Some(why) => Err(Blocked::Machine(why)),
+            None => Ok(placed),
+        })
+    }
+    /// What of the machine is in the way with the tool set so.
+    fn in_the_way(
+        &self,
+        placed: &Placed,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<String>, String> {
+        match &self.bodies {
+            Some(bodies) => bodies.in_the_way(&self.tool, (placed.tip, placed.axis), cancel),
+            None => Ok(None),
+        }
+    }
+    /// `place`, looking at the part alone.
+    fn place_on_part(
+        &self,
+        contact: &Contact,
+        axis: Vec3,
+        cancel: &impl CancelSignal,
+    ) -> Result<Result<Placed, Blocked>, String> {
         if let Some(groove) = &self.groove {
             return groove.place(self, contact, axis, cancel);
         }
@@ -498,8 +527,8 @@ impl Placer {
         axis: Vec3,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Placed>, String> {
-        if let Some(groove) = &self.groove {
-            return Ok(groove.place(self, contact, axis, cancel)?.ok());
+        if self.groove.is_some() {
+            return Ok(self.place(contact, axis, cancel)?.ok());
         }
         let Ok(Seat { placed, sunk }) = self.seat(contact, axis, cancel)? else {
             return Ok(None);
@@ -507,9 +536,9 @@ impl Placer {
         if sunk && !self.undercuts() {
             return Ok(None);
         }
-        Ok(self
-            .clear((placed.tip, placed.axis), (placed.tip, placed.axis), cancel)?
-            .then_some(placed))
+        let clear = self.clear((placed.tip, placed.axis), (placed.tip, placed.axis), cancel)?
+            && self.in_the_way(&placed, cancel)?.is_none();
+        Ok(clear.then_some(placed))
     }
     fn stands(&self, placed: &Placed, cancel: &impl CancelSignal) -> Result<PoseClearance, String> {
         self.check((placed.tip, placed.axis), (placed.tip, placed.axis), cancel)

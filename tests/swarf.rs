@@ -1165,6 +1165,64 @@ fn cradle() -> Value {
     json!({"joints": [tilt, table], "tool_axis": [0., 0., 1.], "gauge_mm": [0., 0., 0.],
         "part_to_machine": WorkFrame::identity()})
 }
+/// The cradle's machine: a spindle head `half` to every side of the tool, and
+/// a table whose face is 10 under the wall.
+fn bodies(half: f64) -> Value {
+    let axis = json!({"drive": "head", "min_mm": -2000., "max_mm": 2000.});
+    let gauge = [0., 0., assembly(cutter(CutterShape::Flat, 10., 35.)).gauge_length_mm];
+    json!({
+        "version": 1, "units": "mm", "id": "mill", "revision": "1", "process": "milling",
+        "axes": [axis, axis, axis], "work_offset": 1, "work_to_machine": WorkFrame::identity(),
+        "work_error_min_mm": [0., 0., 0.], "work_error_max_mm": [0., 0., 0.],
+        "initial_axes_mm": [0., 0., 300.], "initial_tool": "t", "rapid_mode": "linear",
+        "controller_reference": "synthetic",
+        "tools": [{"tool": "t", "length_register": 1, "body_solids": [],
+            "gauge_offset_min_mm": gauge, "gauge_offset_max_mm": gauge}],
+        "bodies": [
+            {"id": "head", "component": "spindle_head", "mount": "head", "indexed_solids": {},
+                "solids": [{"kind": "box", "min_mm": [-half, -half, 0.], "max_mm": [half, half, 100.]}]},
+            {"id": "platter", "component": "auxiliary", "mount": {"rotary": {"joint": 1}}, "indexed_solids": {},
+                "solids": [{"kind": "box", "min_mm": [-1500., -1500., -30.], "max_mm": [1500., 1500., -10.]}]},
+        ],
+        "absent_components": {"column": "synthetic", "table": "synthetic", "enclosure": "synthetic"},
+        "allowed_contacts": [{"bodies": ["head", "@tool"], "reason": "held in the spindle"}],
+        "tool_change_routes": {"t": {"reference": "synthetic", "before_index_mm": [], "after_index_mm": [],
+            "index_envelopes": [{"kind": "box", "min_mm": [-12., -12., -110.], "max_mm": [12., 12., 0.]}],
+            "replaces": ["@tool"]}},
+        "program_end_route_mm": [],
+        "options": {"tolerance_mm": 1e-5, "spatial_resolution_mm": 0.05, "max_axis_tests": 50_000_000,
+            "max_findings": 16, "stock_contact": camlib::stock_contact::Options::default()},
+        "kinematics": cradle(),
+    })
+}
+
+#[test]
+fn a_wall_the_machine_cannot_stand_along_is_refused_as_it_is_planned() {
+    // The wall leans 11 degrees at its ends: a head 1000 wide to each side
+    // then hangs 196 mm lower there, and the tool is 100 long.
+    let planned = |half: f64| {
+        let (mut op, _) = run_from_the_changer(400.);
+        op.machine = Some(
+            serde_json::from_value(json!({"kinematics": cradle(), "model": bodies(half)})).unwrap(),
+        );
+        let tool = assembly(cutter(CutterShape::Flat, 10., 35.));
+        let spec = StockSpec {
+            min_mm: [-14., -40., -3.],
+            max_mm: [12., 40., 30.],
+            ..stock()
+        };
+        SwarfPlan::prepare(op, &tool, &spec, CHANGER, 1, &|| false).map(|_| ())
+    };
+    planned(100.).unwrap();
+    let said = planned(1000.).unwrap_err();
+    assert!(
+        said.contains("along the wall at")
+            && said.contains("head and platter would meet, or come within 0.5 mm of each other, at A")
+            && said.contains("longer tool"),
+        "{said}"
+    );
+}
+
 const CHANGER: Vec3 = [-300., 0., 62.];
 /// A wall along Y that leans along X, one way at one end and the other at the
 /// other, and its run from a tool changer 300 mm to the side on a machine

@@ -29,6 +29,7 @@
 //! on the far side of that plane.
 use super::{
     along,
+    bodies::MachineBodies,
     contact::{Contact, DriveSurface, stepover_for},
     distance, dot,
     field::{AxisField, Blocked, Placed, Placer, law},
@@ -67,10 +68,14 @@ pub struct AxisMachine {
     /// point the tool along the setup's +Z when not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotary_rad: Option<[f64; 2]>,
+    /// Its bodies, with the same kinematics: the tool is then set only where
+    /// they, the tool and what holds the part are clear of each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Box<crate::machine::Model>>,
 }
 impl AxisMachine {
     /// The machine with the setup's coordinates in place of the part's.
-    fn prepare(&self) -> Result<PreparedKinematics, String> {
+    pub(crate) fn prepare(&self) -> Result<PreparedKinematics, String> {
         self.frame.validate()?;
         let part = &self.kinematics.part_to_machine;
         let place = |v: Vec3| sub(part.to_design(v), part.origin_mm);
@@ -1357,6 +1362,11 @@ impl MultiaxisPlan {
             .transpose()?;
         let machine = op.machine.as_ref().map(|m| m.prepare()).transpose()?;
         let endless = machine.as_ref().map(TurningRoom::endless).transpose()?;
+        let bodies = match &op.machine {
+            Some(m) => MachineBodies::new(m, tool.definition(), op.clearance_mm, cancel)
+                .map_err(|e| format!("invalid {strategy} parameters: {e}"))?,
+            None => None,
+        };
         let (room, stand, start_rad) = match op.machine.as_ref().map(|m| m.room()).transpose()? {
             Some(Some((room, stand, start))) => (Some(room), Some(stand), start),
             _ => (None, None, [0.; 2]),
@@ -1390,6 +1400,7 @@ impl MultiaxisPlan {
                 surface_error_mm: whole.surface_error_mm,
                 clearance_mm: op.clearance_mm,
                 groove,
+                bodies,
             },
             surface,
             field: op.axis.clone(),
