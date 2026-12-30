@@ -278,12 +278,22 @@ pub fn dotted(text: &str) -> String {
 
 /// Format display text for an LNC parenthesized comment (`examples/lnc_x7_post.py::_comment_text`).
 pub fn comment_text(raw: &str, field: &str, max_len: usize) -> Result<String, String> {
-    use super::lnc_x7_unicode::{Folded, fold_non_ascii, is_control_or_line_break, normalize_nfc};
+    use super::lnc_x7_unicode::{
+        Folded, fold_non_ascii, in_comment_repertoire, is_control_or_line_break, normalize_nfc,
+    };
 
     for ch in raw.chars() {
         if is_control_or_line_break(ch) {
             return Err(format!(
                 "{field} {raw:?} contains control or line-break character {ch:?} (U+{:04X}), which is not allowed in an LNC comment",
+                ch as u32
+            ));
+        }
+    }
+    for ch in raw.chars() {
+        if !in_comment_repertoire(ch) {
+            return Err(format!(
+                "{field} {raw:?} contains character {ch:?} (U+{:04X}) that cannot be represented in an ASCII LNC comment",
                 ch as u32
             ));
         }
@@ -899,6 +909,7 @@ mod unicode_comment_tests {
             ("A\u{0341}", "A"),
             ("A\u{0340}", "A"),
             ("u\u{0344}", "U"),
+            ("Op \u{2162}…", "OP III..."),
             ("1½\" drill (short)", "1 1/2\" DRILL [SHORT]"),
             ("café naïve ß", "CAFE NAIVE SS"),
         ] {
@@ -910,18 +921,24 @@ mod unicode_comment_tests {
         }
 
         // Uncomposed combining marks (no NFC composition with preceding char)
-        // must be refused, never silently discarded.
+        // and code points outside the version-invariant comment repertoire
+        // (such as Unicode 16.0 astral legacy-computing glyphs) must be refused.
         for bad in [
             "Drill 1\u{0301}",
             "1\u{0341}",
             "1\u{0340}",
             "1\u{0344}",
+            "1\u{0343}",
             "x\u{0301}",
             "a\u{0301}\u{0301}",
             "\u{0301}",
             " \u{0301}",
             "-\u{0301}",
             "End\u{0308} mill",
+            "Drill \u{1CCD6}",
+            "Drill \u{1FBF0}",
+            "Drill \u{2260} 1",
+            "\u{2126}",
             "エンドミル",
         ] {
             let err = comment_text(bad, "cutter", 1022).unwrap_err();

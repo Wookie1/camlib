@@ -3,9 +3,10 @@
     python packaging/gen_lnc_x7_unicode.py          # regenerate
     python packaging/gen_lnc_x7_unicode.py --check  # verify committed file matches
 
-Source data: Unicode Character Database (UCD) exposed by Python's standard
-library `unicodedata` module (licensed under Unicode License v3; see
-`THIRD_PARTY_NOTICES.md` and `licenses/Unicode-3.0.txt`).
+Source data: Unicode Character Database (UCD) 15.0.0 baseline (matching CI's
+Python 3.12), verified byte-identical across UCD 15.0.0–16.0.0 over the frozen
+`COMMENT_REPERTOIRE` and `Cc`/`Cf`/`Zl`/`Zp` control categories (licensed under
+Unicode License v3; see `THIRD_PARTY_NOTICES.md` and `licenses/Unicode-3.0.txt`).
 """
 
 from pathlib import Path
@@ -14,6 +15,38 @@ import unicodedata
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "src" / "gcode" / "lnc_x7_unicode.rs"
+
+PINNED_UCD_BASELINE = "15.0.0"
+VERIFIED_UCD_VERSIONS = ("15.0.0", "15.1.0", "16.0.0")
+
+# Explicit, version-invariant Unicode repertoire mirrored verbatim with
+# `examples/lnc_x7_post.py::_COMMENT_REPERTOIRE` (0 unassigned code points
+# since Unicode 5.2).
+COMMENT_REPERTOIRE: tuple[tuple[int, int], ...] = (
+    (0x0020, 0x007E),
+    (0x00A0, 0x00FF),
+    (0x0100, 0x017F),
+    (0x0180, 0x024F),
+    (0x0300, 0x036F),
+    (0x1E00, 0x1EFF),
+    (0x2000, 0x200A),
+    (0x2013, 0x2014),
+    (0x2018, 0x2019),
+    (0x201C, 0x201D),
+    (0x2026, 0x2026),
+    (0x202F, 0x202F),
+    (0x2044, 0x2044),
+    (0x205F, 0x205F),
+    (0x2070, 0x2071),
+    (0x2074, 0x208E),
+    (0x2100, 0x214F),
+    (0x2150, 0x217F),
+    (0x2189, 0x2189),
+    (0x2212, 0x2212),
+    (0x2300, 0x2300),
+    (0xFB00, 0xFB06),
+    (0xFF01, 0xFF5E),
+)
 
 CMAP = str.maketrans(
     {
@@ -39,7 +72,23 @@ def _rust_str(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _repertoire_codepoints() -> list[int]:
+    return [cp for lo, hi in COMMENT_REPERTOIRE for cp in range(lo, hi + 1)]
+
+
 def generate() -> str:
+    if unicodedata.unidata_version not in VERIFIED_UCD_VERSIONS:
+        raise RuntimeError(
+            f"unsupported Unicode Character Database version {unicodedata.unidata_version!r}; "
+            f"pinned baseline is {PINNED_UCD_BASELINE} "
+            f"(verified versions: {', '.join(VERIFIED_UCD_VERSIONS)})"
+        )
+
+    repertoire = _repertoire_codepoints()
+    for cp in repertoire:
+        if unicodedata.category(chr(cp)) == "Cn":
+            raise RuntimeError(f"COMMENT_REPERTOIRE contains unassigned code point U+{cp:04X}")
+
     ctrl_ranges: list[tuple[int, int]] = []
     for cp in range(0, 0x110000):
         if unicodedata.category(chr(cp)) in ("Cc", "Cf", "Zl", "Zp"):
@@ -51,7 +100,9 @@ def generate() -> str:
     single_fold: list[tuple[int, int]] = []
     multi_fold: list[tuple[int, str, bool]] = []
     acc_set = set(range(0x20, 0x7F))
-    for cp in range(0x0080, 0x110000):
+    for cp in repertoire:
+        if cp < 0x80:
+            continue
         ch = chr(cp)
         if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
             continue
@@ -65,7 +116,6 @@ def generate() -> str:
             else:
                 multi_fold.append((cp, piece, is_frac))
 
-    used_combs: set[int] = set()
     nfc_pairs: set[tuple[int, int, int]] = set()
     nfc_decomp: dict[int, tuple[int, int]] = {}
     for cp in sorted(acc_set):
@@ -75,28 +125,28 @@ def generate() -> str:
         if len(nfd) > 1 and unicodedata.normalize("NFC", nfd) == chr(cp):
             cur = nfd[0]
             for c in nfd[1:]:
-                used_combs.add(ord(c))
                 nxt = unicodedata.normalize("NFC", cur + c)
                 assert len(nxt) == 1
                 nfc_pairs.add((ord(cur), ord(c), ord(nxt)))
                 nfc_decomp[ord(nxt)] = (ord(cur), ord(c))
                 cur = nxt
 
-    # Canonical decompositions not in `nfc_decomp` whose NFD targets lie in
-    # `acc_set | used_combs` (e.g. combining tone marks U+0340/U+0341/U+0344
-    # and canonical singletons U+212A/U+212B).
+    # Canonical decompositions in COMMENT_REPERTOIRE where NFC(ch) != ch
+    # (combining tone marks U+0340/U+0341/U+0343/U+0344 and canonical
+    # singletons U+2000/U+2001/U+2126/U+212A/U+212B).
     extra_decomp: list[tuple[int, tuple[int, ...]]] = []
-    relevant = acc_set | used_combs
-    for cp in range(0x0080, 0x110000):
+    for cp in repertoire:
+        if cp < 0x80:
+            continue
         ch = chr(cp)
         if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
             continue
-        nfd = unicodedata.normalize("NFD", ch)
-        if nfd != ch and cp not in nfc_decomp and all(ord(c) in relevant for c in nfd):
+        if unicodedata.normalize("NFC", ch) != ch:
+            nfd = unicodedata.normalize("NFD", ch)
             extra_decomp.append((cp, tuple(ord(c) for c in nfd)))
 
     ccc_ranges: list[tuple[int, int, int]] = []
-    for cp in range(0, 0x110000):
+    for cp in repertoire:
         ccc = unicodedata.combining(chr(cp))
         if ccc:
             if ccc_ranges and ccc_ranges[-1][1] + 1 == cp and ccc_ranges[-1][2] == ccc:
@@ -108,13 +158,13 @@ def generate() -> str:
     nfc_decomp_list = sorted(nfc_decomp.items())
 
     lines = [
-        f"//! Unicode {unicodedata.unidata_version} NFC + NFKD ASCII-folding tables for LNC X7 comments.",
+        f"//! Unicode {PINNED_UCD_BASELINE} baseline NFC + NFKD ASCII-folding tables for LNC X7 comments.",
         "//!",
         "//! Generated by `packaging/gen_lnc_x7_unicode.py` from the Unicode Character",
-        "//! Database (Unicode License v3; see `THIRD_PARTY_NOTICES.md` and",
-        "//! `licenses/Unicode-3.0.txt`) so Rust `comment_text` matches Python's",
-        "//! `examples/lnc_x7_post.py::_comment_text` across all Unicode code points",
-        "//! and combining sequences without external crate dependencies.",
+        f"//! Database (UCD {PINNED_UCD_BASELINE} baseline, verified byte-identical across UCD",
+        f"//! {VERIFIED_UCD_VERSIONS[0]}–{VERIFIED_UCD_VERSIONS[-1]}; Unicode License v3 — see `THIRD_PARTY_NOTICES.md` and",
+        "//! `licenses/Unicode-3.0.txt`) over the frozen `COMMENT_REPERTOIRE` shared",
+        "//! with `examples/lnc_x7_post.py::_comment_text`.",
         "",
         "/// Unicode categories Cc, Cf, Zl, Zp rejected in single-line LNC comments.",
         "#[rustfmt::skip]",
@@ -122,6 +172,14 @@ def generate() -> str:
     ]
     for i in range(0, len(ctrl_ranges), 4):
         chunk = ", ".join(f"(0x{lo:04X}, 0x{hi:04X})" for lo, hi in ctrl_ranges[i : i + 4])
+        lines.append(f"    {chunk},")
+    lines.append("];")
+    lines.append("")
+    lines.append("/// Explicit, version-invariant Unicode repertoire accepted before NFC folding.")
+    lines.append("#[rustfmt::skip]")
+    lines.append("const REPERTOIRE_RANGES: &[(u32, u32)] = &[")
+    for i in range(0, len(COMMENT_REPERTOIRE), 4):
+        chunk = ", ".join(f"(0x{lo:04X}, 0x{hi:04X})" for lo, hi in COMMENT_REPERTOIRE[i : i + 4])
         lines.append(f"    {chunk},")
     lines.append("];")
     lines.append("")
@@ -133,7 +191,7 @@ def generate() -> str:
         lines.append(f"    (0x{src:04X}, &[{elems}]),")
     lines.append("];")
     lines.append("")
-    lines.append("/// Non-zero Unicode Canonical Combining Classes as sorted `(lo, hi, ccc)` ranges.")
+    lines.append("/// Non-zero Unicode Canonical Combining Classes inside `REPERTOIRE_RANGES`.")
     lines.append("#[rustfmt::skip]")
     lines.append("const CCC_RANGES: &[(u32, u32, u8)] = &[")
     for i in range(0, len(ccc_ranges), 4):
@@ -177,9 +235,8 @@ def generate() -> str:
     lines.append("];")
     lines.append(
         """
-pub(super) fn is_control_or_line_break(ch: char) -> bool {
-    let cp = ch as u32;
-    CONTROL_RANGES
+fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges
         .binary_search_by(|&(lo, hi)| {
             if cp < lo {
                 std::cmp::Ordering::Greater
@@ -190,6 +247,14 @@ pub(super) fn is_control_or_line_break(ch: char) -> bool {
             }
         })
         .is_ok()
+}
+
+pub(super) fn is_control_or_line_break(ch: char) -> bool {
+    in_ranges(ch as u32, CONTROL_RANGES)
+}
+
+pub(super) fn in_comment_repertoire(ch: char) -> bool {
+    in_ranges(ch as u32, REPERTOIRE_RANGES)
 }
 
 fn combining_class(cp: u32) -> u8 {
@@ -227,7 +292,7 @@ fn compose_pair(base: u32, comb: u32) -> Option<u32> {
         .map(|idx| NFC_COMPOSE[idx].2)
 }
 
-/// Apply UAX #15 NFC canonical normalization for all ASCII-foldable sequences.
+/// Apply UAX #15 NFC canonical normalization for characters in `REPERTOIRE_RANGES`.
 pub(super) fn normalize_nfc(text: &str) -> Vec<char> {
     if text.is_ascii() {
         return text.chars().collect();

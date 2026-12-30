@@ -225,15 +225,55 @@ _COMMENT_MAP = str.maketrans(
 )
 _MAX_BLOCK_CHARS = 1024
 
+# Explicit, version-invariant Unicode repertoire supported for LNC ASCII
+# comment folding (100% allocated since Unicode 5.2, so NFC/NFKD behavior is
+# identical across Python 3.12+ / UCD 15.0+ and Rust): Basic Latin, Latin-1 /
+# Extended-A / B / Additional, Combining Diacritical Marks (NFC input only;
+# uncomposed marks are refused), workshop punctuation and spaces, superscript /
+# subscript digits, Letterlike Symbols, vulgar fractions, Roman numerals,
+# minus/diameter signs, Latin ligatures, and fullwidth ASCII.
+_COMMENT_REPERTOIRE = (
+    (0x0020, 0x007E),
+    (0x00A0, 0x00FF),
+    (0x0100, 0x017F),
+    (0x0180, 0x024F),
+    (0x0300, 0x036F),
+    (0x1E00, 0x1EFF),
+    (0x2000, 0x200A),
+    (0x2013, 0x2014),
+    (0x2018, 0x2019),
+    (0x201C, 0x201D),
+    (0x2026, 0x2026),
+    (0x202F, 0x202F),
+    (0x2044, 0x2044),
+    (0x205F, 0x205F),
+    (0x2070, 0x2071),
+    (0x2074, 0x208E),
+    (0x2100, 0x214F),
+    (0x2150, 0x217F),
+    (0x2189, 0x2189),
+    (0x2212, 0x2212),
+    (0x2300, 0x2300),
+    (0xFB00, 0xFB06),
+    (0xFF01, 0xFF5E),
+)
+
+
+def _in_comment_repertoire(ch):
+    cp = ord(ch)
+    return any(lo <= cp <= hi for lo, hi in _COMMENT_REPERTOIRE)
+
 
 def _comment_text(raw, *, field, max_len=_MAX_BLOCK_CHARS - 2):
     """Format display text for an LNC parenthesized comment.
 
     Embedded parentheses are encoded as brackets so a name cannot end a comment
-    early or nest one, and common machining symbols and Latin accents fold to
-    ASCII uppercase. Control characters, line breaks, remaining non-ASCII
-    characters and comments exceeding the 1024-character physical block limit
-    are refused with the offending field.
+    early or nest one, and common machining symbols and Latin accents within
+    ``_COMMENT_REPERTOIRE`` fold to ASCII uppercase identically across Python
+    and Rust regardless of interpreter Unicode version. Control characters,
+    line breaks, characters outside the supported repertoire, uncomposed
+    combining marks, and comments exceeding the 1024-character physical block
+    limit are refused with the offending field.
     """
     text = str(raw)
     for ch in text:
@@ -241,6 +281,12 @@ def _comment_text(raw, *, field, max_len=_MAX_BLOCK_CHARS - 2):
             raise ValueError(
                 f'{field} {text!r} contains control or line-break character {ch!r} (U+{ord(ch):04X}), '
                 'which is not allowed in an LNC comment'
+            )
+    for ch in text:
+        if not _in_comment_repertoire(ch):
+            raise ValueError(
+                f'{field} {text!r} contains character {ch!r} (U+{ord(ch):04X}) '
+                'that cannot be represented in an ASCII LNC comment'
             )
     parts = []
     prev_fraction = False

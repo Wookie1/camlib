@@ -416,10 +416,15 @@ class RustLncX7PostTest(unittest.TestCase):
             ("1\u0341", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
             ("1\u0340", r"tool T1 cutter name.*U\+0300.*cannot be represented"),
             ("1\u0344", r"tool T1 cutter name.*U\+0308.*cannot be represented"),
+            ("1\u0343", r"tool T1 cutter name.*U\+0313.*cannot be represented"),
             ("x\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
             ("a\u0301\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
             ("\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
             ("End\u0308 mill", r"tool T1 cutter name.*U\+0308.*cannot be represented"),
+            ("Drill \U0001ccd6", r"tool T1 cutter name.*U\+1CCD6.*cannot be represented"),
+            ("Drill \U0001fbf0", r"tool T1 cutter name.*U\+1FBF0.*cannot be represented"),
+            ("Drill \u2260 1", r"tool T1 cutter name.*U\+2260.*cannot be represented"),
+            ("\u2126", r"tool T1 cutter name.*U\+03A9.*cannot be represented"),
             ("エンドミル", r"tool T1 cutter name.*U\+30A8.*cannot be represented"),
             ("A" * 1020, r"tool T1 cutter name.*1024"),
         ):
@@ -435,6 +440,20 @@ class RustLncX7PostTest(unittest.TestCase):
                             j, "top", machine=m, accept=tuple(ACCEPT), lowering=LoweringOptions(native_arcs=True)
                         )
                     )
+
+        # Unicode generator repertoire/map stay in sync with examples/lnc_x7_post.py
+        # and src/gcode/lnc_x7_unicode.rs reproduces cleanly across verified UCD versions.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "gen_lnc_x7_unicode", ROOT / "packaging" / "gen_lnc_x7_unicode.py"
+        )
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        x7 = x7_module()
+        self.assertEqual(gen.COMMENT_REPERTOIRE, x7._COMMENT_REPERTOIRE)
+        self.assertEqual(gen.CMAP, x7._COMMENT_MAP)
+        self.assertEqual(gen.main(["--check"]), 0)
 
     def test_crash_model_release_gate_parity(self):
         from camlib.machine import Axis, Box, MachineCheckOptions, ToolCalibration, ToolChangeRoute
