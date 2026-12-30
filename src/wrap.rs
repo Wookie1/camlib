@@ -141,6 +141,12 @@ impl WrapOperation {
     pub fn work_offset(&self) -> u8 {
         self.work.common().work_offset
     }
+    pub fn tool_number(&self) -> u32 {
+        self.work.common().numbers[0]
+    }
+    pub fn length_register(&self) -> u32 {
+        self.work.common().numbers[1]
+    }
 }
 
 /// What every kind of work states.
