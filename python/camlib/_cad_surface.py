@@ -2618,9 +2618,17 @@ def _refuse_unless_memory_fits(facets, have, max_error_mm, fixed_error, more=Fal
     )
 
 
+# How often a solid is seeded, each time finer, where a facet beside an edge came out thinner than the edge bows.
+FINER_SEEDS = 3
+
+
 class _MesherMismatch(ValueError):
     """The kernel's triangulation of a face does not match the face's trims
     (or is missing): another triangulation of the solid may."""
+
+
+class _ThinFacet(ValueError):
+    """A facet beside an edge is thinner than the edge bows, and its new node is too far off: a finer seed's edges bow less."""
 
 
 def _is_point(ids):
@@ -3853,6 +3861,16 @@ def _straighten_seams(faces, splines, surface_bounds, budget, cancel):
 def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel, owners=None):
     """``owners``, a list, takes each triangle's face, one of the solid as it was meshed (a private copy, some of its faces
     divided or put on a turned sphere)."""
+    for finer in range(FINER_SEEDS):
+        try:
+            return _export_curved_solid(shape, max_error_mm, max_facets, source, cancel, owners, finer)
+        except _ThinFacet:
+            if finer + 1 == FINER_SEEDS:
+                raise
+
+
+def _export_curved_solid(shape, max_error_mm, max_facets, source, cancel, owners, finer):
+    """`export_curved_solid` from a seed `finer` steps finer than its first."""
     import cadquery as cq
     import OCP
     from OCP.BRep import BRep_Tool
@@ -3923,6 +3941,7 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel, owne
     # Solids of planes and quadrics keep the seed they had.
     coarse = any(spline is not None for spline in splines)
     first_seed, step = (0.45 * budget, 2.0) if coarse else (budget / 4, 4.0)
+    first_seed /= step**finer
     seed_deflection = first_seed
     problem = None
     tightened = False
@@ -4172,9 +4191,9 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel, owne
     # meshes hold themselves) is released (#556).
     data = [(None, None, None, None, row[4], row[5], None) for row in data]
 
-    def check_weld(mesh):
+    def check_weld(mesh, refusal=ValueError):
         if mesh.weld > mesh.reserve:
-            raise ValueError(
+            raise refusal(
                 f'CAD edge curves lie {mesh.weld:g} mm from face {meshes.index(mesh)}, more than the '
                 f'{mesh.reserve:g} mm the requested error leaves for it; request a larger max_error_mm '
                 'or repair the edge tolerances of the solid'
@@ -4258,13 +4277,15 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel, owne
             # On the trim itself where that keeps both halves counter-clockwise
             # (always, unless the facet is thinner than the trim's own sag);
             # else on the chord. Either way the vertex is the edge's point and
-            # its distance to F there is measured.
+            # its distance to F there is measured: too far on the chord, the
+            # solid is seeded finer, whose edges bow less (`_ThinFacet`).
             middle = holder.inside(tuple(v + delta for v, delta in zip(curve.Value(tm).Coord(), shift)))
-            if holder.area(ua, middle, uc) <= 0 or holder.area(middle, ub, uc) <= 0:
+            on_chord = holder.area(ua, middle, uc) <= 0 or holder.area(middle, ub, uc) <= 0
+            if on_chord:
                 middle = tuple((x + y) / 2 for x, y in zip(ua, ub))
             m = holder.node(middle, gid, points[gid])
             evaluations += 1
-            check_weld(holder)
+            check_weld(holder, _ThinFacet if on_chord else ValueError)
             holder.trim[(a, m)] = (eid, ta, tm, curve, shift)
             holder.trim[(m, b)] = (eid, tm, tb, curve, shift)
             shared.setdefault((eid, min(ta, tm), max(ta, tm)), []).append((holder, a, m))
