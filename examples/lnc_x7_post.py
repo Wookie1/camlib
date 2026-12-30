@@ -792,8 +792,8 @@ class X7Decoder(LNCMillDecoder):
                 body = body + ' ' + self.feed
         if body[:2] in ('G0', 'G1', 'G2', 'G3'):
             self.at_top = False
-        gs = [float(v) for w, v in pieces if w == 'G']
-        if gs in ([1.0, 43.0], [1.0, 49.0]):
+        expanded_gs = [float(v) for w, v in self._check_words(body) if w == 'G']
+        if any(g in (43.0, 44.0, 49.0) for g in expanded_gs):
             raise ValueError('X7 uses G53 G00 Z0. / G49 and G00 G43 Z H, not G1 G43 / G1 G49')
         events = super().read_line(body, context)
         if self.end_seen and not self.closed:

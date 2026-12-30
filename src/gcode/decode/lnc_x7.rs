@@ -8,6 +8,13 @@ const SPINDLE_WAIT_MS: u64 = 3000;
 const LENGTH_BLOCK_FEED: u32 = 3000;
 const HEADER: &str = "G90 G94 G17 G49 G40 G80";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LengthMode {
+    None,
+    Header,
+    Explicit,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct LncX7State {
     opened: bool,
@@ -389,7 +396,7 @@ impl Decoder {
                 ));
             }
             let pending = self.lnc_x7.pending_spindle.take().unwrap();
-            return self.read_lnc_mill(x7, &pending, context, false);
+            return self.read_lnc_mill(x7, &pending, context, LengthMode::None);
         }
         if body == "%" {
             if !self.lnc_x7.opened {
@@ -468,7 +475,7 @@ impl Decoder {
         if body == HEADER {
             let mut out = Vec::new();
             for code in body.split_whitespace() {
-                out.extend(self.read_lnc_mill(x7, code, context, false)?);
+                out.extend(self.read_lnc_mill(x7, code, context, LengthMode::Header)?);
             }
             return Ok(out);
         }
@@ -498,7 +505,7 @@ impl Decoder {
                 x7,
                 &format!("G1 G49 Z{z:.3} F{LENGTH_BLOCK_FEED}."),
                 context,
-                true,
+                LengthMode::Explicit,
             );
         }
         if let Some((z_str, h_str)) = apply_length {
@@ -526,7 +533,7 @@ impl Decoder {
                 x7,
                 &format!("G1 G43 H{h_str} Z{z_str} F{LENGTH_BLOCK_FEED}."),
                 context,
-                true,
+                LengthMode::Explicit,
             );
         }
         if let Some(xy) = top_xy
@@ -605,7 +612,7 @@ impl Decoder {
                 ));
             }
             if let Some(early) = self.lnc_x7.early_spindle.take() {
-                return self.read_lnc_mill(x7, &early, context, false);
+                return self.read_lnc_mill(x7, &early, context, LengthMode::None);
             }
             return Err("the spindle wait G4 P follows a spindle start".into());
         }
@@ -620,8 +627,8 @@ impl Decoder {
                 return Err("change tools only at machine Z0 (after G53 G00 Z0.)".into());
             }
             self.lnc_x7.changed = true;
-            let mut events = self.read_lnc_mill(x7, t_tok, context, false)?;
-            events.extend(self.read_lnc_mill(x7, m_tok, context, false)?);
+            let mut events = self.read_lnc_mill(x7, t_tok, context, LengthMode::None)?;
+            events.extend(self.read_lnc_mill(x7, m_tok, context, LengthMode::None)?);
             return Ok(events);
         }
 
@@ -656,7 +663,7 @@ impl Decoder {
             self.lnc_x7.at_top = false;
         }
 
-        let events = self.read_lnc_mill(x7, &body, context, false)?;
+        let events = self.read_lnc_mill(x7, &body, context, LengthMode::None)?;
         if !is_cycle
             && events
                 .iter()
@@ -675,7 +682,7 @@ impl Decoder {
         x7: &crate::gcode::lnc_x7::LncX7,
         line: &str,
         context: Option<&Context>,
-        allow_explicit_length: bool,
+        length_mode: LengthMode,
     ) -> Result<Vec<Event>, String> {
         if self.lnc_x7.end_seen
             || line.len() > 1024
@@ -693,7 +700,7 @@ impl Decoder {
             return Ok(vec![]);
         }
         let was_compensated = self.compensation != CompensationSide::Off;
-        let events = self.read_lnc_mill_block(x7, &body, context, allow_explicit_length)?;
+        let events = self.read_lnc_mill_block(x7, &body, context, length_mode)?;
         if was_compensated && self.compensation != CompensationSide::Off {
             let xy_motion = events.iter().any(|e| match e {
                 Event::Motion { motion } => {
@@ -735,7 +742,7 @@ impl Decoder {
         x7: &crate::gcode::lnc_x7::LncX7,
         body: &str,
         context: Option<&Context>,
-        allow_explicit_length: bool,
+        length_mode: LengthMode,
     ) -> Result<Vec<Event>, String> {
         let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         let pieces = parse_lnc_pieces(&compact)?;
@@ -814,8 +821,11 @@ impl Decoder {
                 );
             }
         }
+        if length_mode == LengthMode::None && gs.iter().any(|g| matches!(*g, 43.0 | 44.0 | 49.0)) {
+            return Err("X7 uses G53 G00 Z0. / G49 and G00 G43 Z H, not G1 G43 / G1 G49".into());
+        }
         if gs == [1.0, 43.0] || gs == [1.0, 49.0] {
-            if !allow_explicit_length {
+            if length_mode != LengthMode::Explicit {
                 return Err(
                     "X7 uses G53 G00 Z0. / G49 and G00 G43 Z H, not G1 G43 / G1 G49".into(),
                 );

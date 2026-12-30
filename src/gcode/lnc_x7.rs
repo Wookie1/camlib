@@ -896,6 +896,9 @@ mod unicode_comment_tests {
             ("ô\u{0323}", "O"),
             ("\u{212A}\u{0301}", "K"),
             ("\u{212B}", "A"),
+            ("A\u{0341}", "A"),
+            ("A\u{0340}", "A"),
+            ("u\u{0344}", "U"),
             ("1½\" drill (short)", "1 1/2\" DRILL [SHORT]"),
             ("café naïve ß", "CAFE NAIVE SS"),
         ] {
@@ -910,6 +913,9 @@ mod unicode_comment_tests {
         // must be refused, never silently discarded.
         for bad in [
             "Drill 1\u{0301}",
+            "1\u{0341}",
+            "1\u{0340}",
+            "1\u{0344}",
             "x\u{0301}",
             "a\u{0301}\u{0301}",
             "\u{0301}",

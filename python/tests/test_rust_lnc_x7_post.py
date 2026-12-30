@@ -374,7 +374,7 @@ class RustLncX7PostTest(unittest.TestCase):
             ),
             (
                 "Vietnamese and decomposed Unicode accents",
-                "Mũi khoan số 1",
+                "Mũi khoan số 1 A\u0341 A\u0340 u\u0344",
                 "Mu\u0303i so\u0302\u0301 Fr\u0061\u0308ser o\u0302\u0323 \u212a\u0301 \u212b",
                 OEM,
                 1001,
@@ -413,6 +413,9 @@ class RustLncX7PostTest(unittest.TestCase):
             ("End mill\u2028S9000", r"tool T1 cutter name.*control or line-break"),
             ("End mill\u200bS9000", r"tool T1 cutter name.*control or line-break"),
             ("Drill 1\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("1\u0341", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("1\u0340", r"tool T1 cutter name.*U\+0300.*cannot be represented"),
+            ("1\u0344", r"tool T1 cutter name.*U\+0308.*cannot be represented"),
             ("x\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
             ("a\u0301\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
             ("\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),

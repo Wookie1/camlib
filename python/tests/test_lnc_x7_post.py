@@ -237,6 +237,18 @@ class X7PostTest(unittest.TestCase):
                 ),
             ),
             (
+                'implicit modal G01 with G49 before G53',
+                text.replace('G53 G00 Z0.\nG49\n', 'G54\nZ72. G49 F3000.\nG53 G00 Z0.\n', 1),
+            ),
+            (
+                'implicit modal G01 and F with G49 before G53',
+                text.replace('G53 G00 Z0.\nG49\n', 'Z72. G49\nG53 G00 Z0.\n', 1),
+            ),
+            (
+                'G49 with Z before G53',
+                text.replace('G53 G00 Z0.\nG49\n', 'G49 Z72. F3000.\nG53 G00 Z0.\n', 1),
+            ),
+            (
                 'missing G28 before M30',
                 text.replace('G28 G91 X0. Y0.\nG90\nM30\n', 'G90\nM30\n', 1),
             ),
@@ -339,6 +351,34 @@ class X7PostTest(unittest.TestCase):
                     path=path,
                     accept=ACCEPT,
                     post=MissingClosingPercent,
+                    decoder=X7Decoder,
+                    lowering=LoweringOptions(native_arcs=True),
+                )
+            self.assertEqual(path.read_text(), 'existing program\n')
+
+        # Cancelling tool length via implicit modal G01 + G49 before G53 G00 Z0.
+        # must refuse export and leave an existing output file untouched.
+        with tempfile.TemporaryDirectory() as directory:
+
+            class ModalG49BeforeG53(X7Post):
+                def _to_top(self):
+                    if self.active_tool is not None and self._changes == 1:
+                        self.emit('G54')
+                        self._lines.append('Z72. G49 F3000.')
+                        self.emit('G53 G0 Z0.')
+                        self.active_tool = None
+                        return
+                    super()._to_top()
+
+            path = Path(directory) / 'X7.NC'
+            path.write_text('existing program\n')
+            with self.assertRaisesRegex(camlib.SimulationError, 'not G1 G43 / G1 G49'):
+                self.job.post_nc(
+                    'top',
+                    machine=self.machine,
+                    path=path,
+                    accept=ACCEPT,
+                    post=ModalG49BeforeG53,
                     decoder=X7Decoder,
                     lowering=LoweringOptions(native_arcs=True),
                 )

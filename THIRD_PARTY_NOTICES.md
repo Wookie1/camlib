@@ -19,3 +19,21 @@ material below from other projects, under their own licences.
   and its tests is camlib's own work under the MIT license.
 - The source carries no `NOTICE` file and no copyright notice in the copied
   file.
+
+## Unicode Character Database (data)
+
+- **Source:** Unicode Character Database (UCD) 16.0.0 (<https://www.unicode.org/Public/16.0.0/ucd/>),
+  extracted via Python's standard-library `unicodedata` module by
+  `packaging/gen_lnc_x7_unicode.py`.
+- **Licence:** Unicode License v3 (SPDX: `Unicode-3.0`). A copy is in
+  [licenses/Unicode-3.0.txt](licenses/Unicode-3.0.txt).
+- **What is included:** derived constant tables in
+  `src/gcode/lnc_x7_unicode.rs` (`CONTROL_RANGES`, `EXTRA_DECOMPOSE`,
+  `CCC_RANGES`, `NFC_COMPOSE`, `NFC_DECOMPOSE`, `SINGLE_FOLD`, `MULTI_FOLD`)
+  for LNC X7 ASCII comment sanitization matching
+  `examples/lnc_x7_post.py::_comment_text`.
+- **Changes:** filtered and packed into sorted Rust `const` arrays by
+  `packaging/gen_lnc_x7_unicode.py`. Re-run
+  `python packaging/gen_lnc_x7_unicode.py --check` to verify exact
+  reproducibility. Everything else in `src/gcode/lnc_x7_unicode.rs` and
+  `src/gcode/lnc_x7.rs` is camlib's own work under the MIT license.

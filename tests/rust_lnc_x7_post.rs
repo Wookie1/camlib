@@ -212,7 +212,8 @@ fn independent_decoder_rejects_tampered_framing_comments_words_and_approach() {
         d.read_line("M05", None).unwrap();
         d
     };
-    // Raw G1 G49 / G1 G43 bypass of G53 G00 Z0. / G49 and G00 G43 is refused.
+    // Raw G1 G49 / G1 G43 bypass of G53 G00 Z0. / G49 and G00 G43 is refused,
+    // including when G1 (and F) are supplied modally from a prior feed move.
     assert!(
         stopped(&m)
             .read_line("G1 G49 Z80. F3000.", None)
@@ -225,6 +226,28 @@ fn independent_decoder_rejects_tampered_framing_comments_words_and_approach() {
             .unwrap_err()
             .contains("not G1 G43 / G1 G49")
     );
+    let stopped_after_feed = |m: &Machine| {
+        let mut d = ready_for_moves(m);
+        d.read_line("G01 Z12. F6000.", Some(&ctx)).unwrap();
+        d.read_line("M09", None).unwrap();
+        d.read_line("M05", None).unwrap();
+        d.read_line("G54", None).unwrap();
+        d
+    };
+    for modal_bypass in [
+        "Z72. G49 F3000.",
+        "Z72. G49",
+        "G49 Z72. F3000.",
+        "Z20. G43 H1 F3000.",
+    ] {
+        assert!(
+            stopped_after_feed(&m)
+                .read_line(modal_bypass, None)
+                .unwrap_err()
+                .contains("not G1 G43 / G1 G49"),
+            "modal bypass {modal_bypass:?} should be refused"
+        );
+    }
     // Bare G49 without G53 G00 Z0. is refused.
     assert!(stopped(&m).read_line("G49", None).is_err());
     // Omitting G49 after G53 G00 Z0. is refused immediately on G28.
