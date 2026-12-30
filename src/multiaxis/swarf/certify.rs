@@ -349,7 +349,14 @@ impl<'a> Sweep<'a> {
                 best = near;
             }
         }
-        let mut near = best;
+        self.down(of, x, best)
+    }
+    /// From a place of a move down to the nearest one of that move that lies
+    /// that way.
+    fn down(&self, of: Of, x: Vec3, from: Near) -> Near {
+        let index = from.step;
+        let step = &self.steps[index];
+        let (mut best, mut near) = (from, from);
         for _ in 0..8 {
             let d = sub(near.centre, x);
             let length = norm(d);
@@ -423,20 +430,21 @@ impl<'a> Sweep<'a> {
         cancel: &impl CancelSignal,
     ) -> Result<[f64; 2], String> {
         let over = self.deepest(patches, -found[0], resolution_mm, cancel)?;
-        let left = self.left(patches, found[1], resolution_mm, cancel)?;
+        let left = self.left(patches, found[1], resolution_mm, &mut { WORK }, cancel)?;
         Ok([-over, left])
     }
 
-    /// The most that is left standing on the bands of `patches`.
+    /// The most that is left standing on the bands of `patches`; `work`: the
+    /// cells there are for it, and are left.
     fn left(
         &self,
         patches: &[Patch],
         mut found: f64,
         resolution: f64,
+        work: &mut usize,
         cancel: &impl CancelSignal,
     ) -> Result<f64, String> {
         let mut result = f64::NEG_INFINITY;
-        let mut work = WORK;
         let mut hint = 0;
         for patch in patches {
             if cancel.is_cancelled() {
@@ -452,13 +460,20 @@ impl<'a> Sweep<'a> {
                 depth: 0,
             }];
             while let Some(cell) = stack.pop() {
-                work = work.saturating_sub(1);
+                *work = work.saturating_sub(1);
                 let centre = patch.at(middle(cell.s), middle(cell.v));
                 let near = self.nearest(Of::Flank, centre, cell.step.unwrap_or(hint));
                 hint = near.step;
                 found = found.max(near.score);
-                let bound = self.left_bound(patch, &cell, near.step);
-                if bound <= found + resolution || cell.depth >= DEPTH || work == 0 {
+                // Where two places of the move are as near, the corners would
+                // each be given another of them, and the bound would stay
+                // however small the cell: they are first given the ball that
+                // the middle of the cell has (any will do).
+                let mut bound = self.left_bound(patch, &cell, &near, true);
+                if bound > found + resolution {
+                    bound = bound.min(self.left_bound(patch, &cell, &near, false));
+                }
+                if bound <= found + resolution || cell.depth >= DEPTH || *work == 0 {
                     result = result.max(bound);
                     continue;
                 }
@@ -488,10 +503,18 @@ impl<'a> Sweep<'a> {
         Ok(result + ROUNDING_MM)
     }
 
-    fn left_bound(&self, patch: &Patch, cell: &Cell, index: usize) -> f64 {
+    fn left_bound(&self, patch: &Patch, cell: &Cell, middle: &Near, together: bool) -> f64 {
+        let index = middle.step;
         let step = &self.steps[index];
         let points = corners(patch, cell.s, cell.v);
-        let near = points.map(|x| self.on_step(Of::Flank, x, index));
+        let near = points.map(|x| {
+            if together {
+                let from = self.measure(Of::Flank, x, index, middle.t, &step.pose(middle.t));
+                self.down(Of::Flank, x, from)
+            } else {
+                self.on_step(Of::Flank, x, index)
+            }
+        });
         let turn = step.angle.abs() * spread(near.map(|n| n.t));
         let high = near.iter().fold(0f64, |m, n| m.max(n.height.abs()));
         let gap = largest(near.map(|n| n.gap))
@@ -676,5 +699,102 @@ impl<'a> Sweep<'a> {
             most = most.min(bound(n));
         }
         most
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::lay_within, *};
+    use crate::{stock::NEVER, tool::Cutter};
+    use serde_json::json;
+
+    /// Round the nose of a thin blade: straight lines from its foot to its tip,
+    /// which lean over by most of a right angle on the way round.
+    #[rustfmt::skip]
+    const NOSE: [[Vec3; 2]; 32] = [
+        [[26.577, 27.679, -37.147], [30.436, 31.173, -30.631]],
+        [[26.519, 25.716, -36.605], [30.964, 29.485, -29.920]],
+        [[26.378, 23.785, -35.989], [31.440, 27.787, -29.178]],
+        [[26.155, 21.891, -35.300], [31.860, 26.083, -28.401]],
+        [[25.851, 20.044, -34.536], [32.223, 24.377, -27.591]],
+        [[25.469, 18.250, -33.695], [32.528, 22.674, -26.744]],
+        [[25.012, 16.516, -32.775], [32.772, 20.978, -25.861]],
+        [[24.484, 14.851, -31.775], [32.956, 19.295, -24.939]],
+        [[23.892, 13.261, -30.693], [33.080, 17.632, -23.977]],
+        [[23.243, 11.754, -29.527], [33.145, 15.996, -22.975]],
+        [[22.546, 10.336, -28.276], [33.153, 14.394, -21.931]],
+        [[21.810, 9.012, -26.937], [33.108, 12.833, -20.846]],
+        [[21.025, 7.780, -25.521], [33.012, 11.322, -19.717]],
+        [[20.811, 7.481, -25.333], [33.024, 11.065, -19.579]],
+        [[20.861, 7.157, -25.154], [33.095, 10.783, -19.536]],
+        [[20.986, 6.807, -25.096], [33.211, 10.521, -19.597]],
+        [[21.095, 6.461, -25.201], [33.357, 10.319, -19.750]],
+        [[21.285, 6.207, -25.400], [33.513, 10.208, -19.972]],
+        [[21.650, 6.125, -25.609], [33.656, 10.205, -20.228]],
+        [[22.164, 6.242, -25.778], [33.765, 10.311, -20.479]],
+        [[22.582, 6.485, -25.953], [33.823, 10.510, -20.686]],
+        [[23.544, 7.854, -27.310], [33.984, 12.081, -21.806]],
+        [[24.432, 9.319, -28.585], [34.090, 13.700, -22.879]],
+        [[25.269, 10.887, -29.762], [34.139, 15.362, -23.906]],
+        [[26.042, 12.550, -30.845], [34.127, 17.058, -24.890]],
+        [[26.740, 14.298, -31.835], [34.052, 18.782, -25.832]],
+        [[27.356, 16.122, -32.736], [33.912, 20.525, -26.732]],
+        [[27.883, 18.013, -33.552], [33.709, 22.283, -27.594]],
+        [[28.315, 19.959, -34.286], [33.440, 24.050, -28.417]],
+        [[28.648, 21.951, -34.942], [33.109, 25.820, -29.204]],
+        [[28.882, 23.979, -35.523], [32.717, 27.588, -29.956]],
+        [[29.014, 26.032, -36.033], [32.265, 29.351, -30.674]],
+    ];
+
+    /// Rolling round a nose, the cutter is as near to a point of the wall at
+    /// two places of one move. The certificate closes there too, in few cells.
+    #[test]
+    fn round_a_leaning_nose_the_certificate_closes() {
+        let cutter: Cutter = serde_json::from_value(json!({
+            "id": "c", "name": "ball", "shape": {"kind": "ball"}, "diameter_mm": 6., "cutting_length_mm": 19.,
+            "overall_length_mm": 50., "shank_diameter_mm": 6., "flutes": 2, "center_cutting": true, "material": "carbide",
+        }))
+        .unwrap();
+        let cutter = cutter.prepare().unwrap();
+        let guide = |k: usize| json!({"kind": "points", "points_mm": NOSE.map(|r| r[k])});
+        let op = serde_json::from_value(json!({
+            "id": "s", "tool": "t", "side": "right", "end": {"at": "foot", "below_mm": 1.7}, "wall_tolerance_mm": 0.04,
+            "walls": [{"kind": "guides", "foot": guide(0), "head": guide(1), "pairing": "segments"}],
+            "direction": "climb", "lead_radius_mm": 1., "gouge_tolerance_mm": 0.02, "holder_clearance_mm": 0.3,
+            "approach_mm": 3., "clearance_z_mm": 20., "feed_mm_min": 1000., "plunge_mm_min": 300., "spindle_rpm": 8000.,
+            "work_offset": 1, "tool_number": 1, "length_register": 1, "coolant": "flood", "tolerance_mm": 1e-5,
+        }))
+        .unwrap();
+        let body = Body::of(&cutter, 0.).unwrap();
+        let laid = lay_within(&op, &cutter, &body, &NEVER).unwrap();
+        let patches: Vec<Patch> = laid
+            .rulings
+            .windows(2)
+            .map(|w| Patch {
+                foot: [w[0][0], w[1][0]],
+                head: [w[0][1], w[1][1]],
+                normal: [0.; 3],
+                band: [
+                    laid.uncut_mm
+                        / w.iter()
+                            .map(|r| norm(sub(r[1], r[0])))
+                            .fold(f64::INFINITY, f64::min),
+                    1.,
+                ],
+                span: [0., 1.],
+            })
+            .collect();
+        let sweep = Sweep::new(&body, &[&laid.tracks[0].poses]).unwrap();
+        let mut work = WORK;
+        let left = sweep
+            .left(&patches, f64::NEG_INFINITY, 8e-4, &mut work, &NEVER)
+            .unwrap();
+        assert!(
+            (left - laid.deviation[1]).abs() < 1e-3,
+            "{left} {:?}",
+            laid.deviation
+        );
+        // It ran out of all there are, 1 << 24, however long it was given.
+        assert!(WORK - work < 1 << 20, "{} cells", WORK - work);
     }
 }

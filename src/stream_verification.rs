@@ -1854,6 +1854,12 @@ impl Runtime {
         }
         for swarfed in &mut self.swarfed {
             swarfed.moves[0] = swarfed.moves[1];
+            // Only its own cuts ask for the part sorted by its walls, a copy
+            // of the whole of it: 14 of a finished wheel's came to 1.5 GB.
+            if swarfed.source.operation.id != motion.operation {
+                swarfed.part = None;
+                swarfed.targets.fill_with(|| None);
+            }
         }
         let mut swarfed = self.swarfed.iter_mut().find(|s| s.makes(motion));
         if let Some(swarfed) = &mut swarfed {
