@@ -4507,22 +4507,24 @@ def where_it_turns(first, places, write, meets, drop=lambda program: None):
     is not the turn's doing is taken, and the check of the program says it. Where it is the turn's at every one, the
     program names no joint it does not turn, and says what it rests on. ``meets(program)`` is its `meets_again`;
     ``drop`` lets go of one that is not taken. Every way to post a program chooses by this."""
-    apart, chosen = None, None
+    apart, chosen, mine = None, None, False
     try:
         for place in (None, *places):
-            at = first if place is None else write(place)
+            # A program that is not taken is let go of before the next is written: the two are the most a job holds.
+            at, first = (first, None) if place is None else (write(place), None)
             found, turning = meets(at)
             if not found:
                 chosen = at
                 break
             if not turning and apart is None:
-                apart = at
-            elif at is not first:
+                apart, mine = at, place is not None
+            elif place is not None:
                 drop(at)
+            at = None
         else:
             chosen = write('none') if apart is None else apart
     finally:
-        if apart is not None and apart is not first and apart is not chosen:
+        if mine and apart is not chosen:
             drop(apart)
     return chosen
 

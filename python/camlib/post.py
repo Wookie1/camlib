@@ -87,8 +87,10 @@ class Chunk:
     def data(self):
         return json.loads(self.raw)
 
-    @cached_property
+    @property
     def _parsed(self):
+        # Not kept: a record read out is five times its bytes, and a program of a quarter of a million blocks holds
+        # all of them to its end.
         return json.loads(self.raw)
 
     @cached_property
@@ -103,12 +105,13 @@ class Chunk:
         versions omitted controls and cannot supply a complete event view.
         Grouping, source hashes and NC ranges remain in checked/mappings.
         """
-        if self._parsed['identity']['abi'] not in (5, 6):
+        parsed = self._parsed
+        if parsed['identity']['abi'] not in (5, 6):
             raise ValueError('Chunk.events requires generic ABI5/6 decoded controls')
         from .postprocessor import _typed
 
         result = []
-        for check in self._parsed['checked']:
+        for check in parsed['checked']:
             controls = check['control_effects']
             motion = check['motion']
             first, last = check['line_interval']

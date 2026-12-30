@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import weakref
 
 import camlib
 from camlib import EndPosition, ToolChangeInPlace, ToolChangePosition, ToolSetting
@@ -17,8 +18,9 @@ from camlib.export import ExportRefused
 from camlib.limits import AvoidArea
 from camlib.machine import Box, ToolCalibration, ToolChangeRoute
 from camlib.motion import WorkFrame
+from camlib.multiaxis_post import where_it_turns
 from camlib.planar import Boundary, Component, PlanarRegion
-from camlib.post import LoweringOptions, post_job, post_job_input
+from camlib.post import Chunk, LoweringOptions, post_job, post_job_input
 from camlib.posted import PostedRun
 from camlib.verification import Prism, Scene
 from test_drill_cycles import linuxcnc
@@ -287,6 +289,40 @@ class UndeclaredMachineTest(unittest.TestCase):
         plan = test_turning.job().plan()
         with plan.job.post('lathe', machine=test_turning.lathe(plan)) as run:
             self.assertEqual(len(run.check_machine()['findings']), 1)
+
+
+class HeldPrograms(unittest.TestCase):
+    """A program of a quarter of a million blocks is hundreds of megabytes: no more of it is held than is used."""
+
+    def test_a_program_not_taken_is_let_go_of_before_the_next_is_written(self):
+        class Program:
+            pass
+
+        alive, written = [], []
+
+        def write(place):
+            self.assertEqual([program() for program in alive], [None] * len(alive))
+            made = Program()
+            made.place = place
+            alive.append(weakref.ref(made))
+            written.append(place)
+            return made
+
+        # Each meets something by its turn, but the third.
+        chosen = where_it_turns(write(None), ("a", "b", "c"), write, lambda at: (at.place != "b", True))
+        self.assertEqual((chosen.place, written), ("b", [None, "a", "b"]))
+        alive.clear()
+        self.assertEqual(where_it_turns(write(None), ("a",), write, lambda at: (True, True)).place, "none")
+        # One that meets something, not by its turn, is kept: the first such is taken when none is clear.
+        alive.clear()
+        written.clear()
+        kept = where_it_turns(write(None), (), write, lambda at: (True, False))
+        self.assertEqual((kept.place, written), (None, [None]))
+
+    def test_a_checked_record_keeps_its_bytes_alone(self):
+        chunk = Chunk(b'{"lines": [{"text": "G0 X1"}, {"text": "M30"}]}')
+        self.assertEqual(chunk.text, "G0 X1\nM30\n")
+        self.assertEqual(set(vars(chunk)), {"raw", "text"})
 
 
 if __name__ == '__main__':

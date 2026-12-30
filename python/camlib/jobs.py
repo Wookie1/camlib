@@ -1573,6 +1573,8 @@ class Job:
             )
 
         written = self._opened(rows[0], write, machine, executable)
+        # The program holds its own moves from here on: the planned ones are as many again.
+        rows = [(setup, None, None, config) for setup, _, _, config in rows]
         results, checked = self._replay(
             [(setup, config) for setup, _, _, config in rows], written, executable, on_replay, machine.rapid_mm_min
         )
@@ -1613,12 +1615,14 @@ class Job:
         from .multiaxis_post import turn_places, where_it_turns
 
         setup, _, rotary, config = row
-        written = write()
+        # (Held nowhere else, so that where_it_turns can let go of it.)
+        held = [write()]
         if machine.crash_model is None or rotary is None or rotary.opening is not None:
-            return written
+            return held.pop()
+        places = turn_places(machine, rotary.index_position_mm, held[0].ends)
         return where_it_turns(
-            written,
-            turn_places(machine, rotary.index_position_mm, written.ends),
+            held.pop(),
+            places,
             write,
             lambda made: _turn_meets(setup, config, made, executable),
         )
