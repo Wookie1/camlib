@@ -276,127 +276,10 @@ pub fn dotted(text: &str) -> String {
     }
 }
 
-/// Unicode categories Cc, Cf, Zl, Zp rejected in LNC single-line comments.
-fn is_control_or_line_break(ch: char) -> bool {
-    let cp = ch as u32;
-    ch.is_control()
-        || matches!(
-            cp,
-            0x00AD
-                | 0x0600..=0x0605
-                | 0x061C
-                | 0x06DD
-                | 0x070F
-                | 0x0890..=0x0891
-                | 0x08E2
-                | 0x180E
-                | 0x200B..=0x200F
-                | 0x2028..=0x202E
-                | 0x2060..=0x2064
-                | 0x2066..=0x206F
-                | 0xFEFF
-                | 0xFFF9..=0xFFFB
-                | 0x110BD
-                | 0x110CD
-                | 0x13430..=0x1343F
-                | 0x1BCA0..=0x1BCA3
-                | 0x1D173..=0x1D17A
-                | 0xE0001
-                | 0xE0020..=0xE007F
-        )
-}
-
-fn is_combining_mark(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    )
-}
-
-/// Fold a single non-ASCII character to its ASCII uppercase comment piece and
-/// whether it is a Unicode vulgar fraction (requiring a space next to digits),
-/// mirroring Python's `unicodedata.normalize('NFKD', ch)` + `_COMMENT_MAP`.
-fn fold_non_ascii(ch: char) -> Option<(&'static str, bool)> {
-    match ch {
-        // Workshop symbols & punctuation (_COMMENT_MAP)
-        '×' => Some(("X", false)),
-        '°' => Some(("DEG", false)),
-        '±' => Some(("+/-", false)),
-        '–' | '—' | '−' => Some(("-", false)),
-        '‘' | '’' => Some(("'", false)),
-        '“' | '”' => Some(("\"", false)),
-        '\u{2044}' => Some(("/", false)),
-        '⌀' => Some(("D", false)),
-        // Unicode vulgar fractions (is_fraction = true)
-        '¼' => Some(("1/4", true)),
-        '½' => Some(("1/2", true)),
-        '¾' => Some(("3/4", true)),
-        '⅐' => Some(("1/7", true)),
-        '⅑' => Some(("1/9", true)),
-        '⅒' => Some(("1/10", true)),
-        '⅓' => Some(("1/3", true)),
-        '⅔' => Some(("2/3", true)),
-        '⅕' => Some(("1/5", true)),
-        '⅖' => Some(("2/5", true)),
-        '⅗' => Some(("3/5", true)),
-        '⅘' => Some(("4/5", true)),
-        '⅙' => Some(("1/6", true)),
-        '⅚' => Some(("5/6", true)),
-        '⅛' => Some(("1/8", true)),
-        '⅜' => Some(("3/8", true)),
-        '⅝' => Some(("5/8", true)),
-        '⅞' => Some(("7/8", true)),
-        '⅟' => Some(("1/", true)),
-        '↉' => Some(("0/3", true)),
-        // Latin-1 Supplement spaces, ordinals, superscripts
-        '\u{00A0}' | '\u{00A8}' | '\u{00AF}' | '\u{00B4}' | '\u{00B8}' => Some((" ", false)),
-        'ª' => Some(("A", false)),
-        'º' => Some(("O", false)),
-        '¹' => Some(("1", false)),
-        '²' => Some(("2", false)),
-        '³' => Some(("3", false)),
-        // Latin-1 Supplement & Latin Extended-A diacritics/ligatures (exact NFKD + upper)
-        '\u{00C0}'..='\u{00C5}' | '\u{00E0}'..='\u{00E5}' | '\u{0100}'..='\u{0105}' => {
-            Some(("A", false))
-        }
-        '\u{00C7}' | '\u{00E7}' | '\u{0106}'..='\u{010D}' => Some(("C", false)),
-        '\u{010E}'..='\u{010F}' => Some(("D", false)),
-        '\u{00C8}'..='\u{00CB}' | '\u{00E8}'..='\u{00EB}' | '\u{0112}'..='\u{011B}' => {
-            Some(("E", false))
-        }
-        '\u{011C}'..='\u{0123}' => Some(("G", false)),
-        '\u{0124}'..='\u{0125}' => Some(("H", false)),
-        '\u{00CC}'..='\u{00CF}' | '\u{00EC}'..='\u{00EF}' | '\u{0128}'..='\u{0131}' => {
-            Some(("I", false))
-        }
-        '\u{0132}'..='\u{0133}' => Some(("IJ", false)),
-        '\u{0134}'..='\u{0135}' => Some(("J", false)),
-        '\u{0136}'..='\u{0137}' => Some(("K", false)),
-        '\u{0139}'..='\u{013E}' => Some(("L", false)),
-        '\u{00D1}' | '\u{00F1}' | '\u{0143}'..='\u{0148}' => Some(("N", false)),
-        '\u{00D2}'..='\u{00D6}' | '\u{00F2}'..='\u{00F6}' | '\u{014C}'..='\u{0151}' => {
-            Some(("O", false))
-        }
-        '\u{0154}'..='\u{0159}' => Some(("R", false)),
-        '\u{00DF}' => Some(("SS", false)),
-        '\u{015A}'..='\u{0161}' | '\u{017F}' => Some(("S", false)),
-        '\u{0162}'..='\u{0165}' => Some(("T", false)),
-        '\u{00D9}'..='\u{00DC}' | '\u{00F9}'..='\u{00FC}' | '\u{0168}'..='\u{0173}' => {
-            Some(("U", false))
-        }
-        '\u{0174}'..='\u{0175}' => Some(("W", false)),
-        '\u{00DD}' | '\u{00FD}' | '\u{00FF}' | '\u{0176}'..='\u{0178}' => Some(("Y", false)),
-        '\u{0179}'..='\u{017E}' => Some(("Z", false)),
-        _ => None,
-    }
-}
-
 /// Format display text for an LNC parenthesized comment (`examples/lnc_x7_post.py::_comment_text`).
 pub fn comment_text(raw: &str, field: &str, max_len: usize) -> Result<String, String> {
+    use super::lnc_x7_unicode::{Folded, fold_non_ascii, is_control_or_line_break, normalize_nfc};
+
     for ch in raw.chars() {
         if is_control_or_line_break(ch) {
             return Err(format!(
@@ -407,25 +290,21 @@ pub fn comment_text(raw: &str, field: &str, max_len: usize) -> Result<String, St
     }
     let mut out = String::with_capacity(raw.len());
     let mut prev_fraction = false;
-    let mut has_base = false;
-    for ch in raw.chars() {
-        if is_combining_mark(ch) {
-            if has_base {
-                // NFC combines a trailing combining mark with its preceding
-                // letter, and NFKD strips the combining mark back out.
-                continue;
+    for ch in normalize_nfc(raw) {
+        let mut byte_buf = [0u8; 1];
+        let (piece, is_fraction): (&str, bool) = match ch {
+            '(' => ("[", false),
+            ')' => ("]", false),
+            ' '..='~' => {
+                byte_buf[0] = (ch as u8).to_ascii_uppercase();
+                (std::str::from_utf8(&byte_buf).unwrap(), false)
             }
-            return Err(format!(
-                "{field} {raw:?} contains character {ch:?} (U+{:04X}) that cannot be represented in an ASCII LNC comment",
-                ch as u32
-            ));
-        }
-        let (piece_owned, piece_ref, is_fraction): (Option<String>, &str, bool) = match ch {
-            '(' => (None, "[", false),
-            ')' => (None, "]", false),
-            ' '..='~' => (Some(ch.to_ascii_uppercase().to_string()), "", false),
             _ => match fold_non_ascii(ch) {
-                Some((s, frac)) => (None, s, frac),
+                Some(Folded::Byte(b)) => {
+                    byte_buf[0] = b;
+                    (std::str::from_utf8(&byte_buf).unwrap(), false)
+                }
+                Some(Folded::Str(s, frac)) => (s, frac),
                 None => {
                     return Err(format!(
                         "{field} {raw:?} contains character {ch:?} (U+{:04X}) that cannot be represented in an ASCII LNC comment",
@@ -434,7 +313,6 @@ pub fn comment_text(raw: &str, field: &str, max_len: usize) -> Result<String, St
                 }
             },
         };
-        let piece = piece_owned.as_deref().unwrap_or(piece_ref);
         if piece.is_empty() || piece.bytes().any(|b| !(0x20..=0x7E).contains(&b)) {
             return Err(format!(
                 "{field} {raw:?} contains character {ch:?} (U+{:04X}) that cannot be represented in an ASCII LNC comment",
@@ -448,7 +326,6 @@ pub fn comment_text(raw: &str, field: &str, max_len: usize) -> Result<String, St
         }
         out.push_str(piece);
         prev_fraction = is_fraction;
-        has_base = true;
     }
     if out.contains('(') || out.contains(')') {
         return Err(format!(
@@ -1001,6 +878,60 @@ impl X7PostState {
             changes: 0,
             early_spindle: None,
             tool_names: BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod unicode_comment_tests {
+    use super::*;
+
+    #[test]
+    fn comment_text_matches_python_nfc_nfkd_acceptance_and_refusal() {
+        for (raw, expected) in [
+            ("Mũi khoan số 1", "MUI KHOAN SO 1"),
+            ("Mu\u{0303}i khoan so\u{0302}\u{0301} 1", "MUI KHOAN SO 1"),
+            ("Fr\u{0061}\u{0308}ser 90° × 20", "FRASER 90DEG X 20"),
+            ("o\u{0302}\u{0323}", "O"),
+            ("ô\u{0323}", "O"),
+            ("\u{212A}\u{0301}", "K"),
+            ("\u{212B}", "A"),
+            ("1½\" drill (short)", "1 1/2\" DRILL [SHORT]"),
+            ("café naïve ß", "CAFE NAIVE SS"),
+        ] {
+            assert_eq!(
+                comment_text(raw, "cutter", 1022).unwrap(),
+                expected,
+                "raw={raw:?}"
+            );
+        }
+
+        // Uncomposed combining marks (no NFC composition with preceding char)
+        // must be refused, never silently discarded.
+        for bad in [
+            "Drill 1\u{0301}",
+            "x\u{0301}",
+            "a\u{0301}\u{0301}",
+            "\u{0301}",
+            " \u{0301}",
+            "-\u{0301}",
+            "End\u{0308} mill",
+            "エンドミル",
+        ] {
+            let err = comment_text(bad, "cutter", 1022).unwrap_err();
+            assert!(
+                err.contains("cannot be represented"),
+                "bad={bad:?}: got {err:?}"
+            );
+        }
+
+        // Control, format, and Unicode line/paragraph separator characters refused.
+        for bad in ["A\nB", "A\u{2028}B", "A\u{200B}B", "A\u{FEFF}B"] {
+            let err = comment_text(bad, "cutter", 1022).unwrap_err();
+            assert!(
+                err.contains("control or line-break"),
+                "bad={bad:?}: got {err:?}"
+            );
         }
     }
 }

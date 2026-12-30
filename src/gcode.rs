@@ -16,6 +16,7 @@ pub mod engine;
 pub mod fanuc_0i_mb;
 pub mod haas;
 pub mod lnc_x7;
+mod lnc_x7_unicode;
 pub mod machine;
 pub mod post;
 pub mod rotary;

@@ -1388,7 +1388,7 @@ jobs with canned cycles, tapping, cutter compensation, dwells, plasma words,
 probing cycles on both probing back ends (LinuxCNC G38.x and Inspection Plus
 macros, #147), lowering, inch output and traverse feeds). Posts you write in Python stay
 Python. The default post, dialects declared as data, and the explicitly named
-Haas NGC, Makera Carvera and FANUC 0i-MB reference posts run in Rust. Other controller subclasses remain Python.
+Haas NGC, Makera Carvera, FANUC 0i-MB and LNC M5800 / SYIL X7 (`lnc_x7`) posts run in Rust. Other controller subclasses remain Python.
 
 The machine and its dialect cross as JSON: `Machine.to_dict()`, the same form
 a posted run records as its `definition["machine"]`, with the #116

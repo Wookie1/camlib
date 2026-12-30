@@ -373,6 +373,13 @@ class RustLncX7PostTest(unittest.TestCase):
                 1001,
             ),
             (
+                "Vietnamese and decomposed Unicode accents",
+                "Mũi khoan số 1",
+                "Mu\u0303i so\u0302\u0301 Fr\u0061\u0308ser o\u0302\u0323 \u212a\u0301 \u212b",
+                OEM,
+                1001,
+            ),
+            (
                 "custom OEM M codes and program number",
                 "A) S9000 (B",
                 "Reamer – café naïve ß",
@@ -399,10 +406,17 @@ class RustLncX7PostTest(unittest.TestCase):
                 rust = self.assert_job(j, m)
                 self.assertTrue(rust["program"].startswith(f"%\nO{prog_no:04d}\n"))
 
-        # Unrepresentable cutter names refused identically in both Python and Rust.
+        # Unrepresentable cutter names (including uncomposed combining marks)
+        # refused identically in both Python and Rust.
         for bad_name, pattern in (
             ("End mill\nS9000 M03", r"tool T1 cutter name.*control or line-break"),
             ("End mill\u2028S9000", r"tool T1 cutter name.*control or line-break"),
+            ("End mill\u200bS9000", r"tool T1 cutter name.*control or line-break"),
+            ("Drill 1\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("x\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("a\u0301\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("End\u0308 mill", r"tool T1 cutter name.*U\+0308.*cannot be represented"),
             ("エンドミル", r"tool T1 cutter name.*U\+30A8.*cannot be represented"),
             ("A" * 1020, r"tool T1 cutter name.*1024"),
         ):

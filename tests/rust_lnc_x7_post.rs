@@ -98,7 +98,7 @@ fn independent_decoder_rejects_tampered_framing_comments_words_and_approach() {
         ("T1 M08", "written with M6 only"),
         ("G53 G00 Z0.", "spindle and coolant off"),
         ("G28 G91 X0. Y0.", "machine Z0"),
-        ("M01", "top with spindle and coolant off"),
+        ("M01", "M1 only at the top"),
         ("%", "requires M30"),
         ("O1001", "unexpected O"),
         ("G01 X10. ; comment", "comment or block syntax"),
@@ -115,6 +115,13 @@ fn independent_decoder_rejects_tampered_framing_comments_words_and_approach() {
     }
 
     // Strict 3-block approach after early spindle start at machine Z0.
+    let at_tool_change = |m: &Machine| {
+        let mut d = decoder_for(m);
+        for line in NC.lines().take(12) {
+            d.read_line(line, None).unwrap();
+        }
+        d
+    };
     let at_early_spindle = |m: &Machine| {
         let mut d = decoder_for(m);
         for line in NC.lines().take(13) {
@@ -122,6 +129,20 @@ fn independent_decoder_rejects_tampered_framing_comments_words_and_approach() {
         }
         d
     };
+    // Swapped approach (XY rapid before early spindle start) must be refused.
+    let mut d = at_tool_change(&m);
+    d.read_line("G00 X0. Y0.", None).unwrap();
+    assert!(
+        d.read_line("S6000 M03", None)
+            .unwrap_err()
+            .contains("G43 descent immediately after the X/Y rapid")
+    );
+    // Valid Pass-1 non-early approach (spindle start after G43, followed by G04 P3000) still works.
+    let mut d = at_tool_change(&m);
+    d.read_line("G00 X0. Y0.", None).unwrap();
+    d.read_line("G00 G43 Z20. H1", None).unwrap();
+    d.read_line("S6000 M03", None).unwrap();
+    assert_eq!(d.read_line("G04 P3000", None).unwrap().len(), 1);
     assert!(
         at_early_spindle(&m)
             .read_line("M01", None)
@@ -183,17 +204,88 @@ fn independent_decoder_rejects_tampered_framing_comments_words_and_approach() {
         assert_eq!(evs.len(), 1, "variant {variant:?} + G04 P3000 should decode");
     }
 
-    // End framing: G28 -> G90 -> M30 -> %; missing closing % keeps ended=false.
-    let mut d = ready_for_moves(&m);
-    d.read_line("M09", None).unwrap();
-    d.read_line("M05", None).unwrap();
+    // End framing: every required block (G53 G00 Z0., G49, G28 G91 X0. Y0.,
+    // G90, M30, %) is enforced; omitting any block or substituting G1 G49 is refused.
+    let stopped = |m: &Machine| {
+        let mut d = ready_for_moves(m);
+        d.read_line("M09", None).unwrap();
+        d.read_line("M05", None).unwrap();
+        d
+    };
+    // Raw G1 G49 / G1 G43 bypass of G53 G00 Z0. / G49 and G00 G43 is refused.
+    assert!(
+        stopped(&m)
+            .read_line("G1 G49 Z80. F3000.", None)
+            .unwrap_err()
+            .contains("not G1 G43 / G1 G49")
+    );
+    assert!(
+        at_tool_change(&m)
+            .read_line("G1 G43 H1 Z20. F3000.", None)
+            .unwrap_err()
+            .contains("not G1 G43 / G1 G49")
+    );
+    // Bare G49 without G53 G00 Z0. is refused.
+    assert!(stopped(&m).read_line("G49", None).is_err());
+    // Omitting G49 after G53 G00 Z0. is refused immediately on G28.
+    let mut d = stopped(&m);
+    d.read_line("G53 G00 Z0.", None).unwrap();
+    assert!(
+        d.read_line("G28 G91 X0. Y0.", None)
+            .unwrap_err()
+            .contains("G49 must immediately follow G53 G00 Z0.")
+    );
+    // Omitting G28 G91 X0. Y0. (G53 -> G49 -> G90 -> M30) is refused.
+    let mut d = stopped(&m);
+    d.read_line("G53 G00 Z0.", None).unwrap();
+    d.read_line("G49", None).unwrap();
+    d.read_line("G90", None).unwrap();
+    assert!(
+        d.read_line("M30", None)
+            .unwrap_err()
+            .contains("M30 requires G53 G00 Z0., G49, G28 G91 X0. Y0. and G90")
+    );
+    // Omitting G90 after G28 G91 X0. Y0. is refused.
+    let mut d = stopped(&m);
+    d.read_line("G53 G00 Z0.", None).unwrap();
+    d.read_line("G49", None).unwrap();
+    d.read_line("G28 G91 X0. Y0.", None).unwrap();
+    assert!(
+        d.read_line("M30", None)
+            .unwrap_err()
+            .contains("G90 must immediately follow G28 G91 X0. Y0.")
+    );
+    // Omitting M30 before closing % is refused.
+    let mut d = stopped(&m);
+    d.read_line("G53 G00 Z0.", None).unwrap();
+    d.read_line("G49", None).unwrap();
+    d.read_line("G28 G91 X0. Y0.", None).unwrap();
+    d.read_line("G90", None).unwrap();
+    assert!(
+        d.read_line("%", None)
+            .unwrap_err()
+            .contains("closing percent requires M30")
+    );
+    // Duplicate G90 after G28 G91 X0. Y0. is refused.
+    let mut d = stopped(&m);
+    d.read_line("G53 G00 Z0.", None).unwrap();
+    d.read_line("G49", None).unwrap();
+    d.read_line("G28 G91 X0. Y0.", None).unwrap();
+    d.read_line("G90", None).unwrap();
+    assert!(
+        d.read_line("G90", None)
+            .unwrap_err()
+            .contains("only M30 may follow G28 G91 X0. Y0. and G90")
+    );
+    // Full valid ending: missing closing % keeps ended=false until % arrives.
+    let mut d = stopped(&m);
     d.read_line("G53 G00 Z0.", None).unwrap();
     d.read_line("G49", None).unwrap();
     d.read_line("G28 G91 X0. Y0.", None).unwrap();
     assert!(
         d.read_line("G00 Z10.", Some(&ctx))
             .unwrap_err()
-            .contains("only G90 and M30 may follow G28")
+            .contains("G90 must immediately follow G28 G91 X0. Y0.")
     );
     d.read_line("G90", None).unwrap();
     d.read_line("M30", None).unwrap();
@@ -205,7 +297,11 @@ fn independent_decoder_rejects_tampered_framing_comments_words_and_approach() {
     );
     d.read_line("%", None).unwrap();
     assert!(d.ended);
-    assert!(d.read_line("%", None).unwrap_err().contains("one % after M30"));
+    assert!(
+        d.read_line("%", None)
+            .unwrap_err()
+            .contains("one % after M30")
+    );
 }
 
 #[test]

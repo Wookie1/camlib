@@ -24,6 +24,7 @@ pub(super) struct LncX7State {
     early_spindle: Option<String>,
     pending_spindle: Option<String>,
     homed: bool,
+    g90_restored: bool,
     changed: bool,
     g49_due: bool,
     /// Modal motion code in effect (`G0`..`G3`) for blocks that omit it.
@@ -376,6 +377,11 @@ impl Decoder {
                 );
             }
         }
+        if self.lnc_x7.top_xy.is_some() && apply_length.is_none() {
+            return Err(
+                "tool approach requires the G43 descent immediately after the X/Y rapid".into(),
+            );
+        }
         if self.lnc_x7.pending_spindle.is_some() {
             if body != format!("G4 P{SPINDLE_WAIT_MS}") {
                 return Err(format!(
@@ -383,7 +389,7 @@ impl Decoder {
                 ));
             }
             let pending = self.lnc_x7.pending_spindle.take().unwrap();
-            return self.read_lnc_mill(x7, &pending, context);
+            return self.read_lnc_mill(x7, &pending, context, false);
         }
         if body == "%" {
             if !self.lnc_x7.opened {
@@ -410,7 +416,11 @@ impl Decoder {
         }
         if body.is_empty() {
             if self.lnc_x7.homed {
-                return Err("only G90 and M30 may follow G28".into());
+                return Err(if self.lnc_x7.g90_restored {
+                    "only M30 may follow G28 G91 X0. Y0. and G90".into()
+                } else {
+                    "G90 must immediately follow G28 G91 X0. Y0.".into()
+                });
             }
             return Ok(vec![]);
         }
@@ -420,7 +430,11 @@ impl Decoder {
             .and_then(|n| n.parse::<u32>().ok());
         if let Some(number) = o_num {
             if self.lnc_x7.homed {
-                return Err("only G90 and M30 may follow G28".into());
+                return Err(if self.lnc_x7.g90_restored {
+                    "only M30 may follow G28 G91 X0. Y0. and G90".into()
+                } else {
+                    "G90 must immediately follow G28 G91 X0. Y0.".into()
+                });
             }
             if self.lnc_x7.numbered || number != x7.program_number {
                 return Err("unexpected O number".into());
@@ -434,13 +448,27 @@ impl Decoder {
 
         let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         let pieces = check_x7_words(&compact)?;
-        if self.lnc_x7.homed && body != "G90" && body != "M30" {
-            return Err("only G90 and M30 may follow G28".into());
+        if self.lnc_x7.g49_due && body != "G49" {
+            return Err(
+                "G49 must immediately follow G53 G00 Z0. when tool length offset is active".into(),
+            );
+        }
+        if self.lnc_x7.homed {
+            if !self.lnc_x7.g90_restored {
+                if body == "G90" {
+                    self.lnc_x7.g90_restored = true;
+                    return Ok(vec![]);
+                }
+                return Err("G90 must immediately follow G28 G91 X0. Y0.".into());
+            }
+            if body != "M30" {
+                return Err("only M30 may follow G28 G91 X0. Y0. and G90".into());
+            }
         }
         if body == HEADER {
             let mut out = Vec::new();
             for code in body.split_whitespace() {
-                out.extend(self.read_lnc_mill(x7, code, context)?);
+                out.extend(self.read_lnc_mill(x7, code, context, false)?);
             }
             return Ok(out);
         }
@@ -470,6 +498,7 @@ impl Decoder {
                 x7,
                 &format!("G1 G49 Z{z:.3} F{LENGTH_BLOCK_FEED}."),
                 context,
+                true,
             );
         }
         if let Some((z_str, h_str)) = apply_length {
@@ -497,6 +526,7 @@ impl Decoder {
                 x7,
                 &format!("G1 G43 H{h_str} Z{z_str} F{LENGTH_BLOCK_FEED}."),
                 context,
+                true,
             );
         }
         if let Some(xy) = top_xy
@@ -511,20 +541,38 @@ impl Decoder {
             return Ok(vec![]);
         }
         if body == "G28 G91 X0. Y0." {
-            if !self.lnc_x7.at_top || self.length.is_some() {
-                return Err("G28 X/Y only at machine Z0 with length offset off".into());
+            if !self.lnc_x7.at_top
+                || self.length.is_some()
+                || self.rpm != 0.
+                || self.coolant != Coolant::Off
+            {
+                return Err(
+                    "G28 X/Y only at machine Z0 with spindle, coolant and length offset off".into(),
+                );
             }
             self.lnc_x7.homed = true;
-            return Ok(vec![]);
-        }
-        if body == "G90" && self.lnc_x7.homed {
+            self.lnc_x7.g90_restored = false;
             return Ok(vec![]);
         }
         if body == "M1" {
-            if self.rpm != 0. || self.coolant != Coolant::Off || !self.lnc_x7.at_top {
-                return Err("M1 only at the top with spindle and coolant off".into());
+            if self.rpm != 0.
+                || self.coolant != Coolant::Off
+                || !self.lnc_x7.at_top
+                || self.length.is_some()
+            {
+                return Err(
+                    "M1 only at the top with spindle, coolant and length offset off".into(),
+                );
             }
             return Ok(vec![]);
+        }
+        if pieces.iter().any(|&(w, _, v)| w == 'M' && v == 30.0)
+            && (!self.lnc_x7.homed
+                || !self.lnc_x7.g90_restored
+                || !self.lnc_x7.at_top
+                || self.length.is_some())
+        {
+            return Err("M30 requires G53 G00 Z0., G49, G28 G91 X0. Y0. and G90 first".into());
         }
         if pieces.len() == 2
             && pieces.iter().any(|(w, _, _)| *w == 'S')
@@ -538,6 +586,11 @@ impl Decoder {
             let ccw_num = parse_m_code_number(self.machine.dialect.code("spindle_ccw")?);
             if m_num.is_some() && (m_num == cw_num || m_num == ccw_num) {
                 if self.lnc_x7.changed && self.lnc_x7.at_top && self.length.is_none() {
+                    if self.lnc_x7.top_xy.is_some() {
+                        return Err(
+                            "early spindle start must precede the X/Y rapid at machine Z0".into(),
+                        );
+                    }
                     self.lnc_x7.early_spindle = Some(body);
                     return Ok(vec![]);
                 }
@@ -552,7 +605,7 @@ impl Decoder {
                 ));
             }
             if let Some(early) = self.lnc_x7.early_spindle.take() {
-                return self.read_lnc_mill(x7, &early, context);
+                return self.read_lnc_mill(x7, &early, context, false);
             }
             return Err("the spindle wait G4 P follows a spindle start".into());
         }
@@ -567,8 +620,8 @@ impl Decoder {
                 return Err("change tools only at machine Z0 (after G53 G00 Z0.)".into());
             }
             self.lnc_x7.changed = true;
-            let mut events = self.read_lnc_mill(x7, t_tok, context)?;
-            events.extend(self.read_lnc_mill(x7, m_tok, context)?);
+            let mut events = self.read_lnc_mill(x7, t_tok, context, false)?;
+            events.extend(self.read_lnc_mill(x7, m_tok, context, false)?);
             return Ok(events);
         }
 
@@ -603,7 +656,7 @@ impl Decoder {
             self.lnc_x7.at_top = false;
         }
 
-        let events = self.read_lnc_mill(x7, &body, context)?;
+        let events = self.read_lnc_mill(x7, &body, context, false)?;
         if !is_cycle
             && events
                 .iter()
@@ -622,6 +675,7 @@ impl Decoder {
         x7: &crate::gcode::lnc_x7::LncX7,
         line: &str,
         context: Option<&Context>,
+        allow_explicit_length: bool,
     ) -> Result<Vec<Event>, String> {
         if self.lnc_x7.end_seen
             || line.len() > 1024
@@ -639,7 +693,7 @@ impl Decoder {
             return Ok(vec![]);
         }
         let was_compensated = self.compensation != CompensationSide::Off;
-        let events = self.read_lnc_mill_block(x7, &body, context)?;
+        let events = self.read_lnc_mill_block(x7, &body, context, allow_explicit_length)?;
         if was_compensated && self.compensation != CompensationSide::Off {
             let xy_motion = events.iter().any(|e| match e {
                 Event::Motion { motion } => {
@@ -681,6 +735,7 @@ impl Decoder {
         x7: &crate::gcode::lnc_x7::LncX7,
         body: &str,
         context: Option<&Context>,
+        allow_explicit_length: bool,
     ) -> Result<Vec<Event>, String> {
         let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         let pieces = parse_lnc_pieces(&compact)?;
@@ -760,6 +815,11 @@ impl Decoder {
             }
         }
         if gs == [1.0, 43.0] || gs == [1.0, 49.0] {
+            if !allow_explicit_length {
+                return Err(
+                    "X7 uses G53 G00 Z0. / G49 and G00 G43 Z H, not G1 G43 / G1 G49".into(),
+                );
+            }
             let activating = gs[1] == 43.0;
             let keys_ok = if activating {
                 values.len() == 3

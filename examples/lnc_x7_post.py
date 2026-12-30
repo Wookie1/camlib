@@ -551,6 +551,8 @@ class X7Decoder(LNCMillDecoder):
         self.early_spindle = None
         self.pending_spindle = None
         self.homed = False
+        self.g90_restored = False
+        self.g49_due = False
         self.changed = False
         self.motion = None  # the motion code in effect for blocks that leave it out
         self.feed = None  # the F word in effect for feed moves that leave it out
@@ -610,6 +612,8 @@ class X7Decoder(LNCMillDecoder):
                     raise ValueError('tool approach requires the X/Y rapid immediately after spindle start')
             elif not apply_length:
                 raise ValueError('tool approach requires the G43 descent immediately after the X/Y rapid')
+        if self.top_xy is not None and not apply_length:
+            raise ValueError('tool approach requires the G43 descent immediately after the X/Y rapid')
         if self.pending_spindle is not None:
             if body != f'G4 P{SPINDLE_WAIT_MS}':
                 raise ValueError(f'spindle start or speed change requires G04 P{SPINDLE_WAIT_MS} immediately after')
@@ -621,7 +625,7 @@ class X7Decoder(LNCMillDecoder):
             elif self.end_seen:
                 if self.closed:
                     raise ValueError('one % after M30')
-                self.closed = True
+                self.closed = self.ended = True
             else:
                 raise ValueError('closing percent requires M30')
             return []
@@ -633,12 +637,20 @@ class X7Decoder(LNCMillDecoder):
             raise ValueError('unsupported LNC comment or block syntax')
         if not body:
             if self.homed:
-                raise ValueError('only G90 and M30 may follow G28')
+                raise ValueError(
+                    'only M30 may follow G28 G91 X0. Y0. and G90'
+                    if self.g90_restored
+                    else 'G90 must immediately follow G28 G91 X0. Y0.'
+                )
             return []
         is_o_num = body.startswith('O') and _O_NUM.fullmatch(body) is not None
         if is_o_num:
             if self.homed:
-                raise ValueError('only G90 and M30 may follow G28')
+                raise ValueError(
+                    'only M30 may follow G28 G91 X0. Y0. and G90'
+                    if self.g90_restored
+                    else 'G90 must immediately follow G28 G91 X0. Y0.'
+                )
             if self.numbered or int(body[1:]) != self.machine.program_number:
                 raise ValueError('unexpected O number')
             self.numbered = True
@@ -646,8 +658,16 @@ class X7Decoder(LNCMillDecoder):
         if not self.numbered:
             raise ValueError('LNC X7 O number required')
         pieces = self._check_words(body)
-        if self.homed and body not in ('G90', 'M30'):
-            raise ValueError('only G90 and M30 may follow G28')
+        if self.g49_due and body != 'G49':
+            raise ValueError('G49 must immediately follow G53 G00 Z0. when tool length offset is active')
+        if self.homed:
+            if not self.g90_restored:
+                if body == 'G90':
+                    self.g90_restored = True
+                    return []
+                raise ValueError('G90 must immediately follow G28 G91 X0. Y0.')
+            if body != 'M30':
+                raise ValueError('only M30 may follow G28 G91 X0. Y0. and G90')
         if body == _HEADER:
             # The shop's one-block start modes, read one code at a time.
             out = []
@@ -696,16 +716,18 @@ class X7Decoder(LNCMillDecoder):
             self.top_xy = (float(top_xy.group(1)), float(top_xy.group(2)))
             return []
         if body == 'G28 G91 X0. Y0.':
-            if not self.at_top or self.length is not None:
-                raise ValueError('G28 X/Y only at machine Z0 with length offset off')
+            if not self.at_top or self.length is not None or self.rpm or self.coolant != 'off':
+                raise ValueError('G28 X/Y only at machine Z0 with spindle, coolant and length offset off')
             self.homed = True
-            return []
-        if body == 'G90' and self.homed:
+            self.g90_restored = False
             return []
         if body == 'M1':
-            if self.rpm or self.coolant != 'off' or not self.at_top:
-                raise ValueError('M1 only at the top with spindle and coolant off')
+            if self.rpm or self.coolant != 'off' or not self.at_top or self.length is not None:
+                raise ValueError('M1 only at the top with spindle, coolant and length offset off')
             return []
+        if any(w == 'M' and float(v) == 30.0 for w, v in pieces):
+            if not self.homed or not self.g90_restored or not self.at_top or self.length is not None:
+                raise ValueError('M30 requires G53 G00 Z0., G49, G28 G91 X0. Y0. and G90 first')
         if len(pieces) == 2 and {w for w, _ in pieces} == {'S', 'M'}:
             d = self.machine.dialect
             starts = {
@@ -715,6 +737,8 @@ class X7Decoder(LNCMillDecoder):
             m_val = next(t for w, t in pieces if w == 'M')
             if f'M{int(m_val)}' in starts:
                 if self.changed and self.at_top and self.length is None:
+                    if self.top_xy is not None:
+                        raise ValueError('early spindle start must precede the X/Y rapid at machine Z0')
                     # The spindle start right after M6, at the top: it takes effect
                     # in the plan with the G04 wait that follows the G43 block.
                     self.early_spindle = body
@@ -768,7 +792,12 @@ class X7Decoder(LNCMillDecoder):
                 body = body + ' ' + self.feed
         if body[:2] in ('G0', 'G1', 'G2', 'G3'):
             self.at_top = False
+        gs = [float(v) for w, v in pieces if w == 'G']
+        if gs in ([1.0, 43.0], [1.0, 49.0]):
+            raise ValueError('X7 uses G53 G00 Z0. / G49 and G00 G43 Z H, not G1 G43 / G1 G49')
         events = super().read_line(body, context)
+        if self.end_seen and not self.closed:
+            self.ended = False
         if not is_cycle and any(isinstance(e, Spindle) and e.rpm > 0 for e in events):
             raise ValueError(
                 f'spindle start or speed change must be a standalone block followed by G04 P{SPINDLE_WAIT_MS}'

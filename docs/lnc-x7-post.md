@@ -7,10 +7,9 @@ machine of the #20 hardware runs. The same shop layout and independent decoder
 also run natively in Rust as `controller.name = "lnc_x7"`
 (`src/gcode/lnc_x7.rs` and `src/gcode/decode/lnc_x7.rs`; see
 [Named controller posts](posts.md#named-controller-posts)). Page numbers are the printed pages of the
-A-LNC Milling Machine Series Programming Manual V01.02.000. Everything the
-reference post checks is still checked: the posted program is decoded again
-(`X7Decoder` in Python, `camlib::gcode::decode::LncX7` in Rust) and compared
-with the plan, move by move.
+A-LNC Milling Machine Series Programming Manual V01.02.000. Everything the reference post checks is still checked: the posted program is decoded again
+(`X7Decoder` in Python and the `lnc_x7` branch of `camlib::gcode::decode::Decoder` in
+`src/gcode/decode/lnc_x7.rs` in Rust) and compared with the plan, move by move.
 
 Hardware evidence on that machine (#20): G81/G82 drilling, M29/G84 rigid
 tapping and an island lap posted by the reference post passed in material, and
