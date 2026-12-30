@@ -220,6 +220,42 @@ class X7PostTest(unittest.TestCase):
             ('tool number with another M code', text.replace('T2 M06', 'T2 M08', 1)),
             ('spindle wait with a decimal point', text.replace('G04 P3000', 'G04 P3000.', 1)),
             ('block after M30', text.replace('M30\n', 'M30\nG00 Z30.\n', 1)),
+            (
+                'swapped early spindle after XY rapid',
+                text.replace(
+                    f'S6000 M03\nG00 X{HOLES[0][0]:g}. Y{HOLES[0][1]:g}.\n',
+                    f'G00 X{HOLES[0][0]:g}. Y{HOLES[0][1]:g}.\nS6000 M03\n',
+                    1,
+                ),
+            ),
+            (
+                'G1 G49 bypassing G53/G28/G90 at finish',
+                text.replace(
+                    'G53 G00 Z0.\nG49\nG28 G91 X0. Y0.\nG90\nM30\n',
+                    'G1 G49 Z72. F3000.\nM30\n',
+                    1,
+                ),
+            ),
+            (
+                'implicit modal G01 with G49 before G53',
+                text.replace('G53 G00 Z0.\nG49\n', 'G54\nZ72. G49 F3000.\nG53 G00 Z0.\n', 1),
+            ),
+            (
+                'implicit modal G01 and F with G49 before G53',
+                text.replace('G53 G00 Z0.\nG49\n', 'Z72. G49\nG53 G00 Z0.\n', 1),
+            ),
+            (
+                'G49 with Z before G53',
+                text.replace('G53 G00 Z0.\nG49\n', 'G49 Z72. F3000.\nG53 G00 Z0.\n', 1),
+            ),
+            (
+                'missing G28 before M30',
+                text.replace('G28 G91 X0. Y0.\nG90\nM30\n', 'G90\nM30\n', 1),
+            ),
+            (
+                'missing G90 after G28',
+                text.replace('G28 G91 X0. Y0.\nG90\nM30\n', 'G28 G91 X0. Y0.\nM30\n', 1),
+            ),
         ):
             with self.subTest(name):
                 self.assertNotEqual(broken, text)
@@ -271,6 +307,82 @@ class X7PostTest(unittest.TestCase):
                         lowering=LoweringOptions(native_arcs=True),
                     )
                 self.assertEqual(path.read_text(), 'existing program\n')
+
+        # Swapping XY rapid before early spindle start must also refuse export.
+        with tempfile.TemporaryDirectory() as directory:
+
+            class SwappedApproach(X7Post):
+                tool_spindles = ((6000, 'cw'), (800, 'cw'))
+
+                def on_tool_change(self, event):
+                    super().on_tool_change(event)
+                    # Swap S... M03 and G00 X... Y... emitted before G00 G43.
+                    self._lines[-3], self._lines[-2] = self._lines[-2], self._lines[-3]
+
+            path = Path(directory) / 'X7.NC'
+            path.write_text('existing program\n')
+            with self.assertRaisesRegex(camlib.SimulationError, 'G43 descent immediately after the X/Y rapid'):
+                self.job.post_nc(
+                    'top',
+                    machine=self.machine,
+                    path=path,
+                    accept=ACCEPT,
+                    post=SwappedApproach,
+                    decoder=X7Decoder,
+                    lowering=LoweringOptions(native_arcs=True),
+                )
+            self.assertEqual(path.read_text(), 'existing program\n')
+
+        # Omitting the closing % after M30 must refuse export (ended stays False until %).
+        with tempfile.TemporaryDirectory() as directory:
+
+            class MissingClosingPercent(X7Post):
+                def on_finish(self):
+                    super().on_finish()
+                    assert self._lines[-1] == '%'
+                    self._lines.pop()
+
+            path = Path(directory) / 'X7.NC'
+            path.write_text('existing program\n')
+            with self.assertRaisesRegex(camlib.SimulationError, 'finish needs stopped spindle/coolant and end'):
+                self.job.post_nc(
+                    'top',
+                    machine=self.machine,
+                    path=path,
+                    accept=ACCEPT,
+                    post=MissingClosingPercent,
+                    decoder=X7Decoder,
+                    lowering=LoweringOptions(native_arcs=True),
+                )
+            self.assertEqual(path.read_text(), 'existing program\n')
+
+        # Cancelling tool length via implicit modal G01 + G49 before G53 G00 Z0.
+        # must refuse export and leave an existing output file untouched.
+        with tempfile.TemporaryDirectory() as directory:
+
+            class ModalG49BeforeG53(X7Post):
+                def _to_top(self):
+                    if self.active_tool is not None and self._changes == 1:
+                        self.emit('G54')
+                        self._lines.append('Z72. G49 F3000.')
+                        self.emit('G53 G0 Z0.')
+                        self.active_tool = None
+                        return
+                    super()._to_top()
+
+            path = Path(directory) / 'X7.NC'
+            path.write_text('existing program\n')
+            with self.assertRaisesRegex(camlib.SimulationError, 'not G1 G43 / G1 G49'):
+                self.job.post_nc(
+                    'top',
+                    machine=self.machine,
+                    path=path,
+                    accept=ACCEPT,
+                    post=ModalG49BeforeG53,
+                    decoder=X7Decoder,
+                    lowering=LoweringOptions(native_arcs=True),
+                )
+            self.assertEqual(path.read_text(), 'existing program\n')
 
     def test_declared_spindle_codes(self):
         codes = dict(OEM, spindle_cw='M13', spindle_ccw='M14')

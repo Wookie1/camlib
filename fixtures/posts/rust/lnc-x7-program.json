@@ -1,0 +1,615 @@
+{
+  "program": {
+    "version": 1,
+    "id": "lnc-x7-program",
+    "revision": "1",
+    "units": "mm",
+    "tolerance_mm": 0.01,
+    "frame": {
+      "origin_mm": [
+        0,
+        0,
+        0
+      ],
+      "x": [
+        1,
+        0,
+        0
+      ],
+      "y": [
+        0,
+        1,
+        0
+      ],
+      "z": [
+        0,
+        0,
+        1
+      ]
+    },
+    "initial_position_mm": [
+      0.0,
+      0.0,
+      20.0
+    ],
+    "tools": [
+      {
+        "id": "flat6",
+        "cutter": {
+          "id": "em6",
+          "name": "6 mm flat",
+          "shape": {
+            "kind": "flat"
+          },
+          "diameter_mm": 6.0,
+          "cutting_length_mm": 20,
+          "overall_length_mm": 60,
+          "shank_diameter_mm": 6.0,
+          "flutes": 3,
+          "center_cutting": true,
+          "material": "carbide",
+          "neck": null
+        },
+        "stickout_mm": 35,
+        "gauge_length_mm": 60,
+        "holders": [
+          {
+            "z_min_mm": 35,
+            "z_max_mm": 60,
+            "radius_min_mm": 6,
+            "radius_max_mm": 6
+          }
+        ]
+      }
+    ],
+    "events": [
+      {
+        "kind": "work_offset",
+        "number": 1
+      },
+      {
+        "kind": "tool_change",
+        "tool": "flat6",
+        "number": 1,
+        "length_register": 1,
+        "position_after_mm": [
+          0.0,
+          0.0,
+          20.0
+        ]
+      },
+      {
+        "kind": "spindle",
+        "rpm": 6000,
+        "direction": "cw"
+      },
+      {
+        "kind": "coolant",
+        "mode": "flood"
+      },
+      {
+        "kind": "motion",
+        "motion": {
+          "id": 1,
+          "operation": "arcs",
+          "tool": "flat6",
+          "curve": {
+            "kind": "line",
+            "start": [
+              0.0,
+              0.0,
+              20.0
+            ],
+            "end": [
+              0.0,
+              0.0,
+              5.0
+            ]
+          },
+          "feed_mm_min": null,
+          "kind": "rapid"
+        }
+      },
+      {
+        "kind": "motion",
+        "motion": {
+          "id": 2,
+          "operation": "arcs",
+          "tool": "flat6",
+          "curve": {
+            "kind": "line",
+            "start": [
+              0.0,
+              0.0,
+              5.0
+            ],
+            "end": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "feed_mm_min": 300.0,
+          "kind": "plunge"
+        }
+      },
+      {
+        "kind": "motion",
+        "motion": {
+          "id": 3,
+          "operation": "arcs",
+          "tool": "flat6",
+          "curve": {
+            "kind": "arc",
+            "start": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "end": [
+              10.0,
+              10.0,
+              0.0
+            ],
+            "center": [
+              10.0,
+              0.0,
+              0.0
+            ],
+            "sweep_rad": -1.5707963267948966,
+            "plane": "xy"
+          },
+          "feed_mm_min": 600.0,
+          "kind": "cut"
+        }
+      },
+      {
+        "kind": "motion",
+        "motion": {
+          "id": 4,
+          "operation": "arcs",
+          "tool": "flat6",
+          "curve": {
+            "kind": "arc",
+            "start": [
+              10.0,
+              10.0,
+              0.0
+            ],
+            "end": [
+              15.0,
+              10.0,
+              -5.0
+            ],
+            "center": [
+              15.0,
+              10.0,
+              0.0
+            ],
+            "sweep_rad": -1.5707963267948966,
+            "plane": "xz"
+          },
+          "feed_mm_min": 600.0,
+          "kind": "cut"
+        }
+      },
+      {
+        "kind": "motion",
+        "motion": {
+          "id": 5,
+          "operation": "arcs",
+          "tool": "flat6",
+          "curve": {
+            "kind": "arc",
+            "start": [
+              15.0,
+              10.0,
+              -5.0
+            ],
+            "end": [
+              15.0,
+              15.0,
+              0.0
+            ],
+            "center": [
+              15.0,
+              10.0,
+              0.0
+            ],
+            "sweep_rad": 1.5707963267948966,
+            "plane": "yz"
+          },
+          "feed_mm_min": 600.0,
+          "kind": "cut"
+        }
+      },
+      {
+        "kind": "motion",
+        "motion": {
+          "id": 6,
+          "operation": "arcs",
+          "tool": "flat6",
+          "curve": {
+            "kind": "arc",
+            "start": [
+              15.0,
+              15.0,
+              0.0
+            ],
+            "end": [
+              15.0,
+              15.0,
+              0.0
+            ],
+            "center": [
+              21.0,
+              15.0,
+              0.0
+            ],
+            "sweep_rad": 6.283185307179586,
+            "plane": "xz"
+          },
+          "feed_mm_min": 600.0,
+          "kind": "cut"
+        }
+      },
+      {
+        "kind": "motion",
+        "motion": {
+          "id": 7,
+          "operation": "arcs",
+          "tool": "flat6",
+          "curve": {
+            "kind": "line",
+            "start": [
+              15.0,
+              15.0,
+              0.0
+            ],
+            "end": [
+              15.0,
+              15.0,
+              20.0
+            ]
+          },
+          "feed_mm_min": 3000.0,
+          "kind": "retract"
+        }
+      },
+      {
+        "kind": "coolant",
+        "mode": "off"
+      },
+      {
+        "kind": "spindle",
+        "rpm": 0,
+        "direction": "cw"
+      }
+    ]
+  },
+  "machine": {
+    "name": "X7 program test",
+    "tools": [
+      {
+        "tool": "flat6",
+        "number": 1,
+        "length_register": 1,
+        "gauge_length_mm": 60,
+        "position_after_mm": [
+          0.0,
+          0.0,
+          20.0
+        ],
+        "diameter_register": null
+      }
+    ],
+    "dialect": {
+      "commands": [
+        {
+          "effect": "linear",
+          "code": "G1"
+        },
+        {
+          "effect": "arc_cw",
+          "code": "G2"
+        },
+        {
+          "effect": "arc_ccw",
+          "code": "G3"
+        },
+        {
+          "effect": "units_mm",
+          "code": "G21"
+        },
+        {
+          "effect": "absolute",
+          "code": "G90"
+        },
+        {
+          "effect": "plane_xy",
+          "code": "G17"
+        },
+        {
+          "effect": "plane_xz",
+          "code": "G18"
+        },
+        {
+          "effect": "plane_yz",
+          "code": "G19"
+        },
+        {
+          "effect": "feed_per_minute",
+          "code": "G94"
+        },
+        {
+          "effect": "radius_off",
+          "code": "G40"
+        },
+        {
+          "effect": "radius_left",
+          "code": "G41"
+        },
+        {
+          "effect": "radius_right",
+          "code": "G42"
+        },
+        {
+          "effect": "length_off",
+          "code": "G49"
+        },
+        {
+          "effect": "cycles_off",
+          "code": "G80"
+        },
+        {
+          "effect": "frame_reset",
+          "code": "G52"
+        },
+        {
+          "effect": "exact_stop",
+          "code": "G61"
+        },
+        {
+          "effect": "length_on",
+          "code": "G43"
+        },
+        {
+          "effect": "spindle_cw",
+          "code": "M3"
+        },
+        {
+          "effect": "spindle_ccw",
+          "code": "M4"
+        },
+        {
+          "effect": "spindle_off",
+          "code": "M5"
+        },
+        {
+          "effect": "tool_change",
+          "code": "M6"
+        },
+        {
+          "effect": "flood",
+          "code": "M8"
+        },
+        {
+          "effect": "coolant_off",
+          "code": "M9"
+        },
+        {
+          "effect": "stop",
+          "code": "M0"
+        },
+        {
+          "effect": "optional_stop",
+          "code": "M1"
+        },
+        {
+          "effect": "end",
+          "code": "M30"
+        },
+        {
+          "effect": "drill_cycle",
+          "code": "G81"
+        },
+        {
+          "effect": "drill_dwell_cycle",
+          "code": "G82"
+        },
+        {
+          "effect": "cycle_return_initial",
+          "code": "G98"
+        },
+        {
+          "effect": "bore_cycle",
+          "code": "G85"
+        },
+        {
+          "effect": "bore_dwell_cycle",
+          "code": "G89"
+        },
+        {
+          "effect": "bore_stop_cycle",
+          "code": "G86"
+        },
+        {
+          "effect": "rapid",
+          "code": "G0"
+        }
+      ],
+      "work_offsets": [
+        "G54",
+        "G55",
+        "G56",
+        "G57",
+        "G58",
+        "G59"
+      ],
+      "axes": [
+        "X",
+        "Y",
+        "Z"
+      ],
+      "centers": [
+        "I",
+        "J",
+        "K"
+      ],
+      "tool_word": "T",
+      "length_word": "H",
+      "feed_word": "F",
+      "speed_word": "S",
+      "parentheses_comments": true,
+      "tool_change": "m6",
+      "length_activation": "explicit",
+      "radius_tolerance_mm": 0.002,
+      "radius_relative_tolerance": 0,
+      "fixed_modes": [
+        "center_incremental",
+        "rpm_mode",
+        "frame_reset"
+      ],
+      "tap_pitch_word": null,
+      "compensation_word": "D",
+      "compensation_with_move": true,
+      "compensated_axial_blocks": 8,
+      "compensation_register": true,
+      "dwell_word": "P",
+      "dwell_resolution_s": 0.001,
+      "cycle_dwell_unit": "ms",
+      "peck_reentry_mm": null,
+      "chip_break_lift_mm": null,
+      "oriented_edge_deg": null,
+      "beam_s_max": null,
+      "beam_effect": "spindle_cw",
+      "x_diameter": false,
+      "thread_lead_word": "K",
+      "height_control_word": null,
+      "css_limit_word": null,
+      "probing": null,
+      "probe_fast_feed_mm_min": null,
+      "probe_switching": false
+    },
+    "work_offset": 1,
+    "frame": {
+      "origin_mm": [
+        0,
+        0,
+        0
+      ],
+      "x": [
+        1,
+        0,
+        0
+      ],
+      "y": [
+        0,
+        1,
+        0
+      ],
+      "z": [
+        0,
+        0,
+        1
+      ]
+    },
+    "work_to_machine": {
+      "origin_mm": [
+        0,
+        0,
+        0
+      ],
+      "x": [
+        1,
+        0,
+        0
+      ],
+      "y": [
+        0,
+        1,
+        0
+      ],
+      "z": [
+        0,
+        0,
+        1
+      ]
+    },
+    "tip_travel_mm": null,
+    "output_units": "mm",
+    "decimals": 3,
+    "tolerance_mm": 0.01,
+    "feed_tolerance_mm_min": 0.1,
+    "traverse_feed_mm_min": null,
+    "max_feed_mm_min": 10000,
+    "max_spindle_rpm": 30000,
+    "planes": [
+      "xy",
+      "xz",
+      "yz"
+    ],
+    "arcs": true,
+    "helices": false,
+    "max_sweep_rad": 3.141592653589793,
+    "max_tool_number": 24,
+    "max_length_register": 400,
+    "tool_changes": true,
+    "flood": true,
+    "mist": false,
+    "revision": "1",
+    "tool_change_position_mode": "table",
+    "tool_change_home_z_mm": null,
+    "rapid_mm_min": 6000,
+    "controller": {
+      "name": "lnc_x7",
+      "arc_radius_tolerance_mm": 0.002,
+      "chip_break_return_mm": null,
+      "fine_bore_edge_deg": null,
+      "g92_shift_mm": [
+        0,
+        0,
+        0
+      ],
+      "linear_xy_rapids": true,
+      "oem_m_codes": [
+        [
+          "coolant_off",
+          "M9"
+        ],
+        [
+          "flood",
+          "M8"
+        ],
+        [
+          "spindle_ccw",
+          "M4"
+        ],
+        [
+          "spindle_cw",
+          "M3"
+        ],
+        [
+          "spindle_off",
+          "M5"
+        ],
+        [
+          "tool_change",
+          "M6"
+        ]
+      ],
+      "optional_stop_enabled": true,
+      "peck_return_mm": null,
+      "program_number": 1001,
+      "reference": "A-LNC Milling Programming Manual V01.02.000 (4408230009); shop layout with G0 rapids",
+      "rigid_tapping_m29": false,
+      "startup_standard_modes": true
+    }
+  },
+  "lowering": {
+    "chord_tolerance_mm": 0.0025,
+    "max_segments_per_source": 1000000,
+    "max_total_segments": 10000000,
+    "native_arcs": true
+  }
+}

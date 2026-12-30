@@ -119,6 +119,26 @@ impl Engine {
         run_id: String,
         cancel: &impl CancelSignal,
     ) -> Result<(Self, Output), String> {
+        Self::begin_with_lookahead(
+            header,
+            machine,
+            lowering,
+            setup_tolerance_mm,
+            None,
+            run_id,
+            cancel,
+        )
+    }
+
+    pub(crate) fn begin_with_lookahead(
+        header: &Program,
+        machine: Machine,
+        lowering: Option<LoweringOptions>,
+        setup_tolerance_mm: Option<f64>,
+        lnc_x7_lookahead: Option<super::lnc_x7::X7Lookahead>,
+        run_id: String,
+        cancel: &impl CancelSignal,
+    ) -> Result<(Self, Output), String> {
         let m = &machine;
         if let Some(t) = setup_tolerance_mm
             && (!t.is_finite() || !(1e-9..=0.1).contains(&t))
@@ -170,6 +190,12 @@ impl Engine {
         // both are copied for every batch (`checked_format`).
         bare.crash_model = None;
         let mut post = DefaultPost::new(bare.clone());
+        if matches!(
+            bare.controller,
+            Some(super::controller::Controller::LncX7(_))
+        ) {
+            post.set_lnc_x7_context(header.tools.clone(), lnc_x7_lookahead.unwrap_or_default());
+        }
         // Cutter radii (a probe's stylus ball): probing cycles are laid out
         // from them, and the decoder reads them back with them.
         post.radii = header

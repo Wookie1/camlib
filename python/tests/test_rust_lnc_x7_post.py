@@ -1,0 +1,560 @@
+"""Named LNC M5800 / SYIL X7 post parity: single-pass Rust vs two-pass Python."""
+
+from dataclasses import asdict, replace
+import json
+import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import camlib
+from camlib._buffers import native
+from camlib.export import ExportRefused
+from camlib.jobs import canned_pecks_at_output
+from camlib.motion import Arc, Coolant, Line, Motion, Program, Spindle, ToolChange, WorkFrame, WorkOffset
+from camlib.post import LoweringOptions, ToolSetting, post_job, post_job_input
+from test_lnc_x7_post import ACCEPT, APPROACH_Z, HOLES, OEM, SETTINGS, job as x7_job, machine as x7_machine
+from test_rust_post import ROOT, example, plain
+
+
+def x7_module():
+    return example("lnc_x7_post")
+
+
+def python_x7_release(job, machine, accept, setup="top", program_number=None):
+    x7 = x7_module()
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "X7.NC"
+        try:
+            p = x7.post_x7(
+                job,
+                setup,
+                machine=machine,
+                path=path,
+                accept=set(accept),
+                program_number=program_number,
+            )
+        except ExportRefused as refused:
+            return dict(released=False, statuses=list(refused.statuses), findings=refused.findings)
+        return dict(
+            released=True,
+            text=path.read_text(),
+            lines=p.lines,
+            motions=p.motions,
+            findings=p.findings,
+            accepted=list(p.accepted),
+            unchecked=list(p.unchecked),
+            machine=p.machine,
+        )
+
+
+def machine_for_job(job, **settings):
+    x7 = x7_module()
+    header = job.compile().setup("top").program_header()
+    start = header.initial_position_mm
+    # Read declared tool_number / length_register from the setup's operations.
+    regs = {}
+    for node in job.setups[0].operations:
+        op = getattr(node, "operation", node)
+        if hasattr(op, "tool") and hasattr(op, "tool_number") and hasattr(op, "length_register"):
+            regs.setdefault(op.tool.id, (op.tool_number, op.length_register))
+    tools = [
+        ToolSetting.for_tool(
+            t,
+            number=regs.get(t.id, (i, i))[0],
+            length_register=regs.get(t.id, (i, i))[1],
+            position_after_mm=start,
+        )
+        for i, t in enumerate(header.tools, 1)
+    ]
+    if settings.pop("with_wear_d", False):
+        tools = [replace(t, diameter_register=50 + i) for i, t in enumerate(tools, 1)]
+    values = dict(
+        m_codes=settings.pop("m_codes", OEM),
+        arc_radius_tolerance_mm=settings.pop("arc_radius_tolerance_mm", 0.002),
+        work_to_machine=settings.pop("work_to_machine", WorkFrame()),
+        linear_xy_rapids=True,
+        **SETTINGS,
+    )
+    values.update(settings)
+    return x7.define_x7_machine("X7 test mill", tuple(tools), **values)
+
+
+def with_table_changes(job, machine):
+    setup = job.setups[0]
+    return replace(job, setups=(replace(setup, tool_change=camlib.ToolChangeTable.from_machine(machine)),))
+
+
+class RustLncX7PostTest(unittest.TestCase):
+    def assert_job(self, job, machine, accept=("unchecked_machine",), lowering=None):
+        if lowering is None:
+            lowering = LoweringOptions(native_arcs=True)
+        x7 = x7_module()
+        python = python_x7_release(job, machine, set(accept))
+        planned, _ = canned_pecks_at_output(job, "top", machine)
+        source = post_job_input(planned, "top", machine=machine, accept=accept, lowering=lowering)
+        rust = post_job(source)
+        self.assertEqual(rust["posting"]["definition"]["machine"], plain(machine.to_dict()))
+        self.assertEqual(rust["posting"]["definition"]["post_version"], x7.X7Post.version)
+        self.assertEqual(rust["posting"]["definition"]["decoder_version"], x7.X7Decoder.version)
+        self.assertEqual(rust["released"], python["released"])
+        self.assertEqual(rust["findings"], plain(python["findings"]))
+        if python["released"]:
+            self.assertEqual(rust["program"], python["text"])
+            for key in ("lines", "motions", "accepted", "unchecked", "machine"):
+                self.assertEqual(rust[key], plain(python[key]), key)
+        else:
+            self.assertIsNone(rust["program"])
+            self.assertEqual(rust["refused"]["statuses"], python["statuses"])
+        return rust
+
+    def test_baseline_x7_job_and_release_gate(self):
+        m = x7_machine(x7_job())
+        j = x7_job(camlib.ToolChangeTable.from_machine(m))
+        rust = self.assert_job(j, m)
+        self.assertTrue(rust["released"])
+        self.assertIn("(T1 D=5. CR=0. TAPER=118DEG - ZMIN=0.5 - DRILL)\n", rust["program"])
+        self.assertIn("(T2 D=5.2 CR=0. - ZMIN=4. - FLAT END MILL)\n", rust["program"])
+        self.assertIn("G90 G94 G17 G49 G40 G80\nG21\nG61\n", rust["program"])
+        self.assertIn("G53 G00 Z0.\nG49\n(REAM)\nM01\nT2 M06 (R52)\n", rust["program"])
+        self.assertIn("G04 P3000\n", rust["program"])
+        self.assertIn("G28 G91 X0. Y0.\nG90\nM30\n%\n", rust["program"])
+
+        # Without accepting unchecked_machine, nothing is released.
+        refused = self.assert_job(j, m, accept=())
+        self.assertFalse(refused["released"])
+        self.assertIsNone(refused["program"])
+        self.assertEqual(refused["refused"]["statuses"], ["unchecked_machine"])
+
+        # Synthetic golden job fixture parity.
+        fixture = ROOT / "fixtures/posts/rust/lnc-x7-drill"
+        self.assertEqual(rust["program"], fixture.with_suffix(".nc").read_text())
+        source = plain(
+            post_job_input(
+                j, "top", machine=m, accept=("unchecked_machine",), lowering=LoweringOptions(native_arcs=True)
+            )
+        )
+        source["manifest"]["run"]["id"] = "lnc-x7-drill-fixture"
+        self.assertEqual(source, json.loads(fixture.with_suffix(".json").read_text()))
+
+    def test_cycles_tapping_compensation_and_native_arcs_parity(self):
+        from test_cutter_compensation import job as contour_job
+        from test_drill_cycles import boring_job, job as drill_job
+        from test_tapping import job as tap_job, tapping
+
+        cases = [
+            (drill_job(), {}, "G81 "),
+            (drill_job(dwell_s=0.5), dict(dwell_max_s=1e5), "G82 "),
+            (drill_job(peck_mm=1.5), dict(peck_return_mm=0.254), "G83 "),
+            (drill_job(peck_mm=1.5, peck_mode="chip_break"), dict(chip_break_return_mm=0.254), "G73 "),
+            (boring_job(), {}, "G85 "),
+            (boring_job(dwell_s=0.4), dict(dwell_max_s=1e5), "G89 "),
+            (boring_job(spindle_stop=True), {}, "G86 "),
+            (tap_job(tapping), dict(rigid_tapping_m29=True), "M29 S600\nG84 "),
+            (tap_job(lambda tap: tapping(tap, hand="left")), dict(rigid_tapping_m29=True), "M29 S600\nG74 "),
+            (contour_job(compensation="wear"), dict(with_wear_d=True), "G01 G41 "),
+        ]
+        for j_raw, opts, snippet in cases:
+            with self.subTest(snippet=snippet):
+                m = machine_for_job(j_raw, **opts)
+                j = with_table_changes(j_raw, m)
+                rust = self.assert_job(j, m)
+                self.assertTrue(rust["released"])
+                self.assertIn(snippet, rust["program"])
+                if opts.get("rigid_tapping_m29"):
+                    self.assertIn("M28\nG80\n", rust["program"])
+
+        # Helical entry lowering (helices=False) + native XY arcs in a circular pocket.
+        from camlib.planar import Boundary, Component, PlanarRegion
+
+        em6 = camlib.ToolAssembly(
+            "em6",
+            camlib.EndMill(
+                "em6",
+                diameter=6.0,
+                flute_length=20.0,
+                overall_length=60.0,
+                shank_diameter=6.0,
+                center_cutting=True,
+            ),
+            35.0,
+            60.0,
+            (camlib.HolderSection(35.0, 60.0, 6.0, 6.0),),
+        )
+        circ = PlanarRegion("bore", (Component(Boundary.circle((15.0, 15.0), 10.0)),))
+        pocket = camlib.Pocket(
+            "round_pocket",
+            em6,
+            circ,
+            10.0,
+            8.0,
+            2.0,
+            2.5,
+            20.0,
+            entry=camlib.HelicalEntry(angle_deg=3.0, radius_mm=2.0),
+            feed_mm_min=600.0,
+            plunge_mm_min=200.0,
+            spindle_rpm=6000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+        )
+        setup = camlib.Setup(
+            "top",
+            stock=camlib.StockSpec((0, 0, 0), (30, 30, 10), 0.5),
+            tools=(em6,),
+            operations=(camlib.OperationNode(pocket, sources=()),),
+            initial_position_mm=(15.0, 15.0, 25.0),
+        )
+        j_circ_raw = camlib.Job("x7-circ", "1", (setup,))
+        m_circ = machine_for_job(j_circ_raw)
+        j_circ = with_table_changes(j_circ_raw, m_circ)
+        rust_circ = self.assert_job(j_circ, m_circ)
+        self.assertTrue(rust_circ["released"])
+        self.assertGreater(rust_circ["posting"]["arc_output"]["native"], 0)
+        self.assertGreater(rust_circ["posting"]["arc_output"]["lines_machine"], 0)
+        self.assertTrue("G02 " in rust_circ["program"] or "G03 " in rust_circ["program"])
+
+    def test_program_golden_and_vertical_plane_arcs(self):
+        x7 = x7_module()
+        drill_holder = (camlib.HolderSection(35, 60, 6, 6),)
+        tool = camlib.ToolAssembly(
+            "flat6",
+            camlib.EndMill(
+                "em6",
+                name="6 mm flat",
+                diameter=6.0,
+                flute_length=20,
+                overall_length=60,
+                shank_diameter=6.0,
+                center_cutting=True,
+            ),
+            35,
+            60,
+            drill_holder,
+        )
+        start = (0.0, 0.0, 20.0)
+        table = (ToolSetting.for_tool(tool, number=1, length_register=1, position_after_mm=start),)
+        m = x7.define_x7_machine(
+            "X7 program test",
+            table,
+            m_codes=OEM,
+            arc_radius_tolerance_mm=0.002,
+            work_to_machine=WorkFrame(),
+            linear_xy_rapids=True,
+            program_number=1001,
+            **SETTINGS,
+        )
+        # Program with vertical rapid, plunge, XY 90° arc (G17), XZ 90° arc (G18),
+        # YZ 90° arc (G19), and a >180° XZ arc lowered to lines (dipping to Z = -6.0,
+        # below every curve endpoint, verifying lowered-arc ZMIN parity).
+        events = (
+            WorkOffset(1),
+            ToolChange(tool=tool.id, number=1, length_register=1, position_after_mm=start),
+            Spindle(6000, "cw"),
+            Coolant("flood"),
+            Motion(1, "arcs", tool.id, Line(start, (0.0, 0.0, 5.0)), kind="rapid"),
+            Motion(2, "arcs", tool.id, Line((0.0, 0.0, 5.0), (0.0, 0.0, 0.0)), 300.0, kind="plunge"),
+            Motion(
+                3,
+                "arcs",
+                tool.id,
+                Arc((0.0, 0.0, 0.0), (10.0, 10.0, 0.0), (10.0, 0.0, 0.0), -math.pi / 2, plane="xy"),
+                600.0,
+                kind="cut",
+            ),
+            Motion(
+                4,
+                "arcs",
+                tool.id,
+                Arc((10.0, 10.0, 0.0), (15.0, 10.0, -5.0), (15.0, 10.0, 0.0), -math.pi / 2, plane="xz"),
+                600.0,
+                kind="cut",
+            ),
+            Motion(
+                5,
+                "arcs",
+                tool.id,
+                Arc((15.0, 10.0, -5.0), (15.0, 15.0, 0.0), (15.0, 10.0, 0.0), math.pi / 2, plane="yz"),
+                600.0,
+                kind="cut",
+            ),
+            Motion(
+                6,
+                "arcs",
+                tool.id,
+                Arc((15.0, 15.0, 0.0), (15.0, 15.0, 0.0), (21.0, 15.0, 0.0), 2 * math.pi, plane="xz"),
+                600.0,
+                kind="cut",
+            ),
+            Motion(7, "arcs", tool.id, Line((15.0, 15.0, 0.0), (15.0, 15.0, 20.0)), 3000.0, kind="retract"),
+            Coolant("off"),
+            Spindle(0, "cw"),
+        )
+        p = Program(
+            id="lnc-x7-program",
+            revision="1",
+            tolerance_mm=0.01,
+            frame=WorkFrame(),
+            initial_position_mm=start,
+            tools=(tool,),
+            events=events,
+        )
+        lowering = LoweringOptions(native_arcs=True)
+        # Run Python two-pass flow directly via post_events to compare exact bytes.
+        from camlib.post import post_events
+
+        ops, spindles = [], []
+        first_cls = type("First", (x7.X7Post,), {"tool_zmin": {}, "record_ops": ops, "record_spindles": spindles})
+        draft = "".join(
+            c.text for c in post_events(p, p.events, machine=m, post=first_cls, decoder=x7.X7Decoder, lowering=lowering)
+        )
+        zmin = x7.tool_zmin(draft)
+        final_cls = type(
+            "Final",
+            (x7.X7Post,),
+            {"tool_zmin": zmin, "tool_ops": tuple(ops), "tool_spindles": tuple(spindles)},
+        )
+        py_text = "".join(
+            c.text for c in post_events(p, p.events, machine=m, post=final_cls, decoder=x7.X7Decoder, lowering=lowering)
+        )
+        source = dict(program=p.to_dict(), machine=m.to_dict(), lowering=asdict(lowering))
+        rust = json.loads(native.post_program(json.dumps(source)))
+        self.assertEqual(rust["program"], py_text)
+        self.assertIn("G18\n", rust["program"])
+        self.assertIn("G19\n", rust["program"])
+        self.assertIn("ZMIN=-5.999", rust["program"])
+
+        fixture = ROOT / "fixtures/posts/rust/lnc-x7-program"
+        self.assertEqual(json.loads(fixture.with_suffix(".json").read_text()), plain(source))
+        self.assertEqual(fixture.with_suffix(".nc").read_text(), py_text)
+
+    def test_same_tool_rpm_and_coolant_continuation_parity(self):
+        from test_drill_cycles import tools
+
+        drill, _ = tools()
+        common = dict(retract_feed_mm_min=6000, tool_number=1, length_register=1)
+        ops = (
+            camlib.Drilling(
+                "first", drill, HOLES[:1], 0.5, 12, feed_mm_min=150, spindle_rpm=6000, coolant="flood", **common
+            ),
+            camlib.Drilling(
+                "faster", drill, HOLES[1:], 0.5, 12, feed_mm_min=150, spindle_rpm=8000, coolant="flood", **common
+            ),
+            camlib.Drilling(
+                "slower_dry", drill, ((14, 6),), 0.5, 12, feed_mm_min=150, spindle_rpm=4000, coolant="off", **common
+            ),
+            camlib.Drilling(
+                "back_flood", drill, ((14, 12),), 0.5, 12, feed_mm_min=150, spindle_rpm=4000, coolant="flood", **common
+            ),
+        )
+        setup = camlib.Setup(
+            "top",
+            stock=camlib.StockSpec((0, 0, 0), (28, 16, 10), 0.1),
+            tools=(drill,),
+            operations=tuple(camlib.OperationNode(op, sources=()) for op in ops),
+            initial_position_mm=(*HOLES[0], APPROACH_Z),
+            verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+        )
+        j_plain = camlib.Job("x7-same-tool", "1", (setup,))
+        m = machine_for_job(j_plain, dwell_max_s=1e5)
+        j = with_table_changes(j_plain, m)
+        rust = self.assert_job(j, m)
+        self.assertIn("S8000 M03\nG04 P3000\n", rust["program"])
+        self.assertIn("S4000 M03\nG04 P3000\nM09\n", rust["program"])
+
+    def test_comments_unicode_custom_oem_and_program_number_parity(self):
+        cases = [
+            (
+                "parentheses and symbols",
+                '1½" End mill (short) 90° × 20',
+                'Fräser 2-¾" / 1\u20442" ±0.01 ⌀5.2 (H7)',
+                OEM,
+                1001,
+            ),
+            (
+                "Vietnamese, machining units, circled digits, and decomposed Unicode accents",
+                "Mũi khoan số 1 Drill 5㎜ Tool ① A\u0341 A\u0340 u\u0344",
+                "Mu\u0303i so\u0302\u0301 Fr\u0061\u0308ser o\u0302\u0323 \u212a\u0301 \u212b",
+                OEM,
+                1001,
+            ),
+            (
+                "custom OEM M codes and program number",
+                "A) S9000 (B",
+                "Reamer – café naïve ß",
+                dict(
+                    tool_change="M26",
+                    spindle_cw="M13",
+                    spindle_ccw="M14",
+                    spindle_off="M15",
+                    flood="M18",
+                    coolant_off="M19",
+                ),
+                2042,
+            ),
+        ]
+        for label, drill_name, reamer_name, m_codes, prog_no in cases:
+            with self.subTest(label):
+                j0 = x7_job(drill_name=drill_name, reamer_name=reamer_name)
+                m = x7_machine(j0, m_codes=m_codes, program_number=prog_no)
+                j = x7_job(
+                    camlib.ToolChangeTable.from_machine(m),
+                    drill_name=drill_name,
+                    reamer_name=reamer_name,
+                )
+                rust = self.assert_job(j, m)
+                self.assertTrue(rust["program"].startswith(f"%\nO{prog_no:04d}\n"))
+
+        # Unrepresentable cutter names (including uncomposed combining marks)
+        # refused identically in both Python and Rust.
+        for bad_name, pattern in (
+            ("End mill\nS9000 M03", r"tool T1 cutter name.*control or line-break"),
+            ("End mill\u2028S9000", r"tool T1 cutter name.*control or line-break"),
+            ("End mill\u200bS9000", r"tool T1 cutter name.*control or line-break"),
+            ("Drill 1\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("1\u0341", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("1\u0340", r"tool T1 cutter name.*U\+0300.*cannot be represented"),
+            ("1\u0344", r"tool T1 cutter name.*U\+0308.*cannot be represented"),
+            ("1\u0343", r"tool T1 cutter name.*U\+0313.*cannot be represented"),
+            ("x\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("a\u0301\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("\u0301", r"tool T1 cutter name.*U\+0301.*cannot be represented"),
+            ("End\u0308 mill", r"tool T1 cutter name.*U\+0308.*cannot be represented"),
+            ("Drill \U0001ccd6", r"tool T1 cutter name.*U\+1CCD6.*cannot be represented"),
+            ("\u2126", r"tool T1 cutter name.*U\+03A9.*cannot be represented"),
+            ("エンドミル", r"tool T1 cutter name.*U\+30A8.*cannot be represented"),
+            ("A" * 1020, r"tool T1 cutter name.*1024"),
+        ):
+            with self.subTest(bad_name=bad_name):
+                j0 = x7_job(drill_name=bad_name)
+                m = x7_machine(j0)
+                j = x7_job(camlib.ToolChangeTable.from_machine(m), drill_name=bad_name)
+                with self.assertRaisesRegex((ValueError, camlib.SimulationError), pattern):
+                    python_x7_release(j, m, ACCEPT)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    post_job(
+                        post_job_input(
+                            j, "top", machine=m, accept=tuple(ACCEPT), lowering=LoweringOptions(native_arcs=True)
+                        )
+                    )
+
+        # Unicode generator repertoire/map stay in sync with examples/lnc_x7_post.py
+        # and src/gcode/lnc_x7_unicode.rs reproduces cleanly across verified UCD versions.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "gen_lnc_x7_unicode", ROOT / "packaging" / "gen_lnc_x7_unicode.py"
+        )
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        x7 = x7_module()
+        self.assertEqual(gen.COMMENT_REPERTOIRE, x7._COMMENT_REPERTOIRE)
+        self.assertEqual(gen.CMAP, x7._COMMENT_MAP)
+        self.assertEqual(gen.main(["--check"]), 0)
+
+    def test_crash_model_release_gate_parity(self):
+        from camlib.machine import Axis, Box, MachineCheckOptions, ToolCalibration, ToolChangeRoute
+        from test_machine import model
+
+        j0 = x7_job()
+        # Use 0.5 mm stock cells so continuous machine crash check completes within budget.
+        j0 = replace(
+            j0,
+            setups=(replace(j0.setups[0], stock=camlib.StockSpec((0, 0, 0), (28, 16, 10), 0.5)),),
+        )
+        # WorkFrame at Z=-200 puts machine Z0 (G53 G00 Z0.) well above the stock and tool.
+        w2m = WorkFrame(origin_mm=(0.0, 0.0, -200.0))
+        m0 = x7_machine(j0, work_to_machine=w2m)
+        j = replace(
+            j0,
+            setups=(replace(j0.setups[0], tool_change=camlib.ToolChangeTable.from_machine(m0)),),
+        )
+        header = j.compile().setup("top").program_header()
+        declared = model(header, m0)
+        calibrations = tuple(
+            ToolCalibration(
+                t.id,
+                m0.tools[i].length_register,
+                (),
+                (0.0, 0.0, t.gauge_length_mm),
+                (0.0, 0.0, t.gauge_length_mm),
+            )
+            for i, t in enumerate(header.tools)
+        )
+        p = header.initial_position_mm
+        t0 = header.tools[0]
+        routes = {
+            t.id: ToolChangeRoute(
+                "synthetic complete indexing enclosure",
+                (
+                    (None, None, 0.0),
+                    (p[0], p[1], 0.0),
+                    (p[0], p[1], -200.0 + APPROACH_Z + t.gauge_length_mm),
+                ),
+                (Box((-30, -30, -t.gauge_length_mm - 5), (30, 30, 5)),),
+                ("@tool",),
+                (),
+            )
+            for t in header.tools
+        }
+        declared = replace(
+            declared,
+            axes=(Axis("head", -400, 400),) * 3,
+            work_to_machine=w2m,
+            tools=calibrations,
+            tool_change_routes=routes,
+            initial_axes_mm=(p[0], p[1], -200.0 + p[2] + t0.gauge_length_mm),
+            options=MachineCheckOptions(0.00001, 0.05, 5_000_000, 128, camlib.StockContactOptions()),
+        )
+        m = replace(m0, crash_model=declared)
+        rust = self.assert_job(j, m, accept=())
+        self.assertTrue(rust["released"])
+        self.assertEqual(rust["machine"]["status"], "clear")
+        self.assertEqual(rust["machine"]["decoded_motions"], rust["motions"])
+
+    def test_controller_requires_matching_python_pair(self):
+        from camlib.post import GCodePost, NativeGCodeDecoder, PostEngine
+
+        x7 = x7_module()
+        m = x7_machine(x7_job())
+        j = x7_job(camlib.ToolChangeTable.from_machine(m))
+        for post, decoder in (
+            (GCodePost, NativeGCodeDecoder),
+            (x7.X7Post, NativeGCodeDecoder),
+            (GCodePost, x7.X7Decoder),
+        ):
+            with self.subTest(post=post.__name__, decoder=decoder.__name__):
+                with self.assertRaisesRegex(ValueError, "controller 'lnc_x7' requires matching post and decoder"):
+                    PostEngine(m, post, decoder=decoder)
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "mismatch.nc"
+            with self.assertRaisesRegex(ValueError, "requires matching post and decoder"):
+                j.post_nc("top", machine=m, path=target, accept=ACCEPT)
+            self.assertFalse(target.exists())
+
+    def test_refusals_match_python_and_rust(self):
+        from test_drill_cycles import job as drill_job
+        from test_tapping import job as tap_job, tapping
+
+        for j_raw, settings, message in (
+            (tap_job(tapping), {}, "rigid_tapping_m29"),
+            (tap_job(lambda tap: tapping(tap, hand="left")), {}, "writes no left-hand tapping cycle"),
+            (drill_job(dwell_s=0.5), {}, "dwell_max_s"),
+            (drill_job(peck_mm=1.5), dict(peck_return_mm=0.5), "reentry"),
+        ):
+            m = machine_for_job(j_raw, **settings)
+            j = with_table_changes(j_raw, m)
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(Exception, message):
+                    python_x7_release(j, m, ACCEPT)
+                with self.assertRaisesRegex(ValueError, message):
+                    post_job(
+                        post_job_input(
+                            j, "top", machine=m, accept=tuple(ACCEPT), lowering=LoweringOptions(native_arcs=True)
+                        )
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()
