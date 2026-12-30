@@ -10,23 +10,112 @@ import re
 import weakref
 
 
-class _Array(list):
-    """A mesh's coordinates or indices as read, one for all the readers of the same text (``loads``)."""
+class _Read(list):
+    """An array read out, let go with the last that uses it."""
 
     __slots__ = ('__weakref__',)
 
 
-_HELD = weakref.WeakValueDictionary()
+class _Array(list):
+    """A mesh's coordinates or indices, left as they are written (``loads``): where they stand in a text that is held
+    anyway. Read out they are many times that, and a job only hands them on. It reads as the list it is written as, to
+    ``json`` too, and is not to be changed. (A list by its type: what is in it is its text's, never the list's own.)"""
+
+    __slots__ = ('_text', '_at', '_read', '_kept')
+
+    def __init__(self, text, start, end):
+        super().__init__()
+        self._text, self._at, self._read, self._kept = text, (start, end), None, None
+
+    def written(self):
+        """Its text, without spaces."""
+        text = self._text[self._at[0] : self._at[1]]
+        return text.replace(' ', '') if ' ' in text else text
+
+    def _list(self):
+        read = self._kept or (self._read and self._read())
+        if read is None:
+            read = _Read(json.loads(self._text[self._at[0] : self._at[1]]))
+            self._read = weakref.ref(read)
+        return read
+
+    def __iter__(self):
+        return iter(self._list())
+
+    def __reversed__(self):
+        return reversed(self._list())
+
+    def __len__(self):
+        return len(self._list())
+
+    def __bool__(self):
+        return True
+
+    def __getitem__(self, key):
+        # One item is asked for as others will be.
+        self._kept = self._list()
+        return self._kept[key]
+
+    def __contains__(self, value):
+        return value in self._list()
+
+    def __eq__(self, other):
+        if isinstance(other, _Array):
+            return other is self or self.written() == other.written() or self._list() == other._list()
+        return self._list() == other
+
+    def __ne__(self, other):
+        return not self == other
+
+    __hash__ = None
+
+    def __repr__(self):
+        return repr(self._list())
+
+    def index(self, *given):
+        return self._list().index(*given)
+
+    def count(self, value):
+        return self._list().count(value)
+
+    def copy(self):
+        return list(self._list())
+
+    def __add__(self, other):
+        return list(self._list()) + other
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce_ex__(self, protocol):
+        return list, (list(self._list()),)
+
+    def _fixed(self, *given, **named):
+        raise TypeError("a mesh's numbers are not to be changed in place: take a copy of the list")
+
+    append = extend = insert = remove = pop = clear = sort = reverse = _fixed
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = _fixed
+
+
 _ARRAY = re.compile(r'(?<!\\)"(vertices|indices|triangles)": ?(?=\[\[)')
 # Shorter arrays are read as any JSON is.
 _LONG = 4096
 _PLACE = '\x00array'
+_PLACED = re.compile(r'\{"\\u0000array": ?(\d+)\}')
 
 
 def loads(text):
-    """``json.loads`` for a manifest or a setup's configuration, whose meshes are most of it: an equal array of numbers
-    is read once and shared by everything that holds it, and let go with the last of them. The arrays are not to be
-    changed in place; all else in the result is the caller's own."""
+    """``json.loads`` for a manifest or a setup's configuration, whose meshes are most of it: their numbers stay in the
+    text, and are read when something looks at them (``_Array``). They are not to be changed in place; all else in the
+    result is the caller's own."""
+    return joined(*parted(text))
+
+
+def parted(text):
+    """A text without its meshes' numbers, and those: what ``joined`` reads, as often as it is asked."""
     if not isinstance(text, str):
         text = str(text, 'utf-8')
     parts, arrays, at = [], [], 0
@@ -38,23 +127,55 @@ def loads(text):
         end = text.find(closing, start) + len(closing)
         if end - start < _LONG:
             continue
-        written = text[start:end]
-        if '"' in written or '{' in written:
+        if text.find('"', start, end) >= 0 or text.find('{', start, end) >= 0:
             continue
-        key = hashlib.blake2b(written.encode(), digest_size=20).digest()
-        array = _HELD.get(key)
-        if array is None:
-            array = _HELD[key] = _Array(json.loads(written))
         parts += [text[at:start], json.dumps({_PLACE: len(arrays)})]
-        arrays.append(array)
+        arrays.append(_Array(text, start, end))
         at = end
+    return (''.join((*parts, text[at:])) if arrays else text), arrays
+
+
+def joined(text, arrays):
     if not arrays:
         return json.loads(text)
 
     def place(value):
-        return arrays[value[_PLACE]] if len(value) == 1 and _PLACE in value else value
+        if len(value) == 1 and _PLACE in value:
+            return arrays[value[_PLACE]]
+        # An outline is points too, and is worked with: only a mesh has indices beside them.
+        if isinstance(value.get('vertices'), _Array) and 'indices' not in value:
+            value['vertices'] = json.loads(value['vertices'].written())
+        return value
 
-    return json.loads(''.join((*parts, text[at:])), object_hook=place)
+    return json.loads(text, object_hook=place)
+
+
+def dumps(value, **options):
+    """``json.dumps`` of what ``loads`` gave, or anything with some of it inside: its meshes' numbers are written as they
+    are written already."""
+    arrays = []
+
+    def light(value):
+        if isinstance(value, _Array):
+            arrays.append(value)
+            return {_PLACE: len(arrays) - 1}
+        if isinstance(value, dict):
+            return {k: light(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            # Points and other rows of numbers hold nothing.
+            if value and not isinstance(value[0], (dict, list, tuple)):
+                return value
+            return [light(v) for v in value]
+        return value
+
+    text = json.dumps(light(value), **options)
+    if not arrays:
+        return text
+    parts, at = [], 0
+    for match in _PLACED.finditer(text):
+        parts += [text[at : match.start()], arrays[int(match[1])].written()]
+        at = match.end()
+    return ''.join((*parts, text[at:]))
 
 
 def _swarf_slots(op):
@@ -121,7 +242,8 @@ def share_geometry(manifest):
     for container, key in slots:
         mesh = container[key]
         facets = {k: mesh[k] for k in ('triangles', 'vertices', 'indices') if k in mesh}
-        encoded = json.dumps(facets, allow_nan=False, sort_keys=True, separators=(',', ':'))
+        encoded = dumps(facets, allow_nan=False, sort_keys=True, separators=(',', ':'))
+        encoded = hashlib.sha256(encoded.encode()).digest()
         index = lookup.get(encoded)
         if index is None:
             index = len(geometry)

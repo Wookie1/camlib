@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 import camlib
@@ -1086,7 +1087,7 @@ class Records(unittest.TestCase):
         self.assertLess(max(abs(abs(c) - 180) for _, c in cuts), 0.01)
 
     def test_a_tool_back_at_another_place_starts_a_stretch(self):
-        from camlib.jobs import _cut_records, _stretches
+        from camlib.jobs import _cut_records, _opening, _stretches
 
         a = move(1, (0, 0, 10), (5, 0, 10))
         b = replace(move(2, (0, 0, 50), (0, 0, 10)), tool='t2')
@@ -1117,9 +1118,60 @@ class Records(unittest.TestCase):
             check(6, 7, changes[2]),
             check(8, 8),
         ]
-        cut = _cut_records(lines, checked, {2})
-        self.assertEqual([[n['number'] for n in part] for part, _ in cut], [[1, 2, 3, 4, 5], [6, 7, 8]])
-        self.assertEqual([len(c) for _, c in cut], [4, 2])
+        # However they are parted into the program's chunks.
+        for at in range(len(checked) + 1):
+            chunks = [
+                SimpleNamespace(data=dict(lines=[lines[0]], checked=[])),
+                SimpleNamespace(data=dict(lines=lines[1:at], checked=checked[:at])),
+                SimpleNamespace(data=dict(lines=lines[max(at, 1) :], checked=checked[at:])),
+                SimpleNamespace(data=dict(lines=[], checked=[])),
+            ]
+            whole = [list(records.parts()) for records in _cut_records(chunks, {2})]
+            self.assertEqual([[n['number'] for n in part] for ((part, _),) in whole], [[1, 2, 3, 4, 5], [6, 7, 8]])
+            self.assertEqual([part for ((_, part),) in whole], [checked[:4], checked[4:]])
+            self.assertEqual(_opening(chunks, {2}), (lines[:4], checked[:4]))
+            self.assertEqual(_opening(chunks, (), most=2), (lines[:2], checked[:2]))
+
+    def test_records_are_read_a_part_at_a_time_and_none_is_left_out(self):
+        from camlib.jobs import _Records, _cut_records, _opening
+
+        lines, checked, at = [], [], 1
+        for k in range(301):
+            # Records of no line, of one and of some, with lines between that no record has.
+            count, between = k % 3, int(k % 7 == 0)
+            moves = k % 5 != 0
+            checked.append(
+                dict(
+                    line_interval=[at, at + count - 1],
+                    control_effects=None,
+                    motion=dict(id=k, kind='rapid' if k < 90 else 'cut') if moves else None,
+                )
+            )
+            lines += [dict(number=n) for n in range(at, at + count + between)]
+            at += count + between
+        for size, parts in ((64, 5), (100, 4), (301, 1), (400, 1)):
+            for width in (1, 7, 64, 500):
+                chunks, taken = [], 0
+                for k in range(0, len(checked), width):
+                    mine = checked[k : k + width]
+                    last = max(c['line_interval'][1] for c in mine) if k + width < len(checked) else at
+                    here = [n for n in lines if taken < n['number'] <= last]
+                    taken = max(taken, last)
+                    chunks.append(SimpleNamespace(data=dict(lines=here, checked=mine)))
+                (records,) = _cut_records(chunks, set())
+                self.assertIsInstance(records, _Records)
+                got = list(records.parts(size))
+                self.assertEqual([len(c) for _, c in got], [size] * (parts - 1) + [301 - size * (parts - 1)])
+                self.assertEqual([c for _, part in got for c in part], checked)
+                self.assertEqual([n for now, _ in got for n in now], lines)
+                for now, part in got[:-1]:
+                    self.assertLessEqual(now[-1]['number'], max(c['line_interval'][1] for c in part))
+                self.assertEqual(
+                    list(records.places), [c['line_interval'][0] for c in checked if c['motion'] is not None]
+                )
+                # To the first cut, the 92nd record, or as many as are asked for.
+                self.assertEqual(_opening(chunks, set())[1], checked[:64])
+                self.assertEqual(_opening(chunks, set(), most=200)[1], checked[:92])
 
     def test_the_opening_blocks_state_the_frame_and_the_joints(self):
         engine = PostEngine(lathe_or_mill(trunnion(), words()))

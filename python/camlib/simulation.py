@@ -29,7 +29,7 @@ import zlib
 
 from . import _resources
 from ._buffers import native as _native_buffers
-from ._geometry import loads
+from ._geometry import dumps, loads
 from ._runtime import executable as _executable
 
 # Mirrors camlib::stream: the frame payload length field is a u32, the only
@@ -2268,7 +2268,7 @@ class Simulation:
             raise
 
     def _send(self, value):
-        raw = json.dumps(value, allow_nan=False, separators=(",", ":")).encode() + b"\n"
+        raw = dumps(value, allow_nan=False, separators=(",", ":")).encode() + b"\n"
         try:
             self._process.stdin.write(raw)
             self._process.stdin.flush()
@@ -2287,18 +2287,27 @@ class Simulation:
     def _fill(self, count):
         """Buffer at least ``count`` unread bytes (reading what arrives, in
         bounded chunks, never preallocating a claimed length). False at EOF."""
-        while len(self._buffer) - self._at < count:
-            try:
-                part = self._process.stdout.read1(1 << 20)
-            except (OSError, ValueError) as error:
-                if self.cancelled:
-                    raise SimulationError("simulation cancelled; prefix remains partial") from error
-                raise
-            if not part:
-                return False
-            self._buffer = self._buffer[self._at :] + part
-            self._at = 0
-        return True
+        have = len(self._buffer) - self._at
+        if have >= count:
+            return True
+        # Joined once at the end: a wheel's manifest is 150 MB, and arrives in thousands of parts.
+        parts, whole = [memoryview(self._buffer)[self._at :]], True
+        try:
+            while have < count:
+                try:
+                    part = self._process.stdout.read1(1 << 20)
+                except (OSError, ValueError) as error:
+                    if self.cancelled:
+                        raise SimulationError("simulation cancelled; prefix remains partial") from error
+                    raise
+                if not part:
+                    whole = False
+                    break
+                parts.append(part)
+                have += len(part)
+        finally:
+            self._buffer, self._at = b"".join(parts), 0
+        return whole
 
     def _next(self):
         if not self._fill(20):

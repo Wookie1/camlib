@@ -1,9 +1,11 @@
-"""Meshes in what a job is compiled to are read once, however often and by however many setups."""
+"""Meshes in what a job is compiled to stay as they are written, however often and by however many setups it is read."""
 
+import copy
 import json
+import pickle
 import unittest
 
-from camlib._geometry import loads
+from camlib._geometry import _Array, dumps, loads
 
 
 def grid(n, lift=0.0):
@@ -29,18 +31,44 @@ class SharedReadingTest(unittest.TestCase):
             self.assertEqual(loads(text.encode()), value)
             self.assertEqual(json.dumps(loads(text), separators=separators), text)
 
-    def test_equal_meshes_are_one_and_others_are_not(self):
-        (vertices, indices), (higher, _) = grid(30), grid(30, 1.0)
-        one, two = (json.dumps({"id": k, "part": {"vertices": vertices, "indices": indices}}) for k in "ab")
-        three = json.dumps({"part": {"vertices": higher, "indices": indices}})
-        a, b, c = loads(one), loads(two), loads(three)
-        self.assertIs(a["part"]["vertices"], b["part"]["vertices"])
-        self.assertIs(a["part"]["indices"], c["part"]["indices"])
-        self.assertIsNot(a["part"]["vertices"], c["part"]["vertices"])
-        # What holds them is the reader's own.
-        self.assertIsNot(a["part"], b["part"])
-        a["part"]["source"] = 1
-        self.assertNotIn("source", loads(one)["part"])
+            self.assertEqual(dumps(loads(text), separators=(",", ":")), json.dumps(value, separators=(",", ":")))
+            self.assertEqual(json.loads(dumps(loads(text), sort_keys=True)), value)
+            self.assertEqual(dumps(value, separators=separators), text)
+
+    def test_a_mesh_is_its_text_until_it_is_looked_at_and_then_the_list_it_is(self):
+        vertices, indices = grid(30)
+        text = json.dumps({"part": {"vertices": vertices, "indices": indices}, "outline": {"vertices": vertices}})
+        read = loads(text)
+        mesh = read["part"]["vertices"]
+        self.assertIs(type(mesh), _Array)
+        self.assertIsInstance(mesh, list)
+        # The list's own store stays empty: its numbers are the text's.
+        self.assertEqual(list.__len__(mesh), 0)
+        self.assertEqual((len(mesh), bool(mesh), mesh[3], mesh[-2:]), (900, True, vertices[3], vertices[-2:]))
+        self.assertEqual((list(mesh), sorted(mesh), list(reversed(mesh))), (vertices, sorted(vertices), vertices[::-1]))
+        self.assertTrue(mesh == vertices and vertices == mesh and vertices[5] in mesh and mesh != vertices[1:])
+        self.assertEqual(
+            (repr(mesh), json.dumps(mesh), str({"a": mesh})),
+            (repr(vertices), json.dumps(vertices), str({"a": vertices})),
+        )
+        self.assertEqual(
+            (tuple(mesh), [*mesh], mesh + [1], mesh.copy()), (tuple(vertices), vertices, vertices + [1], vertices)
+        )
+        self.assertEqual((mesh.index(vertices[4]), mesh.count(vertices[4])), (4, 1))
+        self.assertEqual((copy.deepcopy(read), pickle.loads(pickle.dumps(read))), (json.loads(text), json.loads(text)))
+        for change in (
+            lambda: mesh.append(1),
+            lambda: mesh.__setitem__(0, 1),
+            lambda: mesh.sort(),
+            lambda: mesh.clear(),
+        ):
+            self.assertRaises(TypeError, change)
+        # An outline is worked with: it is an ordinary list, the reader's own.
+        self.assertIs(type(read["outline"]["vertices"]), list)
+        # The same numbers written with and without spaces are the same mesh.
+        tight = loads(json.dumps(json.loads(text), separators=(",", ":")))
+        self.assertEqual(tight["part"]["vertices"], mesh)
+        self.assertEqual(tight["part"]["vertices"].written(), mesh.written())
 
 
 if __name__ == "__main__":
