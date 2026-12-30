@@ -967,6 +967,43 @@ impl PoseMove {
         })
     }
 
+    /// The tip from one pose straight to another as the axis turns evenly:
+    /// None where the axis would turn right round.
+    pub(crate) fn between_poses(from: &Pose, to: &Pose, tolerance_mm: f64) -> Option<Self> {
+        let about = cross(from.axis, to.axis);
+        let law = match unit(about) {
+            Some(about) if norm(cross(from.axis, to.axis)) > 1e-12 => Law::Turn {
+                tip: [from.tip, to.tip],
+                start: from.axis,
+                about,
+                angle: metallic::atan2(norm(cross(from.axis, to.axis)), dot(from.axis, to.axis)),
+            },
+            _ if dot(from.axis, to.axis) < 0. => return None,
+            _ => Law::Fixed {
+                curve: Box::new(
+                    Curve::Line {
+                        start: from.tip,
+                        end: to.tip,
+                    }
+                    .prepare(tolerance_mm)
+                    .ok()?,
+                ),
+                axis: from.axis,
+            },
+        };
+        Some(Self {
+            law,
+            frame: WorkFrame::identity(),
+            from_tip_mm: 0.,
+        })
+    }
+
+    /// Whether the law's own tip runs a line or its joints run evenly: no
+    /// drawn curve.
+    pub(crate) fn plain(&self) -> bool {
+        !matches!(&self.law, Law::Fixed { curve, .. } if !matches!(curve.curve(), Curve::Line { .. }))
+    }
+
     /// The same motion told of another point of the tool's axis: the one
     /// `distance_mm` from the tip toward the spindle (negative: beyond the
     /// tip). A beam cuts beyond its nozzle, so its cylinder's own tip is

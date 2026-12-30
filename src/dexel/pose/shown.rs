@@ -34,6 +34,16 @@ const FOUND_MM: f64 = 0.016;
 /// The furthest an end is moved to settle it (mm).
 const SETTLED_MM: f64 = 0.1;
 
+/// How far the tool may be, anywhere along its cutter, from where it is in
+/// the moves that [`Shown::follow`] sweeps as one (mm).
+const JOINED_MM: f64 = 0.01;
+/// How many of them at the most.
+const MOST_JOINED: usize = 24;
+/// Rows of lines enough for a worker of their own.
+const PART_ROWS: usize = 8;
+/// Lines enough for a worker of their own, as their ends are settled.
+const PART_LINES: usize = 128;
+
 /// Where a line crosses the surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShownEnd {
@@ -87,6 +97,74 @@ pub struct Shown {
     moves: u32,
     way: f64,
     waiting: BTreeMap<(u8, u32), (u32, f64)>,
+    /// `follow`: moves not swept yet, to be swept as one.
+    joined: Option<Joined>,
+}
+/// Moves that go on one from the other, nearly as one straight move.
+#[derive(Clone)]
+struct Joined {
+    tool: Arc<PreparedAssembly>,
+    moves: Vec<PoseMove>,
+    ends: [Pose; 2],
+    /// The one move they are swept as.
+    whole: PoseMove,
+    /// How high the cutter cuts and how far out.
+    reach: [f64; 2],
+    length: f64,
+    /// The last of them, and how far the tool had come at its end.
+    place: u32,
+    way: f64,
+    behind: f64,
+    options: SweepOptions,
+}
+impl Joined {
+    /// Whether `next` goes on from here and all of it stays by one move.
+    fn takes(
+        &self,
+        tool: &Arc<PreparedAssembly>,
+        next: &PoseMove,
+        way: f64,
+        behind: f64,
+        tolerance: f64,
+    ) -> Result<Option<PoseMove>, String> {
+        // What was cut so far behind the tool is still under the cutter.
+        if !Arc::ptr_eq(&self.tool, tool)
+            || self.moves.len() >= MOST_JOINED
+            || self.length + way > behind.max(self.reach[1] / 2.)
+        {
+            return Ok(None);
+        }
+        let apart = |a: &Pose, b: &Pose| {
+            let tip = along(a.tip, b.tip, -1.);
+            let top = along(tip, along(a.axis, b.axis, -1.), self.reach[0]);
+            dot(tip, tip).max(dot(top, top)).sqrt()
+        };
+        if apart(&self.ends[1], &next.pose(0.)?) > 1e-6 {
+            return Ok(None);
+        }
+        let to = next.pose(1.)?;
+        let Some(whole) = PoseMove::between_poses(&self.ends[0], &to, tolerance) else {
+            return Ok(None);
+        };
+        let way = along(to.tip, self.ends[0].tip, -1.);
+        let length = dot(way, way);
+        if length < 1e-12 {
+            return Ok(None);
+        }
+        let mut last = 0.;
+        for one in self.moves.iter().chain([next]) {
+            for s in [0.25, 0.5, 0.75, 1.] {
+                let is = one.pose(s)?;
+                let t = dot(along(is.tip, self.ends[0].tip, -1.), way) / length;
+                // On along the way, never back.
+                if t < last - 1e-9 || apart(&is, &whole.pose(t.clamp(0., 1.))?) > JOINED_MM {
+                    return Ok(None);
+                }
+                last = t;
+            }
+        }
+        Ok(Some(whole))
+    }
 }
 /// A line as a move left it.
 pub struct ShownLine {
@@ -554,6 +632,7 @@ impl Shown {
             moves: 0,
             way: 0.,
             waiting: BTreeMap::new(),
+            joined: None,
         })
     }
     pub fn grid(&self) -> DexelGrid {
@@ -607,7 +686,8 @@ impl Shown {
     }
 
     /// Take a cutting move's sweep away. Returns the lines it changed, in
-    /// (axis, index) order.
+    /// (axis, index) order. Moves `follow` still holds back come first:
+    /// `settle` them.
     pub fn cut(
         &mut self,
         tool: &PreparedAssembly,
@@ -615,6 +695,9 @@ impl Shown {
         options: SweepOptions,
         cancel: &impl CancelSignal,
     ) -> Result<Vec<(u8, u32)>, String> {
+        if self.joined.is_some() {
+            return Err("a picture that follows moves is settled before another is cut".into());
+        }
         let changed = self.sweep(tool, pose, options, cancel)?;
         Ok(changed
             .into_iter()
@@ -629,59 +712,162 @@ impl Shown {
     /// a line is given once in every `behind_mm` of the tool's way
     /// (`way_mm`: this move's), as the last move of that stretch left it.
     /// Returns the lines that are done with; `settle` gives the rest.
+    ///
+    /// Short moves that go on nearly as one are swept as one, and what they
+    /// cut is given as the last one's: hundreds of them sweep almost the same
+    /// lines.
     pub fn follow(
         &mut self,
-        tool: &PreparedAssembly,
+        tool: &Arc<PreparedAssembly>,
         pose: &PoseMove,
         [way_mm, behind_mm]: [f64; 2],
         options: SweepOptions,
         cancel: &impl CancelSignal,
     ) -> Result<Vec<ShownLine>, String> {
-        let changed = self.sweep(tool, pose, options, cancel)?;
-        let place = self.pass(way_mm);
-        let mut out = vec![];
-        for (axis, index, line) in changed {
-            let mut first = self.way;
-            if let Some((before, begun)) = self.waiting.get(&(axis, index)).copied() {
-                if self.way - begun <= behind_mm {
-                    first = begun;
-                } else {
-                    out.push(self.written(before, axis, index)?);
-                }
+        let plain = pose.plain();
+        if plain
+            && let Some(joined) = &mut self.joined
+            && let Some(whole) =
+                joined.takes(tool, pose, way_mm, behind_mm, options.tolerance_mm)?
+        {
+            self.way += way_mm;
+            joined.moves.push(pose.clone());
+            (joined.whole, joined.ends[1]) = (whole, pose.pose(1.)?);
+            joined.length += way_mm;
+            (joined.place, joined.way) = (self.moves, self.way);
+            self.moves += 1;
+            return Ok(vec![]);
+        }
+        let mut out = self.join(cancel)?;
+        self.moves += 1;
+        self.way += way_mm;
+        let (place, way) = (self.moves - 1, self.way);
+        if plain {
+            let open = 2. * self.stock.grid.step_mm.into_iter().fold(0., f64::max);
+            let reach = if matches!(tool.cutter().definition().shape, CutterShape::Beam { .. }) {
+                [0.; 2]
+            } else {
+                let outline = Outline::new(tool, open, None)?;
+                outline.stretches.iter().fold([0_f64; 2], |far, s| {
+                    let r = Outline::end(s, 0)[0].max(Outline::end(s, 1)[0]);
+                    [far[0].max(s.heights()[1]), far[1].max(r)]
+                })
+            };
+            if reach[1] > 0. {
+                self.joined = Some(Joined {
+                    tool: Arc::clone(tool),
+                    moves: vec![pose.clone()],
+                    ends: [pose.pose(0.)?, pose.pose(1.)?],
+                    whole: pose.clone(),
+                    reach,
+                    length: way_mm,
+                    place,
+                    way,
+                    behind: behind_mm,
+                    options,
+                });
+                return Ok(out);
             }
-            self.waiting.insert((axis, index), (place, first));
+        }
+        let changed = self.sweep(tool, pose, options, cancel)?;
+        out.extend(self.take([way, behind_mm], place, changed, cancel)?);
+        Ok(out)
+    }
+    /// The moves still to be swept as one, swept.
+    fn join(&mut self, cancel: &impl CancelSignal) -> Result<Vec<ShownLine>, String> {
+        let Some(joined) = self.joined.take() else {
+            return Ok(vec![]);
+        };
+        let changed = self.sweep(&joined.tool, &joined.whole, joined.options, cancel)?;
+        self.take([joined.way, joined.behind], joined.place, changed, cancel)
+    }
+    /// Lines a move changed, those it takes the place of given.
+    fn take(
+        &mut self,
+        [way, behind_mm]: [f64; 2],
+        place: u32,
+        changed: Vec<(u8, u32, Vec<Span>)>,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<ShownLine>, String> {
+        let mut done = vec![];
+        for (axis, index, _) in &changed {
+            let first = match self.waiting.get(&(*axis, *index)) {
+                Some((_, begun)) if way - begun <= behind_mm => *begun,
+                Some((before, _)) => {
+                    done.push((*before, *axis, *index));
+                    way
+                }
+                None => way,
+            };
+            self.waiting.insert((*axis, *index), (place, first));
+        }
+        let out = self.written(&done, cancel)?;
+        for (axis, index, line) in changed {
             self.set(axis, index, line);
         }
         Ok(out)
     }
     /// A move that cuts nothing takes its place among them.
-    pub fn pass(&mut self, way_mm: f64) -> u32 {
+    pub fn pass(
+        &mut self,
+        way_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<ShownLine>, String> {
+        let out = self.join(cancel)?;
         self.moves += 1;
         self.way += way_mm;
-        self.moves - 1
+        Ok(out)
     }
-    /// The lines still waiting, in (axis, index) order; the next move is
-    /// counted as the first.
-    pub fn settle(&mut self) -> Result<Vec<ShownLine>, String> {
-        let waiting = std::mem::take(&mut self.waiting);
-        let mut out = Vec::with_capacity(waiting.len());
-        for ((axis, index), (place, _)) in waiting {
-            let line = self.written(place, axis, index)?;
+    /// The lines still waiting, in (axis, index) order after those the moves
+    /// not swept yet take the place of; the next move is counted as the first.
+    pub fn settle(&mut self, cancel: &impl CancelSignal) -> Result<Vec<ShownLine>, String> {
+        let mut out = self.join(cancel)?;
+        let waiting: Vec<_> = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .map(|((axis, index), (place, _))| (place, axis, index))
+            .collect();
+        let last = self.written(&waiting, cancel)?;
+        for line in &last {
             // What is known of an end is kept: it may stay for good.
-            self.lines[axis as usize][index as usize] =
+            self.lines[line.axis as usize][line.index as usize] =
                 line.spans.iter().map(|s| s.map(known)).collect();
-            out.push(line);
         }
+        out.extend(last);
         (self.moves, self.way) = (0, 0.);
         Ok(out)
     }
-    fn written(&self, place: u32, axis: u8, index: u32) -> Result<ShownLine, String> {
-        Ok(ShownLine {
-            place,
-            axis,
-            index,
-            spans: self.line(axis as usize, index as usize)?,
-        })
+    /// Lines as they are now, each with the move it is given with.
+    fn written(
+        &self,
+        lines: &[(u32, u8, u32)],
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<ShownLine>, String> {
+        let write = |(place, axis, index): &(u32, u8, u32)| {
+            Ok(ShownLine {
+                place: *place,
+                axis: *axis,
+                index: *index,
+                spans: self.line(*axis as usize, *index as usize)?,
+            })
+        };
+        let many = lines.len().div_ceil(PART_LINES);
+        if many < 2 || workers() < 2 {
+            return lines.iter().map(write).collect();
+        }
+        let done = crate::roughing::parallel::ordered(
+            many,
+            workers(),
+            cancel,
+            |i, _: &dyn CancelSignal| {
+                let from = i * PART_LINES;
+                lines[from..lines.len().min(from + PART_LINES)]
+                    .iter()
+                    .map(write)
+                    .collect::<Result<Vec<_>, String>>()
+            },
+            |_| Ok(()),
+        )?;
+        Ok(done.into_iter().flatten().collect())
     }
     fn set(&mut self, axis: u8, index: u32, line: Vec<Span>) {
         let (a, index) = (axis as usize, index as usize);
@@ -723,47 +909,62 @@ impl Shown {
             pose: pose.clone(),
             outline,
         });
-        let mut changed = vec![];
+        // Each axis's rows in a few parts: a part works the move's pieces out
+        // for itself, so many small ones cost more than they share.
         let mut kernel = self.stock.pose_kernel(pose, 1., &bodies, options)?;
+        let mut parts = vec![];
+        let mut shadows = vec![];
         for a in 0..3 {
-            let shadows = DexelStock::shadows(&mut kernel, &bodies, a)?;
-            let Some([first, last]) = all_rows(&self.stock.shadow_rows(a, &shadows)) else {
-                continue;
-            };
-            let parts = (last + 1 - first).div_ceil(ROWS);
-            let done = if pose.fixed_axis() || parts < 2 || workers() < 2 {
-                vec![self.rows(
-                    (a, [first, last]),
-                    (&bodies, &made),
-                    &shadows,
-                    &mut kernel,
-                    options,
-                    cancel,
-                )?]
-            } else {
-                crate::roughing::parallel::ordered(
-                    parts,
-                    workers(),
-                    cancel,
-                    |i, stop: &dyn CancelSignal| {
-                        let from = first + i * ROWS;
-                        self.rows(
-                            (a, [from, (from + ROWS - 1).min(last)]),
-                            (&bodies, &made),
-                            &shadows,
-                            &mut self.stock.pose_kernel(pose, 1., &bodies, options)?,
-                            options,
-                            &Signal(stop),
-                        )
-                    },
-                    |_| Ok(()),
-                )?
-            };
-            for (index, line) in done.into_iter().flat_map(|part| part.lines) {
-                changed.push((a as u8, index, line));
+            shadows.push(DexelStock::shadows(&mut kernel, &bodies, a)?);
+            if let Some([first, last]) = all_rows(&self.stock.shadow_rows(a, &shadows[a])) {
+                let rows = last + 1 - first;
+                let many = (rows / PART_ROWS).clamp(1, workers());
+                parts.extend((0..many).map(|i| {
+                    (
+                        a,
+                        [first + i * rows / many, first + (i + 1) * rows / many - 1],
+                    )
+                }));
             }
         }
-        Ok(changed)
+        let part =
+            |(a, rows): (usize, [usize; 2]), kernel: &mut Kernel, stop: &dyn CancelSignal| {
+                self.rows(
+                    (a, rows),
+                    (&bodies, &made),
+                    &shadows[a],
+                    kernel,
+                    options,
+                    &Signal(stop),
+                )
+            };
+        let done = if parts.len() < 2 || workers() < 2 {
+            parts
+                .iter()
+                .map(|p| part(*p, &mut kernel, cancel))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            crate::roughing::parallel::ordered(
+                parts.len(),
+                workers(),
+                cancel,
+                |i, stop: &dyn CancelSignal| {
+                    let kernel = &mut self.stock.pose_kernel(pose, 1., &bodies, options)?;
+                    part(parts[i], kernel, stop)
+                },
+                |_| Ok(()),
+            )?
+        };
+        Ok(parts
+            .iter()
+            .zip(done)
+            .flat_map(|((a, _), part)| {
+                let a = *a as u8;
+                part.lines
+                    .into_iter()
+                    .map(move |(index, line)| (a, index, line))
+            })
+            .collect())
     }
 
     fn rows(

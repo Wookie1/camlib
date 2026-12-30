@@ -4,7 +4,10 @@ The two are made by different rules on different grids: the checked stock holds,
 is certain in it. So on the same cells a line of the picture ends where the checked stock leaves it open, and nowhere
 else."""
 
+import math
+import queue
 import struct
+import threading
 import unittest
 
 import camlib
@@ -110,14 +113,54 @@ class ShownStockTest(unittest.TestCase):
             given += take(*later.settle(), first)
             self.assertEqual([len(b) for b in later.settle()], [0, 0])
         self.assertLess(given, 0.6 * total)
+        parted = 0
         for heads, values in (at_once.lines(), later.lines()):
             stretches = struct.iter_unpack("<6f", values)
             for axis, index, count in struct.iter_unpack("<3I", heads):
                 line = [next(stretches) for _ in range(count)]
                 if (axis, index) in written:
-                    self.assertEqual(len(line), len(written[axis, index]))
+                    if len(line) != len(written[axis, index]):
+                        # A line that skims the pole of the dome can go in and out of it once more.
+                        parted += 1
+                        continue
                     for a, b in zip(line, written[axis, index]):
-                        self.assertLess(max(abs(p - q) for p, q in zip(a[:2], b[:2])), 0.005)
+                        for k in (0, 1):
+                            # Square to the surface: a line that only grazes it meets it far off. Moves swept as one are
+                            # within 0.01 mm of each.
+                            slope = max(math.hypot(*end[2 + 2 * k : 4 + 2 * k]) for end in (a, b))
+                            self.assertLess(abs(a[k] - b[k]) / math.hypot(1, slope), 0.015)
+        self.assertLessEqual(parted, 3)
+
+    def test_a_picture_drawn_beside_the_run_is_the_same(self):
+        setup = dome_job().compile().setups[-1]
+        with Simulation(**setup.simulation_options(), executable=engine()) as run:
+            here, beside = run.state.shown(), run.state.shown()
+            shown_run, waiting, given, failed = run.state.shown_run(), queue.Queue(maxsize=8), [], []
+
+            def draw():
+                try:
+                    while (motion := waiting.get()) is not None:
+                        given.append(tuple(map(bytes, beside.follow(shown_run, motion, 2.0))))
+                except BaseException as error:
+                    failed.append(error)
+                    while waiting.get() is not None:
+                        pass
+
+            drawing = threading.Thread(target=draw)
+            drawing.start()
+            written = []
+            try:
+                for update in run.run_operations():
+                    if isinstance(update, Update):
+                        waiting.put(update.motion)
+                        written.append(tuple(map(bytes, here.follow(run.state, update.motion, 2.0))))
+            finally:
+                waiting.put(None)
+                drawing.join()
+            self.assertEqual(failed, [])
+            self.assertEqual(given, written)
+            self.assertGreater(sum(len(heads) for heads, _ in given), 0)
+            self.assertEqual([bytes(b) for b in beside.settle()], [bytes(b) for b in here.settle()])
 
     def test_a_grid_of_its_own(self):
         made = job(rotary=table())

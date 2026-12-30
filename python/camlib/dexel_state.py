@@ -115,6 +115,19 @@ class DexelView:
         return json.loads(self._stock.volume_json())
 
 
+class ShownRun:
+    """What a picture needs of a run (``DexelStockState.shown_run``): its tools and how its part is turned, nothing of its stock.
+    With it a picture (``ShownStock``) is drawn beside the run, on another thread: the two then share nothing, and drawing
+    lets other threads run."""
+
+    def __init__(self, native_run):
+        self._run = native_run
+
+
+def _run_of(state):
+    return (state if isinstance(state, ShownRun) else state.shown_run())._run
+
+
 class ShownStock:
     """The stock of a tri-dexel run as it looks, for a picture: three grids of lines through the stock box, with where the
     surface crosses each and how it slopes there.
@@ -139,10 +152,10 @@ class ShownStock:
         return tuple(memoryview(data).toreadonly() for data in self._shown.lines())
 
     def cut(self, state, motion):
-        """Take a cutting move of the run ``state`` is of away (``motion``: as its updates give it), and return the lines it
-        changed, as ``lines`` does. A lathe tool's cut is not a mill's and is not shown here."""
+        """Take a cutting move of the run ``state`` is of (or the run's ``ShownRun``) away (``motion``: as its updates give
+        it), and return the lines it changed, as ``lines`` does. A lathe tool's cut is not a mill's and is not shown here."""
         try:
-            changed = self._shown.cut(state._receiver, json.dumps(motion, allow_nan=False))
+            changed = self._shown.cut(_run_of(state), json.dumps(motion, allow_nan=False))
         except ValueError as error:
             raise ProtocolError(str(error)) from error
         return tuple(memoryview(data).toreadonly() for data in changed)
@@ -153,7 +166,7 @@ class ShownStock:
         left it. Returns the lines that are done with, as ``lines`` does but each with the move it is from before its axis:
         moves are counted from 0 after ``settle``, those that cut nothing too."""
         try:
-            lines = self._shown.follow(state._receiver, json.dumps(motion, allow_nan=False), behind_mm)
+            lines = self._shown.follow(_run_of(state), json.dumps(motion, allow_nan=False), behind_mm)
         except ValueError as error:
             raise ProtocolError(str(error)) from error
         return tuple(memoryview(data).toreadonly() for data in lines)
@@ -172,6 +185,7 @@ class DexelStockState(DexelView):
 
     # Partial moves are swept from this receiver's stock (see Player.seek).
     local_preview = True
+    _shown_run = None
 
     def __init__(self, manifest_frame, *, max_cells=0xFFFFFFFF):
         frame = Frame.parse(manifest_frame.raw) if isinstance(manifest_frame, Frame) else Frame.parse(manifest_frame)
@@ -264,6 +278,12 @@ class DexelStockState(DexelView):
             return ShownStock(self._receiver.shown(cell_size_mm))
         except ValueError as error:
             raise ProtocolError(str(error)) from error
+
+    def shown_run(self):
+        """What a picture needs of this run (``ShownRun``)."""
+        if self._shown_run is None:
+            self._shown_run = ShownRun(self._receiver.shown_run())
+        return self._shown_run
 
     def carried(self):
         """This stock as the job's next setup starts with it, to the last bit (a run's

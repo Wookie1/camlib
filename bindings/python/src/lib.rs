@@ -1735,6 +1735,11 @@ struct DexelView {
 struct DexelShown {
     shown: camlib::dexel::Shown,
 }
+/// What a picture needs of a run (`camlib::stream::ShownRun`).
+#[pyclass(frozen)]
+struct DexelShownRun {
+    run: camlib::stream::ShownRun,
+}
 /// Lines of a picture: per line its axis, index and number of stretches
 /// (u32), the move it is from before them where `placed`, then six f32 a
 /// stretch: where it begins and ends, and the surface's two slopes at each.
@@ -1801,26 +1806,26 @@ impl DexelShown {
     fn lines<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
         let g = self.shown.grid();
         let all = (0..3u8).flat_map(|a| (0..g.rays(a as usize) as u32).map(move |i| (a, i)));
-        let lines = self.look(all).map_err(PyValueError::new_err)?;
+        let lines = py
+            .detach(|| self.look(all))
+            .map_err(PyValueError::new_err)?;
         Ok(shown_lines(py, &lines, false))
     }
     /// Take a move of `run` away; the lines it changed.
     fn cut<'py>(
         &mut self,
         py: Python<'py>,
-        run: PyRef<'py, DexelReceiver>,
+        run: &DexelShownRun,
         motion: &str,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-        let changed = run
-            .inner
-            .show(
-                &mut self.shown,
-                &shown_motion(motion)?,
-                &AtomicBool::new(false),
-            )
-            .map_err(PyValueError::new_err)?;
-        let lines = self
-            .look(changed.into_iter())
+        let motion = shown_motion(motion)?;
+        let lines = py
+            .detach(|| {
+                let changed = run
+                    .run
+                    .show(&mut self.shown, &motion, &AtomicBool::new(false))?;
+                self.look(changed.into_iter())
+            })
             .map_err(PyValueError::new_err)?;
         Ok(shown_lines(py, &lines, false))
     }
@@ -1829,14 +1834,16 @@ impl DexelShown {
     fn follow<'py>(
         &mut self,
         py: Python<'py>,
-        run: PyRef<'py, DexelReceiver>,
+        run: &DexelShownRun,
         motion: &str,
         behind_mm: f64,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
         let motion = shown_motion(motion)?;
-        let lines = run
-            .inner
-            .show_on(&mut self.shown, &motion, behind_mm, &AtomicBool::new(false))
+        let lines = py
+            .detach(|| {
+                run.run
+                    .show_on(&mut self.shown, &motion, behind_mm, &AtomicBool::new(false))
+            })
             .map_err(PyValueError::new_err)?;
         Ok(shown_lines(py, &lines, true))
     }
@@ -1844,7 +1851,9 @@ impl DexelShown {
         &mut self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-        let lines = self.shown.settle().map_err(PyValueError::new_err)?;
+        let lines = py
+            .detach(|| self.shown.settle(&AtomicBool::new(false)))
+            .map_err(PyValueError::new_err)?;
         Ok(shown_lines(py, &lines, true))
     }
 }
@@ -2089,6 +2098,11 @@ impl DexelReceiver {
             .detach(|| self.inner.shown(cell_mm, &AtomicBool::new(false)))
             .map_err(PyValueError::new_err)?;
         Ok(DexelShown { shown })
+    }
+    fn shown_run(&self) -> DexelShownRun {
+        DexelShownRun {
+            run: self.inner.shown_run(),
+        }
     }
     fn copy(&self) -> Self {
         self.clone()
@@ -3933,6 +3947,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DexelReceiver>()?;
     module.add_class::<DexelView>()?;
     module.add_class::<DexelShown>()?;
+    module.add_class::<DexelShownRun>()?;
     module.add_function(wrap_pyfunction!(grbl_number, module)?)?;
     module.add_function(wrap_pyfunction!(grbl_axis_mm, module)?)?;
     module.add_function(wrap_pyfunction!(grbl_feed_mm_min, module)?)?;
