@@ -199,11 +199,29 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     }
     let items = source_events(&manifest, !stages.is_empty(), cancel)?;
 
-    let (mut engine, first) = Engine::begin_with_setup_tolerance(
+    let setup_tolerance = manifest.turning.as_ref().map(|t| t.tolerance_mm);
+    let x7_lookahead = matches!(
+        machine.controller,
+        Some(crate::gcode::controller::Controller::LncX7(_))
+    )
+    .then(|| {
+        crate::gcode::lnc_x7::X7Lookahead::compute(
+            items.iter().filter_map(|item| match item {
+                Item::Event(e) => Some(e.as_ref()),
+                Item::Boundary(_) => None,
+            }),
+            &header,
+            &machine,
+            input.lowering.as_ref(),
+            setup_tolerance,
+        )
+    });
+    let (mut engine, first) = Engine::begin_with_lookahead(
         &header,
         machine.clone(),
         input.lowering,
-        manifest.turning.as_ref().map(|t| t.tolerance_mm),
+        setup_tolerance,
+        x7_lookahead,
         run_id.clone(),
         cancel,
     )?;

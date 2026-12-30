@@ -3,10 +3,14 @@
 `examples/lnc_x7_post.py` builds on the [LNC milling reference](lnc-mill-post.md)
 (`examples/lnc_mill_post.py`) and writes programs in the layout of programs that
 run on a SYIL X7 with an LNC M5800 control (M5800_STD_03.08.18.00.00_S1), the
-machine of the #20 hardware runs. Page numbers are the printed pages of the
+machine of the #20 hardware runs. The same shop layout and independent decoder
+also run natively in Rust as `controller.name = "lnc_x7"`
+(`src/gcode/lnc_x7.rs` and `src/gcode/decode/lnc_x7.rs`; see
+[Named controller posts](posts.md#named-controller-posts)). Page numbers are the printed pages of the
 A-LNC Milling Machine Series Programming Manual V01.02.000. Everything the
 reference post checks is still checked: the posted program is decoded again
-(`X7Decoder`) and compared with the plan, move by move.
+(`X7Decoder` in Python, `camlib::gcode::decode::LncX7` in Rust) and compared
+with the plan, move by move.
 
 Hardware evidence on that machine (#20): G81/G82 drilling, M29/G84 rigid
 tapping and an island lap posted by the reference post passed in material, and
@@ -80,11 +84,21 @@ M30
 
 ## Posting
 
-`post_x7(job, setup, machine=..., path=..., accept=...)` posts twice. The first
-pass goes to a private temporary file and finds each tool's lowest Z, the
-operation each tool change starts and each tool's spindle start; only the
-second, final program is written to `path`. `accept` is passed to
+In Python, `post_x7(job, setup, machine=..., path=..., accept=...)` posts
+twice: the first pass goes to a private temporary file and finds each tool's
+lowest Z, the operation each tool change starts and each tool's spindle start;
+only the second, final program is written to `path`. `accept` is passed to
 `Job.post_nc` unchanged and has no default: name the findings you accept.
+
+In Rust, `camlib.post.post_job(post_job_input(..., machine=machine, lowering=LoweringOptions(native_arcs=True), accept=...))`
+(or `camlib::post_job::run` / `camlib::gcode::post_program` / `cam-post`)
+dispatches `"name": "lnc_x7"` from `X7Machine.to_dict()`. Rust pre-scans the
+event stream once before `Engine::begin` to compute each tool's lowest Z,
+operation name and early spindle start, then runs a single checked posting pass
+that emits byte-for-byte the same program as `post_x7`. Calling Python
+`Job.post_nc` directly on an `X7Machine` requires matching `post=X7Post` and
+`decoder=X7Decoder` (`controller_name = 'lnc_x7'`); omitted or mismatched
+classes are refused before emitting any blocks.
 
 ## Comments
 

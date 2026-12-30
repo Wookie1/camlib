@@ -15,6 +15,7 @@ pub mod decode;
 pub mod engine;
 pub mod fanuc_0i_mb;
 pub mod haas;
+pub mod lnc_x7;
 pub mod machine;
 pub mod post;
 pub mod rotary;
@@ -65,11 +66,22 @@ pub fn post_program(input: &str, cancel: &impl CancelSignal) -> Result<String, S
             &format!("{:x}", Sha256::digest(input.as_bytes()))[..32]
         )
     });
-    let (mut engine, first) = Engine::begin_with_setup_tolerance(
+    let x7_lookahead =
+        matches!(machine.controller, Some(controller::Controller::LncX7(_))).then(|| {
+            lnc_x7::X7Lookahead::compute(
+                events.iter(),
+                &header,
+                &machine,
+                parsed.lowering.as_ref(),
+                parsed.setup_tolerance_mm,
+            )
+        });
+    let (mut engine, first) = Engine::begin_with_lookahead(
         &header,
         machine,
         parsed.lowering,
         parsed.setup_tolerance_mm,
+        x7_lookahead,
         run_id,
         cancel,
     )?;

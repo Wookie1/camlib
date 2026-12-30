@@ -106,6 +106,8 @@ pub struct DefaultPost {
     tool_setting: Option<ToolSetting>,
     /// Active FANUC 0i-MB tool table entry for explicit G1 G43/G49 blocks.
     fanuc_active_tool: Option<ToolSetting>,
+    /// LNC M5800 / SYIL X7 formatter state (boxed so other controllers pay one word).
+    x7: Option<Box<super::lnc_x7::X7PostState>>,
     /// Each program tool's cutter radius (a probe's stylus ball), by id:
     /// probing cycles are laid out from them.
     pub radii: BTreeMap<String, f64>,
@@ -139,6 +141,7 @@ pub const VERSION: &str = "2";
 pub const CARVERA_VERSION: &str = "carvera-nominal-2";
 pub const FANUC_0I_MB_VERSION: &str = "fanuc-0imb-2003-1";
 pub const HAAS_VERSION: &str = "haas-ngc-2020-2";
+pub const LNC_X7_VERSION: &str = "x7-shop-2";
 
 fn invalid_block(line: &str) -> bool {
     line.bytes()
@@ -251,6 +254,8 @@ fn changes_tool(line: &str, d: &super::machine::Dialect) -> bool {
 
 impl DefaultPost {
     pub fn new(machine: Machine) -> Self {
+        let x7 = matches!(machine.controller, Some(Controller::LncX7(_)))
+            .then(|| Box::new(super::lnc_x7::X7PostState::new(vec![], Default::default())));
         Self {
             machine,
             lines: vec![],
@@ -281,6 +286,7 @@ impl DefaultPost {
             covered_probe: false,
             tool_setting: None,
             fanuc_active_tool: None,
+            x7,
             radii: BTreeMap::new(),
             work_offset: None,
             probe_label: 100,
@@ -309,17 +315,28 @@ impl DefaultPost {
             }
         }
     }
+    pub(crate) fn set_lnc_x7_context(
+        &mut self,
+        tools: Vec<crate::tool::ToolAssembly>,
+        lookahead: super::lnc_x7::X7Lookahead,
+    ) {
+        self.x7 = Some(Box::new(super::lnc_x7::X7PostState::new(tools, lookahead)));
+    }
     pub fn machine(&self) -> &Machine {
         &self.machine
     }
 
     fn emit(&mut self, words: &[&str]) -> Result<(), String> {
-        let line = words
+        let mut line = words
             .iter()
             .filter(|w| !w.is_empty())
             .copied()
             .collect::<Vec<_>>()
             .join(" ");
+        if let Some(x7) = self.x7.as_mut() {
+            line = super::lnc_x7::format_short_codes(&line);
+            line = x7.modal.apply(line);
+        }
         if matches!(self.machine.controller, Some(Controller::Carvera(_))) {
             if ["G17", "G18", "G19"].contains(&line.as_str())
                 && self.modal("carvera_plane", &line).is_none()
@@ -420,7 +437,11 @@ impl DefaultPost {
             decimals as usize,
         )?;
         match &self.machine.controller {
-            Some(Controller::HaasNGC(_)) | Some(Controller::Fanuc0iMB(_)) if dimensional => {
+            Some(Controller::HaasNGC(_))
+            | Some(Controller::Fanuc0iMB(_))
+            | Some(Controller::LncX7(_))
+                if dimensional =>
+            {
                 for w in &mut words {
                     if !w.contains('.') {
                         w.push('.');
@@ -430,7 +451,8 @@ impl DefaultPost {
             None
             | Some(Controller::HaasNGC(_))
             | Some(Controller::Carvera(_))
-            | Some(Controller::Fanuc0iMB(_)) => {}
+            | Some(Controller::Fanuc0iMB(_))
+            | Some(Controller::LncX7(_)) => {}
         }
         Ok(words)
     }
@@ -871,6 +893,80 @@ impl DefaultPost {
                     block.extend(self.words(&["Z", "F"], &[after_z, traverse], true)?);
                     return self.emit_owned(block);
                 }
+                if matches!(self.machine.controller, Some(Controller::LncX7(_))) {
+                    self.emit(&["G53 G0 Z0."])?;
+                    if self.x7.as_ref().is_some_and(|s| s.active_tool.is_some()) {
+                        self.emit(&["G49"])?;
+                        if let Some(s) = self.x7.as_mut() {
+                            s.active_tool = None;
+                        }
+                    }
+                    let setting = self
+                        .machine
+                        .tools
+                        .iter()
+                        .find(|t| t.number == *number && t.length_register == *length_register)
+                        .cloned()
+                        .ok_or("LNC X7 tool change requires declared tool table entry")?;
+                    let [x, y, z] = setting
+                        .position_after_mm
+                        .ok_or("declare physical post-M6 tip poses in the tool table")?;
+                    let (op, spindle, first_tool, tool_comment) = {
+                        let s = self
+                            .x7
+                            .as_mut()
+                            .ok_or("LNC X7 formatter state not initialized")?;
+                        let idx = s.changes;
+                        s.changes += 1;
+                        let op = s.lookahead.tool_ops.get(idx).cloned().flatten();
+                        let spindle = s.lookahead.tool_spindles.get(idx).copied().flatten();
+                        let first = s.first_tool;
+                        s.first_tool = false;
+                        s.active_tool = Some(setting);
+                        let comment = s
+                            .tool_names
+                            .get(number)
+                            .filter(|n| !n.is_empty())
+                            .map(|n| format!("({n})"))
+                            .unwrap_or_default();
+                        (op, spindle, first, comment)
+                    };
+                    if let Some(op_name) = op {
+                        self.operation = Some(op_name.clone());
+                        let comment = format!(
+                            "({})",
+                            super::lnc_x7::comment_text(
+                                &op_name,
+                                "operation name",
+                                super::lnc_x7::MAX_BLOCK_CHARS - 2
+                            )?
+                        );
+                        self.emit(&[&comment])?;
+                    }
+                    if !first_tool {
+                        self.emit(&["M1"])?;
+                    }
+                    self.emit(&[
+                        &format!("T{number}"),
+                        d.code("tool_change")?,
+                        &tool_comment,
+                    ])?;
+                    if let Some((rpm, direction)) = spindle {
+                        let speed = self.word(&d.speed_word, rpm, false)?;
+                        let code = d.code(&format!("spindle_{}", direction_name(direction)))?;
+                        self.emit(&[&speed, code])?;
+                        if let Some(s) = self.x7.as_mut() {
+                            s.early_spindle = Some((rpm, direction));
+                        }
+                    }
+                    let mut xy = vec!["G0".to_string()];
+                    xy.extend(self.words(&["X", "Y"], &[x, y], true)?);
+                    self.emit_owned(xy)?;
+                    let mut gz = vec!["G0 G43".to_string()];
+                    gz.extend(self.words(&["Z"], &[z], true)?);
+                    gz.push(format!("H{length_register}"));
+                    return self.emit_owned(gz);
+                }
                 if d.tool_change == "lathe_t" {
                     if !((1..=99).contains(number) && (1..=99).contains(length_register)) {
                         return Err("T<nn><oo> needs a tool and an offset number of 1..99".into());
@@ -906,6 +1002,31 @@ impl DefaultPost {
                 Ok(())
             }
             Event::Spindle { rpm, direction } => {
+                if matches!(self.machine.controller, Some(Controller::LncX7(_))) {
+                    let early = self.x7.as_mut().and_then(|s| s.early_spindle.take());
+                    if let Some(early) = early {
+                        if early != (*rpm, *direction) {
+                            return Err(
+                                "the spindle start written at the tool change differs from the plan"
+                                    .into(),
+                            );
+                        }
+                        self.emit(&["G4", &format!("P{}", super::lnc_x7::SPINDLE_WAIT_MS)])?;
+                        self.spindle_direction = Some(*direction);
+                    } else if *rpm == 0. {
+                        self.emit(&[d.code("spindle_off")?])?;
+                    } else {
+                        let s = self.word(&d.speed_word, *rpm, false)?;
+                        let code = d.code(&format!("spindle_{}", direction_name(*direction)))?;
+                        self.emit(&[&s, code])?;
+                        self.emit(&["G4", &format!("P{}", super::lnc_x7::SPINDLE_WAIT_MS)])?;
+                        self.spindle_direction = Some(*direction);
+                    }
+                    self.spindle_on = *rpm != 0.;
+                    self.beam_on = false;
+                    self.rpm = *rpm;
+                    return Ok(());
+                }
                 if *rpm != 0. && self.css {
                     // Out of constant surface speed first: S is an rpm again.
                     self.emit(&[d.code("rpm_mode")?])?;
@@ -1583,6 +1704,67 @@ impl DefaultPost {
             }
             return Ok(());
         }
+        if let Some(Controller::LncX7(x7)) = self.machine.controller.clone() {
+            self.geometry_tolerance_mm = tolerance_mm;
+            let d = self.machine.dialect.clone();
+            let decimals = self.machine.decimals;
+            let m_code = super::lnc_x7::format_short_codes(d.code("tool_change")?);
+            let (tools, lookahead) = {
+                let s = self
+                    .x7
+                    .as_mut()
+                    .ok_or("LNC X7 formatter state not initialized")?;
+                s.first_tool = true;
+                s.active_tool = None;
+                s.modal.reset(true);
+                s.changes = 0;
+                s.early_spindle = None;
+                s.tool_names.clear();
+                (s.tools.clone(), s.lookahead.clone())
+            };
+            self.operation = None;
+            self.emit(&["%"])?;
+            self.emit(&[&format!("O{:04}", x7.program_number)])?;
+            let mut settings = self.machine.tools.clone();
+            settings.sort_by_key(|s| s.number);
+            for setting in &settings {
+                let Some(tool) = tools.iter().find(|t| t.id == setting.tool) else {
+                    continue;
+                };
+                let (text, label, name) = super::lnc_x7::describe_tool(tool, decimals)?;
+                let prefix = format!("T{} {m_code} ", setting.number);
+                let clean_name = super::lnc_x7::comment_text(
+                    &name,
+                    &format!("tool T{} cutter name", setting.number),
+                    super::lnc_x7::MAX_BLOCK_CHARS - prefix.len() - 2,
+                )?;
+                if let Some(s) = self.x7.as_mut() {
+                    s.tool_names.insert(setting.number, clean_name);
+                }
+                let zmin = match lookahead.tool_zmin.get(&setting.number) {
+                    Some(&z) => {
+                        format!(" - ZMIN={}", super::lnc_x7::dotted(&self.number(z, true)?))
+                    }
+                    None => String::new(),
+                };
+                let list_body = super::lnc_x7::comment_text(
+                    &format!("T{} D={text}{zmin} - {label}", setting.number),
+                    &format!("tool T{} list comment", setting.number),
+                    super::lnc_x7::MAX_BLOCK_CHARS - 2,
+                )?;
+                self.emit(&[&format!("({list_body})")])?;
+            }
+            self.emit(&["G90 G94 G17 G49 G40 G80"])?;
+            self.plane = Some(crate::motion::Plane::Xy);
+            self.emit(&[d.code("units_mm")?])?;
+            self.emit(&[d.code("exact_stop")?])?;
+            self.emit(&[d.code("spindle_off")?])?;
+            self.emit(&[d.code("coolant_off")?])?;
+            self.spindle_on = false;
+            self.beam_on = false;
+            self.coolant_mode = Coolant::Off;
+            return Ok(());
+        }
         match &self.machine.controller {
             Some(Controller::HaasNGC(h)) => {
                 let number = h.program_number;
@@ -1595,7 +1777,7 @@ impl DefaultPost {
                 self.emit(&["%"])?;
                 self.emit(&[&format!("O{number}")])?;
             }
-            None | Some(Controller::Carvera(_)) => {}
+            None | Some(Controller::Carvera(_)) | Some(Controller::LncX7(_)) => {}
         }
         self.geometry_tolerance_mm = tolerance_mm;
         let d = self.machine.dialect.clone();
@@ -1671,7 +1853,7 @@ impl DefaultPost {
                     }
                 }
             }
-            None | Some(Controller::Carvera(_)) => {}
+            None | Some(Controller::Carvera(_)) | Some(Controller::LncX7(_)) => {}
         }
         self.spindle_on = false;
         self.beam_on = false;
@@ -1692,6 +1874,9 @@ impl DefaultPost {
             ),
             (Some(Controller::Fanuc0iMB(_)), "tapping" | "left_tapping") => Some(
                 "declare the control's rigid tapping on the FANUC machine (define_machine): rigid_tapping=True if parameter No. 5200#0 is 1, or rigid_tapping_m29=True if it is 0 (M29 S selects rigid mode)",
+            ),
+            (Some(Controller::LncX7(_)), "tapping" | "left_tapping") => Some(
+                "declare rigid_tapping_m29=True on the LNC machine (define_machine) if the control taps rigidly with M29 S",
             ),
             _ => None,
         }
@@ -1844,7 +2029,10 @@ impl DefaultPost {
                     }
                 }
             }
-            None | Some(Controller::Carvera(_)) | Some(Controller::Fanuc0iMB(_)) => {}
+            None
+            | Some(Controller::Carvera(_))
+            | Some(Controller::Fanuc0iMB(_))
+            | Some(Controller::LncX7(_)) => {}
         }
         let d = self.machine.dialect.clone();
         let effect = cycle_effect(*cycle);
@@ -2083,6 +2271,33 @@ impl DefaultPost {
             // whose blocks carry them.
             return Err("a probing move outside its probing cycle".into());
         }
+        if matches!(self.machine.controller, Some(Controller::LncX7(_))) {
+            // Mirror `X7Post._operation` (shared with `PostEngine._track_operation`).
+            if self.operation.as_deref() != Some(motion.operation.as_str()) {
+                self.operation = Some(motion.operation.clone());
+                let comment = format!(
+                    "({})",
+                    super::lnc_x7::comment_text(
+                        &motion.operation,
+                        "operation name",
+                        super::lnc_x7::MAX_BLOCK_CHARS - 2
+                    )?
+                );
+                self.emit(&[&comment])?;
+            }
+            if motion.feed_mm_min.is_none()
+                && matches!(motion.kind, MoveKind::Rapid | MoveKind::Shift)
+            {
+                let (start, end) = (motion.curve.start(), motion.curve.end());
+                let level = start[2] == end[2];
+                let vertical = start[0] == end[0] && start[1] == end[1];
+                if !(level || vertical) {
+                    return Err(format!(
+                        "G0 moves each axis at its own rate (p.5): a rapid must be level or straight up/down, not {start:?} -> {end:?}"
+                    ));
+                }
+            }
+        }
         let d = self.machine.dialect.clone();
         let c = &motion.curve;
         if motion.kind == MoveKind::Tap {
@@ -2148,7 +2363,8 @@ impl DefaultPost {
             (None, _)
             | (Some(Controller::HaasNGC(_)), None)
             | (Some(Controller::Carvera(_)), _)
-            | (Some(Controller::Fanuc0iMB(_)), _) => {}
+            | (Some(Controller::Fanuc0iMB(_)), _)
+            | (Some(Controller::LncX7(_)), _) => {}
             (Some(Controller::HaasNGC(_)), Some((plane, sweep, helix))) => {
                 if plane != crate::motion::Plane::Xy {
                     return Err("native Haas reference arc requires G17".into());
@@ -2313,6 +2529,11 @@ impl DefaultPost {
         };
         let cycle = if left { "tap_cycle_left" } else { "tap_cycle" };
         if end[2] > start[2] {
+            if let Some(Controller::LncX7(x7)) = &self.machine.controller
+                && x7.rigid_tapping_m29
+            {
+                self.emit(&["M28"])?;
+            }
             if d.declares(cycle) {
                 self.emit(&[d.code("cycles_off")?])?;
             } else if d.parentheses_comments {
@@ -2346,11 +2567,12 @@ impl DefaultPost {
         if !d.declares("tap_synchronized") && d.declares(cycle) {
             self.cycle_plane()?;
         }
-        if let Some(Controller::Fanuc0iMB(f)) = &self.machine.controller
-            && f.rigid_tapping_m29
-            && end[2] < start[2]
-            && rpm > 0.
-        {
+        let emit_m29 = match &self.machine.controller {
+            Some(Controller::Fanuc0iMB(f)) => f.rigid_tapping_m29,
+            Some(Controller::LncX7(x)) => x.rigid_tapping_m29,
+            None | Some(Controller::HaasNGC(_)) | Some(Controller::Carvera(_)) => false,
+        };
+        if emit_m29 && end[2] < start[2] && rpm > 0. {
             let speed = self.word(&d.speed_word, rpm, false)?;
             self.emit(&["M29", &speed])?;
         }
@@ -2486,6 +2708,25 @@ impl DefaultPost {
             self.emit(&["M30"])?;
             return self.emit(&["%"]);
         }
+        if let Some(Controller::LncX7(_)) = &self.machine.controller {
+            if self.spindle_on {
+                self.emit(&[d.code("spindle_off")?])?;
+            }
+            if self.coolant_mode != Coolant::Off {
+                self.emit(&[d.code("coolant_off")?])?;
+            }
+            self.emit(&["G53 G0 Z0."])?;
+            if self.x7.as_ref().is_some_and(|s| s.active_tool.is_some()) {
+                self.emit(&["G49"])?;
+                if let Some(s) = self.x7.as_mut() {
+                    s.active_tool = None;
+                }
+            }
+            self.emit(&["G28 G91 X0. Y0."])?;
+            self.emit(&["G90"])?;
+            self.emit(&["M30"])?;
+            return self.emit(&["%"]);
+        }
         for effect in ["spindle_off", "coolant_off", "length_off", "end"] {
             // Omit a stop only when this post knows the state is already off.
             if effect == "spindle_off" && !self.spindle_on {
@@ -2500,7 +2741,10 @@ impl DefaultPost {
             Some(Controller::HaasNGC(_)) => {
                 self.emit(&["%"])?;
             }
-            None | Some(Controller::Carvera(_)) | Some(Controller::Fanuc0iMB(_)) => {}
+            None
+            | Some(Controller::Carvera(_))
+            | Some(Controller::Fanuc0iMB(_))
+            | Some(Controller::LncX7(_)) => {}
         }
         Ok(())
     }

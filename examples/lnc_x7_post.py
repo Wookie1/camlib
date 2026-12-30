@@ -93,6 +93,13 @@ class X7Machine(ReferenceMachine):
     # X and Y together in a straight line: observe it on the machine and
     # declare it. Straight up/down G00 moves are straight on any setting.
     linear_xy_rapids: bool = False
+    program_number: int = 1001
+
+    def to_dict(self):
+        data = super().to_dict()
+        names = {f.name for f in dataclasses.fields(X7Machine)} - {f.name for f in dataclasses.fields(Machine)}
+        data['controller'] = dict(name='lnc_x7', **{k: data.pop(k) for k in sorted(names)})
+        return data
 
     def __post_init__(self):
         # ReferenceMachine's checks, except that rapids are G0 here (no
@@ -112,6 +119,8 @@ class X7Machine(ReferenceMachine):
                 'declare linear_xy_rapids=True only for a control whose G00 moves X and Y together in a straight '
                 'line (observed on the machine); otherwise use lnc_mill_post.py, which writes traverses as G01'
             )
+        if type(self.program_number) is not int or not 1 <= self.program_number <= 9999:
+            raise ValueError('program_number must be an integer in 1..9999')
         if self.traverse_feed_mm_min is not None or self.helices:
             raise ValueError('this post writes rapids as G0 (no traverse feed) and lowers helices')
         if self.arcs and self.max_sweep_rad > math.pi:
@@ -283,7 +292,8 @@ _AXES = ('X', 'Y', 'Z')
 
 class X7Post(LNCMillPost):
     version = 'x7-shop-2'
-    program_number = 1001
+    controller_name = 'lnc_x7'
+    program_number = None
     tool_zmin = {}  # tool number -> lowest Z written for it (filled by post_x7)
     tool_ops = ()  # the operation each tool change starts, in order (filled by post_x7)
     record_ops = None  # a list the first pass appends those operations to
@@ -377,7 +387,8 @@ class X7Post(LNCMillPost):
         self._early_spindle = None
         self._tool_names = {}
         self.emit('%')
-        self.emit(f'O{self.program_number:04d}')
+        number = self.machine.program_number if self.program_number is None else self.program_number
+        self.emit(f'O{number:04d}')
         m_code = _SHORT_CODE.sub(lambda m: f'{m.group(1)}0{m.group(2)}', self.machine.dialect.code('tool_change'))
         for setting in sorted(self.machine.tools, key=lambda s: s.number):
             tool = next((t for t in program.tools if t.id == setting.tool), None)
@@ -528,9 +539,13 @@ _HEADER = 'G90 G94 G17 G49 G40 G80'
 
 class X7Decoder(LNCMillDecoder):
     version = 'x7-shop-4'
+    controller_name = 'lnc_x7'
 
     def __init__(self, machine, program):
         super().__init__(machine, program)
+        self.opened = False
+        self.numbered = False
+        self.closed = False
         self.at_top = False
         self.top_xy = None
         self.early_spindle = None
@@ -539,6 +554,11 @@ class X7Decoder(LNCMillDecoder):
         self.changed = False
         self.motion = None  # the motion code in effect for blocks that leave it out
         self.feed = None  # the F word in effect for feed moves that leave it out
+
+    def validate_initialized(self):
+        super().validate_initialized()
+        if not self.opened or not self.numbered:
+            raise ValueError('LNC X7 percent/O framing is missing')
 
     @staticmethod
     def _check_words(body):
@@ -596,21 +616,38 @@ class X7Decoder(LNCMillDecoder):
             pending, self.pending_spindle = self.pending_spindle, None
             return super().read_line(pending, context)
         if body == '%':
-            if self.end_seen:
-                if getattr(self, 'closed', False):
+            if not self.opened:
+                self.opened = True
+            elif self.end_seen:
+                if self.closed:
                     raise ValueError('one % after M30')
                 self.closed = True
+            else:
+                raise ValueError('closing percent requires M30')
             return []
         if self.end_seen:
             raise ValueError('only % may follow M30')
+        if not self.opened:
+            raise ValueError('invalid LNC X7 program framing: expected opening %')
         if '(' in body or ')' in body or ';' in body or '%' in body:
             raise ValueError('unsupported LNC comment or block syntax')
+        if not body:
+            if self.homed:
+                raise ValueError('only G90 and M30 may follow G28')
+            return []
         is_o_num = body.startswith('O') and _O_NUM.fullmatch(body) is not None
-        pieces = () if is_o_num else self._check_words(body)
+        if is_o_num:
+            if self.homed:
+                raise ValueError('only G90 and M30 may follow G28')
+            if self.numbered or int(body[1:]) != self.machine.program_number:
+                raise ValueError('unexpected O number')
+            self.numbered = True
+            return []
+        if not self.numbered:
+            raise ValueError('LNC X7 O number required')
+        pieces = self._check_words(body)
         if self.homed and body not in ('G90', 'M30'):
             raise ValueError('only G90 and M30 may follow G28')
-        if is_o_num:
-            return []
         if body == _HEADER:
             # The shop's one-block start modes, read one code at a time.
             out = []
@@ -757,7 +794,7 @@ def tool_zmin(nc_text):
     return zmin
 
 
-def post_x7(job, setup, *, machine, path, accept, program_number=1001):
+def post_x7(job, setup, *, machine, path, accept, program_number=None):
     """Post twice; only the second, final program is written to path.
 
     The first pass, to a private temporary file, finds each tool's lowest Z
@@ -765,6 +802,10 @@ def post_x7(job, setup, *, machine, path, accept, program_number=1001):
     spindle start. accept is passed to Job.post_nc unchanged: name every
     finding you accept (for example {'unchecked_machine'}), or pass () to
     accept none."""
+    if program_number is None:
+        program_number = machine.program_number
+    elif program_number != machine.program_number:
+        machine = dataclasses.replace(machine, program_number=program_number)
     ops, spindles = [], []
     first = type(
         'X7PostFirst',

@@ -72,7 +72,7 @@ It never connects to a machine.
 
 - [Rust posting](posts.md#posting-without-python-rust-webassembly) of lathe setups, of a head
   that swivels, of a tool that turns while it cuts, and of any rotary mode but `joints`. Of the controller posts, Haas NGC 2020,
-  Makera Carvera and FANUC 0i-MB run in Rust; the others are Python.
+  Makera Carvera, FANUC 0i-MB and LNC M5800 / SYIL X7 (`lnc_x7`) run in Rust; the others are Python.
 
 Unsupported tool and operation combinations and impossible dimensions are refused
 before any motion.
