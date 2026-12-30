@@ -19,6 +19,103 @@ import re
 import sys
 
 
+def _face_wires_raw(face_shape):
+    """Unique TopoDS_Wire subshapes of one face without CadQuery's IndexedMap list wrapper."""
+    from OCP.TopAbs import TopAbs_WIRE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    wires = []
+    explorer = TopExp_Explorer(face_shape, TopAbs_WIRE)
+    while explorer.More():
+        wire = TopoDS.Wire(explorer.Current())
+        explorer.Next()
+        if not any(wire.IsSame(seen) for seen in wires):
+            wires.append(wire)
+    return wires
+
+
+def _face_edges_raw(face_shape):
+    """Unique TopoDS_Edge subshapes of one face in O(E) without CadQuery's IndexedMap list wrapper."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    edges = []
+    seams = []
+    explorer = TopExp_Explorer(face_shape, TopAbs_EDGE)
+    while explorer.More():
+        edge = TopoDS.Edge(explorer.Current())
+        explorer.Next()
+        if BRep_Tool.IsClosed_s(edge, face_shape):
+            if any(edge.IsSame(seen) for seen in seams):
+                continue
+            seams.append(edge)
+        edges.append(edge)
+    return edges
+
+
+def _face_max_tolerance(face_shape):
+    """Maximum vertex/edge/face BRep tolerance of a single face without allocating entity lists."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    tolerance = BRep_Tool.Tolerance_s(face_shape)
+    for kind, cast in ((TopAbs_VERTEX, TopoDS.Vertex), (TopAbs_EDGE, TopoDS.Edge)):
+        explorer = TopExp_Explorer(face_shape, kind)
+        while explorer.More():
+            tol = BRep_Tool.Tolerance_s(cast(explorer.Current()))
+            if tol > tolerance:
+                tolerance = tol
+            explorer.Next()
+    return tolerance
+
+
+def _tessellate_planar_solid(
+    shape, *, tolerance=0.005, max_facets=None, cancel=None, owners=None, cancel_message="CAD surface export cancelled"
+):
+    """Tessellate a planar-faced solid in one whole-solid mesh pass on a private BRep copy."""
+    import cadquery as cq
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_REVERSED
+    from OCP.TopLoc import TopLoc_Location
+
+    copy = cq.Shape.cast(BRepBuilderAPI_Copy(shape.wrapped, True, False).Shape())
+    BRepMesh_IncrementalMesh(copy.wrapped, tolerance, True, 0.1)
+    triangles = []
+    for face in copy.Faces():
+        if cancel is not None and cancel():
+            raise ValueError(cancel_message)
+        loc = TopLoc_Location()
+        poly = BRep_Tool.Triangulation_s(face.wrapped, loc)
+        if poly is None:
+            continue
+        count = poly.NbTriangles()
+        if max_facets is not None and len(triangles) + count > max_facets:
+            raise ValueError("surface exceeds max_facets")
+        trsf = None if loc.IsIdentity() else loc.Transformation()
+        if trsf is None:
+            nodes = [None] + [tuple(poly.Node(i).Coord()) for i in range(1, poly.NbNodes() + 1)]
+        else:
+            nodes = [None] + [tuple(poly.Node(i).Transformed(trsf).Coord()) for i in range(1, poly.NbNodes() + 1)]
+        if face.wrapped.Orientation() == TopAbs_REVERSED:
+            for i in range(1, count + 1):
+                n1, n2, n3 = poly.Triangle(i).Get()
+                triangles.append((nodes[n1], nodes[n3], nodes[n2]))
+        else:
+            for i in range(1, count + 1):
+                n1, n2, n3 = poly.Triangle(i).Get()
+                triangles.append((nodes[n1], nodes[n2], nodes[n3]))
+        if owners is not None:
+            owners.extend([face] * count)
+    return triangles
+
+
 def export_face_surfaces(shape, faces, *, source=None, max_error_mm=0.005, max_facets=None, cancel=None):
     """The solid's surface in two: ``faces`` (faces of ``shape``) and all the others, each a ``SurfaceMesh``, for
     ``MultiaxisFinish(surface=..., part=...)`` and ``MultiaxisContour``. Both are of the one watertight mesh
@@ -41,12 +138,13 @@ def export_face_surfaces(shape, faces, *, source=None, max_error_mm=0.005, max_f
     held = {}
     for triangle, face in zip(mesh.triangles, owners):
         held.setdefault(face.hashCode(), (face, []))[1].append(triangle)
+    own_meta = [(other.geomType(), len(_face_edges_raw(other.wrapped)), other.Area(), other.Center()) for other in own]
     parts = {True: [], False: []}
     chosen = set(chosen)
     for face, triangles in held.values():
         if cancel is not None and cancel():
             raise ValueError("CAD surface export cancelled")
-        parts[_face_of(face, triangles, own, mesh.surface_error_mm) in chosen].extend(triangles)
+        parts[_face_of(face, triangles, own, own_meta, mesh.surface_error_mm) in chosen].extend(triangles)
     if not parts[True]:
         raise ValueError("the faces have no facets at the requested error")
     out = [
@@ -58,19 +156,19 @@ def export_face_surfaces(shape, faces, *, source=None, max_error_mm=0.005, max_f
     return out[0], out[1]
 
 
-def _face_of(face, triangles, own, error_mm):
+def _face_of(face, triangles, own, own_meta, error_mm):
     """Which of the solid's ``own`` faces a face of its meshed copy is, or is a piece of: the one all its facets lie
     on. A copy's face that was not divided nor turned is told by its number of edges, centre and area."""
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
     import cadquery as cq
 
-    centre, area, edges = face.Center(), face.Area(), len(face.Edges())
-    for i, other in enumerate(own):
+    geom, edges, area, centre = face.geomType(), len(_face_edges_raw(face.wrapped)), face.Area(), face.Center()
+    for i, (other_geom, other_edges, other_area, other_centre) in enumerate(own_meta):
         if (
-            other.geomType() == face.geomType()
-            and len(other.Edges()) == edges
-            and abs(other.Area() - area) <= 1e-9 * (1 + area)
-            and (other.Center() - centre).Length <= 1e-9 * (1 + centre.Length)
+            other_geom == geom
+            and other_edges == edges
+            and abs(other_area - area) <= 1e-9 * (1 + area)
+            and (other_centre - centre).Length <= 1e-9 * (1 + centre.Length)
         ):
             return i
 
@@ -127,7 +225,8 @@ def export_surface_mesh(shape, *, source=None, max_error_mm=0.005, max_facets=No
     if not isinstance(shape, cq.Shape) or not shape.isValid() or not shape.Solids():
         raise ValueError("surface export needs valid CadQuery solids")
     faces = shape.Faces()
-    if any(face.geomType() != "PLANE" for face in faces) or any(edge.geomType() != "LINE" for edge in shape.Edges()):
+    edges = shape.Edges()
+    if any(face.geomType() != "PLANE" for face in faces) or any(edge.geomType() != "LINE" for edge in edges):
         from ._cad_surface import export_curved_solid
 
         return export_curved_solid(
@@ -135,21 +234,12 @@ def export_surface_mesh(shape, *, source=None, max_error_mm=0.005, max_facets=No
         )
     tolerance = max(
         [BRep_Tool.Tolerance_s(v.wrapped) for v in shape.Vertices()]
-        + [BRep_Tool.Tolerance_s(e.wrapped) for e in shape.Edges()]
+        + [BRep_Tool.Tolerance_s(e.wrapped) for e in edges]
         + [BRep_Tool.Tolerance_s(f.wrapped) for f in faces]
     )
-    triangles = []
-    for face in faces:
-        vertices, indices = face.tessellate(0.005)
-        triangles.extend(tuple(tuple(vertices[i].toTuple()) for i in tri) for tri in indices)
-        if _owners is not None:
-            _owners.extend([face] * len(indices))
-        if max_facets is not None and len(triangles) > max_facets:
-            raise ValueError("surface exceeds max_facets")
-        if cancel is not None and cancel():
-            raise ValueError("CAD surface export cancelled")
     if 2 * tolerance + 1e-9 > max_error_mm:
         raise ValueError("CAD topology error exceeds requested surface error")
+    triangles = _tessellate_planar_solid(shape, tolerance=0.005, max_facets=max_facets, cancel=cancel, owners=_owners)
     return SurfaceMesh(
         triangles,
         2 * tolerance + 1e-9,
@@ -184,8 +274,9 @@ def export_stock_mesh(shape, *, cancel=None):
         shape = shape.val()
     if not isinstance(shape, cq.Shape) or not shape.isValid() or not shape.Solids():
         raise ValueError("stock export needs a valid CadQuery solid")
+    faces = shape.Faces()
     curved = sorted(
-        {f.geomType() for f in shape.Faces() if f.geomType() != "PLANE"}
+        {f.geomType() for f in faces if f.geomType() != "PLANE"}
         | {e.geomType() for e in shape.Edges() if e.geomType() != "LINE"}
     )
     if curved:
@@ -193,12 +284,9 @@ def export_stock_mesh(shape, *, cancel=None):
             f"stock export takes planar faces and straight edges only (found {', '.join(curved)}): "
             "facets of curved faces can cut inside the stock; give a mesh that contains it"
         )
-    triangles = []
-    for face in shape.Faces():
-        vertices, indices = face.tessellate(0.005)
-        triangles.extend(tuple(tuple(vertices[i].toTuple()) for i in tri) for tri in indices)
-        if cancel is not None and cancel():
-            raise ValueError("CAD stock export cancelled")
+    triangles = _tessellate_planar_solid(
+        shape, tolerance=0.005, cancel=cancel, cancel_message="CAD stock export cancelled"
+    )
     return StockMesh.from_triangles(triangles)
 
 
@@ -390,7 +478,6 @@ def _hemisphere_facets(center, radius, budget, max_facets):
 def export_floor(face, *, name, source, chord_error_mm=0.001):
     import cadquery as cq
     import OCP
-    from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.BRepTools import BRepTools_WireExplorer
     from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
@@ -405,21 +492,17 @@ def export_floor(face, *, name, source, chord_error_mm=0.001):
     if not math.isfinite(chord_error_mm) or not 0 < chord_error_mm <= 0.1:
         raise ValueError("chord_error_mm must be in (0, 0.1]")
 
-    outer_wire = face.outerWire()
-    wires = [outer_wire] + [w for w in face.Wires() if not w.isSame(outer_wire)]
+    outer_wire = face.outerWire().wrapped
+    wires = [outer_wire] + [w for w in _face_wires_raw(face.wrapped) if not w.IsSame(outer_wire)]
     joining_error = 0.0
     arc_error = 0.0
     curve_types = {}
-    topology_tolerance = max(
-        [BRep_Tool.Tolerance_s(v.wrapped) for v in face.Vertices()]
-        + [BRep_Tool.Tolerance_s(e.wrapped) for e in face.Edges()]
-        + [BRep_Tool.Tolerance_s(face.wrapped)]
-    )
+    topology_tolerance = _face_max_tolerance(face.wrapped)
 
     def sample_wire(wire):
         nonlocal joining_error, arc_error
         points = []
-        explorer = BRepTools_WireExplorer(wire.wrapped)
+        explorer = BRepTools_WireExplorer(wire)
         while explorer.More():
             edge = cq.Edge(explorer.Current())
             adaptor = BRepAdaptor_Curve(edge.wrapped)
@@ -495,7 +578,6 @@ def export_floor_region(face, *, name, source, work_frame=None, max_error_mm=0.0
     A valid region is not a certificate of cutter access above its floor.
     """
     import cadquery as cq
-    from OCP.BRep import BRep_Tool
 
     started = time.perf_counter()
     if not isinstance(face, cq.Face) or not face.isValid() or face.geomType() != "PLANE":
@@ -512,11 +594,7 @@ def export_floor_region(face, *, name, source, work_frame=None, max_error_mm=0.0
     normal = face.normalAt()
     if math.hypot(normal.x, normal.y) > 1e-12:
         raise ValueError("analytic floor export requires a floor parallel to work XY")
-    topology_tolerance = max(
-        [BRep_Tool.Tolerance_s(v.wrapped) for v in face.Vertices()]
-        + [BRep_Tool.Tolerance_s(e.wrapped) for e in face.Edges()]
-        + [BRep_Tool.Tolerance_s(face.wrapped)]
-    )
+    topology_tolerance = _face_max_tolerance(face.wrapped)
     numerical = max(1e-9, 512 * sys.float_info.epsilon * max(1.0, *map(abs, _geometric_bounds(face))))
     region = _analytic_floor_region(
         face,
@@ -593,12 +671,12 @@ def deburr_levels(
     analyse = BRepOffset_Analyse(solid.wrapped, math.radians(tangent_tolerance_deg))
 
     def tangent(edge):
-        intervals = analyse.Type(edge.wrapped)
+        intervals = analyse.Type(edge)
         # Size(), not truthiness: OCP 8's interval list is falsy when it has items.
         return intervals.Size() > 0 and all(i.Type() == ChFiDS_TypeOfConcavity.ChFiDS_Tangential for i in intervals)
 
     def polyline(edge):
-        sampler = GCPnts_QuasiUniformDeflection(BRepAdaptor_Curve(edge.wrapped), max_error_mm)
+        sampler = GCPnts_QuasiUniformDeflection(BRepAdaptor_Curve(edge), max_error_mm)
         if not sampler.IsDone() or sampler.NbPoints() < 2:
             raise ValueError("deburr_levels could not sample a tangent boundary edge")
         return tuple((p.X(), p.Y()) for p in (sampler.Value(i) for i in range(1, sampler.NbPoints() + 1)))
@@ -619,7 +697,9 @@ def deburr_levels(
             max_error_mm=max_error_mm,
             cancel=cancel,
         )
-        broken = [DeburrBrokenEdge(polyline(edge), max_error_mm) for edge in face.Edges() if tangent(edge)]
+        broken = [
+            DeburrBrokenEdge(polyline(edge), max_error_mm) for edge in _face_edges_raw(face.wrapped) if tangent(edge)
+        ]
         for group in groups:
             if abs(group[0] - z) <= level_tolerance_mm:
                 group[1].append(region)
@@ -956,8 +1036,8 @@ def _analytic_floor_region(
     from OCP.TopAbs import TopAbs_REVERSED
     from .planar import Boundary, Component, PlanarRegion
 
-    outer = face.outerWire()
-    wires = [outer] + [w for w in face.Wires() if not w.isSame(outer)]
+    outer = face.outerWire().wrapped
+    wires = [outer] + [w for w in _face_wires_raw(face.wrapped) if not w.IsSame(outer)]
     joining_error = 0.0
     chord_error = 0.0
     segments = 0
@@ -969,7 +1049,7 @@ def _analytic_floor_region(
         nonlocal joining_error, chord_error, segments
         vertices = []
         previous_end = None
-        explorer = BRepTools_WireExplorer(wire.wrapped)
+        explorer = BRepTools_WireExplorer(wire)
         while explorer.More():
             _fixture_cancel(cancel)
             edge = explorer.Current()
