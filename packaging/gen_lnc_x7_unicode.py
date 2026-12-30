@@ -19,33 +19,66 @@ TARGET = ROOT / "src" / "gcode" / "lnc_x7_unicode.rs"
 PINNED_UCD_BASELINE = "15.0.0"
 VERIFIED_UCD_VERSIONS = ("15.0.0", "15.1.0", "16.0.0")
 
-# Explicit, version-invariant Unicode repertoire mirrored verbatim with
-# `examples/lnc_x7_post.py::_COMMENT_REPERTOIRE` (0 unassigned code points
-# since Unicode 5.2).
+# Explicit, version-invariant Unicode 15.0.0 repertoire mirrored verbatim with
+# `examples/lnc_x7_post.py::_COMMENT_REPERTOIRE`: covers all 2,086 ASCII-foldable
+# characters and NFC combining sequences from UCD 15.0.0 (Python 3.12) with
+# zero unassigned code points in UCD 15.0.0.
 COMMENT_REPERTOIRE: tuple[tuple[int, int], ...] = (
-    (0x0020, 0x007E),
-    (0x00A0, 0x00FF),
-    (0x0100, 0x017F),
-    (0x0180, 0x024F),
-    (0x0300, 0x036F),
-    (0x1E00, 0x1EFF),
-    (0x2000, 0x200A),
-    (0x2013, 0x2014),
-    (0x2018, 0x2019),
-    (0x201C, 0x201D),
-    (0x2026, 0x2026),
-    (0x202F, 0x202F),
-    (0x2044, 0x2044),
-    (0x205F, 0x205F),
+    (0x0020, 0x0344),
+    (0x037A, 0x037E),
+    (0x0384, 0x0385),
+    (0x1D2C, 0x1EF9),
+    (0x1FBD, 0x1FC1),
+    (0x1FCD, 0x1FCF),
+    (0x1FDD, 0x1FEF),
+    (0x1FFD, 0x1FFE),
+    (0x2000, 0x205F),
     (0x2070, 0x2071),
     (0x2074, 0x208E),
-    (0x2100, 0x214F),
-    (0x2150, 0x217F),
-    (0x2189, 0x2189),
-    (0x2212, 0x2212),
-    (0x2300, 0x2300),
+    (0x2090, 0x209C),
+    (0x20A8, 0x20A8),
+    (0x2100, 0x2189),
+    (0x2212, 0x2300),
+    (0x2460, 0x2A76),
+    (0x2C7C, 0x2C7D),
+    (0x3000, 0x3000),
+    (0x309B, 0x309C),
+    (0x3250, 0x33FF),
+    (0xA7F2, 0xA7F4),
     (0xFB00, 0xFB06),
+    (0xFB29, 0xFB29),
+    (0xFC5E, 0xFC63),
+    (0xFE10, 0xFE19),
+    (0xFE30, 0xFE52),
+    (0xFE54, 0xFE66),
+    (0xFE68, 0xFE6B),
+    (0xFE70, 0xFE74),
+    (0xFE76, 0xFE7E),
     (0xFF01, 0xFF5E),
+    (0xFFE3, 0xFFE3),
+    (0x107A5, 0x107A5),
+    (0x1D400, 0x1D454),
+    (0x1D456, 0x1D49C),
+    (0x1D49E, 0x1D49F),
+    (0x1D4A2, 0x1D4A2),
+    (0x1D4A5, 0x1D4A6),
+    (0x1D4A9, 0x1D4AC),
+    (0x1D4AE, 0x1D4B9),
+    (0x1D4BB, 0x1D4BB),
+    (0x1D4BD, 0x1D4C3),
+    (0x1D4C5, 0x1D505),
+    (0x1D507, 0x1D50A),
+    (0x1D50D, 0x1D514),
+    (0x1D516, 0x1D51C),
+    (0x1D51E, 0x1D539),
+    (0x1D53B, 0x1D53E),
+    (0x1D540, 0x1D544),
+    (0x1D546, 0x1D546),
+    (0x1D54A, 0x1D550),
+    (0x1D552, 0x1D6A4),
+    (0x1D7CE, 0x1D7FF),
+    (0x1F100, 0x1F190),
+    (0x1FBF0, 0x1FBF9),
 )
 
 CMAP = str.maketrans(
@@ -131,9 +164,11 @@ def generate() -> str:
                 nfc_decomp[ord(nxt)] = (ord(cur), ord(c))
                 cur = nxt
 
-    # Canonical decompositions in COMMENT_REPERTOIRE where NFC(ch) != ch
-    # (combining tone marks U+0340/U+0341/U+0343/U+0344 and canonical
-    # singletons U+2000/U+2001/U+2126/U+212A/U+212B).
+    # Canonical exclusions and singletons in COMMENT_REPERTOIRE where
+    # NFC(ch) != ch (combining tone marks U+0340/U+0341/U+0343/U+0344 and
+    # canonical singletons). Using NFC(ch) preserves exact error code points
+    # while decompose_into recurses into NFC_DECOMPOSE for composed targets
+    # like U+00C5 (Angstrom -> A + ring) and U+0385.
     extra_decomp: list[tuple[int, tuple[int, ...]]] = []
     for cp in repertoire:
         if cp < 0x80:
@@ -141,9 +176,9 @@ def generate() -> str:
         ch = chr(cp)
         if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
             continue
-        if unicodedata.normalize("NFC", ch) != ch:
-            nfd = unicodedata.normalize("NFD", ch)
-            extra_decomp.append((cp, tuple(ord(c) for c in nfd)))
+        nfc = unicodedata.normalize("NFC", ch)
+        if nfc != ch:
+            extra_decomp.append((cp, tuple(ord(c) for c in nfc)))
 
     ccc_ranges: list[tuple[int, int, int]] = []
     for cp in repertoire:

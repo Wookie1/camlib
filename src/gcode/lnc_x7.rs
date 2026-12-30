@@ -910,6 +910,8 @@ mod unicode_comment_tests {
             ("A\u{0340}", "A"),
             ("u\u{0344}", "U"),
             ("Op \u{2162}…", "OP III..."),
+            ("Drill 5㎜", "DRILL 5MM"),
+            ("Tool ①", "TOOL 1"),
             ("1½\" drill (short)", "1 1/2\" DRILL [SHORT]"),
             ("café naïve ß", "CAFE NAIVE SS"),
         ] {
@@ -921,7 +923,7 @@ mod unicode_comment_tests {
         }
 
         // Uncomposed combining marks (no NFC composition with preceding char)
-        // and code points outside the version-invariant comment repertoire
+        // and code points outside the pinned Unicode 15.0.0 comment repertoire
         // (such as Unicode 16.0 astral legacy-computing glyphs) must be refused.
         for bad in [
             "Drill 1\u{0301}",
@@ -936,8 +938,6 @@ mod unicode_comment_tests {
             "-\u{0301}",
             "End\u{0308} mill",
             "Drill \u{1CCD6}",
-            "Drill \u{1FBF0}",
-            "Drill \u{2260} 1",
             "\u{2126}",
             "エンドミル",
         ] {
