@@ -936,3 +936,304 @@ fn an_operation_that_cannot_rise_to_its_clearance_from_where_the_run_starts_says
         "{error}"
     );
 }
+
+fn control_events(m: &StreamManifest, frames: &[Vec<u8>]) -> Vec<(String, String, Value)> {
+    frames
+        .iter()
+        .filter(|f| u16::from_le_bytes([f[10], f[11]]) == 7)
+        .map(|f| {
+            let c = decode_operation_control(m, f, DEFAULT_FRAME_LIMIT).unwrap();
+            (
+                c["operation"].as_str().unwrap().to_string(),
+                c["stage"].as_str().unwrap().to_string(),
+                c["events"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn post_only_register_changes_hit_cache_and_rebind_prefix_events() {
+    use camlib::motion::Event;
+
+    let directory = Directory::new();
+    let base = manifest();
+    let (_, _, cold_reports) = execute(base.clone(), directory.options());
+    assert_eq!(cold_reports[0]["report"]["regeneration"]["cache_hit"], false);
+
+    for (tn, hr, wo) in [(7, 1, 1), (1, 9, 1), (1, 1, 3), (7, 9, 3)] {
+        let mut changed = base.clone();
+        let Operation::Facing(p) = &mut changed.operations[0] else {
+            panic!("fixture");
+        };
+        p.tool_number = tn;
+        p.length_register = hr;
+        p.work_offset = wo;
+
+        let (_, warm_frames, warm_reports) = execute(changed.clone(), directory.options());
+        assert_eq!(
+            warm_reports[0]["report"]["regeneration"]["cache_hit"], true,
+            "expected cache hit for ({tn}, {hr}, {wo})"
+        );
+        assert_eq!(
+            warm_reports[0]["report"]["regeneration"]["computed_sweeps"],
+            0
+        );
+
+        let ref_frames = uncached(&changed).unwrap();
+        assert_eq!(consumed(&changed, &warm_frames), consumed(&changed, &ref_frames));
+        assert_eq!(
+            control_events(&changed, &warm_frames),
+            control_events(&changed, &ref_frames)
+        );
+        let begin_events: Vec<Event> = serde_json::from_value(
+            control_events(&changed, &warm_frames)
+                .into_iter()
+                .find(|(_, stage, _)| stage == "begin")
+                .unwrap()
+                .2,
+        )
+        .unwrap();
+        assert!(begin_events.iter().any(|e| matches!(
+            e,
+            Event::WorkOffset { number } if *number == wo
+        )));
+        assert!(begin_events.iter().any(|e| matches!(
+            e,
+            Event::ToolChange {
+                tool,
+                number,
+                length_register,
+                ..
+            } if tool == "face8" && *number == tn && *length_register == hr
+        )));
+    }
+
+    // AdaptivePocket (flattened serde layout) also hits and rebinds cleanly.
+    let adapt_dir = Directory::new();
+    let mut adapt: StreamManifest =
+        serde_json::from_str(include_str!("../fixtures/operations/adaptive-pocket.json")).unwrap();
+    let (_, _, cold_adapt) = execute(adapt.clone(), adapt_dir.options());
+    assert_eq!(cold_adapt[0]["report"]["regeneration"]["cache_hit"], false);
+    let Operation::AdaptivePocket(p) = &mut adapt.operations[0] else {
+        panic!("adaptive fixture");
+    };
+    p.pocket.tool_number = 25;
+    p.pocket.length_register = 26;
+    p.pocket.work_offset = 2;
+    let (_, warm_adapt, warm_adapt_reports) = execute(adapt.clone(), adapt_dir.options());
+    assert_eq!(
+        warm_adapt_reports[0]["report"]["regeneration"]["cache_hit"],
+        true
+    );
+    let ref_adapt = uncached(&adapt).unwrap();
+    assert_eq!(consumed(&adapt, &warm_adapt), consumed(&adapt, &ref_adapt));
+    assert_eq!(
+        control_events(&adapt, &warm_adapt),
+        control_events(&adapt, &ref_adapt)
+    );
+}
+
+#[test]
+fn invalid_post_registers_are_refused_before_cache_hit() {
+    let directory = Directory::new();
+    let base = manifest();
+    let (_, _, cold) = execute(base.clone(), directory.options());
+    assert_eq!(cold[0]["report"]["regeneration"]["saved"], true);
+
+    for (tn, hr, wo, expected) in [
+        (0, 1, 1, "tool_number and length_register must be positive"),
+        (1, 0, 1, "tool_number and length_register must be positive"),
+        (1, 1, 0, "work_offset 0 must be 1..9"),
+        (1, 1, 10, "work_offset 10 must be 1..9"),
+    ] {
+        let mut bad = base.clone();
+        let Operation::Facing(p) = &mut bad.operations[0] else {
+            panic!("fixture");
+        };
+        p.tool_number = tn;
+        p.length_register = hr;
+        p.work_offset = wo;
+        let mut producer = StreamProducer::new(bad).unwrap();
+        let mut sent = 0usize;
+        let err = regeneration::run(
+            &mut producer,
+            directory.options(),
+            &AtomicBool::new(false),
+            |_| {
+                sent += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains(expected), "got: {err}");
+        assert_eq!(sent, 0);
+        assert_eq!(producer.completed(), 0);
+    }
+}
+
+#[test]
+fn probe_operations_miss_cache_when_registers_change() {
+    use serde_json::json;
+
+    let make = |tn: u32, hr: u32, wo: u8| -> StreamManifest {
+        let mut m = manifest();
+        m.run.id = "probe-run".into();
+        m.stock.height_mut().unwrap().max_mm = [40., 30., 10.];
+        m.tools = vec![
+            serde_json::from_value(json!({
+                "id": "probe",
+                "cutter": {
+                    "id": "stylus",
+                    "shape": {"kind": "probe"},
+                    "diameter_mm": 4.,
+                    "cutting_length_mm": 4.,
+                    "overall_length_mm": 110.,
+                    "shank_diameter_mm": 3.,
+                    "flutes": 1,
+                    "center_cutting": false
+                },
+                "stickout_mm": 50.,
+                "gauge_length_mm": 110.,
+                "holders": [{"z_min_mm": 50., "z_max_mm": 110., "radius_min_mm": 20., "radius_max_mm": 20.}]
+            }))
+            .unwrap(),
+        ];
+        m.operations = vec![
+            serde_json::from_value(json!({
+                "kind": "probe",
+                "id": "corner",
+                "tool": "probe",
+                "tool_number": tn,
+                "length_register": hr,
+                "work_offset": wo,
+                "clearance_z_mm": 20.,
+                "feature": {
+                    "kind": "outside_corner",
+                    "corner_mm": [0., 0.],
+                    "z_mm": 5.,
+                    "material": [1, 1],
+                    "inset_mm": 5.,
+                    "clearance_mm": 5.
+                },
+                "search_mm": 2.,
+                "position_feed_mm_min": 1000.,
+                "measure_feed_mm_min": 100.,
+                "return_feed_mm_min": 1000.,
+                "result": {"kind": "work_offset", "number": 1}
+            }))
+            .unwrap(),
+        ];
+        m.initial_position_mm = [0., 0., 50.];
+        m
+    };
+
+    let directory = Directory::new();
+    let (_, _, cold) = execute(make(1, 1, 1), directory.options());
+    assert_eq!(cold[0]["report"]["regeneration"]["cache_hit"], false);
+    let (_, _, same) = execute(make(1, 1, 1), directory.options());
+    assert_eq!(same[0]["report"]["regeneration"]["cache_hit"], true);
+    for (tn, hr, wo) in [(2, 1, 1), (1, 2, 1), (1, 1, 2)] {
+        let (_, _, changed) = execute(make(tn, hr, wo), directory.options());
+        assert_eq!(
+            changed[0]["report"]["regeneration"]["cache_hit"], false,
+            "probe must miss cache when registers change to ({tn}, {hr}, {wo})"
+        );
+    }
+}
+
+#[test]
+fn tampered_non_prefix_register_events_are_refused() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let rewrite = |mutate: fn(&mut Vec<Value>)| -> (String, usize) {
+        let directory = Directory::new();
+        let m = manifest();
+        execute(m.clone(), directory.options());
+        let folder = directory.0.join("camlib-regeneration-v1");
+        let index = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".index.json"))
+            .unwrap();
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+        let old = folder.join(format!(
+            "{}.{}.jsonl",
+            data["key"].as_str().unwrap(),
+            data["sha256"].as_str().unwrap()
+        ));
+        let original = std::fs::read(old).unwrap();
+        let mut lines: Vec<Value> = original
+            .split(|b| *b == b'\n')
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::from_slice(s).unwrap())
+            .collect();
+        mutate(&mut lines);
+        let mut bytes = vec![];
+        for line in lines {
+            serde_json::to_writer(&mut bytes, &line).unwrap();
+            bytes.push(b'\n');
+        }
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let path = folder.join(format!(
+            "{}.{}.jsonl",
+            data["key"].as_str().unwrap(),
+            digest
+        ));
+        std::fs::write(path, &bytes).unwrap();
+        data["sha256"] = digest.into();
+        data["bytes"] = (bytes.len() as u64).into();
+        std::fs::write(index, serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut producer = StreamProducer::new(m).unwrap();
+        let mut sent = 0usize;
+        let err = regeneration::run(
+            &mut producer,
+            directory.options(),
+            &AtomicBool::new(false),
+            |_| {
+                sent += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        (err, sent)
+    };
+
+    let (err, sent) = rewrite(|lines| {
+        lines
+            .last_mut()
+            .unwrap()["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind": "work_offset", "number": 2}));
+    });
+    assert!(err.contains("unexpected register transfer"), "{err}");
+    assert_eq!(sent, 0);
+
+    let (err, sent) = rewrite(|lines| {
+        lines[0]["start_events"] = json!([{"kind": "work_offset", "number": 2}]);
+    });
+    assert!(err.contains("unexpected register transfer"), "{err}");
+    assert_eq!(sent, 0);
+
+    let (err, _sent) = rewrite(|lines| {
+        lines[1]["events"] = json!([{
+            "kind": "tool_change",
+            "tool": "face8",
+            "number": 9,
+            "length_register": 9,
+            "position_after_mm": [0., 0., 8.]
+        }]);
+    });
+    assert!(err.contains("unexpected register transfer"), "{err}");
+
+    let (err, sent) = rewrite(|lines| {
+        lines[0]["events"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| e["kind"] != "work_offset");
+    });
+    assert!(err.contains("missing work offset or tool change"), "{err}");
+    assert_eq!(sent, 0);
+}

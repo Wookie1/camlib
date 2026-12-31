@@ -93,8 +93,11 @@ operation's input digest and cache key. See
 [Operations](operations/supplied-toolpath.md) for the rules.
 
 `job.regenerate(cache)` yields motion, stock and operation updates as they are
-computed (and planning progress when asked, see [Planning progress](#planning-progress)). A `RegenerationCache` reuses operations whose inputs did not change
-and recomputes the rest. `examples/cadquery_job.py` shows the same job built
+computed (and planning progress when asked, see [Planning progress](#planning-progress)). A `RegenerationCache` reuses cache-supported milling and thermal operations whose planning inputs did not change
+and recomputes the rest; for cache-supported non-probe milling and thermal
+operations, changes only to post-only controller registers (`tool_number`,
+`length_register`, `work_offset`) still hit the cache and rebind the prefix
+events while posting, decoding and verifying freshly. `examples/cadquery_job.py` shows the same job built
 from a CadQuery solid (pocket floor selected from the CAD face).
 
 ## Planning progress
