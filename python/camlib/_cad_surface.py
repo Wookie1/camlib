@@ -21,6 +21,88 @@ from collections import Counter
 from fractions import Fraction
 import math
 import time
+from types import SimpleNamespace
+
+_OCP_HOT = None
+
+
+def _ocp_hot():
+    """Lazily cache OCP symbols used on per-face/per-edge hot paths without top-level OCP imports."""
+    global _OCP_HOT
+    if _OCP_HOT is None:
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepAdaptor import BRepAdaptor_Curve2d, BRepAdaptor_Surface
+        from OCP.BRepTools import BRepTools_WireExplorer
+        from OCP.GeomAbs import (
+            GeomAbs_BezierCurve,
+            GeomAbs_BezierSurface,
+            GeomAbs_BSplineCurve,
+            GeomAbs_BSplineSurface,
+            GeomAbs_Circle,
+            GeomAbs_Cone,
+            GeomAbs_Cylinder,
+            GeomAbs_Ellipse,
+            GeomAbs_Hyperbola,
+            GeomAbs_Line,
+            GeomAbs_OffsetCurve,
+            GeomAbs_OffsetSurface,
+            GeomAbs_Parabola,
+            GeomAbs_Plane,
+            GeomAbs_Sphere,
+            GeomAbs_SurfaceOfExtrusion,
+            GeomAbs_SurfaceOfRevolution,
+            GeomAbs_Torus,
+        )
+        from OCP.TopAbs import TopAbs_EDGE, TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_WIRE
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopLoc import TopLoc_Location
+        from OCP.TopoDS import TopoDS
+
+        _OCP_HOT = SimpleNamespace(
+            BRep_Tool=BRep_Tool,
+            BRepAdaptor_Curve2d=BRepAdaptor_Curve2d,
+            BRepAdaptor_Surface=BRepAdaptor_Surface,
+            BRepTools_WireExplorer=BRepTools_WireExplorer,
+            GeomAbs_BezierCurve=GeomAbs_BezierCurve,
+            GeomAbs_BezierSurface=GeomAbs_BezierSurface,
+            GeomAbs_BSplineCurve=GeomAbs_BSplineCurve,
+            GeomAbs_BSplineSurface=GeomAbs_BSplineSurface,
+            GeomAbs_Circle=GeomAbs_Circle,
+            GeomAbs_Cone=GeomAbs_Cone,
+            GeomAbs_Cylinder=GeomAbs_Cylinder,
+            GeomAbs_Ellipse=GeomAbs_Ellipse,
+            GeomAbs_Hyperbola=GeomAbs_Hyperbola,
+            GeomAbs_Line=GeomAbs_Line,
+            GeomAbs_OffsetCurve=GeomAbs_OffsetCurve,
+            GeomAbs_OffsetSurface=GeomAbs_OffsetSurface,
+            GeomAbs_Parabola=GeomAbs_Parabola,
+            GeomAbs_Plane=GeomAbs_Plane,
+            GeomAbs_Sphere=GeomAbs_Sphere,
+            GeomAbs_SurfaceOfExtrusion=GeomAbs_SurfaceOfExtrusion,
+            GeomAbs_SurfaceOfRevolution=GeomAbs_SurfaceOfRevolution,
+            GeomAbs_Torus=GeomAbs_Torus,
+            TopAbs_EDGE=TopAbs_EDGE,
+            TopAbs_FORWARD=TopAbs_FORWARD,
+            TopAbs_REVERSED=TopAbs_REVERSED,
+            TopAbs_WIRE=TopAbs_WIRE,
+            TopExp_Explorer=TopExp_Explorer,
+            TopLoc_Location=TopLoc_Location,
+            TopoDS=TopoDS,
+        )
+    return _OCP_HOT
+
+
+def _face_wires(face_shape):
+    """Unique TopoDS_Wire subshapes of one face without CadQuery's IndexedMap list wrapper."""
+    ocp = _ocp_hot()
+    wires = []
+    explorer = ocp.TopExp_Explorer(face_shape, ocp.TopAbs_WIRE)
+    while explorer.More():
+        wire = ocp.TopoDS.Wire(explorer.Current())
+        explorer.Next()
+        if not any(wire.IsSame(seen) for seen in wires):
+            wires.append(wire)
+    return wires
 
 
 def _norm(values):
@@ -56,30 +138,21 @@ def _bezier_bounds(curve, span=1.0):
 
 def _curve_bounds(adaptor, dimension):
     """Global derivative bounds over the represented analytic/Bezier spans."""
-    from OCP.GeomAbs import (
-        GeomAbs_Line,
-        GeomAbs_Circle,
-        GeomAbs_Ellipse,
-        GeomAbs_Hyperbola,
-        GeomAbs_Parabola,
-        GeomAbs_BezierCurve,
-        GeomAbs_BSplineCurve,
-        GeomAbs_OffsetCurve,
-    )
+    ocp = _ocp_hot()
 
     kind = adaptor.GetType()
-    if kind == GeomAbs_Line:
+    if kind == ocp.GeomAbs_Line:
         return 1.0, 0.0
-    if kind == GeomAbs_Circle:
+    if kind == ocp.GeomAbs_Circle:
         r = adaptor.Circle().Radius()
         return r, r
-    if kind == GeomAbs_Ellipse:
+    if kind == ocp.GeomAbs_Ellipse:
         r = adaptor.Ellipse().MajorRadius()
         return r, r
-    if kind in (GeomAbs_Hyperbola, GeomAbs_Parabola):
+    if kind in (ocp.GeomAbs_Hyperbola, ocp.GeomAbs_Parabola):
         # What a plane makes of a cone. Both grow with the parameter's size.
         far = max(abs(adaptor.FirstParameter()), abs(adaptor.LastParameter()))
-        if kind == GeomAbs_Parabola:  # (t^2 / 4f, t)
+        if kind == ocp.GeomAbs_Parabola:  # (t^2 / 4f, t)
             focal = adaptor.Parabola().Focal()
             bounds = math.hypot(far / (2 * focal), 1), 1 / (2 * focal)
         else:  # (a cosh t, b sinh t)
@@ -89,9 +162,9 @@ def _curve_bounds(adaptor, dimension):
         if not all(map(math.isfinite, bounds)):
             raise ValueError(f'no derivative bound for an endless CAD trimming/basis curve {kind}')
         return tuple(b * (1 + 1e-12) for b in bounds)
-    if kind == GeomAbs_BezierCurve:
+    if kind == ocp.GeomAbs_BezierCurve:
         return _bezier_bounds(adaptor.Bezier())
-    if kind == GeomAbs_BSplineCurve:
+    if kind == ocp.GeomAbs_BSplineCurve:
         try:
             from OCP.TColStd import TColStd_Array1OfReal
         except ImportError:  # OCP 8 moved collection aliases.
@@ -110,7 +183,7 @@ def _curve_bounds(adaptor, dimension):
         spline = adaptor.BSpline()
         c1 = all(spline.Multiplicity(i) <= spline.Degree() - 1 for i in range(2, spline.NbKnots()))
         return max(b[0] for b in bounds), max(b[1] for b in bounds) if c1 else None
-    if kind == GeomAbs_OffsetCurve:
+    if kind == ocp.GeomAbs_OffsetCurve:
         from ._offset_curve import offset_curve_bounds
 
         found = offset_curve_bounds(adaptor, dimension)
@@ -174,28 +247,23 @@ def _spline_bounds(adaptor, cancel=None):
     """`_SplineBounds` of a face on a B-spline or Bezier surface, on the
     extrusion or revolution of a B-spline, Bezier or offset curve, or on a
     regular offset surface; None for analytic surfaces."""
-    from OCP.GeomAbs import (
-        GeomAbs_BezierSurface,
-        GeomAbs_BSplineSurface,
-        GeomAbs_OffsetSurface,
-        GeomAbs_SurfaceOfExtrusion,
-        GeomAbs_SurfaceOfRevolution,
-    )
-    from OCP.GeomConvert import GeomConvert_BSplineSurfaceToBezierSurface
+    ocp = _ocp_hot()
 
     kind = adaptor.GetType()
-    if kind == GeomAbs_SurfaceOfExtrusion:
+    if kind == ocp.GeomAbs_SurfaceOfExtrusion:
         return _extrusion_bounds(adaptor)
-    if kind == GeomAbs_SurfaceOfRevolution:
+    if kind == ocp.GeomAbs_SurfaceOfRevolution:
         return _revolution_bounds(adaptor)
-    if kind == GeomAbs_OffsetSurface:
+    if kind == ocp.GeomAbs_OffsetSurface:
         return _offset_surface_bounds(adaptor, cancel=cancel)
-    if kind == GeomAbs_BezierSurface:
+    if kind == ocp.GeomAbs_BezierSurface:
         patch = adaptor.Bezier()
         u0, u1, v0, v1 = patch.Bounds()
         return _SplineBounds([u0, u1], [v0, v1], [_patch_row(patch)], [], [])
-    if kind != GeomAbs_BSplineSurface:
+    if kind != ocp.GeomAbs_BSplineSurface:
         return None
+    from OCP.GeomConvert import GeomConvert_BSplineSurfaceToBezierSurface
+
     spline = adaptor.BSpline()
     periods = (
         spline.UPeriod() if spline.IsUPeriodic() else None,
@@ -1990,31 +2058,19 @@ def _surface_bounds(adaptor, spline=None):
     """Bounds for |Fu|, |Fv|, |Fuu|, |Fuv|, |Fvv| in world coordinates.
 
     `spline` is the face's `_SplineBounds` where the caller already has it."""
-    from OCP.GeomAbs import (
-        GeomAbs_Plane,
-        GeomAbs_Cylinder,
-        GeomAbs_Cone,
-        GeomAbs_Sphere,
-        GeomAbs_Torus,
-        GeomAbs_SurfaceOfExtrusion,
-        GeomAbs_SurfaceOfRevolution,
-        GeomAbs_BSplineSurface,
-        GeomAbs_BezierSurface,
-        GeomAbs_OffsetCurve,
-        GeomAbs_OffsetSurface,
-    )
+    ocp = _ocp_hot()
 
     kind = adaptor.GetType()
-    if kind in (GeomAbs_BSplineSurface, GeomAbs_BezierSurface):
+    if kind in (ocp.GeomAbs_BSplineSurface, ocp.GeomAbs_BezierSurface):
         return (spline or _spline_bounds(adaptor)).whole
-    if kind == GeomAbs_OffsetSurface:
+    if kind == ocp.GeomAbs_OffsetSurface:
         return _offset_surface_whole_bounds(adaptor, spline)
-    if kind == GeomAbs_Plane:
+    if kind == ocp.GeomAbs_Plane:
         return 1.0, 1.0, 0.0, 0.0, 0.0
-    if kind == GeomAbs_Cylinder:
+    if kind == ocp.GeomAbs_Cylinder:
         r = adaptor.Cylinder().Radius()
         return r, 1.0, r, 0.0, 0.0
-    if kind == GeomAbs_Cone:
+    if kind == ocp.GeomAbs_Cone:
         cone = adaptor.Cone()
         sine = abs(math.sin(cone.SemiAngle()))
         r = max(
@@ -2022,21 +2078,21 @@ def _surface_bounds(adaptor, spline=None):
             for v in (adaptor.FirstVParameter(), adaptor.LastVParameter())
         )
         return r, 1.0, r, sine, 0.0
-    if kind == GeomAbs_Sphere:
+    if kind == ocp.GeomAbs_Sphere:
         r = adaptor.Sphere().Radius()
         return r, r, r, r, r
-    if kind == GeomAbs_Torus:
+    if kind == ocp.GeomAbs_Torus:
         torus = adaptor.Torus()
         r = torus.MinorRadius()
         total = torus.MajorRadius() + r
         return total, r, total, r, r
-    if kind == GeomAbs_SurfaceOfExtrusion:
+    if kind == ocp.GeomAbs_SurfaceOfExtrusion:
         basis = adaptor.BasisCurve()
-        if spline is not None and basis.GetType() == GeomAbs_OffsetCurve:
+        if spline is not None and basis.GetType() == ocp.GeomAbs_OffsetCurve:
             return spline.whole
         speed, accel = _curve_bounds(basis, 3)
         return speed, 1.0, accel or 0.0, 0.0, 0.0, accel is None
-    if kind == GeomAbs_SurfaceOfRevolution:
+    if kind == ocp.GeomAbs_SurfaceOfRevolution:
         rev = spline if spline is not None else _revolution_bounds(adaptor)
         if rev is not None:
             return rev.whole
@@ -2060,20 +2116,14 @@ def _local_bounds(adaptor):
     are least on its inner side: a hub's hollow flank, face-wide, is meshed
     for the outside of a ring it has no part of.
     """
-    from OCP.GeomAbs import (
-        GeomAbs_Cone,
-        GeomAbs_OffsetSurface,
-        GeomAbs_Sphere,
-        GeomAbs_SurfaceOfRevolution,
-        GeomAbs_Torus,
-    )
+    ocp = _ocp_hot()
 
     kind = adaptor.GetType()
-    if kind == GeomAbs_SurfaceOfRevolution:
+    if kind == ocp.GeomAbs_SurfaceOfRevolution:
         return _analytic_revolution_local(adaptor, allow_none=True)
-    if kind == GeomAbs_OffsetSurface:
+    if kind == ocp.GeomAbs_OffsetSurface:
         return _analytic_offset_local(adaptor, allow_none=True)
-    if kind == GeomAbs_Sphere:
+    if kind == ocp.GeomAbs_Sphere:
         # F = C + r (cos v cos u, cos v sin u, sin v):
         # |Fu| = |Fuu| = r |cos v|, |Fuv| = r |sin v|, |Fv| = |Fvv| = r.
         r = adaptor.Sphere().Radius()
@@ -2086,7 +2136,7 @@ def _local_bounds(adaptor):
             return r * cosine, r, r * cosine, r * sine, r
 
         return sphere
-    if kind == GeomAbs_Cone:
+    if kind == ocp.GeomAbs_Cone:
         # F = L + (R + v sin a)(cos u, sin u, 0) + v cos a Z:
         # |Fu| = |Fuu| = |R + v sin a|, |Fuv| = |sin a|, Fvv = 0.
         cone = adaptor.Cone()
@@ -2097,7 +2147,7 @@ def _local_bounds(adaptor):
             return r, 1.0, r, abs(sine), 0.0
 
         return conical
-    if kind == GeomAbs_Torus:
+    if kind == ocp.GeomAbs_Torus:
         # F = C + (R + r cos v)(cos u X + sin u Y) + r sin v Z, X, Y and Z
         # square to one another and of length one, either hand:
         # |Fu| = |Fuu| = |R + r cos v|, |Fuv| = r |sin v|, |Fv| = |Fvv| = r.
@@ -2173,17 +2223,17 @@ def _trim_reach(curve):
 
     ``scale``: the distance with U and V each multiplied by its own, for a surface that moves further along one than the
     other. An affine map keeps hulls and nearest ways, so all of the above holds in it."""
-    from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_BezierCurve, GeomAbs_OffsetCurve
+    ocp = _ocp_hot()
 
     kind = curve.GetType()
-    if kind == GeomAbs_OffsetCurve:
+    if kind == ocp.GeomAbs_OffsetCurve:
         from ._offset_curve import offset_trim_reach
 
         return offset_trim_reach(curve, _segment_distance)
 
     speed, accel = _curve_bounds(curve, 2)
     poles = None
-    if kind == GeomAbs_BSplineCurve:
+    if kind == ocp.GeomAbs_BSplineCurve:
         from OCP.Geom2dConvert import Geom2dConvert_BSplineCurveToBezierCurve
 
         spline = curve.BSpline()
@@ -2196,7 +2246,7 @@ def _trim_reach(curve):
                 found.extend(arc.Pole(i).Coord() for i in range(1, arc.NbPoles() + 1))
             return found
 
-    elif kind == GeomAbs_BezierCurve:
+    elif kind == ocp.GeomAbs_BezierCurve:
         bezier = curve.Bezier()
         low, high = bezier.FirstParameter(), bezier.LastParameter()
 
@@ -2645,13 +2695,12 @@ def _trim_polygon(face, edge, curve, mesh, location, uv):
     without being periodic (the fillet of a full turn, as a B-spline), the
     kernel can give each trim the chain of the other, the whole surface away
     in UV: the chain whose ends lie at this trim's is the one."""
-    from OCP.BRep import BRep_Tool
-    from OCP.TopoDS import TopoDS
+    ocp = _ocp_hot()
 
-    chain = BRep_Tool.PolygonOnTriangulation_s(edge, mesh, location)
-    if chain is None or not BRep_Tool.IsClosed_s(edge, face.wrapped):
+    chain = ocp.BRep_Tool.PolygonOnTriangulation_s(edge, mesh, location)
+    if chain is None or not ocp.BRep_Tool.IsClosed_s(edge, face.wrapped):
         return chain
-    other = BRep_Tool.PolygonOnTriangulation_s(TopoDS.Edge(edge.Reversed()), mesh, location)
+    other = ocp.BRep_Tool.PolygonOnTriangulation_s(ocp.TopoDS.Edge(edge.Reversed()), mesh, location)
     if other is None:
         return chain
     ends = [tuple(curve.Value(t).Coord()) for t in (curve.FirstParameter(), curve.LastParameter())]
@@ -2664,11 +2713,13 @@ def _trim_polygon(face, edge, curve, mesh, location, uv):
 
 def _face_data(face, cancel, spline=None):
     """Check UV mesh orientation/incidence and every trim's parameter chain."""
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve2d
-    from OCP.BRepTools import BRepTools_WireExplorer
-    from OCP.GeomAbs import GeomAbs_OffsetCurve
-    from OCP.TopLoc import TopLoc_Location
+    ocp = _ocp_hot()
+    BRep_Tool = ocp.BRep_Tool
+    BRepAdaptor_Surface = ocp.BRepAdaptor_Surface
+    BRepAdaptor_Curve2d = ocp.BRepAdaptor_Curve2d
+    BRepTools_WireExplorer = ocp.BRepTools_WireExplorer
+    GeomAbs_OffsetCurve = ocp.GeomAbs_OffsetCurve
+    TopLoc_Location = ocp.TopLoc_Location
 
     adaptor = BRepAdaptor_Surface(face.wrapped)
     if spline is None:
@@ -2758,8 +2809,8 @@ def _face_data(face, cancel, spline=None):
     trim_segments = 0
     # The input BRep is valid; matching every topological trim once to the mesh
     # boundary retains its holes/seams. Interior edges cancel in opposite pairs.
-    for wire in face.Wires():
-        explorer = BRepTools_WireExplorer(wire.wrapped, face.wrapped)
+    for wire in _face_wires(face.wrapped):
+        explorer = BRepTools_WireExplorer(wire, face.wrapped)
         while explorer.More():
             _check_cancel(cancel)
             edge = explorer.Current()
@@ -3436,8 +3487,8 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
         # added as its holes); OpenCascade lists a face's loops in no order.
         outer = BRepTools.OuterWire_s(face.wrapped)
         first = 0  # how many of `wires` are of the outer one
-        for wire in sorted(face.Wires(), key=lambda w: not w.wrapped.IsSame(outer)):
-            explorer = BRepTools_WireExplorer(wire.wrapped, face.wrapped)
+        for wire in sorted(_face_wires(face.wrapped), key=lambda w: not w.IsSame(outer)):
+            explorer = BRepTools_WireExplorer(wire, face.wrapped)
             edges = []
             while explorer.More():
                 edge = explorer.Current()
@@ -3463,7 +3514,7 @@ def _turn_sphere_poles_off(shape, max_error_mm, cancel):
                 # The loop as the face holds it: a reversed loop's edges run
                 # the other way round it.
                 made = builder.Wire()
-                wires.append(TopoDS.Wire(made.Reversed()) if wire.wrapped.Orientation() == TopAbs_REVERSED else made)
+                wires.append(TopoDS.Wire(made.Reversed()) if wire.Orientation() == TopAbs_REVERSED else made)
             if failed is not None:
                 break
             first = first or len(wires)
@@ -3685,18 +3736,28 @@ def _pcurve_lean(curve, first, last, start_uv, end_uv, axis):
 def _face_seam_corners(face, face_fwd):
     """Collect each non-degenerated seam edge of `face_fwd` and its adjacent trim corner UVs.
     Returns `[(edge, fwd_corners, rev_corners), ...]`, or `[]` when the face has no seams."""
-    import cadquery as cq
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_Curve2d
-    from OCP.BRepTools import BRepTools_WireExplorer
-    from OCP.TopAbs import TopAbs_FORWARD, TopAbs_REVERSED
+    ocp = _ocp_hot()
+    BRep_Tool = ocp.BRep_Tool
+    TopoDS = ocp.TopoDS
 
-    if not any(BRep_Tool.IsClosed_s(e.wrapped, face_fwd) for e in face.Edges()):
+    has_seam = False
+    edge_explorer = ocp.TopExp_Explorer(face_fwd, ocp.TopAbs_EDGE)
+    while edge_explorer.More():
+        if BRep_Tool.IsClosed_s(TopoDS.Edge(edge_explorer.Current()), face_fwd):
+            has_seam = True
+            break
+        edge_explorer.Next()
+    if not has_seam:
         return []
+
+    BRepAdaptor_Curve2d = ocp.BRepAdaptor_Curve2d
+    BRepTools_WireExplorer = ocp.BRepTools_WireExplorer
+    TopAbs_FORWARD = ocp.TopAbs_FORWARD
+    TopAbs_REVERSED = ocp.TopAbs_REVERSED
     found = []
-    for wire in cq.Face(face_fwd).Wires():
+    for wire in _face_wires(face_fwd):
         chain = []
-        explorer = BRepTools_WireExplorer(wire.wrapped, face_fwd)
+        explorer = BRepTools_WireExplorer(wire, face_fwd)
         while explorer.More():
             edge = explorer.Current()
             curve = BRepAdaptor_Curve2d(edge, face_fwd)
