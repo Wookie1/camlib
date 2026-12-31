@@ -150,6 +150,27 @@ class CadSubshapeAndPlanarTessellationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CAD stock export cancelled"):
             export_stock_mesh(solid, cancel=lambda: True)
 
+    def test_a_planar_face_without_facets_is_refused_and_named(self):
+        from OCP.BRep import BRep_Tool
+
+        solid = cq.Workplane().box(10, 10, 10).val()
+        triangulation = BRep_Tool.Triangulation_s
+
+        def without_top(face, *args):
+            top = cq.Face(face).Center().z > 4.9
+            return None if top else triangulation(face, *args)
+
+        for export in (export_surface_mesh, export_stock_mesh):
+            with self.subTest(export=export.__name__):
+                self.assertEqual(_open_directed_edges(export_surface_mesh(solid).triangles), 0)
+                with mock.patch("OCP.BRep.BRep_Tool") as tool:
+                    tool.Triangulation_s.side_effect = without_top
+                    tool.Tolerance_s.side_effect = BRep_Tool.Tolerance_s
+                    with self.assertRaisesRegex(
+                        ValueError, r"no facets for a planar face of 100 mm2 round \(0, 0, 5\)"
+                    ):
+                        export(solid)
+
     def test_curved_surface_mesh_avoids_per_face_subshape_maps(self):
         solid = _make_multi_face_plate(with_hole=True)
         mesh, counts = _count_face_calls(lambda: export_surface_mesh(solid, max_error_mm=0.008))

@@ -93,9 +93,14 @@ def _tessellate_planar_solid(
             raise ValueError(cancel_message)
         loc = TopLoc_Location()
         poly = BRep_Tool.Triangulation_s(face.wrapped, loc)
-        if poly is None:
-            continue
-        count = poly.NbTriangles()
+        count = 0 if poly is None else poly.NbTriangles()
+        if not count:
+            # Left out it would be a hole in the part, with nothing there to keep the tool off (#875).
+            centre = face.Center()
+            raise ValueError(
+                f"the mesher made no facets for a planar face of {face.Area():.6g} mm2 round "
+                f"({round(centre.x, 3) + 0.0:g}, {round(centre.y, 3) + 0.0:g}, {round(centre.z, 3) + 0.0:g}): repair that face, or give the part as a closed mesh"
+            )
         if max_facets is not None and len(triangles) + count > max_facets:
             raise ValueError("surface exceeds max_facets")
         trsf = None if loc.IsIdentity() else loc.Transformation()
