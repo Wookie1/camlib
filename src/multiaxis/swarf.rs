@@ -808,7 +808,7 @@ impl SwarfPlan {
         check(&op, assembly, spec, initial, first_id)?;
         let body = Body::of(tool.cutter(), op.allowance_mm)?;
         let laid = lay_within(&op, tool.cutter(), &body, cancel)?;
-        within_the_machine(&op, assembly, &tool, &laid, cancel)?;
+        within_the_machine(&op, assembly, &laid, cancel)?;
         let mut motions = drive(&op, &tool, spec, initial, &laid, None)?.motions(&op, first_id)?;
         if let Some(setup) = setup {
             // The table turns under the tool before it leans, the tip held to
@@ -1050,7 +1050,6 @@ fn check(
 fn within_the_machine(
     op: &SwarfOperation,
     assembly: &ToolAssembly,
-    tool: &PreparedAssembly,
     laid: &Laid,
     cancel: &impl CancelSignal,
 ) -> Result<(), String> {
@@ -1070,7 +1069,7 @@ fn within_the_machine(
             let Some(p) = track.poses.get(k) else {
                 continue;
             };
-            if let Some(why) = bodies.in_the_way(tool, (p.tip, p.axis), cancel)? {
+            if let Some(why) = bodies.in_the_way((p.tip, p.axis), cancel)? {
                 return Err(format!(
                     "swarf {}: with the tool along the wall at ({:.3}, {:.3}, {:.3}) {why}",
                     op.id, p.tip[0], p.tip[1], p.tip[2]

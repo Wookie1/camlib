@@ -1640,6 +1640,98 @@ impl Prepared {
         report.tests = usize::try_from(budget - work.remaining).unwrap_or(usize::MAX);
         Ok(report)
     }
+    /// Every body as it is with `tool` in the spindle, and the tool itself.
+    pub(crate) fn standing<C: CancelSignal>(
+        &self,
+        gauge_length_mm: f64,
+        tool: &PreparedAssembly,
+        work: &mut Budget<'_, C>,
+    ) -> Result<Vec<Placed>, String> {
+        let rig = &self.rig;
+        let mut bodies = self.state(&tool.definition().id)?;
+        let tip = rig.tip_zero(&rig.tool, [0., 0., gauge_length_mm]);
+        let shapes = assembly_shapes(tool, self.model.options.spatial_resolution_mm, work)?
+            .iter()
+            .map(|s| {
+                s.transformed(
+                    |p| add(tip, rig.tool.direction(p)),
+                    |v| rig.tool.direction(v),
+                )
+            })
+            .collect();
+        bodies.push(self.tool_body(shapes));
+        Ok(bodies)
+    }
+    /// How far the tool may be longer or shorter than `gauge_length_mm`.
+    fn gauge_error(&self, tool: &str, gauge_length_mm: f64) -> [Vec3; 2] {
+        self.model
+            .tools
+            .iter()
+            .find(|t| t.tool == tool)
+            .map_or([[0.; 3]; 2], |t| {
+                [
+                    [0., 0., (t.gauge_offset_min_mm[2] - gauge_length_mm).min(0.)],
+                    [0., 0., (t.gauge_offset_max_mm[2] - gauge_length_mm).max(0.)],
+                ]
+            })
+    }
+    /// Two of the `bodies` ([`Self::standing`]) that are not shown to be
+    /// `clearance_mm` apart, along each axis, with the joints so: the rule of
+    /// [`Self::check_joint_move`], of one pose, with that much more error in
+    /// where each stands. The stock is not looked at.
+    pub(crate) fn too_near(
+        &self,
+        at: &Joints,
+        (tool, gauge_length_mm): (&str, f64),
+        bodies: &[Placed],
+        clearance_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<[String; 2]>, String> {
+        let (rig, o) = (&self.rig, &self.model.options);
+        let mut work = Budget {
+            remaining: o.max_axis_tests,
+            cancel,
+        };
+        let track = Track::joints(at, at, false);
+        let loose = Loose::new(
+            rig,
+            &rig.tool,
+            &[at.rotary_rad; 2],
+            [self.model.work_error_min_mm, self.model.work_error_max_mm],
+            self.gauge_error(tool, gauge_length_mm),
+            [0.; 3],
+            Command {
+                always: [false; 3],
+                offset: [true; 3],
+                follows: Follows::Unknown,
+                ..Command::MACHINE
+            },
+            !track.certain(),
+        );
+        let query = Query {
+            rig,
+            track: &track,
+            tolerance: o.tolerance_mm,
+            resolution: o.spatial_resolution_mm,
+        };
+        for (i, a) in bodies.iter().enumerate() {
+            for b in &bodies[i + 1..] {
+                if self.allows(&a.id, &b.id) {
+                    continue;
+                }
+                let [low, high] = loose.between(Role::of(a), Role::of(b));
+                let error = [
+                    low.map(|v| v - clearance_mm),
+                    high.map(|v| v + clearance_mm),
+                ];
+                let met = query.meet(a, &Target::Body(b), error, f64::INFINITY, &mut work)?;
+                if met.is_some() {
+                    return Ok(Some([a.id.clone(), b.id.clone()]));
+                }
+            }
+        }
+        Ok(None)
+    }
     #[allow(clippy::too_many_arguments)]
     fn joint_move<C: CancelSignal>(
         &self,
@@ -1653,29 +1745,8 @@ impl Prepared {
     ) -> Result<(), String> {
         let (rig, o) = (&self.rig, &self.model.options);
         let id = &tool.definition().id;
-        let mut bodies = self.state(id)?;
-        let tip = rig.tip_zero(&rig.tool, [0., 0., gauge_length_mm]);
-        let shapes = assembly_shapes(tool, o.spatial_resolution_mm, work)?
-            .iter()
-            .map(|s| {
-                s.transformed(
-                    |p| add(tip, rig.tool.direction(p)),
-                    |v| rig.tool.direction(v),
-                )
-            })
-            .collect();
-        bodies.push(self.tool_body(shapes));
-        let gauge = self
-            .model
-            .tools
-            .iter()
-            .find(|t| t.tool == *id)
-            .map_or([[0.; 3]; 2], |t| {
-                [
-                    [0., 0., (t.gauge_offset_min_mm[2] - gauge_length_mm).min(0.)],
-                    [0., 0., (t.gauge_offset_max_mm[2] - gauge_length_mm).max(0.)],
-                ]
-            });
+        let bodies = self.standing(gauge_length_mm, tool, work)?;
+        let gauge = self.gauge_error(id, gauge_length_mm);
         let track = Track::joints(from, to, independent);
         let loose = Loose::new(
             rig,

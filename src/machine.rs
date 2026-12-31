@@ -225,7 +225,7 @@ fn assembly_shapes<C: CancelSignal>(
 }
 
 #[derive(Clone)]
-struct Placed {
+pub(crate) struct Placed {
     id: String,
     shapes: Vec<Shape>,
     /// What carries it, and the whole body's and each shape's measure.
@@ -244,6 +244,19 @@ pub struct Prepared {
     rig: Rig,
 }
 impl Prepared {
+    /// [`Self::standing`] within a work limit of its own.
+    pub(crate) fn stand(
+        &self,
+        gauge_length_mm: f64,
+        tool: &PreparedAssembly,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<Placed>, String> {
+        let mut work = Budget {
+            remaining: self.model.options.max_axis_tests,
+            cancel,
+        };
+        self.standing(gauge_length_mm, tool, &mut work)
+    }
     fn allows(&self, a: &str, b: &str) -> bool {
         let mut p = [a.to_string(), b.to_string()];
         p.sort();

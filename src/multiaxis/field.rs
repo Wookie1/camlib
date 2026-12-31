@@ -486,7 +486,7 @@ impl Placer {
         cancel: &impl CancelSignal,
     ) -> Result<Option<String>, String> {
         match &self.bodies {
-            Some(bodies) => bodies.in_the_way(&self.tool, (placed.tip, placed.axis), cancel),
+            Some(bodies) => bodies.in_the_way((placed.tip, placed.axis), cancel),
             None => Ok(None),
         }
     }

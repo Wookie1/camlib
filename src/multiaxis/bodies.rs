@@ -4,29 +4,31 @@
 //! Planning asks this of every place it sets the tool, so that a lean that
 //! would bring the spindle head to the platter is not taken. The question and
 //! its answer are those of the check of the finished program
-//! (`machine::Prepared::check_joint_move`), of a pose instead of a move, with
-//! the operation's own clearance round it; that check still has the last word,
+//! (`machine::Prepared::too_near`), of a pose instead of a move, with the
+//! operation's own clearance between any two; that check still has the last word,
 //! over the moves between.
 
 use super::finish::AxisMachine;
 use crate::{
     indexed::angles,
     kinematics::{Joints, PreparedKinematics},
-    machine::Prepared,
+    machine::{Placed, Prepared},
     motion::Vec3,
     stock::CancelSignal,
-    tool::{PreparedAssembly, ToolAssembly},
+    tool::ToolAssembly,
 };
 use std::f64::consts::TAU;
 
 /// A machine's bodies with one tool in its spindle.
 pub struct MachineBodies {
     model: Prepared,
+    /// Its bodies with the tool in the spindle.
+    standing: Vec<Placed>,
+    tool: String,
     /// The machine in the setup's coordinates.
     machine: PreparedKinematics,
     gauge_mm: f64,
-    /// How far the bodies stay from each other: every linear axis may be off
-    /// by so much either way.
+    /// How far the bodies stay from each other, along each axis.
     clearance_mm: f64,
 }
 
@@ -47,8 +49,11 @@ impl MachineBodies {
                     .into(),
             );
         }
+        let model = model.prepare(cancel)?;
         Ok(Some(Self {
-            model: model.prepare(cancel)?,
+            standing: model.stand(tool.gauge_length_mm, &tool.prepare()?, cancel)?,
+            tool: tool.id.clone(),
+            model,
             machine: machine.prepare()?,
             gauge_mm: tool.gauge_length_mm,
             clearance_mm,
@@ -60,7 +65,6 @@ impl MachineBodies {
     /// machine has a way to stand there with everything clear.
     pub fn in_the_way(
         &self,
-        tool: &PreparedAssembly,
         (tip, axis): (Vec3, Vec3),
         cancel: &impl CancelSignal,
     ) -> Result<Option<String>, String> {
@@ -79,25 +83,25 @@ impl MachineBodies {
                 continue;
             }
             seen.push(at);
-            let there = self.machine.linear(tip, &at, self.gauge_mm);
-            let [from, to] = [-self.clearance_mm, self.clearance_mm].map(|off| Joints {
-                linear_mm: there.map(|v| v + off),
+            let joints = Joints {
+                linear_mm: self.machine.linear(tip, &at, self.gauge_mm),
                 rotary_rad: at,
-            });
-            // Each axis on its own between the two: all of the box round the
-            // place.
-            let report =
-                self.model
-                    .check_joint_move(&from, &to, self.gauge_mm, tool, None, true, cancel)?;
-            let place = angles(self.machine.declared(), &at);
-            let here = match (report.contact, report.uncertain) {
-                (Some(c), _) => format!(
-                    "{} and {} would meet, or come within {} mm of each other, at {place}",
-                    c.first, c.second, self.clearance_mm
-                ),
-                (None, Some(unsure)) => unsure,
-                (None, None) => return Ok(None),
             };
+            let Some([first, second]) = self.model.too_near(
+                &joints,
+                (&self.tool, self.gauge_mm),
+                &self.standing,
+                self.clearance_mm,
+                cancel,
+            )?
+            else {
+                return Ok(None);
+            };
+            let here = format!(
+                "{first} and {second} would meet, or come within {} mm of each other, at {}",
+                self.clearance_mm,
+                angles(self.machine.declared(), &at)
+            );
             why.get_or_insert(here);
         }
         Ok(why.map(|why| {

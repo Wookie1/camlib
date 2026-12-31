@@ -756,6 +756,25 @@ fn the_tool_leans_only_as_far_as_the_machines_head_clears_its_platter() {
         // The clearance is 0.5, kept along every axis at once.
         assert!(z > -49.5 && z < -48.5, "{z} at {tilt}");
     }
+    // The platter over the machine's own table, which no linear axis moves
+    // it past: its lower edge stays off the table, and not by much.
+    let mut table = bodies();
+    table.absent_components.remove("table");
+    table.bodies.push(
+        serde_json::from_value(json!({
+            "id": "table", "component": "table", "mount": "fixed", "indexed_solids": {},
+            "solids": [{"kind": "box", "min_mm": [-400., -400., -300.], "max_mm": [400., 400., -192.]}],
+        }))
+        .unwrap(),
+    );
+    let over = run(leaned(20., Some(table)), &ball(), &stock);
+    let tilts = heights(&over);
+    assert!(!tilts.is_empty());
+    for (_, tilt) in tilts {
+        let (s, c) = tilt.to_radians().sin_cos();
+        let edge = -50. - 20. * c - 150. * s;
+        assert!(edge > -191.5 && edge < -190.5, "{edge} at {tilt}");
+    }
     // Nowhere to lean: the bodies and the angle are named.
     let said = refusal(leaned(0., Some(bodies())), &ball(), &stock);
     assert!(
