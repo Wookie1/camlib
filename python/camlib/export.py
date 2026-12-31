@@ -28,6 +28,9 @@ class ExportRefused(ValueError):
         first = first or (self.findings[0] if self.findings else {})
         moves, routes = located(self.findings)
         count = f"{len(moves)} move(s)" + (f" and {len(routes)} route(s)" if routes else "")
+        # A machine check that filled its list counts what more it met of the same.
+        more = sum(u["count"] for f in self.findings for u in f.get("unlisted") or ())
+        count += f" (and {more} more finding(s) of the same, counted and not listed)" if more else ""
         # Leaving the machine's travel is not something to accept (#489): say
         # what moves the program back inside it. Any other violation is a
         # definite fault (a gouge beyond the tolerance, a collision): the way
@@ -354,7 +357,15 @@ def machine_results(report):
     for status, detail in groups.items():
         # A group is at its earliest move (a route has none).
         moves = [f["motion_id"] for f in detail if f.get("motion_id") is not None]
-        out.append(dict(completed=min(moves, default=None), status=status, findings=detail))
+        more = [u for u in report.get("unlisted") or () if u.get("status", report["status"]) == status]
+        out.append(
+            dict(
+                completed=min(moves, default=None),
+                status=status,
+                findings=detail,
+                **(dict(unlisted=more) if more else {}),
+            )
+        )
     return out
 
 

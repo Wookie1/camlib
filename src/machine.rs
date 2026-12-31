@@ -59,14 +59,14 @@ pub enum RapidMode {
     AxisIndependent,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Axis {
     pub drive: Drive,
     pub min_mm: f64,
     pub max_mm: f64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Body {
     pub id: String,
@@ -77,7 +77,7 @@ pub struct Body {
     /// Empty means the geometry does not change at tool selection.
     pub indexed_solids: BTreeMap<String, Vec<Solid>>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCalibration {
     pub tool: String,
@@ -92,7 +92,7 @@ pub struct ToolCalibration {
     pub gauge_offset_min_mm: Vec3,
     pub gauge_offset_max_mm: Vec3,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedContact {
     pub bodies: [String; 2],
@@ -103,7 +103,7 @@ pub struct AllowedContact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_contact_mm2: Option<f64>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolRoute {
     pub reference: String,
@@ -115,7 +115,7 @@ pub struct ToolRoute {
     pub replaces: Vec<String>,
     pub after_index_mm: Vec<[Option<f64>; 3]>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
     pub tolerance_mm: f64,
@@ -124,7 +124,7 @@ pub struct Options {
     pub max_findings: usize,
     pub stock_contact: crate::stock_contact::Options,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub version: u32,
@@ -173,6 +173,32 @@ pub struct Finding {
     pub fraction: f64,
     pub detail: String,
 }
+impl Finding {
+    /// Whether this is about the same thing met on the same way, wherever in
+    /// the program: its status, its kind, its two bodies whichever is named
+    /// first, and its route.
+    fn is_of(&self, status: Status, kind: &str, bodies: &[String; 2], route: Option<&str>) -> bool {
+        self.status == status
+            && self.kind == kind
+            && self.route.as_deref() == route
+            && same_pair(&self.bodies, bodies)
+    }
+}
+fn same_pair(a: &[String; 2], b: &[String; 2]) -> bool {
+    a == b || (a[0] == b[1] && a[1] == b[0])
+}
+/// What a full list of findings has once or more already, and was met again:
+/// how often more, and at which first and last motion of those.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Unlisted {
+    pub status: Status,
+    pub kind: String,
+    pub bodies: [String; 2],
+    pub route: Option<String>,
+    pub count: u64,
+    pub first_motion_id: Option<u64>,
+    pub last_motion_id: Option<u64>,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub algorithm: &'static str,
@@ -181,9 +207,43 @@ pub struct Report {
     pub complete: bool,
     pub decoded_motions: u64,
     pub tool_changes: u64,
+    /// At most `Options::max_findings`, and past those the first of each
+    /// different thing that is met later.
     pub findings: Vec<Finding>,
+    /// What was met more often than `findings` lists. Left out of the written
+    /// form when every finding is listed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unlisted: Vec<Unlisted>,
     pub allowed_contacts: Vec<AllowedContact>,
     pub scope: Vec<String>,
+}
+
+impl Report {
+    /// How many different things `findings` lists.
+    fn different(&self) -> usize {
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &self.findings {
+            let [a, b] = &f.bodies;
+            let pair = if a <= b { (a, b) } else { (b, a) };
+            seen.insert((f.status == Status::Violation, &f.kind, &f.route, pair));
+        }
+        seen.len()
+    }
+    fn count_unlisted(&mut self, more: Unlisted) {
+        let same = |u: &&mut Unlisted| {
+            u.status == more.status
+                && u.kind == more.kind
+                && u.route == more.route
+                && same_pair(&u.bodies, &more.bodies)
+        };
+        if let Some(u) = self.unlisted.iter_mut().find(same) {
+            u.count += more.count;
+            u.first_motion_id = u.first_motion_id.or(more.first_motion_id);
+            u.last_motion_id = more.last_motion_id.or(u.last_motion_id);
+        } else {
+            self.unlisted.push(more);
+        }
+    }
 }
 
 fn range_ok(a: Vec3, b: Vec3) -> bool {
@@ -225,7 +285,7 @@ fn assembly_shapes<C: CancelSignal>(
 }
 
 #[derive(Clone)]
-struct Placed {
+pub(crate) struct Placed {
     id: String,
     shapes: Vec<Shape>,
     /// What carries it, and the whole body's and each shape's measure.
@@ -244,6 +304,19 @@ pub struct Prepared {
     rig: Rig,
 }
 impl Prepared {
+    /// [`Self::standing`] within a work limit of its own.
+    pub(crate) fn stand(
+        &self,
+        gauge_length_mm: f64,
+        tool: &PreparedAssembly,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<Placed>, String> {
+        let mut work = Budget {
+            remaining: self.model.options.max_axis_tests,
+            cancel,
+        };
+        self.standing(gauge_length_mm, tool, &mut work)
+    }
     fn allows(&self, a: &str, b: &str) -> bool {
         let mut p = [a.to_string(), b.to_string()];
         p.sort();

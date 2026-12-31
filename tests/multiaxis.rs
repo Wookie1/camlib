@@ -18,6 +18,7 @@ use camlib::{
     surface::{SurfaceMesh, oblique::ObliqueSurface},
     tool::{Cutter, CutterShape, HolderSection, ToolAssembly},
 };
+use serde_json::json;
 
 /// A run nobody stops: one type for every call, so that the engine is compiled
 /// for it once (`main.rs`).
@@ -614,6 +615,7 @@ fn tilt_in_a_corner(gap: f64, faces: &[f64], b: f64) -> [f64; 2] {
         surface_error_mm: 0.,
         clearance_mm: 0.5,
         groove: None,
+        bodies: None,
     };
     let up = [0., 0., 1.];
     let contact = Contact::new([0.; 3], up, [1., 0., 0.]).unwrap();
@@ -687,6 +689,105 @@ fn trunnion(rate: f64) -> Kinematics {
     }
 }
 
+/// The trunnion's machine: a spindle head 180 wide over the tool's gauge line,
+/// and a platter 300 wide whose face is 50 under the plate.
+fn bodies() -> camlib::machine::Model {
+    let axis = json!({"drive": "head", "min_mm": -1000., "max_mm": 1000.});
+    let gauge = [0., 0., 80.];
+    serde_json::from_value(json!({
+        "version": 1, "units": "mm", "id": "mill", "revision": "1", "process": "milling",
+        "axes": [axis, axis, axis], "work_offset": 1, "work_to_machine": WorkFrame::identity(),
+        "work_error_min_mm": [0., 0., 0.], "work_error_max_mm": [0., 0., 0.],
+        "initial_axes_mm": [0., 0., 150.], "initial_tool": "tool", "rapid_mode": "linear",
+        "controller_reference": "synthetic",
+        "tools": [{"tool": "tool", "length_register": 1, "body_solids": [],
+            "gauge_offset_min_mm": gauge, "gauge_offset_max_mm": gauge}],
+        "bodies": [
+            {"id": "head", "component": "spindle_head", "mount": "head", "indexed_solids": {},
+                "solids": [{"kind": "box", "min_mm": [-90., -90., 300.], "max_mm": [90., 90., 500.]}]},
+            {"id": "platter", "component": "auxiliary", "mount": {"rotary": {"joint": 1}}, "indexed_solids": {},
+                "solids": [{"kind": "box", "min_mm": [-150., -150., -70.], "max_mm": [150., 150., -50.]}]},
+        ],
+        "absent_components": {"column": "synthetic", "table": "synthetic", "enclosure": "synthetic"},
+        "allowed_contacts": [{"bodies": ["head", "@tool"], "reason": "held in the spindle"}],
+        "tool_change_routes": {"tool": {"reference": "synthetic", "before_index_mm": [], "after_index_mm": [],
+            "index_envelopes": [{"kind": "box", "min_mm": [-12., -12., 220.], "max_mm": [12., 12., 300.]}],
+            "replaces": ["@tool"]}},
+        "program_end_route_mm": [],
+        "options": {"tolerance_mm": 1e-5, "spatial_resolution_mm": 0.05, "max_axis_tests": 50_000_000,
+            "max_findings": 16, "stock_contact": camlib::stock_contact::Options::default()},
+        "kinematics": trunnion(2.),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn the_tool_leans_only_as_far_as_the_machines_head_clears_its_platter() {
+    // Leaned 75 degrees from upright the head's lower corner is 16 mm in the
+    // platter; it clears from about 67 on.
+    let stock = block([-10., -2., -5.], [10., 3., 1.]);
+    let leaned = |avoid: f64, bodies: Option<camlib::machine::Model>| {
+        let mut op = operation(plate(10., [-1.9, 2.1]), across_y(), lead(0., 75.));
+        op.stepover_mm = Some(2.);
+        op.avoid_tilt_deg = avoid;
+        op.machine = Some(Box::new(AxisMachine {
+            kinematics: trunnion(2.),
+            frame: WorkFrame::identity(),
+            rotary_rad: None,
+            model: bodies.map(Box::new),
+        }));
+        op
+    };
+    let corner = |(tip, axis): (Vec3, Vec3)| {
+        let tilt = degrees_between(axis, [0., 0., 1.]).to_radians();
+        (
+            tip[2] + 80. * tilt.cos() - 90. * tilt.sin(),
+            tilt.to_degrees(),
+        )
+    };
+    let heights = |run: &Run| -> Vec<(f64, f64)> {
+        cuts(run).flat_map(|m| places(m, 2)).map(corner).collect()
+    };
+    let blind = heights(&run(leaned(20., None), &ball(), &stock));
+    assert!(blind.iter().all(|(z, tilt)| *z < -60. && *tilt > 74.9));
+    let seen = heights(&run(leaned(20., Some(bodies())), &ball(), &stock));
+    assert!(!seen.is_empty());
+    for (z, tilt) in seen {
+        // The clearance is 0.5, kept along every axis at once.
+        assert!(z > -49.5 && z < -48.5, "{z} at {tilt}");
+    }
+    // The platter over the machine's own table, which no linear axis moves
+    // it past: its lower edge stays off the table, and not by much.
+    let mut table = bodies();
+    table.absent_components.remove("table");
+    table.bodies.push(
+        serde_json::from_value(json!({
+            "id": "table", "component": "table", "mount": "fixed", "indexed_solids": {},
+            "solids": [{"kind": "box", "min_mm": [-400., -400., -300.], "max_mm": [400., 400., -192.]}],
+        }))
+        .unwrap(),
+    );
+    let over = run(leaned(20., Some(table)), &ball(), &stock);
+    let tilts = heights(&over);
+    assert!(!tilts.is_empty());
+    for (_, tilt) in tilts {
+        let (s, c) = tilt.to_radians().sin_cos();
+        let edge = -50. - 20. * c - 150. * s;
+        assert!(edge > -191.5 && edge < -190.5, "{edge} at {tilt}");
+    }
+    // Nowhere to lean: the bodies and the angle are named.
+    let said = refusal(leaned(0., Some(bodies())), &ball(), &stock);
+    assert!(
+        said.contains("head and platter would meet, or come within 0.5 mm of each other, at A") && said.contains("longer tool"),
+        "{said}"
+    );
+    // Bodies of another machine say nothing of this one.
+    let mut other = bodies();
+    other.kinematics = Some(trunnion(3.));
+    let said = refusal(leaned(20., Some(other)), &ball(), &stock);
+    assert!(said.contains("kinematics differ"), "{said}");
+}
+
 #[test]
 fn axes_through_a_point_are_smoothed_past_the_rotary_pole() {
     // The axis runs through a point 50 mm over the plate, and one row passes
@@ -707,6 +808,7 @@ fn axes_through_a_point_are_smoothed_past_the_rotary_pole() {
         kinematics: trunnion(2.),
         frame: WorkFrame::identity(),
         rotary_rad: None,
+        model: None,
     }));
     let stock = block([-10., -2., -5.], [10., 3., 1.]);
     let raw = run(op.clone(), &ball(), &stock);
@@ -736,6 +838,7 @@ fn axes_through_a_point_are_smoothed_past_the_rotary_pole() {
         kinematics: short,
         frame: WorkFrame::identity(),
         rotary_rad: None,
+        model: None,
     }));
     let said = refusal(stuck, &ball(), &stock);
     assert!(said.contains("outside its travel"), "{said}");
@@ -1063,6 +1166,7 @@ fn avoid_preserves_blocked_reason_when_tilt_limit_cannot_clear() {
         surface_error_mm: 0.,
         clearance_mm: 0.5,
         groove: None,
+        bodies: None,
     };
     let contact = Contact::new([0., 0., 0.], [0., 0., 1.], [0., 1., 0.]).unwrap();
     let base = [0., 0., 1.];
@@ -1225,6 +1329,7 @@ fn placer(tool: ToolAssembly, part: &SurfaceMesh, allowance_mm: f64) -> Placer {
         surface_error_mm: part.surface_error_mm,
         clearance_mm: 0.5,
         groove: None,
+        bodies: None,
     }
 }
 

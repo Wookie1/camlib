@@ -114,6 +114,10 @@ class Definitions(unittest.TestCase):
         frame = {"origin_mm": [0, 0, 5], "x": [1, 0, 0], "y": [0, 1, 0], "z": [0, 0, 1]}
         placed = on_machine(finish().to_dict(), machine, frame, (0.0, 0.0))["machine"]
         self.assertEqual(placed, {"kinematics": machine.to_dict(), "frame": frame, "rotary_rad": [0.0, 0.0]})
+        # With the machine's bodies the tool is kept where they are clear of each other.
+        bodies = {"id": "mill", "kinematics": machine.to_dict()}
+        with_bodies = on_machine(finish().to_dict(), machine, frame, (0.0, 0.0), bodies)["machine"]
+        self.assertEqual(with_bodies, {**placed, "model": bodies})
         # What the operation says itself stands.
         own = finish(max_turn_deg_mm=2).to_dict()
         self.assertEqual(on_machine(own, machine, frame, (0.0, 0.0)), {**own, "machine": placed})

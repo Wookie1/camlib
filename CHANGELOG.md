@@ -14,7 +14,13 @@ operation plans; a patch version (0.x.y) does not change the API.
   every drill and chamfer mill, a boring bar's insert, and a torch's or laser head's nozzle and body: camlib used to fill in a
   shank as wide as the cutter, an end that cuts at its centre, a 118 degree point, and a body of its own. A ball end mill and a
   drill still cut at their centre unless told otherwise.
+- A five-axis operation on a setup whose `RotaryMachine` has a `crash_model` leans its tool only where the machine's bodies are
+  clear of each other, or says which two would meet. It took a check of the finished program to find that out.
+- A five-axis pass along the sharp edge between two finished faces keeps to one side of it. It took whichever face was nearer at
+  every point, so the tool rolled over the edge and back all the way along: right in place, but minutes of needless motion.
 - A torch's or laser head's body starts where its nozzle ends. It was checked a quarter of the nozzle lower.
+- The machine check goes on past a full list of findings: what it has already is counted (`unlisted` in its report), and the first
+  of anything else is still listed. One collision met on a thousand moves used to end the check and hide what came after it.
 
 ## 0.1.0
 

@@ -66,7 +66,9 @@ bar_table = camlib.RotaryMachine(
 `RotaryMachine` adds the travel of X, Y and Z, and with `crash_model=` the
 machine's bodies ([machine checking](machine.md#rotary-joints)). Without them the
 turn between two setups is proven clear of the stock only, not of the cradle, the
-column or a clamp.
+column or a clamp. With them a five-axis operation also leans its tool only where
+the head, the table and what holds the part stand clear of each other, so no limit
+on the tilt has to be guessed.
 
 ## 2. Check the signs before the first cut
 

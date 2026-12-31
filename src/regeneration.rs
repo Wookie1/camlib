@@ -103,8 +103,11 @@ fn digest_valid(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-/// Only provenance dictionaries are excluded; actual geometry/error/parameters
-/// remain authoritative. Python nodes separately bind full CAD dependencies.
+/// Provenance dictionaries and, for non-probe operations, post-only controller
+/// registers (`tool_number`, `length_register`, `work_offset`) are excluded;
+/// actual geometry, error and planning parameters remain authoritative, and
+/// register transfers are validated and rebound on cache hit. Python nodes
+/// separately bind full CAD dependencies.
 pub fn semantic_operation(operation: &Operation) -> Result<Value, String> {
     fn strip(v: &mut Value) {
         if let Value::Object(fields) = v {
@@ -122,7 +125,82 @@ pub fn semantic_operation(operation: &Operation) -> Result<Value, String> {
     }
     let mut value = serde_json::to_value(operation).map_err(|e| e.to_string())?;
     strip(&mut value);
+    if !matches!(operation, Operation::Probe(_)) {
+        let target = match operation {
+            Operation::Wrap(_) => value
+                .get_mut("work")
+                .ok_or("wrap operation missing work for regeneration key")?,
+            _ => &mut value,
+        };
+        let fields = target
+            .as_object_mut()
+            .ok_or("operation JSON is not an object")?;
+        for key in ["tool_number", "length_register", "work_offset"] {
+            if fields.remove(key).is_none() {
+                return Err(format!(
+                    "operation missing post-register field {key} for regeneration key"
+                ));
+            }
+        }
+    }
     Ok(value)
+}
+
+fn validate_post_registers(op: &Operation) -> Result<(), String> {
+    if !(1..=9).contains(&op.work_offset()) {
+        return Err(format!(
+            "operation {}: work_offset {} must be 1..9",
+            op.id(),
+            op.work_offset()
+        ));
+    }
+    if op.tool_number() == 0 || op.length_register() == 0 {
+        return Err(format!(
+            "operation {}: tool_number and length_register must be positive",
+            op.id()
+        ));
+    }
+    Ok(())
+}
+
+fn rebind_post_registers(events: &mut [Event], op: &Operation) -> Result<(), String> {
+    let (mut work_offsets, mut tool_changes) = (0usize, 0usize);
+    for event in events {
+        match event {
+            Event::WorkOffset { number } => {
+                *number = op.work_offset();
+                work_offsets += 1;
+            }
+            Event::ToolChange {
+                tool,
+                number,
+                length_register,
+                ..
+            } => {
+                if tool != op.tool() {
+                    return Err("cached tool change attribution mismatch".into());
+                }
+                *number = op.tool_number();
+                *length_register = op.length_register();
+                tool_changes += 1;
+            }
+            _ => {}
+        }
+    }
+    if work_offsets != 1 || tool_changes != 1 {
+        return Err("cached prefix events missing work offset or tool change".into());
+    }
+    Ok(())
+}
+
+fn reject_post_registers(events: &[Event]) -> Result<(), String> {
+    if events
+        .iter()
+        .any(|e| matches!(e, Event::WorkOffset { .. } | Event::ToolChange { .. }))
+    {
+        return Err("cached non-prefix events contain unexpected register transfer".into());
+    }
+    Ok(())
 }
 
 fn stock_digest(producer: &StreamProducer) -> Result<String, String> {
@@ -1240,6 +1318,9 @@ fn cached<C: CancelSignal>(
             return Err("job regeneration cancelled".into());
         }
         meter.begin(op.id(), index)?;
+        // Validate post-only registers before cache lookup so invalid registers
+        // are never served from a warm entry.
+        validate_post_registers(&op)?;
         // Before the cache key: the operation starts from the tool-change pose.
         let changed = active.as_deref() != Some(op.tool());
         if changed {
@@ -1264,6 +1345,13 @@ fn cached<C: CancelSignal>(
             if entry.header.operation != op.id() {
                 return Err("cached operation attribution mismatch".into());
             }
+            let rebind = !matches!(op, Operation::Probe(_));
+            let mut begin_events = entry.header.events.clone();
+            if rebind {
+                rebind_post_registers(&mut begin_events, &op)?;
+                reject_post_registers(&entry.header.start_events)?;
+                reject_post_registers(&entry.footer.events)?;
+            }
             let mut stats = json!({"cache_hit":true,"key":key,"planned_motions":0,"computed_sweeps":0,"validated_cached_columns":0,"cached_reach_cell_visits":0,"reused_motions":entry.footer.motions,"reused_deltas":entry.footer.motions,"generated_revision":entry.header.generated_revision,"saved":true});
             let mut begin = entry.header.report.clone();
             report_sources(&mut begin, &op, entry.header.base_generation, base)?;
@@ -1271,7 +1359,7 @@ fn cached<C: CancelSignal>(
                 producer,
                 &op,
                 "begin",
-                entry.header.events.clone(),
+                begin_events,
                 begin,
                 &stats,
                 &mut send,
@@ -1291,6 +1379,9 @@ fn cached<C: CancelSignal>(
                     .ok_or("motion ID overflow")?;
                 let mut record = record?;
                 let events = std::mem::take(&mut record.events);
+                if rebind {
+                    reject_post_registers(&events)?;
+                }
                 let record = entry.verified_motion(record, &op, id)?;
                 let (frame, check, validated) =
                     producer.push_verified_cache_motion(record, DEFAULT_FRAME_LIMIT, cancel)?;
@@ -1860,5 +1951,165 @@ mod executable_identity_tests {
             executable_identity(&changed),
             hex(fs::read(std::env::current_exe().unwrap()).unwrap())
         );
+    }
+}
+
+#[cfg(test)]
+mod post_register_tests {
+    use super::*;
+    use crate::{
+        rotary::RotaryAxis,
+        stream::StreamManifest,
+        wrap::{HeldAt, Walls, WrapOperation, WrapWork},
+    };
+
+    #[test]
+    fn semantic_operation_strips_post_registers_for_non_probe_variants_and_keeps_probe() {
+        let facing_manifest: StreamManifest =
+            serde_json::from_str(include_str!("../fixtures/operations/facing.json")).unwrap();
+        let facing_a = facing_manifest.operations[0].clone();
+        let mut facing_b = facing_a.clone();
+        if let Operation::Facing(p) = &mut facing_b {
+            p.tool_number = 25;
+            p.length_register = 26;
+            p.work_offset = 4;
+        } else {
+            panic!("facing fixture");
+        }
+        assert_eq!(
+            (
+                facing_b.tool_number(),
+                facing_b.length_register(),
+                facing_b.work_offset()
+            ),
+            (25, 26, 4)
+        );
+        let sem_a = semantic_operation(&facing_a).unwrap();
+        let sem_b = semantic_operation(&facing_b).unwrap();
+        assert_eq!(sem_a, sem_b);
+        for key in ["tool_number", "length_register", "work_offset"] {
+            assert!(sem_a.get(key).is_none(), "facing should strip {key}");
+        }
+
+        let adaptive_manifest: StreamManifest =
+            serde_json::from_str(include_str!("../fixtures/operations/adaptive-pocket.json"))
+                .unwrap();
+        let adaptive_a = adaptive_manifest.operations[0].clone();
+        let mut adaptive_b = adaptive_a.clone();
+        let Operation::AdaptivePocket(p) = &mut adaptive_b else {
+            panic!("adaptive fixture");
+        };
+        p.pocket.tool_number = 12;
+        p.pocket.length_register = 13;
+        p.pocket.work_offset = 2;
+        assert_eq!(
+            (
+                adaptive_b.tool_number(),
+                adaptive_b.length_register(),
+                adaptive_b.work_offset()
+            ),
+            (12, 13, 2)
+        );
+        let sem_adapt_a = semantic_operation(&adaptive_a).unwrap();
+        let sem_adapt_b = semantic_operation(&adaptive_b).unwrap();
+        assert_eq!(sem_adapt_a, sem_adapt_b);
+        for key in ["tool_number", "length_register", "work_offset"] {
+            assert!(
+                sem_adapt_a.get(key).is_none(),
+                "adaptive should strip {key}"
+            );
+        }
+
+        // Wrapped Pocket and wrapped AdaptivePocket store registers inside `work`.
+        let Operation::AdaptivePocket(adapt_inner) = adaptive_a else {
+            unreachable!();
+        };
+        for adaptive in [false, true] {
+            let wrap = |tn, hr, wo| {
+                let work = if adaptive {
+                    let mut a = adapt_inner.clone();
+                    a.pocket.tool_number = tn;
+                    a.pocket.length_register = hr;
+                    a.pocket.work_offset = wo;
+                    WrapWork::AdaptivePocket(a)
+                } else {
+                    let mut p = adapt_inner.pocket.clone();
+                    p.tool_number = tn;
+                    p.length_register = hr;
+                    p.work_offset = wo;
+                    WrapWork::Pocket(p)
+                };
+                Operation::Wrap(WrapOperation {
+                    id: adapt_inner.pocket.id.clone(),
+                    tool: adapt_inner.pocket.tool.clone(),
+                    work: Box::new(work),
+                    axis: RotaryAxis {
+                        point_mm: [0., 0., 0.],
+                        direction: [1., 0., 0.],
+                        zero: [0., 0., 1.],
+                    },
+                    radius_mm: 20.,
+                    stock_radius_mm: 20.,
+                    stock_x_mm: None,
+                    walls: Walls::Parallel {
+                        held_at: HeldAt::Surface,
+                        tolerance_mm: None,
+                    },
+                    tolerance_mm: 0.005,
+                    axis_room_rad: None,
+                    limits: None,
+                })
+            };
+            let w1 = wrap(1, 1, 1);
+            let w2 = wrap(9, 10, 5);
+            assert_eq!(
+                (w2.tool_number(), w2.length_register(), w2.work_offset()),
+                (9, 10, 5)
+            );
+            let sw1 = semantic_operation(&w1).unwrap();
+            let sw2 = semantic_operation(&w2).unwrap();
+            assert_eq!(sw1, sw2);
+            for key in ["tool_number", "length_register", "work_offset"] {
+                assert!(
+                    sw1["work"].get(key).is_none(),
+                    "wrap should strip work.{key}"
+                );
+            }
+        }
+
+        // Probe keeps all three register fields in its semantic cache key.
+        let probe = |tn, hr, wo| {
+            let op: Operation = serde_json::from_value(json!({
+                "kind": "probe",
+                "id": "p1",
+                "tool": "probe",
+                "tool_number": tn,
+                "length_register": hr,
+                "work_offset": wo,
+                "clearance_z_mm": 20.,
+                "feature": {
+                    "kind": "outside_corner",
+                    "corner_mm": [0., 0.],
+                    "z_mm": 5.,
+                    "material": [1, 1],
+                    "inset_mm": 5.,
+                    "clearance_mm": 5.
+                },
+                "search_mm": 2.,
+                "position_feed_mm_min": 1000.,
+                "measure_feed_mm_min": 100.,
+                "return_feed_mm_min": 1000.,
+                "result": {"kind": "work_offset", "number": 1}
+            }))
+            .unwrap();
+            op
+        };
+        let p_base = semantic_operation(&probe(1, 1, 1)).unwrap();
+        assert_eq!(p_base["tool_number"], 1);
+        assert_eq!(p_base["length_register"], 1);
+        assert_eq!(p_base["work_offset"], 1);
+        assert_ne!(p_base, semantic_operation(&probe(2, 1, 1)).unwrap());
+        assert_ne!(p_base, semantic_operation(&probe(1, 2, 1)).unwrap());
+        assert_ne!(p_base, semantic_operation(&probe(1, 1, 2)).unwrap());
     }
 }

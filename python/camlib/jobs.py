@@ -42,8 +42,16 @@ def _plain(value):
     return loads(dumps(value, allow_nan=False, separators=(",", ":")))
 
 
+def _canonical_json(value):
+    return dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
 def _digest(value):
-    return hashlib.sha256(dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(_canonical_json(value).encode()).hexdigest()
+
+
+def _canonical_object(encoded_fields):
+    return "{" + ",".join(f"{json.dumps(k)}:{encoded_fields[k]}" for k in sorted(encoded_fields)) + "}"
 
 
 def _identifier(value):
@@ -75,6 +83,44 @@ def _geometry_inputs(value, *, keep_source):
         return value
 
     return strip(value)
+
+
+_POST_REGISTERS = frozenset(("tool_number", "length_register", "work_offset"))
+
+
+def _encode_operation_pair(cleaned_op, *, lathe):
+    """Canonical JSON for ``cleaned_op`` (authored) and its regeneration view.
+
+    For non-lathe, non-probe operations, strips post-only controller registers
+    (``tool_number``, ``length_register``, ``work_offset``) rebound on cache hit
+    by the native regeneration store, while encoding each heavy field (e.g.
+    ``motions``, ``region``, ``surface``) once.
+    """
+    if lathe or cleaned_op.get("kind") == "probe":
+        encoded = _canonical_json(cleaned_op)
+        return encoded, encoded
+    if cleaned_op.get("kind") == "wrap":
+        work = cleaned_op.get("work")
+        if isinstance(work, dict) and _POST_REGISTERS.issubset(work):
+            work_fields = {k: _canonical_json(v) for k, v in work.items()}
+            outer = {k: _canonical_json(v) for k, v in cleaned_op.items() if k != "work"}
+            authored = _canonical_object({**outer, "work": _canonical_object(work_fields)})
+            regen = _canonical_object(
+                {
+                    **outer,
+                    "work": _canonical_object({k: v for k, v in work_fields.items() if k not in _POST_REGISTERS}),
+                }
+            )
+            return authored, regen
+        encoded = _canonical_json(cleaned_op)
+        return encoded, encoded
+    if _POST_REGISTERS.issubset(cleaned_op):
+        fields = {k: _canonical_json(v) for k, v in cleaned_op.items()}
+        authored = _canonical_object(fields)
+        regen = _canonical_object({k: v for k, v in fields.items() if k not in _POST_REGISTERS})
+        return authored, regen
+    encoded = _canonical_json(cleaned_op)
+    return encoded, encoded
 
 
 @dataclass(frozen=True)
@@ -160,7 +206,8 @@ class RotaryMachine:
 
     ``rotary_deg`` states them instead, in the kinematics' order. ``crash_model`` (``camlib.machine.MachineModel``
     with the same kinematics) has the machine's bodies: the move that turns the machine to the setup is then proven
-    clear of them and the fixtures, not of the stock alone."""
+    clear of them and the fixtures, not of the stock alone, and a five-axis operation sets its tool only where they are
+    clear of each other: it leans away within its ``avoid_tilt_deg``, or says which two would meet."""
 
     kinematics: object
     min_mm: tuple
@@ -1246,6 +1293,8 @@ class Job:
             if not nodes:
                 raise ValueError("setup requires at least one operation")
             definitions = []
+            semantic_operations = []
+            authored_digests = {}
             dependencies = {}
             provenance = []
             for entry in nodes:
@@ -1256,7 +1305,7 @@ class Job:
                     from .multiaxis import on_machine
 
                     start = shared[len(compiled)]['rotary']['rotary_rad']
-                    definition = on_machine(definition, rotary.kinematics, frame, start)
+                    definition = on_machine(definition, rotary.kinematics, frame, start, rotary.crash_model)
                 id = _identifier(definition['id'])
                 from .limits import merged
 
@@ -1302,28 +1351,47 @@ class Job:
                         if not isinstance(definition[field]['source'], dict):
                             definition[field]['source'] = {'authored_source': definition[field]['source']}
                         definition[field]['source']['job_sources'] = source_provenance
-                key_inputs = dict(
-                    operation=_geometry_inputs(definition, keep_source=False),
+                base_inputs = dict(
                     tool=toolmap[definition['tool']],
                     stock=stock,
                     frame=frame,
                     sources={s: sources[s].semantic() for s in selected},
-                    parents={p: dependencies[p] for p in parents},
                 )
                 if setup.initial_stock is not None:
-                    key_inputs['initial_stock'] = _plain(setup.initial_stock)
+                    base_inputs['initial_stock'] = _plain(setup.initial_stock)
                 if shared is not None:
-                    key_inputs['view'] = shared[len(compiled)]['view']
+                    base_inputs['view'] = shared[len(compiled)]['view']
                 external = None
                 if node.inputs is not None:
                     external = _plain(node.inputs)
                     if len(json.dumps(external, allow_nan=False).encode()) > 65536:
                         raise ValueError("operation external inputs exceed 64 KiB")
-                    key_inputs['external'] = external
-                key = _digest(key_inputs)
-                dependencies[id] = key
+                    base_inputs['external'] = external
+                cleaned_op = _geometry_inputs(definition, keep_source=False)
+                semantic_operations.append(cleaned_op)
+                base_encoded = {k: _canonical_json(v) for k, v in base_inputs.items()}
+                authored_op_json, regen_op_json = _encode_operation_pair(cleaned_op, lathe=lathe)
+                authored_parents = {p: authored_digests[p] for p in parents}
+                authored_key = hashlib.sha256(
+                    _canonical_object(
+                        {**base_encoded, "operation": authored_op_json, "parents": _canonical_json(authored_parents)}
+                    ).encode()
+                ).hexdigest()
+                cache_parents = {p: dependencies[p] for p in parents}
+                if regen_op_json == authored_op_json and cache_parents == authored_parents:
+                    cache_key = authored_key
+                else:
+                    cache_key = hashlib.sha256(
+                        _canonical_object(
+                            {**base_encoded, "operation": regen_op_json, "parents": _canonical_json(cache_parents)}
+                        ).encode()
+                    ).hexdigest()
+                authored_digests[id] = authored_key
+                dependencies[id] = cache_key
                 definitions.append(definition)
-                provenance.append(dict(operation=id, sources=source_provenance, depends_on=parents, input_digest=key))
+                provenance.append(
+                    dict(operation=id, sources=source_provenance, depends_on=parents, input_digest=authored_key)
+                )
                 if external is not None:
                     provenance[-1]['external'] = external
             if lathe:
@@ -1379,7 +1447,7 @@ class Job:
                     swarfed += [dict(walls, earlier=True) for walls in own]
             # Snapshot all authored values before spawning a native process. Native
             # run identity binds CAD revisions even when semantic cache keys agree.
-            semantic_config = dict(config, operations=[_geometry_inputs(op, keep_source=False) for op in definitions])
+            semantic_config = dict(config, operations=semantic_operations)
             if config.get("verification") is not None:
                 semantic_config["verification"] = _geometry_inputs(config["verification"], keep_source=True)
             if lathe:

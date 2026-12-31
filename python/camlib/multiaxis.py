@@ -350,12 +350,13 @@ def _operation(op, kind):
     return out
 
 
-def on_machine(definition, kinematics, frame, rotary_rad):
+def on_machine(definition, kinematics, frame, rotary_rad, crash_model=None):
     """An operation's definition for the machine its setup runs on. A five-axis one turns its rotary joints back before
     they run out, and a finish or a contour is smoothed for them unless it states a turn limit of its own; one that states
     a machine keeps that. Work round an axis is told how far the machine's axis turns from where the setup starts it, when
     it has an end (``axis_room_rad``). Any other operation is as it is. ``frame`` places the setup's coordinates in the
-    part, ``rotary_rad`` is where its rotary joints start."""
+    part, ``rotary_rad`` is where its rotary joints start. ``crash_model``: the machine's bodies (``RotaryMachine``), which
+    a five-axis operation then keeps clear of each other wherever it sets the tool."""
     kind = definition.get("kind")
     if kind in ("rotary_rough", "rotary_finish", "wrap"):
         room = _room(definition["axis"], kinematics, frame, rotary_rad)
@@ -363,6 +364,8 @@ def on_machine(definition, kinematics, frame, rotary_rad):
     if kind not in ("multiaxis_finish", "multiaxis_contour", "swarf") or "machine" in definition:
         return definition
     machine = {"kinematics": kinematics.to_dict(), "frame": frame, "rotary_rad": list(rotary_rad)}
+    if crash_model is not None:
+        machine["model"] = _plain(crash_model)
     return {**definition, "machine": machine}
 
 

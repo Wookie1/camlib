@@ -132,6 +132,11 @@ pub struct Fit {
 /// that of a rim rounded by a nanometre.
 const SHARP: f64 = 1e6;
 
+/// A normal that turns by more than this from one step of a pass to the next
+/// may have gone over a sharp edge (`DriveSurface::nearest_beside`). It only
+/// chooses between two sides that are equally near.
+const EDGE_RAD: f64 = std::f64::consts::PI / 18.;
+
 impl DriveSurface {
     /// `mesh`: its facets wind counterclockwise seen from outside the
     /// material. Facets that disagree on which side that is are refused.
@@ -355,10 +360,34 @@ impl DriveSurface {
     /// that most nearly faces along `faces`: the side of an edge a pass
     /// belongs to.
     pub fn nearest_facing(&self, p: Vec3, faces: Vec3) -> Foot {
+        self.facing_within(p, self.nearest(p), faces, 0.)
+    }
+    /// [`Self::nearest`], on the side of a sharp edge that faces as `before`
+    /// does, the normal a step earlier: beside an edge the facets of both
+    /// sides are as near as the mesh can tell, and a pass that took the
+    /// nearer at every step would have the tool roll over the edge and back.
+    /// A side is left where the other is nearer by more than the mesh's own
+    /// error.
+    pub fn nearest_beside(&self, p: Vec3, before: Vec3) -> Foot {
         let foot = self.nearest(p);
+        let off = |foot: &Foot| angle_between(self.normal(foot), before);
+        let nearest = off(&foot);
+        if nearest <= EDGE_RAD {
+            return foot;
+        }
+        let kept = self.facing_within(p, foot, before, self.error);
+        if off(&kept) + EDGE_RAD < nearest {
+            kept
+        } else {
+            foot
+        }
+    }
+    /// Of the facets no more than `slack` farther from `p` than `foot`, its
+    /// nearest point, the one that most nearly faces along `faces`.
+    fn facing_within(&self, p: Vec3, foot: Foot, faces: Vec3, slack: f64) -> Foot {
         // Numeric safety: facets that share the point are found equally far
         // to within its rounding.
-        let most = foot.distance_mm + 1e-9 * (1. + norm(foot.point));
+        let most = foot.distance_mm + slack + 1e-9 * (1. + norm(foot.point));
         let mut best = (dot(self.normals[foot.facet], faces), foot);
         let mut stack = vec![0usize];
         while let Some(at) = stack.pop() {

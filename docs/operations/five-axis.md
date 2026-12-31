@@ -109,6 +109,16 @@ it. Allow what the job needs: a collision that needs more is reported with
 its place, not cut. A field that already leans the right way needs no turning
 and gives a steadier motion.
 
+On a setup whose `RotaryMachine` has a `crash_model` the machine's bodies count too:
+the tool is set only where the spindle head, the tool, the table and what holds the
+part are clear of each other by `clearance_mm` (a swarf cut's `holder_clearance_mm`), by
+the rule the finished program is checked with. How
+far the tool may lie over is then found from the tool's length and where the part
+stands. Where no allowed axis is clear the operation says which two bodies would meet
+and at which joint angles; a longer tool or holder, or the part placed elsewhere,
+clears them. A swarf cut has its axis from the wall, so it is refused at once. The
+moves between are left to the check of the finished program.
+
 **Smoothing.** `max_deviation_deg` lets smoothing move the axis by that much
 from where the field (and turning away) put it. On a known machine it is done
 in the rotary joints, until their declared rates and accelerations hold at
@@ -176,6 +186,10 @@ normal is that face's. On a sharp edge to be broken there is none between the
 two faces, so give it: `ContactCurve(points, normals)` with the direction
 halfway between them. With `rest_threshold_mm` it cleans the inside corners a
 larger cutter left.
+
+A pass that runs along a sharp edge without normals of its own, in either operation,
+keeps to one side of it: the side it began on, until the other is nearer by more than
+the mesh's own error.
 
 A half-round groove is cut whole in one pass by a ball of its own radius: the
 curve down its bottom, `SurfaceAxis()`, and the normals given
