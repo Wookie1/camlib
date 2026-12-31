@@ -121,44 +121,87 @@ def _tessellate_planar_solid(
     return triangles
 
 
+class SolidSurface:
+    """A CAD solid meshed once, for a job whose operations each cut some of its faces. ``mesh`` is what
+    ``export_surface_mesh`` makes of it (the options are the same); ``split(faces)`` gives those faces and all the
+    others out of that mesh, as ``export_face_surfaces`` does, without meshing the solid again."""
+
+    def __init__(self, shape, *, source=None, max_error_mm=0.005, max_facets=None, cancel=None):
+        import cadquery as cq
+
+        self.shape = shape.val() if isinstance(shape, cq.Workplane) else shape
+        self._owners, self._pieces = [], None
+        self.mesh = export_surface_mesh(
+            self.shape,
+            source=source,
+            max_error_mm=max_error_mm,
+            max_facets=max_facets,
+            cancel=cancel,
+            _owners=self._owners,
+        )
+        self._own = self.shape.Faces()
+
+    def split(self, faces, *, source=None, cancel=None):
+        """``faces`` (faces of the solid) and all the others, each a ``SurfaceMesh``: see ``export_face_surfaces``.
+        ``source`` is said of these two beside what the mesh says of itself."""
+        from .surface import SurfaceMesh
+
+        chosen = _faces_chosen(self._own, faces)
+        parts = {True: [], False: []}
+        for i, triangles in self._divided(cancel):
+            parts[i in chosen].extend(triangles)
+        if not parts[True]:
+            raise ValueError("the faces have no facets at the requested error")
+        said = {**(source or {}), **self.mesh.source}
+        out = [
+            SurfaceMesh(
+                tuple(parts[k]), self.mesh.surface_error_mm, dict(said, part=name, triangle_count=len(parts[k]))
+            )
+            if parts[k]
+            else None
+            for k, name in ((True, "faces"), (False, "rest"))
+        ]
+        return out[0], out[1]
+
+    def _divided(self, cancel):
+        """(which of the solid's faces, its facets) for every face that was meshed. Found once: it takes as long as
+        the mesh on a part with many divided faces."""
+        if self._pieces is None:
+            held = {}
+            for triangle, face in zip(self.mesh.triangles, self._owners):
+                held.setdefault(face.hashCode(), (face, []))[1].append(triangle)
+            own_meta = [(f.geomType(), len(_face_edges_raw(f.wrapped)), f.Area(), f.Center()) for f in self._own]
+            pieces = []
+            for face, triangles in held.values():
+                if cancel is not None and cancel():
+                    raise ValueError("CAD surface export cancelled")
+                pieces.append((_face_of(face, triangles, self._own, own_meta, self.mesh.surface_error_mm), triangles))
+            self._pieces, self._owners = pieces, None
+        return self._pieces
+
+
+def _faces_chosen(own, faces):
+    picked = list(faces)
+    chosen = {next((i for i, face in enumerate(own) if face.isSame(p)), None) for p in picked}
+    if not chosen or None in chosen:
+        raise ValueError("faces must be one or more faces of the solid itself (shape.Faces())")
+    return chosen
+
+
 def export_face_surfaces(shape, faces, *, source=None, max_error_mm=0.005, max_facets=None, cancel=None):
     """The solid's surface in two: ``faces`` (faces of ``shape``) and all the others, each a ``SurfaceMesh``, for
     ``MultiaxisFinish(surface=..., part=...)`` and ``MultiaxisContour``. Both are of the one watertight mesh
     ``export_surface_mesh`` makes, so they share their points along every edge between them, and both state its error.
-    The second is None when ``faces`` are all there are."""
+    The second is None when ``faces`` are all there are. For several sets of faces of one solid, ``SolidSurface``
+    meshes it once."""
     import cadquery as cq
-    from .surface import SurfaceMesh
 
     if isinstance(shape, cq.Workplane):
         shape = shape.val()
-    picked = list(faces)
-    own = shape.Faces() if isinstance(shape, cq.Shape) else []
-    chosen = [next((i for i, face in enumerate(own) if face.isSame(p)), None) for p in picked]
-    if not picked or None in chosen:
-        raise ValueError("faces must be one or more faces of the solid itself (shape.Faces())")
-    owners = []
-    mesh = export_surface_mesh(
-        shape, source=source, max_error_mm=max_error_mm, max_facets=max_facets, cancel=cancel, _owners=owners
-    )
-    held = {}
-    for triangle, face in zip(mesh.triangles, owners):
-        held.setdefault(face.hashCode(), (face, []))[1].append(triangle)
-    own_meta = [(other.geomType(), len(_face_edges_raw(other.wrapped)), other.Area(), other.Center()) for other in own]
-    parts = {True: [], False: []}
-    chosen = set(chosen)
-    for face, triangles in held.values():
-        if cancel is not None and cancel():
-            raise ValueError("CAD surface export cancelled")
-        parts[_face_of(face, triangles, own, own_meta, mesh.surface_error_mm) in chosen].extend(triangles)
-    if not parts[True]:
-        raise ValueError("the faces have no facets at the requested error")
-    out = [
-        SurfaceMesh(tuple(parts[k]), mesh.surface_error_mm, dict(mesh.source, part=name, triangle_count=len(parts[k])))
-        if parts[k]
-        else None
-        for k, name in ((True, "faces"), (False, "rest"))
-    ]
-    return out[0], out[1]
+    faces = list(faces)
+    _faces_chosen(shape.Faces() if isinstance(shape, cq.Shape) else [], faces)  # before the solid is meshed
+    solid = SolidSurface(shape, source=source, max_error_mm=max_error_mm, max_facets=max_facets, cancel=cancel)
+    return solid.split(faces, cancel=cancel)
 
 
 def _face_of(face, triangles, own, own_meta, error_mm):

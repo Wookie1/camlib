@@ -667,10 +667,10 @@ impl Decoder {
         let events = self.read_lnc_mill(x7, &body, context, LengthMode::None)?;
         let after = self.position;
         if leading_g03(&body) == Some('0') && before[..2] != after[..2] && before[2] != after[2] {
-            // p.5: G00 moves each axis at its own rate, so this is no
-            // straight line, and nothing says where the tool passes.
+            // p.5: G00 moves each axis at its own rate, and the manual does
+            // not say that the path is straight or where the tool passes.
             return Err(
-                "a G00 that moves X/Y and Z together is not a straight line on this control (p.5)"
+                "a G00 that moves X/Y and Z together has no known path: the manual gives each axis its own rate and does not say it is a straight line (p.5)"
                     .into(),
             );
         }

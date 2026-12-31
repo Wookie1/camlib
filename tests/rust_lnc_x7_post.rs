@@ -542,7 +542,7 @@ fn decoder_refuses_a_rapid_that_moves_xy_and_z_together() {
     };
     for line in ["G00 X5. Y5. Z3.", "G00 X5. Z25.", "G00 Y-1. Z19.999"] {
         let err = ready_for_moves(&m).read_line(line, Some(&ctx)).unwrap_err();
-        assert!(err.contains("not a straight line"), "{line}: {err}");
+        assert!(err.contains("has no known path"), "{line}: {err}");
     }
     // The motion code left out, as the program writes it.
     let mut d = ready_for_moves(&m);

@@ -25,6 +25,8 @@ operation plans; a patch version (0.x.y) does not change the API.
 - A torch's or laser head's body starts where its nozzle ends. It was checked a quarter of the nozzle lower.
 - The machine check goes on past a full list of findings: what it has already is counted (`unlisted` in its report), and the first
   of anything else is still listed. One collision met on a thousand moves used to end the check and hide what came after it.
+- `camlib.cadquery.SolidSurface(solid)` meshes a CAD solid once for all the operations that cut faces of it: `mesh` is its whole
+  surface, `split(faces)` the faces and the rest. `export_face_surfaces` meshes the solid again at every call.
 
 ## 0.1.0
 

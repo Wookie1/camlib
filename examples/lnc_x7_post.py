@@ -93,6 +93,8 @@ class X7Machine(ReferenceMachine):
     # X and Y together in a straight line: observe it on the machine and
     # declare it. Straight up/down G00 moves are straight on any setting.
     linear_xy_rapids: bool = False
+
+    # The O number at the top of the program, 1 to 9999.
     program_number: int = 1001
 
     def to_dict(self):
@@ -896,9 +898,12 @@ class X7Decoder(LNCMillDecoder):
         events = super().read_line(body, context)
         after = tuple(self.position)
         if body[:2] == 'G0' and before[:2] != after[:2] and before[2] != after[2]:
-            # p.5: G00 moves each axis at its own rate, so this is no
-            # straight line, and nothing says where the tool passes.
-            raise ValueError('a G00 that moves X/Y and Z together is not a straight line on this control (p.5)')
+            # p.5: G00 moves each axis at its own rate, and the manual does
+            # not say that the path is straight or where the tool passes.
+            raise ValueError(
+                'a G00 that moves X/Y and Z together has no known path: the manual gives each axis its own rate '
+                'and does not say it is a straight line (p.5)'
+            )
         if self.end_seen and not self.closed:
             self.ended = False
         if not is_cycle and any(isinstance(e, Spindle) and e.rpm > 0 for e in events):

@@ -91,3 +91,60 @@ class FaceSurfaces(unittest.TestCase):
         for faces in ((), other.Faces()[:1]):
             with self.assertRaisesRegex(ValueError, "faces of the solid itself"):
                 export_face_surfaces(solid, faces)
+
+    def test_a_solid_meshed_once_for_several_sets_of_faces(self):
+        from unittest import mock
+
+        import camlib.cadquery as adapter
+
+        # A dome (meshed on a turned sphere, so its face is another than the solid's) with a hole through it.
+        ball = cq.Workplane().sphere(40).translate((0, 0, -26))
+        solid = (
+            cq.Workplane().box(20, 20, 30, centered=(True, True, False)).translate((0, 0, -10)).intersect(ball)
+        ).cut(cq.Workplane().circle(3).extrude(40, both=True))
+        own = solid.val().Faces()
+        dome = [f for f in own if f.geomType() == "SPHERE"]
+        hole = [f for f in own if f.geomType() == "CYLINDER"]
+        flat = [f for f in own if f.geomType() == "PLANE"]
+        sets = (dome, hole, flat[:2], dome + hole)
+        apart = [adapter.export_face_surfaces(solid, some, source={"part": "x", "name": "cap"}) for some in sets]
+
+        with mock.patch.object(adapter, "export_surface_mesh", wraps=adapter.export_surface_mesh) as meshed:
+            whole = adapter.SolidSurface(solid)
+            for some, (faces, rest) in zip(sets, apart):
+                got = whole.split(some, source={"name": "cap"})
+                self.assertEqual((got[0].triangles, got[1].triangles), (faces.triangles, rest.triangles))
+                self.assertEqual(got[0].surface_error_mm, faces.surface_error_mm)
+                self.assertEqual((got[0].source["part"], got[1].source["part"]), ("faces", "rest"))
+                self.assertEqual(got[0].source["name"], "cap")
+                self.assertEqual(got[0].source["triangle_count"], len(got[0].triangles))
+                self.assertEqual(open_edges(*got), 0)
+                self.assertEqual(len(got[0].triangles) + len(got[1].triangles), len(whole.mesh.triangles))
+        self.assertEqual(meshed.call_count, 1)
+
+        every, none = whole.split(own)
+        self.assertEqual(sorted(every.triangles), sorted(whole.mesh.triangles))
+        self.assertIsNone(none)
+        for faces in ((), cq.Workplane().box(5, 5, 5).val().Faces()[:1]):
+            with self.assertRaisesRegex(ValueError, "faces of the solid itself"):
+                whole.split(faces)
+
+    def test_a_split_that_was_cancelled_can_be_asked_again(self):
+        from camlib.cadquery import SolidSurface
+
+        solid = cq.Workplane().box(30, 20, 10).val()
+        whole = SolidSurface(solid)
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            whole.split(solid.Faces()[:1], cancel=lambda: True)
+        self.assertEqual([len(m.triangles) for m in whole.split(solid.Faces()[:1])], [2, 10])
+
+    def test_faces_of_something_else_are_refused_before_the_solid_is_meshed(self):
+        from unittest import mock
+
+        import camlib.cadquery as adapter
+
+        solid = cq.Workplane().box(30, 20, 10).val()
+        with mock.patch.object(adapter, "export_surface_mesh") as meshed:
+            with self.assertRaisesRegex(ValueError, "faces of the solid itself"):
+                adapter.export_face_surfaces(solid, cq.Workplane().box(5, 5, 5).val().Faces()[:1])
+        meshed.assert_not_called()

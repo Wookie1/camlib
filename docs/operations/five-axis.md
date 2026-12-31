@@ -64,7 +64,9 @@ polyhedron it is, with the tool swinging at every edge.
 From a CAD solid both come of one mesh, with its error:
 `surface, part = camlib.cadquery.export_face_surfaces(solid, faces)`. They
 share their points along every edge between them, so no gap or overlap is
-left there.
+left there. When several operations finish different faces of one solid,
+`whole = camlib.cadquery.SolidSurface(solid)` meshes it once and
+`whole.split(faces)` gives each its two.
 
 ### Choosing the axis
 

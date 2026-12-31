@@ -36,6 +36,8 @@ not choose operations, tools or workholding. You do.
   [`Flat`](operations/surface-finishing.md#chosen-floors-floors).
 - `export_face_surfaces(solid, faces)`: chosen faces and the rest of the solid, for
   [five-axis finishing](operations/five-axis.md#the-surface).
+  `SolidSurface(solid)` meshes the solid once for several operations:
+  `.mesh` is its whole surface, `.split(faces)` the same two parts of it.
 - `deburr_levels(solid)` and `deburr_edges(solid)`: what
   [`Deburr`](operations/edges.md#deburr-deburr) breaks.
 
