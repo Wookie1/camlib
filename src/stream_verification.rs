@@ -247,15 +247,22 @@ fn part_status(
         );
     }
     let seen = moves.unproven == 0 && moves.from_completed == 0;
+    let by_moves = seen && check.history_proven;
     match solid {
-        Some(s) if s.gouge.assessment == SolidAssessment::WithinTolerance => (
-            Status::Clear,
-            format!(
-                "the finished stock is nowhere cut into part {} by more than {} mm{certified}",
-                check.id, check.tolerance_mm
-            ),
-        ),
-        Some(_) if seen && check.history_proven => (
+        // Both may hold; the tighter of the two is what the part is known by.
+        Some(s)
+            if s.gouge.assessment == SolidAssessment::WithinTolerance
+                && !(by_moves && check.gouge_tolerance_mm < check.tolerance_mm) =>
+        {
+            (
+                Status::Clear,
+                format!(
+                    "the finished stock is nowhere cut into part {} by more than {} mm{certified}",
+                    check.id, check.tolerance_mm
+                ),
+            )
+        }
+        Some(_) if by_moves => (
             Status::Clear,
             format!(
                 "every move of the job is proven not to cut part {} deeper than {} mm{certified}",
@@ -2314,5 +2321,63 @@ mod tests {
         assert_eq!(moves.findings.len(), PART_FINDINGS);
         assert_eq!(gouges(&moves)[..2], [most + 6, most + 8]);
         assert_eq!(gouges(&moves).len(), PART_FINDINGS);
+    }
+
+    #[test]
+    fn a_clear_part_is_known_by_the_tighter_of_two_proofs() {
+        let mut check = SolidCheck {
+            id: "wheel".into(),
+            revision: "1".into(),
+            surface: crate::surface::SurfaceMesh {
+                version: 1,
+                units: "mm".into(),
+                triangles: vec![].into(),
+                surface_error_mm: 0.005,
+                source: serde_json::Value::Null,
+            },
+            tolerance_mm: 0.8,
+            gouge_tolerance_mm: 0.02,
+            clearance_mm: 0.,
+            max_tests: 1,
+            compare: true,
+            history_proven: true,
+        };
+        let within = crate::dexel::SolidExcess {
+            assessment: SolidAssessment::WithinTolerance,
+            volume_mm3: [0., 1.],
+            possible_cells: 0,
+            possible_cell_mm: None,
+            witness_mm: None,
+            witness_depth_mm: None,
+        };
+        let solid = SolidReport {
+            tolerance_mm: 0.8,
+            surface_error_mm: 0.005,
+            residual: within.clone(),
+            gouge: within,
+            undecided_rays: 0,
+        };
+        let mut moves = PartMoves {
+            proven: 9,
+            ..PartMoves::default()
+        };
+        let said = |check: &SolidCheck, moves: &PartMoves| {
+            let (status, detail) = part_status(check, moves, Some(&solid), &[]);
+            assert_eq!(status, verification::Status::Clear);
+            detail
+        };
+        let (by_moves, by_stock) = ("deeper than 0.02 mm", "by more than 0.8 mm");
+        assert!(said(&check, &moves).ends_with(by_moves));
+        // The stock is the tighter: a coarse allowance for the moves.
+        check.gouge_tolerance_mm = 0.9;
+        assert!(said(&check, &moves).ends_with(by_stock));
+        // The moves do not show it: one is not proven, or those of the
+        // setups before are not.
+        check.gouge_tolerance_mm = 0.02;
+        moves.unproven = 1;
+        assert!(said(&check, &moves).ends_with(by_stock));
+        moves.unproven = 0;
+        check.history_proven = false;
+        assert!(said(&check, &moves).ends_with(by_stock));
     }
 }
