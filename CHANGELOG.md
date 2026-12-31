@@ -16,6 +16,10 @@ operation plans; a patch version (0.x.y) does not change the API.
   drill still cut at their centre unless told otherwise.
 - A five-axis operation on a setup whose `RotaryMachine` has a `crash_model` leans its tool only where the machine's bodies are
   clear of each other, or says which two would meet. It took a check of the finished program to find that out.
+- The LNC X7 post runs in Rust (`"name": "lnc_x7"`), one pass, byte for byte the Python post's program. In both: the tool list's
+  `ZMIN` counts an arc in XZ or YZ down to its lowest point, an operation has its name where it changes on one tool and where all
+  its moves are in a canned cycle, any number of tools is listed (it was 20), and the decoder refuses a rapid that moves X/Y and Z
+  together. `X7Machine.to_dict()` holds the controller's own fields under `controller`.
 - A five-axis pass along the sharp edge between two finished faces keeps to one side of it. It took whichever face was nearer at
   every point, so the tool rolled over the edge and back all the way along: right in place, but minutes of needless motion.
 - A torch's or laser head's body starts where its nozzle ends. It was checked a quarter of the nozzle lower.

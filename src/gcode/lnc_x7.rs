@@ -586,6 +586,26 @@ fn round_vec3(v: Vec3, decimals: u32) -> Vec3 {
     ]
 }
 
+/// The lowest Z of an arc in XZ or YZ of at most a half turn, as written, or
+/// `None` when it is one of its ends (`examples/lnc_x7_post.py::_arc_bottom`).
+///
+/// The circle's lowest point is on the arc when it lies ahead of the start and
+/// not past the end; in the plane's own axes (Z to X in G18, Y to Z in G19)
+/// both are the sign of X (Y) from the centre.
+fn arc_bottom(plane: Plane, ccw: bool, start: Vec3, end: Vec3, offsets: Vec3) -> Option<f64> {
+    let (axis, along) = match plane {
+        Plane::Xz => (0, 1.),
+        Plane::Yz => (1, -1.),
+        Plane::Xy => return None,
+    };
+    let side = if ccw { along } else { -along };
+    let (h, k) = (offsets[axis], offsets[2]);
+    if side * -h < 0. || side * (end[axis] - (start[axis] + h)) > 0. {
+        return None;
+    }
+    Some(start[2] + k - (h * h + k * k).sqrt())
+}
+
 impl X7Lookahead {
     /// Scan the program's event sequence once before posting begins to recover
     /// the exact `(tool_ops, tool_spindles, tool_zmin)` that Python's two-pass
@@ -647,6 +667,15 @@ impl X7Lookahead {
         for event in events {
             if covered > 0 {
                 covered -= 1;
+                // The moves a canned cycle carries are the operation's too: a
+                // tool whose first moves are all in it has its name here.
+                if awaiting_op
+                    && let Event::Motion { motion } = event
+                    && let Some(slot) = tool_ops.last_mut()
+                {
+                    awaiting_op = false;
+                    *slot = Some(motion.operation.clone());
+                }
                 continue;
             }
             match event {
@@ -739,7 +768,8 @@ impl X7Lookahead {
                             end,
                             ..
                         } => {
-                            let native_end = match lowering {
+                            // (written end, I/J/K) of an arc written as one.
+                            let native = match lowering {
                                 None => Some(
                                     crate::post_rounding::circular_words(
                                         c,
@@ -751,8 +781,7 @@ impl X7Lookahead {
                                         rad_tol,
                                         machine.max_sweep_rad,
                                     )
-                                    .map(|(e, _)| e)
-                                    .unwrap_or_else(|_| round_vec3(*end, decimals)),
+                                    .unwrap_or_else(|_| (round_vec3(*end, decimals), [0.; 3])),
                                 ),
                                 Some(opts) if !opts.native_arcs => None,
                                 Some(_) => {
@@ -771,17 +800,25 @@ impl X7Lookahead {
                                             machine.max_sweep_rad,
                                         )
                                         .ok()
-                                        .map(|(e, _)| e)
                                     } else {
                                         None
                                     }
                                 }
                             };
-                            if let Some(written_end) = native_end {
+                            if let Some((written_end, offsets)) = native {
                                 if *plane != Plane::Xy {
                                     // G02/G03 in XZ/YZ always writes Z (not modal-suppressed).
                                     left_g43_z = true;
                                     record_z(&mut tool_zmin, current_tool, written_end[2]);
+                                    if let Some(z) = arc_bottom(
+                                        *plane,
+                                        *sweep_rad > 0.,
+                                        pos,
+                                        written_end,
+                                        offsets,
+                                    ) {
+                                        record_z(&mut tool_zmin, current_tool, z);
+                                    }
                                 }
                                 pos = written_end;
                             } else if *plane == Plane::Xy {
@@ -874,6 +911,8 @@ pub(super) struct X7PostState {
     pub active_tool: Option<ToolSetting>,
     pub changes: usize,
     pub early_spindle: Option<(f64, SpindleDirection)>,
+    /// The operation whose name was written last.
+    pub written_operation: Option<String>,
     pub tool_names: BTreeMap<u32, String>,
 }
 
@@ -887,6 +926,7 @@ impl X7PostState {
             active_tool: None,
             changes: 0,
             early_spindle: None,
+            written_operation: None,
             tool_names: BTreeMap::new(),
         }
     }

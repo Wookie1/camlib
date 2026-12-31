@@ -1463,7 +1463,7 @@ optional stop, `linear_xy_rapids`, program number, peck/chip-break/fine-bore
 parameters and `rigid_tapping_m29`) under `definition["machine"]["controller"]`.
 Unlike the Python two-pass `post_x7` helper, Rust `post_job` and `post_program`
 pre-scan the event stream once in memory and run a single checked posting pass
-producing byte-identical output (`x7-shop-2` / `x7-shop-4`), verified by the
+producing byte-identical output (`x7-shop-3` / `x7-shop-5`), verified by the
 independent Rust `LncX7` decoder. Synthetic inputs are in
 [`fixtures/posts/rust/lnc-x7-drill.json`](../fixtures/posts/rust/lnc-x7-drill.json)
 and [`lnc-x7-program.json`](../fixtures/posts/rust/lnc-x7-program.json). As
@@ -1477,7 +1477,10 @@ fields under `definition["machine"]["controller"]`, rather than flat under
 metadata must update those paths. Base-machine fields stay at their existing
 paths; Python machine attributes and the emitted Haas program are unchanged.
 Calling Python posting with a declared Haas machine and omitted/default post
-classes now refuses instead of emitting a default-post program.
+classes now refuses instead of emitting a default-post program. The same holds
+for `examples/lnc_x7_post.py`: its `X7Machine` records `linear_xy_rapids`,
+`program_number`, `oem_m_codes` and its other own fields under
+`definition["machine"]["controller"]`.
 
 The name selects controller formatter hooks and an independent actual-word
 decoder guard. The Haas formatter extends the common numeric and event hooks;

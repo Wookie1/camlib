@@ -22,7 +22,7 @@ pub const VERSION: &str = "configured_motion_native_v1";
 pub const CARVERA_VERSION: &str = "carvera-nominal-2";
 pub const FANUC_0I_MB_VERSION: &str = "fanuc-0imb-2003-1";
 pub const HAAS_VERSION: &str = "haas-ngc-2020-nominal-1";
-pub const LNC_X7_VERSION: &str = "x7-shop-4";
+pub const LNC_X7_VERSION: &str = "x7-shop-5";
 
 pub fn plane_name(p: Plane) -> &'static str {
     match p {

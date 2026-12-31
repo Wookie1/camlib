@@ -530,6 +530,52 @@ fn machine_contract_refuses_invalid_lnc_x7_premises_and_diagonal_rapid() {
     );
 }
 
+/// p.5: G00 moves each axis at its own rate. The formatter refuses to write
+/// such a rapid, and the decoder, which shares nothing with it, to read one.
+#[test]
+fn decoder_refuses_a_rapid_that_moves_xy_and_z_together() {
+    let m = machine();
+    let ctx = camlib::gcode::decode::Context {
+        id: 1,
+        operation: "rapid".into(),
+        kind: camlib::motion::MoveKind::Rapid,
+    };
+    for line in ["G00 X5. Y5. Z3.", "G00 X5. Z25.", "G00 Y-1. Z19.999"] {
+        let err = ready_for_moves(&m).read_line(line, Some(&ctx)).unwrap_err();
+        assert!(err.contains("not a straight line"), "{line}: {err}");
+    }
+    // The motion code left out, as the program writes it.
+    let mut d = ready_for_moves(&m);
+    d.read_line("G00 Z30.", Some(&ctx)).unwrap();
+    assert!(d.read_line("X5. Z25.", Some(&ctx)).is_err());
+    // Level, and straight up or down, with or without the words that stay.
+    let mut d = ready_for_moves(&m);
+    for line in ["G00 X5. Y5.", "G00 X5. Y5. Z25.", "G00 X1. Y2. Z25."] {
+        d.read_line(line, Some(&ctx)).unwrap();
+    }
+}
+
+/// The tool list, the operations' names and the spindle starts come from the
+/// events, so an engine begun without them would write another program.
+#[test]
+fn an_engine_begun_without_its_events_is_refused() {
+    let input: Value = serde_json::from_str(INPUT).unwrap();
+    let mut header: camlib::motion::Program =
+        serde_json::from_value(input["program"].clone()).unwrap();
+    header.events.clear();
+    let lowering = serde_json::from_value(input["lowering"].clone()).unwrap();
+    let err = camlib::gcode::Engine::begin(
+        &header,
+        machine(),
+        Some(lowering),
+        "run".into(),
+        &AtomicBool::new(false),
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("needs its events before it begins"), "{err}");
+}
+
 #[test]
 fn lnc_x7_job_replays_and_applies_the_gate() {
     let source = include_str!("../fixtures/posts/rust/lnc-x7-drill.json");

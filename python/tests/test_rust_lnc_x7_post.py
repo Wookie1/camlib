@@ -85,7 +85,185 @@ def with_table_changes(job, machine):
     return replace(job, setups=(replace(setup, tool_change=camlib.ToolChangeTable.from_machine(machine)),))
 
 
+def flat(name, diameter=6.0):
+    return camlib.ToolAssembly(
+        name,
+        camlib.EndMill(
+            name,
+            name=name,
+            diameter=diameter,
+            flute_length=20,
+            overall_length=60,
+            shank_diameter=diameter,
+            center_cutting=True,
+        ),
+        35,
+        60,
+        (camlib.HolderSection(35, 60, diameter, diameter),),
+    )
+
+
+def program(tools, events, start=(0.0, 0.0, 20.0)):
+    """(a program of these events, a machine that holds its tools)."""
+    table = tuple(
+        ToolSetting.for_tool(t, number=n, length_register=n, position_after_mm=start) for n, t in enumerate(tools, 1)
+    )
+    m = x7_module().define_x7_machine(
+        "X7 program test",
+        table,
+        m_codes=OEM,
+        arc_radius_tolerance_mm=0.002,
+        work_to_machine=WorkFrame(),
+        linear_xy_rapids=True,
+        **{**SETTINGS, "max_tool_number": 99},
+    )
+    p = Program(
+        id="x7",
+        revision="1",
+        tolerance_mm=0.01,
+        frame=WorkFrame(),
+        initial_position_mm=start,
+        tools=tuple(tools),
+        events=tuple(events),
+    )
+    return p, m
+
+
+def python_program(p, m):
+    """The program of post_x7's two passes, from events."""
+    from camlib.post import post_events
+
+    x7 = x7_module()
+
+    def posted(**known):
+        post = type("Pass", (x7.X7Post,), known)
+        lowering = LoweringOptions(native_arcs=True)
+        chunks = post_events(p, p.events, machine=m, post=post, decoder=x7.X7Decoder, lowering=lowering)
+        return "".join(c.text for c in chunks)
+
+    ops, spindles = [], []
+    draft = posted(tool_zmin={}, record_ops=ops, record_spindles=spindles)
+    return posted(tool_zmin=x7.tool_zmin(draft), tool_ops=tuple(ops), tool_spindles=tuple(spindles))
+
+
+def rust_program(p, m):
+    source = dict(program=p.to_dict(), machine=m.to_dict(), lowering=asdict(LoweringOptions(native_arcs=True)))
+    return json.loads(native.post_program(json.dumps(source)))["program"]
+
+
 class RustLncX7PostTest(unittest.TestCase):
+    def test_an_operation_inside_one_canned_cycle_has_its_name(self):
+        # The spot drill's only hole starts at the approach pose, so every
+        # move of the first tool is in its G81: the name is still its own.
+        base = x7_job()
+        setup = base.setups[0]
+        spot = camlib.Drilling(
+            "spot",
+            setup.tools[0],
+            HOLES[:1],
+            0.5,
+            APPROACH_Z,
+            retract_z_mm=11,
+            canned_cycle=True,
+            feed_mm_min=150,
+            retract_feed_mm_min=6000,
+            spindle_rpm=6000,
+            coolant="flood",
+            tool_number=1,
+            length_register=1,
+        )
+        ream = camlib.OperationNode(replace(setup.operations[-1].operation, centers_mm=HOLES[:1]), sources=())
+        j = replace(base, setups=(replace(setup, operations=(camlib.OperationNode(spot, sources=()), ream)),))
+        m = x7_machine(j)
+        text = self.assert_job(with_table_changes(j, m), m)["program"]
+        self.assertIn("(SPOT)\nT1 M06 ", text)
+        self.assertIn("(REAM)\nM01\nT2 M06 ", text)
+        self.assertEqual((text.count("(SPOT)"), text.count("(REAM)")), (1, 1))
+
+    def test_an_arc_in_a_vertical_plane_counts_down_to_its_lowest_point(self):
+        import random
+
+        start = (0.0, 0.0, 20.0)
+        a, b = flat("a"), flat("b", 8.0)
+
+        def table(n, t):
+            return ToolChange(tool=t.id, number=n, length_register=n, position_after_mm=start)
+
+        second = (
+            Spindle(0, "cw"),
+            table(2, b),
+            Spindle(3000, "cw"),
+            Motion(90, "flat", "b", Line(start, (0.0, 0.0, 5.0)), kind="rapid"),
+            Motion(91, "flat", "b", Line((0.0, 0.0, 5.0), start), kind="rapid"),
+            Spindle(0, "cw"),
+        )
+        half = (
+            Motion(1, "groove", "a", Line(start, (0.0, 0.0, 0.0)), 300.0, kind="plunge"),
+            Motion(
+                2,
+                "groove",
+                "a",
+                Arc((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (5.0, 0.0, 0.0), -math.pi, plane="xz"),
+                600.0,
+                kind="cut",
+            ),
+            Motion(3, "out", "a", Line((10.0, 0.0, 0.0), (10.0, 0.0, 20.0)), 3000.0, kind="retract"),
+        )
+        p, m = program((a, b), (WorkOffset(1), table(1, a), Spindle(6000, "cw"), *half, *second))
+        text = python_program(p, m)
+        self.assertEqual(rust_program(p, m), text)
+        self.assertIn("(T1 D=6. CR=0. - ZMIN=-5. - FLAT END MILL)\n", text)
+        # Named where it changes on one tool.
+        self.assertIn("G02 X10. Z0. K0. I5. F600.\n(OUT)\nG01 Z20. F3000.\n", text)
+        self.assertIn("G53 G00 Z0.\nG49\n(FLAT)\nM01\n", text)
+
+        # Any arc up to a half turn, in both planes and both directions: the
+        # two posts agree, and the tool list says what the arc itself reaches.
+        rng = random.Random(864)
+        for case in range(60):
+            plane = rng.choice(("xz", "yz"))
+            u, v = (2, 0) if plane == "xz" else (1, 2)
+            r, t0 = rng.uniform(1, 9), rng.choice((rng.uniform(0, math.tau), rng.randrange(4) * math.pi / 2))
+            sweep = rng.choice((-1, 1)) * rng.choice((rng.uniform(0.2, 3.1), math.pi / 2, math.pi))
+            begin, center = (0.0, 0.0, 2.0), [0.0, 0.0, 2.0]
+            center[u] -= r * math.cos(t0)
+            center[v] -= r * math.sin(t0)
+
+            def at(angle):
+                point = list(center)
+                point[u] += r * math.cos(angle)
+                point[v] += r * math.sin(angle)
+                return tuple(point)
+
+            end = at(t0 + sweep)
+            moves = (
+                Motion(1, "arc", "a", Line(start, begin), 300.0, kind="plunge"),
+                Motion(2, "arc", "a", Arc(begin, end, tuple(center), sweep, plane=plane), 600.0, kind="cut"),
+                Motion(3, "arc", "a", Line(end, (end[0], end[1], 30.0)), 3000.0, kind="retract"),
+            )
+            p, m = program((a, b), (WorkOffset(1), table(1, a), Spindle(6000, "cw"), *moves, *second))
+            with self.subTest(case=case, plane=plane, sweep=sweep, t0=t0):
+                text = python_program(p, m)
+                self.assertEqual(rust_program(p, m), text)
+                said = float(text.partition("ZMIN=")[2].partition(" ")[0])
+                lowest = min(at(t0 + sweep * i / 2000)[2] for i in range(2001))
+                self.assertAlmostEqual(said, lowest, delta=0.003)
+
+    def test_the_tool_list_holds_every_tool(self):
+        start = (0.0, 0.0, 20.0)
+        tools = [flat(f"t{i}") for i in range(90)]
+        events = (
+            WorkOffset(1),
+            ToolChange(tool="t0", number=1, length_register=1, position_after_mm=start),
+            Spindle(6000, "cw"),
+            Motion(1, "o", "t0", Line(start, (0.0, 0.0, 5.0)), kind="rapid"),
+            Spindle(0, "cw"),
+        )
+        p, m = program(tools, events)
+        text = python_program(p, m)
+        self.assertEqual(rust_program(p, m), text)
+        self.assertEqual(sum(line.startswith("(T") for line in text.splitlines()), 90)
+
     def assert_job(self, job, machine, accept=("unchecked_machine",), lowering=None):
         if lowering is None:
             lowering = LoweringOptions(native_arcs=True)

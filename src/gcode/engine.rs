@@ -194,7 +194,13 @@ impl Engine {
             bare.controller,
             Some(super::controller::Controller::LncX7(_))
         ) {
-            post.set_lnc_x7_context(header.tools.clone(), lnc_x7_lookahead.unwrap_or_default());
+            // The tool list, the names and the spindle starts come before the
+            // events that give them: without them the program would be another.
+            let lookahead = lnc_x7_lookahead.ok_or(
+                "an lnc_x7 program needs its events before it begins (each tool's lowest Z, operation name and \
+                 spindle start): post it with camlib::gcode::post_program or camlib::post_job, not Engine::begin",
+            )?;
+            post.set_lnc_x7_context(header.tools.clone(), lookahead);
         }
         // Cutter radii (a probe's stylus ball): probing cycles are laid out
         // from them, and the decoder reads them back with them.
@@ -214,7 +220,8 @@ impl Engine {
             Hook::Begin {
                 tolerance_mm: header.tolerance_mm,
             },
-            32,
+            // A post may list the program's tools at its start.
+            32 + header.tools.len(),
         )?;
         let actions = decoder.read(&lines, None)?;
         if decoder.ended || !is_stop_or_off(&actions) {

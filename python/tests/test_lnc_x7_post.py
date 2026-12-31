@@ -199,13 +199,20 @@ class X7PostTest(unittest.TestCase):
         # After the first hole's feed retract, a level X/Y rapid inside the
         # program: decoded as a motion, not as the move at machine Z0.
         i = self.lines.index(f'G00 X{HOLES[1][0]:g}. Y{HOLES[1][1]:g}.')
-        self.assertEqual(self.lines[i - 1].split()[-1][0], 'F')
+        # The second hole is another operation's: its name stands before it.
+        self.assertEqual(self.lines[i - 1], '(PECKED)')
+        self.assertEqual(self.lines[i - 2].split()[-1][0], 'F')
         self.assertEqual(self.program.findings, ())
 
     def test_mutations_are_refused(self):
         text = self.text
         xy = next(line for line in self.lines if line.startswith('G00 X') and 'Z' not in line)
         for name, broken in (
+            # G00 moves each axis at its own rate (p.5): no straight line.
+            (
+                'rapid that moves X/Y and Z together',
+                text.replace('G53 G00 Z0.\nG49\n', 'G00 X3. Z25.\nG53 G00 Z0.\nG49\n', 1),
+            ),
             ('no X/Y move at the top', text.replace(xy + '\n', '', 1)),
             ('X/Y at the top off the table pose', text.replace(xy, 'G00 X1. Y1.', 1)),
             ('spindle wait missing', text.replace('G04 P3000\n', '', 1)),

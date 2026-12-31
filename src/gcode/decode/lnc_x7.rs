@@ -1,5 +1,5 @@
 //! Independent LNC M5800 / SYIL X7 actual-word decoder, ported from
-//! `LNCMillDecoder` and `X7Decoder` (`x7-shop-4`). Never imports the formatter.
+//! `LNCMillDecoder` and `X7Decoder` (`x7-shop-5`). Never imports the formatter.
 //! The common reader (`super::Decoder::read_base`) reconstructs all motions and
 //! canned cycles once X7 framing, approach, dwell and modal rules are verified.
 use super::*;
@@ -663,7 +663,17 @@ impl Decoder {
             self.lnc_x7.at_top = false;
         }
 
+        let before = self.position;
         let events = self.read_lnc_mill(x7, &body, context, LengthMode::None)?;
+        let after = self.position;
+        if leading_g03(&body) == Some('0') && before[..2] != after[..2] && before[2] != after[2] {
+            // p.5: G00 moves each axis at its own rate, so this is no
+            // straight line, and nothing says where the tool passes.
+            return Err(
+                "a G00 that moves X/Y and Z together is not a straight line on this control (p.5)"
+                    .into(),
+            );
+        }
         if !is_cycle
             && events
                 .iter()

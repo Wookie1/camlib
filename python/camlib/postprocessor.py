@@ -5474,7 +5474,8 @@ class PostEngine:
             cap = self.setup_tolerance_mm / 2
             if lowering.chord_tolerance_mm > cap:
                 lowering = replace(lowering, chord_tolerance_mm=cap)
-        lines = post._call('on_begin', replace(program, events=()), limit=32)
+        # A post may list the program's tools at its start.
+        lines = post._call('on_begin', replace(program, events=()), limit=32 + len(program.tools))
         actions = decoder.read(lines)
         if decoder.ended or any(
             not isinstance(a, (Spindle, Coolant))

@@ -141,7 +141,7 @@ pub const VERSION: &str = "2";
 pub const CARVERA_VERSION: &str = "carvera-nominal-2";
 pub const FANUC_0I_MB_VERSION: &str = "fanuc-0imb-2003-1";
 pub const HAAS_VERSION: &str = "haas-ngc-2020-2";
-pub const LNC_X7_VERSION: &str = "x7-shop-2";
+pub const LNC_X7_VERSION: &str = "x7-shop-3";
 
 fn invalid_block(line: &str) -> bool {
     line.bytes()
@@ -894,13 +894,7 @@ impl DefaultPost {
                     return self.emit_owned(block);
                 }
                 if matches!(self.machine.controller, Some(Controller::LncX7(_))) {
-                    self.emit(&["G53 G0 Z0."])?;
-                    if self.x7.as_ref().is_some_and(|s| s.active_tool.is_some()) {
-                        self.emit(&["G49"])?;
-                        if let Some(s) = self.x7.as_mut() {
-                            s.active_tool = None;
-                        }
-                    }
+                    self.x7_to_top()?;
                     let setting = self
                         .machine
                         .tools
@@ -931,17 +925,11 @@ impl DefaultPost {
                             .unwrap_or_default();
                         (op, spindle, first, comment)
                     };
+                    if let Some(s) = self.x7.as_mut() {
+                        s.written_operation = None;
+                    }
                     if let Some(op_name) = op {
-                        self.operation = Some(op_name.clone());
-                        let comment = format!(
-                            "({})",
-                            super::lnc_x7::comment_text(
-                                &op_name,
-                                "operation name",
-                                super::lnc_x7::MAX_BLOCK_CHARS - 2
-                            )?
-                        );
-                        self.emit(&[&comment])?;
+                        self.name_x7_operation(&op_name)?;
                     }
                     if !first_tool {
                         self.emit(&["M1"])?;
@@ -1719,6 +1707,7 @@ impl DefaultPost {
                 s.modal.reset(true);
                 s.changes = 0;
                 s.early_spindle = None;
+                s.written_operation = None;
                 s.tool_names.clear();
                 (s.tools.clone(), s.lookahead.clone())
             };
@@ -1992,6 +1981,13 @@ impl DefaultPost {
         else {
             unreachable!()
         };
+        // A canned cycle carries its hole's moves, so on_motion never sees
+        // them; the engine has the operation from the first of them.
+        if self.x7.is_some()
+            && let Some(operation) = self.operation.clone()
+        {
+            self.name_x7_operation(&operation)?;
+        }
         match &self.machine.controller {
             Some(Controller::HaasNGC(h)) => {
                 if matches!(cycle, DrillCycle::Peck | DrillCycle::ChipBreak) {
@@ -2265,6 +2261,39 @@ impl DefaultPost {
         }
     }
 
+    /// p.50: `G53 G00 Z0.` sends the spindle to machine Z0 (the top); then G49
+    /// cancels the length offset (`X7Post._to_top`).
+    fn x7_to_top(&mut self) -> Result<(), String> {
+        self.emit(&["G53 G0 Z0."])?;
+        if self
+            .x7
+            .as_mut()
+            .is_some_and(|s| s.active_tool.take().is_some())
+        {
+            self.emit(&["G49"])?;
+        }
+        Ok(())
+    }
+
+    /// The operation's name on an LNC X7 program, written where it changes
+    /// (`X7Post._name_operation`). `self.operation` is the coming motion's
+    /// before the hook is called, so what was written is kept apart.
+    fn name_x7_operation(&mut self, operation: &str) -> Result<(), String> {
+        let Some(x7) = self.x7.as_mut() else {
+            return Ok(());
+        };
+        if x7.written_operation.as_deref() == Some(operation) {
+            return Ok(());
+        }
+        x7.written_operation = Some(operation.to_string());
+        let comment = super::lnc_x7::comment_text(
+            operation,
+            "operation name",
+            super::lnc_x7::MAX_BLOCK_CHARS - 2,
+        )?;
+        self.emit(&[&format!("({comment})")])
+    }
+
     fn on_motion(&mut self, motion: &Motion) -> Result<(), String> {
         if motion.kind.is_probe() {
             // The program validator keeps probing moves inside their cycle,
@@ -2272,19 +2301,7 @@ impl DefaultPost {
             return Err("a probing move outside its probing cycle".into());
         }
         if matches!(self.machine.controller, Some(Controller::LncX7(_))) {
-            // Mirror `X7Post._operation` (shared with `PostEngine._track_operation`).
-            if self.operation.as_deref() != Some(motion.operation.as_str()) {
-                self.operation = Some(motion.operation.clone());
-                let comment = format!(
-                    "({})",
-                    super::lnc_x7::comment_text(
-                        &motion.operation,
-                        "operation name",
-                        super::lnc_x7::MAX_BLOCK_CHARS - 2
-                    )?
-                );
-                self.emit(&[&comment])?;
-            }
+            self.name_x7_operation(&motion.operation)?;
             if motion.feed_mm_min.is_none()
                 && matches!(motion.kind, MoveKind::Rapid | MoveKind::Shift)
             {
@@ -2715,13 +2732,7 @@ impl DefaultPost {
             if self.coolant_mode != Coolant::Off {
                 self.emit(&[d.code("coolant_off")?])?;
             }
-            self.emit(&["G53 G0 Z0."])?;
-            if self.x7.as_ref().is_some_and(|s| s.active_tool.is_some()) {
-                self.emit(&["G49"])?;
-                if let Some(s) = self.x7.as_mut() {
-                    s.active_tool = None;
-                }
-            }
+            self.x7_to_top()?;
             self.emit(&["G28 G91 X0. Y0."])?;
             self.emit(&["G90"])?;
             self.emit(&["M30"])?;

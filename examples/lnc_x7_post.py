@@ -369,12 +369,12 @@ _AXES = ('X', 'Y', 'Z')
 
 
 class X7Post(LNCMillPost):
-    version = 'x7-shop-2'
+    version = 'x7-shop-3'
     controller_name = 'lnc_x7'
     program_number = None
     tool_zmin = {}  # tool number -> lowest Z written for it (filled by post_x7)
     tool_ops = ()  # the operation each tool change starts, in order (filled by post_x7)
-    record_ops = None  # a list the first pass appends those operations to
+    record_ops = None  # a list the first pass puts them in, one slot for each tool change
     tool_spindles = ()  # (rpm, direction) started after each tool change (filled by post_x7)
     record_spindles = None  # a list the first pass appends those spindle starts to
 
@@ -458,6 +458,9 @@ class X7Post(LNCMillPost):
     def on_begin(self, program):
         self._first_tool = True
         self._operation = None
+        # The operation whose name was written last. (`_operation` is the
+        # engine's: it is the coming motion's before the hook is called.)
+        self._written_operation = None
         self._reset_modal()
         self._changes = 0
         self._awaiting_op = False
@@ -497,6 +500,19 @@ class X7Post(LNCMillPost):
             raise ValueError(f'unexpected LNC start blocks {written}')
         self._lines[start:] = ['G90 G94 G17 G49 G40 G80', 'G21', *rest]
 
+    def _name_operation(self, operation):
+        """The operation's name, written where it changes."""
+        if operation is not None and operation != self._written_operation:
+            self._written_operation = operation
+            self.emit(self._operation_comment(operation))
+
+    def _begin_operation(self, operation):
+        if self._awaiting_op and operation is not None:
+            self._awaiting_op = False
+            if self.record_ops is not None:
+                self.record_ops[-1] = operation
+        self._name_operation(operation)
+
     def _to_top(self):
         # p.50: G53 G00 Z0 sends the spindle to machine Z0 (the top); then G49
         # cancels the length offset, as in the shop's own programs.
@@ -535,11 +551,14 @@ class X7Post(LNCMillPost):
             t for t in self.machine.tools if t.number == event.number and t.length_register == event.length_register
         )
         x, y, z = setting.position_after_mm
+        self._written_operation = None
         if self._changes < len(self.tool_ops):
             # The operation's name before its tool change, as in the shop's
-            # programs (known from the first posting).
-            self._operation = self.tool_ops[self._changes]
-            self.emit(self._operation_comment(self._operation))
+            # programs (known from the first posting). None: the tool is
+            # loaded and does nothing.
+            self._name_operation(self.tool_ops[self._changes])
+        if self.record_ops is not None:
+            self.record_ops.append(None)
         spindle = self.tool_spindles[self._changes] if self._changes < len(self.tool_spindles) else None
         self._changes += 1
         self._awaiting_op = True
@@ -567,14 +586,14 @@ class X7Post(LNCMillPost):
         self.emit('G0', *self.words(('X', 'Y'), (x, y)))
         self.emit('G0 G43', *self.words(('Z',), (z,)), 'H' + str(event.length_register))
 
+    def on_cycle(self, event):
+        # A canned cycle carries its hole's moves, so on_motion never sees
+        # them; the engine has the operation from the first of them.
+        self._begin_operation(self._operation)
+        return super().on_cycle(event)
+
     def on_motion(self, motion):
-        if self._awaiting_op:
-            self._awaiting_op = False
-            if self.record_ops is not None:
-                self.record_ops.append(motion.operation)
-        if motion.operation != self._operation:
-            self._operation = motion.operation
-            self.emit(self._operation_comment(motion.operation))
+        self._begin_operation(motion.operation)
         c = motion.curve
         if motion.feed_mm_min is None and motion.kind in ('rapid', 'shift'):
             level = c.start[2] == c.end[2]
@@ -616,7 +635,7 @@ _HEADER = 'G90 G94 G17 G49 G40 G80'
 
 
 class X7Decoder(LNCMillDecoder):
-    version = 'x7-shop-4'
+    version = 'x7-shop-5'
     controller_name = 'lnc_x7'
 
     def __init__(self, machine, program):
@@ -873,7 +892,13 @@ class X7Decoder(LNCMillDecoder):
         expanded_gs = [float(v) for w, v in self._check_words(body) if w == 'G']
         if any(g in (43.0, 44.0, 49.0) for g in expanded_gs):
             raise ValueError('X7 uses G53 G00 Z0. / G49 and G00 G43 Z H, not G1 G43 / G1 G49')
+        before = tuple(self.position)
         events = super().read_line(body, context)
+        after = tuple(self.position)
+        if body[:2] == 'G0' and before[:2] != after[:2] and before[2] != after[2]:
+            # p.5: G00 moves each axis at its own rate, so this is no
+            # straight line, and nothing says where the tool passes.
+            raise ValueError('a G00 that moves X/Y and Z together is not a straight line on this control (p.5)')
         if self.end_seen and not self.closed:
             self.ended = False
         if not is_cycle and any(isinstance(e, Spindle) and e.rpm > 0 for e in events):
@@ -883,21 +908,60 @@ class X7Decoder(LNCMillDecoder):
         return events
 
 
+def _arc_bottom(plane, code, start, end, h, k):
+    """The lowest Z of a G02/G03 block in G18 or G19 of at most a half turn,
+    or None when it is one of its ends. ``h``, ``k``: its I (J) and K words.
+
+    The circle's lowest point is on the arc when it lies ahead of the start
+    and not past the end. Seen in the plane's own axes (Z to X in G18, Y to Z
+    in G19) both are the sign of X (Y) from the centre."""
+    side = (1 if code == 'G03' else -1) * (1 if plane == 'G18' else -1)
+    axis = 'X' if plane == 'G18' else 'Y'
+    if side * -h < 0 or side * (end[axis] - (start[axis] + h)) > 0:
+        return None
+    return start['Z'] + k - math.sqrt(h * h + k * k)
+
+
 def tool_zmin(nc_text):
-    """Lowest Z written for each tool (moves and canned-cycle bottoms)."""
+    """Lowest Z each tool reaches (moves, arcs in a vertical plane down to
+    their lowest point, and canned-cycle bottoms)."""
     zmin, tool = {}, None
+    at = dict(X=0.0, Y=0.0, Z=0.0)
+    plane, motion = 'G17', None
     for raw in nc_text.splitlines():
-        line = re.sub(r'\([^()]*\)', '', raw).strip().upper()
+        line = _LONG_CODE.sub(r'\1\2', re.sub(r'\([^()]*\)', '', raw).strip().upper())
         m = re.match(r'T([0-9]+)', line)
         if m:
             tool = int(m.group(1))
             continue
-        if tool is None or any(g in line for g in ('G43', 'G49', 'G53', 'G28')):
+        gs = ['G' + g for g in _G_NUM.findall(line)]
+        words = {w: float(v) for w, v in re.findall(r'([XYZIJK])(-?[0-9.]+)', line)}
+        if any(g in gs for g in ('G43', 'G49', 'G53', 'G28')):
+            motion = None
+            if 'G43' in gs:
+                at['Z'] = words['Z']
             continue
-        w = re.search(r'Z(-?[0-9.]+)', line)
-        if w:
-            z = float(w.group(1))
-            zmin[tool] = min(zmin.get(tool, z), z)
+        for g in gs:
+            if g in ('G17', 'G18', 'G19'):
+                plane = g
+            elif g in ('G0', 'G1', 'G2', 'G3'):
+                motion = g
+            elif re.fullmatch(r'G[78][0-9]', g):
+                motion = None  # canned cycles and G80
+        start, end = at, {**at, **{a: words[a] for a in 'XYZ' if a in words}}
+        # A canned cycle ends at the level it started from (G98).
+        at = {**end, 'Z': start['Z']} if motion is None else end
+        if tool is None:
+            continue
+        low = [words['Z']] if 'Z' in words else []
+        if motion in ('G2', 'G3') and plane != 'G17' and 'K' in words:
+            bottom = _arc_bottom(
+                plane, motion.replace('G', 'G0'), start, end, words['I' if plane == 'G18' else 'J'], words['K']
+            )
+            if bottom is not None:
+                low.append(bottom)
+        if low:
+            zmin[tool] = min(low + [zmin[tool]] if tool in zmin else low)
     return zmin
 
 

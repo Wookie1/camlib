@@ -52,7 +52,7 @@ M30
 
 | Block | Pages | Why |
 | --- | --- | --- |
-| `%`, `O1001` | 171 | Program number; the tool list follows as comments, with each tool's lowest Z |
+| `%`, `O1001` | 171 | Program number; the tool list follows as comments, with each tool's lowest Z (an arc in XZ or YZ counts down to its lowest point) |
 | `G90 G94 G17 G49 G40 G80`, `G21` | 1–3, 18 | Startup modes in one block. No `G52`: no G52 local system survives a reset (p.48), so it is a fixed startup mode of this dialect |
 | `G61` | 53 | Exact stop, as the reference post writes it. Under the default G64 the control rounds corners by an amount the manual does not give, and camlib checks every move as ending at its programmed point |
 | `G53 G00 Z0.` then `G49` | 50, 38 | Spindle to machine Z0 before each tool change and at the end. G53 also cancels the length offset; `G49` states it |
@@ -70,9 +70,9 @@ M30
   rate (parameters 60286–60317). This post writes level X/Y rapids as `G00 X Y`,
   which camlib checks as a straight line, so declare it only for a control whose
   G00 moves X and Y together in a straight line, as observed on the machine.
-  Rapids that would move X/Y and Z together are refused, so every other G00 is
-  straight up/down. Otherwise use `lnc_mill_post.py`, which writes traverses
-  as G01.
+  Rapids that would move X/Y and Z together are refused, by the post and again
+  by the decoder, so every other G00 is straight up/down. Otherwise use
+  `lnc_mill_post.py`, which writes traverses as G01.
 - The tool table pose (`position_after_mm`) of each tool is where the tip is
   after the `G43` block: over the start of the tool's first operation, at the
   approach height. Everything above it (the X/Y move at machine Z0 and the
@@ -93,7 +93,8 @@ In Rust, `camlib.post.post_job(post_job_input(..., machine=machine, lowering=Low
 (or `camlib::post_job::run` / `camlib::gcode::post_program` / `cam-post`)
 dispatches `"name": "lnc_x7"` from `X7Machine.to_dict()`. Rust pre-scans the
 event stream once before `Engine::begin` to compute each tool's lowest Z,
-operation name and early spindle start, then runs a single checked posting pass
+operation name and early spindle start (`Engine::begin` alone has no events yet
+and refuses an `lnc_x7` machine), then runs a single checked posting pass
 that emits byte-for-byte the same program as `post_x7`. Calling Python
 `Job.post_nc` directly on an `X7Machine` requires matching `post=X7Post` and
 `decoder=X7Decoder` (`controller_name = 'lnc_x7'`); omitted or mismatched
