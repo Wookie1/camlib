@@ -1756,7 +1756,8 @@ class RotaryPostEngine(PostEngine):
         self.post.geometry_tolerance_mm = program.tolerance_mm
         self.post.setup_tolerance_mm = self.setup_tolerance_mm
         self._starts = self._unread = not _beam_tools(program.tools)
-        lines = self.post._call('on_begin', replace(program, events=()), limit=32)
+        # A post may list the program's tools at its start.
+        lines = self.post._call('on_begin', replace(program, events=()), limit=32 + len(program.tools))
         actions = self.decoder.read(lines)
         if self.decoder.ended or any(
             not isinstance(a, (Spindle, Coolant))

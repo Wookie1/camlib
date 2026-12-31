@@ -1,7 +1,8 @@
 //! Named controller dispatch. Every controller-dependent hook matches the
 //! variant exhaustively: adding a controller must never inherit another's words.
 use super::{
-    carvera::Carvera, decode, fanuc_0i_mb::Fanuc0iMB, haas::HaasNGC, machine::Machine, post,
+    carvera::Carvera, decode, fanuc_0i_mb::Fanuc0iMB, haas::HaasNGC, lnc_x7::LncX7,
+    machine::Machine, post,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,8 @@ pub enum Controller {
     Carvera(Carvera),
     #[serde(rename = "fanuc_0i_mb")]
     Fanuc0iMB(Fanuc0iMB),
+    #[serde(rename = "lnc_x7")]
+    LncX7(LncX7),
 }
 impl Controller {
     pub fn validate(&self, machine: &Machine) -> Result<(), String> {
@@ -21,6 +24,7 @@ impl Controller {
             Self::HaasNGC(h) => h.validate(machine),
             Self::Carvera(c) => c.validate(machine),
             Self::Fanuc0iMB(f) => f.validate(machine),
+            Self::LncX7(x) => x.validate(machine),
         }
     }
 }
@@ -55,6 +59,12 @@ pub fn identity(controller: Option<&Controller>) -> Identity {
             post_version: post::HAAS_VERSION,
             decoder: "camlib::gcode::decode::HaasNGC",
             decoder_version: decode::HAAS_VERSION,
+        },
+        Some(Controller::LncX7(_)) => Identity {
+            post: "camlib::gcode::post::LncX7",
+            post_version: post::LNC_X7_VERSION,
+            decoder: "camlib::gcode::decode::LncX7",
+            decoder_version: decode::LNC_X7_VERSION,
         },
     }
 }

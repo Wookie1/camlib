@@ -1388,7 +1388,7 @@ jobs with canned cycles, tapping, cutter compensation, dwells, plasma words,
 probing cycles on both probing back ends (LinuxCNC G38.x and Inspection Plus
 macros, #147), lowering, inch output and traverse feeds). Posts you write in Python stay
 Python. The default post, dialects declared as data, and the explicitly named
-Haas NGC, Makera Carvera and FANUC 0i-MB reference posts run in Rust. Other controller subclasses remain Python.
+Haas NGC, Makera Carvera, FANUC 0i-MB and LNC M5800 / SYIL X7 (`lnc_x7`) posts run in Rust. Other controller subclasses remain Python.
 
 The machine and its dialect cross as JSON: `Machine.to_dict()`, the same form
 a posted run records as its `definition["machine"]`, with the #116
@@ -1455,6 +1455,21 @@ Its explicit tool-length, coordinate and planned-retract premises are described
 in [Carvera setup notes](carvera-post.md). Python requires `CarveraPost` with
 `CarveraDecoder`; Rust dispatches the same named pair from the machine JSON.
 
+[LNC M5800 / SYIL X7](lnc-x7-post.md) uses `"name": "lnc_x7"` for the shop
+layout built on the A-LNC Milling Programming Manual V01.02.000 reference.
+`examples/lnc_x7_post.py`'s `X7Machine.to_dict()` packs its controller premises
+(standard startup, zero G92, OEM M codes, parameter 50048 arc radius tolerance,
+optional stop, `linear_xy_rapids`, program number, peck/chip-break/fine-bore
+parameters and `rigid_tapping_m29`) under `definition["machine"]["controller"]`.
+Unlike the Python two-pass `post_x7` helper, Rust `post_job` and `post_program`
+pre-scan the event stream once in memory and run a single checked posting pass
+producing byte-identical output (`x7-shop-3` / `x7-shop-5`), verified by the
+independent Rust `LncX7` decoder. Synthetic inputs are in
+[`fixtures/posts/rust/lnc-x7-drill.json`](../fixtures/posts/rust/lnc-x7-drill.json)
+and [`lnc-x7-program.json`](../fixtures/posts/rust/lnc-x7-program.json). As
+with Haas and FANUC, Python posting with an `X7Machine` refuses an omitted or
+mismatched post/decoder pair before writing any blocks.
+
 **Compatibility:** Haas Python posting definitions now record reference-specific
 fields under `definition["machine"]["controller"]`, rather than flat under
 `definition["machine"]`. For example, `coordinate_system` moves to
@@ -1462,7 +1477,10 @@ fields under `definition["machine"]["controller"]`, rather than flat under
 metadata must update those paths. Base-machine fields stay at their existing
 paths; Python machine attributes and the emitted Haas program are unchanged.
 Calling Python posting with a declared Haas machine and omitted/default post
-classes now refuses instead of emitting a default-post program.
+classes now refuses instead of emitting a default-post program. The same holds
+for `examples/lnc_x7_post.py`: its `X7Machine` records `linear_xy_rapids`,
+`program_number`, `oem_m_codes` and its other own fields under
+`definition["machine"]["controller"]`.
 
 The name selects controller formatter hooks and an independent actual-word
 decoder guard. The Haas formatter extends the common numeric and event hooks;

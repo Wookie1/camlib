@@ -1,7 +1,8 @@
-include Cargo.toml Cargo.lock README.md LICENSE THIRD_PARTY_NOTICES.md licenses/Apache-2.0.txt
+include Cargo.toml Cargo.lock README.md LICENSE THIRD_PARTY_NOTICES.md licenses/Apache-2.0.txt licenses/Unicode-3.0.txt
+include packaging/gen_lnc_x7_unicode.py
 recursive-include src *.rs
 recursive-include bindings *.toml *.rs
-recursive-include fixtures *.json *.NC *.MPF
+recursive-include fixtures *.json *.NC *.nc *.MPF
 recursive-include examples *.rs *.py
 recursive-include docs *.md
 recursive-include tests *.rs

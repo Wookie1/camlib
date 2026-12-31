@@ -480,7 +480,8 @@ impl IntentChecker {
             || !settings.feed_tolerance_mm_min.is_finite()
             || !(1e-9..=0.1).contains(&settings.feed_tolerance_mm_min)
             || settings.definition.is_null()
-            || lines.len() > 32
+            // A post may list the program's tools at its start.
+            || lines.len() > 32 + header.tools.len()
         {
             return Err("invalid generic post header/settings/initialization cap".into());
         }

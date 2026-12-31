@@ -119,6 +119,26 @@ impl Engine {
         run_id: String,
         cancel: &impl CancelSignal,
     ) -> Result<(Self, Output), String> {
+        Self::begin_with_lookahead(
+            header,
+            machine,
+            lowering,
+            setup_tolerance_mm,
+            None,
+            run_id,
+            cancel,
+        )
+    }
+
+    pub(crate) fn begin_with_lookahead(
+        header: &Program,
+        machine: Machine,
+        lowering: Option<LoweringOptions>,
+        setup_tolerance_mm: Option<f64>,
+        lnc_x7_lookahead: Option<super::lnc_x7::X7Lookahead>,
+        run_id: String,
+        cancel: &impl CancelSignal,
+    ) -> Result<(Self, Output), String> {
         let m = &machine;
         if let Some(t) = setup_tolerance_mm
             && (!t.is_finite() || !(1e-9..=0.1).contains(&t))
@@ -170,6 +190,18 @@ impl Engine {
         // both are copied for every batch (`checked_format`).
         bare.crash_model = None;
         let mut post = DefaultPost::new(bare.clone());
+        if matches!(
+            bare.controller,
+            Some(super::controller::Controller::LncX7(_))
+        ) {
+            // The tool list, the names and the spindle starts come before the
+            // events that give them: without them the program would be another.
+            let lookahead = lnc_x7_lookahead.ok_or(
+                "an lnc_x7 program needs its events before it begins (each tool's lowest Z, operation name and \
+                 spindle start): post it with camlib::gcode::post_program or camlib::post_job, not Engine::begin",
+            )?;
+            post.set_lnc_x7_context(header.tools.clone(), lookahead);
+        }
         // Cutter radii (a probe's stylus ball): probing cycles are laid out
         // from them, and the decoder reads them back with them.
         post.radii = header
@@ -188,7 +220,8 @@ impl Engine {
             Hook::Begin {
                 tolerance_mm: header.tolerance_mm,
             },
-            32,
+            // A post may list the program's tools at its start.
+            32 + header.tools.len(),
         )?;
         let actions = decoder.read(&lines, None)?;
         if decoder.ended || !is_stop_or_off(&actions) {

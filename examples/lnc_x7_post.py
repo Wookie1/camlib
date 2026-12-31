@@ -93,6 +93,13 @@ class X7Machine(ReferenceMachine):
     # X and Y together in a straight line: observe it on the machine and
     # declare it. Straight up/down G00 moves are straight on any setting.
     linear_xy_rapids: bool = False
+    program_number: int = 1001
+
+    def to_dict(self):
+        data = super().to_dict()
+        names = {f.name for f in dataclasses.fields(X7Machine)} - {f.name for f in dataclasses.fields(Machine)}
+        data['controller'] = dict(name='lnc_x7', **{k: data.pop(k) for k in sorted(names)})
+        return data
 
     def __post_init__(self):
         # ReferenceMachine's checks, except that rapids are G0 here (no
@@ -112,6 +119,8 @@ class X7Machine(ReferenceMachine):
                 'declare linear_xy_rapids=True only for a control whose G00 moves X and Y together in a straight '
                 'line (observed on the machine); otherwise use lnc_mill_post.py, which writes traverses as G01'
             )
+        if type(self.program_number) is not int or not 1 <= self.program_number <= 9999:
+            raise ValueError('program_number must be an integer in 1..9999')
         if self.traverse_feed_mm_min is not None or self.helices:
             raise ValueError('this post writes rapids as G0 (no traverse feed) and lowers helices')
         if self.arcs and self.max_sweep_rad > math.pi:
@@ -216,15 +225,87 @@ _COMMENT_MAP = str.maketrans(
 )
 _MAX_BLOCK_CHARS = 1024
 
+# Explicit, version-invariant Unicode 15.0.0 repertoire supported for LNC ASCII
+# comment folding: preserves every ASCII-foldable character and NFC combining
+# sequence accepted on Python 3.12 (UCD 15.0.0, e.g. Latin accents, vulgar
+# fractions, machining symbols, CJK unit symbols like ㎜, circled digits like
+# ①) with zero unassigned UCD 15.0.0 code points, so newer Unicode additions
+# (such as Unicode 16.0 U+1CCD6..U+1CCF9) cannot drift between Python 3.12,
+# Python 3.14, and Rust.
+_COMMENT_REPERTOIRE = (
+    (0x0020, 0x0344),
+    (0x037A, 0x037E),
+    (0x0384, 0x0385),
+    (0x1D2C, 0x1EF9),
+    (0x1FBD, 0x1FC1),
+    (0x1FCD, 0x1FCF),
+    (0x1FDD, 0x1FEF),
+    (0x1FFD, 0x1FFE),
+    (0x2000, 0x205F),
+    (0x2070, 0x2071),
+    (0x2074, 0x208E),
+    (0x2090, 0x209C),
+    (0x20A8, 0x20A8),
+    (0x2100, 0x2189),
+    (0x2212, 0x2300),
+    (0x2460, 0x2A76),
+    (0x2C7C, 0x2C7D),
+    (0x3000, 0x3000),
+    (0x309B, 0x309C),
+    (0x3250, 0x33FF),
+    (0xA7F2, 0xA7F4),
+    (0xFB00, 0xFB06),
+    (0xFB29, 0xFB29),
+    (0xFC5E, 0xFC63),
+    (0xFE10, 0xFE19),
+    (0xFE30, 0xFE52),
+    (0xFE54, 0xFE66),
+    (0xFE68, 0xFE6B),
+    (0xFE70, 0xFE74),
+    (0xFE76, 0xFE7E),
+    (0xFF01, 0xFF5E),
+    (0xFFE3, 0xFFE3),
+    (0x107A5, 0x107A5),
+    (0x1D400, 0x1D454),
+    (0x1D456, 0x1D49C),
+    (0x1D49E, 0x1D49F),
+    (0x1D4A2, 0x1D4A2),
+    (0x1D4A5, 0x1D4A6),
+    (0x1D4A9, 0x1D4AC),
+    (0x1D4AE, 0x1D4B9),
+    (0x1D4BB, 0x1D4BB),
+    (0x1D4BD, 0x1D4C3),
+    (0x1D4C5, 0x1D505),
+    (0x1D507, 0x1D50A),
+    (0x1D50D, 0x1D514),
+    (0x1D516, 0x1D51C),
+    (0x1D51E, 0x1D539),
+    (0x1D53B, 0x1D53E),
+    (0x1D540, 0x1D544),
+    (0x1D546, 0x1D546),
+    (0x1D54A, 0x1D550),
+    (0x1D552, 0x1D6A4),
+    (0x1D7CE, 0x1D7FF),
+    (0x1F100, 0x1F190),
+    (0x1FBF0, 0x1FBF9),
+)
+
+
+def _in_comment_repertoire(ch):
+    cp = ord(ch)
+    return any(lo <= cp <= hi for lo, hi in _COMMENT_REPERTOIRE)
+
 
 def _comment_text(raw, *, field, max_len=_MAX_BLOCK_CHARS - 2):
     """Format display text for an LNC parenthesized comment.
 
     Embedded parentheses are encoded as brackets so a name cannot end a comment
-    early or nest one, and common machining symbols and Latin accents fold to
-    ASCII uppercase. Control characters, line breaks, remaining non-ASCII
-    characters and comments exceeding the 1024-character physical block limit
-    are refused with the offending field.
+    early or nest one, and common machining symbols and Latin accents within
+    ``_COMMENT_REPERTOIRE`` fold to ASCII uppercase identically across Python
+    and Rust regardless of interpreter Unicode version. Control characters,
+    line breaks, characters outside the supported repertoire, uncomposed
+    combining marks, and comments exceeding the 1024-character physical block
+    limit are refused with the offending field.
     """
     text = str(raw)
     for ch in text:
@@ -232,6 +313,12 @@ def _comment_text(raw, *, field, max_len=_MAX_BLOCK_CHARS - 2):
             raise ValueError(
                 f'{field} {text!r} contains control or line-break character {ch!r} (U+{ord(ch):04X}), '
                 'which is not allowed in an LNC comment'
+            )
+    for ch in text:
+        if not _in_comment_repertoire(ch):
+            raise ValueError(
+                f'{field} {text!r} contains character {ch!r} (U+{ord(ch):04X}) '
+                'that cannot be represented in an ASCII LNC comment'
             )
     parts = []
     prev_fraction = False
@@ -282,11 +369,12 @@ _AXES = ('X', 'Y', 'Z')
 
 
 class X7Post(LNCMillPost):
-    version = 'x7-shop-2'
-    program_number = 1001
+    version = 'x7-shop-3'
+    controller_name = 'lnc_x7'
+    program_number = None
     tool_zmin = {}  # tool number -> lowest Z written for it (filled by post_x7)
     tool_ops = ()  # the operation each tool change starts, in order (filled by post_x7)
-    record_ops = None  # a list the first pass appends those operations to
+    record_ops = None  # a list the first pass puts them in, one slot for each tool change
     tool_spindles = ()  # (rpm, direction) started after each tool change (filled by post_x7)
     record_spindles = None  # a list the first pass appends those spindle starts to
 
@@ -370,6 +458,9 @@ class X7Post(LNCMillPost):
     def on_begin(self, program):
         self._first_tool = True
         self._operation = None
+        # The operation whose name was written last. (`_operation` is the
+        # engine's: it is the coming motion's before the hook is called.)
+        self._written_operation = None
         self._reset_modal()
         self._changes = 0
         self._awaiting_op = False
@@ -377,7 +468,8 @@ class X7Post(LNCMillPost):
         self._early_spindle = None
         self._tool_names = {}
         self.emit('%')
-        self.emit(f'O{self.program_number:04d}')
+        number = self.machine.program_number if self.program_number is None else self.program_number
+        self.emit(f'O{number:04d}')
         m_code = _SHORT_CODE.sub(lambda m: f'{m.group(1)}0{m.group(2)}', self.machine.dialect.code('tool_change'))
         for setting in sorted(self.machine.tools, key=lambda s: s.number):
             tool = next((t for t in program.tools if t.id == setting.tool), None)
@@ -407,6 +499,19 @@ class X7Post(LNCMillPost):
         if 'G21' not in written or len(modes) != 6:
             raise ValueError(f'unexpected LNC start blocks {written}')
         self._lines[start:] = ['G90 G94 G17 G49 G40 G80', 'G21', *rest]
+
+    def _name_operation(self, operation):
+        """The operation's name, written where it changes."""
+        if operation is not None and operation != self._written_operation:
+            self._written_operation = operation
+            self.emit(self._operation_comment(operation))
+
+    def _begin_operation(self, operation):
+        if self._awaiting_op and operation is not None:
+            self._awaiting_op = False
+            if self.record_ops is not None:
+                self.record_ops[-1] = operation
+        self._name_operation(operation)
 
     def _to_top(self):
         # p.50: G53 G00 Z0 sends the spindle to machine Z0 (the top); then G49
@@ -446,11 +551,14 @@ class X7Post(LNCMillPost):
             t for t in self.machine.tools if t.number == event.number and t.length_register == event.length_register
         )
         x, y, z = setting.position_after_mm
+        self._written_operation = None
         if self._changes < len(self.tool_ops):
             # The operation's name before its tool change, as in the shop's
-            # programs (known from the first posting).
-            self._operation = self.tool_ops[self._changes]
-            self.emit(self._operation_comment(self._operation))
+            # programs (known from the first posting). None: the tool is
+            # loaded and does nothing.
+            self._name_operation(self.tool_ops[self._changes])
+        if self.record_ops is not None:
+            self.record_ops.append(None)
         spindle = self.tool_spindles[self._changes] if self._changes < len(self.tool_spindles) else None
         self._changes += 1
         self._awaiting_op = True
@@ -478,14 +586,14 @@ class X7Post(LNCMillPost):
         self.emit('G0', *self.words(('X', 'Y'), (x, y)))
         self.emit('G0 G43', *self.words(('Z',), (z,)), 'H' + str(event.length_register))
 
+    def on_cycle(self, event):
+        # A canned cycle carries its hole's moves, so on_motion never sees
+        # them; the engine has the operation from the first of them.
+        self._begin_operation(self._operation)
+        return super().on_cycle(event)
+
     def on_motion(self, motion):
-        if self._awaiting_op:
-            self._awaiting_op = False
-            if self.record_ops is not None:
-                self.record_ops.append(motion.operation)
-        if motion.operation != self._operation:
-            self._operation = motion.operation
-            self.emit(self._operation_comment(motion.operation))
+        self._begin_operation(motion.operation)
         c = motion.curve
         if motion.feed_mm_min is None and motion.kind in ('rapid', 'shift'):
             level = c.start[2] == c.end[2]
@@ -527,18 +635,29 @@ _HEADER = 'G90 G94 G17 G49 G40 G80'
 
 
 class X7Decoder(LNCMillDecoder):
-    version = 'x7-shop-4'
+    version = 'x7-shop-5'
+    controller_name = 'lnc_x7'
 
     def __init__(self, machine, program):
         super().__init__(machine, program)
+        self.opened = False
+        self.numbered = False
+        self.closed = False
         self.at_top = False
         self.top_xy = None
         self.early_spindle = None
         self.pending_spindle = None
         self.homed = False
+        self.g90_restored = False
+        self.g49_due = False
         self.changed = False
         self.motion = None  # the motion code in effect for blocks that leave it out
         self.feed = None  # the F word in effect for feed moves that leave it out
+
+    def validate_initialized(self):
+        super().validate_initialized()
+        if not self.opened or not self.numbered:
+            raise ValueError('LNC X7 percent/O framing is missing')
 
     @staticmethod
     def _check_words(body):
@@ -590,27 +709,62 @@ class X7Decoder(LNCMillDecoder):
                     raise ValueError('tool approach requires the X/Y rapid immediately after spindle start')
             elif not apply_length:
                 raise ValueError('tool approach requires the G43 descent immediately after the X/Y rapid')
+        if self.top_xy is not None and not apply_length:
+            raise ValueError('tool approach requires the G43 descent immediately after the X/Y rapid')
         if self.pending_spindle is not None:
             if body != f'G4 P{SPINDLE_WAIT_MS}':
                 raise ValueError(f'spindle start or speed change requires G04 P{SPINDLE_WAIT_MS} immediately after')
             pending, self.pending_spindle = self.pending_spindle, None
             return super().read_line(pending, context)
         if body == '%':
-            if self.end_seen:
-                if getattr(self, 'closed', False):
+            if not self.opened:
+                self.opened = True
+            elif self.end_seen:
+                if self.closed:
                     raise ValueError('one % after M30')
-                self.closed = True
+                self.closed = self.ended = True
+            else:
+                raise ValueError('closing percent requires M30')
             return []
         if self.end_seen:
             raise ValueError('only % may follow M30')
+        if not self.opened:
+            raise ValueError('invalid LNC X7 program framing: expected opening %')
         if '(' in body or ')' in body or ';' in body or '%' in body:
             raise ValueError('unsupported LNC comment or block syntax')
-        is_o_num = body.startswith('O') and _O_NUM.fullmatch(body) is not None
-        pieces = () if is_o_num else self._check_words(body)
-        if self.homed and body not in ('G90', 'M30'):
-            raise ValueError('only G90 and M30 may follow G28')
-        if is_o_num:
+        if not body:
+            if self.homed:
+                raise ValueError(
+                    'only M30 may follow G28 G91 X0. Y0. and G90'
+                    if self.g90_restored
+                    else 'G90 must immediately follow G28 G91 X0. Y0.'
+                )
             return []
+        is_o_num = body.startswith('O') and _O_NUM.fullmatch(body) is not None
+        if is_o_num:
+            if self.homed:
+                raise ValueError(
+                    'only M30 may follow G28 G91 X0. Y0. and G90'
+                    if self.g90_restored
+                    else 'G90 must immediately follow G28 G91 X0. Y0.'
+                )
+            if self.numbered or int(body[1:]) != self.machine.program_number:
+                raise ValueError('unexpected O number')
+            self.numbered = True
+            return []
+        if not self.numbered:
+            raise ValueError('LNC X7 O number required')
+        pieces = self._check_words(body)
+        if self.g49_due and body != 'G49':
+            raise ValueError('G49 must immediately follow G53 G00 Z0. when tool length offset is active')
+        if self.homed:
+            if not self.g90_restored:
+                if body == 'G90':
+                    self.g90_restored = True
+                    return []
+                raise ValueError('G90 must immediately follow G28 G91 X0. Y0.')
+            if body != 'M30':
+                raise ValueError('only M30 may follow G28 G91 X0. Y0. and G90')
         if body == _HEADER:
             # The shop's one-block start modes, read one code at a time.
             out = []
@@ -659,16 +813,18 @@ class X7Decoder(LNCMillDecoder):
             self.top_xy = (float(top_xy.group(1)), float(top_xy.group(2)))
             return []
         if body == 'G28 G91 X0. Y0.':
-            if not self.at_top or self.length is not None:
-                raise ValueError('G28 X/Y only at machine Z0 with length offset off')
+            if not self.at_top or self.length is not None or self.rpm or self.coolant != 'off':
+                raise ValueError('G28 X/Y only at machine Z0 with spindle, coolant and length offset off')
             self.homed = True
-            return []
-        if body == 'G90' and self.homed:
+            self.g90_restored = False
             return []
         if body == 'M1':
-            if self.rpm or self.coolant != 'off' or not self.at_top:
-                raise ValueError('M1 only at the top with spindle and coolant off')
+            if self.rpm or self.coolant != 'off' or not self.at_top or self.length is not None:
+                raise ValueError('M1 only at the top with spindle, coolant and length offset off')
             return []
+        if any(w == 'M' and float(v) == 30.0 for w, v in pieces):
+            if not self.homed or not self.g90_restored or not self.at_top or self.length is not None:
+                raise ValueError('M30 requires G53 G00 Z0., G49, G28 G91 X0. Y0. and G90 first')
         if len(pieces) == 2 and {w for w, _ in pieces} == {'S', 'M'}:
             d = self.machine.dialect
             starts = {
@@ -678,6 +834,8 @@ class X7Decoder(LNCMillDecoder):
             m_val = next(t for w, t in pieces if w == 'M')
             if f'M{int(m_val)}' in starts:
                 if self.changed and self.at_top and self.length is None:
+                    if self.top_xy is not None:
+                        raise ValueError('early spindle start must precede the X/Y rapid at machine Z0')
                     # The spindle start right after M6, at the top: it takes effect
                     # in the plan with the G04 wait that follows the G43 block.
                     self.early_spindle = body
@@ -731,7 +889,18 @@ class X7Decoder(LNCMillDecoder):
                 body = body + ' ' + self.feed
         if body[:2] in ('G0', 'G1', 'G2', 'G3'):
             self.at_top = False
+        expanded_gs = [float(v) for w, v in self._check_words(body) if w == 'G']
+        if any(g in (43.0, 44.0, 49.0) for g in expanded_gs):
+            raise ValueError('X7 uses G53 G00 Z0. / G49 and G00 G43 Z H, not G1 G43 / G1 G49')
+        before = tuple(self.position)
         events = super().read_line(body, context)
+        after = tuple(self.position)
+        if body[:2] == 'G0' and before[:2] != after[:2] and before[2] != after[2]:
+            # p.5: G00 moves each axis at its own rate, so this is no
+            # straight line, and nothing says where the tool passes.
+            raise ValueError('a G00 that moves X/Y and Z together is not a straight line on this control (p.5)')
+        if self.end_seen and not self.closed:
+            self.ended = False
         if not is_cycle and any(isinstance(e, Spindle) and e.rpm > 0 for e in events):
             raise ValueError(
                 f'spindle start or speed change must be a standalone block followed by G04 P{SPINDLE_WAIT_MS}'
@@ -739,25 +908,64 @@ class X7Decoder(LNCMillDecoder):
         return events
 
 
+def _arc_bottom(plane, code, start, end, h, k):
+    """The lowest Z of a G02/G03 block in G18 or G19 of at most a half turn,
+    or None when it is one of its ends. ``h``, ``k``: its I (J) and K words.
+
+    The circle's lowest point is on the arc when it lies ahead of the start
+    and not past the end. Seen in the plane's own axes (Z to X in G18, Y to Z
+    in G19) both are the sign of X (Y) from the centre."""
+    side = (1 if code == 'G03' else -1) * (1 if plane == 'G18' else -1)
+    axis = 'X' if plane == 'G18' else 'Y'
+    if side * -h < 0 or side * (end[axis] - (start[axis] + h)) > 0:
+        return None
+    return start['Z'] + k - math.sqrt(h * h + k * k)
+
+
 def tool_zmin(nc_text):
-    """Lowest Z written for each tool (moves and canned-cycle bottoms)."""
+    """Lowest Z each tool reaches (moves, arcs in a vertical plane down to
+    their lowest point, and canned-cycle bottoms)."""
     zmin, tool = {}, None
+    at = dict(X=0.0, Y=0.0, Z=0.0)
+    plane, motion = 'G17', None
     for raw in nc_text.splitlines():
-        line = re.sub(r'\([^()]*\)', '', raw).strip().upper()
+        line = _LONG_CODE.sub(r'\1\2', re.sub(r'\([^()]*\)', '', raw).strip().upper())
         m = re.match(r'T([0-9]+)', line)
         if m:
             tool = int(m.group(1))
             continue
-        if tool is None or any(g in line for g in ('G43', 'G49', 'G53', 'G28')):
+        gs = ['G' + g for g in _G_NUM.findall(line)]
+        words = {w: float(v) for w, v in re.findall(r'([XYZIJK])(-?[0-9.]+)', line)}
+        if any(g in gs for g in ('G43', 'G49', 'G53', 'G28')):
+            motion = None
+            if 'G43' in gs:
+                at['Z'] = words['Z']
             continue
-        w = re.search(r'Z(-?[0-9.]+)', line)
-        if w:
-            z = float(w.group(1))
-            zmin[tool] = min(zmin.get(tool, z), z)
+        for g in gs:
+            if g in ('G17', 'G18', 'G19'):
+                plane = g
+            elif g in ('G0', 'G1', 'G2', 'G3'):
+                motion = g
+            elif re.fullmatch(r'G[78][0-9]', g):
+                motion = None  # canned cycles and G80
+        start, end = at, {**at, **{a: words[a] for a in 'XYZ' if a in words}}
+        # A canned cycle ends at the level it started from (G98).
+        at = {**end, 'Z': start['Z']} if motion is None else end
+        if tool is None:
+            continue
+        low = [words['Z']] if 'Z' in words else []
+        if motion in ('G2', 'G3') and plane != 'G17' and 'K' in words:
+            bottom = _arc_bottom(
+                plane, motion.replace('G', 'G0'), start, end, words['I' if plane == 'G18' else 'J'], words['K']
+            )
+            if bottom is not None:
+                low.append(bottom)
+        if low:
+            zmin[tool] = min(low + [zmin[tool]] if tool in zmin else low)
     return zmin
 
 
-def post_x7(job, setup, *, machine, path, accept, program_number=1001):
+def post_x7(job, setup, *, machine, path, accept, program_number=None):
     """Post twice; only the second, final program is written to path.
 
     The first pass, to a private temporary file, finds each tool's lowest Z
@@ -765,6 +973,10 @@ def post_x7(job, setup, *, machine, path, accept, program_number=1001):
     spindle start. accept is passed to Job.post_nc unchanged: name every
     finding you accept (for example {'unchecked_machine'}), or pass () to
     accept none."""
+    if program_number is None:
+        program_number = machine.program_number
+    elif program_number != machine.program_number:
+        machine = dataclasses.replace(machine, program_number=program_number)
     ops, spindles = [], []
     first = type(
         'X7PostFirst',
