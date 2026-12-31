@@ -1,5 +1,6 @@
 """Turning previews must never masquerade as committed stock/checkpoints."""
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ class TurnStateTest(unittest.TestCase):
                     removed = sim.state.volume()["removed_lower_mm3"] - before.volume()["removed_lower_mm3"]
                     if removed > 1:
                         cls.before, cls.frame, cls.after = before, update.frame, sim.state.clone()
+                        cls.motion = update.motion
                         break
                 before = sim.state.clone()
             else:
@@ -44,6 +46,9 @@ class TurnStateTest(unittest.TestCase):
             state = self.before.clone()
             state.accept(self.frame)
             self.assertEqual(state.stock(), self.after.stock())
+
+    def test_a_committed_frame_says_its_move(self):
+        self.assertEqual(json.loads(json.dumps(self.frame.motion())), json.loads(json.dumps(self.motion)))
 
     def test_restoring_a_checkpoint_discards_the_partial_display_stock(self):
         for compressed in (False, True):

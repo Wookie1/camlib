@@ -27,6 +27,7 @@ operation plans; a patch version (0.x.y) does not change the API.
   of anything else is still listed. One collision met on a thousand moves used to end the check and hide what came after it.
 - `camlib.cadquery.SolidSurface(solid)` meshes a CAD solid once for all the operations that cut faces of it: `mesh` is its whole
   surface, `split(faces)` the faces and the rest. `export_face_surfaces` meshes the solid again at every call.
+- `Frame.motion()` is the move a committed frame holds (`read_chunk`, `iter_chunks`, an update's `frame`), read without a stock.
 
 ## 0.1.0
 

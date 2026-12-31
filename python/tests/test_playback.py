@@ -5,7 +5,7 @@ import unittest
 
 from camlib.motion import Arc, Line, Motion
 from camlib.playback import Cursor, NotReady, Player, RecordedRun
-from camlib.simulation import ProtocolError, SimulationError, StockSpec
+from camlib.simulation import Frame, ProtocolError, SimulationError, StockSpec
 from test_simulation import moves, tool
 
 
@@ -187,6 +187,21 @@ class PlaybackTest(unittest.TestCase):
             expected = [(recording.read_chunk(i), *recording.motion_time(i)) for i in range(total)]
             self.assertEqual(list(recording.iter_chunks()), expected)
             self.assertEqual(list(recording.iter_chunks(2)), expected[:2])
+
+    def test_a_committed_frame_says_its_move(self):
+        with run(checkpoint_every=2) as recording:
+            recording.wait()
+            state = Player(recording).seek(Cursor(0)).clone()
+            for frame, _, _ in recording.iter_chunks():
+                self.assertEqual(frame.motion(), state.accept(frame).motion)
+            self.assertGreater(state.completed, 2)
+            # Nothing but a committed move's frame, and not a damaged one.
+            with self.assertRaisesRegex(ProtocolError, "no committed move"):
+                recording.wait_ready().motion()
+            raw = bytearray(frame.raw)
+            raw[-1] ^= 1
+            with self.assertRaisesRegex(ProtocolError, "checksum"):
+                Frame(bytes(raw), frame.kind).motion()
 
 
 if __name__ == "__main__":

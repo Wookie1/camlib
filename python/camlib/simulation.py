@@ -798,6 +798,8 @@ class SweepOptions:
 
 
 _LIVE_KINDS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+# A committed move's: height-field, turning and tri-dexel stock (docs/ARCHITECTURE.md, Frames).
+_COMMITTED_KINDS = (1, 10, 11)
 
 
 @dataclass(frozen=True)
@@ -808,6 +810,17 @@ class Frame:
     @property
     def payload(self):
         return memoryview(self.raw)[20:]
+
+    def motion(self):
+        """The move a committed frame holds (height-field, tri-dexel or turning stock), as its ``Update.motion``.
+        Only the frame's own checksum is checked, not whose run it is: a state's ``accept`` does that."""
+        frame = Frame.checked(self)
+        if frame.kind not in _COMMITTED_KINDS:
+            raise ProtocolError("this frame holds no committed move (kinds 1, 10 and 11 do)")
+        d = _Decoder(frame.payload)
+        d.string(128), d.string(512), d.take(32)  # the run, its revision and the manifest's digest
+        d.unpack("<3Q")  # its place in the run
+        return d.motion()
 
     @classmethod
     def parse(cls, raw, limit=FRAME_LIMIT, *, _kinds=(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)):

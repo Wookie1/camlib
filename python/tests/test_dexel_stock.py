@@ -215,6 +215,13 @@ class DexelPlayback(unittest.TestCase):
             fresh.accept(frame)
         self.assertEqual(fresh.completed, 0)
 
+    def test_a_committed_frame_says_its_move(self):
+        with dexel(example().build_job()).regenerate(None, executable=engine()) as r:
+            updates = [e.update for e in r if isinstance(e.update, Update)]
+        self.assertGreater(len(updates), 10)
+        for update in updates:
+            self.assertEqual(json.loads(json.dumps(update.frame.motion())), json.loads(json.dumps(update.motion)))
+
     def test_height_view_and_rays(self):
         out = run(dexel(example().build_job()))
         state = out["state"]

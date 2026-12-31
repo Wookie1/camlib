@@ -347,7 +347,8 @@ iterators (#758):
 
 - `RecordedRun.iter_chunks(count=None)` yields `(frame, start_s, end_s)` in
   motion order using kept-open journal handles instead of reopening `motions.idx`
-  and `motions.bin` per motion.
+  and `motions.bin` per motion. `frame.motion()` is the move it holds, for a
+  reader that needs no stock.
 - `PostedRun.iter_posted_chunks(count=None)` yields
   `(frame, start_s, end_s, first_nc_line)` in motion order. It verifies each
   referenced post chunk once and enforces every per-motion check performed by
