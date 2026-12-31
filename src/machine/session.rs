@@ -316,7 +316,7 @@ impl Session {
         if !turning {
             replay.enable_contact_queries(cancel)?;
         }
-        let mut report=Report{algorithm:"declared-machine-continuous-v1",model_sha256:prepared.digest.clone(),status:Status::Clear,complete:false,decoded_motions:0,tool_changes:0,findings:vec![],allowed_contacts:model.allowed_contacts.clone(),scope:vec![
+        let mut report=Report{algorithm:"declared-machine-continuous-v1",model_sha256:prepared.digest.clone(),status:Status::Clear,complete:false,decoded_motions:0,tool_changes:0,findings:vec![],unlisted:vec![],allowed_contacts:model.allowed_contacts.clone(),scope:vec![
             "Declared upright three-axis mill or XZ lathe, nominal exact-stop decoded paths; common work calibration and correctly matched tool/register gauge ranges".into(),
             "Convex body unions translate continuously. Tool solids and lathe stock use conservative outer enclosures; unresolved enclosure contact refuses export".into(),
             "Indexing is covered only by caller-certified complete swept envelopes; rotary kinematics (#2), overhang stock (#1), actual setup mistakes and servo/blending deviations are not inferred".into(),
@@ -462,6 +462,9 @@ impl Session {
             next.report.status = found.status;
         }
         next.report.findings.extend(found.findings);
+        for more in found.unlisted {
+            next.report.count_unlisted(more);
+        }
         next.exact = self.exact;
         next.how = self.how;
         next.last_event = self.last_event;
@@ -569,8 +572,32 @@ impl Session {
         if status == Status::Clear {
             return Ok(());
         }
-        if self.report.findings.len() >= self.prepared.model.options.max_findings {
-            return Err("machine finding cap reached; program check incomplete".into());
+        let most = self.prepared.model.options.max_findings;
+        if self.report.findings.len() >= most {
+            // A full list doesn't end the check: what it has already is
+            // counted, so a head that goes through one clamp on a thousand
+            // moves can't hide the vise it meets after. The second run tells
+            // each pair once itself, and makes a doubtful one certain
+            // (`Session::known`): it is given all it finds.
+            let again = at.route.as_deref() == Some(crate::second_run::KIND);
+            let route = at.route.as_deref();
+            if !again
+                && (self.report.findings.iter()).any(|f| f.is_of(status, kind, &bodies, route))
+            {
+                self.report.count_unlisted(Unlisted {
+                    status,
+                    kind: kind.into(),
+                    bodies,
+                    route: at.route.clone(),
+                    count: 1,
+                    first_motion_id: at.motion,
+                    last_motion_id: at.motion,
+                });
+                return Ok(());
+            }
+            if self.report.findings.len() >= 2 * most || self.report.different() >= most {
+                return Err("machine finding cap reached; program check incomplete".into());
+            }
         }
         if status == Status::Violation || self.report.status == Status::Clear {
             self.report.status = status;

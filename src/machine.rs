@@ -173,6 +173,32 @@ pub struct Finding {
     pub fraction: f64,
     pub detail: String,
 }
+impl Finding {
+    /// Whether this is about the same thing met on the same way, wherever in
+    /// the program: its status, its kind, its two bodies whichever is named
+    /// first, and its route.
+    fn is_of(&self, status: Status, kind: &str, bodies: &[String; 2], route: Option<&str>) -> bool {
+        self.status == status
+            && self.kind == kind
+            && self.route.as_deref() == route
+            && same_pair(&self.bodies, bodies)
+    }
+}
+fn same_pair(a: &[String; 2], b: &[String; 2]) -> bool {
+    a == b || (a[0] == b[1] && a[1] == b[0])
+}
+/// What a full list of findings has once or more already, and was met again:
+/// how often more, and at which first and last motion of those.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Unlisted {
+    pub status: Status,
+    pub kind: String,
+    pub bodies: [String; 2],
+    pub route: Option<String>,
+    pub count: u64,
+    pub first_motion_id: Option<u64>,
+    pub last_motion_id: Option<u64>,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub algorithm: &'static str,
@@ -181,9 +207,43 @@ pub struct Report {
     pub complete: bool,
     pub decoded_motions: u64,
     pub tool_changes: u64,
+    /// At most `Options::max_findings`, and past those the first of each
+    /// different thing that is met later.
     pub findings: Vec<Finding>,
+    /// What was met more often than `findings` lists. Left out of the written
+    /// form when every finding is listed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unlisted: Vec<Unlisted>,
     pub allowed_contacts: Vec<AllowedContact>,
     pub scope: Vec<String>,
+}
+
+impl Report {
+    /// How many different things `findings` lists.
+    fn different(&self) -> usize {
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &self.findings {
+            let [a, b] = &f.bodies;
+            let pair = if a <= b { (a, b) } else { (b, a) };
+            seen.insert((f.status == Status::Violation, &f.kind, &f.route, pair));
+        }
+        seen.len()
+    }
+    fn count_unlisted(&mut self, more: Unlisted) {
+        let same = |u: &&mut Unlisted| {
+            u.status == more.status
+                && u.kind == more.kind
+                && u.route == more.route
+                && same_pair(&u.bodies, &more.bodies)
+        };
+        if let Some(u) = self.unlisted.iter_mut().find(same) {
+            u.count += more.count;
+            u.first_motion_id = u.first_motion_id.or(more.first_motion_id);
+            u.last_motion_id = more.last_motion_id.or(u.last_motion_id);
+        } else {
+            self.unlisted.push(more);
+        }
+    }
 }
 
 fn range_ok(a: Vec3, b: Vec3) -> bool {

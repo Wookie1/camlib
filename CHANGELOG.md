@@ -19,6 +19,8 @@ operation plans; a patch version (0.x.y) does not change the API.
 - A five-axis pass along the sharp edge between two finished faces keeps to one side of it. It took whichever face was nearer at
   every point, so the tool rolled over the edge and back all the way along: right in place, but minutes of needless motion.
 - A torch's or laser head's body starts where its nozzle ends. It was checked a quarter of the nozzle lower.
+- The machine check goes on past a full list of findings: what it has already is counted (`unlisted` in its report), and the first
+  of anything else is still listed. One collision met on a thousand moves used to end the check and hide what came after it.
 
 ## 0.1.0
 

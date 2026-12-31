@@ -459,6 +459,108 @@ fn malformed_models_missing_registers_and_incomplete_checks_refuse() {
     assert!(model().prepare(&|| true).is_err());
 }
 
+/// Fixtures in the head's way, each at its own X, and moves that take the head
+/// from X0 to each of `to` and back.
+fn through(most: usize, fixtures: &[(&str, f64)], to: &[f64]) -> (Session, u64, Result<(), String>) {
+    let mut m = model();
+    m.options.max_findings = most;
+    for (id, x) in fixtures {
+        fixture(&mut m, [x - 1., -2., 61.], [x + 1., 2., 69.]);
+        m.bodies.last_mut().unwrap().id = (*id).into();
+    }
+    let mut s = session(m);
+    let (rest, mut n) = ([0., 0., 35.], 0);
+    for x in to {
+        for (from, end) in [(rest, [*x, 0., 35.]), ([*x, 0., 35.], rest)] {
+            n += 1;
+            let made = s.event(line(n, from, end, MoveKind::Rapid), n as usize, &NEVER);
+            if made.is_err() {
+                return (s, n, made);
+            }
+        }
+    }
+    (s, n, Ok(()))
+}
+#[test]
+fn a_full_list_counts_what_it_has_and_names_what_is_met_later() {
+    let fixtures = [("clamp", 5.), ("vise", -5.)];
+    let to = [5., 5., 5., 5., 5., -5., -5.];
+    let (mut s, n, made) = through(3, &fixtures, &to);
+    made.unwrap();
+    let r = s.finish(n, &NEVER).unwrap().clone();
+    assert!(r.complete);
+    assert_eq!((r.status, r.decoded_motions), (Status::Violation, 14));
+    let at: Vec<_> = (r.findings.iter()).map(|f| (f.bodies[1].as_str(), f.motion_id)).collect();
+    let all = through(1024, &fixtures, &to);
+    let all = { all }.0.finish(n, &NEVER).unwrap().clone();
+    assert!(all.unlisted.is_empty());
+    assert!(serde_json::to_value(&all).unwrap().get("unlisted").is_none());
+    // The first three, and then the vise where it is first met.
+    let vise = |f: &&Finding| f.bodies.contains(&"vise".to_string());
+    let first = all.findings.iter().find(vise).unwrap();
+    assert_eq!(at.len(), 4, "{at:?}");
+    assert_eq!(r.findings[3].motion_id, first.motion_id);
+    assert_eq!(r.findings[3].bodies, first.bodies);
+    // What isn't listed is counted, with where.
+    assert_eq!(r.unlisted.len(), 2, "{:?}", r.unlisted);
+    for u in &r.unlisted {
+        let of = |f: &&Finding| f.bodies == u.bodies && f.status == u.status;
+        let left: Vec<_> = (all.findings.iter().filter(of))
+            .skip(r.findings.iter().filter(of).count())
+            .map(|f| f.motion_id)
+            .collect();
+        assert_eq!(u.count as usize, left.len());
+        assert_eq!((u.first_motion_id, u.last_motion_id), (left[0], left[left.len() - 1]));
+    }
+    let counted: u64 = r.unlisted.iter().map(|u| u.count).sum();
+    assert_eq!(counted as usize + r.findings.len(), all.findings.len());
+}
+#[test]
+fn more_different_things_than_the_list_holds_still_end_the_check() {
+    let fixtures = [("a", 5.), ("b", -5.), ("c", 15.)];
+    let (s, _, made) = through(2, &fixtures, &[5., -5., 15.]);
+    assert!(made.clone().unwrap_err().contains("finding cap reached"), "{made:?}");
+    let r = s.incomplete(made.unwrap_err());
+    assert!(!r.complete);
+    assert_eq!(r.status, Status::Violation);
+}
+#[test]
+fn a_full_list_leaves_the_second_run_all_it_finds() {
+    // Through the clamp on the first run, again and again, and once more on
+    // the way from its end to its start.
+    let there_and_back = [
+        ("G0 X120 Y90", [120., 90., 35.]),
+        ("G0 X90 Y90", [90., 90., 35.]),
+        ("G0 X120 Y90", [120., 90., 35.]),
+        ("G0 X90 Y90", [90., 90., 35.]),
+    ];
+    let run = |most: usize| {
+        let mut m = model();
+        m.options.max_findings = most;
+        fixture(&mut m, [104., 88., 61.], [106., 92., 69.]);
+        let mut definition = definition(&m);
+        definition["machine"]["dialect"] = json!({
+            "axes": ["X", "Y", "Z"], "parentheses_comments": true, "x_diameter": false,
+            "tool_change": "m6",
+            "commands": [{"effect": "rapid", "code": "G0"}, {"effect": "linear", "code": "G1"}],
+        });
+        let mut s = Session::new(m, manifest(), &definition, &NEVER).unwrap();
+        let (lines, checked) = rapids(&there_and_back);
+        s.chunk(&lines, &checked, &NEVER).unwrap();
+        s.finish(there_and_back.len() as u64, &NEVER).unwrap().clone()
+    };
+    let again = |r: &Report| -> Vec<_> {
+        (r.findings.iter())
+            .filter(|f| f.route.as_deref() == Some("second_run"))
+            .map(|f| (f.status, f.kind.clone(), f.bodies.clone(), f.detail.clone()))
+            .collect()
+    };
+    let (all, few) = (run(1024), run(2));
+    assert!(!few.unlisted.is_empty() && all.unlisted.is_empty());
+    assert!(!again(&all).is_empty(), "{:?}", all.findings);
+    assert_eq!(again(&few), again(&all));
+    assert_eq!((few.status, few.complete), (all.status, all.complete));
+}
 #[test]
 fn table_axis_moves_workpiece_fixture_past_stationary_head() {
     let mut m = model();

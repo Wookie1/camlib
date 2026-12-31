@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from camlib.export import ExportRefused
+from camlib.export import ExportRefused, machine_results
 from camlib.machine import (
     AllowedContact,
     Axis,
@@ -196,6 +196,32 @@ class MachineTest(unittest.TestCase):
             (dict(completed=None, status='uncertain', findings=[finding(None, 'program_end')]),), {'uncertain'}
         )
         self.assertRegex(str(route), r"^export refused: 0 move\(s\) and 1 route\(s\) .*first at route program_end: ")
+
+    def test_a_full_list_counts_the_rest_and_the_refusal_says_so(self):
+        finding = dict(
+            status='violation',
+            kind='machine_contact',
+            bodies=['head', 'clamp'],
+            motion_id=3,
+            route=None,
+            detail='overlap',
+        )
+        more = dict(
+            status='violation',
+            kind='machine_contact',
+            bodies=['head', 'clamp'],
+            route=None,
+            count=41,
+            first_motion_id=5,
+            last_motion_id=90,
+        )
+        results = machine_results(dict(status='violation', findings=[finding], unlisted=[more]))
+        self.assertEqual([(r['completed'], r['unlisted']) for r in results], [(3, [more])])
+        self.assertRegex(
+            str(ExportRefused(results, {'violation'})),
+            r'^export refused: 1 move\(s\) \(and 41 more finding\(s\) of the same',
+        )
+        self.assertNotIn('unlisted', machine_results(dict(status='violation', findings=[finding]))[0])
 
     def test_independent_axis_rapid_refuses_clamp_off_nominal_diagonal(self):
         p, m = fixture()

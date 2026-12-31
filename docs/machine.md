@@ -41,7 +41,7 @@ a mill and a lathe, not dimensions suitable for a real machine.
 | `rapid_mode` | `linear`, or `axis_independent` for monotone independent-axis G0. The latter checks the entire endpoint XYZ box, and with rotary joints every combination of their angles too. Any possible collision is uncertain and refuses export. G1 feed traverses remain linear even if their source role is rapid |
 | `tool_change_routes` | A `ToolChangeRoute` for every tool, including the first assignment: reference, absolute machine-axis waypoints before/after indexing, complete `index_envelopes`, and all body IDs those envelopes replace (including `@tool`) |
 | `program_end_route_mm` | Absolute machine-axis waypoints for any controller-internal end/retract motion; an empty tuple explicitly declares none |
-| `options` | Required numerical tolerance, spatial resolution, per-stage axis-test budget, finding cap and native `StockContactOptions`. Exhaustion or cancellation means incomplete and uncertain, never clear |
+| `options` | Required numerical tolerance, spatial resolution, per-stage axis-test budget, finding cap (`max_findings`) and native `StockContactOptions`. A full list does not end the check: what it has already is counted in the report's `unlisted` (status, kind, bodies, route, `count`, first and last motion) and the first of anything else is still listed, so one collision met on a thousand moves hides no other. More different things than the cap end the check as incomplete. Exhaustion or cancellation means incomplete and uncertain, never clear |
 
 A mount is `fixed` (machine zero frame), `head` (moving carrier zero-axis frame),
 `table` (moving table zero-axis frame), or `workpiece` (setup-local coordinates,
