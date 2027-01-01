@@ -1988,8 +1988,8 @@ mod tests {
             plane: Plane::Xy,
             sweep_rad: TAU,
         };
-        let pieces = crate::post_lowering::split_native_curve(&source, PI, 1e-6, 0).unwrap();
-        assert_eq!(pieces.len(), 2);
+        let pieces = [[0., 0.5], [0.5, 1.]]
+            .map(|range| crate::post_lowering::native_piece(&source, range, 1e-6).unwrap());
         let (mid, _o1) =
             circular_words_closing(&pieces[0], actual_start, 1., 3, 1e-6, 0.01, EXACT, PI, None)
                 .unwrap();

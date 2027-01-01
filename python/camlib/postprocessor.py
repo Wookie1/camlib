@@ -6046,8 +6046,8 @@ class PostEngine:
         # The typed event only where it is read: an arc's output form here,
         # the hooks' source_event when formatted (typed lazily there).
         original = _typed(source) if _is_curve(source) else source
-        reason, pieces = self._arc_output(original)
-        self._session.start(_json(source), cancel, pieces)
+        reason, cuts = self._arc_output(original)
+        self._session.start(_json(source), cancel, cuts)
         if reason is not None:
             self.arc_output[reason] += 1
         self._sources.append(original)
@@ -6061,17 +6061,17 @@ class PostEngine:
             return
         if self._session is None or self.finished:
             raise ValueError('generic start lifecycle')
-        sources, originals, reasons, pieces = [], [], [], []
+        sources, originals, reasons, cuts = [], [], [], []
         for event in events:
             source = _event_data(event)
             original = _typed(source) if _is_curve(source) else source
             sources.append(source)
             originals.append(original)
-            reason, blocks = self._arc_output(original)
+            reason, ends = self._arc_output(original)
             reasons.append(reason)
-            pieces.append(blocks)
+            cuts.append(ends)
         try:
-            self._session.start_many(_json(sources), pieces, cancel)
+            self._session.start_many(_json(sources), cuts, cancel)
         except ValueError:
             for event in events:
                 self._start(event, cancel=cancel)
@@ -6084,13 +6084,14 @@ class PostEngine:
         self._source_starts.extend(start_pos if _is_closed_curve(s) else None for s in sources)
 
     def _arc_output(self, event):
-        """How a lowered source arc/helix is written, and as how many native blocks: (None, None) for other events.
+        """How a lowered source arc/helix is written, and where its native blocks end (fractions of its sweep):
+        (None, None) for other events.
 
         'native': native G2/G3 blocks (LoweringOptions(native_arcs=True), machine and post accept the curve): the
-        fewest equal pieces that keep max_sweep_rad, or up to three more, whose words are all exact. Otherwise
-        checked lines, with the reason: 'lines_policy' (native_arcs off), 'lines_machine' (plane or helix not
-        accepted) or 'lines_precision' (no exactly consistent words at the configured decimals). The native session
-        re-checks capabilities and certifies every decoded block regardless.
+        fewest pieces within max_sweep_rad whose words are all exact, each as long as it can be. Otherwise checked
+        lines, with the reason: 'lines_policy' (native_arcs off), 'lines_machine' (plane or helix not accepted) or
+        'lines_precision' (no exactly consistent words at the configured decimals). The native session re-checks
+        capabilities and certifies every decoded block regardless.
         """
         if not isinstance(event, Motion) or not isinstance(event.curve, Arc):
             return None, None
@@ -6104,7 +6105,7 @@ class PostEngine:
             if accepts is not None
             else (c.plane in m.planes and (m.helices if isinstance(c, Helix) else m.arcs))
         )
-        if not accepted:
+        if not accepted or abs(c.sweep_rad) > m.max_sweep_rad * self.lowering.max_segments_per_source:
             return 'lines_machine', None
         # Standard circular_values reads only position_mm, close_to_mm and immutable machine settings; run in place
         # and prime _arc_word_cache so _format skips a second native round_circular_words call on single-piece arcs.
@@ -6115,55 +6116,43 @@ class PostEngine:
         post = self.post if in_place else deepcopy(self.post, self._post_memo())
         # A post has no position before its first event is written.
         saved = {name: getattr(post, name, _MISSING) for name in ('position_mm', 'close_to_mm')}
+        start = tuple(self.decoder.position)
+        closed = _is_closed_curve(event)
+        source = _json(c.to_dict())
+
+        def written(a, b, position, closing):
+            """Where the controller is after the stretch a..b written from ``position``; None without exact words."""
+            whole = a == 0.0 and b == 1.0
+            piece = (
+                c if whole else _curve(json.loads(native.native_piece(source, (a, b), self.post.geometry_tolerance_mm)))
+            )
+            post.position_mm = position
+            post.close_to_mm = start if closed and closing else None
+            try:
+                values = post.circular_values(piece)
+            except ValueError:
+                return None
+            if whole:
+                return start  # one block: nothing follows it
+            return tuple(values[0]) if self._says(values, post.close_to_mm, c.plane) else None
+
         try:
-            for more in range(native.MORE_NATIVE_PIECES + 1):
-                if more == 0 and abs(c.sweep_rad) <= min(m.max_sweep_rad, math.tau):
-                    pieces = (c,)
-                else:
-                    try:
-                        split = native.split_native_curve(
-                            _json(c.to_dict()), m.max_sweep_rad, self.post.geometry_tolerance_mm, more
-                        )
-                    except ValueError:
-                        split = '[]'
-                    pieces = tuple(_curve(d) for d in json.loads(split))
-                if not 0 < len(pieces) <= self.lowering.max_segments_per_source:
-                    return ('lines_precision' if more else 'lines_machine'), None
-                if self._writes_pieces(post, pieces, event):
-                    return 'native', len(pieces)
-            return 'lines_precision', None
+            cuts = native.longest_pieces(
+                c.sweep_rad, m.max_sweep_rad, self.lowering.max_segments_per_source, start, written
+            )
         finally:
             for name, value in saved.items():
                 if value is not _MISSING:
                     setattr(post, name, value)
                 elif hasattr(post, name):
                     delattr(post, name)
+        return ('lines_precision', None) if cuts is None else ('native', cuts)
 
-    def _writes_pieces(self, post, pieces, event):
-        """Whether ``post`` finds exact words for every piece of a curve, one after another from the decoded
-        position."""
-        start = pos = tuple(self.decoder.position)
-        closed = len(pieces) > 1 and _is_closed_curve(event)
-        for idx, piece in enumerate(pieces):
-            post.position_mm = pos
-            post.close_to_mm = start if closed and idx + 1 == len(pieces) else None
-            try:
-                values = post.circular_values(piece)
-            except ValueError:
-                return False
-            if not self._splits_exactly(values, pieces, post.close_to_mm, event):
-                return False
-            if len(pieces) > 1:
-                pos = tuple(values[0])
-        return True
-
-    def _splits_exactly(self, values, pieces, close_to, event):
-        """Whether a post's (end, centre offsets) for one piece of a split arc or helix are values its words can
-        say, with the closing piece ending on the start of a closed one. A post that formats its own numbers and does
-        no search returns the planned values: a full circle in one block stays consistent however they round (it ends
-        where it starts), its pieces may not, so such a post keeps the checked lines."""
-        if len(pieces) == 1:
-            return True
+    def _says(self, values, close_to, plane):
+        """Whether a post's (end, centre offsets) for one piece of an arc or helix are values its words can say, with
+        the closing piece ending on the start of a closed one. A post that formats its own numbers and does no search
+        returns the planned values: a full circle in one block stays consistent however they round (it ends where it
+        starts), its pieces may not, so such a post keeps the checked lines."""
         end, offsets = values
         m = self.machine
         unit = 25.4 if m.output_units == 'inch' else 1.0
@@ -6173,7 +6162,7 @@ class PostEngine:
             written = scale * value / unit
             return abs(written - round(written, m.decimals)) <= 1e-9
 
-        u, v = {'xy': (0, 1), 'xz': (0, 2), 'yz': (1, 2)}[event.curve.plane]
+        u, v = {'xy': (0, 1), 'xz': (0, 2), 'yz': (1, 2)}[plane]
         return (
             said(end[0], radial)
             and said(end[1])
@@ -6317,7 +6306,7 @@ class PostEngine:
                 )
             else:
                 arcs = [d['kind'] == 'motion' and d['motion']['curve']['kind'] == 'arc' for d in source[start:end]]
-                self._session.start_many(_json(source[start:end]), [1 if a else None for a in arcs], cancel)
+                self._session.start_many(_json(source[start:end]), [[1.0] if a else None for a in arcs], cancel)
                 self._sources.extend(typed[start:end])
                 self.arc_output['native'] += sum(arcs)
                 preview = json.loads(self._session.preview(end - start, cancel))

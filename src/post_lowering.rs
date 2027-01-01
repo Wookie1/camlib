@@ -14,8 +14,8 @@ pub struct Options {
     pub max_segments_per_source: u64,
     pub max_total_segments: u64,
     /// Keep an arc/helix as native G2/G3 block(s) when the machine accepts
-    /// it and exact words exist, in the fewest equal pieces within
-    /// `max_sweep_rad` or up to three more; lower only the others (per-move
+    /// it and exact words exist, in the fewest pieces within `max_sweep_rad`
+    /// that have them (`longest_pieces`); lower only the others (per-move
     /// fallback, like CAM post processors' linearize). Every block is still
     /// decoded and certified against the source curve.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -93,8 +93,11 @@ pub(crate) struct SourceCursor {
     pub next: f64,
     pub actual_start: Vec3,
     /// Emit the source curve as native G2/G3 arc/helix block(s) (1 block where
-    /// its words are exact within `max_sweep_rad`, else `total` equal pieces).
+    /// its words are exact within `max_sweep_rad`, else one per piece).
     pub whole: bool,
+    /// The end of every native block (`longest_pieces`); empty for a uniform
+    /// plan.
+    pub cuts: Vec<f64>,
     /// A shorter first interval [0, lead] before the uniform plan, for an
     /// arc or helix whose decoded start lies further from its planned start
     /// than the uniform first chord leaves room for (`lead_fraction`).
@@ -132,6 +135,7 @@ impl SourceCursor {
             next: 0.,
             actual_start,
             whole: false,
+            cuts: Vec::new(),
             lead: None,
         })
     }
@@ -148,9 +152,10 @@ impl SourceCursor {
         let total = self.total.ok_or("cursor has no generated uniform plan")?;
         // Boundary k of the plan: k / total, or with a lead, 0, the lead,
         // then (k - 1) / total (its second interval is the rest of the
-        // uniform first one).
+        // uniform first one). Native blocks end where they were cut.
         let boundary = |k: u64| match self.lead {
             _ if k == 0 => 0.,
+            _ if !self.cuts.is_empty() => self.cuts[k as usize - 1],
             Some(lead) if k == 1 => lead,
             Some(_) => (k - 1) as f64 / total as f64,
             None => k as f64 / total as f64,
@@ -243,10 +248,14 @@ fn circular(curve: &Curve) -> Option<(f64, f64, Plane, Vec3)> {
         None
     }
 }
-/// Pieces tried beyond the fewest the sweep limit needs, before a curve without
-/// exact words becomes lines: each new end gives the word search other grid
-/// points to choose (#888).
+/// Pieces a curve without exact words may take beyond the fewest its sweep
+/// limit needs, before it becomes lines.
 pub const MORE_NATIVE_PIECES: u64 = 3;
+/// Stretches tried for a piece, from the longest down in equal steps.
+const STRETCHES: u32 = 32;
+/// Word searches spent on one curve: a count, so the answer is the same on
+/// every computer.
+const WORD_SEARCHES: u32 = 256;
 pub(crate) fn native_arc_segments(sweep_rad: f64, max_sweep_rad: f64) -> Result<u64, String> {
     if !sweep_rad.is_finite() || !max_sweep_rad.is_finite() || max_sweep_rad <= 0. {
         return Err("invalid circular sweep or machine max_sweep_rad".into());
@@ -316,39 +325,114 @@ pub(crate) fn native_sub_curve(prepared: &PreparedCurve, range: [f64; 2]) -> Res
         }
     })
 }
-/// A circular curve as the fewest equal-angle native sub-curves within
-/// `max_sweep_rad` (and `TAU`), or `more` beyond the fewest, using pinned
-/// `PreparedCurve::position` math so Rust and Python compute bit-identical
-/// sub-curves across platforms.
-pub fn split_native_curve(
-    curve: &Curve,
+/// The stretch `range` (fractions of the sweep) of a circular curve, by pinned
+/// `PreparedCurve::position` math: Rust and Python take bit-identical pieces.
+pub fn native_piece(curve: &Curve, range: [f64; 2], tolerance_mm: f64) -> Result<Curve, String> {
+    native_sub_curve(&curve.prepare(tolerance_mm)?, range)
+}
+/// Where to cut a circular curve into native blocks (#890): the end of every
+/// piece as a fraction of the sweep, the last one 1. The fewest pieces that
+/// have exact words, each the longest stretch that has them from where the
+/// piece before it ended; when what is left has none, the piece before is
+/// shortened. None when no more than `most` pieces do (or the search is spent):
+/// the curve becomes lines.
+///
+/// `written(range, position, closing)` writes the words of a stretch from the
+/// controller's position and gives the position after it, or None without exact
+/// words; `closing` marks the last of several pieces. An error ends the search.
+pub fn longest_pieces(
+    sweep_rad: f64,
     max_sweep_rad: f64,
-    tolerance_mm: f64,
-    more: u64,
-) -> Result<Vec<Curve>, String> {
-    if more > MORE_NATIVE_PIECES {
-        return Err("too many native pieces asked for".into());
-    }
-    let sweep_rad = match *curve {
-        Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. } => sweep_rad,
-        Curve::Line { .. } => return Err("native circular split requires an arc or helix".into()),
-    };
-    let k = native_arc_segments(sweep_rad, max_sweep_rad)? + more;
-    if k == 1 {
-        return Ok(vec![curve.clone()]);
-    }
-    let prepared = curve.prepare(tolerance_mm)?;
-    let mut out = Vec::with_capacity(k as usize);
-    for i in 0..k {
-        let a = i as f64 / k as f64;
-        let b = if i + 1 == k {
+    most: u64,
+    start: Vec3,
+    mut written: impl FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>,
+) -> Result<Option<Vec<f64>>, String> {
+    let fewest = native_arc_segments(sweep_rad, max_sweep_rad)?;
+    let mut search = PieceSearch {
+        // The longest stretch the sweep limit allows; the written sweep of a
+        // block is held to the limit by the word search itself.
+        longest: if fewest == 1 {
             1.
         } else {
-            (i + 1) as f64 / k as f64
-        };
-        out.push(native_sub_curve(&prepared, [a, b])?);
+            (max_sweep_rad.min(TAU) / sweep_rad.abs()).max(1. / fewest as f64)
+        },
+        left: WORD_SEARCHES,
+        written: &mut written,
+    };
+    for pieces in fewest..=most.min(fewest + MORE_NATIVE_PIECES) {
+        let mut cuts = Vec::new();
+        if search.cut(0., start, pieces, &mut cuts)? {
+            return Ok(Some(cuts));
+        }
+        if search.left == 0 {
+            break;
+        }
     }
-    Ok(out)
+    Ok(None)
+}
+struct PieceSearch<'a, W> {
+    longest: f64,
+    left: u32,
+    written: &'a mut W,
+}
+impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch<'_, W> {
+    /// Cut what is left after `from` into at most `pieces` pieces.
+    fn cut(
+        &mut self,
+        from: f64,
+        position: Vec3,
+        pieces: u64,
+        cuts: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        const ROUNDING: f64 = 1e-12;
+        let rest = 1. - from;
+        let all = rest <= self.longest + ROUNDING;
+        let top = if all { rest } else { self.longest };
+        for step in 0..STRETCHES {
+            let to = if all && step == 0 {
+                1.
+            } else {
+                from + top * (1. - f64::from(step) / f64::from(STRETCHES))
+            };
+            // Shorter stretches leave more than the other pieces can take.
+            if 1. - to > (pieces - 1) as f64 * (self.longest + ROUNDING) {
+                return Ok(false);
+            }
+            if self.left == 0 {
+                return Ok(false);
+            }
+            self.left -= 1;
+            let Some(end) = (self.written)([from, to], position, to == 1. && from > 0.)? else {
+                continue;
+            };
+            cuts.push(to);
+            if to == 1. || self.cut(to, end, pieces - 1, cuts)? {
+                return Ok(true);
+            }
+            cuts.pop();
+        }
+        Ok(false)
+    }
+}
+/// The sweeps of these cuts keep the limit, in no more pieces than
+/// `longest_pieces` gives: what the checker asks of a post's choice.
+pub(crate) fn check_cuts(sweep_rad: f64, max_sweep_rad: f64, cuts: &[f64]) -> Result<(), String> {
+    let fewest = native_arc_segments(sweep_rad, max_sweep_rad)?;
+    let most = (fewest + MORE_NATIVE_PIECES) as usize;
+    let limit = max_sweep_rad.min(TAU) * (1. + 1e-9);
+    let mut from = 0.;
+    let kept = cuts.len() <= most
+        && cuts.last() == Some(&1.)
+        && cuts.iter().all(|&to| {
+            let ok = to > from && (to - from) * sweep_rad.abs() <= limit;
+            from = to;
+            ok
+        });
+    if kept {
+        Ok(())
+    } else {
+        Err("a native arc's pieces must cover it in order, each within the machine's max_sweep_rad, with at most three more than that needs".into())
+    }
 }
 pub(crate) fn segment_count(curve: &Curve, budget: f64) -> Result<u64, String> {
     if let Some((radius, sweep, _, _)) = circular(curve) {

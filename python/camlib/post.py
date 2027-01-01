@@ -271,8 +271,8 @@ class LoweringOptions:
     """Checked conversion of curves to line segments within chord_tolerance_mm.
 
     native_arcs=True keeps each arc/helix as native G2/G3 block(s) when the
-    machine and post accept its kind and plane: the fewest equal pieces within
-    max_sweep_rad, or up to three more, for which exact words exist. Only the
+    machine and post accept its kind and plane: the fewest and longest pieces
+    within max_sweep_rad for which exact words exist. Only the
     others become lines. Every block, arc or line, is decoded and certified
     against the planned curve either way.
     """

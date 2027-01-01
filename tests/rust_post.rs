@@ -822,8 +822,9 @@ fn setup_tolerance_bounds_arc_words_and_chord_lowering() {
         "{error}"
     );
 
-    // With native_arcs lowering (default chord_tolerance_mm 0.0025): the arc is
-    // lowered to checked lines and chord_tolerance_mm is capped to 0.0005.
+    // Lowered (default chord_tolerance_mm 0.0025): with native_arcs the arc is
+    // written as shorter arcs that have words within 0.001 mm; without, it
+    // becomes checked lines. chord_tolerance_mm is capped to 0.0005 either way.
     let mut lowered = tight.clone();
     lowered["lowering"] = serde_json::json!({
         "chord_tolerance_mm": 0.0025,
@@ -832,13 +833,25 @@ fn setup_tolerance_bounds_arc_words_and_chord_lowering() {
         "native_arcs": true
     });
     let out: Value = serde_json::from_str(&run(&lowered).unwrap()).unwrap();
-    assert_eq!(out["arc_output"]["lines_precision"], 1);
-    assert_eq!(out["arc_output"]["native"], 0);
+    assert_eq!(out["arc_output"]["native"], 1);
+    let arcs = |o: &Value| {
+        let nc = o["program"].as_str().unwrap();
+        nc.lines().filter(|l| l.contains(" I") || l.contains(" K")).count()
+    };
+    assert!(arcs(&out) > 1, "{out}");
+    lowered["lowering"]["native_arcs"] = false.into();
+    let lines: Value = serde_json::from_str(&run(&lowered).unwrap()).unwrap();
+    assert_eq!(lines["arc_output"]["lines_policy"], 1);
+    assert_eq!(arcs(&lines), 0);
+    assert_eq!(
+        lines["chunks"][0]["lowering_policy"]["chord_tolerance_mm"],
+        0.0005
+    );
     assert_eq!(
         out["chunks"][0]["lowering_policy"]["chord_tolerance_mm"],
         0.0005
     );
-    assert!(!out["program"].as_str().unwrap().contains("G3 "));
+    assert!(!lines["program"].as_str().unwrap().contains("G3 "));
 
     // The arc's end cannot lie on the controller grid within 0.00005 mm.
     // Checking only mathematical chord sag accepts these rounded segments.

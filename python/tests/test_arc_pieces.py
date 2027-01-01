@@ -1,4 +1,4 @@
-"""An arc without exact words in the fewest pieces is tried in up to three more before it becomes lines (#888)."""
+"""An arc without exact words as one block is written in the fewest and longest arcs that have them (#888, #890)."""
 
 from dataclasses import replace
 import json
@@ -81,12 +81,11 @@ class ArcPieces(unittest.TestCase):
                 curves = sum(isinstance(e, Motion) and isinstance(e.curve, Arc) for e in program.events)
                 counts = rust['arc_output']
                 self.assertEqual(counts['native'] + counts['lines_precision'], curves)
-                if radius:
-                    self.assertGreaterEqual(counts['native'], 0.8 * curves)
+                self.assertGreaterEqual(counts['native'], 0.95 * curves)
                 moves = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Arc)]
                 self.assertTrue(all(abs(c.sweep_rad) <= sweep + 1e-9 for c in moves))
 
-    def test_a_circle_whose_halves_have_no_words_is_written_in_quarters(self):
+    def test_a_circle_whose_halves_have_no_words_is_three_or_four_arcs_that_close(self):
         r = random.Random(7)
         found = 0
         for _ in range(400):
@@ -95,10 +94,10 @@ class ArcPieces(unittest.TestCase):
             start = (center[0] + radius * math.cos(angle), center[1] + radius * math.sin(angle), 3.0)
             circle = Arc(start, start, center, math.tau)
             first = tuple(round(v, 3) for v in start)
-            if self.words(circle, 0, first):
+            halfway = self.words(circle, 0.0, 0.5, first)
+            if halfway and self.words(circle, 0.5, 1.0, halfway, first):
                 continue
             found += 1
-            self.assertTrue(self.words(circle, 2, first), circle)
             program, machine = fixture()
             events = list(program.events)
             i = next(k for k, e in enumerate(events) if isinstance(e, Motion))
@@ -114,18 +113,36 @@ class ArcPieces(unittest.TestCase):
             self.assertEqual(arcs[-1].end, arcs[0].start, 'the circle closes')
         self.assertGreater(found, 5)
 
-    def words(self, circle, more, first):
-        pieces = json.loads(native.split_native_curve(json.dumps(circle.to_dict()), math.pi, 1e-6, more))
-        at = first
+    def words(self, circle, a, b, at, close=None):
+        """Where the controller is after the stretch a..b of the circle from ``at``; None without exact words."""
+        piece = native.native_piece(json.dumps(circle.to_dict()), (a, b), 1e-6)
         try:
-            for i, piece in enumerate(pieces):
-                close = first if i == len(pieces) - 1 else None
-                at, _ = native.round_circular_words(
-                    json.dumps(piece), tuple(at), 1, 3, 1e-6, 0.01, 0.00127, 0.0, math.pi, 0.0, close
-                )
+            return native.round_circular_words(piece, tuple(at), 1, 3, 1e-6, 0.01, 0.00127, 0.0, math.pi, 0.0, close)[0]
         except ValueError:
-            return False
-        return True
+            return None
+
+    def test_the_search_takes_the_longest_stretch_and_shortens_the_one_before_a_dead_end(self):
+        asked = []
+
+        def written(a, b, position, closing):
+            asked.append((a, b, closing))
+            # Only these stretches have words: the longest first one leads nowhere.
+            return (b, 0, 0) if (a, b) in {(0.0, 0.5), (0.0, 0.25), (0.25, 0.75), (0.75, 1.0)} else None
+
+        cuts = native.longest_pieces(math.tau, math.pi, 100, (0, 0, 0), written)
+        self.assertEqual(cuts, [0.25, 0.75, 1.0])
+        self.assertEqual(asked[0], (0.0, 0.5, False))
+        self.assertEqual(asked[-1], (0.75, 1.0, True))
+        self.assertTrue(all((b - a) * math.tau <= math.pi for a, b, _ in asked))
+        # The work is bounded by a count, and what a post raises comes out as it is.
+        asked.clear()
+        self.assertIsNone(native.longest_pieces(math.tau, math.pi, 100, (0, 0, 0), lambda *a: asked.append(a)))
+        self.assertLessEqual(len(asked), 256)
+        with self.assertRaisesRegex(TypeError, 'mine'):
+            native.longest_pieces(math.tau, math.pi, 100, (0, 0, 0), self.raises)
+
+    def raises(self, *_):
+        raise TypeError('mine')
 
 
 if __name__ == '__main__':

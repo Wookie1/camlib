@@ -2027,15 +2027,15 @@ impl IntentChecker {
     pub fn start(&mut self, event: Event, cancel: &impl CancelSignal) -> Result<(), String> {
         self.start_with(event, None, cancel)
     }
-    /// `pieces`: request an arc/helix as that many equal native blocks: the
-    /// fewest the sweep limit allows or up to `MORE_NATIVE_PIECES` more
-    /// (requires the lowering option `native_arcs` and a curve within the
-    /// declared output capabilities). Each decoded block is certified like any
+    /// `cuts`: request an arc/helix as native blocks that end at these fractions
+    /// of its sweep (`post_lowering::longest_pieces`; `[1.0]` is one block). It
+    /// requires the lowering option `native_arcs` and a curve within the
+    /// declared output capabilities. Each decoded block is certified like any
     /// other.
     pub fn start_with(
         &mut self,
         event: Event,
-        pieces: Option<u64>,
+        cuts: Option<Vec<f64>>,
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         // Sources queue for one checked batch, except with feed scheduling
@@ -2086,7 +2086,7 @@ impl IntentChecker {
         if let (Some(track), Event::Motion { motion }) = (&mut source_track, &event) {
             track.advance(motion)?;
         }
-        let native = if let Some(pieces) = pieces {
+        let native = if let Some(cuts) = cuts {
             let caps = &self.settings.capabilities;
             let sweep = options
                 .native_arcs
@@ -2106,21 +2106,16 @@ impl IntentChecker {
             let Some(sweep) = sweep else {
                 return Err("native arc requires lowering native_arcs and a curve within the machine's arc/helix/plane capabilities".into());
             };
-            Some((sweep, pieces))
+            crate::post_lowering::check_cuts(sweep, caps.max_sweep_rad, &cuts)?;
+            Some(cuts)
         } else {
             None
         };
         // The decoded start is taken when the source begins emitting; with
         // nothing queued before it, it is the decoded position now.
         let start = self.decoded.summary.final_position_mm;
-        let (total, lead) = if let Some((sweep, n)) = native {
-            let fewest = crate::post_lowering::native_arc_segments(
-                sweep,
-                self.settings.capabilities.max_sweep_rad,
-            )?;
-            if !(fewest..=fewest + crate::post_lowering::MORE_NATIVE_PIECES).contains(&n) {
-                return Err("a native arc's pieces must each keep the machine's max_sweep_rad, with at most three more than that needs".into());
-            }
+        let (total, lead) = if let Some(cuts) = &native {
+            let n = cuts.len() as u64;
             if n > options.max_total_segments.saturating_sub(self.posted) {
                 return Err("job segment work budget exceeded before output".into());
             }
@@ -2161,6 +2156,7 @@ impl IntentChecker {
             start,
         )?;
         pending.whole = native.is_some();
+        pending.cuts = native.unwrap_or_default();
         pending.lead = lead;
         if let Some(s) = &scheduled {
             pending.hash = format!(

@@ -610,6 +610,8 @@ fn arc_bottom(plane: Plane, ccw: bool, start: Vec3, end: Vec3, offsets: Vec3) ->
     Some(start[2] + k - (h * h + k * k).sqrt())
 }
 
+/// The written start, end, centre offsets and sweep of every block of an arc or
+/// helix written natively; None where it becomes lines (`Engine::arc_reason`).
 fn plan_native_curve(
     c: &Curve,
     start: Vec3,
@@ -617,55 +619,43 @@ fn plan_native_curve(
     geometry_tolerance: f64,
     tol: f64,
     rad_tol: crate::post_rounding::RadiusTolerance,
-    max_segments: Option<u64>,
+    most: u64,
 ) -> Option<Vec<(Vec3, Vec3, Vec3, f64)>> {
-    (0..=post_lowering::MORE_NATIVE_PIECES).find_map(|more| {
-        let pieces =
-            post_lowering::split_native_curve(c, machine.max_sweep_rad, geometry_tolerance, more)
-                .ok()?;
-        if max_segments.is_some_and(|limit| pieces.len() as u64 > limit) {
-            return None;
-        }
-        plan_native_pieces(c, &pieces, start, machine, geometry_tolerance, tol, rad_tol)
-    })
-}
-
-/// The written start, end, centre offsets and sweep of each piece of a split
-/// curve; None where one has no exact words (`Engine::writes_pieces`).
-fn plan_native_pieces(
-    c: &Curve,
-    pieces: &[Curve],
-    start: Vec3,
-    machine: &Machine,
-    geometry_tolerance: f64,
-    tol: f64,
-    rad_tol: crate::post_rounding::RadiusTolerance,
-) -> Option<Vec<(Vec3, Vec3, Vec3, f64)>> {
-    let closed = pieces.len() > 1 && post_lowering::closed_axes(c).is_some();
-    let mut pos = start;
-    let mut out = Vec::with_capacity(pieces.len());
-    for (idx, piece) in pieces.iter().enumerate() {
-        let sweep = match *piece {
-            Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. } => sweep_rad,
-            Curve::Line { .. } => return None,
-        };
-        let close_to = (closed && idx + 1 == pieces.len()).then_some(start);
-        let (written_end, offsets) = crate::post_rounding::circular_words_closing(
-            piece,
-            pos,
+    let (Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. }) = *c else {
+        return None;
+    };
+    let prepared = c.prepare(geometry_tolerance).ok()?;
+    let closed = post_lowering::closed_axes(c).is_some();
+    let words = |range: [f64; 2], position: Vec3, closing: bool| {
+        crate::post_rounding::circular_words_closing(
+            &post_lowering::native_sub_curve(&prepared, range)?,
+            position,
             1.0,
             machine.decimals as usize,
             geometry_tolerance,
             tol,
             rad_tol,
             machine.max_sweep_rad,
-            close_to,
+            (closed && closing).then_some(start),
         )
-        .ok()?;
-        out.push((pos, written_end, offsets, sweep));
-        pos = written_end;
-    }
-    Some(out)
+    };
+    let cuts = post_lowering::longest_pieces(
+        sweep_rad,
+        machine.max_sweep_rad,
+        most,
+        start,
+        |range, position, closing| Ok(words(range, position, closing).ok().map(|(end, _)| end)),
+    )
+    .ok()??;
+    let (mut from, mut position) = (0., start);
+    cuts.iter()
+        .map(|&to| {
+            let (end, offsets) = words([from, to], position, to == 1. && from > 0.).ok()?;
+            let block = (position, end, offsets, sweep_rad * (to - from));
+            (from, position) = (to, end);
+            Some(block)
+        })
+        .collect()
 }
 
 impl X7Lookahead {
@@ -857,7 +847,7 @@ impl X7Lookahead {
                                             header.tolerance_mm,
                                             tol,
                                             rad_tol,
-                                            Some(opts.max_segments_per_source),
+                                            opts.max_segments_per_source,
                                         )
                                     } else {
                                         None
@@ -967,7 +957,7 @@ impl X7Lookahead {
                                         header.tolerance_mm,
                                         tol,
                                         rad_tol,
-                                        Some(opts.max_segments_per_source),
+                                        opts.max_segments_per_source,
                                     )
                                 }
                                 _ => None,

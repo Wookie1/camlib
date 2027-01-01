@@ -801,15 +801,18 @@ class RustPostEventsTest(unittest.TestCase):
             list(post_program(program, machine, setup_tolerance_mm=0.001))
         with self.assertRaisesRegex(ValueError, r"setup's tolerance_mm \(0\.001 mm\)"):
             rust_program(program, machine, setup_tolerance_mm=0.001)
-        # With native_arcs lowering: both lower the arc with chord tolerance
-        # capped to 0.0005 and produce byte-identical NC.
-        lowered_opt = LoweringOptions(native_arcs=True)
-        py_chunks = list(post_program(program, machine, lowering=lowered_opt, setup_tolerance_mm=0.001))
-        rs = rust_program(program, machine, lowering=lowered_opt, setup_tolerance_mm=0.001)
-        self.assertEqual(rs["program"], "".join(c.text for c in py_chunks))
-        self.assertEqual(py_chunks[0].data["lowering_policy"]["chord_tolerance_mm"], 0.0005)
-        self.assertEqual(rs["chunks"][0]["lowering_policy"]["chord_tolerance_mm"], 0.0005)
-        self.assertEqual(rs["arc_output"]["lines_precision"], 1)
+        # Lowered: with native_arcs both write the arc as shorter ones that have words within 0.001 mm, without it as
+        # checked lines; byte-identical, and the chord tolerance capped to 0.0005 either way.
+        for lowered_opt, form in (
+            (LoweringOptions(native_arcs=True), "native"),
+            (LoweringOptions(), "lines_policy"),
+        ):
+            py_chunks = list(post_program(program, machine, lowering=lowered_opt, setup_tolerance_mm=0.001))
+            rs = rust_program(program, machine, lowering=lowered_opt, setup_tolerance_mm=0.001)
+            self.assertEqual(rs["program"], "".join(c.text for c in py_chunks))
+            self.assertEqual(py_chunks[0].data["lowering_policy"]["chord_tolerance_mm"], 0.0005)
+            self.assertEqual(rs["chunks"][0]["lowering_policy"]["chord_tolerance_mm"], 0.0005)
+            self.assertEqual(rs["arc_output"][form], 1)
 
     def test_a_thread_lead_at_its_own_decimals_posts_the_same_in_both_posts(self):
         """#493: a 1/2-13 UNC pass (lead 1/13 inch) in inch output, the axis

@@ -532,7 +532,7 @@ explicitly how to post with `lowering=`:
 | Option | Result |
 | --- | --- |
 | *(none)* | Error naming the arc, if such an arc occurs |
-| `LoweringOptions(native_arcs=True)` | Exact arcs/helices as G2/G3, in the fewest equal pieces within `max_sweep_rad` or, where those have no exact words, up to three more; the rest as checked line segments within `chord_tolerance_mm` (0.0025). Counts and reasons in `status()["posting"]["arc_output"]` |
+| `LoweringOptions(native_arcs=True)` | Exact arcs/helices as G2/G3, in the fewest and longest pieces within `max_sweep_rad` that have exact words; the rest as checked line segments within `chord_tolerance_mm` (0.0025). Counts and reasons in `status()["posting"]["arc_output"]` |
 | `LoweringOptions()` | Every curve as checked line segments |
 | `Machine(decimals=4)` | More precision, if the controller accepts it |
 
@@ -576,12 +576,15 @@ written as one block, its end word repeats the controller's actual start, so
 start and end radius are identical and only the I/J rounding remains (checked
 against the planned circle like any arc). On a machine whose `max_sweep_rad` is
 below a full turn (for example 180° on LNC or Carvera), `native_arcs=True`
-splits the curve into equal-angle `<= max_sweep_rad` native blocks, locking the closing piece's in-plane end to
+splits the curve into native blocks within `max_sweep_rad`, locking the closing piece's in-plane end to
 the controller's actual start; each piece is decoded and certified against its
-own source interval. An arc, helix or full circle that has no exact words in
-the fewest pieces is tried in one, two and three more, since each new end gives
-the search other words to choose (#888); only when none of those has exact
-words does the whole curve become checked line segments (`lines_precision`). When a full circle becomes
+own source interval. An arc, helix or full circle without exact words as one
+block is cut where it has them: the fewest pieces first, each the longest
+stretch with exact words from where the controller then is, and the piece
+before shortened when the last one has none (#888, #890). Only when no cut into
+up to three pieces more than the sweep limit needs is found, within a fixed
+number of searches, does the whole curve become checked line segments
+(`lines_precision`). When a full circle becomes
 line segments instead, the last segment ends on that same start. A straight vertical move that follows (a retract out of the cut, a plunge) keeps
 the controller's current XY when that is within half the posting tolerance, so
 it never adds a sideways step while leaving or entering a surface; the decoded

@@ -2469,13 +2469,13 @@ impl IntentSession {
         py.detach(|| self.state.slower_feeds(&events, &decoded, step_mm_min))
             .map_err(PyValueError::new_err)
     }
-    #[pyo3(signature=(event_json,cancel=None,pieces=None))]
+    #[pyo3(signature=(event_json,cancel=None,cuts=None))]
     fn start(
         &mut self,
         py: Python<'_>,
         event_json: &str,
         cancel: Option<PyRef<'_, PostCancellation>>,
-        pieces: Option<u64>,
+        cuts: Option<Vec<f64>>,
     ) -> PyResult<()> {
         if !self.initial.is_empty() || event_json.len() > 512 * 1024 {
             return Err(PyValueError::new_err(
@@ -2485,35 +2485,37 @@ impl IntentSession {
         let event =
             serde_json::from_str(event_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
-        py.detach(|| self.state.start_with(event, pieces, &*flag))
+        py.detach(|| self.state.start_with(event, cuts, &*flag))
             .map_err(PyValueError::new_err)
     }
-    /// Start several source events (each with its number of native pieces, or
-    /// None) in one
+    /// Start several source events (each with where its native blocks end,
+    /// or None) in one
     /// call, all or none: on an error nothing is started.
-    #[pyo3(signature=(events_json, pieces, cancel=None))]
+    #[pyo3(signature=(events_json, cuts, cancel=None))]
     fn start_many(
         &mut self,
         py: Python<'_>,
         events_json: &str,
-        pieces: Vec<Option<u64>>,
+        cuts: Vec<Option<Vec<f64>>>,
         cancel: Option<PyRef<'_, PostCancellation>>,
     ) -> PyResult<()> {
-        if !self.initial.is_empty() || events_json.len() > 512 * 1024 || pieces.len() > 64 {
+        if !self.initial.is_empty() || events_json.len() > 512 * 1024 || cuts.len() > 64 {
             return Err(PyValueError::new_err(
                 "generic start lifecycle/input byte cap",
             ));
         }
         let events: Vec<camlib::motion::Event> =
             serde_json::from_str(events_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        if events.len() != pieces.len() {
-            return Err(PyValueError::new_err("one number of pieces per event"));
+        if events.len() != cuts.len() {
+            return Err(PyValueError::new_err(
+                "one list of cuts, or None, per event",
+            ));
         }
         let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
         py.detach(|| {
             let mut next = self.state.clone();
-            for (event, pieces) in events.into_iter().zip(pieces) {
-                next.start_with(event, pieces, &*flag)?;
+            for (event, cuts) in events.into_iter().zip(cuts) {
+                next.start_with(event, cuts, &*flag)?;
             }
             self.state = next;
             Ok::<(), String>(())
@@ -2882,28 +2884,52 @@ fn round_circular_words(
     .map_err(PyValueError::new_err)?;
     Ok((end.to_vec(), offsets.to_vec()))
 }
-/// A circular curve as the fewest equal-angle native sub-curves within
-/// `max_sweep_rad` (and `TAU`), or `more` beyond the fewest, using pinned Rust
-/// math so Python and Rust compute bit-identical sub-curves across platforms.
+/// The stretch `range` of a circular curve (`camlib::post_lowering::native_piece`), as JSON.
 #[pyfunction]
-#[pyo3(signature = (curve_json, max_sweep_rad, tolerance_mm, more=0))]
-fn split_native_curve(
-    curve_json: &str,
-    max_sweep_rad: f64,
-    tolerance_mm: f64,
-    more: u64,
-) -> PyResult<String> {
+fn native_piece(curve_json: &str, range: [f64; 2], tolerance_mm: f64) -> PyResult<String> {
     if curve_json.len() > 4096 {
         return Err(PyValueError::new_err(
-            "circular split input exceeds 4096 bytes",
+            "circular piece input exceeds 4096 bytes",
         ));
     }
     let curve =
         serde_json::from_str(curve_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let pieces =
-        camlib::post_lowering::split_native_curve(&curve, max_sweep_rad, tolerance_mm, more)
-            .map_err(PyValueError::new_err)?;
-    serde_json::to_string(&pieces).map_err(|e| PyValueError::new_err(e.to_string()))
+    let piece = camlib::post_lowering::native_piece(&curve, range, tolerance_mm)
+        .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&piece).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+/// Where to cut a circular curve into native blocks
+/// (`camlib::post_lowering::longest_pieces`). `written(from, to, position,
+/// closing)` gives the position after a stretch, or None without exact words;
+/// what it raises ends the search and is raised here.
+#[pyfunction]
+fn longest_pieces(
+    sweep_rad: f64,
+    max_sweep_rad: f64,
+    most: u64,
+    start: [f64; 3],
+    written: &Bound<'_, PyAny>,
+) -> PyResult<Option<Vec<f64>>> {
+    let mut raised = None;
+    let cuts = camlib::post_lowering::longest_pieces(
+        sweep_rad,
+        max_sweep_rad,
+        most,
+        start,
+        |[from, to], position, closing| {
+            written
+                .call1((from, to, (position[0], position[1], position[2]), closing))
+                .and_then(|end| end.extract::<Option<[f64; 3]>>())
+                .map_err(|e| {
+                    raised = Some(e);
+                    String::new()
+                })
+        },
+    );
+    match raised {
+        Some(e) => Err(e),
+        None => cuts.map_err(PyValueError::new_err),
+    }
 }
 /// The controller's offset of a written compensated stretch (the entry
 /// move, the compensated moves, the cancel move) by a whole amount
@@ -4017,11 +4043,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DefaultMotionPost>()?;
     module.add_function(wrap_pyfunction!(format_post_words, module)?)?;
     module.add_function(wrap_pyfunction!(round_circular_words, module)?)?;
-    module.add(
-        "MORE_NATIVE_PIECES",
-        camlib::post_lowering::MORE_NATIVE_PIECES,
-    )?;
-    module.add_function(wrap_pyfunction!(split_native_curve, module)?)?;
+    module.add_function(wrap_pyfunction!(native_piece, module)?)?;
+    module.add_function(wrap_pyfunction!(longest_pieces, module)?)?;
     module.add_function(wrap_pyfunction!(replay_controller_offset, module)?)?;
     module.add_function(wrap_pyfunction!(wrap_target, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_check, module)?)?;
