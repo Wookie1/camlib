@@ -1,10 +1,11 @@
 """Per-arc output policy at standard controller precision (3 mm decimals).
 
 Regression for a Ø6 pocket around an r=4 island: on a 0.001 mm grid no
-exactly radius-consistent G2/G3 words exist for some of its arcs, so the
-default post rejects the job. LoweringOptions(native_arcs=True) keeps every
-exactly representable arc and lowers only the others to certified lines, and
-the posted run reports how many arcs took each form and why.
+exactly radius-consistent G2/G3 words exist for some of its arcs as one block,
+so the default post rejects the job. LoweringOptions(native_arcs=True) writes
+every arc that has such words, as one block or in a few shorter ones (#888),
+lowers only the others to certified lines, and the posted run reports how many
+arcs took each form and why.
 """
 
 from camlib.postprocessor import GCodeDialect
@@ -215,15 +216,18 @@ class ArcOutputPolicyTest(unittest.TestCase):
             # Reported, not silent: every one of the 12 source arcs is counted.
             self.assertEqual(
                 posted.status()["posting"]["arc_output"],
-                dict(native=0, lines_policy=0, lines_machine=0, lines_precision=12),
+                dict(native=12, lines_policy=0, lines_machine=0, lines_precision=0),
             )
             with tempfile.TemporaryDirectory() as directory:
                 posted.save(Path(directory) / "saved")
                 with RecordedRun.open(Path(directory) / "saved") as saved:
-                    self.assertEqual(saved.status()["posting"]["arc_output"]["lines_precision"], 12)
-        # At 3 decimals none of this island's arcs has exact words: all lowered.
-        self.assertFalse([line for line in lines if line.startswith(("G2 ", "G3 "))])
-        # Where exact words exist (4 decimals here), every source arc stays native.
+                    self.assertEqual(saved.status()["posting"]["arc_output"]["native"], 12)
+        # At 3 decimals none of this island's arcs has exact words as one block; each has them in two to four.
+        pieces = sum(line.startswith(("G2 ", "G3 ")) for line in lines)
+        self.assertGreaterEqual(pieces, 24)
+        self.assertLessEqual(pieces, 48)
+        self.check_exact_circles(lines)
+        # Where the whole arc has exact words (4 decimals here), it is one block.
         from dataclasses import replace
 
         with job.post(

@@ -34,6 +34,11 @@ operation plans; a patch version (0.x.y) does not change the API.
   `RecordedRun.verification_config` the checks a run was given, and `camlib.jobs.dumps` and `loads` write and read JSON with
   large meshes as they are written. `PostProcessor.write_block` (it was `_call`) is the one call every block of a program comes
   from; a post that still defines `_call` is refused.
+- With `LoweringOptions(native_arcs=True)` a full turn on a control limited to less is written as several arcs (#886), and an arc,
+  helix or circle without exact words in the fewest pieces is tried in up to three more before it becomes lines (#888). Programs
+  get shorter; every block is checked as before.
+- `define_x7_machine(helices=True)`: an LNC X7 whose control is seen to run helical G02/G03 in G17 gets them, at most half a turn a
+  block (#886).
 
 ## 0.1.0
 

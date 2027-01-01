@@ -515,30 +515,50 @@ impl Engine {
         )
     }
 
-    /// How a lowered source arc/helix is written (`PostEngine._arc_output`).
-    fn arc_reason(&self, event: &Event) -> Option<&'static str> {
+    /// How a lowered source arc/helix is written, and as how many native blocks
+    /// (`PostEngine._arc_output`): the fewest pieces, or up to
+    /// `MORE_NATIVE_PIECES` more, whose words are all exact.
+    fn arc_reason(&self, event: &Event) -> (Option<&'static str>, Option<u64>) {
         let Event::Motion { motion } = event else {
-            return None;
+            return (None, None);
         };
         if !matches!(motion.curve, Curve::Arc { .. } | Curve::Helix { .. }) {
-            return None;
+            return (None, None);
         }
         let Some(lowering) = self.lowering.as_ref().filter(|l| l.native_arcs) else {
-            return Some("lines_policy");
+            return (Some("lines_policy"), None);
         };
         if !self.post.accepts_native_curve(&motion.curve) {
-            return Some("lines_machine");
+            return (Some("lines_machine"), None);
         }
-        let Ok(pieces) = crate::post_lowering::split_native_curve(
-            &motion.curve,
-            self.machine.max_sweep_rad,
-            self.post.geometry_tolerance_mm,
-        ) else {
-            return Some("lines_machine");
-        };
-        if pieces.len() as u64 > lowering.max_segments_per_source {
-            return Some("lines_machine");
+        for more in 0..=crate::post_lowering::MORE_NATIVE_PIECES {
+            let pieces = crate::post_lowering::split_native_curve(
+                &motion.curve,
+                self.machine.max_sweep_rad,
+                self.post.geometry_tolerance_mm,
+                more,
+            )
+            .ok()
+            .filter(|p| p.len() as u64 <= lowering.max_segments_per_source);
+            let Some(pieces) = pieces else {
+                if more == 0 {
+                    return (Some("lines_machine"), None);
+                }
+                break;
+            };
+            let total = pieces.len() as u64;
+            match self.writes_pieces(motion, pieces) {
+                Some(true) => return (Some("native"), Some(total)),
+                Some(false) => {}
+                None => return (Some("lines_machine"), None),
+            }
         }
+        (Some("lines_precision"), None)
+    }
+    /// Whether the post finds exact words for every piece of a curve, one after
+    /// another from the decoded position; None where the machine does not take
+    /// a piece as it is written.
+    fn writes_pieces(&self, motion: &crate::motion::Motion, pieces: Vec<Curve>) -> Option<bool> {
         let total = pieces.len();
         let closed = total > 1 && crate::post_lowering::closed_axes(&motion.curve).is_some();
         let start_pos = self.decoder.position;
@@ -552,22 +572,22 @@ impl Engine {
                     match i.to_words(&Event::Motion { motion: m_piece }) {
                         Ok(Event::Motion { motion }) => motion.curve,
                         // Not in one of the program's planes on the turned table.
-                        _ => return Some("lines_machine"),
+                        _ => return None,
                     }
                 }
                 None => piece,
             };
             if !self.post.accepts_native_curve(&written) {
-                return Some("lines_machine");
+                return None;
             }
             post.position_mm = Some(pos);
             post.close_to_mm = (closed && idx + 1 == total).then_some(start_pos);
             match post.circular_values(&written) {
                 Ok((written_end, _)) => pos = written_end,
-                Err(_) => return Some("lines_precision"),
+                Err(_) => return Some(false),
             }
         }
-        Some("native")
+        Some(true)
     }
     fn count(&mut self, reason: Option<&'static str>) {
         match reason {
@@ -582,11 +602,11 @@ impl Engine {
     fn start_many(&mut self, events: Vec<Event>, cancel: &impl CancelSignal) -> Result<(), String> {
         let reasons: Vec<_> = events.iter().map(|e| self.arc_reason(e)).collect();
         let mut next = self.session.clone();
-        for (event, reason) in events.iter().zip(&reasons) {
-            next.start_with(event.clone(), *reason == Some("native"), cancel)?;
+        for (event, (_, pieces)) in events.iter().zip(&reasons) {
+            next.start_with(event.clone(), *pieces, cancel)?;
         }
         self.session = next;
-        for reason in reasons {
+        for (reason, _) in reasons {
             self.count(reason);
         }
         let start_pos = self.decoder.position;

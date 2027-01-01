@@ -3439,7 +3439,7 @@ class GCodePost(PostProcessor):
         setup = getattr(self, 'setup_tolerance_mm', None)
         tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
         pos = tuple(self.position_mm)
-        close_to = getattr(self, '_close_to_mm', None)
+        close_to = getattr(self, 'close_to_mm', None)
         # As text, which tells -0.0 from 0.0: the position's own zero comes back
         # in the end (a level arc's height, a full circle's start), and a post
         # with its own number format may write the sign.
@@ -5714,13 +5714,13 @@ class PostEngine:
             post.source_fraction = interval if kind == 'motion' else None
             name = 'on_' + ('motion' if kind == 'motion' else kind)
             placed = post._placed
-            post._close_to_mm = (
+            post.close_to_mm = (
                 source_starts[idx] if source_starts is not None and interval[0] > 0.0 and interval[1] == 1.0 else None
             )
             try:
                 block = post.write_block(name, typed)
             finally:
-                post._close_to_mm = None
+                post.close_to_mm = None
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             context = _context(event)
@@ -5841,13 +5841,13 @@ class PostEngine:
             post.source_fraction = interval if kind == 'motion' else None
             name = 'on_' + ('motion' if kind == 'motion' else kind)
             placed = post._placed
-            post._close_to_mm = (
+            post.close_to_mm = (
                 source_starts[i] if source_starts is not None and interval[0] > 0.0 and interval[1] == 1.0 else None
             )
             try:
                 block = post.write_block(name, typed)
             finally:
-                post._close_to_mm = None
+                post.close_to_mm = None
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             context = _context(event)
@@ -6046,8 +6046,8 @@ class PostEngine:
         # The typed event only where it is read: an arc's output form here,
         # the hooks' source_event when formatted (typed lazily there).
         original = _typed(source) if _is_curve(source) else source
-        reason = self._arc_output(original)
-        self._session.start(_json(source), cancel, reason == 'native')
+        reason, pieces = self._arc_output(original)
+        self._session.start(_json(source), cancel, pieces)
         if reason is not None:
             self.arc_output[reason] += 1
         self._sources.append(original)
@@ -6061,15 +6061,17 @@ class PostEngine:
             return
         if self._session is None or self.finished:
             raise ValueError('generic start lifecycle')
-        sources, originals, reasons = [], [], []
+        sources, originals, reasons, pieces = [], [], [], []
         for event in events:
             source = _event_data(event)
             original = _typed(source) if _is_curve(source) else source
             sources.append(source)
             originals.append(original)
-            reasons.append(self._arc_output(original))
+            reason, blocks = self._arc_output(original)
+            reasons.append(reason)
+            pieces.append(blocks)
         try:
-            self._session.start_many(_json(sources), [r == 'native' for r in reasons], cancel)
+            self._session.start_many(_json(sources), pieces, cancel)
         except ValueError:
             for event in events:
                 self._start(event, cancel=cancel)
@@ -6082,21 +6084,18 @@ class PostEngine:
         self._source_starts.extend(start_pos if _is_closed_curve(s) else None for s in sources)
 
     def _arc_output(self, event):
-        """How a lowered source arc/helix is written; None for other events.
+        """How a lowered source arc/helix is written, and as how many native blocks: (None, None) for other events.
 
-        'native': native G2/G3 block(s) (LoweringOptions(native_arcs=True),
-        machine and post accept the curve, exact words exist for every piece
-        after splitting sweeps above max_sweep_rad into equal <= max_sweep_rad
-        pieces). Otherwise checked lines, with the reason: 'lines_policy'
-        (native_arcs off), 'lines_machine' (plane or helix not accepted) or
-        'lines_precision' (no exactly consistent words at the configured
-        decimals). The native session re-checks capabilities and certifies
-        every decoded block regardless.
+        'native': native G2/G3 blocks (LoweringOptions(native_arcs=True), machine and post accept the curve): the
+        fewest equal pieces that keep max_sweep_rad, or up to three more, whose words are all exact. Otherwise
+        checked lines, with the reason: 'lines_policy' (native_arcs off), 'lines_machine' (plane or helix not
+        accepted) or 'lines_precision' (no exactly consistent words at the configured decimals). The native session
+        re-checks capabilities and certifies every decoded block regardless.
         """
         if not isinstance(event, Motion) or not isinstance(event.curve, Arc):
-            return None
+            return None, None
         if not getattr(self.lowering, 'native_arcs', False):
-            return 'lines_policy'
+            return 'lines_policy', None
         c = event.curve
         m = self.machine
         accepts = getattr(self.post, 'accepts_native_curve', None)
@@ -6106,66 +6105,57 @@ class PostEngine:
             else (c.plane in m.planes and (m.helices if isinstance(c, Helix) else m.arcs))
         )
         if not accepted:
-            return 'lines_machine'
-        if abs(c.sweep_rad) <= min(m.max_sweep_rad, math.tau):
-            pieces = (c,)
-        else:
-            try:
-                raw_pieces = json.loads(
-                    native.split_native_curve(_json(c.to_dict()), m.max_sweep_rad, self.post.geometry_tolerance_mm)
-                )
-            except ValueError:
-                return 'lines_machine'
-            if len(raw_pieces) > self.lowering.max_segments_per_source:
-                return 'lines_machine'
-            pieces = tuple(_curve(d) for d in raw_pieces)
-        closed = len(pieces) > 1 and _is_closed_curve(event)
-        start_pos = tuple(self.decoder.position)
-        # Standard circular_values reads only position_mm, _close_to_mm and
-        # immutable machine settings; run in place and prime _arc_word_cache so
-        # _format skips a second native round_circular_words call on single-piece arcs.
-        if (
+            return 'lines_machine', None
+        # Standard circular_values reads only position_mm, close_to_mm and immutable machine settings; run in place
+        # and prime _arc_word_cache so _format skips a second native round_circular_words call on single-piece arcs.
+        in_place = (
             getattr(self.post.circular_values, '__func__', None) is GCodePost.circular_values
             and getattr(self.post.exact_circular_values, '__func__', None) is GCodePost.exact_circular_values
-        ):
-            # A post has no position before its first event is written.
-            saved = getattr(self.post, 'position_mm', _MISSING)
-            saved_close = getattr(self.post, '_close_to_mm', _MISSING)
-            pos = start_pos
-            try:
-                for idx, piece in enumerate(pieces):
-                    self.post.position_mm = pos
-                    self.post._close_to_mm = start_pos if closed and idx + 1 == len(pieces) else None
-                    values = self.post.circular_values(piece)
-                    if not self._splits_exactly(values, pieces, self.post._close_to_mm, event):
-                        return 'lines_precision'
-                    pos = tuple(values[0])
-            except ValueError:
-                return 'lines_precision'
-            finally:
-                if saved is _MISSING:
-                    del self.post.position_mm
-                else:
-                    self.post.position_mm = saved
-                if saved_close is _MISSING:
-                    if hasattr(self.post, '_close_to_mm'):
-                        del self.post._close_to_mm
-                else:
-                    self.post._close_to_mm = saved_close
-            return 'native'
-        post = deepcopy(self.post, self._post_memo())
-        pos = start_pos
+        )
+        post = self.post if in_place else deepcopy(self.post, self._post_memo())
+        # A post has no position before its first event is written.
+        saved = {name: getattr(post, name, _MISSING) for name in ('position_mm', 'close_to_mm')}
         try:
-            for idx, piece in enumerate(pieces):
-                post.position_mm = pos
-                post._close_to_mm = start_pos if closed and idx + 1 == len(pieces) else None
+            for more in range(native.MORE_NATIVE_PIECES + 1):
+                if more == 0 and abs(c.sweep_rad) <= min(m.max_sweep_rad, math.tau):
+                    pieces = (c,)
+                else:
+                    try:
+                        split = native.split_native_curve(
+                            _json(c.to_dict()), m.max_sweep_rad, self.post.geometry_tolerance_mm, more
+                        )
+                    except ValueError:
+                        split = '[]'
+                    pieces = tuple(_curve(d) for d in json.loads(split))
+                if not 0 < len(pieces) <= self.lowering.max_segments_per_source:
+                    return ('lines_precision' if more else 'lines_machine'), None
+                if self._writes_pieces(post, pieces, event):
+                    return 'native', len(pieces)
+            return 'lines_precision', None
+        finally:
+            for name, value in saved.items():
+                if value is not _MISSING:
+                    setattr(post, name, value)
+                elif hasattr(post, name):
+                    delattr(post, name)
+
+    def _writes_pieces(self, post, pieces, event):
+        """Whether ``post`` finds exact words for every piece of a curve, one after another from the decoded
+        position."""
+        start = pos = tuple(self.decoder.position)
+        closed = len(pieces) > 1 and _is_closed_curve(event)
+        for idx, piece in enumerate(pieces):
+            post.position_mm = pos
+            post.close_to_mm = start if closed and idx + 1 == len(pieces) else None
+            try:
                 values = post.circular_values(piece)
-                if not self._splits_exactly(values, pieces, post._close_to_mm, event):
-                    return 'lines_precision'
+            except ValueError:
+                return False
+            if not self._splits_exactly(values, pieces, post.close_to_mm, event):
+                return False
+            if len(pieces) > 1:
                 pos = tuple(values[0])
-        except ValueError:
-            return 'lines_precision'
-        return 'native'
+        return True
 
     def _splits_exactly(self, values, pieces, close_to, event):
         """Whether a post's (end, centre offsets) for one piece of a split arc or helix are values its words can
@@ -6327,7 +6317,7 @@ class PostEngine:
                 )
             else:
                 arcs = [d['kind'] == 'motion' and d['motion']['curve']['kind'] == 'arc' for d in source[start:end]]
-                self._session.start_many(_json(source[start:end]), arcs, cancel)
+                self._session.start_many(_json(source[start:end]), [1 if a else None for a in arcs], cancel)
                 self._sources.extend(typed[start:end])
                 self.arc_output['native'] += sum(arcs)
                 preview = json.loads(self._session.preview(end - start, cancel))

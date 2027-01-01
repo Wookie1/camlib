@@ -14,8 +14,8 @@ pub struct Options {
     pub max_segments_per_source: u64,
     pub max_total_segments: u64,
     /// Keep an arc/helix as native G2/G3 block(s) when the machine accepts
-    /// it and exact words exist (splitting sweeps above `max_sweep_rad` into
-    /// equal-angle `<= max_sweep_rad` pieces); lower only the others (per-move
+    /// it and exact words exist, in the fewest equal pieces within
+    /// `max_sweep_rad` or up to three more; lower only the others (per-move
     /// fallback, like CAM post processors' linearize). Every block is still
     /// decoded and certified against the source curve.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -92,8 +92,8 @@ pub(crate) struct SourceCursor {
     pub emitted: u64,
     pub next: f64,
     pub actual_start: Vec3,
-    /// Emit the source curve as native G2/G3 arc/helix block(s) (1 block when
-    /// `|sweep| <= max_sweep_rad`, or `total` equal-angle pieces when split).
+    /// Emit the source curve as native G2/G3 arc/helix block(s) (1 block where
+    /// its words are exact within `max_sweep_rad`, else `total` equal pieces).
     pub whole: bool,
     /// A shorter first interval [0, lead] before the uniform plan, for an
     /// arc or helix whose decoded start lies further from its planned start
@@ -243,6 +243,10 @@ fn circular(curve: &Curve) -> Option<(f64, f64, Plane, Vec3)> {
         None
     }
 }
+/// Pieces tried beyond the fewest the sweep limit needs, before a curve without
+/// exact words becomes lines: each new end gives the word search other grid
+/// points to choose (#888).
+pub const MORE_NATIVE_PIECES: u64 = 3;
 pub(crate) fn native_arc_segments(sweep_rad: f64, max_sweep_rad: f64) -> Result<u64, String> {
     if !sweep_rad.is_finite() || !max_sweep_rad.is_finite() || max_sweep_rad <= 0. {
         return Err("invalid circular sweep or machine max_sweep_rad".into());
@@ -312,19 +316,24 @@ pub(crate) fn native_sub_curve(prepared: &PreparedCurve, range: [f64; 2]) -> Res
         }
     })
 }
-/// Split a circular curve whose sweep exceeds `max_sweep_rad` (or `TAU`) into
-/// equal-angle native sub-curves using pinned `PreparedCurve::position` math
-/// so Rust and Python compute bit-identical sub-curves across platforms.
+/// A circular curve as the fewest equal-angle native sub-curves within
+/// `max_sweep_rad` (and `TAU`), or `more` beyond the fewest, using pinned
+/// `PreparedCurve::position` math so Rust and Python compute bit-identical
+/// sub-curves across platforms.
 pub fn split_native_curve(
     curve: &Curve,
     max_sweep_rad: f64,
     tolerance_mm: f64,
+    more: u64,
 ) -> Result<Vec<Curve>, String> {
+    if more > MORE_NATIVE_PIECES {
+        return Err("too many native pieces asked for".into());
+    }
     let sweep_rad = match *curve {
         Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. } => sweep_rad,
         Curve::Line { .. } => return Err("native circular split requires an arc or helix".into()),
     };
-    let k = native_arc_segments(sweep_rad, max_sweep_rad)?;
+    let k = native_arc_segments(sweep_rad, max_sweep_rad)? + more;
     if k == 1 {
         return Ok(vec![curve.clone()]);
     }

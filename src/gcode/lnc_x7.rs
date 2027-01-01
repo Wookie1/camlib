@@ -619,11 +619,28 @@ fn plan_native_curve(
     rad_tol: crate::post_rounding::RadiusTolerance,
     max_segments: Option<u64>,
 ) -> Option<Vec<(Vec3, Vec3, Vec3, f64)>> {
-    let pieces =
-        post_lowering::split_native_curve(c, machine.max_sweep_rad, geometry_tolerance).ok()?;
-    if max_segments.is_some_and(|limit| pieces.len() as u64 > limit) {
-        return None;
-    }
+    (0..=post_lowering::MORE_NATIVE_PIECES).find_map(|more| {
+        let pieces =
+            post_lowering::split_native_curve(c, machine.max_sweep_rad, geometry_tolerance, more)
+                .ok()?;
+        if max_segments.is_some_and(|limit| pieces.len() as u64 > limit) {
+            return None;
+        }
+        plan_native_pieces(c, &pieces, start, machine, geometry_tolerance, tol, rad_tol)
+    })
+}
+
+/// The written start, end, centre offsets and sweep of each piece of a split
+/// curve; None where one has no exact words (`Engine::writes_pieces`).
+fn plan_native_pieces(
+    c: &Curve,
+    pieces: &[Curve],
+    start: Vec3,
+    machine: &Machine,
+    geometry_tolerance: f64,
+    tol: f64,
+    rad_tol: crate::post_rounding::RadiusTolerance,
+) -> Option<Vec<(Vec3, Vec3, Vec3, f64)>> {
     let closed = pieces.len() > 1 && post_lowering::closed_axes(c).is_some();
     let mut pos = start;
     let mut out = Vec::with_capacity(pieces.len());

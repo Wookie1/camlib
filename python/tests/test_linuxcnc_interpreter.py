@@ -117,8 +117,8 @@ class LinuxCNCInterpreterTest(unittest.TestCase):
         import test_arc_output_policy as arcs
 
         job, machine = arcs.island_job()
-        # At three decimals some arcs cannot be written with consistent
-        # radii; those few are written as checked line segments.
+        # At three decimals some arcs have no words with consistent radii as
+        # one block; those are written as a few shorter arcs.
         self.assertGreater(self.run_job(job, machine, lowering=arcs.LoweringOptions(native_arcs=True)), 40)
 
     def test_drilling_canned_cycles(self):
@@ -418,12 +418,14 @@ class LinuxCNCInterpreterTest(unittest.TestCase):
     )
 
     def test_a_qtplasmac_program_cuts_with_the_torch_and_height_control_as_planned(self):
-        self.assertGreater(self.run_qtplasmac(**self.FIXED_HEIGHT), 60)
+        # The counts here and below only show that a whole program ran: every move is compared. Corners and holes are
+        # arcs (a few each where one has no exact words, #888), so the programs are short.
+        self.assertGreater(self.run_qtplasmac(**self.FIXED_HEIGHT), 40)
 
     def test_a_qtplasmac_program_with_programmed_heights(self):
         # Pierce height, travel height, a plunge to the cut height and a
         # pierce delay written in the program; small holes at reduced feed.
-        self.assertGreater(self.run_qtplasmac(declared={"dwell_max_s": 0.5}), 60)
+        self.assertGreater(self.run_qtplasmac(declared={"dwell_max_s": 0.5}), 40)
 
     def test_scribe_offset_is_applied_for_marks_and_cleared_for_torch_cuts(self):
         import test_thermal_mark as marks
@@ -473,7 +475,7 @@ class LinuxCNCInterpreterTest(unittest.TestCase):
             return "\n".join(n for n in lines if not n.startswith("M190")) + "\n"
 
         moves = self.run_qtplasmac(job=marks.marked_job, declared=declared, change=without_material_changes)
-        self.assertGreater(moves, 60)
+        self.assertGreater(moves, 40)
 
     def test_wrong_plasma_words_are_found(self):
         # The same program with one block changed each time: a torch-off
