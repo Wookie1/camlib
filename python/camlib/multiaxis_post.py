@@ -1757,7 +1757,7 @@ class RotaryPostEngine(PostEngine):
         self.post.setup_tolerance_mm = self.setup_tolerance_mm
         self._starts = self._unread = not _beam_tools(program.tools)
         # A post may list the program's tools at its start.
-        lines = self.post._call('on_begin', replace(program, events=()), limit=32 + len(program.tools))
+        lines = self.post.write_block('on_begin', replace(program, events=()), limit=32 + len(program.tools))
         actions = self.decoder.read(lines)
         if self.decoder.ended or any(
             not isinstance(a, (Spindle, Coolant))
@@ -2758,7 +2758,7 @@ class RotaryPostEngine(PostEngine):
         if self.mode != 'joints':
             # The words are not the machine's own axes.
             post._placed = (False, False, False)
-        lines = post._call(name, mapped)
+        lines = post.write_block(name, mapped)
         read = d.read(lines, None)
         _same_control(mapped, read, self.machine)
         if isinstance(event, CutterCompensation) and not lines:
@@ -2825,7 +2825,7 @@ class RotaryPostEngine(PostEngine):
             )
         self._come_down()
         post.position_mm = d.position
-        lines = post._call('on_probe', event)
+        lines = post.write_block('on_probe', event)
         read = d.read(lines, {'probe': event.to_dict()})
         if len(read) != 1 or not _close(read[0].to_dict(), event.to_dict(), self.machine.tolerance_mm):
             raise ValueError(f'the probing cycle was read as {read}')
@@ -2841,7 +2841,7 @@ class RotaryPostEngine(PostEngine):
         self._map = None
         self._plan_at = tuple(event.position_after_mm)
         self._cancel_length(row)
-        lines = post._call('on_tool_change', event)
+        lines = post.write_block('on_tool_change', event)
         read = d.read(lines, None)
         if (
             len(read) != 1
@@ -3137,7 +3137,7 @@ class RotaryPostEngine(PostEngine):
             mapped = replace(mapped, curve=Line(c.start, tuple(b if k else a for k, a, b in zip(held, c.end, here))))
         post.source_event, post.source_fraction = mapped, interval
         post._operation = source.operation
-        lines = post._call('on_motion', mapped)
+        lines = post.write_block('on_motion', mapped)
         read = d.read(lines, self._context(source.kind, source.feed_mm_min))
         if self._pending is not None:
             read = [e for e in read if not isinstance(e, CutterCompensation)]
@@ -3370,7 +3370,7 @@ class RotaryPostEngine(PostEngine):
             )
             post.position_mm = d.position
             post._operation = self._operation
-            lines = post._call('on_cycle', mapped)
+            lines = post.write_block('on_cycle', mapped)
             if d.read(lines, None):
                 raise ValueError('a canned cycle block was read as moves of its own')
         self._cycle_row = self._events_seen if lines else None
@@ -4192,7 +4192,7 @@ class RotaryPostEngine(PostEngine):
                 start_deg=self._start_rot or self._opens_deg,
                 opens_deg=self._opens_deg,
             )
-        lines = post._call('on_finish', limit=16)
+        lines = post.write_block('on_finish', limit=16)
         actions = d.read(lines)
         if not d.ended or any(
             not isinstance(a, (Spindle, Coolant))

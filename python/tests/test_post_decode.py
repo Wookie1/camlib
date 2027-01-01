@@ -19,10 +19,28 @@ class MotionDecoder(unittest.TestCase):
         program, _ = fixture()
         decoder = cls(machine, program)
         post = GCodePost(machine)
-        decoder.read(post._call('on_begin', program, limit=32))
+        decoder.read(post.write_block('on_begin', program, limit=32))
         for event in program.events[:3]:
-            decoder.read(post._call('on_' + event.to_dict()['kind'], event))
+            decoder.read(post.write_block('on_' + event.to_dict()['kind'], event))
         return decoder
+
+    def test_a_post_that_records_its_blocks_overrides_write_block(self):
+        program, setup = fixture()
+        plain, calls = list(post_program(program, setup)), []
+
+        class Recording(GCodePost):
+            def write_block(self, name, *args, limit=8):
+                lines = super().write_block(name, *args, limit=limit)
+                calls.append((name, lines))
+                return lines
+
+        recorded = list(post_program(program, setup, post=Recording))
+        self.assertEqual([c.text for c in recorded], [c.text for c in plain])
+        self.assertEqual((calls[0][0], calls[-1][0]), ('on_begin', 'on_finish'))
+        self.assertIn('on_motion', [name for name, _ in calls])
+        # Under its old name it would never be called.
+        with self.assertRaisesRegex(TypeError, 'it is write_block now'):
+            type('Old', (GCodePost,), dict(_call=lambda self, name, *args, limit=8: []))
 
     def machine(self, **values):
         _, setup = fixture()

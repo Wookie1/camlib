@@ -13,6 +13,7 @@ import unittest
 
 import camlib
 from camlib.export import ExportRefused
+from camlib.jobs import CompiledJob, CompiledSetup, dumps, loads
 from camlib.motion import Line
 from camlib.persistence import open_run, save_run
 from camlib.playback import Cursor, Player
@@ -158,6 +159,51 @@ class IndexedJob(unittest.TestCase):
         self.assertEqual(done.part["status"], "clear", done.part)
         for side in ("gouge", "residual"):
             self.assertEqual(done.part["solid"][side]["assessment"], "within_tolerance", done.part["solid"])
+
+    def test_a_compiled_setup_changed_or_taken_elsewhere_is_whole(self):
+        made = job(rotary=table())
+        compiled = made.compile()
+        self.assertEqual(made.rotary_places(), tuple(s.rotary for s in compiled.setups))
+        self.assertEqual([p["rotary_deg"][0] for p in made.rotary_places()], [0, 90, 180, 270])
+        self.assertEqual(job(rotary=None, frames=FACES[:1]).rotary_places(), (None,))
+        for setup in compiled.setups:
+            self.assertEqual(setup.with_config(setup.config), setup)
+            there = CompiledSetup.from_dict(loads(dumps(setup.to_dict())))
+            self.assertEqual(there, setup)
+            config = setup.config
+            config["operations"][0]["feed_mm_min"] = 123
+            changed = setup.with_config(config)
+            self.assertEqual(changed.config, config)
+            self.assertNotEqual(changed, setup)
+            for name in ("id", "frame", "dependencies", "provenance", "starts_after", "rotary"):
+                self.assertEqual(getattr(changed, name), getattr(setup, name), name)
+        self.assertEqual([s.starts_after for s in compiled.setups], [None, "face0", "face1", "face2"])
+        # One with a field too many, or one missing, is not guessed at.
+        said = compiled.setups[1].to_dict()
+        for wrong in (dict(said, more=1), {k: v for k, v in said.items() if k != "starts_after"}):
+            with self.assertRaisesRegex(ValueError, "has the fields"):
+                CompiledSetup.from_dict(wrong)
+        # A job of compiled setups, one of them changed, runs as the job does.
+        parts = [CompiledSetup.from_dict(s.to_dict()) for s in compiled.setups]
+        elsewhere = CompiledJob(compiled.id, compiled.revision, tuple(parts))
+
+        class Ready(camlib.Job):
+            def compile(self):
+                return elsewhere
+
+        done = run(Ready(compiled.id, compiled.revision, ()))
+        self.assertEqual(done.status, "clear")
+
+    def test_the_ids_of_a_job_without_operations(self):
+        empty = camlib.Setup("one", stock=None, tools=(MILL,), operations=(), initial_position_mm=START)
+        camlib.Job("bar", "1", (empty,)).check_ids()
+        for bad, said in (
+            (camlib.Job("a bar", "1", (empty,)), "job identifiers"),
+            (camlib.Job("bar", "", (empty,)), "job revision"),
+            (camlib.Job("bar", "1", (empty, empty)), "duplicate setup id"),
+        ):
+            with self.assertRaisesRegex(ValueError, said):
+                bad.check_ids()
 
     def test_the_job_starts_from_the_blank_in_the_chuck(self):
         # The same slots in a round bar 40 mm thick: each takes the circle over 6 mm less the 15 mm under its floor,

@@ -187,9 +187,9 @@ class Siemens808D(unittest.TestCase):
         self.oracle(job, m, chunks)
         decoder = Siemens808DDecoder(m, job)
         post = Siemens808DPost(m)
-        decoder.read(post._call('on_begin', job, limit=32))
+        decoder.read(post.write_block('on_begin', job, limit=32))
         for event in job.events[:3]:
-            decoder.read(post._call('on_' + event.to_dict()['kind'], event))
+            decoder.read(post.write_block('on_' + event.to_dict()['kind'], event))
         before = (decoder.active.tool, decoder.selected, decoder.length, decoder.offset, decoder.position)
         decoder.read_line('G290')
         self.assertEqual(

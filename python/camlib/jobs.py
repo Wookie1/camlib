@@ -757,6 +757,46 @@ class CompiledSetup:
         without a rotary machine."""
         return json.loads(self._rotary_json)
 
+    def with_config(self, config):
+        """This setup with another configuration (``config``, changed): its frame, CAD sources, place on the job's
+        shared stock and rotary joints stay. The configuration is checked when the setup runs, as any is."""
+        return replace(self, _config_json=dumps(config, allow_nan=False))
+
+    def to_dict(self):
+        """All of it as plain data, for ``from_dict``: to compile in one process and run in another.
+        ``camlib.jobs.dumps`` writes it without reading out a large mesh's numbers, as ``json.dumps`` would."""
+        return dict(
+            id=self.id,
+            config=self.config,
+            frame={k: list(getattr(self.frame, k)) for k in ('origin_mm', 'x', 'y', 'z')},
+            dependencies=[list(d) for d in self._dependencies],
+            provenance=list(self.provenance),
+            starts_after=self.starts_after,
+            rotary=self.rotary,
+        )
+
+    @classmethod
+    def from_dict(cls, data):
+        """A setup as ``to_dict`` gives it, ``json`` in between or not. Its configuration is checked when it runs."""
+        data = dict(data)
+        fields = ('id', 'config', 'frame', 'dependencies', 'provenance', 'starts_after', 'rotary')
+        if set(data) != set(fields):
+            raise ValueError(f"a compiled setup has the fields {', '.join(fields)}")
+        if data['starts_after'] is not None:
+            _identifier(data['starts_after'])
+        dependencies = tuple(tuple(d) for d in data['dependencies'])
+        if any(len(d) != 2 or not all(isinstance(v, str) for v in d) for d in dependencies):
+            raise ValueError('dependencies are pairs of texts: a CAD source and its digest')
+        return cls(
+            _identifier(data['id']),
+            dumps(data['config'], allow_nan=False),
+            WorkFrame(**{k: tuple(v) for k, v in data['frame'].items()}),
+            dependencies,
+            json.dumps(list(data['provenance']), allow_nan=False),
+            data['starts_after'],
+            json.dumps(data['rotary'], allow_nan=False),
+        )
+
     def _read(self):
         """The configuration, the caller's own but for its meshes' numbers, which stay in its text."""
         held = self.__dict__.get('_parted')
@@ -1095,6 +1135,34 @@ class Job:
     stock: object | None = None
     part: object | None = None
 
+    def check_ids(self):
+        """Refuses an id or a revision ``compile`` would, with its words, for a job that cannot be compiled yet (a setup
+        without operations)."""
+        self._check_name()
+        seen = set()
+        for setup in _finite(self.setups, "job setups"):
+            self._check_setup_id(setup, seen)
+
+    def _check_name(self):
+        _identifier(self.id)
+        if not isinstance(self.revision, str) or not 0 < len(self.revision.encode()) <= 400:
+            raise ValueError("job revision requires 1..400 UTF8 bytes")
+
+    @staticmethod
+    def _check_setup_id(setup, seen):
+        _identifier(setup.id)
+        if setup.id in seen:
+            raise ValueError("duplicate setup id")
+        seen.add(setup.id)
+
+    def rotary_places(self):
+        """The rotary joints each setup will run at, as ``CompiledSetup.rotary`` has them, before anything is compiled:
+        for a start, an index position or a tool change that depends on them. None for a setup without a rotary
+        machine. What ``compile`` refuses about a setup's place, this refuses."""
+        setups = _finite(self.setups, "job setups")
+        shared = self._shared(setups)
+        return tuple(None if shared is None else self._rotary_choice(s, shared[k]) for k, s in enumerate(setups))
+
     def _shared(self, setups):
         """Each setup's place on the shared stock: its planning grid and rotary joints, chosen in order."""
         from .simulation import DexelStockSpec, StockSpec
@@ -1232,9 +1300,7 @@ class Job:
         )
 
     def compile(self):
-        _identifier(self.id)
-        if not isinstance(self.revision, str) or not 0 < len(self.revision.encode()) <= 400:
-            raise ValueError("job revision requires 1..400 UTF8 bytes")
+        self._check_name()
         setups = _finite(self.setups, "job setups")
         if not setups:
             raise ValueError("job requires at least one setup")
@@ -1247,10 +1313,7 @@ class Job:
         # The swarf operations of the setups before, on a shared stock.
         swarfed = []
         for setup in setups:
-            _identifier(setup.id)
-            if setup.id in seen:
-                raise ValueError("duplicate setup id")
-            seen.add(setup.id)
+            self._check_setup_id(setup, seen)
             source_list = _finite(setup.sources, "setup sources")
             if any(not isinstance(s, CadSource) for s in source_list):
                 raise ValueError("setup sources must be CAD snapshots")

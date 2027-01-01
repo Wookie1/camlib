@@ -1991,7 +1991,7 @@ class PostProcessor(_TransactionCopy):
         self._plane = None
         # Per work axis: still where the controller placed it (the start
         # pose, or a tool change's machine position), with no block written
-        # since that names it. Set by _call from the blocks each hook writes.
+        # since that names it. Set by write_block from the blocks each hook writes.
         self._placed = (False, False, False)
         # Before the tool first comes down (_come_down): whether that is
         # still to come, X and Y a block has named since the program began,
@@ -2196,7 +2196,16 @@ class PostProcessor(_TransactionCopy):
     def on_finish(self):
         raise NotImplementedError
 
-    def _call(self, name, *args, limit=8):
+    def __init_subclass__(cls, **named):
+        super().__init_subclass__(**named)
+        if '_call' in cls.__dict__:
+            # Kept as it is, it would never be called, and what it adds to a program would be missing without a word.
+            raise TypeError(f'{cls.__name__}._call: it is write_block now')
+
+    def write_block(self, name, *args, limit=8):
+        """The blocks of one event, or of one piece of a move: the hook ``name`` (``on_motion``, ...) and the words
+        camlib writes round it. All a program says comes through here, so a class that records or replays a program
+        overrides this; one that writes its blocks another way overrides the hook."""
         self._lines = []
         self._limit = limit
         self._calls = getattr(self, '_calls', 0) + 1
@@ -5475,7 +5484,7 @@ class PostEngine:
             if lowering.chord_tolerance_mm > cap:
                 lowering = replace(lowering, chord_tolerance_mm=cap)
         # A post may list the program's tools at its start.
-        lines = post._call('on_begin', replace(program, events=()), limit=32 + len(program.tools))
+        lines = post.write_block('on_begin', replace(program, events=()), limit=32 + len(program.tools))
         actions = decoder.read(lines)
         if decoder.ended or any(
             not isinstance(a, (Spindle, Coolant))
@@ -5594,7 +5603,7 @@ class PostEngine:
             or self.machine.dialect.x_diameter
             or any(
                 getattr(P, name) is not getattr(GCodePost, name)
-                for name in ('on_motion', 'circular_values', 'words', 'number', 'word', 'emit', 'tap', '_call')
+                for name in ('on_motion', 'circular_values', 'words', 'number', 'word', 'emit', 'tap', 'write_block')
             )
             or any(
                 getattr(D, name) is not getattr(NativeGCodeDecoder, name)
@@ -5692,7 +5701,7 @@ class PostEngine:
             post.source_fraction = interval if kind == 'motion' else None
             name = 'on_' + ('motion' if kind == 'motion' else kind)
             placed = post._placed
-            block = post._call(name, typed)
+            block = post.write_block(name, typed)
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             context = _context(event)
@@ -5805,7 +5814,7 @@ class PostEngine:
             post.source_fraction = interval if kind == 'motion' else None
             name = 'on_' + ('motion' if kind == 'motion' else kind)
             placed = post._placed
-            block = post._call(name, typed)
+            block = post.write_block(name, typed)
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             context = _context(event)
@@ -6127,7 +6136,7 @@ class PostEngine:
             post.source_fraction = (0.0, 1.0) if kind == 'motion' else None
             name = 'on_' + ('motion' if kind == 'motion' else kind)
             placed = post._placed
-            block = post._call(name, event)
+            block = post.write_block(name, event)
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             decoded = decoder.read(block, _context(data))
@@ -6386,7 +6395,7 @@ class PostEngine:
         post = deepcopy(self.post, _machine_memo(self.machine))
         decoder = self._clone_decoder()
         post.position_mm = decoder.position
-        lines = post._call('on_finish')
+        lines = post.write_block('on_finish')
         actions = decoder.read(lines)
         if not decoder.ended or any(
             not isinstance(a, (Spindle, Coolant))

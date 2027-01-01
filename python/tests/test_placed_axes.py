@@ -274,13 +274,13 @@ class BeamUnderThePoseTest(unittest.TestCase):
         m = mill({'drill3': (0.0, 0.0, 1.5)}, dialect=GCodeDialect.linuxcnc(beam_s_max=1000))
         post = GCodePost(m)
         post._placed, post.position_mm = (True, True, True), (0.0, 0.0, 1.5)
-        self.assertEqual(post._call('on_beam', Beam(0)), ['M5'])
+        self.assertEqual(post.write_block('on_beam', Beam(0)), ['M5'])
         self.assertEqual(post._placed, (True, True, True))
         # X and Y; the height is the controller's.
-        self.assertEqual(post._call('on_beam', Beam(100))[0], 'G0 X0 Y0')
+        self.assertEqual(post.write_block('on_beam', Beam(100))[0], 'G0 X0 Y0')
         self.assertEqual(post._placed, (False, False, True))
         # Named once: the next pierce is where a traverse went.
-        self.assertFalse(post._call('on_beam', Beam(100))[0].startswith('G0'))
+        self.assertFalse(post.write_block('on_beam', Beam(100))[0].startswith('G0'))
 
     def beam_job(self, start):
         from test_thermal_leads import LIMITS, cut_job
@@ -368,8 +368,8 @@ class CompensationUnderThePoseTest(unittest.TestCase):
             post = GCodePost(machine)
             post._placed, post.position_mm, post._plane = (True, True, True), (0.0, 0.0, 2.0), 'xy'
             post._tool_setting = machine.tools[0]
-            lines = post._call('on_cutter_compensation', CutterCompensation('left'))
-            lines += post._call('on_motion', Motion(1, 'op', 'drill3', Line((0, 0, 2), (5, 0, 2)), 100, 'cut'))
+            lines = post.write_block('on_cutter_compensation', CutterCompensation('left'))
+            lines += post.write_block('on_motion', Motion(1, 'op', 'drill3', Line((0, 0, 2), (5, 0, 2)), 100, 'cut'))
             with self.subTest(own_block=own_block):
                 self.assertEqual(
                     lines,
@@ -534,24 +534,24 @@ class ToolChangeTest(unittest.TestCase):
         def post(mode, **settings):
             m = mill({'drill3': (0.0, 0.0, 40.0), 'drill5': (0.0, 0.0, 40.0)}, mode=mode, **settings)
             p = GCodePost(m)
-            p._call(
+            p.write_block(
                 'on_begin', replace(drilling_job(None).compile().setup('top').program_header(), events=()), limit=32
             )
             return p
 
         p = post('table')
         self.assertEqual(p._placed, (True, True, True))
-        p._call('on_tool_change', ToolChange('drill3', 1, 1, (0, 0, 40)))
+        p.write_block('on_tool_change', ToolChange('drill3', 1, 1, (0, 0, 40)))
         self.assertEqual(p._placed, (True, True, True))
-        p._call('on_cycle', Cycle('drill', (8, 8), 4, 11, 40, 150, 3))
+        p.write_block('on_cycle', Cycle('drill', (8, 8), 4, 11, 40, 150, 3))
         self.assertEqual(p._placed, (False, False, False))
         p = post('z_home', tool_change_home_z_mm=100, work_to_machine=WorkFrame())
         p._placed = (False, False, False)
-        p._call('on_tool_change', ToolChange('drill3', 1, 1, (0, 0, 25)))
+        p.write_block('on_tool_change', ToolChange('drill3', 1, 1, (0, 0, 25)))
         self.assertEqual(p._placed, (False, False, True))
         p = post('preserve_tip')
         p._placed = (False, False, False)
-        p._call('on_tool_change', ToolChange('drill3', 1, 1, (0, 0, 40)))
+        p.write_block('on_tool_change', ToolChange('drill3', 1, 1, (0, 0, 40)))
         self.assertEqual(p._placed, (False, False, False))
 
     def test_a_block_the_decoder_held_leaves_placed_axes_placed(self):

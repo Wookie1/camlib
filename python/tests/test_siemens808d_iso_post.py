@@ -235,7 +235,7 @@ class SiemensISO(unittest.TestCase):
 
     def test_missing_initialization_and_hostile_modes_reject(self):
         p, m = self.machine()
-        begin = Siemens808DISOPost(m)._call('on_begin', p, limit=32)
+        begin = Siemens808DISOPost(m).write_block('on_begin', p, limit=32)
         for omitted in (
             'COMPOF',
             'RNDM=0',
@@ -285,9 +285,9 @@ class SiemensISO(unittest.TestCase):
         p, m = self.machine()
         decoder = Siemens808DISODecoder(m, p)
         post = Siemens808DISOPost(m)
-        decoder.read(post._call('on_begin', p, limit=32))
+        decoder.read(post.write_block('on_begin', p, limit=32))
         for event in p.events[:3]:
-            decoder.read(post._call('on_' + event.to_dict()['kind'], event))
+            decoder.read(post.write_block('on_' + event.to_dict()['kind'], event))
         state = (decoder.active, decoder.length, decoder.offset, decoder.position)
         decoder.read_line('G291')
         self.assertEqual((decoder.active, decoder.length, decoder.offset, decoder.position), state)
