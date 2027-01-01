@@ -64,6 +64,9 @@ pub struct DefaultPost {
     pub setup_tolerance_mm: Option<f64>,
     /// The decoded controller position before the event being written.
     pub position_mm: Option<Vec3>,
+    /// Optional fixed in-plane endpoint for the closing piece of a split
+    /// closed native arc/helix (`post_rounding::circular_words_closing`).
+    pub close_to_mm: Option<Vec3>,
     /// The source event a (possibly lowered) motion was taken from.
     pub source_event: Option<Event>,
     /// The operation currently being posted (for dwell refusals that name it).
@@ -264,6 +267,7 @@ impl DefaultPost {
             geometry_tolerance_mm: 1e-6,
             setup_tolerance_mm: None,
             position_mm: None,
+            close_to_mm: None,
             source_event: None,
             operation: None,
             spindle_on: false,
@@ -2302,6 +2306,17 @@ impl DefaultPost {
         }
         if matches!(self.machine.controller, Some(Controller::LncX7(_))) {
             self.name_x7_operation(&motion.operation)?;
+            if let Curve::Helix { plane, .. } = motion.curve {
+                if !self.machine.helices {
+                    return Err("LNC X7 native helices require helices=True".into());
+                }
+                if plane != crate::motion::Plane::Xy {
+                    return Err(
+                        "LNC X7 native helices are verified in G17 (XY) only; lower G18/G19 helices to lines with LoweringOptions(native_arcs=True)"
+                            .into(),
+                    );
+                }
+            }
             if motion.feed_mm_min.is_none()
                 && matches!(motion.kind, MoveKind::Rapid | MoveKind::Shift)
             {
@@ -2648,7 +2663,7 @@ impl DefaultPost {
     }
 
     /// Representable endpoint and incremental centre offsets in mm.
-    fn circular_values(&self, curve: &Curve) -> Result<(Vec3, Vec3), String> {
+    pub(crate) fn circular_values(&self, curve: &Curve) -> Result<(Vec3, Vec3), String> {
         let position = self
             .position_mm
             .ok_or("arc without a decoded start position")?;
@@ -2656,7 +2671,7 @@ impl DefaultPost {
         let tolerance = self
             .setup_tolerance_mm
             .map_or(m.tolerance_mm, |s| m.tolerance_mm.min(s));
-        crate::post_rounding::circular_words(
+        crate::post_rounding::circular_words_closing(
             curve,
             position,
             m.unit(),
@@ -2669,6 +2684,7 @@ impl DefaultPost {
                 written_mm: m.dialect.arc_word_mismatch_mm,
             },
             m.max_sweep_rad,
+            self.close_to_mm,
         )
         .map_err(|error| {
             if let Some(setup) = self.setup_tolerance_mm
@@ -2696,10 +2712,21 @@ impl DefaultPost {
         })
     }
 
-    /// Whether `circular_values` finds exact words for an arc from the
-    /// current position (the lowering decision for native arcs).
-    pub(crate) fn writes_arc(&self, curve: &Curve) -> bool {
-        self.circular_values(curve).is_ok()
+    /// Whether this post and machine accept `curve` natively (ignoring sweep
+    /// splitting and word rounding). LNC X7 native helices are hardware-verified
+    /// in G17 (XY) only; G18/G19 helices lower to checked lines.
+    pub(crate) fn accepts_native_curve(&self, curve: &Curve) -> bool {
+        let m = &self.machine;
+        match curve {
+            Curve::Arc { plane, .. } => m.arcs && m.planes.contains(plane),
+            Curve::Helix { plane, .. } => {
+                m.helices
+                    && m.planes.contains(plane)
+                    && !(matches!(m.controller, Some(Controller::LncX7(_)))
+                        && *plane != crate::motion::Plane::Xy)
+            }
+            Curve::Line { .. } => false,
+        }
     }
 
     fn on_finish(&mut self) -> Result<(), String> {

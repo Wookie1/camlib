@@ -10,7 +10,7 @@ from dataclasses import replace
 import math
 import unittest
 
-from camlib.motion import Arc, Line, Motion
+from camlib.motion import Arc, Helix, Line, Motion
 from camlib.post import LoweringOptions, post_program
 from test_post import fixture
 
@@ -57,12 +57,44 @@ class ClosedOrbitPosting(unittest.TestCase):
         self.assertEqual(orbit.end, orbit.start)
         self.assertAlmostEqual(orbit.sweep_rad, math.tau)
 
+    def test_split_native_full_circle_closes_at_the_decoded_start(self):
+        program, machine = orbit_program()
+        # A max_sweep_rad=pi machine splits the full-turn orbit into two native
+        # 180-degree blocks while locking the closing block's in-plane end to
+        # the moved decoded start of the orbit.
+        moves = motions(posted(program, replace(machine, max_sweep_rad=math.pi), LoweringOptions(native_arcs=True)))
+        arcs = [mv.curve for mv in moves if isinstance(mv.curve, Arc)]
+        self.assertEqual(len(arcs), 3, 'lead arc plus two 180-degree orbit halves')
+        moved = arcs[0].end[:2]
+        self.assertNotEqual(moved, ROUNDED_START, 'the first arc moved its end word')
+        first_half, second_half = arcs[1], arcs[2]
+        self.assertEqual(first_half.start[:2], moved)
+        self.assertEqual(second_half.start, first_half.end)
+        self.assertEqual(second_half.end[:2], moved)
+        self.assertLessEqual(abs(first_half.sweep_rad), math.pi + 1e-12)
+        self.assertLessEqual(abs(second_half.sweep_rad), math.pi + 1e-12)
+        self.assertAlmostEqual(first_half.sweep_rad + second_half.sweep_rad, math.tau, places=6)
+
     def test_lowered_full_circle_closes_at_the_decoded_start(self):
         program, machine = orbit_program()
-        # The machine takes the first arc natively (moved end) but not a full
-        # turn, so only the orbit is lowered: its chords must end on the
-        # moved start, not on the orbit's own rounded source start.
-        moves = motions(posted(program, replace(machine, max_sweep_rad=math.pi), LoweringOptions(native_arcs=True)))
+        # The machine takes the first arc natively (moved end) but does not take
+        # helices, so only the closed full-turn helix orbit is lowered: its
+        # chords must end on the moved start, not on the orbit's own rounded
+        # source start.
+        events = list(program.events)
+        orbit_i = next(
+            i for i, e in enumerate(events) if isinstance(e, Motion) and isinstance(e.curve, Arc) and e.id == 3
+        )
+        events[orbit_i] = Motion(
+            3,
+            'pocket',
+            't1',
+            Helix(ORBIT_START, (ORBIT_START[0], ORBIT_START[1], 2.5), CENTER, math.tau),
+            1200,
+        )
+        events[orbit_i + 1] = Motion(4, 'pocket', 't1', Line((ORBIT_START[0], ORBIT_START[1], 2.5), (5, 0, 2.5)), 1200)
+        helical_program = replace(program, events=tuple(events))
+        moves = motions(posted(helical_program, replace(machine, helices=False), LoweringOptions(native_arcs=True)))
         kinds = [type(mv.curve) for mv in moves]
         self.assertEqual(kinds.count(Arc), 1)
         first = kinds.index(Arc)

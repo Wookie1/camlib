@@ -2084,38 +2084,42 @@ impl IntentChecker {
         if let (Some(track), Event::Motion { motion }) = (&mut source_track, &event) {
             track.advance(motion)?;
         }
-        if whole {
+        let native_sweep = if whole {
             let caps = &self.settings.capabilities;
-            let allowed = options.native_arcs
-                && match &event {
+            let sweep = options
+                .native_arcs
+                .then(|| match &event {
                     Event::Motion { motion } => match &motion.curve {
                         Curve::Arc {
                             plane, sweep_rad, ..
-                        } => {
-                            caps.arcs
-                                && caps.planes.contains(plane)
-                                && sweep_rad.abs() <= caps.max_sweep_rad
-                        }
+                        } if caps.arcs && caps.planes.contains(plane) => Some(*sweep_rad),
                         Curve::Helix {
                             plane, sweep_rad, ..
-                        } => {
-                            caps.helices
-                                && caps.planes.contains(plane)
-                                && sweep_rad.abs() <= caps.max_sweep_rad
-                        }
-                        Curve::Line { .. } => false,
+                        } if caps.helices && caps.planes.contains(plane) => Some(*sweep_rad),
+                        _ => None,
                     },
-                    _ => false,
-                };
-            if !allowed {
-                return Err("native arc requires lowering native_arcs and a curve within the machine's arc/helix/plane/sweep capabilities".into());
-            }
-        }
+                    _ => None,
+                })
+                .flatten();
+            let Some(sweep) = sweep else {
+                return Err("native arc requires lowering native_arcs and a curve within the machine's arc/helix/plane capabilities".into());
+            };
+            Some(sweep)
+        } else {
+            None
+        };
         // The decoded start is taken when the source begins emitting; with
         // nothing queued before it, it is the decoded position now.
         let start = self.decoded.summary.final_position_mm;
-        let (total, lead) = if whole {
-            (1, None)
+        let (total, lead) = if let Some(sweep) = native_sweep {
+            let n = crate::post_lowering::native_arc_segments(
+                sweep,
+                self.settings.capabilities.max_sweep_rad,
+            )?;
+            if n > options.max_total_segments.saturating_sub(self.posted) {
+                return Err("job segment work budget exceeded before output".into());
+            }
+            (n, None)
         } else if let Event::Motion { motion } = &event {
             let n = crate::post_lowering::segment_count(&motion.curve, options.chord_tolerance_mm)?;
             // A curve queued behind other sources starts where they end,
@@ -2278,18 +2282,27 @@ impl IntentChecker {
                 let has_motion = decoded.is_some();
                 let bound = if let Some(decoded) = decoded {
                     if whole {
-                        // Native arc: independent whole-curve comparison of the
-                        // decoded words against the source curve.
-                        if std::mem::discriminant(&motion.curve)
+                        // Native arc/helix (whole or split piece): independent
+                        // comparison of the decoded words against this interval's
+                        // source curve.
+                        let Event::Motion { motion: expected } = &event else {
+                            return Err("native arc requires a motion source".into());
+                        };
+                        if std::mem::discriminant(&expected.curve)
                             != std::mem::discriminant(&decoded.curve)
                         {
                             return Err("native arc decoded as a different curve type".into());
                         }
-                        crate::post::curve_difference(
-                            &motion.curve,
+                        let diff = crate::post::curve_difference(
+                            &expected.curve,
                             &decoded.curve,
                             next.source_tolerance,
-                        )?
+                        )?;
+                        if *range == [0., 1.] {
+                            diff
+                        } else {
+                            diff + crate::post::endpoint_gap(&motion.curve)
+                        }
                     } else if !motion.axis.is_fixed() || !decoded.axis.is_fixed() {
                         // One block of a turning axis, compared pose by pose
                         // when it was decoded.

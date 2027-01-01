@@ -11,7 +11,7 @@ import camlib
 from camlib._buffers import native
 from camlib.export import ExportRefused
 from camlib.jobs import canned_pecks_at_output
-from camlib.motion import Arc, Coolant, Line, Motion, Program, Spindle, ToolChange, WorkFrame, WorkOffset
+from camlib.motion import Arc, Coolant, Helix, Line, Motion, Program, Spindle, ToolChange, WorkFrame, WorkOffset
 from camlib.post import LoweringOptions, ToolSetting, post_job, post_job_input
 from test_lnc_x7_post import ACCEPT, APPROACH_Z, HOLES, OEM, SETTINGS, job as x7_job, machine as x7_machine
 from test_rust_post import ROOT, example, plain
@@ -424,8 +424,8 @@ class RustLncX7PostTest(unittest.TestCase):
             **SETTINGS,
         )
         # Program with vertical rapid, plunge, XY 90° arc (G17), XZ 90° arc (G18),
-        # YZ 90° arc (G19), and a >180° XZ arc lowered to lines (dipping to Z = -6.0,
-        # below every curve endpoint, verifying lowered-arc ZMIN parity).
+        # YZ 90° arc (G19), and a full-turn 360° XZ arc split into two native
+        # 180° G18 arcs (dipping to Z = -6.0, verifying split-arc ZMIN parity).
         events = (
             WorkOffset(1),
             ToolChange(tool=tool.id, number=1, length_register=1, position_after_mm=start),
@@ -501,11 +501,38 @@ class RustLncX7PostTest(unittest.TestCase):
         self.assertEqual(rust["program"], py_text)
         self.assertIn("G18\n", rust["program"])
         self.assertIn("G19\n", rust["program"])
-        self.assertIn("ZMIN=-5.999", rust["program"])
+        self.assertIn("ZMIN=-6.", rust["program"])
+        self.assertIn("X27. Z0. K0. I6.\nX15. Z0. K0. I-6.\n", rust["program"])
 
         fixture = ROOT / "fixtures/posts/rust/lnc-x7-program"
         self.assertEqual(json.loads(fixture.with_suffix(".json").read_text()), plain(source))
         self.assertEqual(fixture.with_suffix(".nc").read_text(), py_text)
+
+        # Also verify lowered-arc ZMIN parity on the same 360° XZ arc when
+        # native_arcs is disabled (lowered chords dip to Z = -5.999).
+        lowered_opts = LoweringOptions(native_arcs=False)
+        ops_l, spindles_l = [], []
+        first_l = type("FirstL", (x7.X7Post,), {"tool_zmin": {}, "record_ops": ops_l, "record_spindles": spindles_l})
+        draft_l = "".join(
+            c.text
+            for c in post_events(p, p.events, machine=m, post=first_l, decoder=x7.X7Decoder, lowering=lowered_opts)
+        )
+        final_l = type(
+            "FinalL",
+            (x7.X7Post,),
+            {"tool_zmin": x7.tool_zmin(draft_l), "tool_ops": tuple(ops_l), "tool_spindles": tuple(spindles_l)},
+        )
+        py_lowered = "".join(
+            c.text
+            for c in post_events(p, p.events, machine=m, post=final_l, decoder=x7.X7Decoder, lowering=lowered_opts)
+        )
+        rust_lowered = json.loads(
+            native.post_program(
+                json.dumps(dict(program=p.to_dict(), machine=m.to_dict(), lowering=asdict(lowered_opts)))
+            )
+        )
+        self.assertEqual(rust_lowered["program"], py_lowered)
+        self.assertIn("ZMIN=-5.999", rust_lowered["program"])
 
     def test_same_tool_rpm_and_coolant_continuation_parity(self):
         from test_drill_cycles import tools
@@ -710,6 +737,187 @@ class RustLncX7PostTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires matching post and decoder"):
                 j.post_nc("top", machine=m, path=target, accept=ACCEPT)
             self.assertFalse(target.exists())
+
+    def test_helices_bore_and_g18_lowering_parity(self):
+        from camlib.planar import Boundary, Component, PlanarRegion
+
+        em6 = flat("em6", 6.0)
+        # 1. Spiral Bore job with opt-in helices=True: full-turn 360° helices
+        # and floor circles split into 180° native G02/G03 blocks, byte-for-byte
+        # identical between two-pass Python post_x7 and single-pass Rust post_job.
+        bore = camlib.Bore(
+            "bore_spiral",
+            em6,
+            ((15.0, 15.0),),
+            diameter_mm=10.0,
+            floor_z_mm=4.0,
+            stepdown_mm=2.0,
+            clearance_z_mm=20.0,
+            retract_z_mm=15.0,
+            feed_mm_min=600.0,
+            entry_feed_mm_min=300.0,
+            retract_feed_mm_min=3000.0,
+            spindle_rpm=6000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+            path_strategy="spiral",
+        )
+        setup_bore = camlib.Setup(
+            "top",
+            stock=camlib.StockSpec((0, 0, 0), (30, 30, 10), 0.5),
+            tools=(em6,),
+            operations=(camlib.OperationNode(bore, sources=()),),
+            initial_position_mm=(15.0, 15.0, 25.0),
+        )
+        j_bore_raw = camlib.Job("x7-bore-helix", "1", (setup_bore,))
+        m_off = machine_for_job(j_bore_raw)
+        m_on = machine_for_job(j_bore_raw, helices=True)
+        rs_off = self.assert_job(with_table_changes(j_bore_raw, m_off), m_off)
+        rs_on = self.assert_job(with_table_changes(j_bore_raw, m_on), m_on)
+        self.assertTrue(rs_on["released"])
+        self.assertEqual(rs_on["posting"]["arc_output"]["lines_machine"], 0)
+        self.assertGreater(rs_on["posting"]["arc_output"]["native"], 0)
+        self.assertGreater(rs_off["posting"]["arc_output"]["lines_machine"], 0)
+        self.assertLess(len(rs_on["program"].splitlines()), len(rs_off["program"].splitlines()) // 3)
+        self.assertIn("ZMIN=4.", rs_on["program"])
+        self.assertTrue(any(ln.startswith(("G02 ", "G03 ")) and " Z" in ln for ln in rs_on["program"].splitlines()))
+
+        # 2. Pocket with HelicalEntry and helices=True: zero lines_machine.
+        circ = PlanarRegion("circ", (Component(Boundary.circle((15.0, 15.0), 10.0)),))
+        pocket = camlib.Pocket(
+            "round_pocket",
+            em6,
+            circ,
+            10.0,
+            8.0,
+            2.0,
+            2.5,
+            20.0,
+            entry=camlib.HelicalEntry(angle_deg=3.0, radius_mm=2.0),
+            feed_mm_min=600.0,
+            plunge_mm_min=200.0,
+            spindle_rpm=6000,
+            tool_number=1,
+            length_register=1,
+            coolant="flood",
+        )
+        setup_p = camlib.Setup(
+            "top",
+            stock=camlib.StockSpec((0, 0, 0), (30, 30, 10), 0.5),
+            tools=(em6,),
+            operations=(camlib.OperationNode(pocket, sources=()),),
+            initial_position_mm=(15.0, 15.0, 25.0),
+        )
+        j_p_raw = camlib.Job("x7-pocket-helix", "1", (setup_p,))
+        m_p_on = machine_for_job(j_p_raw, helices=True)
+        rs_p_on = self.assert_job(with_table_changes(j_p_raw, m_p_on), m_p_on)
+        self.assertTrue(rs_p_on["released"])
+        self.assertEqual(rs_p_on["posting"]["arc_output"]["lines_machine"], 0)
+        self.assertGreater(rs_p_on["posting"]["arc_output"]["native"], 0)
+
+        # 3. Synthetic program mixing split descending/ascending G17 helices,
+        # pitch-collapse fallback (lines_precision), and G18/G19 helices that
+        # lower to chords (lines_machine) while dipping to a new ZMIN.
+        start = (0.0, 0.0, 20.0)
+        table = (ToolSetting.for_tool(em6, number=1, length_register=1, position_after_mm=start),)
+        m_syn = x7_module().define_x7_machine(
+            "X7 helix synthetic",
+            table,
+            m_codes=OEM,
+            arc_radius_tolerance_mm=0.002,
+            work_to_machine=WorkFrame(),
+            linear_xy_rapids=True,
+            helices=True,
+            **SETTINGS,
+        )
+        events = (
+            WorkOffset(1),
+            ToolChange(tool=em6.id, number=1, length_register=1, position_after_mm=start),
+            Spindle(6000, "cw"),
+            Coolant("flood"),
+            Motion(1, "helix", em6.id, Line(start, (5.0, 0.0, 20.0)), kind="rapid"),
+            Motion(2, "helix", em6.id, Line((5.0, 0.0, 20.0), (5.0, 0.0, 5.0)), kind="rapid"),
+            # Full-turn CCW descending G17 helix -> two modal 180-deg G03 blocks.
+            Motion(
+                3,
+                "helix",
+                em6.id,
+                Helix((5.0, 0.0, 5.0), (5.0, 0.0, 3.0), (0.0, 0.0, 5.0), math.tau, plane="xy"),
+                600.0,
+                kind="cut",
+            ),
+            # Full-turn CW ascending G17 helix -> two modal 180-deg G02 blocks.
+            Motion(
+                4,
+                "helix",
+                em6.id,
+                Helix((5.0, 0.0, 3.0), (5.0, 0.0, 4.0), (0.0, 0.0, 3.0), -math.tau, plane="xy"),
+                600.0,
+                kind="cut",
+            ),
+            # Shallow full-turn G17 helix (0.001 mm total dz -> 0.0005 mm/half
+            # collapses to 0.000 at 3 decimals -> lines_precision fallback).
+            Motion(
+                5,
+                "helix",
+                em6.id,
+                Helix((5.0, 0.0, 4.0), (5.0, 0.0, 3.999), (0.0, 0.0, 4.0), math.tau, plane="xy"),
+                600.0,
+                kind="cut",
+            ),
+            # G18 (XZ) helix dipping below every other move (Z = -1.0) -> lowered
+            # to checked lines (lines_machine), verifying non-XY lowered helix ZMIN.
+            Motion(
+                6,
+                "helix",
+                em6.id,
+                Helix((5.0, 0.0, 3.999), (15.0, 2.0, 3.999), (10.0, 0.0, 3.999), math.pi, plane="xz"),
+                600.0,
+                kind="cut",
+            ),
+            # G19 (YZ) helix -> also lowered to checked lines (lines_machine).
+            Motion(
+                7,
+                "helix",
+                em6.id,
+                Helix((15.0, 2.0, 3.999), (16.0, 6.0, 3.999), (15.0, 4.0, 3.999), math.pi, plane="yz"),
+                600.0,
+                kind="cut",
+            ),
+            Motion(8, "helix", em6.id, Line((16.0, 6.0, 3.999), (16.0, 6.0, 20.0)), 3000.0, kind="retract"),
+            Coolant("off"),
+            Spindle(0, "cw"),
+        )
+        p_syn = Program(
+            id="x7-helix-syn",
+            revision="1",
+            tolerance_mm=0.01,
+            frame=WorkFrame(),
+            initial_position_mm=start,
+            tools=(em6,),
+            events=events,
+        )
+        py_text = python_program(p_syn, m_syn)
+        rs_syn = json.loads(
+            native.post_program(
+                json.dumps(
+                    dict(
+                        program=p_syn.to_dict(),
+                        machine=m_syn.to_dict(),
+                        lowering=asdict(LoweringOptions(native_arcs=True)),
+                    )
+                )
+            )
+        )
+        self.assertEqual(rs_syn["program"], py_text)
+        self.assertEqual(rs_syn["arc_output"]["native"], 2)
+        self.assertEqual(rs_syn["arc_output"]["lines_machine"], 2)
+        self.assertEqual(rs_syn["arc_output"]["lines_precision"], 1)
+        self.assertIn("G03 X-5. Y0. Z4. I-5. J0. F600.\nX5. Y0. Z3. I5. J0.\n", rs_syn["program"])
+        self.assertIn("G02 X-5. Y0. Z3.5 I-5. J0.\nX5. Y0. Z4. I5. J0.\n", rs_syn["program"])
+        self.assertNotIn("G18\n", rs_syn["program"])
+        self.assertNotIn("G19\n", rs_syn["program"])
 
     def test_refusals_match_python_and_rust(self):
         from test_drill_cycles import job as drill_job

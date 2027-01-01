@@ -532,7 +532,7 @@ explicitly how to post with `lowering=`:
 | Option | Result |
 | --- | --- |
 | *(none)* | Error naming the arc, if such an arc occurs |
-| `LoweringOptions(native_arcs=True)` | Exact arcs as G2/G3; the rest as checked line segments within `chord_tolerance_mm` (0.0025). Counts and reasons in `status()["posting"]["arc_output"]` |
+| `LoweringOptions(native_arcs=True)` | Exact arcs/helices as G2/G3 (splitting sweeps above `max_sweep_rad` into equal `<= max_sweep_rad` pieces); the rest as checked line segments within `chord_tolerance_mm` (0.0025). Counts and reasons in `status()["posting"]["arc_output"]` |
 | `LoweringOptions()` | Every curve as checked line segments |
 | `Machine(decimals=4)` | More precision, if the controller accepts it |
 
@@ -572,10 +572,16 @@ the uniform chords (#445). Every chord, the lead included, is still certified
 independently against the planned curve within `tolerance_mm`; an offset that
 leaves no room is refused.
 A full circle (an adaptive orbit, a closed helix turn) always closes exactly:
-its end word repeats the controller's actual start, so start and end radius
-are identical and only the I/J rounding remains (checked against the planned
-circle like any arc). When a full circle becomes line segments instead, the
-last segment ends on that same start. A straight vertical move that follows (a retract out of the cut, a plunge) keeps
+written as one block, its end word repeats the controller's actual start, so
+start and end radius are identical and only the I/J rounding remains (checked
+against the planned circle like any arc). On a machine whose `max_sweep_rad` is
+below a full turn (for example 180° on LNC or Carvera), `native_arcs=True`
+splits the curve into equal-angle `<= max_sweep_rad` native blocks whenever
+exact words exist for every piece, locking the closing piece's in-plane end to
+the controller's actual start; each piece is decoded and certified against its
+own source interval, and the whole curve falls back to checked line segments
+(`lines_precision`) if any piece lacks exact words. When a full circle becomes
+line segments instead, the last segment ends on that same start. A straight vertical move that follows (a retract out of the cut, a plunge) keeps
 the controller's current XY when that is within half the posting tolerance, so
 it never adds a sideways step while leaving or entering a surface; the decoded
 block is still checked against its source motion.

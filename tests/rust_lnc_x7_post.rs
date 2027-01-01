@@ -463,8 +463,18 @@ fn machine_contract_refuses_invalid_lnc_x7_premises_and_diagonal_rapid() {
         "no traverse feed",
     );
     check_err(
-        &|v| v["machine"]["helices"] = true.into(),
-        "lowers helices",
+        &|v| {
+            v["machine"]["arcs"] = false.into();
+            v["machine"]["helices"] = true.into();
+        },
+        "require arcs=True",
+    );
+    check_err(
+        &|v| {
+            v["machine"]["helices"] = true.into();
+            v["machine"]["max_sweep_rad"] = 4.0.into();
+        },
+        "180 degrees per block",
     );
     check_err(
         &|v| v["machine"]["max_sweep_rad"] = 4.0.into(),
@@ -626,5 +636,108 @@ fn controller_declaration_cannot_be_overridden_by_a_default_post_or_dialect() {
         camlib::gcode::post_program(&input.to_string(), &cancel)
             .unwrap_err()
             .contains("x7_dialect")
+    );
+}
+
+#[test]
+fn opt_in_g17_helices_split_and_reject_unverified_planes() {
+    let cancel = AtomicBool::new(false);
+    let mut input: Value = serde_json::from_str(INPUT).unwrap();
+    input["machine"]["helices"] = true.into();
+    input["program"]["events"] = serde_json::json!([
+        {"kind": "work_offset", "number": 1},
+        {"kind": "tool_change", "tool": "flat6", "number": 1, "length_register": 1, "position_after_mm": [0.0, 0.0, 20.0]},
+        {"kind": "spindle", "rpm": 6000.0, "direction": "cw"},
+        {"kind": "coolant", "mode": "flood"},
+        {"kind": "motion", "motion": {"id": 1, "operation": "helix", "tool": "flat6", "kind": "rapid", "curve": {"kind": "line", "start": [0.0, 0.0, 20.0], "end": [5.0, 0.0, 20.0]}}},
+        {"kind": "motion", "motion": {"id": 2, "operation": "helix", "tool": "flat6", "kind": "rapid", "curve": {"kind": "line", "start": [5.0, 0.0, 20.0], "end": [5.0, 0.0, 5.0]}}},
+        {"kind": "motion", "motion": {"id": 3, "operation": "helix", "tool": "flat6", "kind": "cut", "feed_mm_min": 600.0, "curve": {"kind": "helix", "start": [5.0, 0.0, 5.0], "end": [5.0, 0.0, 3.0], "center": [0.0, 0.0, 5.0], "plane": "xy", "sweep_rad": std::f64::consts::TAU}}},
+        {"kind": "motion", "motion": {"id": 4, "operation": "helix", "tool": "flat6", "kind": "cut", "feed_mm_min": 600.0, "curve": {"kind": "helix", "start": [5.0, 0.0, 3.0], "end": [5.0, 0.0, 4.0], "center": [0.0, 0.0, 3.0], "plane": "xy", "sweep_rad": -std::f64::consts::TAU}}},
+        {"kind": "motion", "motion": {"id": 5, "operation": "helix", "tool": "flat6", "kind": "cut", "feed_mm_min": 600.0, "curve": {"kind": "helix", "start": [5.0, 0.0, 4.0], "end": [5.0, 0.0, 3.999], "center": [0.0, 0.0, 4.0], "plane": "xy", "sweep_rad": std::f64::consts::TAU}}},
+        {"kind": "motion", "motion": {"id": 6, "operation": "helix", "tool": "flat6", "kind": "cut", "feed_mm_min": 600.0, "curve": {"kind": "helix", "start": [5.0, 0.0, 3.999], "end": [15.0, 2.0, 3.999], "center": [10.0, 0.0, 3.999], "plane": "xz", "sweep_rad": std::f64::consts::PI}}},
+        {"kind": "motion", "motion": {"id": 7, "operation": "helix", "tool": "flat6", "kind": "retract", "feed_mm_min": 3000.0, "curve": {"kind": "line", "start": [15.0, 2.0, 3.999], "end": [15.0, 2.0, 20.0]}}},
+        {"kind": "coolant", "mode": "off"},
+        {"kind": "spindle", "rpm": 0.0, "direction": "cw"}
+    ]);
+    let text = camlib::gcode::post_program(&input.to_string(), &cancel).unwrap();
+    let result: Value = serde_json::from_str(&text).unwrap();
+    let program = result["program"].as_str().unwrap();
+    assert_eq!(result["arc_output"]["native"], 2);
+    assert_eq!(result["arc_output"]["lines_machine"], 1);
+    assert_eq!(result["arc_output"]["lines_precision"], 1);
+    assert!(program.contains("G03 X-5. Y0. Z4. I-5. J0. F600.\nX5. Y0. Z3. I5. J0.\n"));
+    assert!(program.contains("G02 X-5. Y0. Z3.5 I-5. J0.\nX5. Y0. Z4. I5. J0.\n"));
+    assert!(!program.contains("G18\n"));
+
+    // Direct posting (no lowering) of a G18 helix is refused even with helices=true.
+    let mut direct = input.clone();
+    direct.as_object_mut().unwrap().remove("lowering");
+    direct["program"]["events"] = serde_json::json!([
+        {"kind": "work_offset", "number": 1},
+        {"kind": "tool_change", "tool": "flat6", "number": 1, "length_register": 1, "position_after_mm": [0.0, 0.0, 20.0]},
+        {"kind": "spindle", "rpm": 6000.0, "direction": "cw"},
+        {"kind": "coolant", "mode": "flood"},
+        {"kind": "motion", "motion": {"id": 1, "operation": "helix", "tool": "flat6", "kind": "rapid", "curve": {"kind": "line", "start": [0.0, 0.0, 20.0], "end": [5.0, 0.0, 20.0]}}},
+        {"kind": "motion", "motion": {"id": 2, "operation": "helix", "tool": "flat6", "kind": "rapid", "curve": {"kind": "line", "start": [5.0, 0.0, 20.0], "end": [5.0, 0.0, 5.0]}}},
+        {"kind": "motion", "motion": {"id": 3, "operation": "helix", "tool": "flat6", "kind": "cut", "feed_mm_min": 600.0, "curve": {"kind": "helix", "start": [5.0, 0.0, 5.0], "end": [0.0, 1.0, 0.0], "center": [0.0, 0.0, 5.0], "plane": "xz", "sweep_rad": std::f64::consts::FRAC_PI_2}}},
+        {"kind": "coolant", "mode": "off"},
+        {"kind": "spindle", "rpm": 0.0, "direction": "cw"}
+    ]);
+    assert!(
+        camlib::gcode::post_program(&direct.to_string(), &cancel)
+            .unwrap_err()
+            .contains("G17")
+    );
+
+    // Independent Rust decoder tamper tests: G17 helix with helices=false,
+    // G18/G19 helix with helices=true, and >180-degree blocks are all refused.
+    let ctx = camlib::gcode::decode::Context {
+        id: 1,
+        operation: "tamper".into(),
+        kind: camlib::motion::MoveKind::Cut,
+    };
+    let mut m_off = machine();
+    m_off.helices = false;
+    let mut m_on = machine();
+    m_on.helices = true;
+    let prep = |m: &Machine| {
+        let mut d = ready_for_moves(m);
+        d.read_line("G00 Z5.", Some(&ctx)).unwrap();
+        d.read_line("G01 X5. Y0. F600.", Some(&ctx)).unwrap();
+        d
+    };
+    assert!(
+        prep(&m_off)
+            .read_line("G03 X-5. Y0. Z4. I-5. J0. F600.", Some(&ctx))
+            .unwrap_err()
+            .contains("helices=True")
+    );
+    let mut d_g18 = prep(&m_on);
+    d_g18.read_line("G18", None).unwrap();
+    assert!(
+        d_g18
+            .read_line("G03 X0. Y1. Z0. K0. I-5. F600.", Some(&ctx))
+            .unwrap_err()
+            .contains("G17")
+    );
+    let mut d_g19 = prep(&m_on);
+    d_g19.read_line("G19", None).unwrap();
+    assert!(
+        d_g19
+            .read_line("G03 X6. Y5. Z0. J0. K-5. F600.", Some(&ctx))
+            .unwrap_err()
+            .contains("G17")
+    );
+    assert!(
+        prep(&m_on)
+            .read_line("G03 X5. Y0. Z4. I-5. J0. F600.", Some(&ctx))
+            .unwrap_err()
+            .contains("180 degrees per block")
+    );
+    assert!(
+        prep(&m_on)
+            .read_line("G03 X5. Y0. I-5. J0. F600.", Some(&ctx))
+            .unwrap_err()
+            .contains("180 degrees per block")
     );
 }

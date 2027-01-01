@@ -674,6 +674,39 @@ impl Decoder {
                     .into(),
             );
         }
+        for event in &events {
+            if let Event::Motion { motion } = event {
+                match motion.curve {
+                    Curve::Helix {
+                        plane, sweep_rad, ..
+                    } => {
+                        if !self.machine.helices {
+                            return Err("LNC X7 native helices require helices=True".into());
+                        }
+                        if plane != Plane::Xy {
+                            return Err(
+                                "LNC X7 native helices are verified in G17 (XY) only".into()
+                            );
+                        }
+                        if sweep_rad.abs() > self.machine.max_sweep_rad {
+                            return Err(
+                                "LNC native arcs and helices are limited to 180 degrees per block (max_sweep_rad <= pi)"
+                                    .into(),
+                            );
+                        }
+                    }
+                    Curve::Arc { sweep_rad, .. }
+                        if sweep_rad.abs() > self.machine.max_sweep_rad =>
+                    {
+                        return Err(
+                            "LNC native arcs and helices are limited to 180 degrees per block (max_sweep_rad <= pi)"
+                                .into(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
         if !is_cycle
             && events
                 .iter()

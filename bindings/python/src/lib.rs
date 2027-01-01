@@ -2841,7 +2841,7 @@ fn probe_legs(
 }
 
 #[pyfunction]
-#[pyo3(signature = (curve_json, start, unit, decimals, geometry_tolerance, output_tolerance, radius_tolerance, radius_relative_tolerance=0.0, max_sweep_rad=f64::INFINITY, arc_word_mismatch=0.0))]
+#[pyo3(signature = (curve_json, start, unit, decimals, geometry_tolerance, output_tolerance, radius_tolerance, radius_relative_tolerance=0.0, max_sweep_rad=f64::INFINITY, arc_word_mismatch=0.0, close_to=None))]
 #[allow(clippy::too_many_arguments)]
 fn round_circular_words(
     curve_json: &str,
@@ -2854,6 +2854,7 @@ fn round_circular_words(
     radius_relative_tolerance: f64,
     max_sweep_rad: f64,
     arc_word_mismatch: f64,
+    close_to: Option<(f64, f64, f64)>,
 ) -> PyResult<(Vec<f64>, Vec<f64>)> {
     if curve_json.len() > 4096 {
         return Err(PyValueError::new_err(
@@ -2862,7 +2863,7 @@ fn round_circular_words(
     }
     let curve =
         serde_json::from_str(curve_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let (end, offsets) = camlib::post_rounding::circular_words(
+    let (end, offsets) = camlib::post_rounding::circular_words_closing(
         &curve,
         [start.0, start.1, start.2],
         unit,
@@ -2875,9 +2876,26 @@ fn round_circular_words(
             written_mm: arc_word_mismatch,
         },
         max_sweep_rad,
+        close_to.map(|p| [p.0, p.1, p.2]),
     )
     .map_err(PyValueError::new_err)?;
     Ok((end.to_vec(), offsets.to_vec()))
+}
+/// Split a circular curve whose sweep exceeds `max_sweep_rad` (or `TAU`) into
+/// equal-angle native sub-curves using pinned Rust math so Python and Rust
+/// compute bit-identical sub-curves across platforms.
+#[pyfunction]
+fn split_native_curve(curve_json: &str, max_sweep_rad: f64, tolerance_mm: f64) -> PyResult<String> {
+    if curve_json.len() > 4096 {
+        return Err(PyValueError::new_err(
+            "circular split input exceeds 4096 bytes",
+        ));
+    }
+    let curve =
+        serde_json::from_str(curve_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let pieces = camlib::post_lowering::split_native_curve(&curve, max_sweep_rad, tolerance_mm)
+        .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&pieces).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 /// The controller's offset of a written compensated stretch (the entry
 /// move, the compensated moves, the cancel move) by a whole amount
@@ -3991,6 +4009,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DefaultMotionPost>()?;
     module.add_function(wrap_pyfunction!(format_post_words, module)?)?;
     module.add_function(wrap_pyfunction!(round_circular_words, module)?)?;
+    module.add_function(wrap_pyfunction!(split_native_curve, module)?)?;
     module.add_function(wrap_pyfunction!(replay_controller_offset, module)?)?;
     module.add_function(wrap_pyfunction!(wrap_target, module)?)?;
     module.add_function(wrap_pyfunction!(kinematics_check, module)?)?;

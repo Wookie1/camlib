@@ -106,12 +106,16 @@ impl LncX7 {
             "program_number must be an integer in 1..9999",
         )?;
         require(
-            m.traverse_feed_mm_min.is_none() && !m.helices,
-            "this post writes rapids as G0 (no traverse feed) and lowers helices",
+            m.traverse_feed_mm_min.is_none(),
+            "this post writes rapids as G0 (no traverse feed)",
         )?;
         require(
-            !m.arcs || m.max_sweep_rad <= std::f64::consts::PI,
-            "LNC native arcs are limited to 180 degrees per block (max_sweep_rad <= pi)",
+            !m.helices || m.arcs,
+            "LNC X7 native helices require arcs=True",
+        )?;
+        require(
+            !(m.arcs || m.helices) || m.max_sweep_rad <= std::f64::consts::PI,
+            "LNC native arcs and helices are limited to 180 degrees per block (max_sweep_rad <= pi)",
         )?;
         require(
             m.tool_change_position_mode == "table",
@@ -606,6 +610,47 @@ fn arc_bottom(plane: Plane, ccw: bool, start: Vec3, end: Vec3, offsets: Vec3) ->
     Some(start[2] + k - (h * h + k * k).sqrt())
 }
 
+fn plan_native_curve(
+    c: &Curve,
+    start: Vec3,
+    machine: &Machine,
+    geometry_tolerance: f64,
+    tol: f64,
+    rad_tol: crate::post_rounding::RadiusTolerance,
+    max_segments: Option<u64>,
+) -> Option<Vec<(Vec3, Vec3, Vec3, f64)>> {
+    let pieces =
+        post_lowering::split_native_curve(c, machine.max_sweep_rad, geometry_tolerance).ok()?;
+    if max_segments.is_some_and(|limit| pieces.len() as u64 > limit) {
+        return None;
+    }
+    let closed = pieces.len() > 1 && post_lowering::closed_axes(c).is_some();
+    let mut pos = start;
+    let mut out = Vec::with_capacity(pieces.len());
+    for (idx, piece) in pieces.iter().enumerate() {
+        let sweep = match *piece {
+            Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. } => sweep_rad,
+            Curve::Line { .. } => return None,
+        };
+        let close_to = (closed && idx + 1 == pieces.len()).then_some(start);
+        let (written_end, offsets) = crate::post_rounding::circular_words_closing(
+            piece,
+            pos,
+            1.0,
+            machine.decimals as usize,
+            geometry_tolerance,
+            tol,
+            rad_tol,
+            machine.max_sweep_rad,
+            close_to,
+        )
+        .ok()?;
+        out.push((pos, written_end, offsets, sweep));
+        pos = written_end;
+    }
+    Some(out)
+}
+
 impl X7Lookahead {
     /// Scan the program's event sequence once before posting begins to recover
     /// the exact `(tool_ops, tool_spindles, tool_zmin)` that Python's two-pass
@@ -768,27 +813,10 @@ impl X7Lookahead {
                             end,
                             ..
                         } => {
-                            // (written end, I/J/K) of an arc written as one.
-                            let native = match lowering {
-                                None => Some(
-                                    crate::post_rounding::circular_words(
-                                        c,
-                                        pos,
-                                        1.0,
-                                        decimals as usize,
-                                        header.tolerance_mm,
-                                        tol,
-                                        rad_tol,
-                                        machine.max_sweep_rad,
-                                    )
-                                    .unwrap_or_else(|_| (round_vec3(*end, decimals), [0.; 3])),
-                                ),
-                                Some(opts) if !opts.native_arcs => None,
-                                Some(_) => {
-                                    if machine.arcs
-                                        && machine.planes.contains(plane)
-                                        && sweep_rad.abs() <= machine.max_sweep_rad
-                                    {
+                            // Native piece list: (piece_start, written_end, offsets, sub_sweep).
+                            let native: Option<Vec<(Vec3, Vec3, Vec3, f64)>> = match lowering {
+                                None => Some(vec![{
+                                    let (written_end, offsets) =
                                         crate::post_rounding::circular_words(
                                             c,
                                             pos,
@@ -799,28 +827,44 @@ impl X7Lookahead {
                                             rad_tol,
                                             machine.max_sweep_rad,
                                         )
-                                        .ok()
+                                        .unwrap_or_else(|_| (round_vec3(*end, decimals), [0.; 3]));
+                                    (pos, written_end, offsets, *sweep_rad)
+                                }]),
+                                Some(opts) if !opts.native_arcs => None,
+                                Some(opts) => {
+                                    if machine.arcs && machine.planes.contains(plane) {
+                                        plan_native_curve(
+                                            c,
+                                            pos,
+                                            machine,
+                                            header.tolerance_mm,
+                                            tol,
+                                            rad_tol,
+                                            Some(opts.max_segments_per_source),
+                                        )
                                     } else {
                                         None
                                     }
                                 }
                             };
-                            if let Some((written_end, offsets)) = native {
-                                if *plane != Plane::Xy {
-                                    // G02/G03 in XZ/YZ always writes Z (not modal-suppressed).
-                                    left_g43_z = true;
-                                    record_z(&mut tool_zmin, current_tool, written_end[2]);
-                                    if let Some(z) = arc_bottom(
-                                        *plane,
-                                        *sweep_rad > 0.,
-                                        pos,
-                                        written_end,
-                                        offsets,
-                                    ) {
-                                        record_z(&mut tool_zmin, current_tool, z);
+                            if let Some(pieces) = native {
+                                for (piece_start, written_end, offsets, sub_sweep) in pieces {
+                                    if *plane != Plane::Xy {
+                                        // G02/G03 in XZ/YZ always writes Z (not modal-suppressed).
+                                        left_g43_z = true;
+                                        record_z(&mut tool_zmin, current_tool, written_end[2]);
+                                        if let Some(z) = arc_bottom(
+                                            *plane,
+                                            sub_sweep > 0.,
+                                            piece_start,
+                                            written_end,
+                                            offsets,
+                                        ) {
+                                            record_z(&mut tool_zmin, current_tool, z);
+                                        }
                                     }
+                                    pos = written_end;
                                 }
-                                pos = written_end;
                             } else if *plane == Plane::Xy {
                                 if !left_g43_z {
                                     if let Some(rz) = round_z(end[2], decimals)
@@ -864,27 +908,109 @@ impl X7Lookahead {
                                 pos = round_vec3(*end, decimals);
                             }
                         }
-                        Curve::Helix { end, .. } => {
-                            // X7 lowers all helices (helices = false); Z varies linearly along t in (0, 1].
-                            if let (Some(budget), Ok(prepared)) =
-                                (chord_tol, c.prepare(header.tolerance_mm))
-                                && let Ok(total) = post_lowering::segment_count(c, budget)
-                            {
-                                let first_t = post_lowering::lead_fraction(c, pos, total, tol)
-                                    .unwrap_or(1.0 / total as f64);
-                                for t in [first_t, 1.0] {
-                                    if let Ok(p) = prepared.position(t)
+                        Curve::Helix {
+                            plane,
+                            sweep_rad,
+                            end,
+                            ..
+                        } => {
+                            let native: Option<Vec<(Vec3, Vec3, Vec3, f64)>> = match lowering {
+                                None if machine.helices
+                                    && *plane == Plane::Xy
+                                    && machine.planes.contains(plane) =>
+                                {
+                                    Some(vec![{
+                                        let (written_end, offsets) =
+                                            crate::post_rounding::circular_words(
+                                                c,
+                                                pos,
+                                                1.0,
+                                                decimals as usize,
+                                                header.tolerance_mm,
+                                                tol,
+                                                rad_tol,
+                                                machine.max_sweep_rad,
+                                            )
+                                            .unwrap_or_else(|_| {
+                                                (round_vec3(*end, decimals), [0.; 3])
+                                            });
+                                        (pos, written_end, offsets, *sweep_rad)
+                                    }])
+                                }
+                                Some(opts)
+                                    if opts.native_arcs
+                                        && machine.helices
+                                        && *plane == Plane::Xy
+                                        && machine.planes.contains(plane) =>
+                                {
+                                    plan_native_curve(
+                                        c,
+                                        pos,
+                                        machine,
+                                        header.tolerance_mm,
+                                        tol,
+                                        rad_tol,
+                                        Some(opts.max_segments_per_source),
+                                    )
+                                }
+                                _ => None,
+                            };
+                            if let Some(pieces) = native {
+                                // Native G17 helix always writes Z (not modal-suppressed).
+                                for (_, written_end, _, _) in pieces {
+                                    left_g43_z = true;
+                                    record_z(&mut tool_zmin, current_tool, written_end[2]);
+                                    pos = written_end;
+                                }
+                            } else if *plane == Plane::Xy {
+                                // Lowered G17 helix: Z varies linearly along t in (0, 1].
+                                if let (Some(budget), Ok(prepared)) =
+                                    (chord_tol, c.prepare(header.tolerance_mm))
+                                    && let Ok(total) = post_lowering::segment_count(c, budget)
+                                {
+                                    let first_t = post_lowering::lead_fraction(c, pos, total, tol)
+                                        .unwrap_or(1.0 / total as f64);
+                                    for t in [first_t, 1.0] {
+                                        if let Ok(p) = prepared.position(t)
+                                            && (left_g43_z || round_z(p[2], decimals) != g43_z)
+                                        {
+                                            left_g43_z = true;
+                                            record_z(&mut tool_zmin, current_tool, p[2]);
+                                        }
+                                    }
+                                } else if left_g43_z || round_z(end[2], decimals) != g43_z {
+                                    left_g43_z = true;
+                                    record_z(&mut tool_zmin, current_tool, end[2]);
+                                }
+                                pos = round_vec3(*end, decimals);
+                            } else {
+                                // Lowered G18/G19 helix: Z is a circular axis.
+                                if let (Some(budget), Ok(prepared)) =
+                                    (chord_tol, c.prepare(header.tolerance_mm))
+                                    && let Ok(total) = post_lowering::segment_count(c, budget)
+                                {
+                                    if let Some(lead) =
+                                        post_lowering::lead_fraction(c, pos, total, tol)
+                                        && let Ok(p) = prepared.position(lead)
                                         && (left_g43_z || round_z(p[2], decimals) != g43_z)
                                     {
                                         left_g43_z = true;
                                         record_z(&mut tool_zmin, current_tool, p[2]);
                                     }
+                                    for k in 1..=total {
+                                        if let Ok(p) = prepared.position(k as f64 / total as f64)
+                                            && (left_g43_z || round_z(p[2], decimals) != g43_z)
+                                        {
+                                            left_g43_z = true;
+                                            record_z(&mut tool_zmin, current_tool, p[2]);
+                                        }
+                                    }
+                                } else if left_g43_z || round_z(end[2], decimals) != g43_z {
+                                    left_g43_z = true;
+                                    record_z(&mut tool_zmin, current_tool, end[2]);
                                 }
-                            } else if left_g43_z || round_z(end[2], decimals) != g43_z {
-                                left_g43_z = true;
-                                record_z(&mut tool_zmin, current_tool, end[2]);
+                                pos = round_vec3(*end, decimals);
                             }
-                            pos = round_vec3(*end, decimals);
                         }
                     }
                 }
