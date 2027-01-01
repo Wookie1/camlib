@@ -11,7 +11,8 @@ import math
 import unittest
 
 from camlib.motion import Arc, Helix, Line, Motion
-from camlib.post import LoweringOptions, post_program
+from camlib.post import GCodePost, LoweringOptions, post_program
+from camlib.postprocessor import GCodeDecoder
 from test_post import fixture
 
 # An arc whose 3-decimal words exist only with a moved end: its end rounds to
@@ -74,6 +75,40 @@ class ClosedOrbitPosting(unittest.TestCase):
         self.assertLessEqual(abs(first_half.sweep_rad), math.pi + 1e-12)
         self.assertLessEqual(abs(second_half.sweep_rad), math.pi + 1e-12)
         self.assertAlmostEqual(first_half.sweep_rad + second_half.sweep_rad, math.tau, places=6)
+
+    def test_a_post_with_its_own_number_format_keeps_the_lines_where_halves_would_not_agree(self):
+        """A full circle about a centre between two output steps: in one block its ends agree however they round, in
+        two halves they only do with searched words. A post that writes its own numbers does no search."""
+
+        class OwnNumbers(GCodePost):
+            def word(self, address, value, *, dimensional=True):
+                return super().word(address, value, dimensional=dimensional)
+
+        program, machine = orbit_program()
+        machine = replace(machine, max_sweep_rad=math.pi, dialect=replace(machine.dialect, radius_tolerance_mm=0.0))
+        center = (7.5004, 0.0003, 3.0)
+        start = (center[0] + 1.7648 * math.cos(1.1), center[1] + 1.7648 * math.sin(1.1), 3.0)
+        events = list(program.events)
+        i = next(k for k, e in enumerate(events) if isinstance(e, Motion))
+        events[i : i + 4] = [
+            Motion(1, 'pocket', 't1', Line((5, 0, 3), start), 1200),
+            Motion(2, 'pocket', 't1', Arc(start, start, center, math.tau), 1200),
+            Motion(3, 'pocket', 't1', Line(start, (5, 0, 3)), 1200),
+        ]
+        program = replace(program, events=tuple(events))
+        arcs = {}
+        for post in (GCodePost, OwnNumbers):
+            chunks = post_program(
+                program,
+                machine=machine,
+                post=post,
+                decoder=GCodeDecoder,
+                lowering=LoweringOptions(native_arcs=True),
+            )
+            moves = motions(list(chunks))
+            arcs[post] = sum(isinstance(mv.curve, Arc) for mv in moves)
+            self.assertEqual(moves[-2].curve.end[:2], moves[0].curve.end[:2], 'the circle closes')
+        self.assertEqual(arcs, {GCodePost: 2, OwnNumbers: 0})
 
     def test_lowered_full_circle_closes_at_the_decoded_start(self):
         program, machine = orbit_program()

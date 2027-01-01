@@ -6136,8 +6136,10 @@ class PostEngine:
                 for idx, piece in enumerate(pieces):
                     self.post.position_mm = pos
                     self.post._close_to_mm = start_pos if closed and idx + 1 == len(pieces) else None
-                    end, _ = self.post.circular_values(piece)
-                    pos = tuple(end)
+                    values = self.post.circular_values(piece)
+                    if not self._splits_exactly(values, pieces, self.post._close_to_mm, event):
+                        return 'lines_precision'
+                    pos = tuple(values[0])
             except ValueError:
                 return 'lines_precision'
             finally:
@@ -6157,11 +6159,39 @@ class PostEngine:
             for idx, piece in enumerate(pieces):
                 post.position_mm = pos
                 post._close_to_mm = start_pos if closed and idx + 1 == len(pieces) else None
-                end, _ = post.circular_values(piece)
-                pos = tuple(end)
+                values = post.circular_values(piece)
+                if not self._splits_exactly(values, pieces, post._close_to_mm, event):
+                    return 'lines_precision'
+                pos = tuple(values[0])
         except ValueError:
             return 'lines_precision'
         return 'native'
+
+    def _splits_exactly(self, values, pieces, close_to, event):
+        """Whether a post's (end, centre offsets) for one piece of a split arc or helix are values its words can
+        say, with the closing piece ending on the start of a closed one. A post that formats its own numbers and does
+        no search returns the planned values: a full circle in one block stays consistent however they round (it ends
+        where it starts), its pieces may not, so such a post keeps the checked lines."""
+        if len(pieces) == 1:
+            return True
+        end, offsets = values
+        m = self.machine
+        unit = 25.4 if m.output_units == 'inch' else 1.0
+        radial = 2 if m.dialect.x_diameter else 1
+
+        def said(value, scale=1):
+            written = scale * value / unit
+            return abs(written - round(written, m.decimals)) <= 1e-9
+
+        u, v = {'xy': (0, 1), 'xz': (0, 2), 'yz': (1, 2)}[event.curve.plane]
+        return (
+            said(end[0], radial)
+            and said(end[1])
+            and said(end[2])
+            and said(offsets[u])
+            and said(offsets[v])
+            and (close_to is None or (end[u], end[v]) == (close_to[u], close_to[v]))
+        )
 
     def drain(self, max_segments=64, *, cancel=None):
         """Format/decode/check at most 64 planned segments, then atomically commit."""
