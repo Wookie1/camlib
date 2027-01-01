@@ -38,7 +38,7 @@ import re
 import tempfile
 import unicodedata
 
-from camlib.motion import Spindle
+from camlib.motion import Arc, Helix, Motion, Spindle
 from camlib.postprocessor import Machine
 from camlib.post import LoweringOptions
 
@@ -123,10 +123,12 @@ class X7Machine(ReferenceMachine):
             )
         if type(self.program_number) is not int or not 1 <= self.program_number <= 9999:
             raise ValueError('program_number must be an integer in 1..9999')
-        if self.traverse_feed_mm_min is not None or self.helices:
-            raise ValueError('this post writes rapids as G0 (no traverse feed) and lowers helices')
-        if self.arcs and self.max_sweep_rad > math.pi:
-            raise ValueError('LNC native arcs are limited to 180 degrees per block (max_sweep_rad <= pi)')
+        if self.traverse_feed_mm_min is not None:
+            raise ValueError('this post writes rapids as G0 (no traverse feed)')
+        if self.helices and not self.arcs:
+            raise ValueError('LNC X7 native helices require arcs=True')
+        if (self.arcs or self.helices) and self.max_sweep_rad > math.pi:
+            raise ValueError('LNC native arcs and helices are limited to 180 degrees per block (max_sweep_rad <= pi)')
         if self.tool_change_position_mode != 'table':
             raise ValueError('declare physical post-M6 tip poses in the tool table')
         if self.max_length_register > 400:
@@ -162,6 +164,7 @@ def define_x7_machine(
     arc_radius_tolerance_mm,
     work_to_machine,
     linear_xy_rapids,
+    helices=False,
     rigid_tapping_m29=False,
     peck_return_mm=None,
     chip_break_return_mm=None,
@@ -173,7 +176,11 @@ def define_x7_machine(
     The tool table poses state where the tip is after M6 and the G43 block:
     over the operation's start, at the approach height. The control applies
     the measured tool length from its own table (H), so the program needs
-    neither exact tool lengths nor where G54 is on the machine."""
+    neither exact tool lengths nor where G54 is on the machine.
+
+    Set ``helices=True`` only for a control observed to execute G17 (XY)
+    helical G02/G03 blocks of at most 180 degrees (verified on a SYIL X7 with
+    LNC M5800 M5800_STD_03.08.18.00.00_S1); G18/G19 helices remain lowered."""
     dialect = x7_dialect(
         m_codes, arc_radius_tolerance_mm, peck_return_mm, chip_break_return_mm, None, rigid_tapping_m29, dwell_max_s
     )
@@ -187,7 +194,7 @@ def define_x7_machine(
         peck_return_mm=peck_return_mm,
         chip_break_return_mm=chip_break_return_mm,
         arcs=True,
-        helices=False,
+        helices=helices,
         mist=False,
         max_length_register=400,
         startup_standard_modes=True,
@@ -594,9 +601,22 @@ class X7Post(LNCMillPost):
         self._begin_operation(self._operation)
         return super().on_cycle(event)
 
+    def accepts_native_curve(self, curve):
+        if isinstance(curve, Helix) and curve.plane != 'xy':
+            return False
+        return super().accepts_native_curve(curve)
+
     def on_motion(self, motion):
         self._begin_operation(motion.operation)
         c = motion.curve
+        if isinstance(c, Helix):
+            if not self.machine.helices:
+                raise ValueError('LNC X7 native helices require helices=True')
+            if c.plane != 'xy':
+                raise ValueError(
+                    'LNC X7 native helices are verified in G17 (XY) only; '
+                    'lower G18/G19 helices to lines with LoweringOptions(native_arcs=True)'
+                )
         if motion.feed_mm_min is None and motion.kind in ('rapid', 'shift'):
             level = c.start[2] == c.end[2]
             vertical = c.start[0] == c.end[0] and c.start[1] == c.end[1]
@@ -904,6 +924,17 @@ class X7Decoder(LNCMillDecoder):
                 'a G00 that moves X/Y and Z together has no known path: the manual gives each axis its own rate '
                 'and does not say it is a straight line (p.5)'
             )
+        for e in events:
+            if isinstance(e, Motion) and isinstance(e.curve, Arc):
+                if isinstance(e.curve, Helix):
+                    if not self.machine.helices:
+                        raise ValueError('LNC X7 native helices require helices=True')
+                    if e.curve.plane != 'xy':
+                        raise ValueError('LNC X7 native helices are verified in G17 (XY) only')
+                if abs(e.curve.sweep_rad) > self.machine.max_sweep_rad:
+                    raise ValueError(
+                        'LNC native arcs and helices are limited to 180 degrees per block (max_sweep_rad <= pi)'
+                    )
         if self.end_seen and not self.closed:
             self.ended = False
         if not is_cycle and any(isinstance(e, Spindle) and e.rpm > 0 for e in events):

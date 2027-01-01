@@ -3402,6 +3402,13 @@ class GCodePost(PostProcessor):
                 option='tapping',
             )
 
+    def accepts_native_curve(self, curve):
+        """Whether this post and machine accept ``curve`` natively (ignoring
+        sweep splitting and word rounding). Subclasses with plane-specific
+        helix limits (e.g. X7Post G17-only helices) override this."""
+        m = self.machine
+        return curve.plane in m.planes and (m.helices if isinstance(curve, Helix) else m.arcs)
+
     def circular_values(self, curve):
         """Return representable endpoint and incremental IJK values in mm.
 
@@ -3432,6 +3439,7 @@ class GCodePost(PostProcessor):
         setup = getattr(self, 'setup_tolerance_mm', None)
         tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
         pos = tuple(self.position_mm)
+        close_to = getattr(self, '_close_to_mm', None)
         # As text, which tells -0.0 from 0.0: the position's own zero comes back
         # in the end (a level arc's height, a full circle's start), and a post
         # with its own number format may write the sign.
@@ -3445,6 +3453,7 @@ class GCodePost(PostProcessor):
                 pos,
                 tolerance,
                 self.geometry_tolerance_mm,
+                close_to,
             )
         )
         cached = self.__dict__.get('_arc_word_cache')
@@ -3462,6 +3471,7 @@ class GCodePost(PostProcessor):
                 self.machine.dialect.radius_relative_tolerance,
                 self.machine.max_sweep_rad,
                 self.machine.dialect.arc_word_mismatch_mm,
+                close_to,
             )
         except ValueError as error:
             if setup is not None and setup < self.machine.tolerance_mm:
@@ -5432,6 +5442,7 @@ class PostEngine:
         # below; a declared machine never silently selects the default pair.
         # Started source events not yet fully checked, oldest first.
         self._sources = []
+        self._source_starts = []
         # Lowered runs: count of source arcs/helices by output form and reason.
         self.arc_output = dict(native=0, lines_policy=0, lines_machine=0, lines_precision=0)
         self.post = post(machine) if isinstance(post, type) else deepcopy(post, {id(machine): machine})
@@ -5667,7 +5678,7 @@ class PostEngine:
                 if operation is not None:
                     post._operation = operation
 
-    def _format(self, events, originals, ranges, cancel, renumber=False):
+    def _format(self, events, originals, ranges, cancel, renumber=False, source_starts=None):
         """renumber: a lowered batch's motion ids follow the decoded motions
         so far (a segment that rounds to no move takes no id), as the
         checker numbers them."""
@@ -5679,7 +5690,9 @@ class PostEngine:
         held = []
         fast = self._default_motions(post, decoder)
         if fast is not None:
-            return self._format_default(fast, post, decoder, events, originals, ranges, cancel, renumber)
+            return self._format_default(
+                fast, post, decoder, events, originals, ranges, cancel, renumber, source_starts=source_starts
+            )
         next_id = None
         for idx, (event, original, interval) in enumerate(zip(events, originals, ranges)):
             self._session.check_cancel(cancel)
@@ -5701,7 +5714,13 @@ class PostEngine:
             post.source_fraction = interval if kind == 'motion' else None
             name = 'on_' + ('motion' if kind == 'motion' else kind)
             placed = post._placed
-            block = post.write_block(name, typed)
+            post._close_to_mm = (
+                source_starts[idx] if source_starts is not None and interval[0] > 0.0 and interval[1] == 1.0 else None
+            )
+            try:
+                block = post.write_block(name, typed)
+            finally:
+                post._close_to_mm = None
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             context = _context(event)
@@ -5721,7 +5740,9 @@ class PostEngine:
             effects.extend(owned)
         return post, decoder, blocks, actual, tuple(effects), held
 
-    def _format_default(self, fast, post, decoder, events, originals, ranges, cancel, renumber=False):
+    def _format_default(
+        self, fast, post, decoder, events, originals, ranges, cancel, renumber=False, source_starts=None
+    ):
         """As _format, with runs of non-tapping motions formatted and decoded
         natively; other events use the Python hooks."""
         blocks = []
@@ -5737,6 +5758,12 @@ class PostEngine:
                 j < len(events)
                 and events[j]['kind'] == 'motion'
                 and events[j]['motion']['kind'] not in ('tap', 'thread')
+                and not (
+                    source_starts is not None
+                    and source_starts[j] is not None
+                    and ranges[j][0] > 0.0
+                    and ranges[j][1] == 1.0
+                )
             ):
                 j += 1
             if (
@@ -5814,7 +5841,13 @@ class PostEngine:
             post.source_fraction = interval if kind == 'motion' else None
             name = 'on_' + ('motion' if kind == 'motion' else kind)
             placed = post._placed
-            block = post.write_block(name, typed)
+            post._close_to_mm = (
+                source_starts[i] if source_starts is not None and interval[0] > 0.0 and interval[1] == 1.0 else None
+            )
+            try:
+                block = post.write_block(name, typed)
+            finally:
+                post._close_to_mm = None
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             context = _context(event)
@@ -5832,13 +5865,15 @@ class PostEngine:
             i += 1
         return post, decoder, blocks, actual, tuple(effects), held
 
-    def _checked_format(self, events, originals, ranges, cancel, check, renumber=False, refusal=None):
+    def _checked_format(
+        self, events, originals, ranges, cancel, check, renumber=False, refusal=None, source_starts=None
+    ):
         """Write a batch and ``check(actual, blocks, held)`` it: (post, decoder, chunk). ``refusal``: what the native
         batch of the default post already refused it for. Where it is refused for words that, rounded, broke a feed
         limit the plan keeps, those moves are written once more, as fast as their words allow
         (``IntentSession.slower_feeds``), and checked again. A batch that passes is written as it always was."""
         try:
-            written = self._format(events, originals, ranges, cancel, renumber)
+            written = self._format(events, originals, ranges, cancel, renumber, source_starts=source_starts)
         except ValueError as error:
             raise refusal or error
         if refusal is None:
@@ -5850,7 +5885,7 @@ class PostEngine:
         if again is None:
             raise refusal
         try:
-            return self._accepted(self._format(*again, ranges, cancel, renumber), check)
+            return self._accepted(self._format(*again, ranges, cancel, renumber, source_starts=source_starts), check)
         except ValueError:
             self._session.check_cancel(cancel)
             raise refusal from None
@@ -6016,6 +6051,7 @@ class PostEngine:
         if reason is not None:
             self.arc_output[reason] += 1
         self._sources.append(original)
+        self._source_starts.append(tuple(self.decoder.position) if _is_closed_curve(source) else None)
 
     def _start_many(self, events, *, cancel=None):
         """_start for several events in one native call (all or none); on an
@@ -6041,17 +6077,21 @@ class PostEngine:
         for reason in reasons:
             if reason is not None:
                 self.arc_output[reason] += 1
+        start_pos = tuple(self.decoder.position)
         self._sources.extend(originals)
+        self._source_starts.extend(start_pos if _is_closed_curve(s) else None for s in sources)
 
     def _arc_output(self, event):
         """How a lowered source arc/helix is written; None for other events.
 
-        'native': one G2/G3 block (LoweringOptions(native_arcs=True), machine
-        accepts the curve, exact words exist). Otherwise checked lines, with
-        the reason: 'lines_policy' (native_arcs off), 'lines_machine' (plane,
-        helix or sweep not accepted) or 'lines_precision' (no exactly
-        consistent words at the configured decimals). The native session
-        re-checks capabilities and certifies every decoded block regardless.
+        'native': native G2/G3 block(s) (LoweringOptions(native_arcs=True),
+        machine and post accept the curve, exact words exist for every piece
+        after splitting sweeps above max_sweep_rad into equal <= max_sweep_rad
+        pieces). Otherwise checked lines, with the reason: 'lines_policy'
+        (native_arcs off), 'lines_machine' (plane or helix not accepted) or
+        'lines_precision' (no exactly consistent words at the configured
+        decimals). The native session re-checks capabilities and certifies
+        every decoded block regardless.
         """
         if not isinstance(event, Motion) or not isinstance(event.curve, Arc):
             return None
@@ -6059,24 +6099,47 @@ class PostEngine:
             return 'lines_policy'
         c = event.curve
         m = self.machine
-        if (
-            c.plane not in m.planes
-            or abs(c.sweep_rad) > m.max_sweep_rad
-            or not (m.helices if isinstance(c, Helix) else m.arcs)
-        ):
+        accepts = getattr(self.post, 'accepts_native_curve', None)
+        accepted = (
+            accepts(c)
+            if accepts is not None
+            else (c.plane in m.planes and (m.helices if isinstance(c, Helix) else m.arcs))
+        )
+        if not accepted:
             return 'lines_machine'
-        # Standard circular_values reads only position_mm and immutable machine
-        # settings; run in place and prime _arc_word_cache so _format skips a
-        # second native round_circular_words call on the same arc.
+        if abs(c.sweep_rad) <= min(m.max_sweep_rad, math.tau):
+            pieces = (c,)
+        else:
+            try:
+                raw_pieces = json.loads(
+                    native.split_native_curve(_json(c.to_dict()), m.max_sweep_rad, self.post.geometry_tolerance_mm)
+                )
+            except ValueError:
+                return 'lines_machine'
+            if len(raw_pieces) > self.lowering.max_segments_per_source:
+                return 'lines_machine'
+            pieces = tuple(_curve(d) for d in raw_pieces)
+        closed = len(pieces) > 1 and _is_closed_curve(event)
+        start_pos = tuple(self.decoder.position)
+        # Standard circular_values reads only position_mm, _close_to_mm and
+        # immutable machine settings; run in place and prime _arc_word_cache so
+        # _format skips a second native round_circular_words call on single-piece arcs.
         if (
             getattr(self.post.circular_values, '__func__', None) is GCodePost.circular_values
             and getattr(self.post.exact_circular_values, '__func__', None) is GCodePost.exact_circular_values
         ):
             # A post has no position before its first event is written.
             saved = getattr(self.post, 'position_mm', _MISSING)
-            self.post.position_mm = self.decoder.position
+            saved_close = getattr(self.post, '_close_to_mm', _MISSING)
+            pos = start_pos
             try:
-                self.post.circular_values(c)
+                for idx, piece in enumerate(pieces):
+                    self.post.position_mm = pos
+                    self.post._close_to_mm = start_pos if closed and idx + 1 == len(pieces) else None
+                    values = self.post.circular_values(piece)
+                    if not self._splits_exactly(values, pieces, self.post._close_to_mm, event):
+                        return 'lines_precision'
+                    pos = tuple(values[0])
             except ValueError:
                 return 'lines_precision'
             finally:
@@ -6084,14 +6147,51 @@ class PostEngine:
                     del self.post.position_mm
                 else:
                     self.post.position_mm = saved
+                if saved_close is _MISSING:
+                    if hasattr(self.post, '_close_to_mm'):
+                        del self.post._close_to_mm
+                else:
+                    self.post._close_to_mm = saved_close
             return 'native'
         post = deepcopy(self.post, self._post_memo())
-        post.position_mm = self.decoder.position
+        pos = start_pos
         try:
-            post.circular_values(c)
+            for idx, piece in enumerate(pieces):
+                post.position_mm = pos
+                post._close_to_mm = start_pos if closed and idx + 1 == len(pieces) else None
+                values = post.circular_values(piece)
+                if not self._splits_exactly(values, pieces, post._close_to_mm, event):
+                    return 'lines_precision'
+                pos = tuple(values[0])
         except ValueError:
             return 'lines_precision'
         return 'native'
+
+    def _splits_exactly(self, values, pieces, close_to, event):
+        """Whether a post's (end, centre offsets) for one piece of a split arc or helix are values its words can
+        say, with the closing piece ending on the start of a closed one. A post that formats its own numbers and does
+        no search returns the planned values: a full circle in one block stays consistent however they round (it ends
+        where it starts), its pieces may not, so such a post keeps the checked lines."""
+        if len(pieces) == 1:
+            return True
+        end, offsets = values
+        m = self.machine
+        unit = 25.4 if m.output_units == 'inch' else 1.0
+        radial = 2 if m.dialect.x_diameter else 1
+
+        def said(value, scale=1):
+            written = scale * value / unit
+            return abs(written - round(written, m.decimals)) <= 1e-9
+
+        u, v = {'xy': (0, 1), 'xz': (0, 2), 'yz': (1, 2)}[event.curve.plane]
+        return (
+            said(end[0], radial)
+            and said(end[1])
+            and said(end[2])
+            and said(offsets[u])
+            and said(offsets[v])
+            and (close_to is None or (end[u], end[v]) == (close_to[u], close_to[v]))
+        )
 
     def drain(self, max_segments=64, *, cancel=None):
         """Format/decode/check at most 64 planned segments, then atomically commit."""
@@ -6100,6 +6200,7 @@ class PostEngine:
         preview = json.loads(self._session.preview(max_segments, cancel))
         events = [p['event'] for p in preview]
         ranges = [p['source_fraction_interval'] for p in preview]
+        source_starts = [self._source_starts[p['source']] for p in preview]
         post, decoder, out = self._checked_format(
             events,
             [self._sources[p['source']] for p in preview],
@@ -6109,11 +6210,14 @@ class PostEngine:
                 _json(ranges), _json(actual), _json(blocks), cancel, _held_blocks_json(held)
             ),
             renumber=True,
+            source_starts=source_starts,
         )
         self.post = post
         self.decoder = decoder
         # Sources whose last segment was in this batch are complete.
-        del self._sources[: sum(r[1] == 1.0 for r in ranges)]
+        completed = sum(r[1] == 1.0 for r in ranges)
+        del self._sources[:completed]
+        del self._source_starts[:completed]
         return out
 
     def _write_stretch(self, source, typed, written, cancel, feeds=None):

@@ -1074,6 +1074,175 @@ class X7PostTest(unittest.TestCase):
         self.assertEqual(len(spindle_stops), 4)
         self.assertLess(spindle_stops[1], work_offsets[1])
 
+    def test_opt_in_g17_helices_and_decoder_bounds(self):
+        from camlib.motion import Coolant, Helix, Line, Motion, Program, Spindle, ToolChange, WorkOffset
+        from camlib.post import post_events
+
+        holder = (camlib.HolderSection(35, 60, 6, 6),)
+        mill = camlib.ToolAssembly(
+            'flat6',
+            camlib.EndMill(
+                'em6',
+                name='6 mm flat',
+                diameter=6.0,
+                flute_length=20,
+                overall_length=60,
+                shank_diameter=6.0,
+                center_cutting=True,
+            ),
+            35,
+            60,
+            holder,
+        )
+        bore = camlib.Bore(
+            'bore',
+            mill,
+            ((14.0, 8.0),),
+            diameter_mm=10.0,
+            floor_z_mm=4.0,
+            stepdown_mm=2.0,
+            clearance_z_mm=15.0,
+            retract_z_mm=12.0,
+            feed_mm_min=600.0,
+            entry_feed_mm_min=300.0,
+            retract_feed_mm_min=3000.0,
+            spindle_rpm=6000,
+            tool_number=1,
+            length_register=1,
+            coolant='flood',
+            path_strategy='spiral',
+        )
+        setup = camlib.Setup(
+            'top',
+            stock=camlib.StockSpec((0, 0, 0), (28, 16, 10), 0.25),
+            tools=(mill,),
+            operations=(camlib.OperationNode(bore, sources=()),),
+            initial_position_mm=(14.0, 8.0, APPROACH_Z),
+            verification=camlib.StreamChecks(stock_contact=camlib.StockContactOptions()),
+        )
+        bore_job_raw = camlib.Job('x7-bore', '1', (setup,))
+        header = bore_job_raw.compile().setup('top').program_header()
+        table = (
+            ToolSetting.for_tool(
+                header.tools[0], number=1, length_register=1, position_after_mm=(14.0, 8.0, APPROACH_Z)
+            ),
+        )
+        common = dict(
+            m_codes=OEM,
+            arc_radius_tolerance_mm=0.002,
+            work_to_machine=WorkFrame(),
+            linear_xy_rapids=True,
+            **SETTINGS,
+        )
+        m_off = define_x7_machine('X7 no helix', table, **common)
+        m_on = define_x7_machine('X7 helix', table, helices=True, **common)
+        self.assertFalse(m_off.helices)
+        self.assertTrue(m_on.helices)
+
+        # Invalid helix configurations remain refused.
+        with self.assertRaisesRegex(ValueError, 'require arcs=True'):
+            replace(m_on, arcs=False)
+        with self.assertRaisesRegex(ValueError, '180 degrees per block'):
+            define_x7_machine('X7 bad sweep', table, helices=True, **{**common, 'max_sweep_rad': math.tau})
+
+        j_off = replace(bore_job_raw, setups=(replace(setup, tool_change=camlib.ToolChangeTable.from_machine(m_off)),))
+        j_on = replace(bore_job_raw, setups=(replace(setup, tool_change=camlib.ToolChangeTable.from_machine(m_on)),))
+        with tempfile.TemporaryDirectory() as directory:
+            p_off = Path(directory) / 'off.nc'
+            p_on = Path(directory) / 'on.nc'
+            res_off = post_x7(j_off, 'top', machine=m_off, path=p_off, accept=ACCEPT)
+            res_on = post_x7(j_on, 'top', machine=m_on, path=p_on, accept=ACCEPT)
+            text_off = p_off.read_text()
+            text_on = p_on.read_text()
+        self.assertEqual(res_off.findings, ())
+        self.assertEqual(res_on.findings, ())
+        # Splitting full-turn Bore helices into 180-degree G02/G03 blocks cuts
+        # line count dramatically while keeping modal continuation.
+        self.assertLess(len(text_on.splitlines()), len(text_off.splitlines()) // 3)
+        self.assertTrue(any(line.startswith(('G02 ', 'G03 ')) and ' Z' in line for line in text_on.splitlines()))
+        self.assertTrue(any(line.startswith('X') and ' Z' in line and ' I' in line for line in text_on.splitlines()))
+        self.assertIn('ZMIN=4.', text_on)
+        read(m_on, j_on, text_on)
+
+        # G18/G19 helices stay unverified on X7: direct posting refuses and
+        # independent X7Decoder refuses tampered G18/G19 or >180-deg blocks.
+        start = (0.0, 0.0, 20.0)
+        t0 = (ToolSetting.for_tool(mill, number=1, length_register=1, position_after_mm=start),)
+        m_direct = define_x7_machine('X7 direct', t0, helices=True, **common)
+        m_direct_off = define_x7_machine('X7 direct off', t0, helices=False, **common)
+        base_events = (
+            WorkOffset(1),
+            ToolChange(tool=mill.id, number=1, length_register=1, position_after_mm=start),
+            Spindle(6000, 'cw'),
+            Coolant('flood'),
+            Motion(1, 'op', mill.id, Line(start, (0.0, 0.0, 5.0)), kind='rapid'),
+            Motion(2, 'op', mill.id, Line((0.0, 0.0, 5.0), (5.0, 0.0, 5.0)), 600.0, kind='cut'),
+        )
+        g18_helix = Motion(
+            3, 'op', mill.id, Helix((5.0, 0.0, 5.0), (0.0, 1.0, 0.0), (0.0, 0.0, 5.0), math.pi / 2, plane='xz'), 600.0
+        )
+        g17_helix = Motion(
+            3, 'op', mill.id, Helix((5.0, 0.0, 5.0), (-5.0, 0.0, 4.0), (0.0, 0.0, 5.0), math.pi, plane='xy'), 600.0
+        )
+        tail = (
+            Motion(4, 'op', mill.id, Line((0.0, 1.0, 0.0), (0.0, 1.0, 20.0)), 3000.0, kind='retract'),
+            Coolant('off'),
+            Spindle(0, 'cw'),
+        )
+        prog_g18 = Program('x7-g18h', '1', (mill,), start, (*base_events, g18_helix, *tail), tolerance_mm=0.01)
+        with self.assertRaisesRegex(ValueError, 'G17'):
+            list(post_events(prog_g18, prog_g18.events, machine=m_direct, post=X7Post, decoder=X7Decoder))
+        # Under native_arcs=True, G18 helices lower cleanly to checked lines.
+        lowered = ''.join(
+            c.text
+            for c in post_events(
+                prog_g18,
+                prog_g18.events,
+                machine=m_direct,
+                post=X7Post,
+                decoder=X7Decoder,
+                lowering=LoweringOptions(native_arcs=True),
+            )
+        )
+        self.assertNotIn('G18\n', lowered)
+
+        # Direct G17 helix succeeds with helices=True and decodes cleanly.
+        tail17 = (
+            Motion(4, 'op', mill.id, Line((-5.0, 0.0, 4.0), (-5.0, 0.0, 20.0)), 3000.0, kind='retract'),
+            Coolant('off'),
+            Spindle(0, 'cw'),
+        )
+        prog_g17 = Program('x7-g17h', '1', (mill,), start, (*base_events, g17_helix, *tail17), tolerance_mm=0.01)
+        g17_text = ''.join(
+            c.text for c in post_events(prog_g17, prog_g17.events, machine=m_direct, post=X7Post, decoder=X7Decoder)
+        )
+        self.assertIn('G03 X-5. Y0. Z4. I-5. J0.', g17_text)
+
+        # Tampered decoder checks: G17 helix with helices=False, G18/G19 helices,
+        # and full-circle (>180 deg) arc/helix blocks are all refused.
+        def decode_with(machine_obj, nc_text):
+            dec = X7Decoder(machine_obj, prog_g17)
+            for ln in nc_text.splitlines():
+                dec.read_line(ln, dict(id=1, operation='tamper', kind='cut'))
+
+        with self.assertRaisesRegex(ValueError, 'helices=True'):
+            decode_with(m_direct_off, g17_text)
+        with self.assertRaisesRegex(ValueError, 'G17'):
+            decode_with(
+                m_direct,
+                g17_text.replace('G03 X-5. Y0. Z4. I-5. J0.', 'G18\nG03 X0. Y1. Z0. K0. I-5.'),
+            )
+        with self.assertRaisesRegex(ValueError, '180 degrees per block'):
+            decode_with(
+                m_direct,
+                g17_text.replace('G03 X-5. Y0. Z4. I-5. J0.', 'G03 X5. Y0. Z4. I-5. J0.'),
+            )
+        with self.assertRaisesRegex(ValueError, '180 degrees per block'):
+            decode_with(
+                m_direct,
+                g17_text.replace('G03 X-5. Y0. Z4. I-5. J0.', 'G03 X5. Y0. I-5. J0.'),
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

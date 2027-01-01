@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,10 +13,11 @@ pub struct Options {
     pub chord_tolerance_mm: f64,
     pub max_segments_per_source: u64,
     pub max_total_segments: u64,
-    /// Keep an arc/helix as one native G2/G3 block when the machine accepts
-    /// it and exact words exist; lower only the others (per-move fallback,
-    /// like CAM post processors' linearize). Every block is still decoded and
-    /// certified against the source curve.
+    /// Keep an arc/helix as native G2/G3 block(s) when the machine accepts
+    /// it and exact words exist (splitting sweeps above `max_sweep_rad` into
+    /// equal-angle `<= max_sweep_rad` pieces); lower only the others (per-move
+    /// fallback, like CAM post processors' linearize). Every block is still
+    /// decoded and certified against the source curve.
     #[serde(default, skip_serializing_if = "is_false")]
     pub native_arcs: bool,
 }
@@ -91,7 +92,8 @@ pub(crate) struct SourceCursor {
     pub emitted: u64,
     pub next: f64,
     pub actual_start: Vec3,
-    /// Emit the source curve itself as one interval [0, 1] (native arc).
+    /// Emit the source curve as native G2/G3 arc/helix block(s) (1 block when
+    /// `|sweep| <= max_sweep_rad`, or `total` equal-angle pieces when split).
     pub whole: bool,
     /// A shorter first interval [0, lead] before the uniform plan, for an
     /// arc or helix whose decoded start lies further from its planned start
@@ -178,9 +180,10 @@ impl SourceCursor {
             let mut motion = motion.clone();
             motion.id = posted_id;
             if self.whole {
-                if a != 0. || b != 1. {
-                    return Err("whole native curve requires interval [0, 1]".into());
+                if a == 0. && b == 1. {
+                    return Ok(Event::Motion { motion });
                 }
+                motion.curve = native_sub_curve(curve, range)?;
                 return Ok(Event::Motion { motion });
             }
             let mut end = curve.position(b)?;
@@ -239,6 +242,104 @@ fn circular(curve: &Curve) -> Option<(f64, f64, Plane, Vec3)> {
     } else {
         None
     }
+}
+pub(crate) fn native_arc_segments(sweep_rad: f64, max_sweep_rad: f64) -> Result<u64, String> {
+    if !sweep_rad.is_finite() || !max_sweep_rad.is_finite() || max_sweep_rad <= 0. {
+        return Err("invalid circular sweep or machine max_sweep_rad".into());
+    }
+    let cap = max_sweep_rad.min(TAU);
+    let span = sweep_rad.abs();
+    if span <= cap {
+        return Ok(1);
+    }
+    let count = (span / cap).ceil();
+    if !count.is_finite() || count < 2. || count > 1_000_000. {
+        return Err("lowering segment work budget exceeded before output".into());
+    }
+    let mut k = count as u64;
+    while span / (k as f64) > cap {
+        k = k
+            .checked_add(1)
+            .filter(|&v| v <= 1_000_000)
+            .ok_or("lowering segment work budget exceeded before output")?;
+    }
+    Ok(k)
+}
+pub(crate) fn native_sub_curve(prepared: &PreparedCurve, range: [f64; 2]) -> Result<Curve, String> {
+    let [a, b] = range;
+    if !a.is_finite() || !b.is_finite() || a < 0. || b <= a || b > 1. {
+        return Err("invalid source interval".into());
+    }
+    if a == 0. && b == 1. {
+        return Ok(prepared.curve().clone());
+    }
+    let (center, plane, sweep_rad, helix) = match *prepared.curve() {
+        Curve::Arc {
+            center,
+            plane,
+            sweep_rad,
+            ..
+        } => (center, plane, sweep_rad, false),
+        Curve::Helix {
+            center,
+            plane,
+            sweep_rad,
+            ..
+        } => (center, plane, sweep_rad, true),
+        Curve::Line { .. } => return Err("native circular split requires an arc or helix".into()),
+    };
+    let start = prepared.position(a)?;
+    let end = prepared.position(b)?;
+    let [_, _, axial] = plane.axes();
+    let mut sub_center = center;
+    sub_center[axial] = start[axial];
+    let sub_sweep = sweep_rad * (b - a);
+    Ok(if helix {
+        Curve::Helix {
+            start,
+            end,
+            center: sub_center,
+            plane,
+            sweep_rad: sub_sweep,
+        }
+    } else {
+        Curve::Arc {
+            start,
+            end,
+            center: sub_center,
+            plane,
+            sweep_rad: sub_sweep,
+        }
+    })
+}
+/// Split a circular curve whose sweep exceeds `max_sweep_rad` (or `TAU`) into
+/// equal-angle native sub-curves using pinned `PreparedCurve::position` math
+/// so Rust and Python compute bit-identical sub-curves across platforms.
+pub fn split_native_curve(
+    curve: &Curve,
+    max_sweep_rad: f64,
+    tolerance_mm: f64,
+) -> Result<Vec<Curve>, String> {
+    let sweep_rad = match *curve {
+        Curve::Arc { sweep_rad, .. } | Curve::Helix { sweep_rad, .. } => sweep_rad,
+        Curve::Line { .. } => return Err("native circular split requires an arc or helix".into()),
+    };
+    let k = native_arc_segments(sweep_rad, max_sweep_rad)?;
+    if k == 1 {
+        return Ok(vec![curve.clone()]);
+    }
+    let prepared = curve.prepare(tolerance_mm)?;
+    let mut out = Vec::with_capacity(k as usize);
+    for i in 0..k {
+        let a = i as f64 / k as f64;
+        let b = if i + 1 == k {
+            1.
+        } else {
+            (i + 1) as f64 / k as f64
+        };
+        out.push(native_sub_curve(&prepared, [a, b])?);
+    }
+    Ok(out)
 }
 pub(crate) fn segment_count(curve: &Curve, budget: f64) -> Result<u64, String> {
     if let Some((radius, sweep, _, _)) = circular(curve) {

@@ -36,6 +36,9 @@ pub struct Engine {
     session: IntentChecker,
     /// Started source events not yet fully checked, oldest first.
     sources: VecDeque<Event>,
+    /// Word-frame decoded start for each pending closed curve (for exact
+    /// closure on the closing piece of a split native arc/helix).
+    source_starts: VecDeque<Option<crate::motion::Vec3>>,
     pub arc_output: ArcOutput,
     /// The posting definition recorded with the run (machine, post, decoder).
     pub definition: serde_json::Value,
@@ -305,6 +308,7 @@ impl Engine {
                 decoder,
                 session,
                 sources: VecDeque::new(),
+                source_starts: VecDeque::new(),
                 arc_output: ArcOutput::default(),
                 definition,
                 indexed,
@@ -335,6 +339,8 @@ impl Engine {
         &mut self,
         events: &[Event],
         originals: &[Event],
+        ranges: &[[f64; 2]],
+        source_starts: &[Option<crate::motion::Vec3>],
         renumber: bool,
         cancel: &impl CancelSignal,
     ) -> Result<Formatted, String> {
@@ -397,8 +403,14 @@ impl Engine {
             }
             self.post.position_mm = Some(self.decoder.position);
             self.post.source_event = Some(source);
+            self.post.close_to_mm = ranges
+                .get(idx)
+                .filter(|r| r[0] > 0. && r[1] == 1.)
+                .and_then(|_| source_starts.get(idx).copied().flatten());
             let placed = self.post.placed();
-            let block = self.post.call(Hook::Event(&typed), 8)?;
+            let block = self.post.call(Hook::Event(&typed), 8);
+            self.post.close_to_mm = None;
+            let block = block?;
             let decoded = if let Event::Probe { cycle, covers } = &typed {
                 self.decoder.read_probe(&block, cycle, *covers)?
             } else {
@@ -438,16 +450,19 @@ impl Engine {
     /// is refused for words that, rounded, broke a feed limit the plan keeps,
     /// those moves are written once more, as fast as their words allow
     /// (`IntentChecker::slower_feeds`), and checked again.
+    #[allow(clippy::too_many_arguments)]
     fn checked_format(
         &mut self,
         events: &[Event],
         originals: &[Event],
+        ranges: &[[f64; 2]],
+        source_starts: &[Option<crate::motion::Vec3>],
         renumber: bool,
         cancel: &impl CancelSignal,
         check: impl Fn(&mut IntentChecker, &Formatted) -> Result<Output, String>,
     ) -> Result<Output, String> {
         let before = (self.post.clone(), self.decoder.clone());
-        let written = self.format(events, originals, renumber, cancel)?;
+        let written = self.format(events, originals, ranges, source_starts, renumber, cancel)?;
         let refusal = match check(&mut self.session, &written) {
             Ok(out) => return Ok(out),
             Err(e) => e,
@@ -467,7 +482,7 @@ impl Engine {
         }
         (self.post, self.decoder) = before;
         let again = self
-            .format(&slowed, originals, renumber, cancel)
+            .format(&slowed, originals, ranges, source_starts, renumber, cancel)
             .and_then(|written| check(&mut self.session, &written));
         again.map_err(|e| if cancel.is_cancelled() { e } else { refusal })
     }
@@ -490,6 +505,8 @@ impl Engine {
         self.checked_format(
             events,
             events,
+            &[],
+            &[],
             false,
             cancel,
             |session, (blocks, actual, held)| {
@@ -503,40 +520,54 @@ impl Engine {
         let Event::Motion { motion } = event else {
             return None;
         };
-        let (plane, sweep, helix) = match motion.curve {
-            Curve::Arc {
-                plane, sweep_rad, ..
-            } => (plane, sweep_rad, false),
-            Curve::Helix {
-                plane, sweep_rad, ..
-            } => (plane, sweep_rad, true),
-            Curve::Line { .. } => return None,
-        };
-        if !self.lowering.as_ref().is_some_and(|l| l.native_arcs) {
-            return Some("lines_policy");
+        if !matches!(motion.curve, Curve::Arc { .. } | Curve::Helix { .. }) {
+            return None;
         }
-        let m = &self.machine;
-        if !m.planes.contains(&plane)
-            || sweep.abs() > m.max_sweep_rad
-            || !(if helix { m.helices } else { m.arcs })
-        {
+        let Some(lowering) = self.lowering.as_ref().filter(|l| l.native_arcs) else {
+            return Some("lines_policy");
+        };
+        if !self.post.accepts_native_curve(&motion.curve) {
             return Some("lines_machine");
         }
-        let written = match &self.indexed {
-            Some(i) => match i.to_words(event) {
-                Ok(Event::Motion { motion }) => motion.curve,
-                // Not in one of the program's planes on the turned table.
-                _ => return Some("lines_machine"),
-            },
-            None => motion.curve.clone(),
+        let Ok(pieces) = crate::post_lowering::split_native_curve(
+            &motion.curve,
+            self.machine.max_sweep_rad,
+            self.post.geometry_tolerance_mm,
+        ) else {
+            return Some("lines_machine");
         };
+        if pieces.len() as u64 > lowering.max_segments_per_source {
+            return Some("lines_machine");
+        }
+        let total = pieces.len();
+        let closed = total > 1 && crate::post_lowering::closed_axes(&motion.curve).is_some();
+        let start_pos = self.decoder.position;
         let mut post = self.post.clone();
-        post.position_mm = Some(self.decoder.position);
-        Some(if post.writes_arc(&written) {
-            "native"
-        } else {
-            "lines_precision"
-        })
+        let mut pos = start_pos;
+        for (idx, piece) in pieces.into_iter().enumerate() {
+            let written = match &self.indexed {
+                Some(i) => {
+                    let mut m_piece = motion.clone();
+                    m_piece.curve = piece;
+                    match i.to_words(&Event::Motion { motion: m_piece }) {
+                        Ok(Event::Motion { motion }) => motion.curve,
+                        // Not in one of the program's planes on the turned table.
+                        _ => return Some("lines_machine"),
+                    }
+                }
+                None => piece,
+            };
+            if !self.post.accepts_native_curve(&written) {
+                return Some("lines_machine");
+            }
+            post.position_mm = Some(pos);
+            post.close_to_mm = (closed && idx + 1 == total).then_some(start_pos);
+            match post.circular_values(&written) {
+                Ok((written_end, _)) => pos = written_end,
+                Err(_) => return Some("lines_precision"),
+            }
+        }
+        Some("native")
     }
     fn count(&mut self, reason: Option<&'static str>) {
         match reason {
@@ -558,6 +589,11 @@ impl Engine {
         for reason in reasons {
             self.count(reason);
         }
+        let start_pos = self.decoder.position;
+        for event in &events {
+            self.source_starts
+                .push_back(is_closed_curve(event).then_some(start_pos));
+        }
         self.sources.extend(events);
         Ok(())
     }
@@ -575,9 +611,15 @@ impl Engine {
                     .ok_or("lowered segment without its source")
             })
             .collect::<Result<_, _>>()?;
+        let source_starts: Vec<Option<crate::motion::Vec3>> = preview
+            .iter()
+            .map(|p| self.source_starts.get(p.source).copied().flatten())
+            .collect();
         let out = self.checked_format(
             &events,
             &originals,
+            &ranges,
+            &source_starts,
             true,
             cancel,
             |session, (blocks, actual, held)| {
@@ -587,6 +629,7 @@ impl Engine {
         // Sources whose last segment was in this batch are complete.
         for _ in 0..ranges.iter().filter(|r| r[1] == 1.).count() {
             self.sources.pop_front();
+            self.source_starts.pop_front();
         }
         Ok(out)
     }

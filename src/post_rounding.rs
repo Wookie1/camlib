@@ -172,6 +172,7 @@ struct Question {
     output_tolerance: u64,
     radius_tolerance: [u64; 3],
     max_sweep_rad: u64,
+    close_to: Option<[u64; 3]>,
 }
 
 impl Question {
@@ -185,6 +186,7 @@ impl Question {
         output_tolerance: f64,
         radius_tolerance: RadiusTolerance,
         max_sweep_rad: f64,
+        close_to: Option<Vec3>,
     ) -> Self {
         let plane_id = |p: crate::motion::Plane| match p {
             crate::motion::Plane::Xy => 0,
@@ -247,6 +249,7 @@ impl Question {
                 radius_tolerance.written_mm.to_bits(),
             ],
             max_sweep_rad: max_sweep_rad.to_bits(),
+            close_to: close_to.map(|v| v.map(f64::to_bits)),
         }
     }
 }
@@ -320,6 +323,34 @@ pub fn circular_words(
     radius_tolerance: RadiusTolerance,
     max_sweep_rad: f64,
 ) -> Result<(Vec3, Vec3), String> {
+    circular_words_closing(
+        source,
+        start,
+        unit,
+        decimals,
+        geometry_tolerance,
+        output_tolerance,
+        radius_tolerance,
+        max_sweep_rad,
+        None,
+    )
+}
+
+/// Like `circular_words`, with an optional `close_to` target: when `Some(p)`
+/// (the closing piece of a split closed arc/helix), the written in-plane
+/// endpoint is held at `p` so planar closure (`check_closure`) is exact.
+#[allow(clippy::too_many_arguments)]
+pub fn circular_words_closing(
+    source: &Curve,
+    start: Vec3,
+    unit: f64,
+    decimals: usize,
+    geometry_tolerance: f64,
+    output_tolerance: f64,
+    radius_tolerance: RadiusTolerance,
+    max_sweep_rad: f64,
+    close_to: Option<Vec3>,
+) -> Result<(Vec3, Vec3), String> {
     type Answer = Result<(Vec3, Vec3), String>;
     thread_local! {
         static LAST: std::cell::RefCell<Option<(Question, Answer)>> = const { std::cell::RefCell::new(None) };
@@ -333,6 +364,7 @@ pub fn circular_words(
         output_tolerance,
         radius_tolerance,
         max_sweep_rad,
+        close_to,
     );
     if let Some(answer) = LAST.with(|last| {
         last.borrow()
@@ -350,6 +382,7 @@ pub fn circular_words(
         output_tolerance,
         radius_tolerance,
         max_sweep_rad,
+        close_to,
     );
     LAST.with(|last| *last.borrow_mut() = Some((question, answer.clone())));
     answer
@@ -365,6 +398,7 @@ fn choose_circular_words(
     output_tolerance: f64,
     radius_tolerance: RadiusTolerance,
     max_sweep_rad: f64,
+    close_to: Option<Vec3>,
 ) -> Result<(Vec3, Vec3), String> {
     if ![1., 25.4].contains(&unit)
         || !(2..=9).contains(&decimals)
@@ -421,6 +455,14 @@ fn choose_circular_words(
     if closed {
         end[u] = start[u];
         end[v] = start[v];
+    } else if let Some(target) = close_to {
+        if target.iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
+            return Err("invalid circular word rounding parameters".into());
+        }
+        // Final piece of a split closed orbit: hold the in-plane end at the
+        // orbit's actual decoded start so planar closure is exact.
+        end[u] = target[u];
+        end[v] = target[v];
     }
     if !helix {
         end[a] = start[a];
@@ -577,12 +619,21 @@ fn choose_circular_words(
     // the decoder is adjusted: these corrected words are what will be emitted.
     let mut eu_local = [(0., None); 5];
     let mut ev_local = [(0., None); 5];
-    for (idx, d) in (-2..=2).enumerate() {
-        eu_local[idx] = quantize_with_grid(end[u] + d as f64 * step, unit, decimals, power, mult)?;
-        ev_local[idx] = quantize_with_grid(end[v] + d as f64 * step, unit, decimals, power, mult)?;
-    }
-    for (eu, eu_g) in eu_local {
-        for (ev, ev_g) in ev_local {
+    let (eu_local_slice, ev_local_slice) = if close_to.is_some() {
+        eu_local[0] = (end[u], on_word_grid(end[u], unit));
+        ev_local[0] = (end[v], on_word_grid(end[v], unit));
+        (&eu_local[..1], &ev_local[..1])
+    } else {
+        for (idx, d) in (-2..=2).enumerate() {
+            eu_local[idx] =
+                quantize_with_grid(end[u] + d as f64 * step, unit, decimals, power, mult)?;
+            ev_local[idx] =
+                quantize_with_grid(end[v] + d as f64 * step, unit, decimals, power, mult)?;
+        }
+        (&eu_local[..], &ev_local[..])
+    };
+    for &(eu, eu_g) in eu_local_slice {
+        for &(ev, ev_g) in ev_local_slice {
             let mut e = end;
             e[u] = eu;
             e[v] = ev;
@@ -706,14 +757,21 @@ fn choose_circular_words(
         let span = (2 * reach + 1) as usize;
         let mut eu_wide = [(0., None); 13];
         let mut ev_wide = [(0., None); 13];
-        for (idx, d) in (-reach..=reach).enumerate() {
-            eu_wide[idx] =
-                quantize_with_grid(end[u] + d as f64 * step, unit, decimals, power, mult)?;
-            ev_wide[idx] =
-                quantize_with_grid(end[v] + d as f64 * step, unit, decimals, power, mult)?;
-        }
-        for &(eu, eu_g) in &eu_wide[..span] {
-            for &(ev, ev_g) in &ev_wide[..span] {
+        let (eu_wide_slice, ev_wide_slice) = if close_to.is_some() {
+            eu_wide[0] = (end[u], on_word_grid(end[u], unit));
+            ev_wide[0] = (end[v], on_word_grid(end[v], unit));
+            (&eu_wide[..1], &ev_wide[..1])
+        } else {
+            for (idx, d) in (-reach..=reach).enumerate() {
+                eu_wide[idx] =
+                    quantize_with_grid(end[u] + d as f64 * step, unit, decimals, power, mult)?;
+                ev_wide[idx] =
+                    quantize_with_grid(end[v] + d as f64 * step, unit, decimals, power, mult)?;
+            }
+            (&eu_wide[..span], &ev_wide[..span])
+        };
+        for &(eu, eu_g) in eu_wide_slice {
+            for &(ev, ev_g) in ev_wide_slice {
                 let mut e = end;
                 e[u] = eu;
                 e[v] = ev;
@@ -1493,14 +1551,36 @@ mod tests {
             plane: Plane::Xy,
             sweep_rad: PI / 2.,
         };
-        let q0 = Question::new(&base, [1., 0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI);
-        let q_neg0 = Question::new(&base, [1., -0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI);
+        let q0 = Question::new(&base, [1., 0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI, None);
+        let q_neg0 = Question::new(&base, [1., -0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI, None);
         assert_ne!(q0, q_neg0);
-        let q_dec = Question::new(&base, [1., 0., 0.], 1., 4, 1e-5, 0.01, ABS_0_005, PI);
+        let q_dec = Question::new(&base, [1., 0., 0.], 1., 4, 1e-5, 0.01, ABS_0_005, PI, None);
         assert_ne!(q0, q_dec);
-        let q_tol = Question::new(&base, [1., 0., 0.], 1., 3, 1e-5, 0.01, WRITES_0_005, PI);
+        let q_tol = Question::new(
+            &base,
+            [1., 0., 0.],
+            1.,
+            3,
+            1e-5,
+            0.01,
+            WRITES_0_005,
+            PI,
+            None,
+        );
         assert_ne!(q0, q_tol);
-        let q_same = Question::new(&base, [1., 0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI);
+        let q_close = Question::new(
+            &base,
+            [1., 0., 0.],
+            1.,
+            3,
+            1e-5,
+            0.01,
+            ABS_0_005,
+            PI,
+            Some([1., 0., 0.]),
+        );
+        assert_ne!(q0, q_close);
+        let q_same = Question::new(&base, [1., 0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI, None);
         assert_eq!(q0, q_same);
     }
 
@@ -1802,7 +1882,7 @@ mod tests {
             let out_tol = [0.005, 0.01, 0.02][case % 3];
             let max_sweep = [PI, TAU][case % 2];
             let fast = choose_circular_words(
-                &source, actual, unit, decimals, 1e-5, out_tol, tol, max_sweep,
+                &source, actual, unit, decimals, 1e-5, out_tol, tol, max_sweep, None,
             );
             let brute = reference_choose_circular_words(
                 &source, actual, unit, decimals, 1e-5, out_tol, tol, max_sweep,
@@ -1869,8 +1949,9 @@ mod tests {
                 0.,
             ];
             for tol in tols {
-                let fast =
-                    choose_circular_words(&source, actual, unit, decimals, 1e-5, 0.01, tol, PI);
+                let fast = choose_circular_words(
+                    &source, actual, unit, decimals, 1e-5, 0.01, tol, PI, None,
+                );
                 let brute = reference_choose_circular_words(
                     &source, actual, unit, decimals, 1e-5, 0.01, tol, PI,
                 );
@@ -1890,5 +1971,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn closing_piece_holds_in_plane_endpoint_at_actual_start() {
+        // Second half of a split closed orbit whose actual start moved 0.001 mm
+        // off the source start: `close_to` locks the written in-plane endpoint
+        // to `actual_start` while selecting exact equal-radius center offsets.
+        let center = [7.5, 0.0, 3.0];
+        let orbit_start = [7.146189078076751, -1.728965827171787, 3.0];
+        let actual_start = [7.147, -1.729, 3.0];
+        let source = Curve::Arc {
+            start: orbit_start,
+            end: orbit_start,
+            center,
+            plane: Plane::Xy,
+            sweep_rad: TAU,
+        };
+        let pieces = crate::post_lowering::split_native_curve(&source, PI, 1e-6).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let (mid, _o1) =
+            circular_words_closing(&pieces[0], actual_start, 1., 3, 1e-6, 0.01, EXACT, PI, None)
+                .unwrap();
+        let (end, o2) = circular_words_closing(
+            &pieces[1],
+            mid,
+            1.,
+            3,
+            1e-6,
+            0.01,
+            EXACT,
+            PI,
+            Some(actual_start),
+        )
+        .unwrap();
+        assert_eq!(end[0], actual_start[0]);
+        assert_eq!(end[1], actual_start[1]);
+        assert_eq!(
+            arc_radii([mid[0], mid[1]], [end[0], end[1]], [o2[0], o2[1]], 1.).error,
+            0.0
+        );
     }
 }

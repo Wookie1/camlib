@@ -11,10 +11,16 @@ A-LNC Milling Machine Series Programming Manual V01.02.000. Everything the refer
 (`X7Decoder` in Python and the `lnc_x7` branch of `camlib::gcode::decode::Decoder` in
 `src/gcode/decode/lnc_x7.rs` in Rust) and compared with the plan, move by move.
 
-Hardware evidence on that machine (#20): G81/G82 drilling, M29/G84 rigid
-tapping and an island lap posted by the reference post passed in material, and
-a program from this post ran in the air with the work offset raised: a G81
-hole, a chip-breaking pecked hole written as moves and two rigid taps.
+Hardware evidence on that machine (#20, #886): G81/G82 drilling, M29/G84 rigid
+tapping and an island lap posted by the reference post passed in material; a
+program from this post ran in the air with the work offset raised (a G81 hole,
+a chip-breaking pecked hole written as moves and two rigid taps); and a 65-line
+air-cut program (`G61`, incremental `I`/`J`, 0.000 mm radius mismatch) ran 27
+`G17` helical blocks of up to 180° — CCW `G03` and CW `G02` descending helices
+with modal continuation, transitions to planar circle halves, quarter-turn and
+3-4-5 oblique `I`/`J` helices, tight `R=1.588 mm` bore helices, and steep
+descending and ascending helices — with simultaneous X/Y/Z motion and zero
+alarms. `G18` and `G19` helices were not tested on the machine.
 
 ## What it writes
 
@@ -66,6 +72,15 @@ M30
 
 ## Premises you declare
 
+- `helices=True` (optional, default `False`). The manual's circular section
+  (p.7) documents planar arcs only, so `define_x7_machine` leaves `helices=False`
+  by default and lowers helices to checked lines. Declare `helices=True` only
+  for a control observed to execute `G17` (`XY`) helical `G02`/`G03 X Y Z I J`
+  blocks of at most 180° (`max_sweep_rad <= pi`), as verified on the SYIL X7 /
+  LNC M5800 (`M5800_STD_03.08.18.00.00_S1`). `G18` (`XZ`) and `G19` (`YZ`)
+  helices remain unverified and are lowered to checked lines under
+  `LoweringOptions(native_arcs=True)` (and refused by both post and decoder if
+  emitted directly).
 - `linear_xy_rapids=True`. Page 5 says only that G00 runs each axis at its own
   rate (parameters 60286–60317). This post writes level X/Y rapids as `G00 X Y`,
   which camlib checks as a straight line, so declare it only for a control whose
