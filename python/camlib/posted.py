@@ -1642,7 +1642,7 @@ class PostedRun(RecordedRun):
             machine=machine,
             findings=tuple(findings),
             accepted=tuple(sorted(kinds & released_statuses)),
-            unchecked=unchecked(self._verification_config(), turning=self._config.get('turning') is not None)
+            unchecked=unchecked(self.verification_config, turning=self._config.get('turning') is not None)
             + (("machine",) if machine["status"] == "unchecked_machine" else ()),
             material=material,
             premises=self.premises,

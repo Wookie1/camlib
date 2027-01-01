@@ -784,7 +784,7 @@ where the torch stands is where it cuts, and the report's premises say so.
 The default post (`GCodePost.on_motion`, and every controller post in
 `examples/` built on it), the native default formatter and the Rust posts
 (default, Haas NGC, Carvera) apply the rule alike. The state is
-`self._placed` (one flag per work axis), kept by `PostProcessor._call` from
+`self._placed` (one flag per work axis), kept by `PostProcessor.write_block` from
 the blocks each hook writes; a post that writes its own straight-move blocks
 can read it.
 

@@ -471,7 +471,7 @@ impl DefaultPost {
         self.emit(&[&format!("; {text}")])
     }
 
-    /// `PostProcessor._call`: run one hook and return its blocks.
+    /// `PostProcessor.write_block`: run one hook and return its blocks.
     pub fn call(&mut self, hook: Hook<'_>, limit: usize) -> Result<Vec<String>, String> {
         self.lines.clear();
         self.limit = limit;

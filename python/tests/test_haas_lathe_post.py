@@ -730,8 +730,8 @@ class HaasLathePostTest(unittest.TestCase):
 
         def edited(edit):
             class Edited(HAAS.HaasLathePost):
-                def _call(self, name, *args, **options):
-                    self._lines = [edit(line) for line in super()._call(name, *args, **options)]
+                def write_block(self, name, *args, **options):
+                    self._lines = [edit(line) for line in super().write_block(name, *args, **options)]
                     self._lines = [line for line in self._lines if line is not None]
                     return self._lines[:]
 

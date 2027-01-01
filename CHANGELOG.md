@@ -28,6 +28,12 @@ operation plans; a patch version (0.x.y) does not change the API.
 - `camlib.cadquery.SolidSurface(solid)` meshes a CAD solid once for all the operations that cut faces of it: `mesh` is its whole
   surface, `split(faces)` the faces and the rest. `export_face_surfaces` meshes the solid again at every call.
 - `Frame.motion()` is the move a committed frame holds (`read_chunk`, `iter_chunks`, an update's `frame`), read without a stock.
+- For applications that change or move a compiled job (#884): `CompiledSetup.with_config(config)` keeps the setup's place on the
+  job's stock and its rotary joints, `CompiledSetup.to_dict()` and `from_dict()` take it whole to another process,
+  `Job.rotary_places()` is the angles before anything is compiled, `Job.check_ids()` the ids of a job with empty setups,
+  `RecordedRun.verification_config` the checks a run was given, and `camlib.jobs.dumps` and `loads` write and read JSON with
+  large meshes as they are written. `PostProcessor.write_block` (it was `_call`) is the one call every block of a program comes
+  from; a post that still defines `_call` is refused.
 
 ## 0.1.0
 

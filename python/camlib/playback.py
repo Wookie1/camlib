@@ -642,7 +642,9 @@ class RecordedRun:
                 if update is not None:
                     yield update
 
-    def _verification_config(self):
+    @property
+    def verification_config(self):
+        """The checks this run was given (``Simulation(verification=...)``) as plain data, or None."""
         return getattr(self, "_verification", None)
 
     def verification_records(self, start=0, *, limit=64):

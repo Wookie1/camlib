@@ -531,10 +531,10 @@ class X7PostTest(unittest.TestCase):
         captured = []
 
         class Recorder(X7Post):
-            def _call(self, name, *args, limit=8):
+            def write_block(self, name, *args, limit=8):
                 if name not in ('on_begin', 'on_finish'):
                     captured.append((name, args[0] if args else None, limit))
-                return super()._call(name, *args, limit=limit)
+                return super().write_block(name, *args, limit=limit)
 
         with tempfile.TemporaryDirectory() as directory:
             self.job.post_nc(
@@ -567,10 +567,12 @@ class X7PostTest(unittest.TestCase):
             p = post_cls(self.machine)
             p.geometry_tolerance_mm = header.tolerance_mm
             lines = []
-            lines.extend(p._call('on_begin', replace(header, events=()), limit=32))
+            lines.extend(p.write_block('on_begin', replace(header, events=()), limit=32))
             for hook, ev, limit in renamed:
-                lines.extend(p._call(hook, ev, limit=limit) if ev is not None else p._call(hook, limit=limit))
-            lines.extend(p._call('on_finish', limit=16))
+                lines.extend(
+                    p.write_block(hook, ev, limit=limit) if ev is not None else p.write_block(hook, limit=limit)
+                )
+            lines.extend(p.write_block('on_finish', limit=16))
             return lines
 
         ops, spindles = [], []
@@ -646,7 +648,7 @@ class X7PostTest(unittest.TestCase):
             with self.subTest(label, site='on_tool_change'):
                 post_cls = type('BadToolOp', (X7Post,), {'tool_ops': (bad_op,)})
                 p = post_cls(self.machine)
-                p._call('on_begin', replace(header, events=()), limit=32)
+                p.write_block('on_begin', replace(header, events=()), limit=32)
                 tc = camlib.motion.ToolChange(
                     tool=header.tools[0].id,
                     number=1,
@@ -654,10 +656,10 @@ class X7PostTest(unittest.TestCase):
                     position_after_mm=(*HOLES[0], APPROACH_Z),
                 )
                 with self.assertRaisesRegex(ValueError, pattern):
-                    p._call('on_tool_change', tc, limit=8)
+                    p.write_block('on_tool_change', tc, limit=8)
             with self.subTest(label, site='on_motion'):
                 p = X7Post(self.machine)
-                p._call('on_begin', replace(header, events=()), limit=32)
+                p.write_block('on_begin', replace(header, events=()), limit=32)
                 move = camlib.motion.Motion(
                     id=1,
                     operation=bad_op,
@@ -666,7 +668,7 @@ class X7PostTest(unittest.TestCase):
                     curve=camlib.motion.Line((8.0, 8.0, APPROACH_Z), (8.0, 8.0, 12.0)),
                 )
                 with self.assertRaisesRegex(ValueError, pattern):
-                    p._call('on_motion', move, limit=8)
+                    p.write_block('on_motion', move, limit=8)
 
     def test_malformed_external_comments_are_still_refused(self):
         # Independent decoder must continue refusing malformed comment syntax,

@@ -251,7 +251,7 @@ class RustCarveraPostTest(unittest.TestCase):
         for delta, accepted in ((0, True), (0.00049, True), (0.00051, False), (-0.00051, False)):
             d = c.CarveraDecoder(m, replace(header, initial_position_mm=(0, 0, 25.4 + delta)))
             post = c.CarveraPost(m)
-            for line in post._call('on_begin', header, limit=32):
+            for line in post.write_block('on_begin', header, limit=32):
                 d.read_line(line)
             if accepted:
                 d.read_line('G53 G0 Z-3')

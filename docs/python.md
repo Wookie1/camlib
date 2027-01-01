@@ -338,6 +338,27 @@ and `x × y == z`); reflections and scaled or skewed frames are refused with
 `ValueError`. Because a rigid isometry preserves distances and triangle winding,
 `surface_error_mm` and `source` carry over without re-tessellating the CAD solid.
 
+### Changing a compiled setup, and taking it elsewhere
+
+`Job.compile()` gives `CompiledSetup`s. An application that changes one before
+it runs (the stock an earlier program left, a depth the control rounds) takes
+`setup.config`, changes it and calls `setup.with_config(config)`. What is not in
+the configuration stays: the frame, the CAD sources, and on a job whose setups
+share a stock the setup it starts after and the rotary joints it runs at. A
+setup built anew loses them.
+
+`setup.to_dict()` is all of it as plain data and `CompiledSetup.from_dict(data)`
+the setup again, for a job compiled in one process and run in another. Write it
+with `camlib.jobs.dumps` and read it with `camlib.jobs.loads`: they are `json`'s
+but leave a large mesh's numbers as they are written, where reading them out
+takes many times the memory. Such a mesh is read like a list and not changed in
+place.
+
+Before a job is compiled, `Job.rotary_places()` says which joint values each
+setup will run at, for a start or a tool change that depends on them, and
+`Job.check_ids()` checks the ids of a job whose setups have no operations yet.
+`RecordedRun.verification_config` is the checks a run was given.
+
 ### Sequential playback journal reading
 
 For full-program export or replay over an already-published prefix (`0..count`,

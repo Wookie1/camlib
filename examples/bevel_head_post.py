@@ -647,7 +647,7 @@ class LaserBevelEngine(BevelEngine):
             return super()._control(event)
         fired = Beam(event.power_percent)
         self.post._placed = (False, False, False)
-        lines = self.post._call('on_beam', fired)
+        lines = self.post.write_block('on_beam', fired)
         # No word says what the beam stands over: that is the plan's.
         _same_control(fired, self.decoder.read(lines, None), self.machine)
         self.setups[-1]['events'].append(event)
