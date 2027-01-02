@@ -468,6 +468,33 @@ class ArcPieces(unittest.TestCase):
                 helices = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Helix)]
                 self.assertEqual(len(helices), 44)
 
+    def test_2p5_turn_helix_ulp_rounding_tie_falls_back_to_pure_32_step_search(self):
+        # #895 review4: snapping 0.6000000000000001 -> 0.6 crosses a 2-decimal Z
+        # rounding tie and collapses pitch; pure-32 fallback must still run when
+        # retries remain, preserving 5 native blocks for budgets 5 and 6.
+        helix = Helix((5.0, 0.0, 0.005), (-5.0, 0.0, 0.055), (0.0, 0.0, 0.005), 2.5 * math.tau)
+        program, base_machine = fixture()
+        events = list(program.events)
+        i = next(k for k, e in enumerate(events) if isinstance(e, Motion))
+        events[i : i + 1] = [
+            Motion(1, 'pocket', 't1', Line((5.0, 0.0, 3.0), (5.0, 0.0, 0.005)), 1200),
+            Motion(2, 'pocket', 't1', helix, 1200),
+            Motion(3, 'pocket', 't1', Line((-5.0, 0.0, 0.055), (5.0, 0.0, 3.0)), 1200),
+        ]
+        program = replace(program, events=tuple(events))
+        machine = replace(base_machine, decimals=2, tolerance_mm=0.01, max_sweep_rad=math.pi, helices=True)
+        for budget in (5, 6):
+            with self.subTest(budget=budget):
+                lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0025, max_segments_per_source=budget)
+                py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+                rust = rust_program(program, machine, lowering=lowering)
+                self.assertEqual(rust['program'], py_text)
+                self.assertEqual(rust['arc_output'], py_counts)
+                self.assertEqual(py_counts['native'], 1)
+                self.assertEqual(py_counts['lines_precision'], 0)
+                helices = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Helix)]
+                self.assertEqual(len(helices), 5)
+
 
 if __name__ == '__main__':
     unittest.main()

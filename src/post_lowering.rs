@@ -383,23 +383,25 @@ pub fn plan_native_pieces(
     for pieces in fewest..=last {
         let mut cuts = Vec::new();
         let mut left = WORD_SEARCHES;
-        if search.cut(start, pieces, true, &mut left, &mut cuts)? {
+        let mut altered = false;
+        if search.cut(start, pieces, true, &mut left, &mut altered, &mut cuts)? {
             return Ok(NativePieces::Cuts(cuts));
         }
-        // Only when the equal-aware DFS exhausted its retry budget could an
-        // equal-angle branch have starved a pure 32-step split, or early
-        // backtracking have starved the straight-line equal subdivision.
-        if left == 0 {
+        // Run the unmodified pure 32-step search whenever the equal-aware DFS
+        // exhausted its retry budget OR snapped/omitted any pure-32 grid point
+        // (e.g. a 1-ULP snap crossing a decimal rounding boundary).
+        if left == 0 || altered {
             cuts.clear();
             let mut pure_left = WORD_SEARCHES;
-            if search.cut(start, pieces, false, &mut pure_left, &mut cuts)? {
+            let mut unused = false;
+            if search.cut(start, pieces, false, &mut pure_left, &mut unused, &mut cuts)? {
                 return Ok(NativePieces::Cuts(cuts));
             }
-            if pieces > 1 {
-                cuts.clear();
-                if search.equal_split(start, pieces, &mut cuts)? {
-                    return Ok(NativePieces::Cuts(cuts));
-                }
+        }
+        if left == 0 && pieces > 1 {
+            cuts.clear();
+            if search.equal_split(start, pieces, &mut cuts)? {
+                return Ok(NativePieces::Cuts(cuts));
             }
         }
     }
@@ -455,16 +457,43 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
         pieces: u64,
         equal_series: (f64, u64, u64),
         include_equal: bool,
+        altered: &mut bool,
     ) -> PieceFrame {
         let rest = 1. - from;
         let all = rest <= self.longest + Self::ROUNDING;
         let top = if all { rest } else { self.longest };
         let max_left = (pieces - 1) as f64 * (self.longest + Self::ROUNDING);
+        let mut candidates = [0.; STRETCHES as usize + 1];
+        let mut count = 0usize;
+        if !include_equal {
+            for step in 0..STRETCHES {
+                let to = if all && step == 0 {
+                    1.
+                } else {
+                    from + top * (1. - f64::from(step) / f64::from(STRETCHES))
+                };
+                // Shorter stretches leave more than the other pieces can take.
+                if 1. - to > max_left {
+                    break;
+                }
+                candidates[count] = to;
+                count += 1;
+            }
+            return PieceFrame {
+                from,
+                position,
+                pieces,
+                equal_series,
+                equal_index: None,
+                candidates,
+                count,
+                next: 0,
+            };
+        }
         // Include the equal subdivision of the remaining sweep in descending
-        // (longest-first) order when `include_equal` is set so both uniform
-        // splits and equal tails after unequal pieces are tried without
-        // weakening longest-first preference.
-        let equal = (include_equal && pieces > 1).then(|| {
+        // (longest-first) order so both uniform splits and equal tails after
+        // unequal pieces are tried without weakening longest-first preference.
+        let equal = (pieces > 1).then(|| {
             let (orig_from, orig_pieces, taken) = equal_series;
             if orig_from == 0. {
                 (taken + 1) as f64 / orig_pieces as f64
@@ -474,8 +503,6 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
         });
         let mut equal_done = equal.is_none();
         let mut equal_index = None;
-        let mut candidates = [0.; STRETCHES as usize + 1];
-        let mut count = 0usize;
         let push = |candidates: &mut [f64; STRETCHES as usize + 1],
                     count: &mut usize,
                     to: f64|
@@ -519,6 +546,9 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
                     if 1. - to > max_left {
                         break;
                     }
+                    if equal_index.is_none() || eq != to {
+                        *altered = true;
+                    }
                     continue;
                 }
             }
@@ -526,7 +556,9 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
             if 1. - to > max_left {
                 break;
             }
-            push(&mut candidates, &mut count, to);
+            if push(&mut candidates, &mut count, to).is_none() {
+                *altered = true;
+            }
         }
         if let Some(eq) = equal
             && !equal_done
@@ -556,9 +588,11 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
         pieces: u64,
         include_equal: bool,
         left: &mut u32,
+        altered: &mut bool,
         cuts: &mut Vec<f64>,
     ) -> Result<bool, String> {
-        let mut stack = vec![self.frame(0., start, pieces, (0., pieces, 0), include_equal)];
+        let mut stack =
+            vec![self.frame(0., start, pieces, (0., pieces, 0), include_equal, altered)];
         let mut reached = 0usize;
         while let Some(frame) = stack.last_mut() {
             if frame.next >= frame.count {
@@ -596,7 +630,14 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
                     if to == 1. {
                         return Ok(true);
                     }
-                    stack.push(self.frame(to, end, rem_pieces - 1, next_equal, include_equal));
+                    stack.push(self.frame(
+                        to,
+                        end,
+                        rem_pieces - 1,
+                        next_equal,
+                        include_equal,
+                        altered,
+                    ));
                 }
                 None => {
                     *left -= 1;
@@ -936,6 +977,19 @@ mod tests {
         };
         assert_eq!(cuts.len(), 4);
         assert!((cuts[0] - step7).abs() < 1e-12, "cuts={cuts:?}");
+
+        // Even when retries remain (left > 0), snapping a 1-ULP grid point to
+        // `eq` (0.6000000000000001 -> 0.6 on a 5-piece split) must still trigger
+        // the unmodified pure 32-step fallback when the snapped value fails.
+        let snapped_fallback = plan_native_pieces(5. * PI, PI, 5, [0., 0., 0.], |[_, b], _, _| {
+            Ok((b != 0.6).then_some([b, 0., 0.]))
+        })
+        .unwrap();
+        let NativePieces::Cuts(cuts) = snapped_fallback else {
+            panic!("expected pure-32 fallback on snapped ULP tie, got {snapped_fallback:?}");
+        };
+        assert_eq!(cuts.len(), 5);
+        assert_ne!(cuts[2], 0.6);
     }
 
     #[test]
