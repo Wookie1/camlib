@@ -407,9 +407,22 @@ impl Engine {
                 .get(idx)
                 .filter(|r| r[0] > 0. && r[1] == 1.)
                 .and_then(|_| source_starts.get(idx).copied().flatten());
+            self.post.circular_tolerance_reserve_mm = ranges
+                .get(idx)
+                .filter(|r| r[0] > 0. || r[1] < 1.)
+                .and_then(|_| match (&typed, original) {
+                    (Event::Motion { motion: piece }, Event::Motion { motion: orig })
+                        if !matches!(piece.curve, Curve::Line { .. }) =>
+                    {
+                        Some(crate::post::endpoint_gap(&orig.curve))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0.);
             let placed = self.post.placed();
             let block = self.post.call(Hook::Event(&typed), 8);
             self.post.close_to_mm = None;
+            self.post.circular_tolerance_reserve_mm = 0.;
             let block = block?;
             let decoded = if let Event::Probe { cycle, covers } = &typed {
                 self.decoder.read_probe(&block, cycle, *covers)?
@@ -535,11 +548,12 @@ impl Engine {
             return (Some("lines_machine"), None);
         };
         let closed = crate::post_lowering::closed_axes(&motion.curve).is_some();
+        let source_gap = crate::post::endpoint_gap(&motion.curve);
         let start = self.decoder.position;
         let mut post = self.post.clone();
         // The exact words of one stretch, from where the one before it ended.
         // An error: the machine does not take the stretch as it is written.
-        let cuts = crate::post_lowering::longest_pieces(
+        let planned = crate::post_lowering::plan_native_pieces(
             sweep_rad,
             self.machine.max_sweep_rad,
             lowering.max_segments_per_source,
@@ -563,13 +577,17 @@ impl Engine {
                 }
                 post.position_mm = Some(position);
                 post.close_to_mm = (closed && closing).then_some(start);
+                post.circular_tolerance_reserve_mm =
+                    if range == [0., 1.] { 0. } else { source_gap };
                 Ok(post.circular_values(&written).ok().map(|(end, _)| end))
             },
         );
-        match cuts {
-            Ok(Some(cuts)) => (Some("native"), Some(cuts)),
-            Ok(None) => (Some("lines_precision"), None),
-            Err(_) => (Some("lines_machine"), None),
+        match planned {
+            Ok(crate::post_lowering::NativePieces::Cuts(cuts)) => (Some("native"), Some(cuts)),
+            Ok(crate::post_lowering::NativePieces::NoExactWords) => (Some("lines_precision"), None),
+            Ok(crate::post_lowering::NativePieces::ExceedsSweepLimit) | Err(_) => {
+                (Some("lines_machine"), None)
+            }
         }
     }
     fn count(&mut self, reason: Option<&'static str>) {

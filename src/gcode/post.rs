@@ -67,6 +67,9 @@ pub struct DefaultPost {
     /// Optional fixed in-plane endpoint for the closing piece of a split
     /// closed native arc/helix (`post_rounding::circular_words_closing`).
     pub close_to_mm: Option<Vec3>,
+    /// Output tolerance reserved for the unsplit source curve's `endpoint_gap`
+    /// when choosing circular words for a split native arc/helix piece.
+    pub circular_tolerance_reserve_mm: f64,
     /// The source event a (possibly lowered) motion was taken from.
     pub source_event: Option<Event>,
     /// The operation currently being posted (for dwell refusals that name it).
@@ -268,6 +271,7 @@ impl DefaultPost {
             setup_tolerance_mm: None,
             position_mm: None,
             close_to_mm: None,
+            circular_tolerance_reserve_mm: 0.,
             source_event: None,
             operation: None,
             spindle_on: false,
@@ -2668,9 +2672,15 @@ impl DefaultPost {
             .position_mm
             .ok_or("arc without a decoded start position")?;
         let m = &self.machine;
-        let tolerance = self
+        let base = self
             .setup_tolerance_mm
             .map_or(m.tolerance_mm, |s| m.tolerance_mm.min(s));
+        let tolerance =
+            crate::post_lowering::remaining_tolerance(base, self.circular_tolerance_reserve_mm)
+                .ok_or_else(|| {
+                    "source endpoint gap leaves no output tolerance for split circular piece"
+                        .to_string()
+                })?;
         crate::post_rounding::circular_words_closing(
             curve,
             position,

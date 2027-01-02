@@ -3437,7 +3437,16 @@ class GCodePost(PostProcessor):
         at the machine's decimals. Only valid for a formatter that writes these
         values as the standard one does."""
         setup = getattr(self, 'setup_tolerance_mm', None)
-        tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
+        base_tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
+        reserve = getattr(self, 'circular_tolerance_reserve_mm', 0.0)
+        if reserve:
+            tolerance = base_tolerance - reserve
+            while tolerance > 0.0 and tolerance + reserve > base_tolerance:
+                tolerance = math.nextafter(tolerance, 0.0)
+            if tolerance < 1e-9:
+                raise ValueError('source endpoint gap leaves no output tolerance for split circular piece')
+        else:
+            tolerance = base_tolerance
         pos = tuple(self.position_mm)
         close_to = getattr(self, 'close_to_mm', None)
         # As text, which tells -0.0 from 0.0: the position's own zero comes back
@@ -5717,10 +5726,20 @@ class PostEngine:
             post.close_to_mm = (
                 source_starts[idx] if source_starts is not None and interval[0] > 0.0 and interval[1] == 1.0 else None
             )
+            post.circular_tolerance_reserve_mm = (
+                native.curve_endpoint_gap(_json(post.source_event.curve.to_dict()))
+                if isinstance(typed, Motion)
+                and isinstance(typed.curve, Arc)
+                and (interval[0] > 0.0 or interval[1] < 1.0)
+                and isinstance(post.source_event, Motion)
+                and isinstance(post.source_event.curve, Arc)
+                else 0.0
+            )
             try:
                 block = post.write_block(name, typed)
             finally:
                 post.close_to_mm = None
+                post.circular_tolerance_reserve_mm = 0.0
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             context = _context(event)
@@ -5759,10 +5778,13 @@ class PostEngine:
                 and events[j]['kind'] == 'motion'
                 and events[j]['motion']['kind'] not in ('tap', 'thread')
                 and not (
-                    source_starts is not None
-                    and source_starts[j] is not None
-                    and ranges[j][0] > 0.0
-                    and ranges[j][1] == 1.0
+                    (
+                        source_starts is not None
+                        and source_starts[j] is not None
+                        and ranges[j][0] > 0.0
+                        and ranges[j][1] == 1.0
+                    )
+                    or (events[j]['motion']['curve']['kind'] != 'line' and (ranges[j][0] > 0.0 or ranges[j][1] < 1.0))
                 )
             ):
                 j += 1
@@ -5844,10 +5866,20 @@ class PostEngine:
             post.close_to_mm = (
                 source_starts[i] if source_starts is not None and interval[0] > 0.0 and interval[1] == 1.0 else None
             )
+            post.circular_tolerance_reserve_mm = (
+                native.curve_endpoint_gap(_json(post.source_event.curve.to_dict()))
+                if isinstance(typed, Motion)
+                and isinstance(typed.curve, Arc)
+                and (interval[0] > 0.0 or interval[1] < 1.0)
+                and isinstance(post.source_event, Motion)
+                and isinstance(post.source_event.curve, Arc)
+                else 0.0
+            )
             try:
                 block = post.write_block(name, typed)
             finally:
                 post.close_to_mm = None
+                post.circular_tolerance_reserve_mm = 0.0
             if post.machine is not self.machine:
                 raise ValueError('hook changed the machine definition')
             context = _context(event)
@@ -6105,20 +6137,25 @@ class PostEngine:
             if accepts is not None
             else (c.plane in m.planes and (m.helices if isinstance(c, Helix) else m.arcs))
         )
-        if not accepted or abs(c.sweep_rad) > m.max_sweep_rad * self.lowering.max_segments_per_source:
+        if not accepted:
             return 'lines_machine', None
-        # Standard circular_values reads only position_mm, close_to_mm and immutable machine settings; run in place
-        # and prime _arc_word_cache so _format skips a second native round_circular_words call on single-piece arcs.
+        # Standard circular_values reads only position_mm, close_to_mm, circular_tolerance_reserve_mm
+        # and immutable machine settings; run in place and prime _arc_word_cache so _format skips a
+        # second native round_circular_words call on single-piece arcs.
         in_place = (
             getattr(self.post.circular_values, '__func__', None) is GCodePost.circular_values
             and getattr(self.post.exact_circular_values, '__func__', None) is GCodePost.exact_circular_values
         )
         post = self.post if in_place else deepcopy(self.post, self._post_memo())
         # A post has no position before its first event is written.
-        saved = {name: getattr(post, name, _MISSING) for name in ('position_mm', 'close_to_mm')}
+        saved = {
+            name: getattr(post, name, _MISSING)
+            for name in ('position_mm', 'close_to_mm', 'circular_tolerance_reserve_mm')
+        }
         start = tuple(self.decoder.position)
         closed = _is_closed_curve(event)
         source = _json(c.to_dict())
+        source_gap = native.curve_endpoint_gap(source)
 
         def written(a, b, position, closing):
             """Where the controller is after the stretch a..b written from ``position``; None without exact words."""
@@ -6128,6 +6165,7 @@ class PostEngine:
             )
             post.position_mm = position
             post.close_to_mm = start if closed and closing else None
+            post.circular_tolerance_reserve_mm = 0.0 if whole else source_gap
             try:
                 values = post.circular_values(piece)
             except ValueError:
@@ -6137,7 +6175,7 @@ class PostEngine:
             return tuple(values[0]) if self._says(values, post.close_to_mm, c.plane) else None
 
         try:
-            cuts = native.longest_pieces(
+            reason, cuts = native.plan_native_pieces(
                 c.sweep_rad, m.max_sweep_rad, self.lowering.max_segments_per_source, start, written
             )
         finally:
@@ -6146,7 +6184,7 @@ class PostEngine:
                     setattr(post, name, value)
                 elif hasattr(post, name):
                     delattr(post, name)
-        return ('lines_precision', None) if cuts is None else ('native', cuts)
+        return reason, cuts
 
     def _says(self, values, close_to, plane):
         """Whether a post's (end, centre offsets) for one piece of an arc or helix are values its words can say, with

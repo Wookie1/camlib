@@ -8,7 +8,7 @@ import unittest
 
 from camlib.motion import Arc, Helix, Line, Motion
 from camlib.post import LoweringOptions, post_program
-from camlib.postprocessor import native
+from camlib.postprocessor import PostEngine, native
 from test_post import fixture
 from test_rust_post import rust_program
 
@@ -143,6 +143,130 @@ class ArcPieces(unittest.TestCase):
 
     def raises(self, *_):
         raise TypeError('mine')
+
+    def _single_curve_program(self, curve, *, geom_tol=None):
+        program, machine = fixture()
+        if geom_tol is not None:
+            program = replace(program, tolerance_mm=geom_tol)
+        events = list(program.events)
+        i = next(k for k, e in enumerate(events) if isinstance(e, Motion))
+        seq = [Motion(1, 'pocket', 't1', curve, 1200)]
+        if curve.end != (5.0, 0.0, 3.0):
+            seq.append(Motion(2, 'pocket', 't1', Line(curve.end, (5.0, 0.0, 3.0)), 1200))
+        events[i : i + 1] = seq
+        return replace(program, events=tuple(events)), machine
+
+    def _run_python_engine(self, program, machine, lowering):
+        engine = PostEngine(machine, lowering=lowering)
+        chunks = [engine.begin(program)]
+        chunks.extend(engine.consume_events(program.events))
+        chunks.append(engine.finish())
+        return ''.join(c.text for c in chunks), chunks, dict(engine.arc_output)
+
+    def test_semicircle_with_150_degree_limit_takes_equal_90_degree_native_split(self):
+        # #895 (1): equal-angle split (0.5 = 90 deg) falls between the 32 stretch
+        # samples of 150 deg / 180 deg and must still be tried.
+        semicircle = Arc((5.0, 0.0, 3.0), (-5.0, 0.0, 3.0), (0.0, 0.0, 3.0), math.pi)
+        for chord_tol in (0.0001, 0.0005):
+            with self.subTest(chord_tol=chord_tol):
+                program, machine = self._single_curve_program(semicircle)
+                machine = replace(
+                    machine,
+                    decimals=3,
+                    tolerance_mm=0.001,
+                    max_sweep_rad=math.radians(150),
+                    dialect=replace(machine.dialect, radius_tolerance_mm=0.0),
+                )
+                lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=chord_tol)
+                py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+                rust = rust_program(program, machine, lowering=lowering)
+                self.assertEqual(rust['program'], py_text)
+                self.assertEqual(rust['arc_output'], py_counts)
+                self.assertEqual(py_counts['native'], 1)
+                self.assertEqual(py_counts['lines_precision'], 0)
+                arcs = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Arc)]
+                self.assertEqual(len(arcs), 2)
+
+    def test_long_256_turn_helix_completes_within_segment_budget(self):
+        # #895 (2): forward construction of a 512-piece helix must not exhaust
+        # the 256-retry backtracking budget.
+        helix = Helix((5.0, 0.0, 3.0), (5.0, 0.0, -22.6), (0.0, 0.0, 3.0), 256 * math.tau)
+        program, machine = self._single_curve_program(helix)
+        machine = replace(machine, decimals=3, tolerance_mm=0.01, max_sweep_rad=math.pi, helices=True)
+        lowering = LoweringOptions(native_arcs=True, max_segments_per_source=600)
+        py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+        rust = rust_program(program, machine, lowering=lowering)
+        self.assertEqual(rust['program'], py_text)
+        self.assertEqual(rust['arc_output'], py_counts)
+        self.assertEqual(py_counts['native'], 1)
+        helices = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Helix)]
+        self.assertEqual(len(helices), 512)
+
+    def test_split_piece_search_reserves_source_endpoint_gap(self):
+        # #895 (3): independent certification charges diff + endpoint_gap on
+        # split pieces; the search and formatter must reserve endpoint_gap so
+        # accepted splits never fail certification.
+        arc = Arc((5.0, 0.0, 3.0), (3.503301, 3.567475, 3.0), (0.0, 0.0, 3.0), math.radians(45.52))
+        for traverse in (None, 6000.0):
+            with self.subTest(traverse_feed_mm_min=traverse):
+                program, machine = self._single_curve_program(arc)
+                machine = replace(
+                    machine,
+                    decimals=3,
+                    tolerance_mm=0.001,
+                    traverse_feed_mm_min=traverse,
+                    dialect=replace(machine.dialect, radius_tolerance_mm=0.0),
+                )
+                lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0005)
+                py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+                rust = rust_program(program, machine, lowering=lowering)
+                self.assertEqual(rust['program'], py_text)
+                self.assertEqual(rust['arc_output'], py_counts)
+                for chunk in chunks:
+                    for check in json.loads(chunk.raw).get('checked', []):
+                        if check.get('motion') is not None:
+                            self.assertLessEqual(check['deviation_bound_mm'], 0.001)
+
+        # Larger endpoint gap where no split native piece fits within tol - gap:
+        # falls back cleanly to certified lines in both posts.
+        angle = math.radians(45.52)
+        gapped_end = (5.0 * math.cos(angle) + 0.0006, 5.0 * math.sin(angle) + 0.0005, 3.0)
+        gapped = Arc((5.0, 0.0, 3.0), gapped_end, (0.0, 0.0, 3.0), angle)
+        program, machine = self._single_curve_program(gapped, geom_tol=0.001)
+        machine = replace(
+            machine,
+            decimals=3,
+            tolerance_mm=0.002,
+            dialect=replace(machine.dialect, radius_tolerance_mm=0.0),
+        )
+        lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0001)
+        py_text, _, py_counts = self._run_python_engine(program, machine, lowering)
+        rust = rust_program(program, machine, lowering=lowering)
+        self.assertEqual(rust['program'], py_text)
+        self.assertEqual(rust['arc_output'], py_counts)
+        self.assertEqual(py_counts['lines_precision'], 1)
+        self.assertEqual(py_counts['native'], 0)
+
+    def test_sweep_exceeding_segment_budget_reports_lines_machine_in_both_posts(self):
+        # #895 (4): when fewest required native blocks exceeds max_segments_per_source,
+        # both Rust and Python must report lines_machine (not lines_precision).
+        end = (5.0 * math.cos(0.05), 5.0 * math.sin(0.05), 3.0)
+        arc = Arc((5.0, 0.0, 3.0), end, (0.0, 0.0, 3.0), 0.05)
+        program, machine = self._single_curve_program(arc)
+        machine = replace(machine, decimals=3, tolerance_mm=0.01, max_sweep_rad=0.03)
+        lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0025, max_segments_per_source=1)
+        py_text, _, py_counts = self._run_python_engine(program, machine, lowering)
+        rust = rust_program(program, machine, lowering=lowering)
+        self.assertEqual(rust['program'], py_text)
+        self.assertEqual(rust['arc_output'], py_counts)
+        self.assertEqual(py_counts['lines_machine'], 1)
+        self.assertEqual(py_counts['lines_precision'], 0)
+
+        # Also check max_sweep_rad > tau (capped at one full turn per block):
+        # a 1.5-turn helix with max_segments_per_source=1 exceeds the 1-turn cap
+        # -> lines_machine in both posts (and exceeds segment_count if lowered).
+        reason, cuts = native.plan_native_pieces(3.0 * math.pi, 10.0, 1, (0.0, 0.0, 0.0), lambda *a: (1.0, 0.0, 0.0))
+        self.assertEqual((reason, cuts), ('lines_machine', None))
 
 
 if __name__ == '__main__':

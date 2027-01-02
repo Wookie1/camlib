@@ -919,6 +919,75 @@ class RustLncX7PostTest(unittest.TestCase):
         self.assertNotIn("G18\n", rs_syn["program"])
         self.assertNotIn("G19\n", rs_syn["program"])
 
+    def test_g18_arc_with_endpoint_gap_matches_python_and_rust_lookahead(self):
+        # #895 (3): X7Lookahead::plan_native_curve must reserve the unsplit
+        # source curve's endpoint_gap on split pieces just like Engine and
+        # PostEngine so the header ZMIN and emitted blocks stay byte-identical.
+        em6 = flat("em6", 6.0)
+        start = (0.0, 0.0, 20.0)
+        arc_start = (5.0, 0.0, 3.0)
+        arc_end = (3.503301, 0.0, -0.567475)
+        events = (
+            WorkOffset(1),
+            ToolChange(em6.id, 1, 1, start),
+            Spindle(6000, "cw"),
+            Coolant("flood"),
+            Motion(1, "arc-gap", em6.id, Line(start, (5.0, 0.0, 20.0)), None, kind="rapid"),
+            Motion(2, "arc-gap", em6.id, Line((5.0, 0.0, 20.0), arc_start), 1000.0, kind="plunge"),
+            Motion(
+                3,
+                "arc-gap",
+                em6.id,
+                Arc(arc_start, arc_end, (0.0, 0.0, 3.0), math.radians(45.52), plane="xz"),
+                600.0,
+                kind="cut",
+            ),
+            Motion(4, "arc-gap", em6.id, Line(arc_end, (arc_end[0], 0.0, 20.0)), 3000.0, kind="retract"),
+            Coolant("off"),
+            Spindle(0, "cw"),
+        )
+        p_gap, _ = program((em6,), events, start=start)
+        p_gap = replace(p_gap, tolerance_mm=1e-6)
+        x7 = x7_module()
+        table = (ToolSetting.for_tool(em6, number=1, length_register=1, position_after_mm=start),)
+        m_gap = x7.define_x7_machine(
+            "X7 program test",
+            table,
+            m_codes=OEM,
+            arc_radius_tolerance_mm=0.0,
+            tolerance_mm=0.001,
+            work_to_machine=WorkFrame(),
+            linear_xy_rapids=True,
+            **{**SETTINGS, "max_tool_number": 99},
+        )
+        low = LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0005)
+        from camlib.post import post_events
+
+        def posted(**known):
+            post = type("Pass", (x7.X7Post,), known)
+            chunks = post_events(p_gap, p_gap.events, machine=m_gap, post=post, decoder=x7.X7Decoder, lowering=low)
+            return "".join(c.text for c in chunks)
+
+        ops, spindles = [], []
+        draft = posted(tool_zmin={}, record_ops=ops, record_spindles=spindles)
+        py_text = posted(
+            tool_zmin=x7.tool_zmin(draft),
+            tool_ops=tuple(ops),
+            tool_spindles=tuple(spindles),
+        )
+        rs = json.loads(
+            native.post_program(
+                json.dumps(
+                    dict(
+                        program=p_gap.to_dict(),
+                        machine=m_gap.to_dict(),
+                        lowering=asdict(low),
+                    )
+                )
+            )
+        )
+        self.assertEqual(rs["program"], py_text)
+
     def test_refusals_match_python_and_rust(self):
         from test_drill_cycles import job as drill_job
         from test_tapping import job as tap_job, tapping

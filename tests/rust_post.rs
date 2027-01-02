@@ -1234,3 +1234,177 @@ fn a_thread_lead_is_written_to_the_decimals_the_control_reads_it_to() {
         assert!(error.contains("thread_lead_decimals"), "{places}: {error}");
     }
 }
+
+#[test]
+fn arc_piece_search_regressions_issue_895() {
+    use std::f64::consts::{PI, TAU};
+
+    let make_input = |curve: Value, end: [f64; 3], geom_tol: f64| -> Value {
+        let f = fixture();
+        let events = serde_json::json!([
+            {"kind": "work_offset", "number": 1},
+            {"kind": "tool_change", "tool": "mill4", "number": 7, "length_register": 9,
+             "position_after_mm": [0., 0., 8.]},
+            {"kind": "spindle", "rpm": 12000., "direction": "cw"},
+            {"kind": "motion", "motion": {"id": 1, "operation": "arcs", "tool": "mill4", "kind": "cut",
+                "feed_mm_min": 1200.,
+                "curve": {"kind": "line", "start": [0., 0., 8.], "end": [5., 0., 3.]}}},
+            {"kind": "motion", "motion": {"id": 2, "operation": "arcs", "tool": "mill4", "kind": "cut",
+                "feed_mm_min": 1200., "curve": curve}},
+            {"kind": "motion", "motion": {"id": 3, "operation": "arcs", "tool": "mill4", "kind": "cut",
+                "feed_mm_min": 1200.,
+                "curve": {"kind": "line", "start": end, "end": [5., 0., 3.]}}},
+        ]);
+        serde_json::json!({
+            "machine": f["machine"],
+            "program": {
+                "version": 1, "id": "issue-895", "revision": "1", "units": "mm",
+                "tolerance_mm": geom_tol, "frame": f["frame"],
+                "initial_position_mm": [0., 0., 8.],
+                "tools": [f["manifest"]["tools"][0]], "events": events,
+            },
+        })
+    };
+    let run = |input: &Value| -> Value {
+        let raw = camlib::gcode::post_program(&input.to_string(), &AtomicBool::new(false)).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    // 1. 5 mm semicircle, 150-degree machine limit, 3 decimals, zero radius tolerance,
+    //    0.001 mm output tolerance: must find the 2-arc equal split for both chord budgets.
+    for chord_tol in [0.0001, 0.0005] {
+        let mut input = make_input(
+            serde_json::json!({
+                "kind": "arc", "start": [5., 0., 3.], "end": [-5., 0., 3.],
+                "center": [0., 0., 3.], "plane": "xy", "sweep_rad": PI
+            }),
+            [-5., 0., 3.],
+            1e-6,
+        );
+        input["machine"]["decimals"] = 3.into();
+        input["machine"]["tolerance_mm"] = 0.001.into();
+        input["machine"]["max_sweep_rad"] = 150_f64.to_radians().into();
+        input["machine"]["dialect"]["radius_tolerance_mm"] = 0.0.into();
+        input["lowering"] = serde_json::json!({
+            "chord_tolerance_mm": chord_tol,
+            "max_segments_per_source": 1000,
+            "max_total_segments": 10000,
+            "native_arcs": true
+        });
+        let report = run(&input);
+        let program = report["program"].as_str().unwrap();
+        let arc_lines = program
+            .lines()
+            .filter(|l| l.starts_with("G2 ") || l.starts_with("G3 "))
+            .count();
+        assert_eq!(arc_lines, 2, "chord_tol={chord_tol}:\n{program}");
+        assert_eq!(report["arc_output"]["native"], 1);
+        assert_eq!(report["arc_output"]["lines_precision"], 0);
+    }
+
+    // 2. 256-turn helix, 180-degree machine limit, max_segments_per_source=600 -> 512 native blocks.
+    {
+        let mut input = make_input(
+            serde_json::json!({
+                "kind": "helix", "start": [5., 0., 3.], "end": [5., 0., -22.6],
+                "center": [0., 0., 3.], "plane": "xy", "sweep_rad": 256. * TAU
+            }),
+            [5., 0., -22.6],
+            1e-6,
+        );
+        input["machine"]["decimals"] = 3.into();
+        input["machine"]["tolerance_mm"] = 0.01.into();
+        input["machine"]["max_sweep_rad"] = PI.into();
+        input["machine"]["helices"] = true.into();
+        input["lowering"] = serde_json::json!({
+            "chord_tolerance_mm": 0.0025,
+            "max_segments_per_source": 600,
+            "max_total_segments": 10000,
+            "native_arcs": true
+        });
+        let report = run(&input);
+        let program = report["program"].as_str().unwrap();
+        let helix_lines = program
+            .lines()
+            .filter(|l| l.starts_with("G2 ") || l.starts_with("G3 "))
+            .count();
+        assert_eq!(helix_lines, 512);
+        assert_eq!(report["arc_output"]["native"], 1);
+    }
+
+    // 3. 45.52-degree arc with endpoint gap at 3 decimals and 0.001 mm tolerance:
+    //    must reserve endpoint_gap so accepted pieces never fail certification.
+    {
+        let mut input = make_input(
+            serde_json::json!({
+                "kind": "arc", "start": [5., 0., 3.], "end": [3.503301, 3.567475, 3.],
+                "center": [0., 0., 3.], "plane": "xy", "sweep_rad": 45.52_f64.to_radians()
+            }),
+            [3.503301, 3.567475, 3.],
+            1e-6,
+        );
+        input["machine"]["decimals"] = 3.into();
+        input["machine"]["tolerance_mm"] = 0.001.into();
+        input["machine"]["dialect"]["radius_tolerance_mm"] = 0.0.into();
+        input["lowering"] = serde_json::json!({
+            "chord_tolerance_mm": 0.0005,
+            "max_segments_per_source": 1000,
+            "max_total_segments": 10000,
+            "native_arcs": true
+        });
+        let report = run(&input);
+        assert!(report["program"].as_str().is_some());
+    }
+    // Larger endpoint gap where no split native piece fits within tol - gap:
+    // falls back cleanly to certified lines instead of failing certification.
+    {
+        let angle = 45.52_f64.to_radians();
+        let end = [5. * angle.cos() + 0.0006, 5. * angle.sin() + 0.0005, 3.];
+        let mut input = make_input(
+            serde_json::json!({
+                "kind": "arc", "start": [5., 0., 3.], "end": end,
+                "center": [0., 0., 3.], "plane": "xy", "sweep_rad": angle
+            }),
+            end,
+            0.001,
+        );
+        input["machine"]["decimals"] = 3.into();
+        input["machine"]["tolerance_mm"] = 0.002.into();
+        input["machine"]["dialect"]["radius_tolerance_mm"] = 0.0.into();
+        input["lowering"] = serde_json::json!({
+            "chord_tolerance_mm": 0.0001,
+            "max_segments_per_source": 1000,
+            "max_total_segments": 10000,
+            "native_arcs": true
+        });
+        let report = run(&input);
+        assert_eq!(report["arc_output"]["lines_precision"], 1);
+        assert_eq!(report["arc_output"]["native"], 0);
+    }
+
+    // 4. 0.05 rad arc, 0.03 rad machine limit, 1 permitted segment -> lines_machine.
+    {
+        let end = [5. * 0.05_f64.cos(), 5. * 0.05_f64.sin(), 3.];
+        let mut input = make_input(
+            serde_json::json!({
+                "kind": "arc", "start": [5., 0., 3.], "end": end,
+                "center": [0., 0., 3.], "plane": "xy", "sweep_rad": 0.05
+            }),
+            end,
+            1e-6,
+        );
+        input["machine"]["decimals"] = 3.into();
+        input["machine"]["tolerance_mm"] = 0.01.into();
+        input["machine"]["max_sweep_rad"] = 0.03.into();
+        input["lowering"] = serde_json::json!({
+            "chord_tolerance_mm": 0.0025,
+            "max_segments_per_source": 1,
+            "max_total_segments": 10000,
+            "native_arcs": true
+        });
+        let report = run(&input);
+        assert_eq!(report["arc_output"]["lines_machine"], 1);
+        assert_eq!(report["arc_output"]["lines_precision"], 0);
+        assert_eq!(report["arc_output"]["native"], 0);
+    }
+}
