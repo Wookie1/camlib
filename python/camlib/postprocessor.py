@@ -3437,16 +3437,8 @@ class GCodePost(PostProcessor):
         at the machine's decimals. Only valid for a formatter that writes these
         values as the standard one does."""
         setup = getattr(self, 'setup_tolerance_mm', None)
-        base_tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
+        tolerance = self.machine.tolerance_mm if setup is None else min(self.machine.tolerance_mm, setup)
         reserve = getattr(self, 'circular_tolerance_reserve_mm', 0.0)
-        if reserve:
-            tolerance = base_tolerance - reserve
-            while tolerance > 0.0 and tolerance + reserve > base_tolerance:
-                tolerance = math.nextafter(tolerance, 0.0)
-            if tolerance < 1e-9:
-                raise ValueError('source endpoint gap leaves no output tolerance for split circular piece')
-        else:
-            tolerance = base_tolerance
         pos = tuple(self.position_mm)
         close_to = getattr(self, 'close_to_mm', None)
         # As text, which tells -0.0 from 0.0: the position's own zero comes back
@@ -3461,6 +3453,7 @@ class GCodePost(PostProcessor):
                 curve.sweep_rad,
                 pos,
                 tolerance,
+                reserve,
                 self.geometry_tolerance_mm,
                 close_to,
             )
@@ -3481,6 +3474,7 @@ class GCodePost(PostProcessor):
                 self.machine.max_sweep_rad,
                 self.machine.dialect.arc_word_mismatch_mm,
                 close_to,
+                reserve,
             )
         except ValueError as error:
             if setup is not None and setup < self.machine.tolerance_mm:

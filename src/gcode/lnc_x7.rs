@@ -628,24 +628,18 @@ fn plan_native_curve(
     let closed = post_lowering::closed_axes(c).is_some();
     let source_gap = crate::post::endpoint_gap(c);
     let words = |range: [f64; 2], position: Vec3, closing: bool| {
-        let piece_tol = if range == [0., 1.] {
-            tol
-        } else {
-            post_lowering::remaining_tolerance(tol, source_gap).ok_or_else(|| {
-                "source endpoint gap leaves no output tolerance for split circular piece"
-                    .to_string()
-            })?
-        };
-        crate::post_rounding::circular_words_closing(
+        let reserve = if range == [0., 1.] { 0. } else { source_gap };
+        crate::post_rounding::circular_words_with_reserve(
             &post_lowering::native_sub_curve(&prepared, range)?,
             position,
             1.0,
             machine.decimals as usize,
             geometry_tolerance,
-            piece_tol,
+            tol,
             rad_tol,
             machine.max_sweep_rad,
             (closed && closing).then_some(start),
+            reserve,
         )
     };
     let cuts = post_lowering::longest_pieces(

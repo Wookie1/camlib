@@ -170,6 +170,7 @@ struct Question {
     decimals: usize,
     geometry_tolerance: u64,
     output_tolerance: u64,
+    error_reserve_mm: u64,
     radius_tolerance: [u64; 3],
     max_sweep_rad: u64,
     close_to: Option<[u64; 3]>,
@@ -187,6 +188,7 @@ impl Question {
         radius_tolerance: RadiusTolerance,
         max_sweep_rad: f64,
         close_to: Option<Vec3>,
+        error_reserve_mm: f64,
     ) -> Self {
         let plane_id = |p: crate::motion::Plane| match p {
             crate::motion::Plane::Xy => 0,
@@ -243,6 +245,7 @@ impl Question {
             decimals,
             geometry_tolerance: geometry_tolerance.to_bits(),
             output_tolerance: output_tolerance.to_bits(),
+            error_reserve_mm: error_reserve_mm.to_bits(),
             radius_tolerance: [
                 radius_tolerance.absolute_mm.to_bits(),
                 radius_tolerance.relative.to_bits(),
@@ -351,6 +354,43 @@ pub fn circular_words_closing(
     max_sweep_rad: f64,
     close_to: Option<Vec3>,
 ) -> Result<(Vec3, Vec3), String> {
+    circular_words_with_reserve(
+        source,
+        start,
+        unit,
+        decimals,
+        geometry_tolerance,
+        output_tolerance,
+        radius_tolerance,
+        max_sweep_rad,
+        close_to,
+        0.,
+    )
+}
+
+/// Like `circular_words_closing`, also reserving `error_reserve_mm` (the
+/// unsplit source curve's `endpoint_gap`, charged by `IntentChecker` on split
+/// native pieces) against `output_tolerance`: accepted candidates satisfy
+/// `error + error_reserve_mm <= output_tolerance` while keeping
+/// `output_tolerance` itself at the machine's configured tolerance.
+#[allow(clippy::too_many_arguments)]
+pub fn circular_words_with_reserve(
+    source: &Curve,
+    start: Vec3,
+    unit: f64,
+    decimals: usize,
+    geometry_tolerance: f64,
+    output_tolerance: f64,
+    radius_tolerance: RadiusTolerance,
+    max_sweep_rad: f64,
+    close_to: Option<Vec3>,
+    error_reserve_mm: f64,
+) -> Result<(Vec3, Vec3), String> {
+    let error_reserve_mm = if error_reserve_mm == 0. {
+        0.
+    } else {
+        error_reserve_mm
+    };
     type Answer = Result<(Vec3, Vec3), String>;
     thread_local! {
         static LAST: std::cell::RefCell<Option<(Question, Answer)>> = const { std::cell::RefCell::new(None) };
@@ -365,6 +405,7 @@ pub fn circular_words_closing(
         radius_tolerance,
         max_sweep_rad,
         close_to,
+        error_reserve_mm,
     );
     if let Some(answer) = LAST.with(|last| {
         last.borrow()
@@ -383,6 +424,7 @@ pub fn circular_words_closing(
         radius_tolerance,
         max_sweep_rad,
         close_to,
+        error_reserve_mm,
     );
     LAST.with(|last| *last.borrow_mut() = Some((question, answer.clone())));
     answer
@@ -399,15 +441,21 @@ fn choose_circular_words(
     radius_tolerance: RadiusTolerance,
     max_sweep_rad: f64,
     close_to: Option<Vec3>,
+    error_reserve_mm: f64,
 ) -> Result<(Vec3, Vec3), String> {
     if ![1., 25.4].contains(&unit)
         || !(2..=9).contains(&decimals)
         || !output_tolerance.is_finite()
         || !(1e-9..=0.1).contains(&output_tolerance)
+        || !error_reserve_mm.is_finite()
+        || error_reserve_mm < 0.
         || !radius_tolerance.valid()
         || start.iter().any(|v| !v.is_finite() || v.abs() > 1e6)
     {
         return Err("invalid circular word rounding parameters".into());
+    }
+    if error_reserve_mm > output_tolerance {
+        return Err("source endpoint gap exceeds output tolerance for split circular piece".into());
     }
     source.prepare(geometry_tolerance)?;
     let (center, plane, sweep, helix) = match source {
@@ -553,7 +601,7 @@ fn choose_circular_words(
         };
         curve.prepare(closes_within).ok()?;
         let error = curve_difference(source, &curve, geometry_tolerance).ok()?;
-        (error <= output_tolerance).then_some(error)
+        (error + error_reserve_mm <= output_tolerance).then_some(error)
     };
     let assess = |end: Vec3, offsets: Vec3| -> Option<f64> {
         let radii = arc_radii(
@@ -656,7 +704,9 @@ fn choose_circular_words(
             // output budget or current best cannot improve `best`.
             if inner_safe {
                 let d_end = end_distance(eu, ev);
-                if d_end > output_tolerance || best.as_ref().is_some_and(|b| d_end >= b.0) {
+                if d_end + error_reserve_mm > output_tolerance
+                    || best.as_ref().is_some_and(|b| d_end >= b.0)
+                {
                     continue;
                 }
             }
@@ -752,8 +802,9 @@ fn choose_circular_words(
         // radius-consistent lattice pairs are sparse, but within the output
         // budget there are typically many. Every candidate is still assessed
         // against the full source curve and output tolerance.
-        let steps = (4. * output_tolerance / step).ceil().clamp(2., 64.) as i32;
-        let reach = (output_tolerance / step).ceil().clamp(2., 6.) as i32;
+        let room = (output_tolerance - error_reserve_mm).max(0.);
+        let steps = (4. * room / step).ceil().clamp(2., 64.) as i32;
+        let reach = (room / step).ceil().clamp(2., 6.) as i32;
         let span = (2 * reach + 1) as usize;
         let mut eu_wide = [(0., None); 13];
         let mut ev_wide = [(0., None); 13];
@@ -789,7 +840,9 @@ fn choose_circular_words(
                 let inner_safe = projected[0].abs().max(projected[1].abs()) + pad < grid_cap;
                 if inner_safe {
                     let d_end = end_distance(eu, ev);
-                    if d_end > output_tolerance || best.as_ref().is_some_and(|b| d_end >= b.0) {
+                    if d_end + error_reserve_mm > output_tolerance
+                        || best.as_ref().is_some_and(|b| d_end >= b.0)
+                    {
                         continue;
                     }
                 }
@@ -1551,10 +1604,43 @@ mod tests {
             plane: Plane::Xy,
             sweep_rad: PI / 2.,
         };
-        let q0 = Question::new(&base, [1., 0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI, None);
-        let q_neg0 = Question::new(&base, [1., -0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI, None);
+        let q0 = Question::new(
+            &base,
+            [1., 0., 0.],
+            1.,
+            3,
+            1e-5,
+            0.01,
+            ABS_0_005,
+            PI,
+            None,
+            0.,
+        );
+        let q_neg0 = Question::new(
+            &base,
+            [1., -0., 0.],
+            1.,
+            3,
+            1e-5,
+            0.01,
+            ABS_0_005,
+            PI,
+            None,
+            0.,
+        );
         assert_ne!(q0, q_neg0);
-        let q_dec = Question::new(&base, [1., 0., 0.], 1., 4, 1e-5, 0.01, ABS_0_005, PI, None);
+        let q_dec = Question::new(
+            &base,
+            [1., 0., 0.],
+            1.,
+            4,
+            1e-5,
+            0.01,
+            ABS_0_005,
+            PI,
+            None,
+            0.,
+        );
         assert_ne!(q0, q_dec);
         let q_tol = Question::new(
             &base,
@@ -1566,6 +1652,7 @@ mod tests {
             WRITES_0_005,
             PI,
             None,
+            0.,
         );
         assert_ne!(q0, q_tol);
         let q_close = Question::new(
@@ -1578,9 +1665,34 @@ mod tests {
             ABS_0_005,
             PI,
             Some([1., 0., 0.]),
+            0.,
         );
         assert_ne!(q0, q_close);
-        let q_same = Question::new(&base, [1., 0., 0.], 1., 3, 1e-5, 0.01, ABS_0_005, PI, None);
+        let q_reserve = Question::new(
+            &base,
+            [1., 0., 0.],
+            1.,
+            3,
+            1e-5,
+            0.01,
+            ABS_0_005,
+            PI,
+            None,
+            1e-6,
+        );
+        assert_ne!(q0, q_reserve);
+        let q_same = Question::new(
+            &base,
+            [1., 0., 0.],
+            1.,
+            3,
+            1e-5,
+            0.01,
+            ABS_0_005,
+            PI,
+            None,
+            0.,
+        );
         assert_eq!(q0, q_same);
     }
 
@@ -1882,7 +1994,7 @@ mod tests {
             let out_tol = [0.005, 0.01, 0.02][case % 3];
             let max_sweep = [PI, TAU][case % 2];
             let fast = choose_circular_words(
-                &source, actual, unit, decimals, 1e-5, out_tol, tol, max_sweep, None,
+                &source, actual, unit, decimals, 1e-5, out_tol, tol, max_sweep, None, 0.,
             );
             let brute = reference_choose_circular_words(
                 &source, actual, unit, decimals, 1e-5, out_tol, tol, max_sweep,
@@ -1950,7 +2062,7 @@ mod tests {
             ];
             for tol in tols {
                 let fast = choose_circular_words(
-                    &source, actual, unit, decimals, 1e-5, 0.01, tol, PI, None,
+                    &source, actual, unit, decimals, 1e-5, 0.01, tol, PI, None, 0.,
                 );
                 let brute = reference_choose_circular_words(
                     &source, actual, unit, decimals, 1e-5, 0.01, tol, PI,

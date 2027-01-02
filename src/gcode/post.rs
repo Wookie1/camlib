@@ -2672,16 +2672,10 @@ impl DefaultPost {
             .position_mm
             .ok_or("arc without a decoded start position")?;
         let m = &self.machine;
-        let base = self
+        let tolerance = self
             .setup_tolerance_mm
             .map_or(m.tolerance_mm, |s| m.tolerance_mm.min(s));
-        let tolerance =
-            crate::post_lowering::remaining_tolerance(base, self.circular_tolerance_reserve_mm)
-                .ok_or_else(|| {
-                    "source endpoint gap leaves no output tolerance for split circular piece"
-                        .to_string()
-                })?;
-        crate::post_rounding::circular_words_closing(
+        crate::post_rounding::circular_words_with_reserve(
             curve,
             position,
             m.unit(),
@@ -2695,6 +2689,7 @@ impl DefaultPost {
             },
             m.max_sweep_rad,
             self.close_to_mm,
+            self.circular_tolerance_reserve_mm,
         )
         .map_err(|error| {
             if let Some(setup) = self.setup_tolerance_mm

@@ -268,6 +268,84 @@ class ArcPieces(unittest.TestCase):
         reason, cuts = native.plan_native_pieces(3.0 * math.pi, 10.0, 1, (0.0, 0.0, 0.0), lambda *a: (1.0, 0.0, 0.0))
         self.assertEqual((reason, cuts), ('lines_machine', None))
 
+    def test_42_degree_full_circle_keeps_10_native_arcs_without_starving_retry_budget(self):
+        # #895 review (1): pure 32-step DFS with separate equal fallback preserves
+        # the 10-arc native split under both tight (10) and wide (600) budgets.
+        circle = Arc((5.0, 0.0, 3.0), (5.0, 0.0, 3.0), (0.0, 0.0, 3.0), math.tau)
+        for budget in (10, 600):
+            with self.subTest(budget=budget):
+                program, machine = self._single_curve_program(circle)
+                machine = replace(
+                    machine,
+                    decimals=3,
+                    tolerance_mm=0.002,
+                    max_sweep_rad=math.radians(42),
+                )
+                lowering = LoweringOptions(
+                    native_arcs=True,
+                    chord_tolerance_mm=0.0001,
+                    max_segments_per_source=budget,
+                )
+                py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+                rust = rust_program(program, machine, lowering=lowering)
+                self.assertEqual(rust['program'], py_text)
+                self.assertEqual(rust['arc_output'], py_counts)
+                self.assertEqual(py_counts['native'], 1)
+                self.assertEqual(py_counts['lines_precision'], 0)
+                arcs = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Arc)]
+                self.assertEqual(len(arcs), 10)
+                self.assertEqual(arcs[-1].end, arcs[0].start)
+
+    def test_minimum_tolerance_semicircle_with_fp_endpoint_gap_stays_two_native_arcs(self):
+        # #895 review (2): at minimum tolerance_mm=1e-9 and 9 decimals, a ~6.12e-16
+        # floating-point endpoint gap must not reject valid native split pieces.
+        semicircle = Arc((5.0, 0.0, 3.0), (-5.0, 0.0, 3.0), (0.0, 0.0, 3.0), math.pi)
+        program, machine = self._single_curve_program(semicircle)
+        machine = replace(
+            machine,
+            decimals=9,
+            tolerance_mm=1e-9,
+            max_sweep_rad=math.radians(90),
+        )
+        lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=5e-10)
+        py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+        rust = rust_program(program, machine, lowering=lowering)
+        self.assertEqual(rust['program'], py_text)
+        self.assertEqual(rust['arc_output'], py_counts)
+        self.assertEqual(py_counts['native'], 1)
+        self.assertEqual(py_counts['lines_precision'], 0)
+        arcs = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Arc)]
+        self.assertEqual(len(arcs), 2)
+
+    def test_110_degree_full_circle_finds_four_equal_90_degree_native_arcs(self):
+        # #895 review (3): reserved equal-split fallback finds the four equal 90-deg
+        # arcs even when DFS backtracking on the first angles spends its budget.
+        circle = Arc((5.0, 0.0, 3.0), (5.0, 0.0, 3.0), (0.0, 0.0, 3.0), math.tau)
+        for budget in (4, 600):
+            with self.subTest(budget=budget):
+                program, machine = self._single_curve_program(circle)
+                machine = replace(
+                    machine,
+                    decimals=3,
+                    tolerance_mm=0.005,
+                    max_sweep_rad=math.radians(110),
+                    dialect=replace(machine.dialect, radius_tolerance_mm=0.0),
+                )
+                lowering = LoweringOptions(
+                    native_arcs=True,
+                    chord_tolerance_mm=0.0001,
+                    max_segments_per_source=budget,
+                )
+                py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+                rust = rust_program(program, machine, lowering=lowering)
+                self.assertEqual(rust['program'], py_text)
+                self.assertEqual(rust['arc_output'], py_counts)
+                self.assertEqual(py_counts['native'], 1)
+                self.assertEqual(py_counts['lines_precision'], 0)
+                arcs = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Arc)]
+                self.assertEqual(len(arcs), 4)
+                self.assertEqual(arcs[-1].end, arcs[0].start)
+
 
 if __name__ == '__main__':
     unittest.main()

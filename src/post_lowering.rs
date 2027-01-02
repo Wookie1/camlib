@@ -330,23 +330,6 @@ pub(crate) fn native_sub_curve(prepared: &PreparedCurve, range: [f64; 2]) -> Res
 pub fn native_piece(curve: &Curve, range: [f64; 2], tolerance_mm: f64) -> Result<Curve, String> {
     native_sub_curve(&curve.prepare(tolerance_mm)?, range)
 }
-/// Remaining circular word tolerance after reserving `reserve_mm` (the unsplit
-/// source curve's `endpoint_gap`, charged by `IntentChecker` on split native
-/// pieces). Returns `None` when the reserve leaves less than the rounding
-/// solver's minimum output tolerance (`1e-9` mm).
-pub fn remaining_tolerance(tolerance_mm: f64, reserve_mm: f64) -> Option<f64> {
-    if !tolerance_mm.is_finite() || !reserve_mm.is_finite() || reserve_mm < 0. {
-        return None;
-    }
-    if reserve_mm == 0. {
-        return (tolerance_mm >= 1e-9).then_some(tolerance_mm);
-    }
-    let mut room = tolerance_mm - reserve_mm;
-    while room > 0. && room + reserve_mm > tolerance_mm {
-        room = f64::from_bits(room.to_bits() - 1);
-    }
-    (room >= 1e-9).then_some(room)
-}
 /// Source endpoint gap (`post::endpoint_gap`) for circular word search reserve.
 pub fn curve_endpoint_gap(curve: &Curve) -> f64 {
     post::endpoint_gap(curve)
@@ -384,6 +367,7 @@ pub fn plan_native_pieces(
     if fewest > most {
         return Ok(NativePieces::ExceedsSweepLimit);
     }
+    let last = most.min(fewest + MORE_NATIVE_PIECES);
     let mut search = PieceSearch {
         // The longest stretch the sweep limit allows; the written sweep of a
         // block is held to the limit by the word search itself.
@@ -395,10 +379,22 @@ pub fn plan_native_pieces(
         left: WORD_SEARCHES,
         written: &mut written,
     };
-    for pieces in fewest..=most.min(fewest + MORE_NATIVE_PIECES) {
+    // Reserve one failed-probe slot for each distinct equal-angle fallback so
+    // DFS backtracking on earlier counts cannot starve the straight-line equal
+    // check, while keeping total failed probes strictly <= WORD_SEARCHES.
+    let mut reserved_equal = (fewest..=last).filter(|&p| search.needs_equal(p)).count() as u32;
+    for pieces in fewest..=last {
+        let equal = search.needs_equal(pieces);
         let mut cuts = Vec::new();
-        if search.cut(start, pieces, &mut cuts)? {
+        if search.cut(start, pieces, reserved_equal, &mut cuts)? {
             return Ok(NativePieces::Cuts(cuts));
+        }
+        if equal {
+            reserved_equal -= 1;
+            cuts.clear();
+            if search.equal_split(start, pieces, &mut cuts)? {
+                return Ok(NativePieces::Cuts(cuts));
+            }
         }
         if search.left == 0 {
             break;
@@ -432,7 +428,7 @@ struct PieceFrame {
     from: f64,
     position: Vec3,
     pieces: u64,
-    candidates: [f64; STRETCHES as usize + 1],
+    candidates: [f64; STRETCHES as usize],
     count: usize,
     next: usize,
 }
@@ -446,58 +442,33 @@ struct PieceSearch<'a, W> {
     written: &'a mut W,
 }
 impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch<'_, W> {
+    const ROUNDING: f64 = 1e-12;
+
+    /// Whether the equal subdivision `[1/pieces, 2/pieces, ..., 1.0]` is
+    /// distinct from the greedy `step == 0` chain of `cut`.
+    fn needs_equal(&self, pieces: u64) -> bool {
+        pieces > 1 && self.longest - 1. / pieces as f64 > Self::ROUNDING
+    }
+
     fn frame(&self, from: f64, position: Vec3, pieces: u64) -> PieceFrame {
-        const ROUNDING: f64 = 1e-12;
         let rest = 1. - from;
-        let all = rest <= self.longest + ROUNDING;
+        let all = rest <= self.longest + Self::ROUNDING;
         let top = if all { rest } else { self.longest };
-        let max_left = (pieces - 1) as f64 * (self.longest + ROUNDING);
-        // Include the equal subdivision of the remaining sweep so valid
-        // equal-angle splits that fall between the `STRETCHES` grid points
-        // are still tried, while preserving descending (longest-first) order.
-        let equal = (pieces > 1).then(|| from + rest / pieces as f64);
-        let mut equal_done = equal.is_none();
-        let mut candidates = [0.; STRETCHES as usize + 1];
+        let max_left = (pieces - 1) as f64 * (self.longest + Self::ROUNDING);
+        let mut candidates = [0.; STRETCHES as usize];
         let mut count = 0usize;
-        let push = |candidates: &mut [f64; STRETCHES as usize + 1], count: &mut usize, to: f64| {
-            let valid = if to == 1. {
-                to > from
-            } else {
-                to > from + ROUNDING && to < 1. - ROUNDING
-            };
-            if valid
-                && 1. - to <= max_left
-                && (*count == 0 || (candidates[*count - 1] - to).abs() > ROUNDING)
-            {
-                candidates[*count] = to;
-                *count += 1;
-            }
-        };
         for step in 0..STRETCHES {
             let to = if all && step == 0 {
                 1.
             } else {
                 from + top * (1. - f64::from(step) / f64::from(STRETCHES))
             };
-            if let Some(eq) = equal
-                && !equal_done
-                && eq >= to - ROUNDING
-            {
-                if (eq - to).abs() > ROUNDING {
-                    push(&mut candidates, &mut count, eq.min(from + top));
-                }
-                equal_done = true;
-            }
             // Shorter stretches leave more than the other pieces can take.
             if 1. - to > max_left {
                 break;
             }
-            push(&mut candidates, &mut count, to);
-        }
-        if let Some(eq) = equal
-            && !equal_done
-        {
-            push(&mut candidates, &mut count, eq.min(from + top));
+            candidates[count] = to;
+            count += 1;
         }
         PieceFrame {
             from,
@@ -508,8 +479,16 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
             next: 0,
         }
     }
-    /// Iteratively cut the curve from `0.` into at most `pieces` pieces.
-    fn cut(&mut self, start: Vec3, pieces: u64, cuts: &mut Vec<f64>) -> Result<bool, String> {
+
+    /// Iteratively cut the curve from `0.` into at most `pieces` pieces,
+    /// leaving at least `reserve` failed-probe slots for equal-angle fallbacks.
+    fn cut(
+        &mut self,
+        start: Vec3,
+        pieces: u64,
+        reserve: u32,
+        cuts: &mut Vec<f64>,
+    ) -> Result<bool, String> {
         let mut stack = vec![self.frame(0., start, pieces)];
         let mut reached = 0usize;
         while let Some(frame) = stack.last_mut() {
@@ -523,7 +502,7 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
             let from = frame.from;
             let position = frame.position;
             let rem_pieces = frame.pieces;
-            if self.left == 0 {
+            if self.left <= reserve {
                 return Ok(false);
             }
             let depth = cuts.len();
@@ -546,6 +525,36 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
             }
         }
         Ok(false)
+    }
+
+    /// Straight-line check of the equal subdivision `[1/pieces, ..., 1.0]`.
+    /// Forward hits cost zero retries; a failure costs one retry from `self.left`.
+    fn equal_split(
+        &mut self,
+        start: Vec3,
+        pieces: u64,
+        cuts: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        if self.left == 0 {
+            return Ok(false);
+        }
+        let mut from = 0.;
+        let mut position = start;
+        for k in 1..=pieces {
+            let to = if k == pieces {
+                1.
+            } else {
+                k as f64 / pieces as f64
+            };
+            let Some(end) = (self.written)([from, to], position, k == pieces && from > 0.)? else {
+                self.left -= 1;
+                return Ok(false);
+            };
+            cuts.push(to);
+            from = to;
+            position = end;
+        }
+        Ok(true)
     }
 }
 /// The sweeps of these cuts keep the limit, in no more pieces than
@@ -785,7 +794,7 @@ mod tests {
         assert_eq!(cuts[1], 1.);
 
         // Near-boundary case where step=1 is geometrically infeasible (90.1 deg
-        // limit on a semicircle) must still try equal=0.5 before breaking.
+        // limit on a semicircle) must still try equal=0.5.
         let tight = plan_native_pieces(
             PI,
             90.1_f64.to_radians(),
@@ -800,6 +809,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tight, NativePieces::Cuts(vec![0.5, 1.]));
+
+        // Even when DFS backtracking on early angles exhausts the DFS retry
+        // budget (110-deg full circle, fewest=4), the reserved equal-split
+        // fallback must still find the four equal 90-degree pieces.
+        let max_110 = 110_f64.to_radians();
+        let equal_four = plan_native_pieces(TAU, max_110, 4, [0., 0., 0.], |[a, b], _, _| {
+            let on_quarters = (a * 4. - (a * 4.).round()).abs() < 1e-12
+                && (b * 4. - (b * 4.).round()).abs() < 1e-12;
+            Ok((b < 1. || on_quarters).then_some([b, 0., 0.]))
+        })
+        .unwrap();
+        assert_eq!(equal_four, NativePieces::Cuts(vec![0.25, 0.5, 0.75, 1.]));
+
+        // Even if DFS and equal_split(4) both fail after exhausting DFS, the
+        // reserved slot for equal_split(5) still runs and succeeds.
+        let equal_five = plan_native_pieces(TAU, max_110, 10, [0., 0., 0.], |[a, b], _, _| {
+            let on_fifths = (a * 5. - (a * 5.).round()).abs() < 1e-12
+                && (b * 5. - (b * 5.).round()).abs() < 1e-12;
+            Ok((b < 1. || on_fifths).then_some([b, 0., 0.]))
+        })
+        .unwrap();
+        assert_eq!(equal_five, NativePieces::Cuts(vec![0.2, 0.4, 0.6, 0.8, 1.]));
     }
 
     #[test]
@@ -853,10 +884,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(bomb, NativePieces::NoExactWords);
-        // At pieces=512 (zero slack): 512 calls (1 None), then at pieces=513:
-        // 512 forward hits + at most 255 remaining retries.
+        // At pieces=512 (zero slack): 512 calls (1 None); at pieces=513:
+        // 512 forward DFS hits + <= 252 retries; plus three reserved straight-line
+        // equal_split passes (513 + 514 + 515).
         assert!(
-            bomb_calls <= 512 + 513 + WORD_SEARCHES as usize,
+            bomb_calls <= 512 + 513 + 513 + 514 + 515 + WORD_SEARCHES as usize,
             "bomb_calls={bomb_calls}"
         );
     }
@@ -891,18 +923,45 @@ mod tests {
     }
 
     #[test]
-    fn remaining_tolerance_guarantees_sum_within_tolerance() {
-        assert_eq!(remaining_tolerance(0.001, 0.), Some(0.001));
-        assert_eq!(remaining_tolerance(0.001, 0.001), None);
-        assert_eq!(remaining_tolerance(0.001, 0.001 - 5e-10), None);
-        for gap in [1e-16, 3e-10, 4.274726393815786e-7, 0.0005, 0.000999] {
-            let room = remaining_tolerance(0.001, gap).unwrap();
-            assert!(
-                room + gap <= 0.001,
-                "gap={gap}: room+gap={} > 0.001",
-                room + gap
-            );
-            assert!(room >= 1e-9);
-        }
+    fn circular_words_with_reserve_accepts_minimum_tolerance_with_fp_endpoint_gap() {
+        let semi = Curve::Arc {
+            start: [5., 0., 3.],
+            end: [-5., 0., 3.],
+            center: [0., 0., 3.],
+            plane: Plane::Xy,
+            sweep_rad: PI,
+        };
+        let gap = curve_endpoint_gap(&semi);
+        assert!(gap > 0. && gap < 1e-14, "gap={gap}");
+        let piece1 = native_piece(&semi, [0., 0.5], 1e-6).unwrap();
+        let (end1, _) = crate::post_rounding::circular_words_with_reserve(
+            &piece1,
+            [5., 0., 3.],
+            1.0,
+            9,
+            1e-6,
+            1e-9,
+            crate::post_rounding::RadiusTolerance::default(),
+            PI / 2.,
+            None,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(end1, [0., 5., 3.]);
+
+        // Reserve strictly above output_tolerance is refused immediately.
+        let refused = crate::post_rounding::circular_words_with_reserve(
+            &piece1,
+            [5., 0., 3.],
+            1.0,
+            9,
+            1e-6,
+            1e-9,
+            crate::post_rounding::RadiusTolerance::default(),
+            PI / 2.,
+            None,
+            2e-9,
+        );
+        assert!(refused.is_err());
     }
 }

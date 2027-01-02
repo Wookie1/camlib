@@ -2844,7 +2844,7 @@ fn probe_legs(
 }
 
 #[pyfunction]
-#[pyo3(signature = (curve_json, start, unit, decimals, geometry_tolerance, output_tolerance, radius_tolerance, radius_relative_tolerance=0.0, max_sweep_rad=f64::INFINITY, arc_word_mismatch=0.0, close_to=None))]
+#[pyo3(signature = (curve_json, start, unit, decimals, geometry_tolerance, output_tolerance, radius_tolerance, radius_relative_tolerance=0.0, max_sweep_rad=f64::INFINITY, arc_word_mismatch=0.0, close_to=None, error_reserve=0.0))]
 #[allow(clippy::too_many_arguments)]
 fn round_circular_words(
     curve_json: &str,
@@ -2858,6 +2858,7 @@ fn round_circular_words(
     max_sweep_rad: f64,
     arc_word_mismatch: f64,
     close_to: Option<(f64, f64, f64)>,
+    error_reserve: f64,
 ) -> PyResult<(Vec<f64>, Vec<f64>)> {
     if curve_json.len() > 4096 {
         return Err(PyValueError::new_err(
@@ -2866,7 +2867,7 @@ fn round_circular_words(
     }
     let curve =
         serde_json::from_str(curve_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let (end, offsets) = camlib::post_rounding::circular_words_closing(
+    let (end, offsets) = camlib::post_rounding::circular_words_with_reserve(
         &curve,
         [start.0, start.1, start.2],
         unit,
@@ -2880,6 +2881,7 @@ fn round_circular_words(
         },
         max_sweep_rad,
         close_to.map(|p| [p.0, p.1, p.2]),
+        error_reserve,
     )
     .map_err(PyValueError::new_err)?;
     Ok((end.to_vec(), offsets.to_vec()))
