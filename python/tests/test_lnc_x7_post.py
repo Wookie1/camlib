@@ -1370,8 +1370,26 @@ class X7PostTest(unittest.TestCase):
         base_nc = base_rust['program']
         self.assertEqual(base_nc.splitlines().count('M05'), 3)
 
-        stage_completed = {}
-        for stage in ('face_finish', 'hole_1', 'hole_2'):
+        # Independently collect the exact cumulative posted motion count at the
+        # end of each operation from the unsegmented baseline run.
+        expected_completed = {}
+        with base_j.post(
+            'top',
+            machine=base_m,
+            post=X7Post,
+            decoder=X7Decoder,
+            lowering=LoweringOptions(native_arcs=True),
+        ) as base_run:
+            base_run.wait()
+            total = base_run.status()['available']
+            self.assertEqual(total, base_rust['motions'])
+            for i in range(total):
+                op_id = base_run.posted_motion(i)['motion']['operation']
+                expected_completed[op_id] = i + 1
+        self.assertEqual(tuple(expected_completed), ('face_rough', 'face_finish', 'hole_1', 'hole_2'))
+        self.assertEqual(expected_completed['hole_2'], base_rust['motions'])
+
+        for stage in ('face_rough', 'face_finish', 'hole_1', 'hole_2'):
             with self.subTest(after_operation=stage):
                 checks = StreamChecks(
                     stock_contact=StockContactOptions(),
@@ -1389,7 +1407,7 @@ class X7PostTest(unittest.TestCase):
                     post_x7(j, 'top', machine=m, path=path, accept=set(accept_all))
                     self.assertEqual(path.read_text(), base_nc)
                 # Verify PostedRun actually executes the staged MaterialCheck at the exact
-                # operation boundary (matching Rust post_job's stage motion count).
+                # operation boundary (matching independently collected posted motions and Rust).
                 with j.post(
                     'top',
                     machine=m,
@@ -1401,15 +1419,12 @@ class X7PostTest(unittest.TestCase):
                     mat = run.verification_status(sample_limit=0)['material']
                 self.assertEqual(mat['after_operation'], stage)
                 self.assertEqual(mat['status'], 'complete')
-                stage_completed[stage] = mat['completed']
-                if stage in ('hole_1', 'hole_2'):
+                self.assertEqual(mat['completed'], expected_completed[stage])
+                if stage in ('face_rough', 'hole_1', 'hole_2'):
                     rust_mat_completed = next(
                         f['completed'] for f in rust['findings'] if f['findings'] and 'gouge' in f['findings'][0]
                     )
-                    self.assertEqual(rust_mat_completed, mat['completed'])
-        self.assertLess(stage_completed['face_finish'], stage_completed['hole_1'])
-        self.assertLess(stage_completed['hole_1'], stage_completed['hole_2'])
-        self.assertEqual(stage_completed['hole_2'], base_rust['motions'])
+                    self.assertEqual(rust_mat_completed, expected_completed[stage])
 
 
 if __name__ == '__main__':
