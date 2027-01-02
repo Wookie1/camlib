@@ -2523,8 +2523,17 @@ class Simulation:
         self._ready()
         if self._verification is None:
             raise SimulationError("material stage requires configured verification")
+        if isinstance(after_operation, str):
+            after_operation = str.__str__(after_operation)
+            targets = sum(
+                1
+                for check in (self.state._manifest.get("verification") or {}).get("material", ())
+                if check.get("after_operation") == after_operation
+            )
+        else:
+            targets = 0
         self._send(dict(command="material", after_operation=after_operation))
-        self._pending = 2
+        self._pending = 2 * max(targets, 1)
         while self._pending:
             frame = self._next()
             if frame.kind != 8:

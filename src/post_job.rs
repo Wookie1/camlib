@@ -309,11 +309,15 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
             if *at != index {
                 break;
             }
-            let started = producer
-                .start_material_verification(Some(op.as_str()))?
-                .ok_or("material stage is not configured")?;
-            record(&started)?;
-            record(&producer.finish_material_verification(cancel)?)?;
+            let mut found = false;
+            while let Some(started) = producer.start_material_verification(Some(op.as_str()))? {
+                found = true;
+                record(&started)?;
+                record(&producer.finish_material_verification(cancel)?)?;
+            }
+            if !found {
+                return Err("material stage is not configured".into());
+            }
             stage.next();
         }
         if !journaled(chunk) {
@@ -330,7 +334,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
             }
         }
     }
-    if let Some(started) = producer.start_material_verification(None)? {
+    while let Some(started) = producer.start_material_verification(None)? {
         record(&started)?;
         record(&producer.finish_material_verification(cancel)?)?;
     }

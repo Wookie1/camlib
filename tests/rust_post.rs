@@ -1234,3 +1234,172 @@ fn a_thread_lead_is_written_to_the_decimals_the_control_reads_it_to() {
         assert!(error.contains("thread_lead_decimals"), "{places}: {error}");
     }
 }
+
+#[test]
+fn multiple_material_targets_at_same_stage_and_setup_end_complete_and_gate_release() {
+    // Issue #894: two or more MaterialCheck targets on the same after_operation
+    // or at end-of-setup (after_operation: null) must all run to completion and
+    // each must independently gate release.
+    let target = |id: &str, floor_z_mm: f64, after_operation: Option<&str>| {
+        serde_json::json!({
+            "after_operation": after_operation,
+            "target": {
+                "version": 1,
+                "units": "mm",
+                "id": id,
+                "revision": "1",
+                "machining_region": {
+                    "version": 1,
+                    "units": "mm",
+                    "name": id,
+                    "boundary_error_mm": 0.0,
+                    "components": [{
+                        "outer": {
+                            "vertices": [
+                                [-1.0, -1.0, 0.0],
+                                [25.0, -1.0, 0.0],
+                                [25.0, 17.0, 0.0],
+                                [-1.0, 17.0, 0.0]
+                            ]
+                        },
+                        "holes": []
+                    }],
+                    "source": null
+                },
+                "floor_z_mm": floor_z_mm,
+                "floor_error_mm": 0.0
+            },
+            "options": {
+                "geometry_tolerance_mm": 1e-5,
+                "comparison_tolerance_mm": 0.001,
+                "max_tile_nodes": null,
+                "max_boundary_tests": null,
+                "max_classified_cells": 4_294_967_295u64,
+                "max_findings": 1024,
+                "residual_tolerance_mm": null,
+                "gouge_tolerance_mm": 0.05,
+                "scope_to_region": false
+            }
+        })
+    };
+    let with_material = |checks: Vec<Value>| {
+        let mut input = fixture();
+        input["manifest"]["verification"]["material"] = Value::Array(checks);
+        input
+    };
+
+    // 1. Two clear end-of-setup targets match the unsegmented fixture program byte-for-byte.
+    let two_final = post(&with_material(vec![
+        target("final-1", 2.5, None),
+        target("final-2", 2.0, None),
+    ]))
+    .unwrap();
+    assert_eq!(two_final["released"], true, "{two_final}");
+    assert_eq!(two_final["program"].as_str().unwrap(), PROGRAM);
+    assert_eq!(two_final["findings"], serde_json::json!([]));
+    assert!(
+        !two_final["unchecked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "material")
+    );
+
+    // 2. Two clear targets after `face` (floor Z=5) and two clear final targets (floor Z=3)
+    // produce the exact same program as a single target after `face`.
+    let one_stage = post(&with_material(vec![
+        target("after-face-1", 4.5, Some("face")),
+        target("final-1", 2.5, None),
+    ]))
+    .unwrap();
+    assert_eq!(one_stage["released"], true, "{one_stage}");
+    let clear = post(&with_material(vec![
+        target("after-face-1", 4.5, Some("face")),
+        target("after-face-2", 4.0, Some("face")),
+        target("final-1", 2.5, None),
+        target("final-2", 2.0, None),
+    ]))
+    .unwrap();
+    assert_eq!(clear["released"], true, "{clear}");
+    assert_eq!(clear["program"], one_stage["program"]);
+    assert_eq!(clear["findings"], serde_json::json!([]));
+    assert!(
+        !clear["unchecked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "material")
+    );
+    let total_motions = clear["motions"].as_u64().unwrap();
+
+    // 3. Second target after `face` gouges (floor Z=5.5 vs faced stock at Z=5.0).
+    let stage_second = post(&with_material(vec![
+        target("after-face-1", 4.5, Some("face")),
+        target("after-face-2", 5.5, Some("face")),
+        target("final-1", 2.5, None),
+        target("final-2", 2.0, None),
+    ]))
+    .unwrap();
+    assert_eq!(stage_second["released"], false);
+    assert_eq!(
+        stage_second["refused"]["statuses"],
+        serde_json::json!(["violation"])
+    );
+    let stage_findings = stage_second["findings"].as_array().unwrap();
+    assert_eq!(stage_findings.len(), 1);
+    assert_eq!(stage_findings[0]["findings"][0]["target_id"], "after-face-2");
+    let face_completed = stage_findings[0]["completed"].as_u64().unwrap();
+    assert!(face_completed > 0 && face_completed < total_motions);
+
+    // 4. Second end-of-setup target gouges (floor Z=3.5 vs pocket floor at Z=3.0).
+    let final_second = post(&with_material(vec![
+        target("after-face-1", 4.5, Some("face")),
+        target("after-face-2", 4.0, Some("face")),
+        target("final-1", 2.5, None),
+        target("final-2", 3.5, None),
+    ]))
+    .unwrap();
+    assert_eq!(final_second["released"], false);
+    assert_eq!(
+        final_second["refused"]["statuses"],
+        serde_json::json!(["violation"])
+    );
+    let final_findings = final_second["findings"].as_array().unwrap();
+    assert_eq!(final_findings.len(), 1);
+    assert_eq!(final_findings[0]["findings"][0]["target_id"], "final-2");
+    assert_eq!(
+        final_findings[0]["completed"].as_u64().unwrap(),
+        total_motions
+    );
+
+    // 5. All four targets gouge: every target reports its own finding at its exact cursor.
+    let all_gouge = post(&with_material(vec![
+        target("after-face-1", 5.5, Some("face")),
+        target("after-face-2", 5.6, Some("face")),
+        target("final-1", 3.5, None),
+        target("final-2", 3.6, None),
+    ]))
+    .unwrap();
+    assert_eq!(all_gouge["released"], false);
+    let all_findings: Vec<(u64, &str, &str)> = all_gouge["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["completed"].as_u64().unwrap(),
+                f["status"].as_str().unwrap(),
+                f["findings"][0]["target_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        all_findings,
+        vec![
+            (face_completed, "violation", "after-face-1"),
+            (face_completed, "violation", "after-face-2"),
+            (total_motions, "violation", "final-1"),
+            (total_motions, "violation", "final-2"),
+        ]
+    );
+}

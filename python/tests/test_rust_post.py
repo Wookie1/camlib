@@ -418,6 +418,117 @@ class RustPostTest(unittest.TestCase):
         self.assertEqual(failed.returncode, 1)
         self.assertIn("cam-post: post job input", failed.stderr)
 
+    def test_multiple_material_targets_at_same_stage_and_setup_end(self):
+        """#894: multiple MaterialCheck targets on the same after_operation or
+        at end-of-setup complete cleanly and match between Python PostedRun and
+        Rust post_job."""
+        from camlib.material import Options as MaterialOptions, Target
+        from camlib.planar import Boundary, Component, PlanarRegion
+        from camlib.verification import MaterialCheck, StreamChecks
+
+        ex = example("standalone_job")
+        base_job = ex.build_rest_job()
+        machine = ex.rest_machine_for(base_job)
+        region = PlanarRegion("stock", (Component(Boundary.polygon(((-1, -1), (25, -1), (25, 17), (-1, 17)))),))
+
+        def check(target_id, floor_z_mm, after_operation):
+            return MaterialCheck(
+                Target(target_id, "1", region, floor_z_mm),
+                after_operation,
+                MaterialOptions(gouge_tolerance_mm=0.05),
+            )
+
+        def job_with(material_checks):
+            setup = base_job.setups[0]
+            verification = replace(setup.verification or StreamChecks(), material=tuple(material_checks))
+            return replace(base_job, setups=(replace(setup, verification=verification),))
+
+        # 1. Two clear targets after `face` and two clear end-of-setup targets.
+        clear_job = job_with(
+            (
+                check("after-face-1", 4.5, "face"),
+                check("after-face-2", 4.0, "face"),
+                check("final-1", 2.5, None),
+                check("final-2", 2.0, None),
+            )
+        )
+        rust_clear = self.assert_same(clear_job, machine)
+        self.assertTrue(rust_clear["released"])
+        self.assertNotIn("material", rust_clear["unchecked"])
+        with clear_job.post("top", machine=machine) as posted:
+            posted.wait()
+            materials = []
+            offset = 0
+            while page := list(posted.verification_records(offset, limit=256)):
+                materials.extend(u for u in page if u.kind == "material")
+                offset += len(page)
+            self.assertEqual(
+                [(u.check["after_operation"], u.check["report"]["target_id"]) for u in materials],
+                [("face", "after-face-1"), ("face", "after-face-2"), (None, "final-1"), (None, "final-2")],
+            )
+            face_completed = materials[0].completed
+            total_motions = posted.status()["available"]
+            self.assertGreater(face_completed, 0)
+            self.assertLess(face_completed, total_motions)
+            self.assertEqual(
+                [u.completed for u in materials], [face_completed, face_completed, total_motions, total_motions]
+            )
+            self.assertEqual(materials[-1].progress["material_reports"], 4)
+
+        # 2. Second target after `face` gouges, second final target gouges, and all four gouge.
+        for label, material_checks, expected in (
+            (
+                "second-stage-gouge",
+                (
+                    check("after-face-1", 4.5, "face"),
+                    check("after-face-2", 5.5, "face"),
+                    check("final-1", 2.5, None),
+                    check("final-2", 2.0, None),
+                ),
+                [(face_completed, "violation", "after-face-2")],
+            ),
+            (
+                "second-final-gouge",
+                (
+                    check("after-face-1", 4.5, "face"),
+                    check("after-face-2", 4.0, "face"),
+                    check("final-1", 2.5, None),
+                    check("final-2", 3.5, None),
+                ),
+                [(total_motions, "violation", "final-2")],
+            ),
+            (
+                "all-four-gouge",
+                (
+                    check("after-face-1", 5.5, "face"),
+                    check("after-face-2", 5.6, "face"),
+                    check("final-1", 3.5, None),
+                    check("final-2", 3.6, None),
+                ),
+                [
+                    (face_completed, "violation", "after-face-1"),
+                    (face_completed, "violation", "after-face-2"),
+                    (total_motions, "violation", "final-1"),
+                    (total_motions, "violation", "final-2"),
+                ],
+            ),
+        ):
+            with self.subTest(case=label):
+                bad_job = job_with(material_checks)
+                rust_refused = self.assert_same(bad_job, machine)
+                self.assertFalse(rust_refused["released"])
+                self.assertEqual(rust_refused["refused"]["statuses"], ["violation"])
+                self.assertEqual(
+                    [(f["completed"], f["status"], f["findings"][0]["target_id"]) for f in rust_refused["findings"]],
+                    expected,
+                )
+                py_refused = python_release(bad_job, machine, {"unchecked_machine"})
+                self.assertFalse(py_refused["released"])
+                self.assertEqual(
+                    [(f["completed"], f["status"], f["findings"][0]["target_id"]) for f in py_refused["findings"]],
+                    expected,
+                )
+
 
 def summary_machine(report):
     return [(f.get("status"), f.get("kind"), tuple(f.get("bodies", ()))) for f in report.get("findings", ())]

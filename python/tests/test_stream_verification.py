@@ -8,6 +8,7 @@ from camlib.material import Target, Options as MaterialOptions
 from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.playback import RecordedRun, Player, Cursor
 from camlib.simulation import (
+    MaterialStage,
     Simulation,
     StockSpec,
     Frame,
@@ -357,6 +358,125 @@ class StreamVerificationTest(unittest.TestCase):
             self.assertEqual(len(release), 1)
             self.assertEqual(release[0].completed, 70)
             self.assertEqual(release[0].status, "violation")
+
+    def test_explicit_motion_multiple_material_targets_on_same_stage(self):
+        # Issue #894: Simulation.check_material must drain started/report frames
+        # for every configured target on the same after_operation stage while
+        # preserving error handling for unknown, repeated, or undrained stages.
+        region = PlanarRegion("target", (Component(Boundary.polygon(((-1, -1), (21, -1), (21, 21), (-1, 21)))),))
+        opts = MaterialOptions(max_findings=8)
+        config = StreamChecks(
+            scene=None,
+            material=(
+                MaterialCheck(Target("stage-a", "1", region, 5), "rough", opts),
+                MaterialCheck(Target("stage-b", "1", region, 4), "rough", opts),
+                MaterialCheck(Target("final-a", "1", region, 5), None, opts),
+                MaterialCheck(Target("final-b", "1", region, 4), None, opts),
+            ),
+        )
+
+        def target_of(update):
+            return (
+                update.check["target_id"] if update.kind == "material_started" else update.check["report"]["target_id"]
+            )
+
+        # Direct check_material + finish_updates drains all 2*N frames in order.
+        with simulation(verification=config) as sim:
+            list(sim.motions(moves()[:2]))
+            stage_updates = list(sim.check_material("rough"))
+            self.assertEqual(
+                [(u.kind, u.completed, u.check["after_operation"], target_of(u)) for u in stage_updates],
+                [
+                    ("material_started", 2, "rough", "stage-a"),
+                    ("material", 2, "rough", "stage-a"),
+                    ("material_started", 2, "rough", "stage-b"),
+                    ("material", 2, "rough", "stage-b"),
+                ],
+            )
+            list(sim.motions(moves()[2:]))
+            final_updates = list(sim.finish_updates())
+            self.assertEqual(
+                [(u.kind, u.completed, u.check["after_operation"], target_of(u)) for u in final_updates],
+                [
+                    ("material_started", 4, None, "final-a"),
+                    ("material", 4, None, "final-a"),
+                    ("material_started", 4, None, "final-b"),
+                    ("material", 4, None, "final-b"),
+                ],
+            )
+            self.assertEqual(final_updates[-1].progress["material_reports"], 4)
+            self.assertTrue(sim.state.finished)
+
+        # Simulation.run with MaterialStage completes all 4 reports cleanly.
+        with simulation(verification=config) as sim:
+            updates = list(sim.run([*moves()[:2], MaterialStage("rough"), *moves()[2:]]))
+            reports = [u for u in updates if isinstance(u, VerificationUpdate) and u.kind == "material"]
+            self.assertEqual(
+                [(u.completed, u.check["after_operation"], target_of(u)) for u in reports],
+                [(2, "rough", "stage-a"), (2, "rough", "stage-b"), (4, None, "final-a"), (4, None, "final-b")],
+            )
+            self.assertEqual(reports[-1].progress["material_reports"], 4)
+            self.assertTrue(sim.state.finished)
+
+        # Unknown stage still raises SimulationError.
+        with simulation(verification=config) as sim:
+            list(sim.motions(moves()[:2]))
+            with self.assertRaisesRegex(SimulationError, "not configured"):
+                list(sim.check_material("unknown"))
+
+        # Repeated stage still raises SimulationError.
+        with simulation(verification=config) as sim:
+            list(sim.motions(moves()[:2]))
+            list(sim.check_material("rough"))
+            with self.assertRaisesRegex(SimulationError, "already complete"):
+                list(sim.check_material("rough"))
+
+        # Non-string stage (None) still raises SimulationError.
+        with simulation(verification=config) as sim:
+            list(sim.motions(moves()[:2]))
+            with self.assertRaises(SimulationError):
+                list(sim.check_material(None))
+
+        # Partially drained multi-target check_material still blocks subsequent commands.
+        with simulation(verification=config) as sim:
+            list(sim.motions(moves()[:2]))
+            gen = sim.check_material("rough")
+            first = next(gen)
+            self.assertEqual((first.kind, target_of(first)), ("material_started", "stage-a"))
+            with self.assertRaisesRegex(SimulationError, "drain outstanding updates"):
+                sim.finish()
+
+        # A str subclass with custom __eq__ (e.g. case-insensitive) must match
+        # the exact serialized stage name, not over-count distinct-case stages.
+        class CaseInsensitive(str):
+            def __eq__(self, other):
+                return isinstance(other, str) and str.__str__(self).lower() == str.__str__(other).lower()
+
+            def __ne__(self, other):
+                return not self.__eq__(other)
+
+        cased_config = StreamChecks(
+            scene=None,
+            material=(
+                MaterialCheck(Target("lower", "1", region, 5), "rough", opts),
+                MaterialCheck(Target("upper", "1", region, 4), "ROUGH", opts),
+            ),
+        )
+        with simulation(verification=cased_config) as sim:
+            list(sim.motions(moves()[:2]))
+            lower_updates = list(sim.check_material(CaseInsensitive("rough")))
+            self.assertEqual(
+                [(u.kind, u.check["after_operation"], target_of(u)) for u in lower_updates],
+                [("material_started", "rough", "lower"), ("material", "rough", "lower")],
+            )
+            list(sim.motions(moves()[2:]))
+            upper_updates = list(sim.check_material(CaseInsensitive("ROUGH")))
+            self.assertEqual(
+                [(u.kind, u.check["after_operation"], target_of(u)) for u in upper_updates],
+                [("material_started", "ROUGH", "upper"), ("material", "ROUGH", "upper")],
+            )
+            sim.finish()
+            self.assertTrue(sim.state.finished)
 
 
 if __name__ == "__main__":
