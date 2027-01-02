@@ -346,6 +346,98 @@ class ArcPieces(unittest.TestCase):
                 self.assertEqual(len(arcs), 4)
                 self.assertEqual(arcs[-1].end, arcs[0].start)
 
+    def test_increasing_segment_budget_never_degrades_earlier_native_split(self):
+        # #895 review2 (1): 2 mm full circle, 66 deg limit, 3 decimals, 0.002 mm
+        # tol, 0.0001 mm chord tol -> identical 7 native arcs for budgets 7, 8, 9, 600.
+        circle = Arc((2.0, 0.0, 3.0), (2.0, 0.0, 3.0), (0.0, 0.0, 3.0), math.tau)
+        program, base_machine = fixture()
+        events = list(program.events)
+        i = next(k for k, e in enumerate(events) if isinstance(e, Motion))
+        events[i : i + 1] = [
+            Motion(1, 'pocket', 't1', Line((5.0, 0.0, 3.0), (2.0, 0.0, 3.0)), 1200),
+            Motion(2, 'pocket', 't1', circle, 1200),
+            Motion(3, 'pocket', 't1', Line((2.0, 0.0, 3.0), (5.0, 0.0, 3.0)), 1200),
+        ]
+        program = replace(program, events=tuple(events))
+        machine = replace(base_machine, decimals=3, tolerance_mm=0.002, max_sweep_rad=math.radians(66))
+        expected = None
+        for budget in (7, 8, 9, 600):
+            with self.subTest(budget=budget):
+                lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0001, max_segments_per_source=budget)
+                py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+                rust = rust_program(program, machine, lowering=lowering)
+                self.assertEqual(rust['program'], py_text)
+                self.assertEqual(rust['arc_output'], py_counts)
+                self.assertEqual(py_counts['native'], 1)
+                arcs = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Arc)]
+                self.assertEqual(len(arcs), 7)
+                if expected is None:
+                    expected = py_text
+                else:
+                    self.assertEqual(py_text, expected)
+
+    def test_39_degree_full_circle_uses_intermediate_equal_subdivision(self):
+        # #895 review2 (2): 5 mm full circle, 39 deg limit, 3 decimals, zero
+        # radius tol, 0.001 mm tol -> 11 native arcs via intermediate equal tail.
+        circle = Arc((5.0, 0.0, 3.0), (5.0, 0.0, 3.0), (0.0, 0.0, 3.0), math.tau)
+        for budget in (11, 600):
+            with self.subTest(budget=budget):
+                program, machine = self._single_curve_program(circle)
+                machine = replace(
+                    machine,
+                    decimals=3,
+                    tolerance_mm=0.001,
+                    max_sweep_rad=math.radians(39),
+                    dialect=replace(machine.dialect, radius_tolerance_mm=0.0),
+                )
+                lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0001, max_segments_per_source=budget)
+                py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+                rust = rust_program(program, machine, lowering=lowering)
+                self.assertEqual(rust['program'], py_text)
+                self.assertEqual(rust['arc_output'], py_counts)
+                self.assertEqual(py_counts['native'], 1)
+                arcs = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Arc)]
+                self.assertEqual(len(arcs), 11)
+                self.assertEqual(arcs[-1].end, arcs[0].start)
+
+    def test_1000_turn_helix_at_minimum_tolerance_avoids_fp_drift(self):
+        # #895 review2 (3): 1,000-turn helix at 180 deg, 9 decimals, 1e-9 mm tol,
+        # 2,000-segment budget -> 2,000 certified native blocks in both posts.
+        helix = Helix((5.0, 0.0, 3.0), (5.0, 0.0, -97.0), (0.0, 0.0, 3.0), 1000 * math.tau)
+        program, machine = self._single_curve_program(helix)
+        machine = replace(machine, decimals=9, tolerance_mm=1e-9, max_sweep_rad=math.pi, helices=True)
+        lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=5e-10, max_segments_per_source=2000)
+        py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+        rust = rust_program(program, machine, lowering=lowering)
+        self.assertEqual(rust['program'], py_text)
+        self.assertEqual(rust['arc_output'], py_counts)
+        self.assertEqual(py_counts['native'], 1)
+        helices = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Helix)]
+        self.assertEqual(len(helices), 2000)
+
+    def test_118_degree_semicircle_keeps_longest_first_90_90_split(self):
+        # #895 review2 (4): 5 mm semicircle, 118 deg limit, 3 decimals, zero
+        # radius tol, 0.001 mm tol -> 90 + 90 deg, not 73.74 + 106.26 deg.
+        semicircle = Arc((5.0, 0.0, 3.0), (-5.0, 0.0, 3.0), (0.0, 0.0, 3.0), math.pi)
+        program, machine = self._single_curve_program(semicircle)
+        machine = replace(
+            machine,
+            decimals=3,
+            tolerance_mm=0.001,
+            max_sweep_rad=math.radians(118),
+            dialect=replace(machine.dialect, radius_tolerance_mm=0.0),
+        )
+        lowering = LoweringOptions(native_arcs=True, chord_tolerance_mm=0.0001)
+        py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+        rust = rust_program(program, machine, lowering=lowering)
+        self.assertEqual(rust['program'], py_text)
+        self.assertEqual(rust['arc_output'], py_counts)
+        self.assertEqual(py_counts['native'], 1)
+        arcs = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Arc)]
+        self.assertEqual(len(arcs), 2)
+        self.assertAlmostEqual(arcs[0].sweep_rad, math.pi / 2, places=6)
+        self.assertAlmostEqual(arcs[1].sweep_rad, math.pi / 2, places=6)
+
 
 if __name__ == '__main__':
     unittest.main()

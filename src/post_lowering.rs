@@ -253,8 +253,8 @@ fn circular(curve: &Curve) -> Option<(f64, f64, Plane, Vec3)> {
 pub const MORE_NATIVE_PIECES: u64 = 3;
 /// Stretches tried for a piece, from the longest down in equal steps.
 const STRETCHES: u32 = 32;
-/// Word searches spent on one curve: a count, so the answer is the same on
-/// every computer.
+/// Failed or backtracked word searches spent per piece count: a fixed count,
+/// so the answer is the same on every computer and monotonic in `most`.
 const WORD_SEARCHES: u32 = 256;
 pub(crate) fn native_arc_segments(sweep_rad: f64, max_sweep_rad: f64) -> Result<u64, String> {
     if !sweep_rad.is_finite() || !max_sweep_rad.is_finite() || max_sweep_rad <= 0. {
@@ -376,28 +376,23 @@ pub fn plan_native_pieces(
         } else {
             (cap / sweep_rad.abs()).max(1. / fewest as f64)
         },
-        left: WORD_SEARCHES,
         written: &mut written,
     };
-    // Reserve one failed-probe slot for each distinct equal-angle fallback so
-    // DFS backtracking on earlier counts cannot starve the straight-line equal
-    // check, while keeping total failed probes strictly <= WORD_SEARCHES.
-    let mut reserved_equal = (fewest..=last).filter(|&p| search.needs_equal(p)).count() as u32;
+    // Each piece count gets its own fixed retry budget (independent of `most`,
+    // so raising `max_segments_per_source` can never degrade an earlier count).
     for pieces in fewest..=last {
-        let equal = search.needs_equal(pieces);
         let mut cuts = Vec::new();
-        if search.cut(start, pieces, reserved_equal, &mut cuts)? {
+        let mut left = WORD_SEARCHES;
+        if search.cut(start, pieces, &mut left, &mut cuts)? {
             return Ok(NativePieces::Cuts(cuts));
         }
-        if equal {
-            reserved_equal -= 1;
+        // Only when DFS exhausted its retry budget could it have missed the
+        // straight-line equal subdivision `[1/pieces, ..., 1.0]`.
+        if left == 0 && pieces > 1 {
             cuts.clear();
             if search.equal_split(start, pieces, &mut cuts)? {
                 return Ok(NativePieces::Cuts(cuts));
             }
-        }
-        if search.left == 0 {
-            break;
         }
     }
     Ok(NativePieces::NoExactWords)
@@ -428,68 +423,131 @@ struct PieceFrame {
     from: f64,
     position: Vec3,
     pieces: u64,
-    candidates: [f64; STRETCHES as usize],
+    /// Exact equal-subdivision series `(origin_from, origin_pieces, steps_taken)`
+    /// so long uniform chains compute `k / pieces` directly without accumulating
+    /// repeated-addition floating-point drift.
+    equal_series: (f64, u64, u64),
+    /// Index in `candidates[..count]` that continues `equal_series`, if present.
+    equal_index: Option<usize>,
+    candidates: [f64; STRETCHES as usize + 1],
     count: usize,
     next: usize,
 }
 struct PieceSearch<'a, W> {
     longest: f64,
-    /// Remaining failed/backtracking probes across the curve. First-time
-    /// forward progress to a new piece depth in a `pieces` attempt does not
-    /// consume this budget, so long helices with > `WORD_SEARCHES` pieces
-    /// still complete while failed or thrashing searches stay bounded.
-    left: u32,
     written: &'a mut W,
 }
 impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch<'_, W> {
     const ROUNDING: f64 = 1e-12;
 
-    /// Whether the equal subdivision `[1/pieces, 2/pieces, ..., 1.0]` is
-    /// distinct from the greedy `step == 0` chain of `cut`.
-    fn needs_equal(&self, pieces: u64) -> bool {
-        pieces > 1 && self.longest - 1. / pieces as f64 > Self::ROUNDING
-    }
-
-    fn frame(&self, from: f64, position: Vec3, pieces: u64) -> PieceFrame {
+    fn frame(
+        &self,
+        from: f64,
+        position: Vec3,
+        pieces: u64,
+        equal_series: (f64, u64, u64),
+    ) -> PieceFrame {
         let rest = 1. - from;
         let all = rest <= self.longest + Self::ROUNDING;
         let top = if all { rest } else { self.longest };
         let max_left = (pieces - 1) as f64 * (self.longest + Self::ROUNDING);
-        let mut candidates = [0.; STRETCHES as usize];
+        // Include the equal subdivision of the remaining sweep in descending
+        // (longest-first) order so both uniform splits and equal tails after
+        // unequal pieces are tried without weakening longest-first preference.
+        let equal = (pieces > 1).then(|| {
+            let (orig_from, orig_pieces, taken) = equal_series;
+            if orig_from == 0. {
+                (taken + 1) as f64 / orig_pieces as f64
+            } else {
+                orig_from + (1. - orig_from) * ((taken + 1) as f64 / orig_pieces as f64)
+            }
+        });
+        let mut equal_done = equal.is_none();
+        let mut equal_index = None;
+        let mut candidates = [0.; STRETCHES as usize + 1];
         let mut count = 0usize;
+        let push = |candidates: &mut [f64; STRETCHES as usize + 1],
+                    count: &mut usize,
+                    to: f64|
+         -> Option<usize> {
+            let valid = if to == 1. {
+                to > from
+            } else {
+                to > from + Self::ROUNDING && to < 1. - Self::ROUNDING
+            };
+            if valid
+                && 1. - to <= max_left
+                && (*count == 0 || (candidates[*count - 1] - to).abs() > Self::ROUNDING)
+            {
+                let idx = *count;
+                candidates[idx] = to;
+                *count += 1;
+                Some(idx)
+            } else {
+                None
+            }
+        };
         for step in 0..STRETCHES {
             let to = if all && step == 0 {
                 1.
             } else {
                 from + top * (1. - f64::from(step) / f64::from(STRETCHES))
             };
+            if let Some(eq) = equal
+                && !equal_done
+                && eq >= to - Self::ROUNDING
+            {
+                if eq <= from + top + Self::ROUNDING {
+                    // Use exact `eq` (snapping any grid sample within ROUNDING
+                    // to `eq`) so long uniform chains do not drift.
+                    if let Some(idx) = push(&mut candidates, &mut count, eq) {
+                        equal_index = Some(idx);
+                    }
+                }
+                equal_done = true;
+                if (eq - to).abs() <= Self::ROUNDING {
+                    if 1. - to > max_left {
+                        break;
+                    }
+                    continue;
+                }
+            }
             // Shorter stretches leave more than the other pieces can take.
             if 1. - to > max_left {
                 break;
             }
-            candidates[count] = to;
-            count += 1;
+            push(&mut candidates, &mut count, to);
+        }
+        if let Some(eq) = equal
+            && !equal_done
+            && eq <= from + top + Self::ROUNDING
+            && let Some(idx) = push(&mut candidates, &mut count, eq)
+        {
+            equal_index = Some(idx);
         }
         PieceFrame {
             from,
             position,
             pieces,
+            equal_series,
+            equal_index,
             candidates,
             count,
             next: 0,
         }
     }
 
-    /// Iteratively cut the curve from `0.` into at most `pieces` pieces,
-    /// leaving at least `reserve` failed-probe slots for equal-angle fallbacks.
+    /// Iteratively cut the curve from `0.` into at most `pieces` pieces.
+    /// First-time forward progress to a new piece depth does not consume `left`,
+    /// so long helices complete while failed or thrashing searches stay bounded.
     fn cut(
         &mut self,
         start: Vec3,
         pieces: u64,
-        reserve: u32,
+        left: &mut u32,
         cuts: &mut Vec<f64>,
     ) -> Result<bool, String> {
-        let mut stack = vec![self.frame(0., start, pieces)];
+        let mut stack = vec![self.frame(0., start, pieces, (0., pieces, 0))];
         let mut reached = 0usize;
         while let Some(frame) = stack.last_mut() {
             if frame.next >= frame.count {
@@ -497,12 +555,22 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
                 cuts.pop();
                 continue;
             }
-            let to = frame.candidates[frame.next];
+            let cand_idx = frame.next;
+            let to = frame.candidates[cand_idx];
             frame.next += 1;
             let from = frame.from;
             let position = frame.position;
             let rem_pieces = frame.pieces;
-            if self.left <= reserve {
+            let next_equal = if frame.equal_index == Some(cand_idx) {
+                (
+                    frame.equal_series.0,
+                    frame.equal_series.1,
+                    frame.equal_series.2 + 1,
+                )
+            } else {
+                (to, rem_pieces - 1, 0)
+            };
+            if *left == 0 {
                 return Ok(false);
             }
             let depth = cuts.len();
@@ -511,33 +579,29 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
                     if depth == reached {
                         reached += 1;
                     } else {
-                        self.left -= 1;
+                        *left -= 1;
                     }
                     cuts.push(to);
                     if to == 1. {
                         return Ok(true);
                     }
-                    stack.push(self.frame(to, end, rem_pieces - 1));
+                    stack.push(self.frame(to, end, rem_pieces - 1, next_equal));
                 }
                 None => {
-                    self.left -= 1;
+                    *left -= 1;
                 }
             }
         }
         Ok(false)
     }
 
-    /// Straight-line check of the equal subdivision `[1/pieces, ..., 1.0]`.
-    /// Forward hits cost zero retries; a failure costs one retry from `self.left`.
+    /// Straight-line check of the exact equal subdivision `[1/pieces, ..., 1.0]`.
     fn equal_split(
         &mut self,
         start: Vec3,
         pieces: u64,
         cuts: &mut Vec<f64>,
     ) -> Result<bool, String> {
-        if self.left == 0 {
-            return Ok(false);
-        }
         let mut from = 0.;
         let mut position = start;
         for k in 1..=pieces {
@@ -547,7 +611,6 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
                 k as f64 / pieces as f64
             };
             let Some(end) = (self.written)([from, to], position, k == pieces && from > 0.)? else {
-                self.left -= 1;
                 return Ok(false);
             };
             cuts.push(to);
@@ -875,8 +938,8 @@ mod tests {
         assert_eq!(failed, NativePieces::NoExactWords);
         assert!(calls <= WORD_SEARCHES, "calls={calls}");
 
-        // Backtracking bomb on a 512-piece curve stays bounded by the initial
-        // forward pass plus WORD_SEARCHES retries.
+        // Backtracking bomb on a 512-piece curve stays bounded by the per-count
+        // forward pass + WORD_SEARCHES retries + optional equal_split pass.
         let mut bomb_calls = 0usize;
         let bomb = plan_native_pieces(sweep, PI, 600, [0., 0., 0.], |[_, b], _, _| {
             bomb_calls += 1;
@@ -884,13 +947,33 @@ mod tests {
         })
         .unwrap();
         assert_eq!(bomb, NativePieces::NoExactWords);
-        // At pieces=512 (zero slack): 512 calls (1 None); at pieces=513:
-        // 512 forward DFS hits + <= 252 retries; plus three reserved straight-line
-        // equal_split passes (513 + 514 + 515).
+        // pieces=512 (zero slack): 512 calls; pieces=513..=515: at most
+        // (pieces forward + WORD_SEARCHES retries + pieces equal_split) each.
         assert!(
-            bomb_calls <= 512 + 513 + 513 + 514 + 515 + WORD_SEARCHES as usize,
+            bomb_calls <= 512 + 3 * (2 * 515 + WORD_SEARCHES as usize),
             "bomb_calls={bomb_calls}"
         );
+
+        // 1,000-turn helix (2,000 pieces, non-power-of-two step 1/2000) must
+        // produce bit-exact k / 2000 boundaries with zero accumulation drift.
+        let sweep_1000 = 1000. * TAU;
+        let planned_2000 =
+            plan_native_pieces(sweep_1000, PI, 2000, [0., 0., 0.], |[_, b], _, _| {
+                Ok(Some([b, 0., 0.]))
+            })
+            .unwrap();
+        let NativePieces::Cuts(cuts_2000) = planned_2000 else {
+            panic!("expected 2000-piece Cuts, got {planned_2000:?}");
+        };
+        assert_eq!(cuts_2000.len(), 2000);
+        for (i, &c) in cuts_2000.iter().enumerate() {
+            let expected = if i + 1 == 2000 {
+                1.
+            } else {
+                (i + 1) as f64 / 2000.
+            };
+            assert_eq!(c, expected, "piece {}", i + 1);
+        }
     }
 
     #[test]
