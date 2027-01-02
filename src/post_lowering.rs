@@ -383,15 +383,23 @@ pub fn plan_native_pieces(
     for pieces in fewest..=last {
         let mut cuts = Vec::new();
         let mut left = WORD_SEARCHES;
-        if search.cut(start, pieces, &mut left, &mut cuts)? {
+        if search.cut(start, pieces, true, &mut left, &mut cuts)? {
             return Ok(NativePieces::Cuts(cuts));
         }
-        // Only when DFS exhausted its retry budget could it have missed the
-        // straight-line equal subdivision `[1/pieces, ..., 1.0]`.
-        if left == 0 && pieces > 1 {
+        // Only when the equal-aware DFS exhausted its retry budget could an
+        // equal-angle branch have starved a pure 32-step split, or early
+        // backtracking have starved the straight-line equal subdivision.
+        if left == 0 {
             cuts.clear();
-            if search.equal_split(start, pieces, &mut cuts)? {
+            let mut pure_left = WORD_SEARCHES;
+            if search.cut(start, pieces, false, &mut pure_left, &mut cuts)? {
                 return Ok(NativePieces::Cuts(cuts));
+            }
+            if pieces > 1 {
+                cuts.clear();
+                if search.equal_split(start, pieces, &mut cuts)? {
+                    return Ok(NativePieces::Cuts(cuts));
+                }
             }
         }
     }
@@ -446,15 +454,17 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
         position: Vec3,
         pieces: u64,
         equal_series: (f64, u64, u64),
+        include_equal: bool,
     ) -> PieceFrame {
         let rest = 1. - from;
         let all = rest <= self.longest + Self::ROUNDING;
         let top = if all { rest } else { self.longest };
         let max_left = (pieces - 1) as f64 * (self.longest + Self::ROUNDING);
         // Include the equal subdivision of the remaining sweep in descending
-        // (longest-first) order so both uniform splits and equal tails after
-        // unequal pieces are tried without weakening longest-first preference.
-        let equal = (pieces > 1).then(|| {
+        // (longest-first) order when `include_equal` is set so both uniform
+        // splits and equal tails after unequal pieces are tried without
+        // weakening longest-first preference.
+        let equal = (include_equal && pieces > 1).then(|| {
             let (orig_from, orig_pieces, taken) = equal_series;
             if orig_from == 0. {
                 (taken + 1) as f64 / orig_pieces as f64
@@ -544,10 +554,11 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
         &mut self,
         start: Vec3,
         pieces: u64,
+        include_equal: bool,
         left: &mut u32,
         cuts: &mut Vec<f64>,
     ) -> Result<bool, String> {
-        let mut stack = vec![self.frame(0., start, pieces, (0., pieces, 0))];
+        let mut stack = vec![self.frame(0., start, pieces, (0., pieces, 0), include_equal)];
         let mut reached = 0usize;
         while let Some(frame) = stack.last_mut() {
             if frame.next >= frame.count {
@@ -585,7 +596,7 @@ impl<W: FnMut([f64; 2], Vec3, bool) -> Result<Option<Vec3>, String>> PieceSearch
                     if to == 1. {
                         return Ok(true);
                     }
-                    stack.push(self.frame(to, end, rem_pieces - 1, next_equal));
+                    stack.push(self.frame(to, end, rem_pieces - 1, next_equal, include_equal));
                 }
                 None => {
                     *left -= 1;
@@ -894,6 +905,37 @@ mod tests {
         })
         .unwrap();
         assert_eq!(equal_five, NativePieces::Cuts(vec![0.2, 0.4, 0.6, 0.8, 1.]));
+
+        // Conversely, an equal-angle branch that traps DFS and exhausts its
+        // retries must not starve a valid pure 32-step split at a shorter angle.
+        // For sweep=TAU, max_sweep=110 deg (longest=110/360), pieces=4:
+        // equal=0.25 sits above step=7 (110/360 * 25/32 ≈ 0.2387). Trap the
+        // 0.25 branch with dead-end subtrees while allowing the pure-32 step=7
+        // branch to succeed cleanly.
+        let step7 = (110. / 360.) * (25. / 32.);
+        let pure32 = plan_native_pieces(TAU, max_110, 4, [0., 0., 0.], |[a, b], pos, _| {
+            if a == 0. && (b - 0.25).abs() < 1e-12 {
+                return Ok(Some([b, 1., 0.]));
+            }
+            if a == 0. && (b - step7).abs() < 1e-12 {
+                return Ok(Some([b, 2., 0.]));
+            }
+            if pos[1] == 1. {
+                // Trapped equal branch: expands until retries exhaust, never closes.
+                return Ok((b < 1.).then_some([b, 1., 0.]));
+            }
+            if pos[1] == 2. {
+                // Valid pure-32 branch succeeds cleanly.
+                return Ok(Some([b, 2., 0.]));
+            }
+            Ok(None)
+        })
+        .unwrap();
+        let NativePieces::Cuts(cuts) = pure32 else {
+            panic!("expected pure-32 fallback to succeed, got {pure32:?}");
+        };
+        assert_eq!(cuts.len(), 4);
+        assert!((cuts[0] - step7).abs() < 1e-12, "cuts={cuts:?}");
     }
 
     #[test]
@@ -948,9 +990,9 @@ mod tests {
         .unwrap();
         assert_eq!(bomb, NativePieces::NoExactWords);
         // pieces=512 (zero slack): 512 calls; pieces=513..=515: at most
-        // (pieces forward + WORD_SEARCHES retries + pieces equal_split) each.
+        // (equal-aware DFS + pure-32 DFS + straight-line equal_split) each.
         assert!(
-            bomb_calls <= 512 + 3 * (2 * 515 + WORD_SEARCHES as usize),
+            bomb_calls <= 512 + 3 * (3 * 515 + 2 * WORD_SEARCHES as usize),
             "bomb_calls={bomb_calls}"
         );
 

@@ -438,6 +438,36 @@ class ArcPieces(unittest.TestCase):
         self.assertAlmostEqual(arcs[0].sweep_rad, math.pi / 2, places=6)
         self.assertAlmostEqual(arcs[1].sweep_rad, math.pi / 2, places=6)
 
+    def test_25_turn_210_degree_helix_preserves_44_native_blocks_via_independent_32_step_search(self):
+        # #895 review3: equal-angle branches (204.545 deg) must not starve the
+        # valid pure 32-step 44-block split (177.1875 deg first piece).
+        helix = Helix((5.0, 0.0, 3.0), (5.0, 0.0, -2.0), (0.0, 0.0, 3.0), 25 * math.tau)
+        for budget in (44, 600, 10_000):
+            with self.subTest(budget=budget):
+                program, machine = self._single_curve_program(helix)
+                machine = replace(
+                    machine,
+                    decimals=3,
+                    tolerance_mm=0.01,
+                    max_sweep_rad=math.radians(210),
+                    helices=True,
+                    dialect=replace(machine.dialect, radius_tolerance_mm=0.0),
+                )
+                lowering = LoweringOptions(
+                    native_arcs=True,
+                    chord_tolerance_mm=0.0025,
+                    max_segments_per_source=budget,
+                    max_total_segments=20_000,
+                )
+                py_text, chunks, py_counts = self._run_python_engine(program, machine, lowering)
+                rust = rust_program(program, machine, lowering=lowering)
+                self.assertEqual(rust['program'], py_text)
+                self.assertEqual(rust['arc_output'], py_counts)
+                self.assertEqual(py_counts['native'], 1)
+                self.assertEqual(py_counts['lines_precision'], 0)
+                helices = [mv.curve for c in chunks for mv in c.motions if isinstance(mv.curve, Helix)]
+                self.assertEqual(len(helices), 44)
+
 
 if __name__ == '__main__':
     unittest.main()

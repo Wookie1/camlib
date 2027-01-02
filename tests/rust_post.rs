@@ -1653,4 +1653,39 @@ fn arc_piece_search_regressions_issue_895() {
             "expected 90+90 longest-first split, got {arc_lines:?}"
         );
     }
+
+    // 12. Equal-angle branches must not starve a valid pure 32-step split:
+    //     25-turn helix, 210-degree max sweep, 3 decimals, zero radius tol,
+    //     0.01 mm tol, 0.0025 mm chord tol -> 44 certified native blocks for
+    //     budgets 44, 600, and 10,000.
+    for budget in [44u64, 600, 10_000] {
+        let mut input = make_input(
+            serde_json::json!({
+                "kind": "helix", "start": [5., 0., 3.], "end": [5., 0., -2.],
+                "center": [0., 0., 3.], "plane": "xy", "sweep_rad": 25. * TAU
+            }),
+            [5., 0., -2.],
+            1e-6,
+        );
+        input["machine"]["decimals"] = 3.into();
+        input["machine"]["tolerance_mm"] = 0.01.into();
+        input["machine"]["max_sweep_rad"] = 210_f64.to_radians().into();
+        input["machine"]["helices"] = true.into();
+        input["machine"]["dialect"]["radius_tolerance_mm"] = 0.0.into();
+        input["lowering"] = serde_json::json!({
+            "chord_tolerance_mm": 0.0025,
+            "max_segments_per_source": budget,
+            "max_total_segments": 20_000,
+            "native_arcs": true
+        });
+        let report = run(&input);
+        let program = report["program"].as_str().unwrap();
+        let helix_lines = program
+            .lines()
+            .filter(|l| l.starts_with("G2 ") || l.starts_with("G3 "))
+            .count();
+        assert_eq!(helix_lines, 44, "budget={budget}:\n{program}");
+        assert_eq!(report["arc_output"]["native"], 1);
+        assert_eq!(report["arc_output"]["lines_precision"], 0);
+    }
 }
