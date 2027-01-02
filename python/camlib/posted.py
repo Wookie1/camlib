@@ -418,7 +418,9 @@ class OperationEvents:
     Centroid CNC12 ch. 13; A-LNC V01.02 pp. 3, 9; GRBL 1.1h gcode.c; see
     docs/posts.md#same-tool-continuation). A different tool, number, length
     register, pose, work offset or reversed spindle direction keeps every stop
-    and start. Segmented runs never merge across a segment boundary.
+    and start. Segmented runs (``MaterialCheck(after_operation=...)``) keep the
+    trailing stop held across segment boundaries so offline verification stages
+    never alter posted G-code.
     ``active_tool`` is the assignment (tool, number, length register) already
     in the spindle where the run starts: the setup before it in the same
     program left it there.
@@ -501,10 +503,6 @@ class OperationEvents:
                 return event
             except StopIteration:
                 pass
-            if self._held is not None and self.segmented:
-                held, self._held = self._held, None
-                self._controls = collections.deque(held)
-                continue
             if self._pending_boundary is not None:
                 boundary = self._pending_boundary
                 self._pending_boundary = None

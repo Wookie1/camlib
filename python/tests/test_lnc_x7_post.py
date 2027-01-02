@@ -968,21 +968,42 @@ class X7PostTest(unittest.TestCase):
                 self.assertEqual(len(tcs), 2)
                 self.assertLess(stop_i, tcs[1])
 
-        # 4. Segmented run: never merge across a segment boundary.
-        source = OperationEvents(
-            FakeSim(op_updates('a', rpm=6000) + op_updates('b', rpm=6000)),
-            reuse_active_tool=True,
+        # 4. Segmented run (used by MaterialCheck(after_operation=...)): keep
+        # the held stop across segment boundaries so offline verification never
+        # alters posted G-code; flush the stop on tool change and at stream end.
+        seg_updates = (
+            op_updates('a', rpm=6000)
+            + op_updates('b', rpm=6000)
+            + op_updates('c', tool='d8', number=2, length_register=2, rpm=3000)
         )
+        source = OperationEvents(FakeSim(seg_updates), reuse_active_tool=True)
         source.segmented = True
         seg1 = list(source)
         self.assertEqual(source.boundary, 'a')
-        self.assertEqual(seg1[-2], {'kind': 'coolant', 'mode': 'off'})
-        self.assertEqual(seg1[-1], {'kind': 'spindle', 'rpm': 0, 'direction': 'cw'})
+        self.assertFalse(any(e['kind'] == 'spindle' and e['rpm'] == 0 for e in seg1))
         source.boundary = None
         seg2 = list(source)
         self.assertEqual(source.boundary, 'b')
-        self.assertIn({'kind': 'spindle', 'rpm': 6000, 'direction': 'cw'}, seg2)
-        self.assertEqual(seg2[-1], {'kind': 'spindle', 'rpm': 0, 'direction': 'cw'})
+        self.assertEqual(seg2, [])
+        source.boundary = None
+        seg3 = list(source)
+        self.assertEqual(source.boundary, 'c')
+        self.assertEqual(seg3[0], {'kind': 'coolant', 'mode': 'off'})
+        self.assertEqual(seg3[1], {'kind': 'spindle', 'rpm': 0, 'direction': 'cw'})
+        self.assertEqual(seg3[3]['kind'], 'tool_change')
+        self.assertEqual(seg3[3]['number'], 2)
+        source.boundary = None
+        tail = list(source)
+        self.assertIsNone(source.boundary)
+        self.assertEqual(
+            tail,
+            [
+                {'kind': 'coolant', 'mode': 'off'},
+                {'kind': 'spindle', 'rpm': 0, 'direction': 'cw'},
+            ],
+        )
+        unsegmented = list(OperationEvents(FakeSim(seg_updates), reuse_active_tool=True))
+        self.assertEqual(seg1 + seg2 + seg3 + tail, unsegmented)
 
         # 5. Zero-RPM and non-standard operation starts (CSS, beam, probing):
         # never merged; prior operation's coolant and spindle stop are flushed first.
@@ -1242,6 +1263,153 @@ class X7PostTest(unittest.TestCase):
                 m_direct,
                 g17_text.replace('G03 X-5. Y0. Z4. I-5. J0.', 'G03 X5. Y0. I-5. J0.'),
             )
+
+    def test_material_check_after_operation_preserves_same_tool_spindle(self):
+        from camlib.material import Target
+        from camlib.post import post_job, post_job_input
+        from camlib.simulation import ToolChangePosition
+        from camlib.verification import MaterialCheck, StockContactOptions, StreamChecks
+
+        drill, em = tools()
+        ops = (
+            camlib.Facing(
+                'face_rough',
+                em,
+                floor_z_mm=9.5,
+                stepdown_mm=0.5,
+                stepover_mm=3.0,
+                edge_overlap_mm=1.0,
+                clearance_z_mm=20.0,
+                retract_z_mm=12.0,
+                feed_z_mm=11.0,
+                feed_mm_min=500,
+                plunge_mm_min=200,
+                spindle_rpm=6000,
+                coolant='flood',
+                tool_number=1,
+                length_register=1,
+            ),
+            camlib.Facing(
+                'face_finish',
+                em,
+                floor_z_mm=9.0,
+                stepdown_mm=0.5,
+                stepover_mm=3.0,
+                edge_overlap_mm=1.0,
+                clearance_z_mm=20.0,
+                retract_z_mm=12.0,
+                feed_z_mm=11.0,
+                feed_mm_min=300,
+                plunge_mm_min=150,
+                spindle_rpm=6000,
+                coolant='flood',
+                tool_number=1,
+                length_register=1,
+            ),
+            camlib.Drilling(
+                'hole_1',
+                drill,
+                ((8.0, 8.0),),
+                1.0,
+                12.0,
+                feed_mm_min=150,
+                retract_feed_mm_min=1000,
+                spindle_rpm=3000,
+                coolant='flood',
+                tool_number=2,
+                length_register=2,
+            ),
+            camlib.Drilling(
+                'hole_2',
+                drill,
+                ((20.0, 12.0),),
+                1.0,
+                12.0,
+                feed_mm_min=150,
+                retract_feed_mm_min=1000,
+                spindle_rpm=3000,
+                coolant='flood',
+                tool_number=2,
+                length_register=2,
+            ),
+        )
+        stock = camlib.StockSpec((0, 0, 0), (28, 16, 10), 0.5)
+        region = camlib.PlanarRegion(
+            'top', (camlib.Component(camlib.Boundary.polygon(((0, 0), (28, 0), (28, 16), (0, 16)))),)
+        )
+        target = Target('t', '1', region, 9.0, 0.0)
+        tc = ToolChangePosition(gauge_z_mm=80.0, xy_mm=(2.0, 2.0))
+        accept_all = ('unchecked_machine', 'violation', 'uncertain')
+
+        def build(checks):
+            setup = camlib.Setup('top', stock, (em, drill), ops, (2.0, 2.0, 20.0), tool_change=tc, verification=checks)
+            j = camlib.Job('staged-spindle', '1', (setup,))
+            header = j.compile().setup('top').program_header()
+            table = tuple(
+                ToolSetting.for_tool(
+                    t, number=i, length_register=i, position_after_mm=(2.0, 2.0, 80.0 - t.gauge_length_mm)
+                )
+                for i, t in enumerate(header.tools, 1)
+            )
+            m = define_x7_machine(
+                'X7 test mill',
+                table,
+                m_codes=OEM,
+                arc_radius_tolerance_mm=0.002,
+                work_to_machine=WorkFrame(),
+                linear_xy_rapids=True,
+                dwell_max_s=1e5,
+                **SETTINGS,
+            )
+            return j, m
+
+        base_j, base_m = build(StreamChecks(stock_contact=StockContactOptions()))
+        base_rust = post_job(
+            post_job_input(base_j, 'top', machine=base_m, accept=accept_all, lowering=LoweringOptions(native_arcs=True))
+        )
+        base_nc = base_rust['program']
+        self.assertEqual(base_nc.splitlines().count('M05'), 3)
+
+        stage_completed = {}
+        for stage in ('face_finish', 'hole_1', 'hole_2'):
+            with self.subTest(after_operation=stage):
+                checks = StreamChecks(
+                    stock_contact=StockContactOptions(),
+                    material=(MaterialCheck(target, after_operation=stage),),
+                )
+                j, m = build(checks)
+                rust = post_job(
+                    post_job_input(j, 'top', machine=m, accept=accept_all, lowering=LoweringOptions(native_arcs=True))
+                )
+                self.assertTrue(rust['released'])
+                # Offline MaterialCheck(after_operation=...) must not alter posted G-code.
+                self.assertEqual(rust['program'], base_nc)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / 'X7.NC'
+                    post_x7(j, 'top', machine=m, path=path, accept=set(accept_all))
+                    self.assertEqual(path.read_text(), base_nc)
+                # Verify PostedRun actually executes the staged MaterialCheck at the exact
+                # operation boundary (matching Rust post_job's stage motion count).
+                with j.post(
+                    'top',
+                    machine=m,
+                    post=X7Post,
+                    decoder=X7Decoder,
+                    lowering=LoweringOptions(native_arcs=True),
+                ) as run:
+                    run.wait()
+                    mat = run.verification_status(sample_limit=0)['material']
+                self.assertEqual(mat['after_operation'], stage)
+                self.assertEqual(mat['status'], 'complete')
+                stage_completed[stage] = mat['completed']
+                if stage in ('hole_1', 'hole_2'):
+                    rust_mat_completed = next(
+                        f['completed'] for f in rust['findings'] if f['findings'] and 'gouge' in f['findings'][0]
+                    )
+                    self.assertEqual(rust_mat_completed, mat['completed'])
+        self.assertLess(stage_completed['face_finish'], stage_completed['hole_1'])
+        self.assertLess(stage_completed['hole_1'], stage_completed['hole_2'])
+        self.assertEqual(stage_completed['hole_2'], base_rust['motions'])
 
 
 if __name__ == '__main__':

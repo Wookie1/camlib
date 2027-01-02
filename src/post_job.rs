@@ -647,10 +647,6 @@ fn operation_events(updates: Vec<Update>, initial: Vec3, segmented: bool) -> Vec
             }
             out.push(Item::Event(Box::new(event)));
         }
-        if segmented && let Some(h) = held.take() {
-            controls = h.into();
-            continue;
-        }
         if let Some(b) = pending_boundary.take()
             && segmented
         {
@@ -1597,45 +1593,110 @@ mod operation_events_tests {
     }
 
     #[test]
-    fn segmented_runs_retain_stop_and_start_across_boundary() {
-        let mut updates = Vec::new();
-        updates.extend(op(
-            "a",
-            1,
-            "d5",
-            1,
-            1,
-            POS,
-            6000.,
-            SpindleDirection::Cw,
-            Coolant::Flood,
-        ));
-        updates.extend(op(
-            "b",
-            1,
-            "d5",
-            1,
-            1,
-            POS,
-            6000.,
-            SpindleDirection::Cw,
-            Coolant::Flood,
-        ));
-        let items = operation_events(updates, POS, true);
-        let boundary_idx = items
+    fn segmented_runs_keep_spindle_on_across_same_tool_boundaries() {
+        let make_updates = || {
+            let mut updates = Vec::new();
+            updates.extend(op(
+                "a",
+                1,
+                "d5",
+                1,
+                1,
+                POS,
+                6000.,
+                SpindleDirection::Cw,
+                Coolant::Flood,
+            ));
+            updates.extend(op(
+                "b",
+                1,
+                "d5",
+                1,
+                1,
+                POS,
+                6000.,
+                SpindleDirection::Cw,
+                Coolant::Flood,
+            ));
+            updates.extend(op(
+                "c",
+                1,
+                "d5",
+                1,
+                1,
+                POS,
+                4000.,
+                SpindleDirection::Cw,
+                Coolant::Off,
+            ));
+            updates.extend(op(
+                "d",
+                1,
+                "d8",
+                2,
+                2,
+                POS,
+                3000.,
+                SpindleDirection::Cw,
+                Coolant::Flood,
+            ));
+            updates
+        };
+        let seg = operation_events(make_updates(), POS, true);
+        let unseg = operation_events(make_updates(), POS, false);
+        // Segmentation for offline MaterialCheck(after_operation=...) must not
+        // change the posted control/motion event stream.
+        assert_eq!(events_of(&seg), events_of(&unseg));
+
+        let b_a = seg
             .iter()
             .position(|item| matches!(item, Item::Boundary(id) if id == "a"))
             .expect("missing segment boundary after op a");
-        let first_stop = items
+        let b_b = seg
+            .iter()
+            .position(|item| matches!(item, Item::Boundary(id) if id == "b"))
+            .expect("missing segment boundary after op b");
+        let b_c = seg
+            .iter()
+            .position(|item| matches!(item, Item::Boundary(id) if id == "c"))
+            .expect("missing segment boundary after op c");
+        let b_d = seg
+            .iter()
+            .position(|item| matches!(item, Item::Boundary(id) if id == "d"))
+            .expect("missing segment boundary after op d");
+        assert!(b_a < b_b && b_b < b_c && b_c < b_d);
+
+        // No spindle stop between same-tool ops a -> b -> c; op c updates only
+        // RPM and coolant without stopping.
+        assert!(
+            !seg[..b_c]
+                .iter()
+                .any(|item| matches!(item, Item::Event(e) if matches!(e.as_ref(), Event::Spindle { rpm, .. } if *rpm == 0.)))
+        );
+        assert!(seg[b_b + 1..b_c].iter().any(|item| matches!(
+            item,
+            Item::Event(e) if matches!(e.as_ref(), Event::Spindle { rpm, direction: SpindleDirection::Cw } if *rpm == 4000.)
+        )));
+        // Tool change c -> d flushes coolant/spindle stop after boundary c and
+        // before d's tool change.
+        let tc_stop = seg[b_c + 1..b_d]
             .iter()
             .position(|item| matches!(item, Item::Event(e) if matches!(e.as_ref(), Event::Spindle { rpm, .. } if *rpm == 0.)))
-            .expect("missing spindle stop before segment boundary");
-        let second_start = items[boundary_idx + 1..]
+            .expect("missing spindle stop before tool change to op d");
+        let tc_d = seg[b_c + 1..b_d]
             .iter()
-            .position(|item| matches!(item, Item::Event(e) if matches!(e.as_ref(), Event::Spindle { rpm, .. } if *rpm == 6000.)))
-            .expect("missing spindle restart after segment boundary");
-        assert!(first_stop < boundary_idx);
-        assert!(second_start < items.len() - boundary_idx - 1);
+            .position(|item| matches!(item, Item::Event(e) if matches!(e.as_ref(), Event::ToolChange { number: 2, .. })))
+            .expect("missing tool change for op d");
+        assert!(tc_stop < tc_d);
+        // Final stop flushes cleanly after the final operation's boundary.
+        assert!(seg[b_d + 1..].iter().any(|item| matches!(
+            item,
+            Item::Event(e) if matches!(e.as_ref(), Event::Coolant { mode: Coolant::Off })
+        )));
+        assert!(seg[b_d + 1..].iter().any(|item| matches!(
+            item,
+            Item::Event(e) if matches!(e.as_ref(), Event::Spindle { rpm, .. } if *rpm == 0.)
+        )));
     }
 
     #[test]

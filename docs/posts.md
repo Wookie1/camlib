@@ -927,10 +927,14 @@ and tool-change events are omitted so the spindle keeps running:
   starting the opposite direction;
 - non-standard or zero-RPM starts (`spindle_rpm == 0`, constant surface speed
   `G96`, beam or probing operations);
-- segmented runs (`OperationEvents.segmented = True`), which never merge across
-  a segment boundary;
 - setup boundaries (rotary indexing and program end always stop coolant and
   spindle first).
+
+Offline staged material checks (`MaterialCheck(..., after_operation=...)`,
+which set `OperationEvents.segmented = True`) keep the trailing stop held
+across segment boundaries so verification staging never stops the spindle or
+alters posted G-code; the material check still runs immediately after the
+named operation's last posted motion.
 
 **Controller references and settling premise.** Updating `S` with the active
 direction (`M3`/`M4`) while turning in the same direction is supported across
